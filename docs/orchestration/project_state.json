@@ -1,7 +1,7 @@
 {
   "project": "schmoozeNET",
-  "current_phase": "phase-0",
-  "last_verified_commit": "fc0223c",
+  "current_phase": "phase-0-complete-pending-review",
+  "last_verified_commit": "281d71b",
   "requirement_summary": {
     "total": 401,
     "mandatory": 396,
@@ -11,10 +11,19 @@
     "tested_local": 0,
     "blocked_external_env_checks": 10
   },
-  "active_tasks": ["TASK-004", "TASK-005"],
-  "completed_tasks": ["TASK-001", "TASK-002", "TASK-003"],
-  "ready_tasks": ["TASK-006"],
+  "phase0_evidence": {
+    "sqlite_version": "3.55.0 (numeric 3055000 >= 3051003), fts5=true, dbstat=true",
+    "windows_tests": "9 passed, 0 failed (contracts=2, engine=5 [Proof 1 + Proof 2 + junction + TOCTOU dir-swap + 3-case crash recovery], nntp-sim=1, oracle=1)",
+    "linux_docker_tests": "8 passed, 0 failed (contracts=2, engine=4 [Proof 1 + Proof 2 + TOCTOU dir-swap + 3-case crash recovery], nntp-sim=1, oracle=1)",
+    "docker_hardened_smoke": "passed (--read-only --cap-drop=ALL --security-opt no-new-privileges:true as UID 10001)",
+    "frontend_build_and_test": "tsc + vite build passed; Vitest 1 passed",
+    "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
+    "lockfile_audit": "126 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
+  },
+  "active_tasks": [],
+  "completed_tasks": ["TASK-001", "TASK-002", "TASK-003", "TASK-004", "TASK-005", "TASK-006"],
+  "ready_tasks": ["PHASE1-WORKER-A", "PHASE1-WORKER-B", "PHASE1-WORKER-C", "PHASE1-WORKER-D"],
   "blocked_tasks": [],
   "codex_review_session_id": "01a271ad-1201-7752-bb81-95e3b59cb570",
-  "updated_at": "2026-12-13T23:20:00Z"
+  "updated_at": "2026-12-13T23:37:00Z"
 }

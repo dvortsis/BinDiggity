@@ -28,8 +28,8 @@
       "task_id": "TASK-004",
       "phase": "phase-0",
       "title": "Open-source foundation and crate qualification (ADR-001, ADR-002)",
-      "owner": "lead+codex-readonly",
-      "status": "in_progress",
+      "owner": "lead",
+      "status": "completed",
       "requirements": ["PRD-013", "DEP-001", "DEP-002", "DEP-003", "DEP-004", "DEP-005"]
     },
     {
@@ -37,7 +37,7 @@
       "phase": "phase-0",
       "title": "Workspace skeleton, frozen contracts, and independent test assets",
       "owner": "lead",
-      "status": "pending",
+      "status": "completed",
       "requirements": ["DAT-001", "DAT-004", "FIC-001", "FIC-032", "FIC-053"]
     },
     {
@@ -45,7 +45,7 @@
       "phase": "phase-0",
       "title": "Phase 0 platform proofs (SQLite >=3.51.3 db/wal/shm containment + NTFS hard-link)",
       "owner": "lead",
-      "status": "pending",
+      "status": "completed",
       "requirements": ["DAT-019", "DAT-020", "EFM-026", "EFM-027", "SEC-015"]
     }
   ]
