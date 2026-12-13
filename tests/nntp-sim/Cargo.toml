@@ -6,7 +6,9 @@ rust-version.workspace = true
 
 [dependencies]
 flate2.workspace = true
+rcgen.workspace = true
 rustls.workspace = true
+rustls-pki-types.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 
