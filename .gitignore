@@ -1,0 +1,25 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/playwright-report/
+frontend/test-results/
+
+# Environment & Local Roots
+.env
+.env.*
+UsenetData/
+*.db
+*.db-wal
+*.db-shm
+.tmp/
+scratch/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp

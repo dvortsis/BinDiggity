@@ -1,0 +1,17 @@
+{
+  "source_media_filename": "media_1797202873557_206fdf34.md",
+  "specifications": [
+    {
+      "path": "docs/specifications/MASTER_DEVELOPMENT_ORCHESTRATOR.md",
+      "sha256": "0963f5ae097a30f13407c1c67e4adf3ecd338ec573a5b6d4fc16f7e228f19a54",
+      "bytes": 17876,
+      "lines": 518
+    },
+    {
+      "path": "docs/specifications/USENET_BROWSER_MASTER_PLAN_v21.md",
+      "sha256": "b48d8c188e449569bdcd61726b79019d6af3df6c9fa5134af2b59cd7b427becd",
+      "bytes": 408153,
+      "lines": 1799
+    }
+  ]
+}
