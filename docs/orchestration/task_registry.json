@@ -1,0 +1,52 @@
+{
+  "tasks": [
+    {
+      "task_id": "TASK-001",
+      "phase": "phase-0",
+      "title": "Git init and verbatim specification preservation",
+      "owner": "lead",
+      "status": "completed",
+      "requirements": ["PRD-013", "QA-029"]
+    },
+    {
+      "task_id": "TASK-002",
+      "phase": "phase-0",
+      "title": "Programmatic requirement extraction and traceability gate",
+      "owner": "lead",
+      "status": "completed",
+      "requirements": ["PRD-001", "QA-001"]
+    },
+    {
+      "task_id": "TASK-003",
+      "phase": "phase-0",
+      "title": "Thin operational docs and orchestration state",
+      "owner": "lead",
+      "status": "completed",
+      "requirements": ["DEP-002", "SEC-001"]
+    },
+    {
+      "task_id": "TASK-004",
+      "phase": "phase-0",
+      "title": "Open-source foundation and crate qualification (ADR-001, ADR-002)",
+      "owner": "lead+codex-readonly",
+      "status": "in_progress",
+      "requirements": ["PRD-013", "DEP-001", "DEP-002", "DEP-003", "DEP-004", "DEP-005"]
+    },
+    {
+      "task_id": "TASK-005",
+      "phase": "phase-0",
+      "title": "Workspace skeleton, frozen contracts, and independent test assets",
+      "owner": "lead",
+      "status": "pending",
+      "requirements": ["DAT-001", "DAT-004", "FIC-001", "FIC-032", "FIC-053"]
+    },
+    {
+      "task_id": "TASK-006",
+      "phase": "phase-0",
+      "title": "Phase 0 platform proofs (SQLite >=3.51.3 db/wal/shm containment + NTFS hard-link)",
+      "owner": "lead",
+      "status": "pending",
+      "requirements": ["DAT-019", "DAT-020", "EFM-026", "EFM-027", "SEC-015"]
+    }
+  ]
+}

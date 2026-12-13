@@ -1,0 +1,9 @@
+{
+  "edges": [
+    { "from": "TASK-001", "to": "TASK-002" },
+    { "from": "TASK-002", "to": "TASK-003" },
+    { "from": "TASK-003", "to": "TASK-004" },
+    { "from": "TASK-004", "to": "TASK-005" },
+    { "from": "TASK-005", "to": "TASK-006" }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "open_owner_decisions": [
+    {
+      "id": "DEC-001",
+      "topic": "Project distribution license (MIT/Apache-2.0 vs GPL-3.0)",
+      "impact": "Blocks incorporating GPL/AGPL code (NewzDeck GPL-3.0-only, nzbfast GPL-3.0-or-later, rapidyenc-rs AGPL). Phase 0-1 uses permissive crates only.",
+      "blocking_phase": "release / copyleft-adoption"
+    },
+    {
+      "id": "DEC-002",
+      "topic": "Owner sign-off on PROPOSED_DEFAULT operational values",
+      "impact": "Cache quotas (2/8/2 GiB, 90/75%), connection start (2), scan cadence (15m), prefetch (next 2/prev 1), end-of-set default.",
+      "blocking_phase": "phase-5"
+    }
+  ],
+  "external_environment_blockers": [
+    "Real paid NNTP provider credentials",
+    "1B-article multi-TB NVMe endurance rig and physical power-loss test rig",
+    "SuperGreen Unraid host & Intel Quick Sync /dev/dri/renderD* hardware",
+    "Authenticode & Cosign production signing keys",
+    "Human usability cohort & manual AT/screen-reader accessibility testing"
+  ]
+}

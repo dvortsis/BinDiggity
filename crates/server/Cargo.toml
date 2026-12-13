@@ -1,0 +1,17 @@
+[package]
+name = "schmooze-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+schmooze-contracts = { path = "../contracts" }
+schmooze-engine = { path = "../engine" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

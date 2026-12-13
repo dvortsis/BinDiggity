@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-traceability:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4bc6e92ca17e3
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - run: python scripts/validate_traceability.py
+      - run: python scripts/audit_lockfiles.py
+      - name: Frontend build & test
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          npm test

@@ -1,0 +1,20 @@
+{
+  "project": "schmoozeNET",
+  "current_phase": "phase-0",
+  "last_verified_commit": "fc0223c",
+  "requirement_summary": {
+    "total": 401,
+    "mandatory": 396,
+    "conditional": 5,
+    "deferred_conditional": 5,
+    "verified": 0,
+    "tested_local": 0,
+    "blocked_external_env_checks": 10
+  },
+  "active_tasks": ["TASK-004", "TASK-005"],
+  "completed_tasks": ["TASK-001", "TASK-002", "TASK-003"],
+  "ready_tasks": ["TASK-006"],
+  "blocked_tasks": [],
+  "codex_review_session_id": "01a271ad-1201-7752-bb81-95e3b59cb570",
+  "updated_at": "2026-12-13T23:20:00Z"
+}

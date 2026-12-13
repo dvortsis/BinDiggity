@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "schmoozeNET Worker Task Report",
+  "type": "object",
+  "required": [
+    "task_id",
+    "status",
+    "requirements",
+    "commit_sha",
+    "files_changed",
+    "tests_passed",
+    "tests_failed",
+    "tests_skipped",
+    "contract_changed",
+    "security_impact",
+    "performance_impact",
+    "blockers",
+    "evidence_paths",
+    "remaining_work"
+  ],
+  "properties": {
+    "task_id": { "type": "string" },
+    "status": { "type": "string", "enum": ["ready_for_review", "blocked", "failed", "in_progress"] },
+    "requirements": { "type": "array", "items": { "type": "string" } },
+    "commit_sha": { "type": "string" },
+    "files_changed": { "type": "array", "items": { "type": "string" } },
+    "tests_passed": { "type": "integer", "minimum": 0 },
+    "tests_failed": { "type": "integer", "minimum": 0 },
+    "tests_skipped": { "type": "integer", "minimum": 0 },
+    "contract_changed": { "type": "boolean" },
+    "security_impact": { "type": "string" },
+    "performance_impact": { "type": "string" },
+    "blockers": { "type": "array", "items": { "type": "string" } },
+    "evidence_paths": { "type": "array", "items": { "type": "string" } },
+    "remaining_work": { "type": "array", "items": { "type": "string" } }
+  }
+}

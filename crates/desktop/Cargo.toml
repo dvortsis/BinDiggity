@@ -1,0 +1,13 @@
+[package]
+name = "schmooze-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+schmooze-contracts = { path = "../contracts" }
+schmooze-engine = { path = "../engine" }
+schmooze-server = { path = "../server" }
+
+[lints]
+workspace = true
