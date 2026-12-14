@@ -50,15 +50,18 @@ impl AppState {
         auth.seed_blocked_files(blocked);
         let media_coordinator =
             MediaCoordinator::new(catalog.clone(), 64 * 1024 * 1024, 16 * 1024 * 1024);
-        let jobs_runner =
-            JobRunner::new(catalog.clone(), events.clone(), media_coordinator.clone());
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|state| Self {
+            jobs_runner: JobRunner::with_state(
+                catalog.clone(),
+                events.clone(),
+                media_coordinator.clone(),
+                state.clone(),
+            ),
             catalog,
             auth,
             events,
             media,
             media_coordinator,
-            jobs_runner,
             policy_sync: Default::default(),
         }))
     }
@@ -371,6 +374,16 @@ async fn block_file_handler(
             "invalid file id",
         );
     };
+    let _guard = match state.policy_sync.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "block_failed",
+                "policy sync lock poisoned",
+            );
+        }
+    };
     let meta = match state.catalog.record_personal_block(file_id) {
         Ok(m) => m,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, "block_failed", err.to_string()),
@@ -378,6 +391,9 @@ async fn block_file_handler(
     state.auth.block_file(file_id);
     state.media.evict(file_id);
     state.media_coordinator.purge_file(file_id);
+    if let Err(err) = sync_policy_locked(&state) {
+        return json_error(StatusCode::BAD_REQUEST, "block_failed", err.to_string());
+    }
     let event_id = state.events.publish(
         "file_blocked",
         json!({
@@ -1548,11 +1564,15 @@ fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError> {
         .ok_or(ApiError::Unavailable("private storage is not attached"))
 }
 
-fn sync_policy(state: &AppState) -> Result<(), ContractError> {
+pub(crate) fn sync_policy(state: &AppState) -> Result<(), ContractError> {
     let _guard = state
         .policy_sync
         .lock()
         .map_err(|_| ContractError::Persistence("policy sync lock poisoned".into()))?;
+    sync_policy_locked(state)
+}
+
+fn sync_policy_locked(state: &AppState) -> Result<(), ContractError> {
     let ids = state.catalog.list_blocked_file_ids()?;
     for &id in &ids {
         state.media.evict(id);

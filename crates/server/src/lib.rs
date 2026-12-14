@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod range;
 pub mod sse;
+pub mod static_ui;
 pub mod worker;
 
 pub use api::{AppState, build_router};
@@ -11,6 +12,7 @@ pub use auth::{AuthError, AuthManager, DeploymentMode, SessionInfo, random_256bi
 pub use range::MediaRegistry;
 pub use schmooze_engine::media::{MediaCoordinator, ThumbnailDecoder};
 pub use sse::EventBus;
+pub use static_ui::build_router_with_static_ui;
 pub use worker::JobRunner;
 
 pub fn health_status() -> schmooze_contracts::HealthResponse {
@@ -20,4 +22,79 @@ pub fn health_status() -> schmooze_contracts::HealthResponse {
         sqlite_version_string: "phase1-server".to_string(),
         catalog_revision: 0,
     }
+}
+/// Hash a configured Docker password with a fresh salt and the login verifier's algorithm.
+pub fn hash_admin_password(password: &str) -> Result<String, &'static str> {
+    use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+    if password.is_empty() {
+        return Err("empty admin password");
+    }
+    let salt =
+        SaltString::encode_b64(uuid::Uuid::new_v4().as_bytes()).map_err(|_| "invalid salt")?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|_| "admin password hashing failed")
+}
+
+pub fn validate_admin_hash(hash: &str) -> Result<(), &'static str> {
+    let parsed = argon2::PasswordHash::new(hash).map_err(|_| "invalid admin password hash")?;
+    if parsed.algorithm != argon2::Algorithm::Argon2id.ident()
+        || parsed.hash.is_none()
+        || parsed.salt.is_none()
+    {
+        return Err("expected a salted Argon2id password hash");
+    }
+    argon2::Params::try_from(&parsed).map_err(|_| "invalid Argon2 parameters")?;
+    Ok(())
+}
+
+/// Bind first so ephemeral ports are included in the same-origin authority.
+#[tokio::main]
+pub async fn serve_application(
+    bind: std::net::SocketAddr,
+    static_dir: Option<std::path::PathBuf>,
+    initialize: impl FnOnce(
+        std::net::SocketAddr,
+    ) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let state = initialize(listener.local_addr()?)?;
+    let router = build_router_with_static_ui(state.clone(), static_dir);
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let runner = state.jobs_runner.spawn_until(stopping.clone());
+    let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            let _ = signal.await;
+        })
+        .into_future();
+    tokio::pin!(server);
+    let shutdown_signal = async {
+        #[cfg(unix)]
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    };
+    let result = tokio::select! {
+        result = &mut server => result,
+        signal_result = shutdown_signal => {
+            let _ = shutdown.send(());
+            // Bound the drain for long-lived SSE clients.
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut server).await.unwrap_or(Ok(())).and(signal_result)
+        }
+    };
+    stopping.store(true, Ordering::Release);
+    state.jobs_runner.notify();
+    runner.await?;
+    Ok(result?)
 }

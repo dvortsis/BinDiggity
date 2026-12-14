@@ -1,0 +1,21 @@
+services:
+  schmooze:
+    build: .
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    # Terminate TLS at a reverse proxy and preserve Host (including port 8080).
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      SCHMOOZE_DEDICATED_HOSTNAME: ${SCHMOOZE_DEDICATED_HOSTNAME:?Set the dedicated HTTPS hostname}
+      SCHMOOZE_HOSTNAME_IS_DEDICATED: ${SCHMOOZE_HOSTNAME_IS_DEDICATED:-false}
+      # Set to true or 1 only for a dedicated hostname. Supply an Argon2id PHC hash.
+      SCHMOOZE_ADMIN_PASSWORD_HASH: ${SCHMOOZE_ADMIN_PASSWORD_HASH:?Set the Argon2id admin password hash}
+    volumes:
+      # Use local storage supporting SQLite WAL and owner-only permissions.
+      - data:/data
+
+volumes:
+  data:
