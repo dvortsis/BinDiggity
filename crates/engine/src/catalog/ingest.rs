@@ -1,0 +1,161 @@
+use super::repository::{persistence, publication};
+use super::{SqliteCatalog, content_type_name};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use schmooze_contracts::{ContentType, ContractError, EpochId, FileId};
+
+pub const MAX_INGEST_BATCH: usize = 512;
+
+/// A source observation with its reconstructed logical file and segment.
+/// The caller supplies an existing endpoint/group numbering epoch.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct IngestRecord {
+    pub message_id: Option<String>,
+    pub subject: String,
+    pub sender: Option<String>,
+    pub post_date_utc: Option<i64>,
+    pub declared_bytes: Option<i64>,
+    pub epoch_id: EpochId,
+    pub article_number: i64,
+    pub observed_at_utc: i64,
+    pub file_id: FileId,
+    pub filename: Option<String>,
+    pub content_type: ContentType,
+    pub known_bytes: Option<i64>,
+    pub part_number: i64,
+    pub range_start: i64,
+    pub range_end: i64,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct IngestCounts {
+    /// Number of input observations that added or changed catalog data.
+    pub inserted: usize,
+    pub ignored: usize,
+}
+
+impl SqliteCatalog {
+    pub fn ingest_batch(&self, records: &[IngestRecord]) -> Result<IngestCounts, ContractError> {
+        if records.len() > MAX_INGEST_BATCH {
+            return Err(persistence("ingest batch exceeds 512 observations"));
+        }
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let revision = publication(&tx)
+            .map_err(persistence)?
+            .catalog_revision
+            .checked_add(1)
+            .ok_or_else(|| persistence("catalog revision overflow"))?;
+        let mut counts = IngestCounts::default();
+        for record in records {
+            let before = tx.total_changes();
+            ingest_one(&tx, record, revision)?;
+            if tx.total_changes() == before {
+                counts.ignored += 1;
+            } else {
+                counts.inserted += 1;
+            }
+        }
+        if counts.inserted > 0 {
+            tx.execute(
+                "UPDATE catalog_meta SET catalog_revision=? WHERE id=1",
+                [revision],
+            )
+            .map_err(persistence)?;
+        }
+        tx.commit().map_err(persistence)?;
+        Ok(counts)
+    }
+}
+
+fn ingest_one(tx: &Transaction<'_>, r: &IngestRecord, revision: i64) -> Result<(), ContractError> {
+    let existing: Option<(i64, Option<String>)> = tx.prepare_cached(
+        "SELECT a.article_id,a.message_id FROM article_locations l JOIN articles a USING(article_id)
+         WHERE epoch_id=?1 AND article_number=?2"
+    ).and_then(|mut q| q.query_row(params![r.epoch_id.get(),r.article_number], |row| Ok((row.get(0)?,row.get(1)?))).optional()).map_err(persistence)?;
+    let article = match existing {
+        Some((id, message)) if message == r.message_id => id,
+        Some(_) => {
+            return Err(persistence(
+                "article number belongs to another message in this epoch",
+            ));
+        }
+        None => {
+            let known: Option<i64> = tx
+                .prepare_cached("SELECT article_id FROM articles WHERE message_id=?")
+                .and_then(|mut q| q.query_row([&r.message_id], |row| row.get(0)).optional())
+                .map_err(persistence)?;
+            let id = if let Some(id) = known {
+                id
+            } else {
+                tx.prepare_cached("INSERT INTO articles(message_id,raw_subject,raw_sender,post_date_utc,declared_bytes) VALUES(?,?,?,?,?)")
+                    .and_then(|mut q| q.insert(params![r.message_id,r.subject,r.sender,r.post_date_utc,r.declared_bytes])).map_err(persistence)?
+            };
+            tx.prepare_cached("INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc) VALUES(?,?,?,?)")
+                .and_then(|mut q| q.execute(params![id,r.epoch_id.get(),r.article_number,r.observed_at_utc])).map_err(persistence)?;
+            id
+        }
+    };
+
+    let file = r.file_id.get();
+    if file <= 0 {
+        return Err(persistence("invalid file ID"));
+    }
+    // A logical file can have multiple source observations. Its first observation
+    // initializes the file metadata; subsequent parts only establish relationships.
+    let inserted = tx.prepare_cached(
+        "INSERT INTO files(file_id,content_type,display_filename,extension,normalized_subject,normalized_sender,
+                           post_date_utc,known_bytes,completeness,availability,created_revision)
+         VALUES(?,?,?,?,?,?,?,?,'unknown','unknown',?) ON CONFLICT(file_id) DO NOTHING"
+    ).and_then(|mut q| q.execute(params![file,content_type_name(r.content_type),r.filename,
+        r.filename.as_deref().and_then(|name| std::path::Path::new(name).extension()?.to_str()).map(str::to_lowercase),
+        r.subject.to_lowercase(),r.sender.as_deref().map(str::to_lowercase),r.post_date_utc,r.known_bytes,revision])).map_err(persistence)?;
+    if inserted != 0 {
+        tx.prepare_cached("INSERT INTO files_fts(rowid,display_filename,normalized_subject,normalized_sender)
+                           SELECT file_id,display_filename,normalized_subject,normalized_sender FROM files WHERE file_id=?")
+            .and_then(|mut q| q.execute([file])).map_err(persistence)?;
+    }
+    let existing = tx.prepare_cached("SELECT article_id,range_start,range_end FROM file_segments WHERE file_id=? AND variant_id=1 AND part_number=?")
+        .and_then(|mut q| q.query_row(params![file,r.part_number], |row| Ok((row.get::<_, i64>(0)?,row.get::<_, i64>(1)?,row.get::<_, i64>(2)?))).optional()).map_err(persistence)?;
+    match existing {
+        None => {
+            tx.prepare_cached("INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end) VALUES(?,?,?,?,?)")
+                .and_then(|mut q| q.execute(params![file,article,r.part_number,r.range_start,r.range_end])).map_err(persistence)?;
+        }
+        Some(segment) if segment == (article, r.range_start, r.range_end) => {}
+        Some(_) => return Err(persistence("conflicting file segment")),
+    }
+    Ok(())
+}
+
+pub fn generate_synthetic_corpus(seed: u64, count: usize) -> Vec<IngestRecord> {
+    let mut state = seed;
+    (1..=count)
+        .map(|i| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let size = 1 + (state % 4_194_304) as i64;
+            let name = format!("photo-{state:016x}.jpg");
+            IngestRecord {
+                message_id: Some(format!("<{i}.{seed:x}@corpus.invalid>")),
+                subject: format!("{name} (1/1)"),
+                sender: Some(format!("sender-{}@corpus.invalid", state % 97)),
+                post_date_utc: Some(1_700_000_000 + i as i64),
+                declared_bytes: Some(size),
+                epoch_id: EpochId(1),
+                article_number: i as i64,
+                observed_at_utc: 1_700_000_000 + i as i64,
+                file_id: FileId(i as i64),
+                filename: Some(name),
+                content_type: ContentType::Photos,
+                known_bytes: Some(size),
+                part_number: 1,
+                range_start: 0,
+                range_end: size - 1,
+            }
+        })
+        .collect()
+}

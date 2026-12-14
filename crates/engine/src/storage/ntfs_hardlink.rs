@@ -99,10 +99,22 @@ pub fn publish_anchored_to_dir_handle(
     dst_fd: &std::os::fd::OwnedFd,
     dest_filename: &str,
 ) -> Result<FileObjectIdentity, ContractError> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-
     let st_fd = validate_dir_no_reparse(staging_dir, Path::new("."))?;
+    publish_between_handles(&st_fd, staging_name, dst_fd, dest_filename)
+}
+
+#[cfg(unix)]
+pub(super) fn publish_between_handles(
+    st_fd: &impl std::os::fd::AsRawFd,
+    staging_name: &str,
+    dst_fd: &impl std::os::fd::AsRawFd,
+    dest_filename: &str,
+) -> Result<FileObjectIdentity, ContractError> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+
+    super::validate_leaf(staging_name)?;
+    super::validate_leaf(dest_filename)?;
     let st_c = CString::new(staging_name)
         .map_err(|_| ContractError::UnsafePathRedirection("invalid staging filename".into()))?;
     let dst_c = CString::new(dest_filename)
@@ -132,7 +144,7 @@ pub fn publish_anchored_to_dir_handle(
         libc::openat(
             dst_fd.as_raw_fd(),
             dst_c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if dest_fd < 0 {
@@ -318,6 +330,8 @@ mod win_impl {
         dest_filename: &str,
     ) -> Result<FileObjectIdentity, ContractError> {
         let _staging_handle = validate_dir_no_reparse(staging_dir, Path::new("."))?;
+        super::super::validate_leaf(staging_name)?;
+        super::super::validate_leaf(dest_filename)?;
 
         let staging_path = staging_dir.join(staging_name);
         let wide_src: Vec<u16> = staging_path

@@ -1,0 +1,204 @@
+use super::{persist, validate_leaf};
+use schmooze_contracts::ContractError;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::Path;
+#[cfg(windows)]
+use std::{path::PathBuf, sync::Arc};
+
+/// Unix uses fd-relative operations. Windows keeps each path component open
+/// without delete sharing while using its pathname to open a child.
+pub(super) struct Directory {
+    pub file: File,
+    #[cfg(windows)]
+    pub path: PathBuf,
+    #[cfg(windows)]
+    _parent: Option<Arc<Directory>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OpenMode {
+    Read,
+    New,
+    Lock,
+}
+
+impl Directory {
+    pub fn open(path: &Path) -> Result<Self, ContractError> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(0x02000000 | 0x00200000)
+                .open(path)
+                .map_err(unsafe_path)?;
+            check_type(&file, true)?;
+            Ok(Self {
+                file,
+                path: path.to_owned(),
+                _parent: None,
+            })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(path)
+                .map_err(unsafe_path)?;
+            Ok(Self { file })
+        }
+    }
+
+    pub fn child(
+        self: &std::sync::Arc<Self>,
+        name: &str,
+        create: bool,
+    ) -> Result<std::sync::Arc<Self>, ContractError> {
+        validate_leaf(name)?;
+        #[cfg(windows)]
+        {
+            let path = self.path.join(name);
+            if create {
+                allow_existing(super::windows_acl::create(&path))?;
+            }
+            let mut child = Self::open(&path)?;
+            child._parent = Some(self.clone());
+            Ok(Arc::new(child))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let name = std::ffi::CString::new(name).map_err(unsafe_path)?;
+            if create {
+                let rc = unsafe { libc::mkdirat(self.file.as_raw_fd(), name.as_ptr(), 0o700) };
+                if rc != 0 {
+                    allow_existing(Err(io::Error::last_os_error()))?;
+                } else {
+                    self.sync()?;
+                }
+            }
+            let fd = unsafe {
+                libc::openat(
+                    self.file.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(unsafe_path(io::Error::last_os_error()));
+            }
+            Ok(std::sync::Arc::new(Self {
+                file: unsafe { File::from_raw_fd(fd) },
+            }))
+        }
+    }
+
+    pub fn leaf(&self, name: &str, mode: OpenMode) -> Result<Option<File>, ContractError> {
+        validate_leaf(name)?;
+        #[cfg(windows)]
+        let result = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut opts = OpenOptions::new();
+            opts.read(true)
+                .share_mode(3)
+                .custom_flags(0x00200000 | 0x02000000);
+            match mode {
+                OpenMode::Read => {}
+                OpenMode::New => {
+                    opts.write(true).create_new(true);
+                }
+                OpenMode::Lock => {
+                    opts.write(true).create(true);
+                }
+            }
+            opts.open(self.path.join(name))
+        };
+        #[cfg(unix)]
+        let result = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let name = std::ffi::CString::new(name).map_err(unsafe_path)?;
+            let flags = match mode {
+                OpenMode::Read => libc::O_RDONLY,
+                OpenMode::New => libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                OpenMode::Lock => libc::O_RDWR | libc::O_CREAT,
+            };
+            let fd = unsafe {
+                libc::openat(
+                    self.file.as_raw_fd(),
+                    name.as_ptr(),
+                    flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(unsafe { File::from_raw_fd(fd) })
+            }
+        };
+        match result {
+            Ok(file) => {
+                check_type(&file, false)?;
+                Ok(Some(file))
+            }
+            Err(err) if matches!(mode, OpenMode::Read) && err.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            #[cfg(unix)]
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(unsafe_path(err)),
+            Err(err) => Err(persist(err)),
+        }
+    }
+
+    pub fn remove(&self, name: &str) -> Result<(), ContractError> {
+        validate_leaf(name)?;
+        #[cfg(windows)]
+        std::fs::remove_file(self.path.join(name)).map_err(persist)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let name = std::ffi::CString::new(name).map_err(unsafe_path)?;
+            if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(persist(io::Error::last_os_error()));
+            }
+        }
+        self.sync()
+    }
+
+    pub fn sync(&self) -> Result<(), ContractError> {
+        #[cfg(unix)]
+        self.file.sync_all().map_err(persist)?;
+        Ok(())
+    }
+}
+
+pub(super) fn allow_existing(result: io::Result<()>) -> Result<(), ContractError> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        other => other.map_err(|e| ContractError::PrivateRootInvalid(e.to_string())),
+    }
+}
+
+fn unsafe_path(err: impl std::fmt::Display) -> ContractError {
+    ContractError::UnsafePathRedirection(err.to_string())
+}
+
+fn check_type(file: &File, directory: bool) -> Result<(), ContractError> {
+    let meta = file.metadata().map_err(persist)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(unsafe_path("reparse point"));
+        }
+    }
+    if (directory && meta.is_dir()) || (!directory && meta.is_file()) {
+        Ok(())
+    } else {
+        Err(unsafe_path("unexpected file type"))
+    }
+}
