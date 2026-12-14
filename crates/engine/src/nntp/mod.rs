@@ -4,12 +4,14 @@
 mod tests;
 mod wire;
 use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
+use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use schmooze_contracts::{EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
@@ -66,7 +68,22 @@ impl Error {
     }
 }
 
-/// Supply the application's trusted CA store, including any explicitly configured private CA.
+pub fn default_root_cert_store(extra_pem_path: Option<&Path>) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = extra_pem_path {
+        let initial = roots.len();
+        for cert in CertificateDer::pem_file_iter(path).map_err(|_| Error::Configuration)? {
+            roots
+                .add(cert.map_err(|_| Error::Configuration)?)
+                .map_err(|_| Error::Configuration)?;
+        }
+        if roots.len() == initial {
+            return Err(Error::Configuration);
+        }
+    }
+    Ok(roots)
+}
+
 pub struct Endpoint {
     pub id: ProviderEndpointId,
     pub host: String,
@@ -85,6 +102,7 @@ struct Session {
 
 struct PoolInner {
     endpoint: Endpoint,
+    starttls: bool,
     connector: TlsConnector,
     name: ServerName<'static>,
     permits: Arc<Semaphore>,
@@ -96,6 +114,14 @@ pub struct Pool(Arc<PoolInner>);
 
 impl Pool {
     pub fn new(endpoint: Endpoint, max_connections: NonZeroUsize) -> Result<Self> {
+        Self::new_with_tls_mode(endpoint, max_connections, false)
+    }
+
+    pub fn new_with_tls_mode(
+        endpoint: Endpoint,
+        max_connections: NonZeroUsize,
+        starttls: bool,
+    ) -> Result<Self> {
         if max_connections.get() > Semaphore::MAX_PERMITS || endpoint.id.get() <= 0 {
             return Err(Error::Configuration);
         }
@@ -110,6 +136,7 @@ impl Pool {
         .with_no_client_auth();
         Ok(Self(Arc::new(PoolInner {
             endpoint,
+            starttls,
             connector: TlsConnector::from(Arc::new(config)),
             name,
             permits: Arc::new(Semaphore::new(max_connections.get())),
@@ -131,20 +158,32 @@ impl Pool {
             Some(session) => session,
             None => {
                 let endpoint = &self.0.endpoint;
-                let tcp = timeout(
+                let mut tcp = timeout(
                     IO_TIMEOUT,
                     TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
                 )
                 .await
                 .map_err(|_| Error::Interrupted)??;
+                if self.0.starttls {
+                    timeout(IO_TIMEOUT, negotiate_starttls(&mut tcp))
+                        .await
+                        .map_err(|_| Error::Tls)?
+                        .map_err(|_| Error::Tls)?;
+                }
                 let tls = timeout(
                     IO_TIMEOUT,
                     self.0.connector.connect(self.0.name.clone(), tcp),
                 )
                 .await
-                .map_err(|_| Error::Interrupted)?
+                .map_err(|_| {
+                    if self.0.starttls {
+                        Error::Tls
+                    } else {
+                        Error::Interrupted
+                    }
+                })?
                 .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::InvalidData {
+                    if self.0.starttls || e.kind() == std::io::ErrorKind::InvalidData {
                         Error::Tls
                     } else {
                         Error::Interrupted
@@ -169,6 +208,42 @@ impl Pool {
         }
         Ok(client)
     }
+}
+
+// Only consume the status line. No plaintext buffer crosses the TLS boundary.
+async fn plaintext_status(stream: &mut TcpStream) -> Result<u16> {
+    let mut line = Vec::new();
+    while line.len() < 512 {
+        let byte = stream.read_u8().await?;
+        line.push(byte);
+        if byte == b'\n' {
+            let status = line.strip_suffix(b"\r\n").ok_or(Error::Protocol)?;
+            if status.iter().any(u8::is_ascii_control) {
+                return Err(Error::Protocol);
+            }
+            return status_code(status);
+        }
+    }
+    Err(Error::Limit)
+}
+
+async fn negotiate_starttls(stream: &mut TcpStream) -> Result<()> {
+    if !matches!(plaintext_status(stream).await?, 200 | 201) {
+        return Err(Error::Tls);
+    }
+    stream.write_all(b"STARTTLS\r\n").await?;
+    if plaintext_status(stream).await? != 382 {
+        return Err(Error::Tls);
+    }
+    Ok(())
+}
+
+fn status_code(line: &[u8]) -> Result<u16> {
+    let code = line.get(..3).and_then(decimal).ok_or(Error::Protocol)?;
+    if !(100..600).contains(&code) || line.get(3).is_some_and(|&b| b != b' ') {
+        return Err(Error::Protocol);
+    }
+    Ok(code as u16)
 }
 
 pub struct Client {
@@ -205,14 +280,7 @@ impl Client {
 
     async fn status(&mut self) -> Result<(u16, Vec<u8>)> {
         let line = self.session().wire.line().await?;
-        let code = line
-            .get(..3)
-            .and_then(decimal)
-            .and_then(|v| u16::try_from(v).ok())
-            .ok_or(Error::Protocol)?;
-        if !(100..600).contains(&code) || line.get(3).is_some_and(|&b| b != b' ') {
-            return Err(Error::Protocol);
-        }
+        let code = status_code(&line)?;
         Ok((code, line.get(4..).unwrap_or_default().to_vec()))
     }
 
@@ -235,9 +303,11 @@ impl Client {
     }
 
     async fn initialize(&mut self) -> Result<()> {
-        let (greeting, _) = self.status().await?;
-        if !matches!(greeting, 200 | 201) {
-            return Err(Error::Status(greeting));
+        if !self.pool.0.starttls {
+            let (greeting, _) = self.status().await?;
+            if !matches!(greeting, 200 | 201) {
+                return Err(Error::Status(greeting));
+            }
         }
         self.ready = true;
         let credentials = self.pool.0.endpoint.credentials.clone();

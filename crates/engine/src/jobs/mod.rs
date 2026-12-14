@@ -2,6 +2,7 @@
 
 pub mod coordinator;
 pub mod crawl;
+pub use crawl::{parse_binary_subject, parse_rfc5322_date_utc as parse_rfc5322_date};
 #[cfg(test)]
 mod tests;
 

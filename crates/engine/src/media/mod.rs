@@ -205,6 +205,10 @@ impl MediaCoordinator {
         self.sources.lock().unwrap().decoder = Some(decoder);
     }
 
+    pub fn replace_pools(&self, pools: Vec<Arc<Pool>>) {
+        self.sources.lock().unwrap().pools = pools;
+    }
+
     pub fn has_pools(&self) -> bool {
         !self.sources.lock().unwrap().pools.is_empty()
     }

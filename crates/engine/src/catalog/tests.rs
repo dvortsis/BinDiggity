@@ -54,6 +54,103 @@ fn pragma_i64(catalog: &SqliteCatalog, name: &str) -> i64 {
 }
 
 #[test]
+fn provider_updates_and_deletes_preserve_numbering_history() {
+    let fx = Fixture::new("provider_crud");
+    let cat = &fx.catalog;
+    let mut input = ProviderEndpointInput {
+        name: " secondary ".into(),
+        host: "news.example".into(),
+        port: 119,
+        tls_mode: "starttls".into(),
+        role: "fill".into(),
+        max_connections: 2,
+    };
+    let row = cat.upsert_provider_endpoint(None, &input).unwrap();
+    assert_eq!(row.name, "secondary");
+    let id = row.endpoint_id;
+    input.max_connections = 0;
+    assert_eq!(
+        cat.upsert_provider_endpoint(Some(id), &input)
+            .unwrap()
+            .max_connections,
+        0
+    );
+    assert_eq!(
+        count(
+            cat,
+            "SELECT config_generation FROM provider_endpoints WHERE name='secondary'"
+        ),
+        2
+    );
+    assert_eq!(
+        cat.delete_provider_endpoint(id).unwrap(),
+        ProviderDeleteOutcome::Deleted
+    );
+    assert_eq!(
+        cat.delete_provider_endpoint(id).unwrap(),
+        ProviderDeleteOutcome::NotFound
+    );
+    assert!(matches!(
+        cat.upsert_provider_endpoint(Some(id), &input),
+        Err(ContractError::InvalidQuery(_))
+    ));
+    assert!(matches!(
+        cat.ensure_followed_newsgroup(id, "alt.valid", true),
+        Err(ContractError::InvalidQuery(_))
+    ));
+    let id = cat.list_provider_endpoints().unwrap()[0].endpoint_id;
+    let (group, first) = cat
+        .ensure_followed_newsgroup(id, " alt.new+1 ", true)
+        .unwrap();
+    assert_eq!(
+        cat.ensure_followed_newsgroup(id, "alt.new+1", false)
+            .unwrap(),
+        (group, first)
+    );
+    assert!(
+        !cat.list_newsgroups()
+            .unwrap()
+            .iter()
+            .find(|g| g.group_id == group)
+            .unwrap()
+            .followed
+    );
+    cat.lock()
+        .unwrap()
+        .conn
+        .execute(
+            "UPDATE numbering_epochs SET status='obsolete' WHERE epoch_id=?1",
+            [first.get()],
+        )
+        .unwrap();
+    let (_, second) = cat
+        .ensure_followed_newsgroup(id, "alt.new+1", true)
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        cat.delete_provider_endpoint(id).unwrap(),
+        ProviderDeleteOutcome::DisabledInUse
+    );
+    let disabled = &cat.list_provider_endpoints().unwrap()[0];
+    assert_eq!(disabled.role, "disabled");
+    assert_eq!(disabled.max_connections, 0);
+    for invalid in ["", ".alt", "alt.", "a/b", "a b", "非", &"a".repeat(256)] {
+        assert!(matches!(
+            cat.ensure_followed_newsgroup(id, invalid, true),
+            Err(ContractError::InvalidQuery(_))
+        ));
+    }
+    for host in ["", "a/b", "127.0.0.1:119", "a b", "a\0b", &"a".repeat(254)] {
+        input.host = host.into();
+        assert!(matches!(
+            cat.upsert_provider_endpoint(None, &input),
+            Err(ContractError::InvalidQuery(_))
+        ));
+    }
+    fx.cleanup();
+}
+
+#[test]
 fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     let fx = Fixture::new("pragmas");
     {

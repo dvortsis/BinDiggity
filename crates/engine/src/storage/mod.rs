@@ -1,3 +1,4 @@
+pub mod credentials;
 mod directory;
 mod intents;
 pub mod lifecycle;
@@ -9,6 +10,10 @@ mod tests;
 #[cfg(windows)]
 mod windows_acl;
 
+pub use credentials::{
+    LoadedCredentials, ProviderCredentials, ProviderPoolBuildResult, build_provider_pools,
+    load_credentials, remove_endpoint_credentials, set_endpoint_credentials,
+};
 pub use ntfs_hardlink::{
     FileObjectIdentity, publish_anchored_to_dir_handle, publish_no_clobber_hardlink,
     query_file_object_identity, validate_dir_no_reparse,

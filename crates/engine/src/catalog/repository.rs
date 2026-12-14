@@ -36,6 +36,23 @@ pub struct CheckpointMetrics {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderEndpointInput {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub tls_mode: String,
+    pub role: String,
+    pub max_connections: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderDeleteOutcome {
+    Deleted,
+    DisabledInUse,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderEndpointRow {
     pub endpoint_id: ProviderEndpointId,
     pub name: String,
@@ -455,6 +472,177 @@ impl SqliteCatalog {
                 |r| r.get(0),
             )
             .map_err(persistence)
+    }
+
+    pub fn upsert_provider_endpoint(
+        &self,
+        endpoint_id: Option<ProviderEndpointId>,
+        input: &ProviderEndpointInput,
+    ) -> Result<ProviderEndpointRow, ContractError> {
+        let name = input.name.trim();
+        let host = input.host.trim();
+        if name.is_empty()
+            || name.chars().count() > 128
+            || host.is_empty()
+            || host.len() > 253
+            || host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || "/\\?#@".contains(c))
+            || (host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err())
+            || input.port == 0
+            || input.max_connections > 64
+            || !matches!(input.tls_mode.as_str(), "implicit_tls" | "starttls")
+            || !matches!(input.role.as_str(), "primary" | "fill" | "disabled")
+        {
+            return Err(ContractError::InvalidQuery(
+                "invalid provider endpoint".into(),
+            ));
+        }
+        let handle = self.lock()?;
+        let endpoint_id = if let Some(id) = endpoint_id {
+            let changed = handle
+                .conn
+                .execute(
+                    "UPDATE provider_endpoints SET name=?1,host=?2,port=?3,tls_mode=?4,role=?5,
+                 max_connections=?6,config_generation=config_generation+1 WHERE endpoint_id=?7",
+                    params![
+                        name,
+                        host,
+                        input.port,
+                        input.tls_mode,
+                        input.role,
+                        input.max_connections,
+                        id.get()
+                    ],
+                )
+                .map_err(persistence)?;
+            if changed == 0 {
+                return Err(ContractError::InvalidQuery(
+                    "provider endpoint not found".into(),
+                ));
+            }
+            id
+        } else {
+            handle.conn.execute(
+                "INSERT INTO provider_endpoints(name,host,port,tls_mode,role,max_connections,config_generation)
+                 VALUES(?1,?2,?3,?4,?5,?6,1)",
+                params![name, host, input.port, input.tls_mode, input.role, input.max_connections]
+            ).map_err(persistence)?;
+            ProviderEndpointId::new(handle.conn.last_insert_rowid())
+                .ok_or_else(|| persistence("invalid endpoint_id"))?
+        };
+        Ok(ProviderEndpointRow {
+            endpoint_id,
+            name: name.into(),
+            host: host.into(),
+            port: input.port,
+            tls_mode: input.tls_mode.clone(),
+            role: input.role.clone(),
+            max_connections: input.max_connections,
+        })
+    }
+
+    pub fn delete_provider_endpoint(
+        &self,
+        endpoint_id: ProviderEndpointId,
+    ) -> Result<ProviderDeleteOutcome, ContractError> {
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let ids = [endpoint_id.get()];
+        let in_use: Option<bool> = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM numbering_epochs WHERE endpoint_id=?1)
+             FROM provider_endpoints WHERE endpoint_id=?1",
+                ids,
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)?;
+        let outcome = match in_use {
+            None => ProviderDeleteOutcome::NotFound,
+            Some(false) => {
+                tx.execute("DELETE FROM provider_endpoints WHERE endpoint_id=?1", ids)
+                    .map_err(persistence)?;
+                ProviderDeleteOutcome::Deleted
+            }
+            Some(true) => {
+                tx.execute(
+                    "UPDATE provider_endpoints SET role='disabled',max_connections=0,
+                            config_generation=config_generation+1 WHERE endpoint_id=?1",
+                    ids,
+                )
+                .map_err(persistence)?;
+                ProviderDeleteOutcome::DisabledInUse
+            }
+        };
+        tx.commit().map_err(persistence)?;
+        Ok(outcome)
+    }
+
+    pub fn ensure_followed_newsgroup(
+        &self,
+        endpoint_id: ProviderEndpointId,
+        group_name: &str,
+        followed: bool,
+    ) -> Result<(GroupId, EpochId), ContractError> {
+        let name = group_name.trim();
+        if name.is_empty()
+            || name.len() > 255
+            || name.starts_with('.')
+            || name.ends_with('.')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+        {
+            return Err(ContractError::InvalidQuery("invalid newsgroup name".into()));
+        }
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let id = endpoint_id.get();
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_endpoints WHERE endpoint_id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(persistence)?;
+        if !exists {
+            return Err(ContractError::InvalidQuery(
+                "provider endpoint not found".into(),
+            ));
+        }
+        let group: i64 = tx
+            .query_row(
+                "INSERT INTO newsgroups(group_name,followed) VALUES(?1,?2)
+             ON CONFLICT(group_name) DO UPDATE SET followed=excluded.followed RETURNING group_id",
+                params![name, followed],
+                |r| r.get(0),
+            )
+            .map_err(persistence)?;
+        let active = tx.query_row(
+            "SELECT epoch_id FROM numbering_epochs WHERE endpoint_id=?1 AND group_id=?2 AND status='active'
+             ORDER BY epoch_seq DESC LIMIT 1", [id, group], |r| r.get(0)
+        ).optional().map_err(persistence)?;
+        let epoch = match active {
+            Some(epoch) => epoch,
+            None => tx.query_row(
+                "INSERT INTO numbering_epochs(endpoint_id,group_id,epoch_seq,status,created_at_utc)
+                 SELECT ?1,?2,COALESCE(MAX(epoch_seq),0)+1,'active',unixepoch()
+                 FROM numbering_epochs WHERE endpoint_id=?1 AND group_id=?2 RETURNING epoch_id",
+                [id, group], |r| r.get(0)
+            ).map_err(persistence)?
+        };
+        tx.commit().map_err(persistence)?;
+        Ok((
+            GroupId::new(group).ok_or_else(|| persistence("invalid group_id"))?,
+            EpochId::new(epoch).ok_or_else(|| persistence("invalid epoch_id"))?,
+        ))
     }
 
     pub fn list_provider_endpoints(&self) -> Result<Vec<ProviderEndpointRow>, ContractError> {

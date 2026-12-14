@@ -5,6 +5,115 @@ use schmooze_contracts::ProviderEndpointId;
 use schmooze_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimServer};
 use std::collections::{BTreeMap, HashMap};
 
+#[test]
+fn mozilla_roots_and_custom_pem() {
+    let roots = default_root_cert_store(None).unwrap();
+    assert!(!roots.is_empty());
+    assert_eq!(roots.roots, webpki_roots::TLS_SERVER_ROOTS);
+    let dir = crate::catalog::test_support::unique_temp_dir("ca");
+    let path = dir.join("extra.pem");
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+        .unwrap()
+        .cert;
+    std::fs::write(&path, cert.pem()).unwrap();
+    assert_eq!(
+        default_root_cert_store(Some(&path)).unwrap().len(),
+        roots.len() + 1
+    );
+    for invalid in [
+        "",
+        "not PEM",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert!(matches!(
+            default_root_cert_store(Some(&path)),
+            Err(Error::Configuration)
+        ));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(matches!(
+        default_root_cert_store(Some(&path)),
+        Err(Error::Configuration)
+    ));
+}
+
+#[tokio::test]
+async fn starttls_refusal_closes_before_authentication() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"200 ready\r\n").await.unwrap();
+        let mut command = [0; 10];
+        stream.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command, b"STARTTLS\r\n");
+        stream.write_all(b"580 unavailable\r\n").await.unwrap();
+        assert_eq!(stream.read(&mut command).await.unwrap(), 0);
+    });
+    let pool = Pool::new_with_tls_mode(
+        Endpoint {
+            id: ProviderEndpointId::new(1).unwrap(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            server_name: "localhost".into(),
+            roots: default_root_cert_store(None).unwrap(),
+            credentials: Some(("user".into(), "secret".into())),
+            compress: false,
+        },
+        NonZeroUsize::MIN,
+        true,
+    )
+    .unwrap();
+    assert!(matches!(pool.acquire().await, Err(Error::Tls)));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn starttls_refreshes_capabilities_inside_verified_tls() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), false);
+    endpoint.credentials = None;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        tcp.write_all(b"201 ready\r\n").await.unwrap();
+        let mut command = [0; 10];
+        tcp.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command, b"STARTTLS\r\n");
+        tcp.write_all(b"382 begin TLS\r\n").await.unwrap();
+        let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            .accept(tcp)
+            .await
+            .unwrap();
+        let mut command = [0; 14];
+        tls.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command, b"CAPABILITIES\r\n");
+        tls.write_all(b"101 capabilities\r\nVERSION 2\r\n.\r\n")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+    });
+    let pool = Pool::new_with_tls_mode(endpoint, NonZeroUsize::MIN, true).unwrap();
+    let client = timeout(std::time::Duration::from_secs(5), pool.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(client.capabilities().contains_key("VERSION"));
+    server.await.unwrap();
+}
+
 fn endpoint_from_sim(
     id: i64,
     addr: std::net::SocketAddr,
