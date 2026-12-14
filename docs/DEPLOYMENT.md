@@ -28,8 +28,10 @@ The environment variables below contain **container paths**. Mount the correspon
 | --- | --- |
 | `SCHMOOZE_ADMIN_PASSWORD_HASH_FILE` | Argon2id PHC hash. Compose mounts this at `/run/secrets/schmooze_admin_hash`. |
 | `SCHMOOZE_ADMIN_PASSWORD_FILE` | Alternative admin password file. To use it, replace the hash file setting and mount with this setting and its read-only secret. The application checks the hash file first and trims trailing line endings from either file. |
-| `SCHMOOZE_PROVIDER_CREDENTIALS_FILE` | Optional version 1 JSON provider credentials, with an `entries` object keyed by decimal endpoint ID and an optional `name_entries` object keyed by provider name. Each entry holds `username` and `password` strings. A private-root credential saved for an endpoint overrides its mounted credential. |
+| `SCHMOOZE_PROVIDER_CREDENTIALS_FILE` | Optional version 1 JSON file with an `entries` object keyed by decimal endpoint ID and an optional `name_entries` object keyed by provider name. Each entry requires a `host` string, numeric `port`, `tls_mode` (`implicit_tls` or `starttls`), and nonempty `username` and `password` strings. |
 | `SCHMOOZE_CA_CERT_FILE` | Optional PEM CA certificates to add to the built-in NNTP trust roots, for example when using a private provider CA. TLS certificate and hostname verification still apply. |
+
+Credential lookup checks the private vault by ID, then mounted `entries` by ID, then mounted `name_entries` by name. The first entry found must match the provider's host (case-insensitive), port, and TLS mode. A mismatch leaves the connection unauthenticated. A mounted file with missing pin fields reports `credentials_locked` and supplies no credentials.
 
 To add a provider, open **Providers & Newsgroups** in Settings, enter the endpoint's TLS configuration and credentials, and save. Changes reload the running provider pools. Select **Add & Follow Group**, then **Crawl Now** to queue a header crawl. Restart the service after replacing a mounted secret or CA file to load its new contents.
 

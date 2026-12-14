@@ -132,6 +132,8 @@ impl AppState {
         );
         match &result {
             Ok(built) => {
+                // Both mounted and private credentials are attached and reported only
+                // when their pinned host, port and TLS mode match the catalog row.
                 runtime.credentials_locked = built.credentials_locked;
                 runtime
                     .endpoints_with_credentials
@@ -1081,8 +1083,25 @@ fn save_provider(
             ));
         }
     };
-    let mut runtime = state.providers.write().map_err(|_| provider_lock_error())?;
-    let previous = id.map(|id| existing_provider(state, id)).transpose()?;
+    let clear = payload.clear_credentials.unwrap_or(false);
+    let credentials = match (payload.username.as_deref(), payload.password.as_deref()) {
+        (None, None) => None,
+        _ if clear => None,
+        (Some(user), Some(pass))
+            if !user.is_empty()
+                && !pass.is_empty()
+                && !user.contains(['\r', '\n', '\0'])
+                && !pass.contains(['\r', '\n', '\0']) =>
+        {
+            Some((user, pass))
+        }
+        _ => {
+            return Err(invalid(
+                "both username and password are required to update provider credentials",
+            )
+            .into());
+        }
+    };
     let input = ProviderEndpointInput {
         name: payload.name,
         host: payload.host,
@@ -1094,9 +1113,15 @@ fn save_provider(
     if rustls_pki_types::ServerName::try_from(input.host.trim()).is_err() {
         return Err(invalid("invalid TLS server name").into());
     }
-    let clear = payload.clear_credentials.unwrap_or(false);
-    let change_credentials = clear || payload.username.is_some() || payload.password.is_some();
-    let row = if change_credentials {
+    let mut runtime = state.providers.write().map_err(|_| provider_lock_error())?;
+    let previous = id.map(|id| existing_provider(state, id)).transpose()?;
+    let target_changed = previous.as_ref().is_some_and(|old| {
+        !old.host.eq_ignore_ascii_case(input.host.trim())
+            || old.port != input.port
+            || old.tls_mode != input.tls_mode
+    });
+    let mutate_vault = clear || credentials.is_some() || target_changed;
+    let row = if mutate_vault {
         let root = root(state)?;
         if !matches!(input.role.as_str(), "primary" | "fill" | "disabled") {
             return Err(invalid("invalid provider role").into());
@@ -1111,15 +1136,18 @@ fn save_provider(
             .catalog
             .upsert_provider_endpoint(id, &staged)?
             .endpoint_id;
-        let result = if clear {
-            remove_endpoint_credentials(&root, staged_id)
-        } else {
+        let result = if let Some((user, pass)) = credentials {
             set_endpoint_credentials(
                 &root,
                 staged_id,
-                payload.username.as_deref().unwrap_or(""),
-                payload.password.as_deref().unwrap_or(""),
+                &input.host,
+                input.port,
+                &input.tls_mode,
+                user,
+                pass,
             )
+        } else {
+            remove_endpoint_credentials(&root, staged_id)
         };
         if let Err(err) = result {
             if let Some(old) = previous {

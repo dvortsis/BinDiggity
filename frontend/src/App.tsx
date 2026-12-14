@@ -118,6 +118,13 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
   return <Session client={client} autoLoad={autoLoad} />;
 }
 
+function authErrorText(err: unknown, fallback: string) {
+  if (err instanceof ApiError && err.code === "bootstrap_consumed") {
+    return "This single-use bootstrap nonce has already been used. Restart schmooze-app to generate a new nonce in runtime/bootstrap.nonce.";
+  }
+  return errorText(err, fallback);
+}
+
 function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean }) {
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "unauthenticated">("checking");
   const [authMode, setAuthMode] = useState<"loopback" | "docker" | null>(null);
@@ -160,7 +167,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
       } catch (err) {
         if (!current) return;
         client.setCsrfToken?.(null);
-        setAuthError(errorText(err, "Unable to check the session."));
+        setAuthError(authErrorText(err, "Unable to check the session."));
         setAuthState("unauthenticated");
       }
     });
@@ -176,7 +183,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
       await method.call(client, secret);
       setAuthState("authenticated");
     } catch (err) {
-      setAuthError(errorText(err, "Authentication failed."));
+      setAuthError(authErrorText(err, "Authentication failed."));
     } finally {
       setAuthBusy(false);
     }

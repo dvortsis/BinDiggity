@@ -2,7 +2,7 @@ use super::{
     OpenMode, PrivateRootManager, persist, private_root::verify_private_file, random_uuid,
 };
 use crate::{
-    catalog::SqliteCatalog,
+    catalog::{ProviderEndpointRow, SqliteCatalog},
     nntp::{Endpoint, Pool, default_root_cert_store},
 };
 use schmooze_contracts::{ContractError, ProviderEndpointId};
@@ -20,7 +20,11 @@ use zeroize::Zeroizing;
 const VAULT: &str = "provider_credentials.json";
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderCredentials {
+    pub host: String,
+    pub port: u16,
+    pub tls_mode: String,
     pub username: String,
     pub password: String,
 }
@@ -33,9 +37,25 @@ impl fmt::Debug for ProviderCredentials {
 
 impl ProviderCredentials {
     fn valid(&self) -> bool {
-        !(self.username.is_empty() && self.password.is_empty())
+        let host = self.host.trim();
+        !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+            && rustls_pki_types::ServerName::try_from(host).is_ok()
+            && self.port > 0
+            && matches!(self.tls_mode.as_str(), "implicit_tls" | "starttls")
+            && !self.username.is_empty()
+            && !self.password.is_empty()
             && !self.username.contains(['\r', '\n', '\0'])
             && !self.password.contains(['\r', '\n', '\0'])
+    }
+
+    pub fn matches_endpoint(&self, row: &ProviderEndpointRow) -> bool {
+        self.host.trim().eq_ignore_ascii_case(row.host.trim())
+            && self.port == row.port
+            && self.tls_mode == row.tls_mode
     }
 }
 
@@ -236,10 +256,16 @@ fn update(
 pub fn set_endpoint_credentials(
     root: &PrivateRootManager,
     endpoint_id: ProviderEndpointId,
+    host: &str,
+    port: u16,
+    tls_mode: &str,
     username: &str,
     password: &str,
 ) -> Result<(), ContractError> {
     let credentials = ProviderCredentials {
+        host: host.trim().to_ascii_lowercase(),
+        port,
+        tls_mode: tls_mode.to_owned(),
         username: username.into(),
         password: password.into(),
     };
@@ -281,7 +307,8 @@ pub fn build_provider_pools(
         let credentials = loaded
             .entries
             .get(&row.endpoint_id)
-            .or_else(|| loaded.name_entries.get(&row.name));
+            .or_else(|| loaded.name_entries.get(&row.name))
+            .filter(|cred| cred.matches_endpoint(&row));
         if credentials.is_some() {
             endpoints_with_credentials.insert(row.endpoint_id);
         }
@@ -316,6 +343,7 @@ pub fn build_provider_pools(
 mod tests {
     use super::*;
     use crate::catalog::{ProviderEndpointInput, test_support::unique_temp_dir};
+    use serde_json::json;
     use std::{fs, path::PathBuf};
 
     struct Fixture(PathBuf);
@@ -340,19 +368,35 @@ mod tests {
         let id = ProviderEndpointId::new(1).unwrap();
         for (user, pass) in [
             ("", ""),
+            ("user", ""),
+            ("", "pass"),
             ("bad\ruser", "x"),
             ("x", "bad\npass"),
             ("\0", "x"),
         ] {
             assert!(matches!(
-                set_endpoint_credentials(&root, id, user, pass),
+                set_endpoint_credentials(&root, id, "localhost", 563, "implicit_tls", user, pass),
                 Err(ContractError::InvalidQuery(_))
             ));
         }
-        set_endpoint_credentials(&root, id, "private-user", "private-pass").unwrap();
+        set_endpoint_credentials(
+            &root,
+            id,
+            " PRIVATE-host ",
+            563,
+            "implicit_tls",
+            "private-user",
+            "private-pass",
+        )
+        .unwrap();
         let loaded = load_credentials(&root, None).unwrap();
         assert!(!loaded.credentials_locked);
         let entry = &loaded.entries[&id];
+        assert_eq!(
+            (&*entry.host, entry.port, &*entry.tls_mode),
+            ("private-host", 563, "implicit_tls")
+        );
+        assert_eq!(format!("{entry:?}"), "ProviderCredentials([REDACTED])");
         assert_eq!(
             (entry.username.as_str(), entry.password.as_str()),
             ("private-user", "private-pass")
@@ -387,10 +431,20 @@ mod tests {
         let fixture = Fixture::new();
         let root = fixture.root("private");
         let secret = fixture.0.join("external.json");
-        let data = br#"{"version":1,"entries":{"1":{"username":"external","password":"secret"},"2":{"username":"second","password":"secret"}},"name_entries":{"news":{"username":"named","password":"secret"}}}"#;
-        fs::write(&secret, data).unwrap();
+        let entry = |user| json!({"host":"localhost","port":563,"tls_mode":"implicit_tls","username":user,"password":"secret"});
+        let data = json!({"version":1,"entries":{"1":entry("external"),"2":entry("second")},"name_entries":{"news":entry("named")}}).to_string();
+        fs::write(&secret, &data).unwrap();
         let id = ProviderEndpointId::new(1).unwrap();
-        set_endpoint_credentials(&root, id, "local", "override").unwrap();
+        set_endpoint_credentials(
+            &root,
+            id,
+            "localhost",
+            563,
+            "implicit_tls",
+            "local",
+            "override",
+        )
+        .unwrap();
         let loaded = load_credentials(&root, Some(&secret)).unwrap();
         assert_eq!(loaded.entries.len(), 2);
         assert_eq!(loaded.entries[&id].username, "local");
@@ -403,7 +457,7 @@ mod tests {
             load_credentials(&root, Some(&secret)).unwrap().entries[&id].username,
             "external"
         );
-        assert_eq!(fs::read(&secret).unwrap(), data);
+        assert_eq!(fs::read_to_string(&secret).unwrap(), data);
         fs::write(&secret, b"corrupt").unwrap();
         assert!(
             load_credentials(&root, Some(&secret))
@@ -417,12 +471,15 @@ mod tests {
         let fixture = Fixture::new();
         let root = fixture.root("private");
         let id = ProviderEndpointId::new(1).unwrap();
-        set_endpoint_credentials(&root, id, "u", "p").unwrap();
+        set_endpoint_credentials(&root, id, "localhost", 563, "implicit_tls", "u", "p").unwrap();
         let path = root.path().join("runtime").join(VAULT);
         fs::write(&path, b"corrupt").unwrap();
         let loaded = load_credentials(&root, None).unwrap();
         assert!(loaded.credentials_locked && loaded.entries.is_empty());
-        assert!(set_endpoint_credentials(&root, id, "new", "p").is_err());
+        assert!(
+            set_endpoint_credentials(&root, id, "localhost", 563, "implicit_tls", "new", "p")
+                .is_err()
+        );
         assert!(remove_endpoint_credentials(&root, id).is_err());
         assert_eq!(fs::read(path).unwrap(), b"corrupt");
     }
@@ -434,13 +491,110 @@ mod tests {
         let first = fixture.root("one");
         let second = fixture.root("two");
         let id = ProviderEndpointId::new(1).unwrap();
-        set_endpoint_credentials(&first, id, "u", "p").unwrap();
+        set_endpoint_credentials(&first, id, "localhost", 563, "implicit_tls", "u", "p").unwrap();
         fs::copy(
             first.path().join("runtime").join(VAULT),
             second.path().join("runtime").join(VAULT),
         )
         .unwrap();
         assert!(load_credentials(&second, None).unwrap().credentials_locked);
+    }
+
+    #[test]
+    fn incomplete_external_pins_lock_the_entire_file() {
+        let fixture = Fixture::new();
+        let root = fixture.root("private");
+        let secret = fixture.0.join("external.json");
+        let valid = json!({"host":"localhost","port":563,"tls_mode":"implicit_tls","username":"u","password":"p"});
+        for field in ["host", "port", "tls_mode"] {
+            let mut partial = valid.clone();
+            partial.as_object_mut().unwrap().remove(field);
+            for file in [
+                json!({"version":1,"entries":{"1":partial},"name_entries":{"news":valid}}),
+                json!({"version":1,"entries":{"1":valid},"name_entries":{"news":partial}}),
+            ] {
+                fs::write(&secret, file.to_string()).unwrap();
+                let loaded = load_credentials(&root, Some(&secret)).unwrap();
+                assert!(loaded.credentials_locked);
+                assert!(loaded.entries.is_empty() && loaded.name_entries.is_empty());
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Source {
+        Vault,
+        MountedId,
+        MountedName,
+    }
+
+    fn check_endpoint_pins(source: Source) {
+        let fixture = Fixture::new();
+        let root = fixture.root("private");
+        let catalog = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        let mut input = ProviderEndpointInput {
+            name: "news".into(),
+            role: "primary".into(),
+            max_connections: 1,
+            host: "localhost".into(),
+            port: 563,
+            tls_mode: "implicit_tls".into(),
+        };
+        let id = catalog
+            .upsert_provider_endpoint(None, &input)
+            .unwrap()
+            .endpoint_id;
+        let secret = fixture.0.join("external.json");
+        let pin = json!({"host":" LOCALHOST ","port":563,"tls_mode":"implicit_tls","username":"u","password":"p"});
+        if let Source::Vault = source {
+            set_endpoint_credentials(&root, id, "localhost", 563, "implicit_tls", "local", "pass")
+                .unwrap();
+        }
+        for (host, port, mode, matches) in [
+            ("localhost", 563, "implicit_tls", true),
+            ("other.test", 563, "implicit_tls", false),
+            ("localhost", 564, "implicit_tls", false),
+            ("localhost", 563, "starttls", false),
+        ] {
+            input.host = host.into();
+            input.port = port;
+            input.tls_mode = mode.into();
+            catalog.upsert_provider_endpoint(Some(id), &input).unwrap();
+            // A lower-priority entry that matches the new target must stay shadowed.
+            let fallback =
+                json!({"host":host,"port":port,"tls_mode":mode,"username":"other","password":"p"});
+            let file = match source {
+                Source::Vault => {
+                    json!({"version":1,"entries":{(id.to_string()):fallback},"name_entries":{"news":fallback}})
+                }
+                Source::MountedId => {
+                    json!({"version":1,"entries":{(id.to_string()):pin},"name_entries":{"news":fallback}})
+                }
+                Source::MountedName => {
+                    json!({"version":1,"entries":{},"name_entries":{"news":pin}})
+                }
+            };
+            fs::write(&secret, file.to_string()).unwrap();
+            let built = build_provider_pools(&catalog, &root, None, Some(&secret)).unwrap();
+            assert!(!built.credentials_locked);
+            assert_eq!(built.pools.len(), 1);
+            assert_eq!(
+                built.endpoints_with_credentials.contains(&id),
+                matches,
+                "{source:?} {host} {port} {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_entries_require_matching_endpoint() {
+        check_endpoint_pins(Source::Vault);
+    }
+
+    #[test]
+    fn mounted_entries_require_matching_endpoint() {
+        check_endpoint_pins(Source::MountedId);
+        check_endpoint_pins(Source::MountedName);
     }
 
     #[test]
@@ -475,7 +629,7 @@ mod tests {
         let secret = fixture.0.join("external.json");
         fs::write(
             &secret,
-            br#"{"version":1,"entries":{},"name_entries":{"two":{"username":"u","password":"p"}}}"#,
+            br#"{"version":1,"entries":{},"name_entries":{"two":{"host":"localhost","port":563,"tls_mode":"starttls","username":"u","password":"p"}}}"#,
         )
         .unwrap();
         let built = build_provider_pools(&catalog, &root, None, Some(&secret)).unwrap();
