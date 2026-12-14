@@ -229,6 +229,18 @@
       "review_session": "b30c42c8-c3f4-471d-9346-cf5142b4c19b",
       "status": "completed",
       "requirements": ["PRD-007", "PRD-008", "PRD-011", "PRD-014", "EFM-029", "EFM-030", "EFM-031", "FIC-024", "FIC-025", "FIC-026", "FIC-027", "FIC-028", "FIC-050", "FIC-051", "SRL-011", "SRL-024", "SRL-025", "SRL-028", "SRL-029", "SRL-032", "SRL-033", "AID-009", "AID-010", "AID-017", "AID-018", "AID-020", "AID-021", "AID-023", "AID-028", "AID-030", "AID-032", "CFW-004", "CFW-007", "CFW-022", "CFW-023", "CFW-024", "CFW-028", "SEC-018", "SEC-019", "SEC-020", "SEC-022", "QA-002"]
+    },
+    {
+      "task_id": "PHASE6-PRODUCTION-QUALIFICATION",
+      "phase": "phase-6",
+      "title": "Production binary (schmooze-app), hardened SPA/Docker/Unraid packaging, target-pinned provider CRUD & TLS/DPAPI vault, AuthGate/ProvidersPanel UI, expanded parser fuzzing, 10k bench, SPDX lockfile audit, W1 Landlock container smoke, and Claude final approval",
+      "owner": "codex-6a/6b/6c/r1-r4+orchestrator",
+      "worker_session": "01a27648-ab1e-7591-ab40-d13198b91407",
+      "commit_sha": "35c87b2",
+      "review_verdict": "APPROVED",
+      "review_session": "205e5d78-e09c-4fc7-b711-13ee473a7dd6",
+      "status": "completed",
+      "requirements": ["PRD-011", "PRD-013", "DEP-013", "SEC-001", "SEC-004", "SEC-006", "SEC-011", "SEC-014", "SEC-015", "SEC-016", "NNT-001", "QA-001", "QA-002", "CFW-025", "CFW-026", "CFW-030"]
     }
   ]
 }

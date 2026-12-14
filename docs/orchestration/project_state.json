@@ -1,7 +1,7 @@
 {
   "project": "schmoozeNET",
-  "current_phase": "phase-5-complete-ready-for-phase-6",
-  "last_verified_commit": "bc13594",
+  "current_phase": "phase-6-complete-production-qualified",
+  "last_verified_commit": "35c87b2",
   "orchestrator_policy": {
     "primary_builder": "codex",
     "independent_reviewer": "claude_readonly",
@@ -136,9 +136,17 @@
     "PHASE5-WORKER-5B",
     "PHASE5-WORKER-5D",
     "PHASE5-WORKER-5C",
-    "PHASE5-COMPLETE-PRODUCT"
+    "PHASE5-COMPLETE-PRODUCT",
+    "PHASE6-TRACK-6A",
+    "PHASE6-TRACK-6B",
+    "PHASE6-TRACK-6C",
+    "PHASE6-REMEDIATION-R1",
+    "PHASE6-REMEDIATION-R2",
+    "PHASE6-REMEDIATION-R3",
+    "PHASE6-REMEDIATION-R4",
+    "PHASE6-PRODUCTION-QUALIFICATION"
   ],
-  "ready_tasks": ["PHASE6-PRODUCTION-QUALIFICATION"],
+  "ready_tasks": [],
   "blocked_tasks": [],
   "codex_review_session_id": "01a271ad-1201-7752-bb81-95e3b59cb570",
   "claude_review_sessions": {
@@ -148,7 +156,50 @@
     "phase2_core_engine": "5f1b56ab-19b9-4d73-8d2e-17fad673af16",
     "phase3_browsing_grouping": "f20fa82c-31d5-4eb6-81dc-46068f041b54",
     "phase4_media_downloads": "66f3bc06-9896-437a-8ac8-c7a403633110",
-    "phase5_complete_product": "b30c42c8-c3f4-471d-9346-cf5142b4c19b"
+    "phase5_complete_product": "b30c42c8-c3f4-471d-9346-cf5142b4c19b",
+    "phase6_review_1": "ab37fd16-2c32-4ac2-9a52-e93cb0ab42d2",
+    "phase6_review_2": "7a5293d1-9efe-4726-b531-ca97ac3a87eb",
+    "phase6_final_approved": "205e5d78-e09c-4fc7-b711-13ee473a7dd6"
   },
-  "updated_at": "2026-12-14T11:03:00Z"
+  "phase6_evidence": {
+    "commits": {
+      "track_6a": "a80b745",
+      "track_6b": "3e440a5",
+      "track_6c": "fa121fb",
+      "unix_inflight_fix": "0c94945",
+      "remediation_r1_providers": "6d43bfa",
+      "remediation_r2_frontend_auth": "8956d73",
+      "remediation_r3_server_docker": "ef1a697",
+      "remediation_r4_cred_pinning": "35c87b2"
+    },
+    "windows_tests": "143 passed, 0 failed, 0 skipped (contracts=3, desktop=6, engine=97, phase6_qualification_suite=7, media-worker=1, nntp-sim=2, oracle=1, phase1=2, phase2=4, phase3=1, phase4=3, phase5=5, phase6_e2e_provider_auth_gate=7, phase6_revocation_and_race_gate=2, phase6_static_ui_gate=2); fmt --check and clippy -D warnings clean",
+    "linux_docker_tests": "141 passed, 0 failed, 0 skipped (engine=95, all integration gates identical; --mount type=tmpfs,destination=/tmp); clippy -D warnings clean",
+    "frontend_build_and_test": "tsc -b && vite build clean (37 modules); Vitest 70 passed across 3 suites (App.test.ts=1, a11y.test.tsx=48, App.test.tsx=21)",
+    "scale_bench_10k": {
+      "db_bytes": 5267456,
+      "ingest_articles": 10000,
+      "ingest_ms": 1301,
+      "policy_scan_ms": 3,
+      "query_p95_ms": 2.5277,
+      "replay_added": 0
+    },
+    "docker_hardened_and_landlock_smoke": "passed (--read-only --cap-drop=ALL --security-opt no-new-privileges:true, UID 10001, secret-file auth, reverse-proxy Host=usenet.example.org, CLI --healthcheck=0, provider CRUD, /app/schmooze-media-worker SANDBOX_READY + 64x48 PNG)",
+    "codex_worker_sessions": {
+      "track_6a": "01a2743a-7656-7bc3-a1d0-1a73bd702a75",
+      "track_6b": "01a27525-7f93-7861-a2e3-be0c222db81f",
+      "track_6c": "01a27524-f386-7710-997b-cd99338a5503",
+      "unix_inflight_fix": "01a2752b-15d5-7461-a98c-af904f7c1a1b",
+      "remediation_r1": "01a27538-d530-7ff0-8fb5-a838af8b1909",
+      "remediation_r1_audit_fix": "01a27546-ff54-7171-8481-89b9574b2f36",
+      "remediation_r2": "01a27538-fcc4-7462-a13d-dcfeb1513dc8",
+      "remediation_r3_clippy_fix": "01a2763a-58f7-7741-81d2-784ea47f12ae",
+      "remediation_r4": "01a27648-ab1e-7591-ab40-d13198b91407"
+    },
+    "claude_reviews": {
+      "phase6_final": "APPROVED (session 205e5d78-e09c-4fc7-b711-13ee473a7dd6)"
+    },
+    "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
+    "lockfile_audit": "200 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
+  },
+  "updated_at": "2026-12-14T21:00:00Z"
 }
