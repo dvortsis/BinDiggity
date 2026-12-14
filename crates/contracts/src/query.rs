@@ -129,7 +129,7 @@ pub enum FieldPredicate {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(tag = "node", rename_all = "snake_case")]
+#[serde(tag = "node", content = "value", rename_all = "snake_case")]
 pub enum MemberExpr {
     Leaf(FieldPredicate),
     And(Vec<MemberExpr>),
@@ -138,7 +138,7 @@ pub enum MemberExpr {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(tag = "node", rename_all = "snake_case")]
+#[serde(tag = "node", content = "value", rename_all = "snake_case")]
 pub enum SetGateExpr {
     SetTagEq(String),
     AnyMember(MemberExpr),
@@ -172,7 +172,7 @@ pub struct SortKey {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(tag = "scope", rename_all = "snake_case")]
+#[serde(tag = "scope", content = "value", rename_all = "snake_case")]
 pub enum QueryScope {
     FollowedGroups,
     Group(GroupId),
@@ -244,5 +244,60 @@ mod tests {
         assert_eq!(TriBool::False.and(TriBool::Unknown), TriBool::False);
         assert_eq!(TriBool::True.or(TriBool::Unknown), TriBool::True);
         assert_eq!(TriBool::False.or(TriBool::Unknown), TriBool::Unknown);
+    }
+
+    #[test]
+    fn query_ast_json_round_trip_all_recursive_and_scope_variants() {
+        let member = MemberExpr::And(vec![
+            MemberExpr::Leaf(FieldPredicate::Eq {
+                field: AttributeKey::Sender,
+                value: "alice@example.test".into(),
+            }),
+            MemberExpr::Or(vec![MemberExpr::Not(Box::new(MemberExpr::Leaf(
+                FieldPredicate::Contains {
+                    field: AttributeKey::Filename,
+                    value: "vacation".into(),
+                },
+            )))]),
+        ]);
+        let gate = SetGateExpr::And(vec![
+            SetGateExpr::SetTagEq("holiday".into()),
+            SetGateExpr::AnyMember(member.clone()),
+            SetGateExpr::AllMembersNonEmpty(member.clone()),
+            SetGateExpr::NoneMembers(member.clone()),
+            SetGateExpr::Or(vec![SetGateExpr::Not(Box::new(SetGateExpr::SetTagEq(
+                "spam".into(),
+            )))]),
+        ]);
+        let scopes = [
+            QueryScope::FollowedGroups,
+            QueryScope::Group(GroupId::new(10).unwrap()),
+            QueryScope::VirtualGroups(vec![GroupId::new(10).unwrap(), GroupId::new(20).unwrap()]),
+            QueryScope::Set(SetId(7)),
+        ];
+        for scope in scopes {
+            let ast = QueryAst {
+                semantic_version: CURRENT_SEMANTIC_VERSION,
+                content_type: ContentType::Photos,
+                projection: Projection::Sets,
+                scope,
+                set_gate: Some(gate.clone()),
+                member_selector: Some(member.clone()),
+                hierarchy_keys: vec![AttributeKey::Sender],
+                sort_keys: vec![SortKey {
+                    field: AttributeKey::PostDateUtc,
+                    direction: SortDirection::Desc,
+                    null_ordering: NullOrdering::UnknownLast,
+                }],
+                include_singletons_in_sets: true,
+                hide_known_incomplete: false,
+                evaluated_at_utc_secs: 1_765_627_250,
+                timezone_offset_secs: -25_200,
+                page_size: 25,
+            };
+            let json = serde_json::to_string(&ast).unwrap();
+            let decoded: QueryAst = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, ast);
+        }
     }
 }

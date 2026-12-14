@@ -5,13 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+argon2.workspace = true
 axum.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
 schmooze-contracts = { path = "../contracts" }
 schmooze-engine = { path = "../engine" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+crc32fast.workspace = true
+image.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+schmooze-desktop = { path = "../desktop" }
+schmooze-nntp-sim = { path = "../../tests/nntp-sim" }
+schmooze-oracle = { path = "../../tests/oracle" }
 
 [lints]
 workspace = true

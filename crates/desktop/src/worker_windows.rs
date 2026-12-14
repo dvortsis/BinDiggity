@@ -9,6 +9,8 @@ use std::{
     },
     path::PathBuf,
     ptr::{null, null_mut},
+    thread,
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -57,52 +59,72 @@ impl Drop for Sid {
 }
 static PROFILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn is_transient_profile_race(hr: i32) -> bool {
+    hr == 0x8007_03FA_u32 as i32 || hr == 0x8000_FFFF_u32 as i32
+}
+
 fn profile() -> io::Result<Sid> {
     let _guard = PROFILE_LOCK
         .lock()
         .map_err(|_| io::Error::other("profile lock poisoned"))?;
     let name = wide(OsStr::new("schmoozeNET.MediaWorker"));
-    let mut sid = null_mut();
-    unsafe {
-        let hr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
-        if hr >= 0 && !sid.is_null() {
-            // Ensure profile directory exists; ignore already-exists race.
-            let mut created_sid = null_mut();
-            let chr = CreateAppContainerProfile(
+    for attempt in 0..8 {
+        let mut sid = null_mut();
+        unsafe {
+            let hr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
+            if hr >= 0 && !sid.is_null() {
+                // Ensure profile directory exists; ignore already-exists race.
+                let mut created_sid = null_mut();
+                let chr = CreateAppContainerProfile(
+                    name.as_ptr(),
+                    name.as_ptr(),
+                    name.as_ptr(),
+                    null(),
+                    0,
+                    &mut created_sid,
+                );
+                if !created_sid.is_null() {
+                    FreeSid(created_sid);
+                }
+                if chr >= 0 || chr == 0x8007_00B7_u32 as i32 {
+                    return Ok(Sid(sid));
+                }
+                FreeSid(sid);
+                if is_transient_profile_race(chr) && attempt < 7 {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                return Err(io::Error::from_raw_os_error(chr));
+            }
+            let hr = CreateAppContainerProfile(
                 name.as_ptr(),
                 name.as_ptr(),
                 name.as_ptr(),
                 null(),
                 0,
-                &mut created_sid,
+                &mut sid,
             );
-            if !created_sid.is_null() {
-                FreeSid(created_sid);
-            }
-            if chr >= 0 || chr == 0x800700b7u32 as i32 {
+            if hr == 0x8007_00B7_u32 as i32 {
+                let dhr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
+                if dhr < 0 {
+                    if is_transient_profile_race(dhr) && attempt < 7 {
+                        thread::sleep(Duration::from_millis(15));
+                        continue;
+                    }
+                    return Err(io::Error::from_raw_os_error(dhr));
+                }
                 return Ok(Sid(sid));
-            }
-            FreeSid(sid);
-            return Err(io::Error::from_raw_os_error(chr));
-        }
-        let hr = CreateAppContainerProfile(
-            name.as_ptr(),
-            name.as_ptr(),
-            name.as_ptr(),
-            null(),
-            0,
-            &mut sid,
-        );
-        if hr == 0x800700b7u32 as i32 {
-            let hr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
-            if hr < 0 {
+            } else if hr < 0 {
+                if is_transient_profile_race(hr) && attempt < 7 {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
                 return Err(io::Error::from_raw_os_error(hr));
             }
-        } else if hr < 0 {
-            return Err(io::Error::from_raw_os_error(hr));
+            return Ok(Sid(sid));
         }
     }
-    Ok(Sid(sid))
+    Err(io::Error::other("exhausted AppContainer profile retries"))
 }
 
 fn job() -> io::Result<OwnedHandle> {

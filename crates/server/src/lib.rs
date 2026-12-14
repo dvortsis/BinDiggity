@@ -1,10 +1,20 @@
 //! Axum HTTP + SSE + RFC 9110 Range server & unified same-origin auth (Phase 1 Integrator).
 
+pub mod api;
+pub mod auth;
+pub mod range;
+pub mod sse;
+
+pub use api::{AppState, build_router};
+pub use auth::{AuthError, AuthManager, DeploymentMode, SessionInfo, random_256bit_hex};
+pub use range::MediaRegistry;
+pub use sse::EventBus;
+
 pub fn health_status() -> schmooze_contracts::HealthResponse {
     schmooze_contracts::HealthResponse {
         status: "ok".to_string(),
         sqlite_version_number: schmooze_engine::catalog::containment::MIN_SQLITE_VERSION_NUMBER,
-        sqlite_version_string: "phase0-skeleton".to_string(),
+        sqlite_version_string: "phase1-server".to_string(),
         catalog_revision: 0,
     }
 }

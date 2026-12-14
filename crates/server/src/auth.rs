@@ -1,0 +1,468 @@
+//! Unified same-origin browser authentication, CSRF protection, and stream revocation.
+
+use argon2::{Algorithm, Argon2, PasswordHash, PasswordVerifier};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use schmooze_contracts::FileId;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::{Arc, RwLock};
+use tokio::sync::{Semaphore, watch};
+use uuid::Uuid;
+
+pub const LOOPBACK_COOKIE_NAME: &str = "schmoozenet_session";
+pub const DOCKER_COOKIE_NAME: &str = "__Host-schmoozenet_session";
+const MAX_CONCURRENT_LOGINS: usize = 4;
+
+#[derive(Clone, Debug)]
+pub enum DeploymentMode {
+    WindowsLoopback {
+        expected_host: String,
+        expected_origin: String,
+        bootstrap_nonce: String,
+    },
+    DockerRemote {
+        dedicated_hostname: Option<String>,
+        hostname_is_dedicated: bool,
+        expected_port: Option<u16>,
+        admin_password_hash: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionInfo {
+    pub token: String,
+    pub csrf_token: String,
+}
+
+#[derive(Default)]
+struct AuthInner {
+    bootstrap_nonce_consumed: bool,
+    sessions: HashMap<String, SessionInfo>,
+    blocked_files: HashSet<FileId>,
+}
+
+pub struct AuthManager {
+    mode: DeploymentMode,
+    inner: RwLock<AuthInner>,
+    revocation_tx: watch::Sender<u64>,
+    login_permits: Arc<Semaphore>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl AuthError {
+    fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn unauthorized(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+pub fn random_256bit_hex() -> String {
+    // 3x UUIDv4 supplies 366 OS CSPRNG bits, compressed via BLAKE3 to a full 256-bit secret.
+    let mut hasher = blake3::Hasher::new();
+    for _ in 0..3 {
+        hasher.update(Uuid::new_v4().as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn validate_dedicated_hostname(
+    hostname: Option<&str>,
+    hostname_is_dedicated: bool,
+) -> Result<String, &'static str> {
+    if !hostname_is_dedicated {
+        return Err("dedicated hostname declaration is disabled");
+    }
+    let Some(raw) = hostname.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("dedicated hostname is missing");
+    };
+    if raw.len() > 253
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || raw.contains(['/', '\\', '@', ':', '?', '#'])
+        || raw.starts_with('.')
+        || raw.ends_with('.')
+        || raw.eq_ignore_ascii_case("localhost")
+        || raw.parse::<IpAddr>().is_ok()
+    {
+        return Err("dedicated hostname is invalid or non-dedicated");
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+impl AuthManager {
+    pub fn new(mode: DeploymentMode) -> Arc<Self> {
+        let (revocation_tx, _) = watch::channel(0u64);
+        Arc::new(Self {
+            mode,
+            inner: RwLock::new(AuthInner::default()),
+            revocation_tx,
+            login_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_LOGINS)),
+        })
+    }
+
+    pub fn seed_blocked_files(&self, blocked: impl IntoIterator<Item = FileId>) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.blocked_files.extend(blocked);
+        }
+    }
+
+    pub fn mode(&self) -> &DeploymentMode {
+        &self.mode
+    }
+
+    pub fn cookie_name(&self) -> &'static str {
+        match self.mode {
+            DeploymentMode::WindowsLoopback { .. } => LOOPBACK_COOKIE_NAME,
+            DeploymentMode::DockerRemote { .. } => DOCKER_COOKIE_NAME,
+        }
+    }
+
+    pub fn subscribe_revocation(&self) -> watch::Receiver<u64> {
+        self.revocation_tx.subscribe()
+    }
+
+    fn expected_authority(&self) -> Result<(String, String), AuthError> {
+        match &self.mode {
+            DeploymentMode::WindowsLoopback {
+                expected_host,
+                expected_origin,
+                ..
+            } => Ok((expected_host.clone(), expected_origin.clone())),
+            DeploymentMode::DockerRemote {
+                dedicated_hostname,
+                hostname_is_dedicated,
+                expected_port,
+                ..
+            } => {
+                let host = validate_dedicated_hostname(
+                    dedicated_hostname.as_deref(),
+                    *hostname_is_dedicated,
+                )
+                .map_err(|msg| AuthError::forbidden("dedicated_hostname_required", msg))?;
+                let authority = match expected_port {
+                    Some(port) if *port != 443 => format!("{host}:{port}"),
+                    _ => host,
+                };
+                let origin = format!("https://{authority}");
+                Ok((authority, origin))
+            }
+        }
+    }
+
+    /// Validates `Host` on every request, and `Origin` according to RFC/security boundary rules:
+    /// - Mutating methods (`POST`, `PUT`, `PATCH`, `DELETE`) require an exact `Origin` match.
+    /// - Safe read-only methods (`GET`, `HEAD`) allow absent `Origin` (non-CORS direct reads)
+    ///   while rejecting any foreign `Origin` header if present.
+    pub fn validate_host_and_origin(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Result<(), AuthError> {
+        let (expected_host, expected_origin) = self.expected_authority()?;
+
+        let mut host_values = headers.get_all(header::HOST).iter();
+        let Some(host_hdr) = host_values.next() else {
+            return Err(AuthError::forbidden("missing_host", "Host header required"));
+        };
+        if host_values.next().is_some() {
+            return Err(AuthError::forbidden(
+                "ambiguous_host",
+                "multiple Host headers",
+            ));
+        }
+        let host_str = host_hdr
+            .to_str()
+            .map_err(|_| AuthError::forbidden("invalid_host", "non-ASCII Host header"))?;
+        if !host_str.eq_ignore_ascii_case(&expected_host) {
+            return Err(AuthError::forbidden(
+                "host_mismatch",
+                "Host does not match configured origin",
+            ));
+        }
+
+        let is_safe_read = matches!(*method, Method::GET | Method::HEAD);
+        let mut origin_values = headers.get_all(header::ORIGIN).iter();
+        match (origin_values.next(), origin_values.next()) {
+            (Some(_), Some(_)) => Err(AuthError::forbidden(
+                "ambiguous_origin",
+                "multiple Origin headers",
+            )),
+            (Some(origin_hdr), None) => {
+                let origin_str = origin_hdr
+                    .to_str()
+                    .map_err(|_| AuthError::forbidden("invalid_origin", "non-ASCII Origin"))?;
+                if !origin_str.eq_ignore_ascii_case(&expected_origin) {
+                    return Err(AuthError::forbidden(
+                        "origin_mismatch",
+                        "Origin does not match configured same-origin authority",
+                    ));
+                }
+                Ok(())
+            }
+            (None, _) => {
+                if is_safe_read {
+                    Ok(())
+                } else {
+                    Err(AuthError::forbidden(
+                        "missing_origin",
+                        "Origin header required for state-changing request",
+                    ))
+                }
+            }
+        }
+    }
+
+    pub fn bootstrap_windows(
+        &self,
+        headers: &HeaderMap,
+        nonce: &str,
+    ) -> Result<SessionInfo, AuthError> {
+        self.validate_host_and_origin(&Method::POST, headers)?;
+        let expected_nonce = match &self.mode {
+            DeploymentMode::WindowsLoopback {
+                bootstrap_nonce, ..
+            } => bootstrap_nonce,
+            DeploymentMode::DockerRemote { .. } => {
+                return Err(AuthError::forbidden(
+                    "unsupported_mode",
+                    "loopback bootstrap is only enabled in Windows desktop mode",
+                ));
+            }
+        };
+
+        let mut inner = self
+            .inner
+            .write()
+            .map_err(|_| AuthError::forbidden("auth_lock", "auth state poisoned"))?;
+        if inner.bootstrap_nonce_consumed {
+            return Err(AuthError::unauthorized(
+                "bootstrap_consumed",
+                "one-time bootstrap nonce already consumed",
+            ));
+        }
+        if !ct_eq(nonce.as_bytes(), expected_nonce.as_bytes()) || expected_nonce.is_empty() {
+            return Err(AuthError::unauthorized(
+                "invalid_bootstrap_nonce",
+                "invalid bootstrap nonce",
+            ));
+        }
+        inner.bootstrap_nonce_consumed = true;
+        let session = SessionInfo {
+            token: random_256bit_hex(),
+            csrf_token: random_256bit_hex(),
+        };
+        inner
+            .sessions
+            .insert(session.token.clone(), session.clone());
+        Ok(session)
+    }
+
+    pub async fn login_docker(
+        &self,
+        headers: &HeaderMap,
+        password: &str,
+    ) -> Result<SessionInfo, AuthError> {
+        // Check dedicated hostname FIRST so unconfigured/shared hosts fail closed with 403 and zero Set-Cookie.
+        let hash = match &self.mode {
+            DeploymentMode::DockerRemote {
+                dedicated_hostname,
+                hostname_is_dedicated,
+                admin_password_hash,
+                ..
+            } => {
+                validate_dedicated_hostname(dedicated_hostname.as_deref(), *hostname_is_dedicated)
+                    .map_err(|msg| AuthError::forbidden("dedicated_hostname_required", msg))?;
+                admin_password_hash.clone()
+            }
+            DeploymentMode::WindowsLoopback { .. } => {
+                return Err(AuthError::forbidden(
+                    "unsupported_mode",
+                    "password login disabled in Windows loopback mode",
+                ));
+            }
+        };
+        self.validate_host_and_origin(&Method::POST, headers)?;
+
+        let _permit = self
+            .login_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AuthError {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "login_busy",
+                message: "too many concurrent login attempts".into(),
+            })?;
+
+        let pw = password.to_owned();
+        let valid = tokio::task::spawn_blocking(move || {
+            let Ok(parsed) = PasswordHash::new(&hash) else {
+                return false;
+            };
+            if parsed.algorithm != Algorithm::Argon2id.ident() {
+                return false;
+            }
+            Argon2::default()
+                .verify_password(pw.as_bytes(), &parsed)
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+
+        if !valid {
+            return Err(AuthError::unauthorized(
+                "invalid_credentials",
+                "invalid credentials",
+            ));
+        }
+
+        let session = SessionInfo {
+            token: random_256bit_hex(),
+            csrf_token: random_256bit_hex(),
+        };
+        let mut inner = self
+            .inner
+            .write()
+            .map_err(|_| AuthError::forbidden("auth_lock", "auth state poisoned"))?;
+        inner
+            .sessions
+            .insert(session.token.clone(), session.clone());
+        Ok(session)
+    }
+
+    pub fn authenticate(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Result<SessionInfo, AuthError> {
+        self.validate_host_and_origin(method, headers)?;
+        let token = extract_cookie(headers, self.cookie_name())
+            .ok_or_else(|| AuthError::unauthorized("missing_session", "session cookie required"))?;
+
+        let session = {
+            let inner = self
+                .inner
+                .read()
+                .map_err(|_| AuthError::forbidden("auth_lock", "auth state poisoned"))?;
+            inner.sessions.get(&token).cloned().ok_or_else(|| {
+                AuthError::unauthorized("invalid_session", "session is invalid or revoked")
+            })?
+        };
+
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            let csrf = headers
+                .get("x-csrf-token")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    AuthError::forbidden("missing_csrf", "X-CSRF-Token header required")
+                })?;
+            if !ct_eq(csrf.as_bytes(), session.csrf_token.as_bytes()) {
+                return Err(AuthError::forbidden(
+                    "csrf_mismatch",
+                    "invalid X-CSRF-Token header",
+                ));
+            }
+        }
+        Ok(session)
+    }
+
+    pub fn logout(&self, token: &str) {
+        if let Ok(mut inner) = self.inner.write()
+            && inner.sessions.remove(token).is_some()
+        {
+            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    pub fn block_file(&self, file_id: FileId) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.blocked_files.insert(file_id);
+            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    pub fn is_session_active(&self, token: &str) -> bool {
+        self.inner
+            .read()
+            .map(|inner| inner.sessions.contains_key(token))
+            .unwrap_or(false)
+    }
+
+    pub fn is_file_blocked(&self, file_id: FileId) -> bool {
+        self.inner
+            .read()
+            .map(|inner| inner.blocked_files.contains(&file_id))
+            .unwrap_or(true)
+    }
+
+    pub fn session_set_cookie_header(&self, token: &str) -> String {
+        match self.mode {
+            DeploymentMode::WindowsLoopback { .. } => {
+                format!("{LOOPBACK_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/")
+            }
+            DeploymentMode::DockerRemote { .. } => {
+                format!("{DOCKER_COOKIE_NAME}={token}; Secure; HttpOnly; SameSite=Strict; Path=/")
+            }
+        }
+    }
+
+    pub fn clear_cookie_header(&self) -> &'static str {
+        match self.mode {
+            DeploymentMode::WindowsLoopback { .. } => {
+                "schmoozenet_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"
+            }
+            DeploymentMode::DockerRemote { .. } => {
+                "__Host-schmoozenet_session=; Max-Age=0; Secure; HttpOnly; SameSite=Strict; Path=/"
+            }
+        }
+    }
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut matched: Option<String> = None;
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(raw_str) = raw.to_str() else {
+            return None;
+        };
+        for pair in raw_str.split(';') {
+            let trimmed = pair.trim();
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                let val = v.trim();
+                if val.is_empty() || matched.is_some() {
+                    return None;
+                }
+                matched = Some(val.to_owned());
+            }
+        }
+    }
+    matched
+}

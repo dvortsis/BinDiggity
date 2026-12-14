@@ -1,29 +1,60 @@
 {
   "project": "schmoozeNET",
-  "current_phase": "phase-0-complete-pending-review",
-  "last_verified_commit": "281d71b",
+  "current_phase": "phase-1-complete-ready-for-phase-2",
+  "last_verified_commit": "a9aaec9",
   "requirement_summary": {
     "total": 401,
     "mandatory": 396,
     "conditional": 5,
     "deferred_conditional": 5,
-    "verified": 0,
-    "tested_local": 0,
+    "verified_phase1_smoke": 18,
     "blocked_external_env_checks": 10
   },
   "phase0_evidence": {
     "sqlite_version": "3.55.0 (numeric 3055000 >= 3051003), fts5=true, dbstat=true",
-    "windows_tests": "9 passed, 0 failed (contracts=2, engine=5 [Proof 1 + Proof 2 + junction + TOCTOU dir-swap + 3-case crash recovery], nntp-sim=1, oracle=1)",
-    "linux_docker_tests": "8 passed, 0 failed (contracts=2, engine=4 [Proof 1 + Proof 2 + TOCTOU dir-swap + 3-case crash recovery], nntp-sim=1, oracle=1)",
+    "windows_tests": "9 passed, 0 failed (contracts=2, engine=5, nntp-sim=1, oracle=1)",
+    "linux_docker_tests": "8 passed, 0 failed (contracts=2, engine=4, nntp-sim=1, oracle=1)",
     "docker_hardened_smoke": "passed (--read-only --cap-drop=ALL --security-opt no-new-privileges:true as UID 10001)",
     "frontend_build_and_test": "tsc + vite build passed; Vitest 1 passed",
     "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
     "lockfile_audit": "126 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
   },
+  "phase1_evidence": {
+    "windows_tests": "61 passed, 0 failed (contracts=3, desktop=6, engine=46, media-worker=1, nntp-sim=2, oracle=1, phase1_vertical_gate=2)",
+    "linux_docker_tests": "59 passed, 0 failed (contracts=3, desktop=5, engine=45, media-worker=1, nntp-sim=2, oracle=1, phase1_vertical_gate=2)",
+    "claude_reviews": {
+      "worker_c": "APPROVED",
+      "worker_d": "APPROVED",
+      "worker_b": "APPROVED (session 87c81a67-6de9-4a79-b91e-ed0569748fac)",
+      "worker_a": "APPROVED (session 7fcf2373-a50b-4f1f-be2c-34555e9497bf)",
+      "integrator_server": "APPROVED (session 0c72a4bd-c25c-4357-8ff6-310d0ef2c457)"
+    },
+    "lead_approved_contract_fix": "crates/contracts/src/query.rs: switched MemberExpr, SetGateExpr, QueryScope to adjacent tagging (tag + content = 'value') to fix Serde internal-tag E0275 infinite recursion on Not(Box<Self>) and tuple-variant serialization; covered by query_ast_json_round_trip_all_recursive_and_scope_variants",
+    "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
+    "lockfile_audit": "199 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
+  },
   "active_tasks": [],
-  "completed_tasks": ["TASK-001", "TASK-002", "TASK-003", "TASK-004", "TASK-005", "TASK-006"],
-  "ready_tasks": ["PHASE1-WORKER-A", "PHASE1-WORKER-B", "PHASE1-WORKER-C", "PHASE1-WORKER-D"],
+  "completed_tasks": [
+    "TASK-001",
+    "TASK-002",
+    "TASK-003",
+    "TASK-004",
+    "TASK-005",
+    "TASK-006",
+    "PHASE1-SIM",
+    "PHASE1-WORKER-C",
+    "PHASE1-WORKER-D",
+    "PHASE1-WORKER-B",
+    "PHASE1-WORKER-A",
+    "PHASE1-INTEGRATOR"
+  ],
+  "ready_tasks": ["PHASE2-CORE-ENGINE"],
   "blocked_tasks": [],
   "codex_review_session_id": "01a271ad-1201-7752-bb81-95e3b59cb570",
-  "updated_at": "2026-12-13T23:37:00Z"
+  "claude_review_sessions": {
+    "worker_b": "87c81a67-6de9-4a79-b91e-ed0569748fac",
+    "worker_a": "7fcf2373-a50b-4f1f-be2c-34555e9497bf",
+    "integrator_server": "0c72a4bd-c25c-4357-8ff6-310d0ef2c457"
+  },
+  "updated_at": "2026-12-14T01:55:00Z"
 }

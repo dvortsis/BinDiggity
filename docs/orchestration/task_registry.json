@@ -47,6 +47,67 @@
       "owner": "lead",
       "status": "completed",
       "requirements": ["DAT-019", "DAT-020", "EFM-026", "EFM-027", "SEC-015"]
+    },
+    {
+      "task_id": "PHASE1-SIM",
+      "phase": "phase-1",
+      "title": "Async TLS RFC 3977/4643/8054 SimServer and Phase 1 dependency freeze",
+      "owner": "lead",
+      "commit_sha": "27f3b57",
+      "status": "completed",
+      "requirements": ["NNT-001", "NNT-003", "QA-002"]
+    },
+    {
+      "task_id": "PHASE1-WORKER-C",
+      "phase": "phase-1",
+      "title": "Version-1 QueryAst SQL compiler, oracle parity, and deterministic grouping",
+      "owner": "worker-c",
+      "commit_sha": "0e6ada9",
+      "review_verdict": "APPROVED",
+      "status": "completed",
+      "requirements": ["FIC-001", "FIC-009", "FIC-013", "FIC-032", "FIC-040", "FIC-041", "FIC-053"]
+    },
+    {
+      "task_id": "PHASE1-WORKER-D",
+      "phase": "phase-1",
+      "title": "OS-sandboxed media-worker (AppContainer/JobObject, Landlock/seccomp) and desktop DPAPI/WebView2 guard",
+      "owner": "worker-d",
+      "commit_sha": "948862f",
+      "review_verdict": "APPROVED",
+      "status": "completed",
+      "requirements": ["SEC-006", "SEC-014", "SEC-016", "DEP-006", "DEP-007"]
+    },
+    {
+      "task_id": "PHASE1-WORKER-B",
+      "phase": "phase-1",
+      "title": "SqliteCatalog (>=3.51.3, synchronous=FULL, 10k ingest, SRL-003, checkpoint, dbstat), PrivateRootManager, and FilesystemIntentManager",
+      "owner": "worker-b",
+      "commit_sha": "1a40541",
+      "review_verdict": "APPROVED",
+      "review_session": "87c81a67-6de9-4a79-b91e-ed0569748fac",
+      "status": "completed",
+      "requirements": ["DAT-004", "DAT-019", "DAT-020", "EFM-026", "EFM-027", "SRL-003", "SEC-015"]
+    },
+    {
+      "task_id": "PHASE1-WORKER-A",
+      "phase": "phase-1",
+      "title": "TLS-only NNTP reader (COMPRESS DEFLATE, 64-bit scoped article IDs, RFC 3977 6.1.1.2 empty-group, bounded overview) and yEnc/ExtentMap/uuencode/MIME reconstruction",
+      "owner": "worker-a",
+      "commit_sha": "a9aaec9",
+      "review_verdict": "APPROVED",
+      "review_session": "7fcf2373-a50b-4f1f-be2c-34555e9497bf",
+      "status": "completed",
+      "requirements": ["NNT-001", "NNT-003", "NNT-010", "EFM-001", "SEC-001"]
+    },
+    {
+      "task_id": "PHASE1-INTEGRATOR",
+      "phase": "phase-1",
+      "title": "Unified same-origin server auth/SSE/RFC 9110 Range, Lead-approved QueryAst serde fix, AppContainer race retry, and Phase 1 vertical gate",
+      "owner": "integrator",
+      "review_verdict": "APPROVED",
+      "review_session": "0c72a4bd-c25c-4357-8ff6-310d0ef2c457",
+      "status": "completed",
+      "requirements": ["SEC-001", "SEC-004", "SEC-005", "MED-001", "API-001", "QA-002"]
     }
   ]
 }
