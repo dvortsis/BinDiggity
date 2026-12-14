@@ -381,6 +381,12 @@ fn interrupted_jobs_and_live_identity_recovery() {
     let root = PrivateRootManager::open(&tmp.0.join("root")).unwrap();
     let dir = root.path().join("downloads");
     let inflight = dir.join(".inflight");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&inflight).unwrap();
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(&inflight).unwrap();
     let bytes = b"restart payload";
     {
