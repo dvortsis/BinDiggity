@@ -6,6 +6,7 @@ use crate::retrieval::retrieve_verified_file;
 use crate::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use schmooze_contracts::{ContractError, FileId};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadOutcome {
@@ -23,11 +24,35 @@ pub async fn download_and_publish(
     dest_root: DestinationRoot,
     dest_rel_path: &str,
 ) -> Result<DownloadOutcome, ContractError> {
+    download_and_publish_cancellable(
+        root,
+        catalog,
+        pools,
+        file_id,
+        dest_root,
+        dest_rel_path,
+        None,
+    )
+    .await
+}
+
+pub async fn download_and_publish_cancellable(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+    pools: &[&Pool],
+    file_id: FileId,
+    dest_root: DestinationRoot,
+    dest_rel_path: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<DownloadOutcome, ContractError> {
     if catalog.list_blocked_file_ids()?.contains(&file_id) {
         return Err(ContractError::Unauthorized(format!(
             "file {} is personally blocked",
             file_id.get()
         )));
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ContractError::Persistence("cancelled by user".into()));
     }
     let payload = retrieve_verified_file(catalog, pools, file_id).await?;
     // Re-check right before publishing in case a personal block landed during NNTP retrieval.
@@ -38,6 +63,9 @@ pub async fn download_and_publish(
         )));
     }
     let intents = FilesystemIntentManager::new(root, catalog);
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ContractError::Persistence("cancelled by user".into()));
+    }
     let op_id = intents.publish(
         file_id,
         dest_root,

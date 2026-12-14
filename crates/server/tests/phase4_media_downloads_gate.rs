@@ -2,7 +2,7 @@
 use image::{ImageBuffer, ImageFormat, Rgb};
 use rustls::RootCertStore;
 use rustls_pki_types::CertificateDer;
-use schmooze_contracts::{FileId, ProviderEndpointId};
+use schmooze_contracts::{EpochId, FileId, GroupId, ProviderEndpointId};
 use schmooze_desktop::worker_broker::WorkerBroker;
 use schmooze_engine::{
     catalog::SqliteCatalog,
@@ -177,7 +177,7 @@ impl Client {
     }
 }
 
-fn pool(id: ProviderEndpointId, sim: &SimHandle) -> Arc<Pool> {
+fn pool(id: ProviderEndpointId, sim: &SimHandle, port: u16) -> Arc<Pool> {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from(sim.cert_der.clone()))
@@ -187,7 +187,7 @@ fn pool(id: ProviderEndpointId, sim: &SimHandle) -> Arc<Pool> {
             Endpoint {
                 id,
                 host: "127.0.0.1".into(),
-                port: sim.addr.port(),
+                port,
                 server_name: "localhost".into(),
                 roots,
                 credentials: None,
@@ -220,7 +220,10 @@ struct Fixture {
     preview: FileId,
     download: FileId,
     png: Vec<u8>,
-    _primary: SimHandle,
+    primary: SimHandle,
+    endpoint: ProviderEndpointId,
+    group_id: GroupId,
+    epoch_id: EpochId,
     _fill: SimHandle,
     runner: tokio::task::JoinHandle<()>,
     server: tokio::task::JoinHandle<()>,
@@ -291,7 +294,7 @@ async fn fixture() -> Fixture {
     let (endpoint, group_id, epoch_id) = catalog
         .ensure_provider_group_epoch("primary", "127.0.0.1", primary.addr.port(), group_name)
         .unwrap();
-    let fill_pool = pool(ProviderEndpointId(2), &fill);
+    let fill_pool = pool(ProviderEndpointId(2), &fill, fill.addr.port());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let host = addr.to_string();
@@ -348,7 +351,10 @@ async fn fixture() -> Fixture {
     );
     state.attach_storage_and_pools(
         root.clone(),
-        vec![pool(endpoint, &primary), fill_pool.clone()],
+        vec![
+            pool(endpoint, &primary, primary.addr.port()),
+            fill_pool.clone(),
+        ],
     );
     let runner = state.start_job_runner();
     let crawl = client.post("/api/v1/jobs",json!({"kind":"header_crawl","payload":{"group_name":group_name,"group_id":group_id,"epoch_id":epoch_id,"chunk_size":2}})).await;
@@ -418,7 +424,10 @@ async fn fixture() -> Fixture {
         preview,
         download,
         png,
-        _primary: primary,
+        primary,
+        endpoint,
+        group_id,
+        epoch_id,
         _fill: fill,
         runner,
         server,
@@ -492,10 +501,10 @@ async fn sandboxed_thumbnail_range_and_cache_gate() {
     assert_eq!(populated["thumbnail_entries"], 1);
     assert_eq!(populated["thumbnail_bytes"], thumbnail.body.len());
     assert_eq!(populated["payload_bytes"], png.len());
-    assert_eq!(
-        client.post("/api/v1/cache/purge", json!({})).await.status,
-        200
-    );
+    let purge_resp = client.post("/api/v1/cache/purge", json!({})).await;
+    assert_eq!(purge_resp.status, 200);
+    assert_eq!(purge_resp.json()["stats"]["payload_bytes"], 0);
+    assert_eq!(purge_resp.json()["stats"]["thumbnail_bytes"], 0);
     let empty = client.get(stats).await.json();
     for k in [
         "thumbnail_bytes",
@@ -645,5 +654,74 @@ async fn primary_fill_download_and_events_gate() {
             .await
             .status,
         403
+    );
+}
+
+#[tokio::test]
+async fn cancelled_download_and_crawl_do_not_publish_or_finish() {
+    let f = fixture().await;
+    let hold = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.state.attach_storage_and_pools(
+        f.root.clone(),
+        vec![pool(
+            f.endpoint,
+            &f.primary,
+            hold.local_addr().unwrap().port(),
+        )],
+    );
+    let downloads = "/api/v1/downloads";
+    for (path, request) in [
+        (downloads, json!({"file_id": f.download})),
+        (
+            "/api/v1/jobs",
+            json!({"kind":"header_crawl","payload":{
+                "group_name":"alt.binaries.photos", "group_id": f.group_id, "epoch_id": f.epoch_id
+            }}),
+        ),
+    ] {
+        let response = f.client.post(path, request).await;
+        assert_eq!(response.status, 201);
+        let job = response.json();
+        let id = if path == downloads {
+            &job["jobs"][0]["job_id"]
+        } else {
+            &job["job_id"]
+        };
+        let job_path = format!("/api/v1/jobs/{}", id.as_str().unwrap());
+        let limit = Duration::from_secs(5);
+        let (mut stream, _) = tokio::time::timeout(limit, hold.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        // Withhold the TLS handshake and verify the worker itself closes the socket.
+        assert_eq!(f.client.get(&job_path).await.json()["state"], "running");
+        let cancel = f
+            .client
+            .post(&format!("{job_path}/cancel"), json!({}))
+            .await;
+        assert_eq!(cancel.status, 200);
+        assert_eq!(cancel.json()["changed"], true);
+        tokio::time::timeout(limit, stream.read_to_end(&mut Vec::new()))
+            .await
+            .expect("worker kept the provider connection open after cancellation")
+            .unwrap();
+        let stopped = f.client.get(&job_path).await.json();
+        assert_eq!(stopped["state"], "cancelled");
+        assert_eq!(stopped["progress_done"], 0);
+    }
+    assert!(
+        !f.root
+            .path()
+            .join("downloads/fill.jpg")
+            .try_exists()
+            .unwrap()
+    );
+    let listing = f.client.get(downloads).await.json();
+    assert!(
+        listing["local_copies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["file_id"] != json!(f.download))
     );
 }

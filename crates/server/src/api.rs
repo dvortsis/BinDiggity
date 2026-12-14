@@ -670,7 +670,7 @@ async fn cache_purge_handler(State(state): State<Arc<AppState>>, headers: Header
         return auth_error_response(err);
     }
     state.media_coordinator.purge_all();
-    json_ok(json!(state.media_coordinator.cache_stats()))
+    json_ok(json!({ "stats": state.media_coordinator.cache_stats() }))
 }
 
 async fn downloads_list_handler(
@@ -914,7 +914,7 @@ async fn job_transition(
     let updated = match action {
         "pause" => store.pause(job_id),
         "resume" => store.resume(job_id),
-        "cancel" => store.cancel(job_id),
+        "cancel" => state.jobs_runner.cancel_job(job_id),
         _ => Ok(false),
     };
     let Ok(changed) = updated else {
@@ -936,9 +936,6 @@ async fn job_transition(
         }
     };
     if changed {
-        if action == "cancel" {
-            state.jobs_runner.signal_cancel(job_id);
-        }
         state.events.publish(
             "job_updated",
             json!({ "job_id": job.job_id, "state": job.state }),
