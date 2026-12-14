@@ -1,0 +1,450 @@
+use super::*;
+use proptest::prelude::*;
+use rusqlite::params;
+use schmooze_oracle::{
+    AttrValue, OracleCatalog, OracleFile, OracleSet, OracleSetMatch, evaluate_sets_oracle,
+};
+
+fn ast() -> QueryAst {
+    QueryAst {
+        semantic_version: 1,
+        content_type: ContentType::Photos,
+        projection: Projection::Sets,
+        scope: QueryScope::FollowedGroups,
+        set_gate: None,
+        member_selector: None,
+        hierarchy_keys: vec![],
+        sort_keys: vec![],
+        include_singletons_in_sets: true,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 1_700_000_000,
+        timezone_offset_secs: 0,
+        page_size: 50,
+    }
+}
+
+fn eq(field: AttributeKey, value: &str) -> MemberExpr {
+    MemberExpr::Leaf(FieldPredicate::Eq {
+        field,
+        value: value.into(),
+    })
+}
+
+fn known(value: &str) -> AttrValue {
+    AttrValue::Known(value.into())
+}
+
+fn fixture() -> OracleCatalog {
+    let file = |id, sender, extension, size_bytes, tags, hidden| OracleFile {
+        file_id: FileId(id),
+        content_type: ContentType::Photos,
+        sender: known(sender),
+        extension: known(extension),
+        size_bytes,
+        tags,
+        hidden,
+        blocked: false,
+    };
+    let set = |id, tags, ids: &[i64]| OracleSet {
+        set_id: SetId(id),
+        content_type: ContentType::Photos,
+        tags,
+        member_file_ids: ids.iter().copied().map(FileId).collect(),
+    };
+    OracleCatalog {
+        files: vec![
+            file(1, "A", "JPG", Some(10), Some(vec![]), false),
+            file(2, "B", "PNG", Some(20), Some(vec!["tag1".into()]), false),
+            file(3, "A", "PNG", None, None, true),
+            file(4, "A", "PNG", Some(30), Some(vec![]), false),
+        ],
+        sets: vec![
+            set(1, vec![], &[1, 2, 3]),
+            set(2, vec!["favorite".into()], &[2, 4]),
+            set(3, vec![], &[3]),
+        ],
+    }
+}
+
+fn observation<'a>(
+    val: &'a AttrValue,
+    field: AttributeKey,
+    facts: &mut FileFacts,
+) -> Option<&'a str> {
+    match val {
+        AttrValue::Known(v) => return Some(v),
+        AttrValue::Unknown => (),
+        AttrValue::Conflict => facts.conflicts.push(field),
+        AttrValue::NotApplicable => facts.not_applicable.push(field),
+    }
+    None
+}
+
+fn load(cat: &OracleCatalog) -> (Connection, QueryInputs<'static>) {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    db.execute_batch(include_str!("../../../../migrations/0001_init.sql"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO provider_endpoints VALUES(1,'test','local',119,'starttls','primary',1,1);
+        INSERT INTO newsgroups VALUES(1,'fixture',1);
+        INSERT INTO numbering_epochs VALUES(1,1,1,1,'active',0);",
+    )
+    .unwrap();
+    let mut inputs = QueryInputs::default();
+    for f in &cat.files {
+        let id = f.file_id.get();
+        let facts = inputs.facts.entry(f.file_id).or_default();
+        facts.tags.clone_from(&f.tags);
+        let sender = observation(&f.sender, AttributeKey::Sender, facts);
+        let ext = observation(&f.extension, AttributeKey::Extension, facts);
+        db.execute(
+            "INSERT INTO files(file_id,content_type,normalized_sender,extension,known_bytes,
+            completeness,availability,created_revision) VALUES(?,?,?,?,?,'unknown','unknown',1)",
+            params![id, content_name(f.content_type), sender, ext, f.size_bytes],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO articles(article_id,raw_subject) VALUES(?,'fixture')",
+            [id],
+        )
+        .unwrap();
+        db.execute("INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end) VALUES(?1,?1,1,0,0)",[id]).unwrap();
+        db.execute("INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc) VALUES(?1,1,?1,0)",[id]).unwrap();
+        for (enabled, axis) in [(f.hidden, "hide"), (f.blocked, "block")] {
+            if enabled {
+                db.execute("INSERT INTO policy_rules(axis,target_kind,target_id) VALUES(?,'logical_file',?)",
+                params![axis,id]).unwrap();
+            }
+        }
+    }
+    for s in &cat.sets {
+        db.execute(
+            "INSERT INTO sets(set_id,content_type,set_tag,created_revision) VALUES(?,?,?,1)",
+            params![s.set_id.get(), content_name(s.content_type), s.tags.first()],
+        )
+        .unwrap();
+        for (ordinal, id) in s.member_file_ids.iter().enumerate() {
+            db.execute(
+                "INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(?,?,?,'inferred')",
+                params![s.set_id.get(), id.get(), ordinal as i64],
+            )
+            .unwrap();
+        }
+    }
+    (db, inputs)
+}
+
+fn matches(db: &Connection, ast: &QueryAst, inputs: &QueryInputs<'_>) -> Vec<OracleSetMatch> {
+    let request = compile_with_inputs(ast, inputs).unwrap();
+    execute(db, &request, |row| {
+        let ids = |col: &str| -> rusqlite::Result<Vec<FileId>> {
+            let csv: Option<String> = row.get(col)?;
+            Ok(csv
+                .iter()
+                .flat_map(|s| s.split(','))
+                .map(|s| FileId(s.parse().unwrap()))
+                .collect())
+        };
+        Ok(OracleSetMatch {
+            set_id: SetId(row.get("set_id")?),
+            total_authorized: row.get::<_, u32>("total_authorized_count")? as usize,
+            eligible_ids: ids("eligible_ids")?,
+            matching_ids: ids("matching_ids")?,
+        })
+    })
+    .unwrap()
+}
+
+#[test]
+fn reference_fixture_and_unknown_policy_variants() {
+    use AttributeKey::*;
+    use SetGateExpr::*;
+    let a = eq(Sender, "A");
+    let png = eq(Extension, "PNG");
+    let both = MemberExpr::And(vec![a.clone(), png.clone()]);
+    let none = MemberExpr::Leaf(FieldPredicate::NoneInCollection {
+        field: SetTag,
+        value: "tag1".into(),
+    });
+    let mut cat = fixture();
+    for variant in 0..3 {
+        if variant == 1 {
+            cat.files[2].hidden = false;
+            cat.files[2].sender = AttrValue::Unknown;
+        } else if variant == 2 {
+            cat.files[2].blocked = true;
+        }
+        let (db, inputs) = load(&cat);
+        for (gate, selector) in [
+            (AnyMember(both.clone()), Some(both.clone())),
+            (
+                And(vec![AnyMember(a.clone()), AnyMember(png.clone())]),
+                None,
+            ),
+            (AllMembersNonEmpty(eq(Extension, "JPG")), None),
+            (Not(Box::new(AnyMember(a.clone()))), None),
+            (NoneMembers(a.clone()), Some(none.clone())),
+            (
+                Or(vec![SetTagEq("favorite".into()), AnyMember(a.clone())]),
+                Some(png.clone()),
+            ),
+            (AnyMember(none.clone()), Some(none.clone())),
+            (Not(Box::new(AnyMember(none.clone()))), None),
+            (
+                AllMembersNonEmpty(MemberExpr::And(vec![])),
+                Some(MemberExpr::Not(Box::new(none.clone()))),
+            ),
+        ] {
+            let query = QueryAst {
+                set_gate: Some(gate),
+                member_selector: selector,
+                ..ast()
+            };
+            assert_eq!(
+                matches(&db, &query, &inputs),
+                evaluate_sets_oracle(&cat, &query),
+                "{query:?}"
+            );
+        }
+    }
+}
+
+fn attr(n: u8, first: &str, second: &str) -> AttrValue {
+    match n % 5 {
+        0 => AttrValue::Unknown,
+        1 => AttrValue::Conflict,
+        2 => AttrValue::NotApplicable,
+        3 => known(first),
+        _ => known(second),
+    }
+}
+
+fn catalog_strategy() -> impl Strategy<Value = OracleCatalog> {
+    let file = (
+        0u8..5,
+        0u8..5,
+        0u8..3,
+        proptest::option::of(0i64..100),
+        0u8..4,
+        0u8..4,
+        0u8..3,
+    );
+    (
+        prop::collection::vec(file, 1..10),
+        prop::collection::vec((any::<u16>(), any::<bool>(), 0u8..3, any::<bool>()), 1..7),
+    )
+        .prop_map(|(files, sets)| {
+            let ty = |n| {
+                if n == 0 {
+                    ContentType::Videos
+                } else {
+                    ContentType::Photos
+                }
+            };
+            let files: Vec<_> = files
+                .into_iter()
+                .enumerate()
+                .map(|(i, (s, e, t, size, h, b, k))| OracleFile {
+                    file_id: FileId(i as i64 + 1),
+                    content_type: ty(k),
+                    sender: attr(s, "A", "B"),
+                    extension: attr(e, "JPG", "PNG"),
+                    size_bytes: size,
+                    tags: match t {
+                        0 => None,
+                        1 => Some(vec![]),
+                        _ => Some(vec!["tag1".into()]),
+                    },
+                    hidden: h == 0,
+                    blocked: b == 0,
+                })
+                .collect();
+            let sets = sets
+                .into_iter()
+                .enumerate()
+                .map(|(i, (mask, tag, k, reverse))| {
+                    let mut members: Vec<_> = files
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| mask & (1 << i) != 0)
+                        .map(|(_, f)| f.file_id)
+                        .collect();
+                    if reverse {
+                        members.reverse();
+                    }
+                    OracleSet {
+                        set_id: SetId(i as i64 + 1),
+                        content_type: ty(k),
+                        tags: if tag { vec!["favorite".into()] } else { vec![] },
+                        member_file_ids: members,
+                    }
+                })
+                .collect();
+            OracleCatalog { files, sets }
+        })
+}
+
+fn member_strategy() -> impl Strategy<Value = MemberExpr> {
+    use AttributeKey::*;
+    let leaf = prop_oneof![
+        Just(eq(Sender, "A")),
+        Just(eq(Extension, "PNG")),
+        Just(eq(SetTag, "tag1")),
+        Just(MemberExpr::Leaf(FieldPredicate::IsUnknown {
+            field: Sender
+        })),
+        Just(MemberExpr::Leaf(FieldPredicate::IsUnknown {
+            field: SizeBytes
+        })),
+        Just(MemberExpr::Leaf(FieldPredicate::NoneInCollection {
+            field: SetTag,
+            value: "tag1".into()
+        })),
+        Just(MemberExpr::Leaf(FieldPredicate::NoneInCollection {
+            field: Extension,
+            value: "JPG".into()
+        }))
+    ];
+    leaf.prop_recursive(3, 24, 3, |m| {
+        prop_oneof![
+            m.clone().prop_map(|e| MemberExpr::Not(Box::new(e))),
+            prop::collection::vec(m.clone(), 0..4).prop_map(MemberExpr::And),
+            prop::collection::vec(m, 0..4).prop_map(MemberExpr::Or)
+        ]
+    })
+}
+
+fn query_strategy() -> impl Strategy<Value = QueryAst> {
+    use SetGateExpr::*;
+    let gate = prop_oneof![
+        Just(SetTagEq("favorite".into())),
+        member_strategy().prop_map(AnyMember),
+        member_strategy().prop_map(AllMembersNonEmpty),
+        member_strategy().prop_map(NoneMembers)
+    ]
+    .prop_recursive(2, 16, 3, |g| {
+        prop_oneof![
+            g.clone().prop_map(|v| Not(Box::new(v))),
+            prop::collection::vec(g.clone(), 0..3).prop_map(And),
+            prop::collection::vec(g, 0..3).prop_map(Or)
+        ]
+    });
+    (
+        proptest::option::of(gate),
+        proptest::option::of(member_strategy()),
+        any::<bool>(),
+    )
+        .prop_map(|(set_gate, member_selector, photo)| QueryAst {
+            set_gate,
+            member_selector,
+            content_type: if photo {
+                ContentType::Photos
+            } else {
+                ContentType::Videos
+            },
+            ..ast()
+        })
+}
+
+proptest! {
+    #[test]
+    fn sqlite_agrees_with_oracle(cat in catalog_strategy(), query in query_strategy()) {
+        let (db,inputs) = load(&cat);
+        prop_assert_eq!(matches(&db,&query,&inputs),evaluate_sets_oracle(&cat,&query));
+    }
+}
+
+fn file_ids(db: &Connection, query: &QueryAst, inputs: &QueryInputs<'_>) -> Vec<i64> {
+    execute(db, &compile_with_inputs(query, inputs).unwrap(), |row| {
+        row.get("file_id")
+    })
+    .unwrap()
+}
+
+#[test]
+fn branch_refinement_never_requalifies_all_or_changes_eligibility() {
+    let cat = fixture();
+    let (db, mut inputs) = load(&cat);
+    let branch = eq(AttributeKey::Sender, "A");
+    inputs.branch = Some(&branch);
+    let mut query = QueryAst {
+        set_gate: Some(SetGateExpr::AllMembersNonEmpty(eq(
+            AttributeKey::Extension,
+            "PNG",
+        ))),
+        ..ast()
+    };
+    let rows = matches(&db, &query, &inputs);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].eligible_ids, [FileId(2), FileId(4)]);
+    assert_eq!(rows[0].matching_ids, [FileId(4)]);
+    query.set_gate = Some(SetGateExpr::AllMembersNonEmpty(branch.clone()));
+    assert!(matches(&db, &query, &inputs).is_empty());
+    query.projection = Projection::Files;
+    assert!(file_ids(&db, &query, &inputs).is_empty());
+}
+
+#[test]
+fn deterministic_multikey_null_order_and_stable_id() {
+    let mut cat = fixture();
+    cat.files[2].hidden = false;
+    cat.files[1].size_bytes = Some(10);
+    cat.files[1].extension = known("JPG");
+    cat.files[3].size_bytes = Some(10);
+    let (db, inputs) = load(&cat);
+    let mut query = QueryAst {
+        projection: Projection::Files,
+        sort_keys: vec![
+            SortKey {
+                field: AttributeKey::SizeBytes,
+                direction: SortDirection::Desc,
+                null_ordering: NullOrdering::UnknownLast,
+            },
+            SortKey {
+                field: AttributeKey::Extension,
+                direction: SortDirection::Desc,
+                null_ordering: NullOrdering::UnknownFirst,
+            },
+        ],
+        ..ast()
+    };
+    assert_eq!(file_ids(&db, &query, &inputs), [4, 1, 2, 3]);
+    query.sort_keys[0].null_ordering = NullOrdering::UnknownFirst;
+    assert_eq!(file_ids(&db, &query, &inputs), [3, 4, 1, 2]);
+    query.projection = Projection::Sets;
+    query.sort_keys[0].field = AttributeKey::SetTag;
+    assert_eq!(
+        matches(&db, &query, &inputs)
+            .iter()
+            .map(|m| m.set_id)
+            .collect::<Vec<_>>(),
+        [SetId(3), SetId(1), SetId(2)]
+    );
+}
+
+#[test]
+fn rejects_unknown_versions_and_binds_fts_and_predicate_literals() {
+    let mut query = QueryAst {
+        semantic_version: 2,
+        ..ast()
+    };
+    assert!(matches!(
+        compile_query(&query),
+        Err(ContractError::InvalidQuery(_))
+    ));
+    query.semantic_version = 1;
+    let (db, mut inputs) = load(&fixture());
+    db.execute_batch("INSERT INTO files_fts(files_fts) VALUES('rebuild')")
+        .unwrap();
+    query.projection = Projection::Files;
+    inputs.search_phrase = Some("A");
+    assert_eq!(file_ids(&db, &query, &inputs), [1, 4]);
+    inputs.search_phrase = Some("a\" OR sender:*");
+    assert!(file_ids(&db, &query, &inputs).is_empty());
+    inputs.search_phrase = None;
+    let literal = "A' OR 1=1 --";
+    query.member_selector = Some(eq(AttributeKey::Sender, literal));
+    assert!(!compile_query(&query).unwrap().sql.contains(literal));
+    assert!(file_ids(&db, &query, &inputs).is_empty());
+}
