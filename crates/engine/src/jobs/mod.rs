@@ -1,5 +1,6 @@
 //! Durable crash-resilient job queue backed by `durable_jobs` (`migrations/0002_durable_jobs.sql`).
 
+pub mod coordinator;
 pub mod crawl;
 #[cfg(test)]
 mod tests;

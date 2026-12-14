@@ -58,6 +58,8 @@ impl Drop for Sid {
     }
 }
 static PROFILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes the inheritable-handle window so concurrent spawns never inherit each other's pipes.
+static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn is_transient_profile_race(hr: i32) -> bool {
     hr == 0x8007_03FA_u32 as i32 || hr == 0x8000_FFFF_u32 as i32
@@ -240,6 +242,7 @@ impl Launcher {
             stdout.as_raw_handle(),
             stderr.as_raw_handle(),
         ];
+        let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             for h in handles {
                 check(SetHandleInformation(
@@ -272,6 +275,11 @@ impl Launcher {
                 &startup.StartupInfo,
                 &mut info,
             ))?;
+            // Close the child ends while still serialized so no later spawn can inherit them.
+            drop(stdin);
+            drop(stdout);
+            drop(stderr);
+            drop(spawn_guard);
             let process = Process {
                 job,
                 handle: OwnedHandle::from_raw_handle(info.hProcess),

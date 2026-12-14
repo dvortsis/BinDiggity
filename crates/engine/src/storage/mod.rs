@@ -1,5 +1,6 @@
 mod directory;
 mod intents;
+pub mod lifecycle;
 pub use intents::{DestinationRoot, FilesystemIntentManager, ReconcileCounts};
 pub mod ntfs_hardlink;
 mod private_root;

@@ -1,0 +1,1021 @@
+//! Phase 5 workflow CRUD (saved searches, bookmarks, virtual scopes), provider contribution
+//! statistics, reference-safe pruning (`SRL-024`, `SRL-025`) and routine SQLite maintenance.
+
+use super::SqliteCatalog;
+use super::read::content_type_name;
+use super::repository::{persistence, publication};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use schmooze_contracts::{
+    ContractError, GroupId, ProviderEndpointId, QueryAst, QueryPublicationMeta,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearchRow {
+    pub search_id: i64,
+    pub name: String,
+    pub query_ast_json: String,
+    pub presentation: String,
+    pub created_at_utc: i64,
+    pub updated_at_utc: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkRow {
+    pub bookmark_id: i64,
+    pub target_kind: String,
+    pub target_id: i64,
+    pub label: String,
+    pub note: Option<String>,
+    pub created_at_utc: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualScopeRow {
+    pub scope_id: i64,
+    pub name: String,
+    pub query_ast_json: String,
+    pub last_reviewed_revision: i64,
+    pub new_since_reviewed_count: i64,
+    pub created_at_utc: i64,
+    pub updated_at_utc: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderContributionRow {
+    pub endpoint_id: ProviderEndpointId,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub role: String,
+    pub max_connections: u32,
+    pub epoch_count: i64,
+    pub location_count: i64,
+    pub unscanned_or_partial_ranges: i64,
+    pub unresolved_ranges: i64,
+    pub pruned_ranges: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunePlan {
+    pub eligible_files: usize,
+    pub eligible_articles: usize,
+    pub affected_ranges: usize,
+    pub skipped_protected_files: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneOutcome {
+    pub deleted_files: usize,
+    pub deleted_articles: usize,
+    pub pruned_ranges: usize,
+    pub meta: QueryPublicationMeta,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceOutcome {
+    pub wal_busy: bool,
+    pub wal_frames: i64,
+    pub checkpointed_frames: i64,
+    pub optimized: bool,
+}
+
+const MAX_NAME_CHARS: usize = 200;
+const MAX_NOTE_CHARS: usize = 4000;
+
+pub(crate) fn parse_query_ast(json: &str) -> Result<QueryAst, ContractError> {
+    serde_json::from_str::<QueryAst>(json).map_err(|e| ContractError::InvalidQuery(e.to_string()))
+}
+
+fn validate_text(field: &str, value: &str, max_chars: usize) -> Result<(), ContractError> {
+    if value.trim().is_empty() || value.chars().count() > max_chars {
+        return Err(persistence(format!(
+            "{field} must be non-empty and at most {max_chars} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn saved_search_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedSearchRow> {
+    Ok(SavedSearchRow {
+        search_id: r.get(0)?,
+        name: r.get(1)?,
+        query_ast_json: r.get(2)?,
+        presentation: r.get(3)?,
+        created_at_utc: r.get(4)?,
+        updated_at_utc: r.get(5)?,
+    })
+}
+
+const SAVED_SEARCH_COLUMNS: &str =
+    "search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc";
+
+fn bookmark_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkRow> {
+    Ok(BookmarkRow {
+        bookmark_id: r.get(0)?,
+        target_kind: r.get(1)?,
+        target_id: r.get(2)?,
+        label: r.get(3)?,
+        note: r.get(4)?,
+        created_at_utc: r.get(5)?,
+    })
+}
+
+const BOOKMARK_COLUMNS: &str = "bookmark_id,target_kind,target_id,label,note,created_at_utc";
+
+/// Distinct visible files of the scope's content type created after its last reviewed revision.
+fn scope_new_count(
+    conn: &Connection,
+    ast: &QueryAst,
+    last_reviewed_revision: i64,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT count(DISTINCT f.file_id) FROM files f
+         WHERE f.content_type=?1 AND f.created_revision>?2
+           AND NOT EXISTS (
+               SELECT 1 FROM policy_rules p
+               WHERE p.enabled=1 AND p.axis IN ('hide','block')
+                 AND p.target_kind='logical_file' AND p.target_id=f.file_id
+           )",
+        params![content_type_name(ast.content_type), last_reviewed_revision],
+        |r| r.get(0),
+    )
+}
+
+fn read_scope(conn: &Connection, scope_id: i64) -> Result<Option<VirtualScopeRow>, ContractError> {
+    let row = conn
+        .query_row(
+            "SELECT scope_id,name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc
+             FROM virtual_scopes WHERE scope_id=?1",
+            [scope_id],
+            |r| {
+                Ok(VirtualScopeRow {
+                    scope_id: r.get(0)?,
+                    name: r.get(1)?,
+                    query_ast_json: r.get(2)?,
+                    last_reviewed_revision: r.get(3)?,
+                    new_since_reviewed_count: 0,
+                    created_at_utc: r.get(4)?,
+                    updated_at_utc: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(persistence)?;
+    row.map(|mut row| -> Result<VirtualScopeRow, ContractError> {
+        let ast = parse_query_ast(&row.query_ast_json)?;
+        row.new_since_reviewed_count =
+            scope_new_count(conn, &ast, row.last_reviewed_revision).map_err(persistence)?;
+        Ok(row)
+    })
+    .transpose()
+}
+
+/// Candidate files are restricted by age and group; `prune_eligible` then removes every file that is
+/// still referenced by a local copy, a user-confirmed/locked/bookmarked set, a bookmark, an enabled
+/// `protect` rule, a selection manifest, a filesystem intent, or an active retrieval/download job.
+const PRUNE_SETUP_SQL: &str = "
+    DROP TABLE IF EXISTS temp.prune_candidates;
+    DROP TABLE IF EXISTS temp.prune_eligible;
+    DROP TABLE IF EXISTS temp.prune_articles;
+    DROP TABLE IF EXISTS temp.prune_ranges;
+    CREATE TEMP TABLE prune_candidates(file_id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE prune_eligible(file_id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE prune_articles(article_id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE prune_ranges(range_id INTEGER PRIMARY KEY);";
+
+const PRUNE_CANDIDATES_SQL: &str = "
+    INSERT INTO temp.prune_candidates(file_id)
+    SELECT f.file_id FROM files f
+    WHERE (?1 IS NULL OR (f.post_date_utc IS NOT NULL AND f.post_date_utc < ?1))
+      AND (?2 IS NULL OR EXISTS (
+          SELECT 1 FROM file_segments s
+          JOIN article_locations l ON l.article_id=s.article_id
+          JOIN numbering_epochs e ON e.epoch_id=l.epoch_id
+          WHERE s.file_id=f.file_id AND e.group_id=?2
+      ))";
+
+const PRUNE_ELIGIBLE_SQL: &str = "
+    INSERT INTO temp.prune_eligible(file_id)
+    SELECT c.file_id FROM temp.prune_candidates c
+    WHERE NOT EXISTS (SELECT 1 FROM local_copies lc WHERE lc.file_id=c.file_id)
+      AND NOT EXISTS (
+          SELECT 1 FROM set_members m JOIN sets s ON s.set_id=m.set_id
+          WHERE m.file_id=c.file_id
+            AND (m.origin='user_confirmed' OR s.user_confirmed=1 OR s.membership_locked=1
+                 OR EXISTS (SELECT 1 FROM bookmarks b WHERE b.target_kind='set' AND b.target_id=s.set_id))
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM bookmarks b WHERE b.target_kind='file' AND b.target_id=c.file_id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM policy_rules p
+          WHERE p.enabled=1 AND p.axis='protect' AND (
+              p.target_kind='predicate'
+              OR (p.target_kind='logical_file' AND p.target_id=c.file_id)
+              OR (p.target_kind='membership' AND p.target_id IN
+                  (SELECT membership_id FROM set_members WHERE file_id=c.file_id))
+              OR (p.target_kind='real_set' AND p.target_id IN
+                  (SELECT set_id FROM set_members WHERE file_id=c.file_id))
+              OR (p.target_kind='source_observation' AND p.target_id IN
+                  (SELECT article_id FROM file_segments WHERE file_id=c.file_id))
+          )
+      )
+      AND NOT EXISTS (SELECT 1 FROM selection_manifest_items i WHERE i.file_id=c.file_id)
+      AND NOT EXISTS (SELECT 1 FROM filesystem_operations o WHERE o.file_id=c.file_id)
+      AND NOT EXISTS (
+          SELECT 1 FROM durable_jobs j
+          WHERE j.state IN ('queued','running','paused')
+            AND j.kind IN ('file_retrieve','file_download')
+            AND (j.dedupe_key='dl:' || c.file_id
+                 OR (json_valid(j.payload_json)
+                     AND CAST(json_extract(j.payload_json,'$.file_id') AS TEXT)=CAST(c.file_id AS TEXT)))
+      )";
+
+/// Articles whose every segment belongs to an eligible file; shared articles survive.
+const PRUNE_ARTICLES_SQL: &str = "
+    INSERT INTO temp.prune_articles(article_id)
+    SELECT DISTINCT s.article_id FROM file_segments s
+    WHERE s.file_id IN (SELECT file_id FROM temp.prune_eligible)
+      AND NOT EXISTS (
+          SELECT 1 FROM file_segments o
+          WHERE o.article_id=s.article_id
+            AND o.file_id NOT IN (SELECT file_id FROM temp.prune_eligible)
+      )";
+
+const PRUNE_RANGES_SQL: &str = "
+    INSERT INTO temp.prune_ranges(range_id)
+    SELECT r.range_id FROM crawl_ranges r
+    WHERE r.state<>'pruned' AND EXISTS (
+        SELECT 1 FROM article_locations l
+        WHERE l.article_id IN (SELECT article_id FROM temp.prune_articles)
+          AND l.epoch_id=r.epoch_id
+          AND l.article_number BETWEEN r.range_start AND r.range_end
+    )";
+
+const PRUNE_TEARDOWN_SQL: &str = "
+    DROP TABLE IF EXISTS temp.prune_candidates;
+    DROP TABLE IF EXISTS temp.prune_eligible;
+    DROP TABLE IF EXISTS temp.prune_articles;
+    DROP TABLE IF EXISTS temp.prune_ranges;";
+
+fn count_table(conn: &Connection, table: &str) -> rusqlite::Result<usize> {
+    conn.query_row(&format!("SELECT count(*) FROM temp.{table}"), [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map(|n| usize::try_from(n).unwrap_or(0))
+}
+
+fn build_prune_sets(
+    conn: &Connection,
+    older_than_utc: Option<i64>,
+    group_id: Option<GroupId>,
+) -> rusqlite::Result<PrunePlan> {
+    conn.execute_batch(PRUNE_SETUP_SQL)?;
+    conn.execute(
+        PRUNE_CANDIDATES_SQL,
+        params![older_than_utc, group_id.map(GroupId::get)],
+    )?;
+    conn.execute(PRUNE_ELIGIBLE_SQL, [])?;
+    conn.execute(PRUNE_ARTICLES_SQL, [])?;
+    conn.execute(PRUNE_RANGES_SQL, [])?;
+    let candidates = count_table(conn, "prune_candidates")?;
+    let eligible_files = count_table(conn, "prune_eligible")?;
+    Ok(PrunePlan {
+        eligible_files,
+        eligible_articles: count_table(conn, "prune_articles")?,
+        affected_ranges: count_table(conn, "prune_ranges")?,
+        skipped_protected_files: candidates - eligible_files,
+    })
+}
+
+impl SqliteCatalog {
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearchRow>, ContractError> {
+        let handle = self.lock()?;
+        let mut stmt = handle
+            .conn
+            .prepare(&format!(
+                "SELECT {SAVED_SEARCH_COLUMNS} FROM saved_searches ORDER BY name, search_id"
+            ))
+            .map_err(persistence)?;
+        stmt.query_map([], saved_search_from_row)
+            .and_then(|rows| rows.collect())
+            .map_err(persistence)
+    }
+
+    /// Updates `search_id` when given, otherwise inserts or replaces by unique `name`.
+    pub fn upsert_saved_search(
+        &self,
+        search_id: Option<i64>,
+        name: &str,
+        query_ast_json: &str,
+        presentation: &str,
+    ) -> Result<SavedSearchRow, ContractError> {
+        validate_text("saved search name", name, MAX_NAME_CHARS)?;
+        validate_text("presentation", presentation, MAX_NAME_CHARS)?;
+        parse_query_ast(query_ast_json)?;
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let id: i64 = match search_id {
+            Some(id) => {
+                let changed = tx
+                    .execute(
+                        "UPDATE saved_searches SET name=?2,query_ast_json=?3,presentation=?4,
+                             updated_at_utc=unixepoch() WHERE search_id=?1",
+                        params![id, name, query_ast_json, presentation],
+                    )
+                    .map_err(persistence)?;
+                if changed == 0 {
+                    return Err(persistence(format!("saved search {id} not found")));
+                }
+                id
+            }
+            None => tx
+                .query_row(
+                    "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc)
+                     VALUES(?1,?2,?3,unixepoch(),unixepoch())
+                     ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
+                         presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc
+                     RETURNING search_id",
+                    params![name, query_ast_json, presentation],
+                    |r| r.get(0),
+                )
+                .map_err(persistence)?,
+        };
+        let row = tx
+            .query_row(
+                &format!("SELECT {SAVED_SEARCH_COLUMNS} FROM saved_searches WHERE search_id=?1"),
+                [id],
+                saved_search_from_row,
+            )
+            .map_err(persistence)?;
+        tx.commit().map_err(persistence)?;
+        Ok(row)
+    }
+
+    pub fn delete_saved_search(&self, search_id: i64) -> Result<bool, ContractError> {
+        let changed = self
+            .lock()?
+            .conn
+            .execute("DELETE FROM saved_searches WHERE search_id=?1", [search_id])
+            .map_err(persistence)?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_bookmarks(&self) -> Result<Vec<BookmarkRow>, ContractError> {
+        let handle = self.lock()?;
+        let mut stmt = handle
+            .conn
+            .prepare(&format!(
+                "SELECT {BOOKMARK_COLUMNS} FROM bookmarks ORDER BY created_at_utc DESC, bookmark_id DESC"
+            ))
+            .map_err(persistence)?;
+        stmt.query_map([], bookmark_from_row)
+            .and_then(|rows| rows.collect())
+            .map_err(persistence)
+    }
+
+    /// Inserts or relabels the bookmark for an existing `file` or `set` target.
+    pub fn upsert_bookmark(
+        &self,
+        target_kind: &str,
+        target_id: i64,
+        label: &str,
+        note: Option<&str>,
+    ) -> Result<BookmarkRow, ContractError> {
+        let exists_sql = match target_kind {
+            "file" => "SELECT EXISTS(SELECT 1 FROM files WHERE file_id=?1)",
+            "set" => "SELECT EXISTS(SELECT 1 FROM sets WHERE set_id=?1)",
+            other => return Err(persistence(format!("unknown bookmark target kind {other}"))),
+        };
+        validate_text("bookmark label", label, MAX_NAME_CHARS)?;
+        if note.is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS) {
+            return Err(persistence(format!(
+                "bookmark note exceeds {MAX_NOTE_CHARS} characters"
+            )));
+        }
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let exists: bool = tx
+            .query_row(exists_sql, [target_id], |r| r.get(0))
+            .map_err(persistence)?;
+        if !exists {
+            return Err(persistence(format!(
+                "bookmark target {target_kind} {target_id} not found"
+            )));
+        }
+        let row = tx
+            .query_row(
+                &format!(
+                    "INSERT INTO bookmarks(target_kind,target_id,label,note,created_at_utc)
+                     VALUES(?1,?2,?3,?4,unixepoch())
+                     ON CONFLICT(target_kind,target_id) DO UPDATE SET label=excluded.label,
+                         note=excluded.note
+                     RETURNING {BOOKMARK_COLUMNS}"
+                ),
+                params![target_kind, target_id, label, note],
+                bookmark_from_row,
+            )
+            .map_err(persistence)?;
+        tx.commit().map_err(persistence)?;
+        Ok(row)
+    }
+
+    pub fn delete_bookmark(&self, bookmark_id: i64) -> Result<bool, ContractError> {
+        let changed = self
+            .lock()?
+            .conn
+            .execute("DELETE FROM bookmarks WHERE bookmark_id=?1", [bookmark_id])
+            .map_err(persistence)?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_virtual_scopes(&self) -> Result<Vec<VirtualScopeRow>, ContractError> {
+        let handle = self.lock()?;
+        let ids: Vec<i64> = handle
+            .conn
+            .prepare("SELECT scope_id FROM virtual_scopes ORDER BY name, scope_id")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .map_err(persistence)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(row) = read_scope(&handle.conn, id)? {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Updates `scope_id` when given, otherwise inserts or replaces by unique `name`.
+    /// Changing the query keeps the reviewed watermark so the badge only reflects new files.
+    pub fn upsert_virtual_scope(
+        &self,
+        scope_id: Option<i64>,
+        name: &str,
+        query_ast_json: &str,
+    ) -> Result<VirtualScopeRow, ContractError> {
+        validate_text("virtual scope name", name, MAX_NAME_CHARS)?;
+        parse_query_ast(query_ast_json)?;
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let id: i64 = match scope_id {
+            Some(id) => {
+                let changed = tx
+                    .execute(
+                        "UPDATE virtual_scopes SET name=?2,query_ast_json=?3,updated_at_utc=unixepoch()
+                         WHERE scope_id=?1",
+                        params![id, name, query_ast_json],
+                    )
+                    .map_err(persistence)?;
+                if changed == 0 {
+                    return Err(persistence(format!("virtual scope {id} not found")));
+                }
+                id
+            }
+            None => tx
+                .query_row(
+                    "INSERT INTO virtual_scopes(name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc)
+                     VALUES(?1,?2,0,unixepoch(),unixepoch())
+                     ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
+                         updated_at_utc=excluded.updated_at_utc
+                     RETURNING scope_id",
+                    params![name, query_ast_json],
+                    |r| r.get(0),
+                )
+                .map_err(persistence)?,
+        };
+        let row = read_scope(&tx, id)?
+            .ok_or_else(|| persistence(format!("virtual scope {id} vanished")))?;
+        tx.commit().map_err(persistence)?;
+        Ok(row)
+    }
+
+    /// Advances the reviewed watermark to the current `catalog_revision`.
+    pub fn mark_virtual_scope_reviewed(
+        &self,
+        scope_id: i64,
+    ) -> Result<VirtualScopeRow, ContractError> {
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let changed = tx
+            .execute(
+                "UPDATE virtual_scopes SET
+                     last_reviewed_revision=(SELECT catalog_revision FROM catalog_meta WHERE id=1),
+                     updated_at_utc=unixepoch()
+                 WHERE scope_id=?1",
+                [scope_id],
+            )
+            .map_err(persistence)?;
+        if changed == 0 {
+            return Err(persistence(format!("virtual scope {scope_id} not found")));
+        }
+        let row = read_scope(&tx, scope_id)?
+            .ok_or_else(|| persistence(format!("virtual scope {scope_id} vanished")))?;
+        tx.commit().map_err(persistence)?;
+        Ok(row)
+    }
+
+    pub fn provider_contribution_stats(
+        &self,
+    ) -> Result<Vec<ProviderContributionRow>, ContractError> {
+        let handle = self.lock()?;
+        let mut stmt = handle
+            .conn
+            .prepare(
+                "SELECT p.endpoint_id,p.name,p.host,p.port,p.role,p.max_connections,
+                    (SELECT count(*) FROM numbering_epochs e WHERE e.endpoint_id=p.endpoint_id),
+                    (SELECT count(*) FROM article_locations l
+                        JOIN numbering_epochs e ON e.epoch_id=l.epoch_id
+                        WHERE e.endpoint_id=p.endpoint_id),
+                    (SELECT count(*) FROM crawl_ranges r
+                        JOIN numbering_epochs e ON e.epoch_id=r.epoch_id
+                        WHERE e.endpoint_id=p.endpoint_id AND r.state IN ('unscanned','partial')),
+                    (SELECT count(*) FROM crawl_ranges r
+                        JOIN numbering_epochs e ON e.epoch_id=r.epoch_id
+                        WHERE e.endpoint_id=p.endpoint_id AND r.state='unresolved'),
+                    (SELECT count(*) FROM crawl_ranges r
+                        JOIN numbering_epochs e ON e.epoch_id=r.epoch_id
+                        WHERE e.endpoint_id=p.endpoint_id AND r.state='pruned')
+                 FROM provider_endpoints p ORDER BY p.endpoint_id",
+            )
+            .map_err(persistence)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    [
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ],
+                ))
+            })
+            .map_err(persistence)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name, host, port, role, max_connections, counts) = row.map_err(persistence)?;
+            let [
+                epoch_count,
+                location_count,
+                unscanned_or_partial_ranges,
+                unresolved_ranges,
+                pruned_ranges,
+            ]: [i64; 5] = counts;
+            out.push(ProviderContributionRow {
+                endpoint_id: ProviderEndpointId::new(id)
+                    .ok_or_else(|| persistence("invalid endpoint_id"))?,
+                name,
+                host,
+                port: u16::try_from(port).map_err(persistence)?,
+                role,
+                max_connections: u32::try_from(max_connections).map_err(persistence)?,
+                epoch_count,
+                location_count,
+                unscanned_or_partial_ranges,
+                unresolved_ranges,
+                pruned_ranges,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Dry run of [`Self::execute_prune`]; counts are computed by the same SQL and never mutate.
+    pub fn plan_prune(
+        &self,
+        older_than_utc: Option<i64>,
+        group_id: Option<GroupId>,
+    ) -> Result<PrunePlan, ContractError> {
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(persistence)?;
+        let plan = build_prune_sets(&tx, older_than_utc, group_id).map_err(persistence)?;
+        tx.rollback().map_err(persistence)?;
+        Ok(plan)
+    }
+
+    /// Reference-safe prune (`SRL-024`): removes unprotected files, their segments, and articles no
+    /// other file still uses; covering crawl ranges become `pruned` (`SRL-025`) so they are not
+    /// silently re-fetched. The FTS index is rebuilt so it never references deleted rows.
+    pub fn execute_prune(
+        &self,
+        older_than_utc: Option<i64>,
+        group_id: Option<GroupId>,
+    ) -> Result<PruneOutcome, ContractError> {
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let plan = build_prune_sets(&tx, older_than_utc, group_id).map_err(persistence)?;
+        let run = |sql: &str| tx.execute(sql, []).map_err(persistence);
+        let pruned_ranges = run(
+            "UPDATE crawl_ranges SET state='pruned',updated_at_utc=unixepoch()
+             WHERE range_id IN (SELECT range_id FROM temp.prune_ranges)",
+        )?;
+        run("DELETE FROM set_members WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)")?;
+        run(
+            "DELETE FROM file_segments WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)",
+        )?;
+        // Rowids may be reused after deletion, so per-file rules must not outlive their file.
+        let dropped_rules = run("DELETE FROM policy_rules WHERE target_kind='logical_file'
+             AND target_id IN (SELECT file_id FROM temp.prune_eligible)")?;
+        let deleted_files =
+            run("DELETE FROM files WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)")?;
+        if deleted_files > 0 {
+            run("INSERT INTO files_fts(files_fts) VALUES('rebuild')")?;
+        }
+        run("DELETE FROM article_locations
+             WHERE article_id IN (SELECT article_id FROM temp.prune_articles)")?;
+        let deleted_articles = run(
+            "DELETE FROM articles WHERE article_id IN (SELECT article_id FROM temp.prune_articles)",
+        )?;
+        if deleted_files > 0 || deleted_articles > 0 || pruned_ranges > 0 {
+            run("UPDATE catalog_meta SET catalog_revision=catalog_revision+1 WHERE id=1")?;
+        }
+        if dropped_rules > 0 {
+            run("UPDATE catalog_meta SET policy_generation=policy_generation+1 WHERE id=1")?;
+        }
+        tx.execute_batch(PRUNE_TEARDOWN_SQL).map_err(persistence)?;
+        let meta = publication(&tx).map_err(persistence)?;
+        tx.commit().map_err(persistence)?;
+        debug_assert_eq!(deleted_files, plan.eligible_files);
+        Ok(PruneOutcome {
+            deleted_files,
+            deleted_articles,
+            pruned_ranges,
+            meta,
+        })
+    }
+
+    /// Passive WAL checkpoint followed by `PRAGMA optimize`.
+    pub fn run_maintenance(&self) -> Result<MaintenanceOutcome, ContractError> {
+        let checkpoint = self.checkpoint_passive()?;
+        self.lock()?
+            .conn
+            .execute_batch("PRAGMA optimize;")
+            .map_err(persistence)?;
+        Ok(MaintenanceOutcome {
+            wal_busy: checkpoint.busy,
+            wal_frames: checkpoint.wal_frames,
+            checkpointed_frames: checkpoint.checkpointed_frames,
+            optimized: true,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::test_support::{count, seed_epoch, unique_temp_dir};
+    use schmooze_contracts::{
+        CURRENT_SEMANTIC_VERSION, ContentType, FileId, Projection, QueryScope,
+    };
+
+    fn catalog(label: &str) -> SqliteCatalog {
+        let cat = SqliteCatalog::open(&unique_temp_dir(label).join("catalog")).unwrap();
+        seed_epoch(&cat);
+        cat
+    }
+
+    fn ast_json(content_type: ContentType) -> String {
+        serde_json::to_string(&QueryAst {
+            semantic_version: CURRENT_SEMANTIC_VERSION,
+            content_type,
+            projection: Projection::Files,
+            scope: QueryScope::FollowedGroups,
+            set_gate: None,
+            member_selector: None,
+            hierarchy_keys: Vec::new(),
+            sort_keys: Vec::new(),
+            include_singletons_in_sets: false,
+            hide_known_incomplete: false,
+            evaluated_at_utc_secs: 0,
+            timezone_offset_secs: 0,
+            page_size: 50,
+        })
+        .unwrap()
+    }
+
+    fn exec(cat: &SqliteCatalog, sql: &str) {
+        cat.lock().unwrap().conn.execute_batch(sql).unwrap();
+    }
+
+    /// File `id` with one segment backed by article `id` at article number `id` in epoch 1.
+    fn seed_file(cat: &SqliteCatalog, id: i64, post_date: Option<i64>, revision: i64) {
+        cat.lock()
+            .unwrap()
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO articles(article_id,message_id,raw_subject,post_date_utc)
+                 VALUES({id},'<a{id}@x>','subject {id}',{date});
+                 INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc)
+                 VALUES({id},1,{id},1700000000);
+                 INSERT INTO files(file_id,content_type,display_filename,normalized_subject,post_date_utc,
+                     completeness,availability,created_revision)
+                 VALUES({id},'photos','file{id}.jpg','subject {id}',{date},'structurally_complete','available',{revision});
+                 INSERT INTO files_fts(rowid,display_filename,normalized_subject,normalized_sender)
+                 VALUES({id},'file{id}.jpg','subject {id}',NULL);
+                 INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
+                 VALUES({id},{id},1,0,99);",
+                date = post_date.map_or("NULL".to_owned(), |d| d.to_string()),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn saved_search_and_bookmark_crud() {
+        let cat = catalog("maint_crud");
+        let photos = ast_json(ContentType::Photos);
+        let a = cat
+            .upsert_saved_search(None, "cats", &photos, "grid")
+            .unwrap();
+        let b = cat
+            .upsert_saved_search(None, "cats", &photos, "list")
+            .unwrap();
+        assert_eq!(a.search_id, b.search_id, "name upsert keeps identity");
+        assert_eq!(b.presentation, "list");
+        let renamed = cat
+            .upsert_saved_search(Some(a.search_id), "dogs", &photos, "grid")
+            .unwrap();
+        assert_eq!(renamed.name, "dogs");
+        assert!(
+            cat.upsert_saved_search(Some(999), "x", &photos, "grid")
+                .is_err()
+        );
+        assert!(matches!(
+            cat.upsert_saved_search(None, "bad", "{\"nope\":1}", "grid"),
+            Err(ContractError::InvalidQuery(_))
+        ));
+        assert!(
+            cat.upsert_saved_search(None, "  ", &photos, "grid")
+                .is_err()
+        );
+        assert_eq!(cat.list_saved_searches().unwrap(), vec![renamed.clone()]);
+        assert!(cat.delete_saved_search(renamed.search_id).unwrap());
+        assert!(!cat.delete_saved_search(renamed.search_id).unwrap());
+        assert!(cat.list_saved_searches().unwrap().is_empty());
+
+        seed_file(&cat, 1, Some(1), 1);
+        let bm = cat
+            .upsert_bookmark("file", 1, "keeper", Some("note"))
+            .unwrap();
+        let again = cat.upsert_bookmark("file", 1, "relabel", None).unwrap();
+        assert_eq!(bm.bookmark_id, again.bookmark_id);
+        assert_eq!(again.label, "relabel");
+        assert!(again.note.is_none());
+        assert!(cat.upsert_bookmark("file", 42, "missing", None).is_err());
+        assert!(cat.upsert_bookmark("article", 1, "kind", None).is_err());
+        assert_eq!(cat.list_bookmarks().unwrap(), vec![again.clone()]);
+        assert!(cat.delete_bookmark(again.bookmark_id).unwrap());
+        assert!(cat.list_bookmarks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn virtual_scope_new_count_increments_and_resets() {
+        let cat = catalog("maint_scope");
+        seed_file(&cat, 1, Some(10), 1);
+        seed_file(&cat, 2, Some(10), 1);
+        let scope = cat
+            .upsert_virtual_scope(None, "photos", &ast_json(ContentType::Photos))
+            .unwrap();
+        assert_eq!(scope.new_since_reviewed_count, 2);
+        let videos = cat
+            .upsert_virtual_scope(None, "videos", &ast_json(ContentType::Videos))
+            .unwrap();
+        assert_eq!(videos.new_since_reviewed_count, 0);
+
+        let reviewed = cat.mark_virtual_scope_reviewed(scope.scope_id).unwrap();
+        assert_eq!(reviewed.new_since_reviewed_count, 0);
+        assert_eq!(
+            reviewed.last_reviewed_revision,
+            count(&cat, "SELECT catalog_revision FROM catalog_meta")
+        );
+
+        let next = reviewed.last_reviewed_revision + 1;
+        exec(
+            &cat,
+            &format!("UPDATE catalog_meta SET catalog_revision={next} WHERE id=1"),
+        );
+        seed_file(&cat, 3, Some(10), next);
+        seed_file(&cat, 4, Some(10), next);
+        cat.record_personal_block(FileId::new(4).unwrap()).unwrap();
+        let listed = cat.list_virtual_scopes().unwrap();
+        let photos = listed.iter().find(|s| s.name == "photos").unwrap();
+        assert_eq!(photos.new_since_reviewed_count, 1, "blocked file excluded");
+        assert_eq!(
+            cat.mark_virtual_scope_reviewed(scope.scope_id)
+                .unwrap()
+                .new_since_reviewed_count,
+            0
+        );
+        assert!(cat.mark_virtual_scope_reviewed(999).is_err());
+        assert!(
+            cat.upsert_virtual_scope(None, "broken", "not json")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn provider_stats_count_epochs_locations_and_ranges() {
+        let cat = catalog("maint_stats");
+        seed_file(&cat, 1, Some(1), 1);
+        exec(
+            &cat,
+            "INSERT INTO crawl_ranges(epoch_id,range_start,range_end,state,updated_at_utc) VALUES
+                (1,1,10,'processed',1),(1,11,20,'unscanned',1),(1,21,30,'partial',1),
+                (1,31,40,'unresolved',1),(1,41,50,'pruned',1);",
+        );
+        let stats = cat.provider_contribution_stats().unwrap();
+        assert_eq!(stats.len(), 1);
+        let s = &stats[0];
+        assert_eq!(s.endpoint_id.get(), 1);
+        assert_eq!(s.port, 563);
+        assert_eq!(s.max_connections, 4);
+        assert_eq!(
+            (
+                s.epoch_count,
+                s.location_count,
+                s.unscanned_or_partial_ranges,
+                s.unresolved_ranges,
+                s.pruned_ranges
+            ),
+            (1, 1, 2, 1, 1)
+        );
+    }
+
+    #[test]
+    fn prune_is_reference_safe_and_marks_ranges() {
+        let cat = catalog("maint_prune");
+        for id in 1..=9 {
+            seed_file(&cat, id, Some(100), 1);
+        }
+        seed_file(&cat, 10, Some(5_000), 1); // too new
+        seed_file(&cat, 11, None, 1); // unknown date is never age-eligible
+        exec(
+            &cat,
+            "INSERT INTO crawl_ranges(range_id,epoch_id,range_start,range_end,state,updated_at_utc)
+                VALUES(1,1,1,5,'processed',1),(2,1,6,20,'processed',1),(3,1,100,200,'processed',1);
+             INSERT INTO local_copies(file_id,managed_rel_path,blake3_hex,byte_size,state,verified_at_utc)
+                VALUES(2,'downloads/f2','00',1,'finalized',1);
+             INSERT INTO sets(set_id,content_type,user_confirmed,created_revision) VALUES(1,'photos',0,1);
+             INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(1,3,1,'user_confirmed');
+             INSERT INTO sets(set_id,content_type,membership_locked,created_revision) VALUES(2,'photos',1,1);
+             INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(2,4,1,'inferred');
+             INSERT INTO bookmarks(target_kind,target_id,label,created_at_utc) VALUES('file',5,'b',1);
+             INSERT INTO policy_rules(axis,target_kind,target_id,enabled) VALUES('protect','logical_file',6,1);
+             INSERT INTO policy_rules(axis,target_kind,target_id,enabled) VALUES('protect','logical_file',7,0);
+             INSERT INTO policy_rules(axis,target_kind,target_id,enabled) VALUES('block','logical_file',8,1);
+             INSERT INTO sets(set_id,content_type,created_revision) VALUES(3,'photos',1);
+             INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(3,9,1,'inferred');
+             -- file 1 also uses article 2, which protected file 2 owns, so it must survive.
+             INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
+                VALUES(1,2,2,100,199);",
+        );
+
+        let plan = cat.plan_prune(Some(1_000), None).unwrap();
+        // Candidates 1..=9; protected 2 (local copy), 3 (user-confirmed), 4 (locked set),
+        // 5 (bookmark), 6 (enabled protect rule). Eligible: 1, 7, 8, 9.
+        assert_eq!(
+            plan,
+            PrunePlan {
+                eligible_files: 4,
+                eligible_articles: 4,
+                affected_ranges: 2,
+                skipped_protected_files: 5,
+            }
+        );
+        let revision = count(&cat, "SELECT catalog_revision FROM catalog_meta");
+        let generation = count(&cat, "SELECT policy_generation FROM catalog_meta");
+        assert_eq!(
+            count(&cat, "SELECT count(*) FROM files"),
+            11,
+            "plan is a dry run"
+        );
+        assert_eq!(
+            count(
+                &cat,
+                "SELECT count(*) FROM files_fts WHERE files_fts MATCH '\"file7\"'"
+            ),
+            1
+        );
+
+        let outcome = cat.execute_prune(Some(1_000), None).unwrap();
+        assert_eq!(outcome.deleted_files, 4);
+        assert_eq!(outcome.deleted_articles, 4);
+        assert_eq!(outcome.pruned_ranges, 2);
+        assert_eq!(outcome.meta.catalog_revision, revision + 1);
+        assert_eq!(outcome.meta.policy_generation, generation + 1);
+
+        let ids = |sql: &str| -> Vec<i64> {
+            let handle = cat.lock().unwrap();
+            let mut stmt = handle.conn.prepare(sql).unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ids("SELECT file_id FROM files ORDER BY file_id"),
+            vec![2, 3, 4, 5, 6, 10, 11]
+        );
+        assert_eq!(
+            ids("SELECT article_id FROM articles ORDER BY article_id"),
+            vec![2, 3, 4, 5, 6, 10, 11],
+            "shared article 2 survives"
+        );
+        assert_eq!(
+            ids("SELECT range_id FROM crawl_ranges WHERE state='pruned' ORDER BY range_id"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            count(&cat, "SELECT count(*) FROM set_members WHERE file_id=9"),
+            0
+        );
+        assert_eq!(
+            count(
+                &cat,
+                "SELECT count(*) FROM policy_rules WHERE target_id IN (7,8)"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &cat,
+                "SELECT count(*) FROM files_fts WHERE files_fts MATCH '\"file7\"'"
+            ),
+            0,
+            "FTS rebuilt after delete"
+        );
+        assert_eq!(
+            count(
+                &cat,
+                "SELECT count(*) FROM files_fts WHERE files_fts MATCH '\"file2\"'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&cat, "SELECT count(*) FROM pragma_foreign_key_check"),
+            0
+        );
+
+        let again = cat.execute_prune(Some(1_000), None).unwrap();
+        assert_eq!(
+            (
+                again.deleted_files,
+                again.deleted_articles,
+                again.pruned_ranges
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            again.meta, outcome.meta,
+            "no-op prune does not bump revisions"
+        );
+
+        assert_eq!(
+            cat.plan_prune(None, Some(GroupId::new(2).unwrap()))
+                .unwrap()
+                .eligible_files,
+            0
+        );
+        let by_group = cat
+            .plan_prune(None, Some(GroupId::new(1).unwrap()))
+            .unwrap();
+        assert_eq!(
+            by_group.eligible_files, 2,
+            "undated and new files when no cutoff"
+        );
+        assert_eq!(by_group.skipped_protected_files, 5);
+    }
+
+    #[test]
+    fn run_maintenance_checkpoints_and_optimizes() {
+        let cat = catalog("maint_optimize");
+        seed_file(&cat, 1, Some(1), 1);
+        let out = cat.run_maintenance().unwrap();
+        assert!(out.optimized);
+        assert!(!out.wal_busy);
+        assert_eq!(out.wal_frames, out.checkpointed_frames);
+    }
+}
