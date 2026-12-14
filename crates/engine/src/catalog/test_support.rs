@@ -1,0 +1,39 @@
+//! Shared fixtures for `catalog` and `storage` unit tests.
+
+use super::SqliteCatalog;
+use std::path::PathBuf;
+
+pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!(
+        "schmoozenet_b_{label}_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    base
+}
+
+/// Seeds endpoint, group and numbering epoch 1 used by `generate_synthetic_corpus`.
+pub(crate) fn seed_epoch(catalog: &SqliteCatalog) {
+    catalog
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "INSERT INTO provider_endpoints(endpoint_id,name,host,port,tls_mode,role,max_connections)
+             VALUES(1,'sim','127.0.0.1',563,'implicit_tls','primary',4);
+             INSERT INTO newsgroups(group_id,group_name,followed) VALUES(1,'alt.binaries.test',1);
+             INSERT INTO numbering_epochs(epoch_id,endpoint_id,group_id,epoch_seq,status,created_at_utc)
+             VALUES(1,1,1,1,'active',1700000000);",
+        )
+        .unwrap();
+}
+
+pub(crate) fn count(catalog: &SqliteCatalog, sql: &str) -> i64 {
+    catalog
+        .lock()
+        .unwrap()
+        .conn
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}

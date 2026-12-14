@@ -665,6 +665,22 @@ pub fn open_contained_catalog(catalog_dir: &Path) -> Result<ContainedCatalogHand
         )));
     }
 
+    // Verify the durability and trust PRAGMAs actually took effect; fail closed otherwise.
+    for (pragma, expected) in [
+        ("synchronous", 2_i64),
+        ("foreign_keys", 1),
+        ("trusted_schema", 0),
+    ] {
+        let actual: i64 = conn
+            .query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))
+            .map_err(|e| ContractError::Persistence(e.to_string()))?;
+        if actual != expected {
+            return Err(ContractError::Persistence(format!(
+                "catalog PRAGMA {pragma} is {actual}, expected {expected}"
+            )));
+        }
+    }
+
     Ok(ContainedCatalogHandle {
         conn,
         catalog_dir: catalog_dir.to_path_buf(),

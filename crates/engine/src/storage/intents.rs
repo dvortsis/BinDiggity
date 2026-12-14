@@ -1,0 +1,373 @@
+use super::directory::{Directory, OpenMode};
+use super::private_root::verify_private;
+use super::{
+    FileObjectIdentity, PrivateRootManager, link, persist, query_file_object_identity, random_uuid,
+    validate_leaf,
+};
+use crate::catalog::SqliteCatalog;
+use rusqlite::{OptionalExtension, Row, params};
+use schmooze_contracts::{ContractError, FileId};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DestinationRoot {
+    Downloads,
+    Cache,
+    Backups,
+}
+impl DestinationRoot {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Downloads => "downloads",
+            Self::Cache => "cache",
+            Self::Backups => "backups",
+        }
+    }
+}
+
+pub struct FilesystemIntentManager<'a> {
+    root: &'a PrivateRootManager,
+    catalog: &'a SqliteCatalog,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReconcileCounts {
+    pub finalized: usize,
+    pub conflicts: usize,
+    pub unsafe_paths: usize,
+    pub abandoned: usize,
+    pub residuals_removed: usize,
+}
+
+struct Intent {
+    id: String,
+    file: i64,
+    kind: String,
+    dest: String,
+    staging: String,
+    digest: String,
+    size: i64,
+    identity: FileObjectIdentity,
+    state: String,
+}
+
+impl Intent {
+    fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            file: r.get(1)?,
+            kind: r.get(2)?,
+            dest: r.get(3)?,
+            staging: r.get(4)?,
+            digest: r.get(5)?,
+            size: r.get(6)?,
+            identity: FileObjectIdentity {
+                volume_or_dev: r.get(7)?,
+                file_id_or_ino: r.get(8)?,
+            },
+            state: r.get(9)?,
+        })
+    }
+    fn check(&self) -> Result<(), ContractError> {
+        validate_leaf(&self.id)?;
+        if self.staging != format!(".inflight/{}", self.id)
+            || !matches!(self.kind.as_str(), "downloads" | "cache" | "backups")
+        {
+            return Err(ContractError::UnsafePathRedirection(
+                "invalid intent staging path or root".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn destination<'a>(
+    root: &Arc<Directory>,
+    rel: &'a str,
+) -> Result<(Arc<Directory>, &'a str), ContractError> {
+    let mut parts = rel.split('/').peekable();
+    if parts
+        .peek()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".inflight"))
+    {
+        return Err(ContractError::UnsafePathRedirection(
+            "reserved .inflight path".into(),
+        ));
+    }
+    let mut parent = root.clone();
+    while let Some(name) = parts.next() {
+        validate_leaf(name)?;
+        if parts.peek().is_none() {
+            return Ok((parent, name));
+        }
+        parent = parent.child(name, false)?;
+    }
+    Err(ContractError::UnsafePathRedirection(
+        "empty destination".into(),
+    ))
+}
+
+impl<'a> FilesystemIntentManager<'a> {
+    pub fn new(root: &'a PrivateRootManager, catalog: &'a SqliteCatalog) -> Self {
+        Self { root, catalog }
+    }
+
+    /// Destination uses slash-separated names relative to the selected managed root.
+    pub fn publish(
+        &self,
+        file: FileId,
+        kind: DestinationRoot,
+        dest: &str,
+        data: impl Read,
+    ) -> Result<String, ContractError> {
+        let _serial = self
+            .root
+            .intents
+            .lock()
+            .map_err(|_| persist("intent lock poisoned"))?;
+        let id = random_uuid()?;
+        let mut op = Intent {
+            staging: format!(".inflight/{id}"),
+            id,
+            file: file.get(),
+            kind: kind.name().into(),
+            dest: dest.into(),
+            digest: String::new(),
+            size: 0,
+            identity: FileObjectIdentity {
+                volume_or_dev: String::new(),
+                file_id_or_ino: String::new(),
+            },
+            state: "staging".into(),
+        };
+        self.catalog.lock()?.conn.execute(
+            "INSERT INTO filesystem_operations(op_id,file_id,staging_rel_path,dest_root_kind,dest_rel_path,expected_blake3_hex,expected_size,
+              staged_dev_or_vol,staged_ino_or_file_id,state,updated_at_utc) VALUES(?,?,?,?,?,'',0,'','','staging',unixepoch())",
+            params![op.id,op.file,op.staging,op.kind,op.dest]).map_err(persist)?;
+        let result = self.stage_and_publish(&mut op, data);
+        if let Err(e) = &result {
+            let _ = self.record_error(&op, e);
+        }
+        result.map(|_| op.id)
+    }
+
+    fn root_dirs(&self, op: &Intent) -> Result<(Arc<Directory>, Arc<Directory>), ContractError> {
+        op.check()?;
+        let root = self.root.directory.child(&op.kind, false)?;
+        verify_private(&root.file)?;
+        let staging = root.child(".inflight", true)?;
+        verify_private(&staging.file)?;
+        Ok((root, staging))
+    }
+
+    fn stage_and_publish(&self, op: &mut Intent, mut data: impl Read) -> Result<(), ContractError> {
+        let (root, staging) = self.root_dirs(op)?;
+        let (parent, name) = destination(&root, &op.dest)?;
+        let mut file = staging
+            .leaf(&op.id, OpenMode::New)?
+            .ok_or_else(|| persist("missing newly created stage"))?;
+        op.identity = query_file_object_identity(&file)?;
+        self.catalog.lock()?.conn.execute(
+            "UPDATE filesystem_operations SET staged_dev_or_vol=?,staged_ino_or_file_id=? WHERE op_id=?",
+            params![op.identity.volume_or_dev,op.identity.file_id_or_ino,op.id]).map_err(persist)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0; 64 * 1024];
+        loop {
+            let n = data.read(&mut buf).map_err(persist)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(persist)?;
+            hasher.update(&buf[..n]);
+        }
+        file.sync_all().map_err(persist)?;
+        staging.sync()?;
+        op.size = i64::try_from(file.metadata().map_err(persist)?.len()).map_err(persist)?;
+        op.digest = hasher.finalize().to_hex().to_string();
+        self.catalog.lock()?.conn.execute(
+            "UPDATE filesystem_operations SET expected_blake3_hex=?,expected_size=?,state='publishing',updated_at_utc=unixepoch() WHERE op_id=?",
+            params![op.digest,op.size,op.id]).map_err(persist)?;
+        drop(file);
+        // Keep the validated parent through publication. Recheck the named
+        // destination before enrolling its logical path in the catalog.
+        if link(&staging, &op.id, &parent, name)? != op.identity {
+            return Err(conflict(op));
+        }
+        self.finish(op, &root, &staging, &parent)?;
+        self.cleanup(op, &staging)?;
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        op: &Intent,
+        root: &Arc<Directory>,
+        staging: &Directory,
+        published_parent: &Directory,
+    ) -> Result<(), ContractError> {
+        let (parent, name) = destination(root, &op.dest)?;
+        if query_file_object_identity(&parent.file)?
+            != query_file_object_identity(&published_parent.file)?
+        {
+            return Err(ContractError::UnsafePathRedirection(
+                "destination parent changed".into(),
+            ));
+        }
+        let stage = staging
+            .leaf(&op.id, OpenMode::Read)?
+            .ok_or_else(|| conflict(op))?;
+        let dest = parent
+            .leaf(name, OpenMode::Read)?
+            .ok_or_else(|| conflict(op))?;
+        if query_file_object_identity(&stage)? != op.identity
+            || query_file_object_identity(&dest)? != op.identity
+            || !matches_digest(op, &dest)?
+        {
+            return Err(conflict(op));
+        }
+        parent.sync()?;
+        let mut handle = self.catalog.lock()?;
+        let tx = handle.conn.transaction().map_err(persist)?;
+        tx.execute(
+            "INSERT INTO local_copies(file_id,managed_rel_path,blake3_hex,byte_size,state,verified_at_utc)
+             VALUES(?,?,?,?,'finalized',unixepoch())
+             ON CONFLICT(managed_rel_path) DO UPDATE SET
+               file_id=excluded.file_id,
+               blake3_hex=excluded.blake3_hex,
+               byte_size=excluded.byte_size,
+               state='finalized',
+               verified_at_utc=excluded.verified_at_utc",
+            params![op.file,format!("{}/{}",op.kind,op.dest),op.digest,op.size],
+        )
+        .map_err(persist)?;
+        tx.execute("UPDATE filesystem_operations SET state='finalized',updated_at_utc=unixepoch() WHERE op_id=?", [&op.id]).map_err(persist)?;
+        tx.execute(
+            "UPDATE catalog_meta SET catalog_revision=catalog_revision+1 WHERE id=1",
+            [],
+        )
+        .map_err(persist)?;
+        tx.commit().map_err(persist)
+    }
+
+    fn cleanup(&self, op: &Intent, staging: &Directory) -> Result<bool, ContractError> {
+        if let Some(file) = staging.leaf(&op.id, OpenMode::Read)?
+            && query_file_object_identity(&file)? == op.identity
+        {
+            drop(file);
+            staging.remove(&op.id)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn state(&self, op: &Intent, state: &str) -> Result<(), ContractError> {
+        self.catalog.lock()?.conn.execute(
+            "UPDATE filesystem_operations SET state=?,updated_at_utc=unixepoch() WHERE op_id=? AND state IN ('publishing','staging')",
+            params![state,op.id]).map_err(persist)?;
+        Ok(())
+    }
+
+    fn record_error(&self, op: &Intent, err: &ContractError) -> Result<(), ContractError> {
+        match err {
+            ContractError::UnsafePathRedirection(_) => self.state(op, "unsafe_path_redirection"),
+            ContractError::ExternalFileConflict(_) => {
+                self.state(op, "conflict_external_file_exists")
+            }
+            _ => Ok(()), // Transient I/O or SQL failure: leave the durable intent retryable.
+        }
+    }
+
+    pub fn reconcile_intents(&self) -> Result<ReconcileCounts, ContractError> {
+        let _serial = self
+            .root
+            .intents
+            .lock()
+            .map_err(|_| persist("intent lock poisoned"))?;
+        let mut counts = ReconcileCounts::default();
+        let mut after: Option<String> = None;
+        loop {
+            let op = self.catalog.lock()?.conn.query_row(
+                "SELECT op_id,file_id,dest_root_kind,dest_rel_path,staging_rel_path,expected_blake3_hex,expected_size,
+                 staged_dev_or_vol,staged_ino_or_file_id,state FROM filesystem_operations WHERE (?1 IS NULL OR op_id>?1) ORDER BY op_id LIMIT 1",
+                [&after], Intent::read).optional().map_err(persist)?;
+            let Some(op) = op else {
+                break;
+            };
+            match self.recover(&op, &mut counts) {
+                Ok(()) => {}
+                Err(err @ ContractError::UnsafePathRedirection(_)) => {
+                    self.record_error(&op, &err)?;
+                    counts.unsafe_paths += 1;
+                }
+                Err(err @ ContractError::ExternalFileConflict(_)) => {
+                    self.record_error(&op, &err)?;
+                    counts.conflicts += 1;
+                }
+                Err(err) => return Err(err),
+            }
+            after = Some(op.id);
+        }
+        Ok(counts)
+    }
+
+    fn recover(&self, op: &Intent, counts: &mut ReconcileCounts) -> Result<(), ContractError> {
+        let (root, staging) = self.root_dirs(op)?;
+        match op.state.as_str() {
+            "publishing" => {
+                let (parent, name) = destination(&root, &op.dest)?;
+                let dest = parent.leaf(name, OpenMode::Read)?;
+                let Some(stage) = staging.leaf(&op.id, OpenMode::Read)? else {
+                    if dest.is_some() {
+                        return Err(conflict(op));
+                    }
+                    self.state(op, "abandoned")?;
+                    counts.abandoned += 1;
+                    return Ok(());
+                };
+                if query_file_object_identity(&stage)? != op.identity {
+                    return Err(conflict(op));
+                }
+                if dest.is_none() {
+                    if !matches_digest(op, &stage)? {
+                        self.state(op, "abandoned")?;
+                        counts.abandoned += 1;
+                        return Ok(());
+                    }
+                    if link(&staging, &op.id, &parent, name)? != op.identity {
+                        return Err(conflict(op));
+                    }
+                }
+                self.finish(op, &root, &staging, &parent)?;
+                counts.finalized += 1;
+            }
+            "staging" => {
+                self.state(op, "abandoned")?;
+                counts.abandoned += 1;
+            }
+            "finalized"
+            | "abandoned"
+            | "unsafe_path_redirection"
+            | "conflict_external_file_exists" => {}
+            state => return Err(persist(format!("unknown intent state {state}"))),
+        }
+        if self.cleanup(op, &staging)? {
+            counts.residuals_removed += 1;
+        }
+        Ok(())
+    }
+}
+
+fn conflict(op: &Intent) -> ContractError {
+    ContractError::ExternalFileConflict(op.dest.clone())
+}
+
+fn matches_digest(op: &Intent, file: &File) -> Result<bool, ContractError> {
+    if i64::try_from(file.metadata().map_err(persist)?.len()).map_err(persist)? != op.size {
+        return Ok(false);
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file).map_err(persist)?;
+    Ok(hash.finalize().to_hex().as_str() == op.digest)
+}
