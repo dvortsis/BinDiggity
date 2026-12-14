@@ -171,6 +171,25 @@ export type JobState =
   | "failed"
   | "cancelled";
 
+export interface LocalCopyDto {
+  local_copy_id: DecimalId;
+  file_id: DecimalId;
+  managed_rel_path: string;
+  blake3_hex: string;
+  byte_size: number;
+  state: string;
+  verified_at_utc: number;
+}
+
+export interface CacheStatsDto {
+  payload_entries: number;
+  payload_bytes: number;
+  payload_budget_bytes: number;
+  thumbnail_entries: number;
+  thumbnail_bytes: number;
+  thumbnail_budget_bytes: number;
+}
+
 export interface DurableJobDto {
   job_id: DecimalId;
   kind: JobKind;

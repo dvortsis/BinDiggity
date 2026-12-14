@@ -1,10 +1,12 @@
 import type {
   ActionKind,
+  CacheStatsDto,
   ContentType,
   DecimalId,
   DurableJobDto,
   FileRowDto,
   JobKind,
+  LocalCopyDto,
   MemberExpr,
   NewsgroupDto,
   ProviderDto,
@@ -194,6 +196,34 @@ export class ApiClient {
 
   listGroups(): Promise<{ groups: NewsgroupDto[] }> {
     return this.request("GET", "/api/v1/groups");
+  }
+
+  mediaUrl(fileId: DecimalId): string {
+    return `/api/v1/media/${encodeURIComponent(fileId)}`;
+  }
+
+  thumbnailUrl(fileId: DecimalId, edge = 256): string {
+    return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}`;
+  }
+
+  listDownloads(): Promise<{ local_copies: LocalCopyDto[]; jobs: DurableJobDto[] }> {
+    return this.request("GET", "/api/v1/downloads");
+  }
+
+  enqueueDownload(fileId: DecimalId, destRelPath?: string): Promise<{ jobs: DurableJobDto[] }> {
+    return this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath });
+  }
+
+  enqueueManifestDownload(manifestId: DecimalId): Promise<{ jobs: DurableJobDto[] }> {
+    return this.request("POST", "/api/v1/downloads", { manifest_id: manifestId });
+  }
+
+  getCacheStats(): Promise<CacheStatsDto> {
+    return this.request("GET", "/api/v1/cache/stats");
+  }
+
+  purgeCache(): Promise<{ stats: CacheStatsDto }> {
+    return this.request("POST", "/api/v1/cache/purge", {});
   }
 
   listJobs(): Promise<{ jobs: DurableJobDto[] }> {

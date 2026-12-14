@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, onTestFinished, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { ApiClient } from "./api";
 import {
@@ -84,220 +84,249 @@ describe("contracts adjacent-tagging serialization", () => {
   });
 });
 
-describe("schmoozeNET browsing & grouping workspace", () => {
-  it("switches projections/presentations, refines hierarchy branch without altering set_gate, creates manifests, and runs set corrections with CSRF", async () => {
-    const calls: { method: string; url: string; csrf?: string; body?: unknown }[] = [];
+const cacheStats = {
+  payload_entries: 1, payload_bytes: 2_000_000, payload_budget_bytes: 10_000_000,
+  thumbnail_entries: 1, thumbnail_bytes: 500_000, thumbnail_budget_bytes: 1_000_000,
+};
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const method = init?.method ?? "GET";
-        const headers = (init?.headers ?? {}) as Record<string, string>;
-        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-        calls.push({ method, url, csrf: headers["X-CSRF-Token"], body });
+function downloadInspectorResponse(url: string) {
+  if (url === "/api/v1/cache/stats") return Response.json(cacheStats);
+  if (url === "/api/v1/downloads") return Response.json({ local_copies: [], jobs: [] });
+}
 
-        if (url === "/api/v1/groups") {
-          return new Response(
-            JSON.stringify({
-              groups: [{ group_id: "1", group_name: "alt.binaries.photos", followed: true }],
-            }),
-            { status: 200 },
-          );
-        }
-        if (url === "/api/v1/providers") {
-          return new Response(JSON.stringify({ providers: [] }), { status: 200 });
-        }
-        if (url === "/api/v1/jobs") {
-          return new Response(JSON.stringify({ jobs: [] }), { status: 200 });
-        }
-        if (url === "/api/v1/files/hidden") {
-          return new Response(
-            JSON.stringify({
-              files: [
-                {
-                  file_id: "199",
-                  content_type: "photos",
-                  display_filename: "hidden_sample.jpg",
-                  extension: "jpg",
-                  normalized_sender: "alice@example.test",
-                  normalized_subject: "hidden sample",
-                  post_date_utc: 1700000002,
-                  known_bytes: 512,
-                  completeness: "unknown",
-                  availability: "unknown",
-                },
-              ],
-            }),
-            { status: 200 },
-          );
-        }
-        if (url === "/api/v1/files/102/hide") {
-          return new Response(JSON.stringify({ message: "simulated hide failure" }), {
-            status: 500,
-          });
-        }
-        if (url === "/api/v1/query") {
-          const ast = body.ast as QueryAst;
-          if (ast.projection === "sets") {
-            return new Response(
-              JSON.stringify({
-                meta: { semantic_version: 1, catalog_revision: 3, policy_generation: 1 },
-                total_distinct: 1,
-                next_cursor: null,
-                items: [
-                  {
-                    set_id: "10",
-                    title: "Alpine Set",
-                    content_type: "photos",
-                    set_tag: null,
-                    total_authorized_count: 2,
-                    eligible_count: 2,
-                    matching_count: 2,
-                  },
-                ],
-                hierarchy: [],
-              }),
-              { status: 200 },
-            );
-          }
+async function setupWorkspace() {
+  const calls: { method: string; url: string; csrf?: string; body?: unknown }[] = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, csrf: headers["X-CSRF-Token"], body });
+
+      if (url === "/api/v1/downloads" && method === "POST") {
+        return Response.json({ jobs: [] }, { status: 201 });
+      }
+      if (url === "/api/v1/cache/purge") {
+        return Response.json({ stats: { ...cacheStats, payload_bytes: 0, thumbnail_bytes: 0 } });
+      }
+      const auxiliary = downloadInspectorResponse(url);
+      if (auxiliary) return auxiliary;
+      if (url === "/api/v1/groups") {
+        return new Response(
+          JSON.stringify({
+            groups: [{ group_id: "1", group_name: "alt.binaries.photos", followed: true }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/v1/providers") {
+        return new Response(JSON.stringify({ providers: [] }), { status: 200 });
+      }
+      if (url === "/api/v1/jobs") {
+        return new Response(JSON.stringify({ jobs: [] }), { status: 200 });
+      }
+      if (url === "/api/v1/files/hidden") {
+        return new Response(
+          JSON.stringify({
+            files: [
+              {
+                file_id: "199",
+                content_type: "photos",
+                display_filename: "hidden_sample.jpg",
+                extension: "jpg",
+                normalized_sender: "alice@example.test",
+                normalized_subject: "hidden sample",
+                post_date_utc: 1700000002,
+                known_bytes: 512,
+                completeness: "unknown",
+                availability: "unknown",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/v1/files/102/hide") {
+        return new Response(JSON.stringify({ message: "simulated hide failure" }), {
+          status: 500,
+        });
+      }
+      if (url === "/api/v1/query") {
+        const ast = body.ast as QueryAst;
+        if (ast.projection === "sets") {
           return new Response(
             JSON.stringify({
               meta: { semantic_version: 1, catalog_revision: 3, policy_generation: 1 },
-              total_distinct: 2,
+              total_distinct: 1,
               next_cursor: null,
               items: [
                 {
-                  file_id: "101",
-                  content_type: "photos",
-                  display_filename: "alpine_01.jpg",
-                  extension: "jpg",
-                  normalized_sender: "alice@example.test",
-                  normalized_subject: "alpine",
-                  post_date_utc: 1700000000,
-                  known_bytes: 1024,
-                  completeness: "structurally_complete",
-                  availability: "available",
-                },
-                {
-                  file_id: "102",
-                  content_type: "photos",
-                  display_filename: "alpine_02.jpg",
-                  extension: "jpg",
-                  normalized_sender: "alice@example.test",
-                  normalized_subject: "alpine",
-                  post_date_utc: 1700000001,
-                  known_bytes: 1024,
-                  completeness: "structurally_complete",
-                  availability: "available",
-                },
-              ],
-              hierarchy: [
-                {
-                  key: "sender",
-                  buckets: [{ value: "alice@example.test", count: 2 }],
-                },
-              ],
-            }),
-            { status: 200 },
-          );
-        }
-        if (url === "/api/v1/selections") {
-          return new Response(
-            JSON.stringify({
-              manifest_id: "55",
-              digest_hex: "deadbeef12345678",
-              meta: { semantic_version: 1, catalog_revision: 3, policy_generation: 1 },
-            }),
-            { status: 201 },
-          );
-        }
-        if (url.startsWith("/api/v1/sets/11/members")) {
-          return new Response(
-            JSON.stringify({
-              set_id: "11",
-              members: [
-                {
-                  membership_id: "3",
-                  set_id: "11",
-                  ordinal: 1,
-                  file_id: "101",
-                  content_type: "photos",
-                  display_filename: "alpine_01.jpg",
-                  extension: "jpg",
-                  normalized_sender: "alice@example.test",
-                  normalized_subject: "alpine",
-                  post_date_utc: 1700000000,
-                  known_bytes: 1024,
-                  completeness: "structurally_complete",
-                  availability: "available",
-                },
-              ],
-            }),
-            { status: 200 },
-          );
-        }
-        if (url.startsWith("/api/v1/sets/10/members")) {
-          return new Response(
-            JSON.stringify({
-              set_id: "10",
-              members: [
-                {
-                  membership_id: "1",
                   set_id: "10",
-                  ordinal: 1,
-                  file_id: "101",
+                  title: "Alpine Set",
                   content_type: "photos",
-                  display_filename: "alpine_01.jpg",
-                  extension: "jpg",
-                  normalized_sender: "alice@example.test",
-                  normalized_subject: "alpine",
-                  post_date_utc: 1700000000,
-                  known_bytes: 1024,
-                  completeness: "structurally_complete",
-                  availability: "available",
-                },
-                {
-                  membership_id: "2",
-                  set_id: "10",
-                  ordinal: 2,
-                  file_id: "102",
-                  content_type: "photos",
-                  display_filename: "alpine_02.jpg",
-                  extension: "jpg",
-                  normalized_sender: "alice@example.test",
-                  normalized_subject: "alpine",
-                  post_date_utc: 1700000001,
-                  known_bytes: 1024,
-                  completeness: "structurally_complete",
-                  availability: "available",
+                  set_tag: null,
+                  total_authorized_count: 2,
+                  eligible_count: 2,
+                  matching_count: 2,
                 },
               ],
+              hierarchy: [],
             }),
             { status: 200 },
-          );
-        }
-        if (url === "/api/v1/sets/10/split") {
-          return new Response(
-            JSON.stringify({
-              set_id: "11",
-              meta: { semantic_version: 1, catalog_revision: 4, policy_generation: 1 },
-            }),
-            { status: 201 },
           );
         }
         return new Response(
           JSON.stringify({
-            meta: { semantic_version: 1, catalog_revision: 4, policy_generation: 1 },
+            meta: { semantic_version: 1, catalog_revision: 3, policy_generation: 1 },
+            total_distinct: 2,
+            next_cursor: null,
+            items: [
+              {
+                file_id: "101",
+                content_type: "photos",
+                display_filename: "alpine_01.jpg",
+                extension: "jpg",
+                normalized_sender: "alice@example.test",
+                normalized_subject: "alpine",
+                post_date_utc: 1700000000,
+                known_bytes: 1024,
+                completeness: "structurally_complete",
+                availability: "available",
+              },
+              {
+                file_id: "102",
+                content_type: "photos",
+                display_filename: "alpine_02.jpg",
+                extension: "jpg",
+                normalized_sender: "alice@example.test",
+                normalized_subject: "alpine",
+                post_date_utc: 1700000001,
+                known_bytes: 1024,
+                completeness: "structurally_complete",
+                availability: "available",
+              },
+            ],
+            hierarchy: [
+              {
+                key: "sender",
+                buckets: [{ value: "alice@example.test", count: 2 }],
+              },
+            ],
           }),
           { status: 200 },
         );
-      }),
-    );
+      }
+      if (url === "/api/v1/selections") {
+        return new Response(
+          JSON.stringify({
+            manifest_id: "55",
+            digest_hex: "deadbeef12345678",
+            meta: { semantic_version: 1, catalog_revision: 3, policy_generation: 1 },
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.startsWith("/api/v1/sets/11/members")) {
+        return new Response(
+          JSON.stringify({
+            set_id: "11",
+            members: [
+              {
+                membership_id: "3",
+                set_id: "11",
+                ordinal: 1,
+                file_id: "101",
+                content_type: "photos",
+                display_filename: "alpine_01.jpg",
+                extension: "jpg",
+                normalized_sender: "alice@example.test",
+                normalized_subject: "alpine",
+                post_date_utc: 1700000000,
+                known_bytes: 1024,
+                completeness: "structurally_complete",
+                availability: "available",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("/api/v1/sets/10/members")) {
+        return new Response(
+          JSON.stringify({
+            set_id: "10",
+            members: [
+              {
+                membership_id: "1",
+                set_id: "10",
+                ordinal: 1,
+                file_id: "101",
+                content_type: "photos",
+                display_filename: "alpine_01.jpg",
+                extension: "jpg",
+                normalized_sender: "alice@example.test",
+                normalized_subject: "alpine",
+                post_date_utc: 1700000000,
+                known_bytes: 1024,
+                completeness: "structurally_complete",
+                availability: "available",
+              },
+              {
+                membership_id: "2",
+                set_id: "10",
+                ordinal: 2,
+                file_id: "102",
+                content_type: "photos",
+                display_filename: "alpine_02.jpg",
+                extension: "jpg",
+                normalized_sender: "alice@example.test",
+                normalized_subject: "alpine",
+                post_date_utc: 1700000001,
+                known_bytes: 1024,
+                completeness: "structurally_complete",
+                availability: "available",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/v1/sets/10/split") {
+        return new Response(
+          JSON.stringify({
+            set_id: "11",
+            meta: { semantic_version: 1, catalog_revision: 4, policy_generation: 1 },
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          meta: { semantic_version: 1, catalog_revision: 4, policy_generation: 1 },
+        }),
+        { status: 200 },
+      );
+    }),
+  );
 
-    const client = new ApiClient({ csrfToken: "csrf-test-token" });
-    const root = mountApp(client);
-    await flushAsync();
+  const client = new ApiClient({ csrfToken: "csrf-test-token" });
+  const root = mountApp(client);
+  await flushAsync();
+  return { root, calls };
+}
+
+function button(root: ParentNode, label: string) {
+  const match = Array.from(root.querySelectorAll("button")).find((b) => b.textContent === label);
+  if (!match) throw new Error(`Missing button: ${label}`);
+  return match;
+}
+
+describe("schmoozeNET browsing & grouping workspace", () => {
+  it("switches projections/presentations, refines hierarchy branch without altering set_gate, creates manifests, and runs set corrections with CSRF", async () => {
+    const { root, calls } = await setupWorkspace();
 
     // Accessibility landmarks, tabpanel link, & skip link.
     expect(root.querySelector("a.skip-link")?.getAttribute("href")).toBe("#main-results");
@@ -451,13 +480,72 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     expect(calls.some((c) => c.url.endsWith("/reject-member"))).toBe(true);
   });
 
+  it("loads thumbnails lazily, replaces failed images, and closes the full preview on Escape", async () => {
+    const { root } = await setupWorkspace();
+    // jsdom lacks the native dialog methods used by browsers for modal focus.
+    const prototype = HTMLDialogElement.prototype;
+    if (!prototype.showModal) {
+      prototype.showModal = function () { this.open = true; };
+      prototype.close = function () { this.open = false; };
+      onTestFinished(() => {
+        Reflect.deleteProperty(prototype, "showModal");
+        Reflect.deleteProperty(prototype, "close");
+      });
+    }
+    const card = root.querySelector("article")!;
+    const image = card.querySelector("img")!;
+    expect(image.getAttribute("src")).toBe("/api/v1/media/101/thumbnail?edge=256");
+    expect(image.getAttribute("loading")).toBe("lazy");
+    act(() => image.dispatchEvent(new Event("error")));
+    expect(card.querySelector("img")).toBeNull();
+    expect(card.textContent).toContain("Thumbnail unavailable");
+    act(() => button(card, "Preview").click());
+    const dialog = root.querySelector('[role="dialog"][aria-modal="true"]')!;
+    expect(dialog.hasAttribute("open")).toBe(true);
+    expect(dialog.querySelector("img")?.getAttribute("src")).toBe("/api/v1/media/101");
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(root.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("queues file and manifest downloads with CSRF", async () => {
+    const { root, calls } = await setupWorkspace();
+    act(() => button(root, "Download").click());
+    await flushAsync();
+    act(() => root.querySelector<HTMLInputElement>('input[aria-label="Select file alpine_01.jpg"]')!.click());
+    act(() => button(root, "Freeze Selection Manifest").click());
+    await flushAsync();
+    act(() => button(root, "Queue Manifest Downloads").click());
+    await flushAsync();
+    expect(calls.filter((c) => c.url === "/api/v1/downloads" && c.method === "POST")
+      .map(({ csrf, body }) => ({ csrf, body }))).toEqual([
+        { csrf: "csrf-test-token", body: { file_id: "101" } },
+        { csrf: "csrf-test-token", body: { manifest_id: "55" } },
+      ]);
+  });
+
+  it("purges the cache with CSRF and displays the returned usage", async () => {
+    const { root, calls } = await setupWorkspace();
+    expect(root.textContent).toContain("Payload: 2 / 10 MB");
+    act(() => button(root, "Purge Cache").click());
+    await flushAsync();
+    expect(calls).toContainEqual(expect.objectContaining({
+      method: "POST", url: "/api/v1/cache/purge", csrf: "csrf-test-token",
+    }));
+    expect(root.textContent).toContain("Payload: 0 / 10 MB");
+    expect(root.textContent).toContain("Thumbnails: 0 / 1 MB");
+    expect(root.querySelector('[role="status"]')?.textContent).toContain("Cache purged");
+  });
+
   it("recovers cleanly to page 1 with no error when hiding a file from page 2 triggers 409 stale_revision", async () => {
+    let recoveredPageRequests = 0;
     let policyGen = 1;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        const auxiliary = downloadInspectorResponse(url);
+        if (auxiliary) return auxiliary;
         if (url === "/api/v1/groups") {
           return new Response(JSON.stringify({ groups: [] }), { status: 200 });
         }
@@ -479,6 +567,7 @@ describe("schmoozeNET browsing & grouping workspace", () => {
         }
         if (url === "/api/v1/query") {
           const cursor = body.cursor as string | null;
+          if (cursor === null && policyGen > 1) recoveredPageRequests++;
           if (cursor === "3:1:1") {
             if (policyGen !== 1) {
               return new Response(
@@ -564,6 +653,7 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     expect(root.textContent).toContain("page1_photo.jpg");
     const statusText = root.querySelector('[role="status"]')?.textContent ?? "";
     expect(statusText).not.toContain("Error:");
-    expect(statusText).toContain("Loaded 1 of 1 results");
+    expect(statusText).toContain("Catalog updated; reloaded page 1");
+    expect(recoveredPageRequests).toBe(1);
   });
 });

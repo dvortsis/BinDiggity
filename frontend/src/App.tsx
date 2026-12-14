@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiClient, ApiError } from "./api";
 import {
   type ActionKind,
   type AttributeKey,
+  type CacheStatsDto,
   type ContentType,
   type DecimalId,
   type DurableJobDto,
   type FileRowDto,
   type HierarchyGroup,
+  type LocalCopyDto,
   type MemberExpr,
   type NewsgroupDto,
   type NullOrdering,
@@ -48,6 +50,19 @@ function isFileRow(item: FileRowDto | SetRowDto): item is FileRowDto {
   return "file_id" in item;
 }
 
+function PhotoThumbnail({ client, item }: { client: ApiClient; item: FileRowDto }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <span className="thumbnail-placeholder">Thumbnail unavailable</span>;
+  return (
+    <img className="photo-thumbnail" loading="lazy" src={client.thumbnailUrl(item.file_id, 256)}
+      alt={`Thumbnail of ${item.display_filename ?? item.file_id}`} onError={() => setFailed(true)} />
+  );
+}
+
+function megabytes(bytes: number) {
+  return (bytes / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
 export function App({ client: providedClient, autoLoad = true }: AppProps) {
   const client = useMemo(() => providedClient ?? new ApiClient(), [providedClient]);
 
@@ -83,6 +98,30 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
   const [statusMessage, setStatusMessage] = useState("Ready");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const [previewFile, setPreviewFile] = useState<FileRowDto | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [localCopies, setLocalCopies] = useState<LocalCopyDto[]>([]);
+  const [downloadJobs, setDownloadJobs] = useState<DurableJobDto[]>([]);
+  const [cacheStats, setCacheStats] = useState<CacheStatsDto | null>(null);
+  const skipNextAutoQuery = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!previewFile) return;
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setPreviewFile(null);
+      }
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => {
+      document.removeEventListener("keydown", onEscape);
+      dialog.close();
+    };
+  }, [previewFile]);
+
   const currentCursor = cursorHistory[cursorIndex] ?? null;
 
   const runQuery = useCallback(
@@ -115,6 +154,7 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
         applyResponse(res);
       } catch (err) {
         if (err instanceof ApiError && err.status === 409 && targetCursor !== null) {
+          skipNextAutoQuery.current = true;
           setCursorHistory([null]);
           setCursorIndex(0);
           try {
@@ -141,17 +181,46 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
   );
 
   const loadAuxData = useCallback(async () => {
-    const [gRes, pRes, jRes, hRes] = await Promise.allSettled([
+    const [gRes, pRes, jRes, hRes, downloads, stats] = await Promise.allSettled([
       client.listGroups(),
       client.listProviders(),
       client.listJobs(),
       client.listHiddenFiles(),
+      client.listDownloads(),
+      client.getCacheStats(),
     ]);
     if (gRes.status === "fulfilled") setGroups(gRes.value.groups);
     if (pRes.status === "fulfilled") setProviders(pRes.value.providers);
     if (jRes.status === "fulfilled") setJobs(jRes.value.jobs);
     if (hRes.status === "fulfilled") setHiddenFiles(hRes.value.files ?? []);
+    if (downloads.status === "fulfilled") {
+      setLocalCopies(downloads.value.local_copies);
+      setDownloadJobs(downloads.value.jobs);
+    }
+    if (stats.status === "fulfilled") setCacheStats(stats.value);
   }, [client]);
+
+  const queueDownload = async (id: DecimalId, source: "file" | "manifest") => {
+    try {
+      setErrorMessage(null);
+      const result = await (source === "file" ? client.enqueueDownload(id) : client.enqueueManifestDownload(id));
+      setStatusMessage(`Queued ${result.jobs.length} download job(s)`);
+      await loadAuxData();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Download failed");
+    }
+  };
+
+  const handlePurge = async () => {
+    try {
+      setErrorMessage(null);
+      const result = await client.purgeCache();
+      setCacheStats(result.stats);
+      setStatusMessage("Cache purged");
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Cache purge failed");
+    }
+  };
 
   const handleFilePolicy = async (
     action: "hide" | "unhide" | "block",
@@ -180,6 +249,10 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
 
   useEffect(() => {
     if (!autoLoad) return;
+    if (skipNextAutoQuery.current) {
+      skipNextAutoQuery.current = false;
+      if (currentCursor === null) return;
+    }
     void runQuery(ast, searchPhrase, branch, currentCursor);
   }, [autoLoad, ast, searchPhrase, branch, currentCursor, runQuery]);
 
@@ -337,6 +410,25 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
       setErrorMessage(err instanceof Error ? err.message : "Grouping action failed");
     }
   };
+
+  const fileActions = (file: FileRowDto, inDialog = false) => (
+    <>
+      {!inDialog && <button type="button" onClick={() => setPreviewFile(file)}>Preview</button>}
+      <button type="button" onClick={() => {
+        if (inDialog) setPreviewFile(null);
+        void queueDownload(file.file_id, "file");
+      }}>Download</button>
+      {(["hide", "block"] as const).map((action) => (
+        <button key={action} type="button" className={action === "block" ? "danger-btn" : undefined}
+          onClick={() => {
+            if (inDialog) setPreviewFile(null);
+            void handleFilePolicy(action, file.file_id);
+          }}>
+          {action === "hide" ? "Hide" : "Block"}
+        </button>
+      ))}
+    </>
+  );
 
   const primarySort = ast.sort_keys[0] ?? {
     field: "post_date_utc" as AttributeKey,
@@ -696,7 +788,10 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
 
           {lastManifest && (
             <p className="status-banner">
-              Manifest {lastManifest.manifest_id} (SHA/BLAKE3 {lastManifest.digest_hex})
+              Manifest {lastManifest.manifest_id} (SHA/BLAKE3 {lastManifest.digest_hex}){" "}
+              <button type="button" onClick={() => void queueDownload(lastManifest.manifest_id, "manifest")}>
+                Queue Manifest Downloads
+              </button>
             </p>
           )}
 
@@ -729,19 +824,7 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
                         {item.completeness} / {item.availability}
                       </td>
                       <td className="row-inline">
-                        <button
-                          type="button"
-                          onClick={() => void handleFilePolicy("hide", item.file_id)}
-                        >
-                          Hide
-                        </button>
-                        <button
-                          type="button"
-                          className="danger-btn"
-                          onClick={() => void handleFilePolicy("block", item.file_id)}
-                        >
-                          Block
-                        </button>
+                        {fileActions(item)}
                       </td>
                     </tr>
                   ) : (
@@ -794,6 +877,7 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
               {items.map((item) =>
                 isFileRow(item) ? (
                   <article key={item.file_id} className="item-card">
+                    {item.content_type === "photos" && <PhotoThumbnail client={client} item={item} />}
                     <label className="row-inline">
                       <input
                         type="checkbox"
@@ -807,19 +891,7 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
                       {item.normalized_sender ?? "unknown sender"} · {item.known_bytes ?? "?"} B
                     </div>
                     <div className="row-inline">
-                      <button
-                        type="button"
-                        onClick={() => void handleFilePolicy("hide", item.file_id)}
-                      >
-                        Hide
-                      </button>
-                      <button
-                        type="button"
-                        className="danger-btn"
-                        onClick={() => void handleFilePolicy("block", item.file_id)}
-                      >
-                        Block
-                      </button>
+                      {fileActions(item)}
                     </div>
                   </article>
                 ) : (
@@ -971,6 +1043,28 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
             </ul>
           </section>
 
+          <section className="download-inspector">
+            <h2>Downloads &amp; Cache</h2>
+            {cacheStats && (
+              <div>
+                <p>Payload: {megabytes(cacheStats.payload_bytes)} / {megabytes(cacheStats.payload_budget_bytes)} MB</p>
+                <p>Thumbnails: {megabytes(cacheStats.thumbnail_bytes)} / {megabytes(cacheStats.thumbnail_budget_bytes)} MB</p>
+              </div>
+            )}
+            <button type="button" onClick={() => void handlePurge()}>Purge Cache</button>
+            <h3>Local copies</h3>
+            {localCopies.length === 0 && <p>No local copies.</p>}
+            <ul className="job-list">
+              {localCopies.map((copy) => (
+                <li key={copy.local_copy_id}>{copy.managed_rel_path} · {copy.byte_size} B · {copy.state}</li>
+              ))}
+            </ul>
+            <h3>Download jobs</h3>
+            {downloadJobs.length === 0 && <p>No download jobs.</p>}
+            <ul className="job-list">
+              {downloadJobs.map((job) => <li key={job.job_id}>#{job.job_id} · {job.state}</li>)}
+            </ul>
+          </section>
           <section style={{ marginTop: "1rem" }}>
             <h2>Hidden Files</h2>
             {hiddenFiles.length === 0 ? (
@@ -993,6 +1087,28 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
           </section>
         </aside>
       </div>
+      {previewFile && (
+        <dialog ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="preview-dialog-title"
+          className="preview-dialog" onCancel={() => setPreviewFile(null)}>
+          <header className="row-inline">
+            <h2 id="preview-dialog-title">{previewFile.display_filename ?? `File ${previewFile.file_id}`}</h2>
+            <button type="button" onClick={() => setPreviewFile(null)}>Close</button>
+          </header>
+          {previewFile.content_type === "photos" ? (
+            <img src={client.mediaUrl(previewFile.file_id)} alt={previewFile.display_filename ?? "Photo preview"} />
+          ) : previewFile.content_type === "videos" ? (
+            <video controls src={client.mediaUrl(previewFile.file_id)} />
+          ) : (
+            <dl>
+              <dt>Sender</dt><dd>{previewFile.normalized_sender ?? "Unknown"}</dd>
+              <dt>Completeness</dt><dd>{previewFile.completeness}</dd>
+              <dt>Availability</dt><dd>{previewFile.availability}</dd>
+              <dt>Size</dt><dd>{previewFile.known_bytes === null ? "Unknown" : `${previewFile.known_bytes} B`}</dd>
+            </dl>
+          )}
+          <div className="row-inline">{fileActions(previewFile, true)}</div>
+        </dialog>
+      )}
     </div>
   );
 }
