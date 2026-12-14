@@ -45,7 +45,10 @@ pub async fn download_and_publish_cancellable(
     dest_rel_path: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<DownloadOutcome, ContractError> {
-    if catalog.list_blocked_file_ids()?.contains(&file_id) {
+    if !crate::policies::PolicyEngine(catalog)
+        .evaluate_file_permissions(file_id)?
+        .retrievable
+    {
         return Err(ContractError::Unauthorized(format!(
             "file {} is personally blocked",
             file_id.get()
@@ -56,7 +59,10 @@ pub async fn download_and_publish_cancellable(
     }
     let payload = retrieve_verified_file(catalog, pools, file_id).await?;
     // Re-check right before publishing in case a personal block landed during NNTP retrieval.
-    if catalog.list_blocked_file_ids()?.contains(&file_id) {
+    if !crate::policies::PolicyEngine(catalog)
+        .evaluate_file_permissions(file_id)?
+        .retrievable
+    {
         return Err(ContractError::Unauthorized(format!(
             "file {} is personally blocked",
             file_id.get()

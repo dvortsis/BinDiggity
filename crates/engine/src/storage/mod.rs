@@ -15,7 +15,7 @@ pub use ntfs_hardlink::{
 };
 pub use private_root::PrivateRootManager;
 
-use directory::Directory;
+pub(crate) use directory::{Directory, OpenMode};
 use schmooze_contracts::ContractError;
 
 fn persist(err: impl std::fmt::Display) -> ContractError {
@@ -54,6 +54,61 @@ fn validate_leaf(name: &str) -> Result<(), ContractError> {
         )));
     }
     Ok(())
+}
+
+/// Read at most max_bytes from a regular file under a managed storage directory.
+pub fn read_managed_file_prefix(
+    root: &PrivateRootManager,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ContractError> {
+    read_managed_file_prefix_checked(root, rel_path, max_bytes, None)?
+        .ok_or_else(|| persist("managed file is missing"))
+}
+
+/// Skip a stale local-copy record when the leaf is missing or its size changed.
+pub fn read_managed_file_prefix_checked(
+    root: &PrivateRootManager,
+    rel_path: &str,
+    max_bytes: usize,
+    expected_size: Option<u64>,
+) -> Result<Option<Vec<u8>>, ContractError> {
+    use std::io::Read;
+    let Some(file) = open_managed_file(root, rel_path)? else {
+        return Ok(None);
+    };
+    if let Some(size) = expected_size
+        && file.metadata().map_err(persist)?.len() != size
+    {
+        return Ok(None);
+    }
+    let mut prefix = Vec::new();
+    file.take(max_bytes as u64)
+        .read_to_end(&mut prefix)
+        .map_err(persist)?;
+    Ok(Some(prefix))
+}
+
+pub fn open_managed_file(
+    root: &PrivateRootManager,
+    rel_path: &str,
+) -> Result<Option<std::fs::File>, ContractError> {
+    let (parent, leaf) = rel_path
+        .rsplit_once('/')
+        .ok_or_else(|| ContractError::UnsafePathRedirection("missing managed directory".into()))?;
+    if !matches!(
+        parent.split('/').next(),
+        Some("downloads" | "cache" | "backups")
+    ) {
+        return Err(ContractError::UnsafePathRedirection(
+            "unknown managed directory".into(),
+        ));
+    }
+    let mut dir = std::sync::Arc::new(Directory::open(root.path())?);
+    for component in parent.split('/') {
+        dir = dir.child(component, false)?;
+    }
+    dir.leaf(leaf, OpenMode::Read)
 }
 
 fn link(

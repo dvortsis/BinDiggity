@@ -8,7 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 
 /// Unix uses fd-relative operations. Windows keeps each path component open
 /// without delete sharing while using its pathname to open a child.
-pub(super) struct Directory {
+pub(crate) struct Directory {
     pub file: File,
     #[cfg(windows)]
     pub path: PathBuf,
@@ -17,7 +17,7 @@ pub(super) struct Directory {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum OpenMode {
+pub(crate) enum OpenMode {
     Read,
     New,
     Lock,

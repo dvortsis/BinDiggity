@@ -287,7 +287,7 @@ impl Coordinator<'_> {
         reason: Option<&str>,
     ) -> Result<Vec<AutomationSwitchRow>, ContractError> {
         if !KNOWN_SWITCHES.contains(&key) {
-            return Err(persistence(format!("unknown automation switch {key}")));
+            return Err(ContractError::InvalidQuery(format!("unknown switch {key}")));
         }
         let mut handle = self.0.lock()?;
         let tx = handle

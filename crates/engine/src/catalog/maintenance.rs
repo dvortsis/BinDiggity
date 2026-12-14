@@ -218,7 +218,7 @@ const PRUNE_ELIGIBLE_SQL: &str = "
               OR (p.target_kind='real_set' AND p.target_id IN
                   (SELECT set_id FROM set_members WHERE file_id=c.file_id))
               OR (p.target_kind='source_observation' AND p.target_id IN
-                  (SELECT article_id FROM file_segments WHERE file_id=c.file_id))
+                  (SELECT l.location_id FROM file_segments s JOIN article_locations l ON l.article_id=s.article_id WHERE s.file_id=c.file_id))
           )
       )
       AND NOT EXISTS (SELECT 1 FROM selection_manifest_items i WHERE i.file_id=c.file_id)
@@ -290,6 +290,18 @@ fn build_prune_sets(
 }
 
 impl SqliteCatalog {
+    pub fn quick_check(&self) -> Result<(), ContractError> {
+        let result: String = self
+            .lock()?
+            .conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(persistence)?;
+        if result != "ok" {
+            return Err(persistence(result));
+        }
+        Ok(())
+    }
+
     pub fn list_saved_searches(&self) -> Result<Vec<SavedSearchRow>, ContractError> {
         let handle = self.lock()?;
         let mut stmt = handle
