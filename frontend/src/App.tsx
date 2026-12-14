@@ -757,12 +757,25 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
                 aria-controls="main-results"
                 tabIndex={ast.content_type === ct.id ? 0 : -1}
                 onKeyDown={(e) => {
-                  if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+                  const count = CONTENT_TYPES.length;
+                  let nextIdx: number;
+                  switch (e.key) {
+                    case "Home":
+                      nextIdx = 0;
+                      break;
+                    case "End":
+                      nextIdx = count - 1;
+                      break;
+                    case "ArrowRight":
+                      nextIdx = (idx + 1) % count;
+                      break;
+                    case "ArrowLeft":
+                      nextIdx = (idx - 1 + count) % count;
+                      break;
+                    default:
+                      return;
+                  }
                   e.preventDefault();
-                  const nextIdx =
-                    e.key === "ArrowRight"
-                      ? (idx + 1) % CONTENT_TYPES.length
-                      : (idx - 1 + CONTENT_TYPES.length) % CONTENT_TYPES.length;
                   const nextCt = CONTENT_TYPES[nextIdx].id;
                   setBranch(null);
                   resetPaginationAndUpdateAst((prev) => ({
