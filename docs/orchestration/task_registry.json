@@ -108,6 +108,16 @@
       "review_session": "0c72a4bd-c25c-4357-8ff6-310d0ef2c457",
       "status": "completed",
       "requirements": ["SEC-001", "SEC-004", "SEC-005", "MED-001", "API-001", "QA-002"]
+    },
+    {
+      "task_id": "PHASE2-CORE-ENGINE",
+      "phase": "phase-2",
+      "title": "Durable job store (0002_durable_jobs), atomic resumable NNTP crawl ingest, primary+fill failover retrieval, policy-gated download publish, server job/provider/group routes, and Phase 2 vertical gate",
+      "owner": "orchestrator",
+      "review_verdict": "APPROVED",
+      "review_session": "5f1b56ab-19b9-4d73-8d2e-17fad673af16",
+      "status": "completed",
+      "requirements": ["NNT-001", "NNT-003", "NNT-010", "DAT-004", "SRL-003", "EFM-001", "EFM-026", "EFM-027", "FIC-001", "SEC-001", "SEC-004", "API-001", "QA-002"]
     }
   ]
 }

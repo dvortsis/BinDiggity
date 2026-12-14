@@ -51,7 +51,7 @@ impl SqliteCatalog {
         let mut counts = IngestCounts::default();
         for record in records {
             let before = tx.total_changes();
-            ingest_one(&tx, record, revision)?;
+            ingest_one(&tx, record, revision, None)?;
             if tx.total_changes() == before {
                 counts.ignored += 1;
             } else {
@@ -70,7 +70,12 @@ impl SqliteCatalog {
     }
 }
 
-fn ingest_one(tx: &Transaction<'_>, r: &IngestRecord, revision: i64) -> Result<(), ContractError> {
+pub(crate) fn ingest_one(
+    tx: &Transaction<'_>,
+    r: &IngestRecord,
+    revision: i64,
+    normalized_subject_override: Option<&str>,
+) -> Result<(), ContractError> {
     let existing: Option<(i64, Option<String>)> = tx.prepare_cached(
         "SELECT a.article_id,a.message_id FROM article_locations l JOIN articles a USING(article_id)
          WHERE epoch_id=?1 AND article_number=?2"
@@ -105,13 +110,16 @@ fn ingest_one(tx: &Transaction<'_>, r: &IngestRecord, revision: i64) -> Result<(
     }
     // A logical file can have multiple source observations. Its first observation
     // initializes the file metadata; subsequent parts only establish relationships.
+    let norm_subject = normalized_subject_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| r.subject.to_lowercase());
     let inserted = tx.prepare_cached(
         "INSERT INTO files(file_id,content_type,display_filename,extension,normalized_subject,normalized_sender,
                            post_date_utc,known_bytes,completeness,availability,created_revision)
          VALUES(?,?,?,?,?,?,?,?,'unknown','unknown',?) ON CONFLICT(file_id) DO NOTHING"
     ).and_then(|mut q| q.execute(params![file,content_type_name(r.content_type),r.filename,
         r.filename.as_deref().and_then(|name| std::path::Path::new(name).extension()?.to_str()).map(str::to_lowercase),
-        r.subject.to_lowercase(),r.sender.as_deref().map(str::to_lowercase),r.post_date_utc,r.known_bytes,revision])).map_err(persistence)?;
+        norm_subject,r.sender.as_deref().map(str::to_lowercase),r.post_date_utc,r.known_bytes,revision])).map_err(persistence)?;
     if inserted != 0 {
         tx.prepare_cached("INSERT INTO files_fts(rowid,display_filename,normalized_subject,normalized_sender)
                            SELECT file_id,display_filename,normalized_subject,normalized_sender FROM files WHERE file_id=?")

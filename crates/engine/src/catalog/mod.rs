@@ -14,4 +14,4 @@ pub use containment::{
 pub use ingest::*;
 pub use interface::*;
 use read::content_type_name;
-pub use repository::{CheckpointMetrics, SqliteCatalog};
+pub use repository::{CheckpointMetrics, CrawlCandidate, SqliteCatalog};

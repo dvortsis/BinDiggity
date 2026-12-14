@@ -18,7 +18,7 @@ pub enum DestinationRoot {
     Backups,
 }
 impl DestinationRoot {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Downloads => "downloads",
             Self::Cache => "cache",

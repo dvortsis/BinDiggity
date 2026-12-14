@@ -1,7 +1,7 @@
 {
   "project": "schmoozeNET",
-  "current_phase": "phase-1-complete-ready-for-phase-2",
-  "last_verified_commit": "a9aaec9",
+  "current_phase": "phase-2-complete-ready-for-phase-3",
+  "last_verified_commit": "11ac732",
   "requirement_summary": {
     "total": 401,
     "mandatory": 396,
@@ -33,6 +33,20 @@
     "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
     "lockfile_audit": "199 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
   },
+  "phase2_evidence": {
+    "migrations": "0002_durable_jobs (STRICT durable_jobs table + idx_durable_jobs_active_dedupe)",
+    "windows_tests": "69 passed, 0 failed (contracts=3, desktop=6, engine=50, media-worker=1, nntp-sim=2, oracle=1, phase1_vertical_gate=2, phase2_durable_core_gate=4); fmt --check and clippy -D warnings clean",
+    "linux_docker_tests": "67 passed, 0 failed (contracts=3, desktop=5, engine=49, media-worker=1, nntp-sim=2, oracle=1, phase1_vertical_gate=2, phase2_durable_core_gate=4); clippy -D warnings clean",
+    "claude_reviews": {
+      "phase2_core_engine": "APPROVED (session 5f1b56ab-19b9-4d73-8d2e-17fad673af16)"
+    },
+    "deferred_to_phase3_or_4": [
+      "Background worker execution loop driving queued durable_jobs to completion",
+      "POST /api/v1/jobs HTTP enqueue endpoint (with worker cancellation signaling)"
+    ],
+    "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
+    "lockfile_audit": "199 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
+  },
   "active_tasks": [],
   "completed_tasks": [
     "TASK-001",
@@ -46,15 +60,17 @@
     "PHASE1-WORKER-D",
     "PHASE1-WORKER-B",
     "PHASE1-WORKER-A",
-    "PHASE1-INTEGRATOR"
+    "PHASE1-INTEGRATOR",
+    "PHASE2-CORE-ENGINE"
   ],
-  "ready_tasks": ["PHASE2-CORE-ENGINE"],
+  "ready_tasks": ["PHASE3-BROWSING-GROUPING"],
   "blocked_tasks": [],
   "codex_review_session_id": "01a271ad-1201-7752-bb81-95e3b59cb570",
   "claude_review_sessions": {
     "worker_b": "87c81a67-6de9-4a79-b91e-ed0569748fac",
     "worker_a": "7fcf2373-a50b-4f1f-be2c-34555e9497bf",
-    "integrator_server": "0c72a4bd-c25c-4357-8ff6-310d0ef2c457"
+    "integrator_server": "0c72a4bd-c25c-4357-8ff6-310d0ef2c457",
+    "phase2_core_engine": "5f1b56ab-19b9-4d73-8d2e-17fad673af16"
   },
-  "updated_at": "2026-12-14T01:55:00Z"
+  "updated_at": "2026-12-14T02:51:00Z"
 }

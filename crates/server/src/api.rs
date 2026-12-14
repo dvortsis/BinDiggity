@@ -9,9 +9,10 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use schmooze_contracts::{ContractError, FileId, HealthResponse, Projection, QueryAst};
+use schmooze_contracts::{ContractError, FileId, HealthResponse, JobId, Projection, QueryAst};
 use schmooze_engine::catalog::{CatalogReadRepository, SqliteCatalog};
-use schmooze_engine::query::compile_query;
+use schmooze_engine::jobs::JobStore;
+use schmooze_engine::query::{QueryInputs, compile_with_inputs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -30,6 +31,8 @@ impl AppState {
         events: Arc<EventBus>,
         media: Arc<MediaRegistry>,
     ) -> Result<Arc<Self>, ContractError> {
+        // Reconcile any interrupted `running` jobs from an unclean shutdown fail-closed at startup.
+        JobStore(&catalog).reconcile_interrupted_jobs()?;
         // Hydrate persisted personal blocks from `policy_rules` fail-closed at startup.
         let blocked = catalog.list_blocked_file_ids()?;
         auth.seed_blocked_files(blocked);
@@ -53,6 +56,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/selections", post(create_selection_handler))
         .route("/api/v1/events", get(events_handler))
         .route("/api/v1/media/{id}", get(media_handler))
+        .route("/api/v1/providers", get(providers_handler))
+        .route("/api/v1/groups", get(groups_handler))
+        .route("/api/v1/jobs", get(jobs_list_handler))
+        .route("/api/v1/jobs/{id}", get(job_get_handler))
+        .route("/api/v1/jobs/{id}/pause", post(job_pause_handler))
+        .route("/api/v1/jobs/{id}/resume", post(job_resume_handler))
+        .route("/api/v1/jobs/{id}/cancel", post(job_cancel_handler))
         .with_state(state)
 }
 
@@ -275,15 +285,33 @@ async fn block_file_handler(
         .into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QueryPayload {
+    WithInputs {
+        ast: QueryAst,
+        search_phrase: Option<String>,
+    },
+    Plain(QueryAst),
+}
+
 async fn query_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(ast): Json<QueryAst>,
+    Json(payload): Json<QueryPayload>,
 ) -> Response {
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
-    let compiled = match compile_query(&ast) {
+    let (ast, search_phrase) = match payload {
+        QueryPayload::WithInputs { ast, search_phrase } => (ast, search_phrase),
+        QueryPayload::Plain(ast) => (ast, None),
+    };
+    let inputs = QueryInputs {
+        search_phrase: search_phrase.as_deref(),
+        ..Default::default()
+    };
+    let compiled = match compile_with_inputs(&ast, &inputs) {
         Ok(c) => c,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, "invalid_query", err.to_string()),
     };
@@ -435,4 +463,174 @@ async fn media_handler(
         file_id,
         &headers,
     )
+}
+
+fn json_ok(value: Value) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(value),
+    )
+        .into_response()
+}
+
+async fn providers_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
+        return auth_error_response(err);
+    }
+    let Ok(rows) = state.catalog.list_provider_endpoints() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "catalog_error",
+            "unable to list provider endpoints",
+        );
+    };
+    let providers: Vec<Value> = rows
+        .into_iter()
+        .map(|p| {
+            json!({
+                "endpoint_id": p.endpoint_id,
+                "name": p.name,
+                "host": p.host,
+                "port": p.port,
+                "tls_mode": p.tls_mode,
+                "role": p.role,
+                "max_connections": p.max_connections,
+            })
+        })
+        .collect();
+    json_ok(json!({ "providers": providers }))
+}
+
+async fn groups_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
+        return auth_error_response(err);
+    }
+    let Ok(rows) = state.catalog.list_newsgroups() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "catalog_error",
+            "unable to list newsgroups",
+        );
+    };
+    let groups: Vec<Value> = rows
+        .into_iter()
+        .map(|g| {
+            json!({
+                "group_id": g.group_id,
+                "group_name": g.group_name,
+                "followed": g.followed,
+            })
+        })
+        .collect();
+    json_ok(json!({ "groups": groups }))
+}
+
+async fn jobs_list_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
+        return auth_error_response(err);
+    }
+    let Ok(jobs) = JobStore(&state.catalog).list() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "jobs_error",
+            "unable to list jobs",
+        );
+    };
+    json_ok(json!({ "jobs": jobs }))
+}
+
+async fn job_get_handler(
+    State(state): State<Arc<AppState>>,
+    Path(raw_id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
+        return auth_error_response(err);
+    }
+    let Some(job_id) = JobId::new(raw_id) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_job_id", "invalid job id");
+    };
+    match JobStore(&state.catalog).get(job_id) {
+        Ok(Some(job)) => json_ok(json!(job)),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "job_not_found", "job not found"),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "jobs_error",
+            "unable to load job",
+        ),
+    }
+}
+
+async fn job_transition(
+    state: Arc<AppState>,
+    raw_id: i64,
+    headers: HeaderMap,
+    action: &str,
+) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
+        return auth_error_response(err);
+    }
+    let Some(job_id) = JobId::new(raw_id) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_job_id", "invalid job id");
+    };
+    let store = JobStore(&state.catalog);
+    let updated = match action {
+        "pause" => store.pause(job_id),
+        "resume" => store.resume(job_id),
+        "cancel" => store.cancel(job_id),
+        _ => Ok(false),
+    };
+    let Ok(changed) = updated else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "jobs_error",
+            "unable to update job",
+        );
+    };
+    let job = match store.get(job_id) {
+        Ok(Some(job)) => job,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "job_not_found", "job not found"),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "jobs_error",
+                "unable to load job",
+            );
+        }
+    };
+    if changed {
+        state.events.publish(
+            "job_updated",
+            json!({ "job_id": job.job_id, "state": job.state }),
+        );
+    }
+    json_ok(json!({ "changed": changed, "job": job }))
+}
+
+async fn job_pause_handler(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    job_transition(state, job_id, headers, "pause").await
+}
+
+async fn job_resume_handler(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    job_transition(state, job_id, headers, "resume").await
+}
+
+async fn job_cancel_handler(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    job_transition(state, job_id, headers, "cancel").await
 }

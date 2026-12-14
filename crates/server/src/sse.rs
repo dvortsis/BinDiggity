@@ -294,6 +294,9 @@ async fn forward_live_events(
     loop {
         tokio::select! {
             biased;
+            _ = tx.closed() => {
+                break;
+            }
             changed = rev_rx.changed() => {
                 if changed.is_err() || !auth.is_session_active(session_token) {
                     let _ = tx.try_send(Ok(Bytes::from(
