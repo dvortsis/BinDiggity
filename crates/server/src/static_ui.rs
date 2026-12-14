@@ -1,7 +1,7 @@
-use crate::{AppState, build_router};
+use crate::{AppState, api::auth_error_response, build_router};
 use axum::{
     Json, Router,
-    http::{Method, StatusCode, Uri, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::IntoResponse,
 };
 use std::{
@@ -10,15 +10,20 @@ use std::{
     sync::Arc,
 };
 
-const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 pub fn build_router_with_static_ui(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
     let root = static_dir
         .and_then(|dir| dir.canonicalize().ok())
         .filter(|dir| dir.is_dir());
-    build_router(state).fallback(move |method: Method, uri: Uri| {
+    let auth = state.auth.clone();
+    build_router(state).fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
         let root = root.clone();
+        let auth = auth.clone();
         async move {
+            if let Err(err) = auth.validate_host_and_origin(&method, &headers) {
+                return auth_error_response(err);
+            }
             let path = uri.path();
             if path == "/api" || path.starts_with("/api/") {
                 return (

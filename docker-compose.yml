@@ -6,16 +6,23 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     tmpfs: ["/tmp"]
-    # Terminate TLS at a reverse proxy and preserve Host (including port 8080).
+    # The TLS reverse proxy on this machine forwards the original public Host.
     ports: ["127.0.0.1:8080:8080"]
     environment:
       SCHMOOZE_DEDICATED_HOSTNAME: ${SCHMOOZE_DEDICATED_HOSTNAME:?Set the dedicated HTTPS hostname}
       SCHMOOZE_HOSTNAME_IS_DEDICATED: ${SCHMOOZE_HOSTNAME_IS_DEDICATED:-false}
-      # Set to true or 1 only for a dedicated hostname. Supply an Argon2id PHC hash.
-      SCHMOOZE_ADMIN_PASSWORD_HASH: ${SCHMOOZE_ADMIN_PASSWORD_HASH:?Set the Argon2id admin password hash}
+      # Leave unset for HTTPS on port 443. Export the public port for other listeners.
+      SCHMOOZE_PUBLIC_PORT:
+      SCHMOOZE_ADMIN_PASSWORD_HASH_FILE: /run/secrets/schmooze_admin_hash
+    secrets:
+      - schmooze_admin_hash
     volumes:
       # Use local storage supporting SQLite WAL and owner-only permissions.
-      - data:/data
+      - data:/var/lib/schmoozenet/UsenetData
 
 volumes:
   data:
+
+secrets:
+  schmooze_admin_hash:
+    file: ${SCHMOOZE_ADMIN_HASH_PATH:-/etc/schmoozenet/admin.hash}

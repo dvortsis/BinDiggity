@@ -1,3 +1,4 @@
+use schmooze_engine::storage::PrivateRootManager;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString, c_void},
@@ -101,6 +102,47 @@ impl RootLocator {
     }
 }
 
+/// Resolve a persisted selection before opening the catalog. Picking an ordinary
+/// parent lets the engine create UsenetData with its private DACL at creation.
+pub fn open_configured_root(
+    pick_root: bool,
+) -> Result<Option<PrivateRootManager>, Box<dyn std::error::Error>> {
+    let config_dir = PathBuf::from(
+        std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is required for the root locator")?,
+    )
+    .join("schmoozeNET");
+    let marker = ".schmoozenet-root.json";
+    if pick_root {
+        let selected = Win32RootFolderPicker
+            .pick_root()?
+            .ok_or("data folder selection cancelled")?;
+        let path = if selected.join(marker).try_exists()? {
+            selected
+        } else {
+            selected.join("UsenetData")
+        };
+        let root = PrivateRootManager::open(&path)?;
+        let locator = RootLocator::from_directory(root.path(), root.root_uuid().parse()?)?;
+        fs::create_dir_all(&config_dir)?;
+        locator.save(&config_dir)?;
+        return Ok(Some(root));
+    }
+    let locator = match RootLocator::load(&config_dir) {
+        Ok(locator) => locator,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let actual = RootLocator::from_directory(&locator.root_path, locator.root_uuid)?;
+    if actual != locator || !actual.root_path.join(marker).try_exists()? {
+        return Err("saved data root moved or its marker is missing; use --pick-root".into());
+    }
+    let root = PrivateRootManager::open(&actual.root_path)?;
+    if root.root_uuid().parse::<Uuid>()? != locator.root_uuid {
+        return Err("saved data root UUID differs from its marker; use --pick-root".into());
+    }
+    Ok(Some(root))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct CredentialsLockedReentryRequired;
 
@@ -193,7 +235,9 @@ unsafe extern "system" {
 }
 impl RootFolderPicker for Win32RootFolderPicker {
     fn pick_root(&self) -> io::Result<Option<PathBuf>> {
-        let title = wide(OsStr::new("Select the schmoozeNET data folder"));
+        let title = wide(OsStr::new(
+            "Select an existing schmoozeNET data folder or a parent for UsenetData",
+        ));
         let mut display = [0u16; 260];
         let mut path = vec![0u16; 32768];
         let info = BrowseInfo {

@@ -9,150 +9,15 @@ use schmooze_engine::{
 use schmooze_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router, random_256bit_hex,
 };
-use serde_json::{Value, json};
-use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use serde_json::json;
+use std::{fs, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
-use uuid::Uuid;
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "schmooze_phase6_gate_{label}_{}_{}",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct HttpResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl HttpResponse {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
-            panic!(
-                "invalid json ({e}) for status {}: {}",
-                self.status,
-                String::from_utf8_lossy(&self.body)
-            )
-        })
-    }
-}
-
-async fn send_http(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    extra_headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-) -> HttpResponse {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let payload = body.unwrap_or(&[]);
-    let mut req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
-    for (k, v) in extra_headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if body.is_some() {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
-        ));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    if !payload.is_empty() {
-        stream.write_all(payload).await.unwrap();
-    }
-    stream.flush().await.unwrap();
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head_text = String::from_utf8_lossy(&raw[..head_end]);
-    let mut lines = head_text.split("\r\n");
-    let status: u16 = lines
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let mut headers = Vec::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-        }
-    }
-    HttpResponse {
-        status,
-        headers,
-        body: raw[head_end + 4..].to_vec(),
-    }
-}
-
-struct Client {
-    addr: SocketAddr,
-    cookie: String,
-    csrf: String,
-}
-impl Client {
-    async fn request(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<Value>,
-        range: Option<&str>,
-    ) -> HttpResponse {
-        let host = self.addr.to_string();
-        let origin = format!("http://{host}");
-        let mut headers = vec![
-            ("Host", host.as_str()),
-            ("Origin", origin.as_str()),
-            ("Cookie", &self.cookie),
-            ("X-CSRF-Token", &self.csrf),
-        ];
-        if let Some(range) = range {
-            headers.push(("Range", range));
-        }
-        send_http(
-            self.addr,
-            method,
-            path,
-            &headers,
-            body.map(|v| v.to_string()).as_deref().map(str::as_bytes),
-        )
-        .await
-    }
-    async fn get(&self, path: &str) -> HttpResponse {
-        self.request("GET", path, None, None).await
-    }
-    async fn post(&self, path: &str, body: Value) -> HttpResponse {
-        self.request("POST", path, Some(body), None).await
-    }
-}
+#[path = "support/phase6_http.rs"]
+mod http;
+use http::{Client, TempDir, send_http};
 
 struct Fixture {
     client: Client,
@@ -310,11 +175,13 @@ async fn concurrent_png_preview_thumbnail_download_and_purge() {
         "schmooze-media-worker{}",
         std::env::consts::EXE_SUFFIX
     ));
-    let available = worker.is_file();
-    if available {
-        f.state
-            .attach_thumbnail_decoder(Arc::new(WorkerBroker::new(&worker).unwrap()));
-    }
+    assert!(
+        worker.is_file(),
+        "missing {}: run cargo build --workspace --bins",
+        worker.display()
+    );
+    f.state
+        .attach_thumbnail_decoder(Arc::new(WorkerBroker::new(&worker).unwrap()));
     let (media, thumb, download, purge) = tokio::join!(
         c.get("/api/v1/media/1"),
         c.get("/api/v1/media/1/thumbnail?edge=128"),
@@ -348,17 +215,12 @@ async fn concurrent_png_preview_thumbnail_download_and_purge() {
     let after = c.get("/api/v1/media/1").await;
     assert_eq!(after.status, 200);
     assert_eq!(after.body, png);
-    if available {
-        assert_eq!(
-            thumb.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&thumb.body)
-        );
-        let decoded = image::load_from_memory_with_format(&thumb.body, ImageFormat::Png).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (128, 128));
-    } else {
-        assert_eq!(thumb.status, 503);
-        eprintln!("Worker binary absent: thumbnail endpoint returned unavailable");
-    }
+    assert_eq!(
+        thumb.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&thumb.body)
+    );
+    let decoded = image::load_from_memory_with_format(&thumb.body, ImageFormat::Png).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (128, 128));
 }

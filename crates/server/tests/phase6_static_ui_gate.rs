@@ -59,10 +59,21 @@ impl Server {
         headers: &str,
         body: &str,
     ) -> (u16, String, String) {
+        self.request_with_host(method, path, &self.addr.to_string(), headers, body)
+            .await
+    }
+
+    async fn request_with_host(
+        &self,
+        method: &str,
+        path: &str,
+        host: &str,
+        headers: &str,
+        body: &str,
+    ) -> (u16, String, String) {
         let mut socket = TcpStream::connect(self.addr).await.unwrap();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}",
-            self.addr,
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}",
             body.len()
         );
         socket.write_all(request.as_bytes()).await.unwrap();
@@ -96,7 +107,7 @@ async fn static_assets_spa_and_api_namespace() {
         assert_eq!(body, "test index");
         let headers = headers.to_ascii_lowercase();
         for header in [
-            "content-security-policy: default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'",
+            "content-security-policy: default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
             "x-content-type-options: nosniff",
             "x-frame-options: deny",
             "referrer-policy: no-referrer",
@@ -106,6 +117,32 @@ async fn static_assets_spa_and_api_namespace() {
             assert!(headers.lines().any(|line| line == header), "{header}");
         }
     }
+    for (method, path) in [
+        ("GET", "/"),
+        ("HEAD", "/"),
+        ("GET", "/app.mjs"),
+        ("GET", "/api/unknown"),
+    ] {
+        let (status, _, _) = server
+            .request_with_host(method, path, "foreign.example", "", "")
+            .await;
+        assert_eq!(status, 403, "{method} {path}");
+    }
+    let (status, _, body) = server.request("HEAD", "/", "", "").await;
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert_eq!(
+        server
+            .request("GET", "/", "Origin: https://foreign.example\r\n", "")
+            .await
+            .0,
+        403
+    );
+    let origin = format!("Origin: http://{}\r\n", server.addr);
+    assert_eq!(
+        server.request("POST", "/index.html", &origin, "").await.0,
+        405
+    );
     let (status, headers, body) = server.request("GET", "/app.mjs?v=1", "", "").await;
     assert_eq!(status, 200);
     assert!(headers.contains("text/javascript"));
