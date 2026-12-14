@@ -69,12 +69,7 @@ async fn starttls_refusal_closes_before_authentication() {
     server.await.unwrap();
 }
 
-#[tokio::test]
-async fn starttls_refreshes_capabilities_inside_verified_tls() {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), false);
-    endpoint.credentials = None;
+fn tls_acceptor(cert: &rcgen::CertifiedKey) -> tokio_rustls::TlsAcceptor {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -86,6 +81,53 @@ async fn starttls_refreshes_capabilities_inside_verified_tls() {
         rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
     )
     .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
+#[tokio::test]
+async fn starttls_untrusted_certificate_fails_before_authentication() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), false);
+    endpoint.roots = default_root_cert_store(None).unwrap();
+    let acceptor = tls_acceptor(&cert);
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        tcp.write_all(b"200 ready\r\n").await.unwrap();
+        let mut command = [0; 10];
+        tcp.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command, b"STARTTLS\r\n");
+        tcp.write_all(b"382 begin TLS\r\n").await.unwrap();
+        let err = acceptor
+            .accept(&mut tcp)
+            .await
+            .expect_err("untrusted handshake succeeded");
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::AlertReceived(
+                rustls::AlertDescription::UnknownCA
+            ))
+        ));
+        // Only the TLS handshake followed STARTTLS. No plaintext AUTHINFO fallback.
+        assert_eq!(tcp.read(&mut command).await.unwrap(), 0);
+    });
+    let pool = Pool::new_with_tls_mode(endpoint, NonZeroUsize::MIN, true).unwrap();
+    timeout(std::time::Duration::from_secs(5), async {
+        assert!(matches!(pool.acquire().await, Err(Error::Tls)));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn starttls_refreshes_capabilities_inside_verified_tls() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), false);
+    endpoint.credentials = None;
+    let acceptor = tls_acceptor(&cert);
     let server = tokio::spawn(async move {
         let (mut tcp, _) = listener.accept().await.unwrap();
         tcp.write_all(b"201 ready\r\n").await.unwrap();
@@ -93,10 +135,7 @@ async fn starttls_refreshes_capabilities_inside_verified_tls() {
         tcp.read_exact(&mut command).await.unwrap();
         assert_eq!(&command, b"STARTTLS\r\n");
         tcp.write_all(b"382 begin TLS\r\n").await.unwrap();
-        let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(config))
-            .accept(tcp)
-            .await
-            .unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
         let mut command = [0; 14];
         tls.read_exact(&mut command).await.unwrap();
         assert_eq!(&command, b"CAPABILITIES\r\n");

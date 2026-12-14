@@ -1486,6 +1486,19 @@ describe("session lifecycle", () => {
     expect(fetchMock.mock.calls.find(([url]) => url.endsWith("/query"))?.[1].headers).toMatchObject({ "X-CSRF-Token": "desktop-token" });
   });
 
+  it("shows restart guidance when the bootstrap nonce was already consumed", async () => {
+    history.replaceState(null, "", "/#bootstrap=used");
+    onTestFinished(() => history.replaceState(null, "", "/"));
+    sessionServer(url => {
+      if (url.endsWith("/bootstrap")) return Response.json({ error: "bootstrap_consumed" }, { status: 401 });
+    });
+    const root = mountApp(new ApiClient());
+    await flushAsync();
+    expect(root.querySelector('[role="alert"]')?.textContent).toBe(
+      "This single-use bootstrap nonce has already been used. Restart schmooze-app to generate a new nonce in runtime/bootstrap.nonce."
+    );
+  });
+
   it("unlocks manually and clears a revoked session on a protected auxiliary request", async () => {
     const fetchMock = sessionServer(url => {
       if (url.endsWith("/status")) return Response.json({ mode: "loopback", authenticated: false });

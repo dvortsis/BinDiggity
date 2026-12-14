@@ -5,7 +5,7 @@ use std::{
     error::Error,
     fs,
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -164,8 +164,19 @@ fn main() -> AppResult<()> {
 }
 
 fn healthcheck(bind: SocketAddr) -> AppResult<()> {
+    let target_ip = if bind.is_ipv6() {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    let target = SocketAddr::new(target_ip, bind.port());
     let authority = match env::var("SCHMOOZE_MODE").as_deref() {
-        Ok("loopback") | Err(env::VarError::NotPresent) => bind.to_string(),
+        Ok("loopback") | Err(env::VarError::NotPresent) => if bind.ip().is_unspecified() {
+            target
+        } else {
+            bind
+        }
+        .to_string(),
         Ok("docker") => {
             let host = schmooze_server::auth::validate_dedicated_hostname(
                 env::var("SCHMOOZE_DEDICATED_HOSTNAME").ok().as_deref(),
@@ -179,7 +190,6 @@ fn healthcheck(bind: SocketAddr) -> AppResult<()> {
         _ => return Err("SCHMOOZE_MODE must be loopback or docker".into()),
     };
     let timeout = Duration::from_secs(2);
-    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, bind.port()));
     let mut stream = TcpStream::connect_timeout(&target, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;

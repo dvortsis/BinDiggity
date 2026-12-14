@@ -6,7 +6,11 @@ mod http;
 
 use http::{Client, HttpResponse, TempDir, send_http};
 use image::{ImageBuffer, ImageFormat, Rgb};
-use schmooze_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimServer};
+use schmooze_engine::{catalog::SqliteCatalog, storage::PrivateRootManager};
+use schmooze_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimHandle, SimServer};
+use schmooze_server::{
+    AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -14,6 +18,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::Arc,
     time::Duration,
 };
 use tokio::time::{sleep, timeout};
@@ -49,14 +54,19 @@ impl Drop for RunningApp {
 }
 
 impl RunningApp {
-    async fn start(dir: &Path, ca: Option<&Path>) -> (Self, Client) {
+    async fn start(
+        dir: &Path,
+        bind: &str,
+        ca: Option<&Path>,
+        secret: Option<&Path>,
+    ) -> (Self, Client) {
         let root = dir.join("root");
         let dist = dir.join("dist");
         fs::create_dir_all(&dist).unwrap();
         fs::write(dist.join("index.html"), "qualification UI").unwrap();
         let mut cmd = Command::new(binary("schmooze-app"));
         cmd.env("SCHMOOZE_MODE", "loopback")
-            .env("SCHMOOZE_BIND", "127.0.0.1:0")
+            .env("SCHMOOZE_BIND", bind)
             .env("SCHMOOZE_DATA_ROOT", &root)
             .env("SCHMOOZE_STATIC_DIR", &dist)
             .env("SCHMOOZE_MEDIA_WORKER", binary("schmooze-media-worker"))
@@ -64,6 +74,9 @@ impl RunningApp {
             .env_remove("SCHMOOZE_CA_CERT_FILE");
         if let Some(ca) = ca {
             cmd.env("SCHMOOZE_CA_CERT_FILE", ca);
+        }
+        if let Some(secret) = secret {
+            cmd.env("SCHMOOZE_PROVIDER_CREDENTIALS_FILE", secret);
         }
         let mut app = Self(cmd.spawn().unwrap());
         let addr: SocketAddr = timeout(Duration::from_secs(30), async {
@@ -165,7 +178,7 @@ async fn bootstrap(client: &mut Client, nonce: &str) {
 #[tokio::test]
 async fn loopback_binary_bootstrap_and_healthcheck() {
     let tmp = TempDir::new("binary_smoke");
-    let (app, mut client) = RunningApp::start(&tmp.0, None).await;
+    let (app, mut client) = RunningApp::start(&tmp.0, "127.0.0.1:0", None, None).await;
     assert_eq!(client.get("/").await.body, b"qualification UI");
     unlock(&mut client, &tmp.0.join("root")).await;
     let status = Command::new(binary("schmooze-app"))
@@ -175,6 +188,25 @@ async fn loopback_binary_bootstrap_and_healthcheck() {
         .status()
         .unwrap();
     assert!(status.success(), "healthcheck failed: {status}");
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn ipv6_healthcheck_uses_bracketed_loopback_authority() {
+    let tmp = TempDir::new("ipv6_health");
+    let (app, client) = RunningApp::start(&tmp.0, "[::1]:0", None, None).await;
+    for bind in [
+        client.addr.to_string(),
+        format!("[::]:{}", client.addr.port()),
+    ] {
+        let status = Command::new(binary("schmooze-app"))
+            .arg("--healthcheck")
+            .env("SCHMOOZE_MODE", "loopback")
+            .env("SCHMOOZE_BIND", bind)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
     app.stop().await;
 }
 
@@ -231,6 +263,167 @@ fn assert_redacted(response: &HttpResponse) {
     }
 }
 
+// The original peer accepts the saved pair. The other peer terminates the
+// session on any AUTHINFO command, including an attempted username alone.
+async fn tls_peers(dir: &Path) -> (SimHandle, SimHandle, PathBuf) {
+    let config = SimConfig {
+        require_auth: true,
+        expected_user: USER.into(),
+        expected_pass: PASSWORD.into(),
+        ..Default::default()
+    };
+    let original = SimServer::start(config.clone()).await.unwrap();
+    let other = SimServer::start(SimConfig {
+        fault: Some(SimFault::DropConnectionOnCommand("AUTHINFO".into())),
+        ..config
+    })
+    .await
+    .unwrap();
+    let ca = dir.join("peers.pem");
+    fs::write(
+        &ca,
+        sim_cert_pem(&original.cert_der) + &sim_cert_pem(&other.cert_der),
+    )
+    .unwrap();
+    (original, other, ca)
+}
+
+fn provider_config(name: &str, host: &str, port: u16) -> Value {
+    json!({"name":name,"host":host,"port":port,"tls_mode":"implicit_tls","role":"primary","max_connections":1})
+}
+
+async fn assert_pool_auth(state: &AppState, authenticated: bool) {
+    let pools = state.media_coordinator.pools();
+    assert_eq!(pools.len(), 1);
+    let session = pools[0].acquire().await.unwrap();
+    // The simulator advertises AUTHINFO only until a successful login.
+    assert_eq!(
+        !session.capabilities().contains_key("AUTHINFO"),
+        authenticated
+    );
+    session.quit().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_update_preserves_login_and_host_change_clears_it() {
+    let tmp = TempDir::new("host_change");
+    let (original, other, ca) = tls_peers(&tmp.0).await;
+    let (state, client, server) = provider_api(&tmp, Some(ca), None).await;
+    let config = provider_config("original", "localhost", original.addr.port());
+    let mut with_credentials = config.clone();
+    with_credentials["username"] = json!(USER);
+    with_credentials["password"] = json!(PASSWORD);
+    let created = success_json(&client.post(PROVIDERS, with_credentials).await);
+    let id = created["provider"]["endpoint_id"].as_str().unwrap();
+    let path = format!("{PROVIDERS}/{id}");
+
+    let mut partial = config.clone();
+    partial["username"] = json!("only-user");
+    partial["name"] = json!("rejected change");
+    let rejected = client.request("PUT", &path, Some(partial), None).await;
+    assert_eq!(rejected.status, 400);
+    assert!(!String::from_utf8_lossy(&rejected.body).contains("only-user"));
+    assert_eq!(
+        success_json(&client.get(PROVIDERS).await)["providers"],
+        json!([created["provider"]])
+    );
+    assert_eq!(created["provider"]["has_credentials"], true);
+    assert_pool_auth(&state, true).await;
+
+    let changed = provider_config("original", "127.0.0.1", other.addr.port());
+    let result = success_json(&client.request("PUT", &path, Some(changed), None).await);
+    assert_eq!(result["provider"]["has_credentials"], false);
+    assert_pool_auth(&state, false).await;
+    let restored = success_json(&client.request("PUT", &path, Some(config), None).await);
+    assert_eq!(restored["provider"]["has_credentials"], false);
+    assert_pool_auth(&state, false).await;
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn deleting_unused_provider_and_reusing_id_drops_private_login() {
+    let tmp = TempDir::new("private_id_reuse");
+    let (_, client, server) = provider_api(&tmp, None, None).await;
+    let mut config = provider_config("first", "one.example", 563);
+    config["username"] = json!(USER);
+    config["password"] = json!(PASSWORD);
+    let created = success_json(&client.post(PROVIDERS, config).await);
+    assert_eq!(created["provider"]["has_credentials"], true);
+    let id = created["provider"]["endpoint_id"].as_str().unwrap();
+    let removed = success_json(
+        &client
+            .request("DELETE", &format!("{PROVIDERS}/{id}"), None, None)
+            .await,
+    );
+    assert_eq!(removed["status"], "deleted");
+    let reused = success_json(
+        &client
+            .post(PROVIDERS, provider_config("second", "two.example", 563))
+            .await,
+    );
+    assert_eq!(reused["provider"]["endpoint_id"], id);
+    assert_eq!(reused["provider"]["has_credentials"], false);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn mounted_logins_require_matching_targets_after_id_reuse_and_renaming() {
+    let tmp = TempDir::new("mounted_pins");
+    let (original, other, ca) = tls_peers(&tmp.0).await;
+    let pin = json!({"host":"localhost","port":original.addr.port(),"tls_mode":"implicit_tls","username":USER,"password":PASSWORD});
+    let secret = tmp.0.join("mounted.json");
+    fs::write(
+        &secret,
+        json!({"version":1,"entries":{"1":pin},"name_entries":{"by-name":pin}}).to_string(),
+    )
+    .unwrap();
+    let (state, client, server) = provider_api(&tmp, Some(ca), Some(secret)).await;
+    let matching = provider_config("by-id", "localhost", original.addr.port());
+    let created = success_json(&client.post(PROVIDERS, matching).await);
+    assert_eq!(created["provider"]["endpoint_id"], "1");
+    assert_eq!(created["provider"]["has_credentials"], true);
+    let path = format!("{PROVIDERS}/1");
+    let mut partial = provider_config("by-id", "localhost", original.addr.port());
+    partial["username"] = json!("only-user");
+    let rejected = client.request("PUT", &path, Some(partial), None).await;
+    assert_eq!(rejected.status, 400);
+    assert_eq!(
+        rejected.json()["message"],
+        "invalid query AST: both username and password are required to update provider credentials"
+    );
+    assert_pool_auth(&state, true).await;
+    assert_eq!(
+        success_json(&client.request("DELETE", &path, None, None).await)["status"],
+        "deleted"
+    );
+
+    let mut mismatched = provider_config("reused", "127.0.0.1", other.addr.port());
+    let reused = success_json(&client.post(PROVIDERS, mismatched.clone()).await);
+    assert_eq!(reused["provider"]["endpoint_id"], "1");
+    assert_eq!(reused["provider"]["has_credentials"], false);
+    assert_pool_auth(&state, false).await;
+    // Retain ID 1 so the following provider can only find the mounted name entry.
+    mismatched["role"] = json!("disabled");
+    success_json(&client.request("PUT", &path, Some(mismatched), None).await);
+    let mut renamed = provider_config("unrelated", "127.0.0.1", other.addr.port());
+    let second = success_json(&client.post(PROVIDERS, renamed.clone()).await);
+    let id = second["provider"]["endpoint_id"].as_str().unwrap();
+    assert_ne!(id, "1");
+    let path = format!("{PROVIDERS}/{id}");
+    renamed["name"] = json!("by-name");
+    let changed = success_json(&client.request("PUT", &path, Some(renamed), None).await);
+    assert_eq!(changed["provider"]["has_credentials"], false);
+    assert_pool_auth(&state, false).await;
+    let matching = provider_config("by-name", "localhost", original.addr.port());
+    let updated = success_json(&client.request("PUT", &path, Some(matching), None).await);
+    assert_eq!(updated["provider"]["has_credentials"], true);
+    assert_pool_auth(&state, true).await;
+    server.abort();
+    let _ = server.await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_crawl_thumbnail_download_and_revocation() {
     let tmp = TempDir::new("e2e_provider");
@@ -269,7 +462,7 @@ async fn provider_crawl_thumbnail_download_and_revocation() {
     let fill = binary_fill::BinaryFill::start(&png).await;
     let ca = tmp.0.join("providers.pem");
     fs::write(&ca, sim_cert_pem(&sim.cert_der) + binary_fill::CERT).unwrap();
-    let (app, mut client) = RunningApp::start(&tmp.0, Some(&ca)).await;
+    let (app, mut client) = RunningApp::start(&tmp.0, "127.0.0.1:0", Some(&ca), None).await;
     unlock(&mut client, &root).await;
     let provider = json!({"name":"sim","host":"127.0.0.1","port":sim.addr.port(),"tls_mode":"implicit_tls",
         "role":"primary","max_connections":2,"username":USER,"password":PASSWORD});
@@ -375,14 +568,11 @@ async fn provider_crawl_thumbnail_download_and_revocation() {
     app.stop().await;
 }
 
-#[tokio::test]
-async fn authenticated_provider_crud_with_mounted_secret() {
-    use schmooze_engine::{catalog::SqliteCatalog, storage::PrivateRootManager};
-    use schmooze_server::{
-        AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router,
-    };
-    use std::sync::Arc;
-    let tmp = TempDir::new("mounted_secret");
+async fn provider_api(
+    tmp: &TempDir,
+    ca: Option<PathBuf>,
+    secret: Option<PathBuf>,
+) -> (Arc<AppState>, Client, tokio::task::JoinHandle<()>) {
     let root = Arc::new(PrivateRootManager::open(&tmp.0.join("root")).unwrap());
     let catalog = Arc::new(SqliteCatalog::open(&root.path().join("catalog")).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -395,18 +585,30 @@ async fn authenticated_provider_crud_with_mounted_secret() {
     });
     let state = AppState::new(catalog, auth, EventBus::new(32), MediaRegistry::new()).unwrap();
     state.attach_storage_and_pools(root, vec![]);
-    let secret = tmp.0.join("mounted.json");
-    let contents = json!({"version":1,"entries":{},"name_entries":{"mounted":{"username":USER,"password":PASSWORD}}}).to_string();
-    fs::write(&secret, &contents).unwrap();
-    state.configure_provider_runtime(None, Some(secret.clone()));
+    state.configure_provider_runtime(ca, secret);
     state.reload_provider_pools().unwrap();
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut client = Client {
         addr,
         cookie: String::new(),
         csrf: String::new(),
     };
+    bootstrap(&mut client, &nonce).await;
+    (state, client, server)
+}
+
+#[tokio::test]
+async fn authenticated_provider_crud_with_mounted_secret() {
+    let tmp = TempDir::new("mounted_secret");
+    let secret = tmp.0.join("mounted.json");
+    let contents = json!({"version":1,"entries":{},"name_entries":{"mounted":{
+        "host":"localhost","port":563,"tls_mode":"implicit_tls","username":USER,"password":PASSWORD
+    }}})
+    .to_string();
+    fs::write(&secret, &contents).unwrap();
+    let (app, mut client) = RunningApp::start(&tmp.0, "127.0.0.1:0", None, Some(&secret)).await;
+    let addr = client.addr;
     for (path, method) in [
         (PROVIDERS, "POST"),
         ("/api/v1/providers/1", "PUT"),
@@ -447,7 +649,7 @@ async fn authenticated_provider_crud_with_mounted_secret() {
     assert_eq!(response.status, 403);
     assert!(response.header("set-cookie").is_none());
     assert_status(&client.get(STATUS).await, None);
-    bootstrap(&mut client, &nonce).await;
+    unlock(&mut client, &tmp.0.join("root")).await;
     let response = send_http(
         addr,
         "POST",
@@ -549,6 +751,5 @@ async fn authenticated_provider_crud_with_mounted_secret() {
         200
     );
     assert_status(&client.get(STATUS).await, None);
-    server.abort();
-    let _ = server.await;
+    app.stop().await;
 }
