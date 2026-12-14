@@ -28,6 +28,11 @@ pub struct QueryInputs<'a> {
     pub search_phrase: Option<&'a str>,
     /// Omit SQL `LIMIT` so repository pagination can count total matches and slice arbitrary pages.
     pub unbounded: bool,
+    /// Logical files denied by enabled hide/block `predicate` rules, already resolved by
+    /// `PolicyEngine::resolve_predicate_denied_files` (rule-scoped exceptions applied).
+    /// `None` keeps the fail-closed behavior: any enabled predicate denial hides every file.
+    /// `Some` also enables rule-scoped `policy_rule_exceptions` (schema 0004) on every denial.
+    pub resolved_predicate_denials: Option<Vec<FileId>>,
 }
 
 #[derive(Default)]
@@ -62,7 +67,59 @@ const GROUP_SOURCES: &str = "FROM file_segments seg
     JOIN numbering_epochs ep ON ep.epoch_id=loc.epoch_id
     JOIN newsgroups ng ON ng.group_id=ep.group_id
     WHERE seg.file_id=raw.file_id AND NOT EXISTS
-      (SELECT 1 FROM denied d WHERE d.target_kind='source_observation' AND d.target_id=loc.location_id)";
+      (SELECT 1 FROM denied d WHERE d.target_kind='source_observation' AND d.target_id=loc.location_id";
+
+/// Rule-scoped exception filter for a `denied d` row. Empty unless exceptions are honored,
+/// because schema-0001-only oracle fixtures have no `policy_rule_exceptions` table.
+fn exempt(honor: bool, kind: &str, target: &str) -> String {
+    if honor {
+        format!(
+            " AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex
+              WHERE ex.rule_id=d.rule_id AND ex.target_kind='{kind}' AND ex.target_id={target})"
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Logical files matching a personal predicate rule across the whole catalog, independent of
+/// content type, follow state, or query scope (imported NZB files have no group sources).
+/// Facts that the schema cannot persist (tags, not-applicable, conflicts) stay unknown.
+pub(crate) fn predicate_matching_file_ids(
+    db: &Connection,
+    expr: &MemberExpr,
+    only: Option<FileId>,
+) -> rusqlite::Result<Vec<FileId>> {
+    let mut c = Compiler::default();
+    let selector = c.member(expr);
+    let restrict = only
+        .map(|id| format!("WHERE raw.file_id={}", c.integer(id.get())))
+        .unwrap_or_default();
+    let sql = format!(
+        "WITH candidates AS (
+          SELECT raw.*,NULL AS tags_json,0 AS na,0 AS conflict,
+            (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END
+             FROM file_segments seg
+             JOIN article_locations loc ON loc.article_id=seg.article_id
+             JOIN numbering_epochs ep ON ep.epoch_id=loc.epoch_id
+             JOIN newsgroups ng ON ng.group_id=ep.group_id
+             WHERE seg.file_id=raw.file_id) AS groups_json
+          FROM files raw {restrict}
+        ) SELECT f.file_id FROM candidates f WHERE ({selector}) IS TRUE ORDER BY f.file_id"
+    );
+    let values = c.params.iter().map(|p| -> &dyn ToSql {
+        match p {
+            SqlParam::I64(v) => v,
+            SqlParam::Text(v) => v,
+        }
+    });
+    let mut stmt = db.prepare(&sql)?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params_from_iter(values), |r| r.get::<_, i64>(0))? {
+        out.push(FileId(row?));
+    }
+    Ok(out)
+}
 
 fn ordering(ast: &QueryAst, sets: bool) -> String {
     let mut keys = Vec::new();
@@ -105,6 +162,11 @@ pub fn compile_with_inputs(
     }
     let mut c = Compiler::default();
     let ty = c.text(content_name(ast.content_type));
+    let honor = inputs.resolved_predicate_denials.is_some();
+    let group_sources = format!(
+        "{GROUP_SOURCES}{})",
+        exempt(honor, "source_observation", "loc.location_id")
+    );
     let mut set_scope = String::from("1");
     let scope = match &ast.scope {
         QueryScope::Set(id) => {
@@ -115,10 +177,10 @@ pub fn compile_with_inputs(
             )
         }
         QueryScope::FollowedGroups => {
-            format!("EXISTS (SELECT 1 {GROUP_SOURCES} AND ng.followed=1)")
+            format!("EXISTS (SELECT 1 {group_sources} AND ng.followed=1)")
         }
         QueryScope::Group(id) => format!(
-            "EXISTS (SELECT 1 {GROUP_SOURCES} AND ng.group_id={})",
+            "EXISTS (SELECT 1 {group_sources} AND ng.group_id={})",
             c.integer(id.get())
         ),
         QueryScope::VirtualGroups(ids) => {
@@ -127,9 +189,25 @@ pub fn compile_with_inputs(
                 .map(|id| c.integer(id.get()))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("EXISTS (SELECT 1 {GROUP_SOURCES} AND ng.group_id IN ({ids}))")
+            format!("EXISTS (SELECT 1 {group_sources} AND ng.group_id IN ({ids}))")
         }
     };
+    let file_denial = match &inputs.resolved_predicate_denials {
+        None => "AND NOT EXISTS (SELECT 1 FROM denied d WHERE (d.target_kind='logical_file' AND d.target_id=raw.file_id)
+          OR d.target_kind='predicate')"
+            .to_owned(),
+        Some(ids) => {
+            let ids = serde_json::Value::from(ids.iter().map(|id| id.get()).collect::<Vec<_>>());
+            let bound = c.text(&ids.to_string());
+            format!(
+                "AND NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='logical_file' AND d.target_id=raw.file_id{})
+          AND raw.file_id NOT IN (SELECT value FROM json_each({bound}))",
+                exempt(honor, "logical_file", "raw.file_id")
+            )
+        }
+    };
+    let membership_exempt = exempt(honor, "membership", "m.membership_id");
+    let set_exempt = exempt(honor, "real_set", "s.set_id");
     let observations: Vec<_> = inputs
         .facts
         .iter()
@@ -184,26 +262,25 @@ pub fn compile_with_inputs(
         format!(" LIMIT {}", c.integer(i64::from(ast.page_size)))
     };
     let mut sql = format!("WITH denied AS (
-        SELECT target_kind,target_id FROM policy_rules WHERE enabled=1 AND axis IN ('hide','block')
+        SELECT rule_id,axis,target_kind,target_id FROM policy_rules WHERE enabled=1 AND axis IN ('hide','block')
       ), facts AS (
         SELECT value->>0 AS id,value->>1 AS tags,value->>2 AS na,value->>3 AS conflict FROM json_each({facts})
       ), scoped AS (
         SELECT raw.*,facts.tags AS tags_json,coalesce(facts.na,0) AS na,coalesce(facts.conflict,0) AS conflict,
-          (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {GROUP_SOURCES}) AS groups_json
+          (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources}) AS groups_json
         FROM files raw LEFT JOIN facts ON facts.id=raw.file_id
         WHERE raw.content_type={ty} AND {scope} AND {complete} AND {search}
-        AND NOT EXISTS (SELECT 1 FROM denied d WHERE (d.target_kind='logical_file' AND d.target_id=raw.file_id)
-          OR d.target_kind='predicate')
+        {file_denial}
       ), population AS (
         SELECT f.*,(({selector}) AND ({witness})) IS TRUE AS selected FROM scoped f
       ), eligible AS (
         SELECT f.*,m.set_id,m.ordinal FROM population f JOIN set_members m ON m.file_id=f.file_id
-        WHERE NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='membership' AND d.target_id=m.membership_id)
+        WHERE NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='membership' AND d.target_id=m.membership_id{membership_exempt})
       )");
     let from_sets = format!(
         "FROM sets s JOIN eligible f ON f.set_id=s.set_id
         WHERE s.content_type={ty} AND {set_scope} AND NOT EXISTS
-          (SELECT 1 FROM denied d WHERE d.target_kind='real_set' AND d.target_id=s.set_id)
+          (SELECT 1 FROM denied d WHERE d.target_kind='real_set' AND d.target_id=s.set_id{set_exempt})
         GROUP BY s.set_id HAVING ({gate}) IS TRUE {branch_having}"
     );
     match ast.projection {
