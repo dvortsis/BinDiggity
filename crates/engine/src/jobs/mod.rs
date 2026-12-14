@@ -239,19 +239,39 @@ impl<'a> JobStore<'a> {
     }
 
     pub fn claim_next(&self) -> Result<Option<DurableJob>, ContractError> {
+        self.claim_next_matching(None)
+    }
+
+    pub fn claim_next_of_kind(&self, kind: JobKind) -> Result<Option<DurableJob>, ContractError> {
+        self.claim_next_matching(Some(kind))
+    }
+
+    fn claim_next_matching(
+        &self,
+        kind: Option<JobKind>,
+    ) -> Result<Option<DurableJob>, ContractError> {
         let mut handle = self.0.lock()?;
         let tx = handle
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let next_id: Option<i64> = tx
-            .query_row(
+        let next_id: Option<i64> = if let Some(k) = kind {
+            tx.query_row(
+                "SELECT job_id FROM durable_jobs WHERE state='queued' AND kind=?1 ORDER BY job_id LIMIT 1",
+                [k.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)?
+        } else {
+            tx.query_row(
                 "SELECT job_id FROM durable_jobs WHERE state='queued' ORDER BY job_id LIMIT 1",
                 [],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(persistence)?;
+            .map_err(persistence)?
+        };
         let Some(job_id) = next_id else {
             return Ok(None);
         };

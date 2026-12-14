@@ -4,11 +4,13 @@ pub mod api;
 pub mod auth;
 pub mod range;
 pub mod sse;
+pub mod worker;
 
 pub use api::{AppState, build_router};
 pub use auth::{AuthError, AuthManager, DeploymentMode, SessionInfo, random_256bit_hex};
 pub use range::MediaRegistry;
 pub use sse::EventBus;
+pub use worker::JobRunner;
 
 pub fn health_status() -> schmooze_contracts::HealthResponse {
     schmooze_contracts::HealthResponse {

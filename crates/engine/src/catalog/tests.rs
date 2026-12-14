@@ -82,7 +82,7 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     // Ordered migrations are applied exactly once and the initial publication is revision 1.
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM schema_migrations"),
-        2
+        3
     );
     let meta = fx.catalog.current_publication_meta().unwrap();
     assert_eq!(meta.semantic_version, CURRENT_SEMANTIC_VERSION);
@@ -112,7 +112,7 @@ fn sqlite_catalog_reopen_preserves_schema_and_revision() {
     let reopened = SqliteCatalog::open(&base.join("catalog")).unwrap();
     assert_eq!(
         count(&reopened, "SELECT count(*) FROM schema_migrations"),
-        2
+        3
     );
     assert_eq!(
         reopened

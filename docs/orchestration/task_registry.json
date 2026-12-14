@@ -118,6 +118,16 @@
       "review_session": "5f1b56ab-19b9-4d73-8d2e-17fad673af16",
       "status": "completed",
       "requirements": ["NNT-001", "NNT-003", "NNT-010", "DAT-004", "SRL-003", "EFM-001", "EFM-026", "EFM-027", "FIC-001", "SEC-001", "SEC-004", "API-001", "QA-002"]
+    },
+    {
+      "task_id": "PHASE3-BROWSING-GROUPING",
+      "phase": "phase-3",
+      "title": "Schema 0003 monotonic grouping ledger, cursor pagination, hierarchy branch invariance, persistent grouping & set corrections, reversible personal hide, background GroupingRefresh JobRunner, and React/TS accessible browsing workspace",
+      "owner": "orchestrator",
+      "review_verdict": "APPROVED",
+      "review_session": "f20fa82c-31d5-4eb6-81dc-46068f041b54",
+      "status": "completed",
+      "requirements": ["PRD-003", "PRD-008", "PRD-011", "FIC-009", "FIC-013", "FIC-040", "FIC-041", "FIC-053", "EFM-014", "AID-001", "API-001", "SEC-004", "QA-002"]
     }
   ]
 }

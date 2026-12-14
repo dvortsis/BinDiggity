@@ -106,7 +106,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 2] = [
+        let migrations: [(i64, &str, &str); 3] = [
             (
                 1,
                 "0001_init",
@@ -117,8 +117,13 @@ impl SqliteCatalog {
                 "0002_durable_jobs",
                 include_str!("../../../../migrations/0002_durable_jobs.sql"),
             ),
+            (
+                3,
+                "0003_grouping_and_browsing",
+                include_str!("../../../../migrations/0003_grouping_and_browsing.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 2;
+        const MAX_SCHEMA_VERSION: i64 = 3;
         if current_version > MAX_SCHEMA_VERSION {
             return Err(persistence(format!(
                 "database schema version {current_version} is newer than supported version {MAX_SCHEMA_VERSION}"
@@ -532,7 +537,7 @@ impl SqliteCatalog {
                 "SELECT range_start, range_end
                  FROM crawl_ranges
                  WHERE epoch_id=?1 AND state='unresolved'
-                 ORDER BY range_start
+                 ORDER BY updated_at_utc ASC, range_start ASC
                  LIMIT ?2",
             )
             .map_err(persistence)?;

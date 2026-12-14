@@ -22,6 +22,49 @@ pub enum GroupKey {
     SenderFilename(String, String),
 }
 
+impl GroupKey {
+    /// Serializes this grouping key into a canonical prefix-tagged ledger string.
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Collection(id) => format!("collection:{id}"),
+            Self::NumberedStem(stem) => format!("numbered_stem:{stem}"),
+            Self::Subject(subj) => format!("subject:{subj}"),
+            Self::SenderFilename(sender, fname) => {
+                let pair = serde_json::to_string(&(sender, fname)).unwrap_or_default();
+                format!("sender_filename:{pair}")
+            }
+        }
+    }
+
+    /// Parses a canonical ledger string back into a [`GroupKey`].
+    pub fn decode(raw: &str) -> Option<Self> {
+        if let Some(rest) = raw.strip_prefix("collection:") {
+            return Some(Self::Collection(rest.to_owned()));
+        }
+        if let Some(rest) = raw.strip_prefix("numbered_stem:") {
+            return Some(Self::NumberedStem(rest.to_owned()));
+        }
+        if let Some(rest) = raw.strip_prefix("subject:") {
+            return Some(Self::Subject(rest.to_owned()));
+        }
+        if let Some(rest) = raw.strip_prefix("sender_filename:") {
+            let (sender, fname): (String, String) = serde_json::from_str(rest).ok()?;
+            return Some(Self::SenderFilename(sender, fname));
+        }
+        None
+    }
+
+    /// Returns a human-readable default set title derived from the grouping key.
+    pub fn display_title(&self) -> String {
+        match self {
+            Self::Collection(id) => id.clone(),
+            Self::NumberedStem(stem) => stem.clone(),
+            Self::Subject(subj) => subj.split('/').next().unwrap_or(subj).to_owned(),
+            Self::SenderFilename(_, fname) => fname.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PreviousGroup {
     /// Previous display order, including manually arranged members.

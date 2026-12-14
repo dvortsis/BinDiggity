@@ -141,3 +141,19 @@ fn subject_sender_filename_and_explicit_profiles() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[&GroupKey::Collection("Opaque-ID".into())].len(), 4);
 }
+
+#[test]
+fn group_key_encode_decode_round_trips_all_variants() {
+    let keys = [
+        GroupKey::Collection("Coll:123/abc".into()),
+        GroupKey::NumberedStem("alpine sunset".into()),
+        GroupKey::Subject("aurora borealis/12".into()),
+        GroupKey::SenderFilename("alice:col@example.test".into(), "a\"b:c.jpg".into()),
+    ];
+    for key in keys {
+        let encoded = key.encode();
+        assert_eq!(GroupKey::decode(&encoded), Some(key));
+    }
+    assert_eq!(GroupKey::decode("manual:42"), None);
+    assert_eq!(GroupKey::decode("unknown:foo"), None);
+}

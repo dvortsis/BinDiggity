@@ -1,8 +1,998 @@
-export function App() {
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ApiClient, ApiError } from "./api";
+import {
+  type ActionKind,
+  type AttributeKey,
+  type ContentType,
+  type DecimalId,
+  type DurableJobDto,
+  type FileRowDto,
+  type HierarchyGroup,
+  type MemberExpr,
+  type NewsgroupDto,
+  type NullOrdering,
+  type Presentation,
+  type Projection,
+  type ProviderDto,
+  type QueryAst,
+  type QueryPublicationMeta,
+  type QueryResponse,
+  type SelectionResponse,
+  type SetMemberDto,
+  type SetRowDto,
+  type SortDirection,
+  branchForBucket,
+  buildDefaultQueryAst,
+} from "./contracts";
+
+const CONTENT_TYPES: { id: ContentType; label: string }[] = [
+  { id: "photos", label: "Photos" },
+  { id: "videos", label: "Videos" },
+  { id: "archives", label: "Archives" },
+  { id: "unidentified", label: "Unidentified" },
+];
+
+const PRESENTATIONS: { id: Presentation; label: string }[] = [
+  { id: "grid", label: "Grid" },
+  { id: "details", label: "Details" },
+  { id: "threaded", label: "Threaded" },
+  { id: "gallery", label: "Gallery" },
+];
+
+export interface AppProps {
+  client?: ApiClient;
+  autoLoad?: boolean;
+}
+
+function isFileRow(item: FileRowDto | SetRowDto): item is FileRowDto {
+  return "file_id" in item;
+}
+
+export function App({ client: providedClient, autoLoad = true }: AppProps) {
+  const client = useMemo(() => providedClient ?? new ApiClient(), [providedClient]);
+
+  const [ast, setAst] = useState<QueryAst>(() => buildDefaultQueryAst("photos"));
+  const [presentation, setPresentation] = useState<Presentation>("grid");
+  const [searchDraft, setSearchDraft] = useState("");
+  const [searchPhrase, setSearchPhrase] = useState("");
+  const [filterField, setFilterField] = useState<AttributeKey>("filename");
+  const [filterText, setFilterText] = useState("");
+  const [branch, setBranch] = useState<MemberExpr | null>(null);
+  const [cursorHistory, setCursorHistory] = useState<(string | null)[]>([null]);
+  const [cursorIndex, setCursorIndex] = useState(0);
+
+  const [items, setItems] = useState<(FileRowDto | SetRowDto)[]>([]);
+  const [hierarchy, setHierarchy] = useState<HierarchyGroup[]>([]);
+  const [totalDistinct, setTotalDistinct] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [meta, setMeta] = useState<QueryPublicationMeta | null>(null);
+
+  const [selectedIds, setSelectedIds] = useState<DecimalId[]>([]);
+  const [actionKind, setActionKind] = useState<ActionKind>("download_matching");
+  const [lastManifest, setLastManifest] = useState<SelectionResponse | null>(null);
+
+  const [inspectedSetId, setInspectedSetId] = useState<DecimalId | null>(null);
+  const [setMembers, setSetMembers] = useState<SetMemberDto[]>([]);
+  const [splitIds, setSplitIds] = useState<DecimalId[]>([]);
+  const [splitTitle, setSplitTitle] = useState("");
+
+  const [groups, setGroups] = useState<NewsgroupDto[]>([]);
+  const [providers, setProviders] = useState<ProviderDto[]>([]);
+  const [jobs, setJobs] = useState<DurableJobDto[]>([]);
+  const [hiddenFiles, setHiddenFiles] = useState<FileRowDto[]>([]);
+  const [statusMessage, setStatusMessage] = useState("Ready");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const currentCursor = cursorHistory[cursorIndex] ?? null;
+
+  const runQuery = useCallback(
+    async (
+      targetAst: QueryAst,
+      targetPhrase: string,
+      targetBranch: MemberExpr | null,
+      targetCursor: string | null,
+    ) => {
+      const applyResponse = (res: QueryResponse, customStatus?: string) => {
+        setItems(res.items);
+        setHierarchy(res.hierarchy ?? []);
+        setTotalDistinct(res.total_distinct);
+        setNextCursor(res.next_cursor);
+        setMeta(res.meta);
+        setStatusMessage(
+          customStatus ??
+            `Loaded ${res.items.length} of ${res.total_distinct} results (rev ${res.meta.catalog_revision})`,
+        );
+      };
+
+      try {
+        setErrorMessage(null);
+        const res = await client.queryCatalog({
+          ast: targetAst,
+          search_phrase: targetPhrase || null,
+          branch: targetBranch,
+          cursor: targetCursor,
+        });
+        applyResponse(res);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409 && targetCursor !== null) {
+          setCursorHistory([null]);
+          setCursorIndex(0);
+          try {
+            const fresh = await client.queryCatalog({
+              ast: targetAst,
+              search_phrase: targetPhrase || null,
+              branch: targetBranch,
+              cursor: null,
+            });
+            applyResponse(
+              fresh,
+              `Catalog updated; reloaded page 1 (${fresh.total_distinct} results, rev ${fresh.meta.catalog_revision})`,
+            );
+            return;
+          } catch (retryErr) {
+            setErrorMessage(retryErr instanceof Error ? retryErr.message : "Query failed");
+            return;
+          }
+        }
+        setErrorMessage(err instanceof Error ? err.message : "Query failed");
+      }
+    },
+    [client],
+  );
+
+  const loadAuxData = useCallback(async () => {
+    const [gRes, pRes, jRes, hRes] = await Promise.allSettled([
+      client.listGroups(),
+      client.listProviders(),
+      client.listJobs(),
+      client.listHiddenFiles(),
+    ]);
+    if (gRes.status === "fulfilled") setGroups(gRes.value.groups);
+    if (pRes.status === "fulfilled") setProviders(pRes.value.providers);
+    if (jRes.status === "fulfilled") setJobs(jRes.value.jobs);
+    if (hRes.status === "fulfilled") setHiddenFiles(hRes.value.files ?? []);
+  }, [client]);
+
+  const handleFilePolicy = async (
+    action: "hide" | "unhide" | "block",
+    fileId: DecimalId,
+  ) => {
+    try {
+      setErrorMessage(null);
+      if (action === "hide") {
+        await client.hideFile(fileId);
+        setStatusMessage(`Hidden file ${fileId}`);
+      } else if (action === "unhide") {
+        await client.unhideFile(fileId);
+        setStatusMessage(`Restored file ${fileId}`);
+      } else {
+        await client.blockFile(fileId);
+        setStatusMessage(`Blocked file ${fileId}`);
+      }
+      await Promise.all([
+        runQuery(ast, searchPhrase, branch, currentCursor),
+        loadAuxData(),
+      ]);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : `File ${action} failed`);
+    }
+  };
+
+  useEffect(() => {
+    if (!autoLoad) return;
+    void runQuery(ast, searchPhrase, branch, currentCursor);
+  }, [autoLoad, ast, searchPhrase, branch, currentCursor, runQuery]);
+
+  useEffect(() => {
+    if (!autoLoad) return;
+    void loadAuxData();
+  }, [autoLoad, loadAuxData]);
+
+  const resetPaginationAndUpdateAst = (updater: (prev: QueryAst) => QueryAst) => {
+    setCursorHistory([null]);
+    setCursorIndex(0);
+    setSelectedIds([]);
+    setAst((prev) => updater(prev));
+  };
+
+  const handleApplyFilters = () => {
+    setSearchPhrase(searchDraft);
+    const trimmed = filterText.trim();
+    const selector: MemberExpr | null = trimmed
+      ? { node: "leaf", value: { op: "contains", field: filterField, value: trimmed } }
+      : null;
+    resetPaginationAndUpdateAst((prev) => ({
+      ...prev,
+      member_selector: selector,
+    }));
+  };
+
+  const toggleSelected = (id: DecimalId) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleCreateSelection = async () => {
+    if (selectedIds.length === 0) return;
+    try {
+      const res = await client.createSelection(actionKind, selectedIds);
+      setLastManifest(res);
+      setStatusMessage(
+        `Frozen manifest ${res.manifest_id} (${res.digest_hex.slice(0, 12)}...)`,
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Selection failed");
+    }
+  };
+
+  const inspectSet = async (setId: DecimalId) => {
+    try {
+      const res = await client.listSetMembers(setId, ast.content_type);
+      setInspectedSetId(setId);
+      setSetMembers(res.members ?? []);
+      setSplitIds([]);
+      setStatusMessage(`Inspecting set ${setId} (${(res.members ?? []).length} eligible members)`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to load set members");
+    }
+  };
+
+  const moveMember = (index: number, delta: -1 | 1) => {
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= setMembers.length) return;
+    setSetMembers((prev) => {
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(nextIdx, 0, moved);
+      return copy;
+    });
+  };
+
+  const handleSaveReorder = async () => {
+    if (!inspectedSetId) return;
+    try {
+      await client.reorderSetMembers(
+        inspectedSetId,
+        setMembers.map((m) => m.file_id),
+      );
+      await inspectSet(inspectedSetId);
+      await runQuery(ast, searchPhrase, branch, currentCursor);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Reorder failed");
+    }
+  };
+
+  const handleRejectMember = async (fileId: DecimalId) => {
+    if (!inspectedSetId) return;
+    try {
+      await client.rejectSetMember(inspectedSetId, fileId);
+      await inspectSet(inspectedSetId);
+      await runQuery(ast, searchPhrase, branch, currentCursor);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Reject member failed");
+    }
+  };
+
+  const handleLockSet = async (membershipLocked: boolean, sequenceLocked: boolean) => {
+    if (!inspectedSetId) return;
+    try {
+      await client.lockSet(inspectedSetId, {
+        user_confirmed: true,
+        membership_locked: membershipLocked,
+        sequence_locked: sequenceLocked,
+      });
+      setStatusMessage(`Updated locks on set ${inspectedSetId}`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Lock update failed");
+    }
+  };
+
+  const handleSplitSet = async () => {
+    if (!inspectedSetId || splitIds.length === 0) return;
+    try {
+      const res = await client.splitSet(
+        inspectedSetId,
+        splitIds,
+        splitTitle.trim() || undefined,
+      );
+      setStatusMessage(`Split ${splitIds.length} member(s) into set ${res.set_id}`);
+      await inspectSet(res.set_id);
+      await runQuery(ast, searchPhrase, branch, currentCursor);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Split set failed");
+    }
+  };
+
+  const handleMergeSelectedSets = async () => {
+    if (ast.projection !== "sets" || selectedIds.length < 2) return;
+    const [target, ...sources] = selectedIds;
+    try {
+      await client.mergeSets(target, sources);
+      setSelectedIds([target]);
+      await inspectSet(target);
+      await runQuery(ast, searchPhrase, branch, currentCursor);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Merge sets failed");
+    }
+  };
+
+  const handleRefreshGrouping = async (enqueueAsync: boolean) => {
+    try {
+      if (enqueueAsync) {
+        const job = await client.enqueueJob({
+          kind: "grouping_refresh",
+          payload: { content_type: ast.content_type, block_cap: 500 },
+        });
+        setStatusMessage(`Enqueued grouping job ${job.job_id}`);
+      } else {
+        const sum = await client.refreshGrouping(ast.content_type, 500);
+        setStatusMessage(
+          `Grouped: +${sum.sets_created} / ~${sum.sets_updated} / -${sum.sets_removed}`,
+        );
+        await runQuery(ast, searchPhrase, branch, currentCursor);
+      }
+      await loadAuxData();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Grouping action failed");
+    }
+  };
+
+  const primarySort = ast.sort_keys[0] ?? {
+    field: "post_date_utc" as AttributeKey,
+    direction: "desc" as SortDirection,
+    null_ordering: "unknown_last" as NullOrdering,
+  };
+
   return (
-    <main>
-      <h1>schmoozeNET</h1>
-      <p>Local-first Usenet binaries browser — Phase 0 baseline.</p>
-    </main>
+    <div className="app-shell">
+      <a className="skip-link" href="#main-results">
+        Skip to results
+      </a>
+
+      <header className="top-bar">
+        <div className="row-inline">
+          <h1>schmoozeNET</h1>
+          <div className="tablist" role="tablist" aria-label="Content type">
+            {CONTENT_TYPES.map((ct, idx) => (
+              <button
+                key={ct.id}
+                id={`tab-${ct.id}`}
+                type="button"
+                role="tab"
+                aria-selected={ast.content_type === ct.id}
+                aria-controls="main-results"
+                tabIndex={ast.content_type === ct.id ? 0 : -1}
+                onKeyDown={(e) => {
+                  if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+                  e.preventDefault();
+                  const nextIdx =
+                    e.key === "ArrowRight"
+                      ? (idx + 1) % CONTENT_TYPES.length
+                      : (idx - 1 + CONTENT_TYPES.length) % CONTENT_TYPES.length;
+                  const nextCt = CONTENT_TYPES[nextIdx].id;
+                  setBranch(null);
+                  resetPaginationAndUpdateAst((prev) => ({
+                    ...prev,
+                    content_type: nextCt,
+                  }));
+                  document.getElementById(`tab-${nextCt}`)?.focus();
+                }}
+                onClick={() => {
+                  setBranch(null);
+                  resetPaginationAndUpdateAst((prev) => ({
+                    ...prev,
+                    content_type: ct.id,
+                  }));
+                }}
+              >
+                {ct.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="row-inline">
+          <div role="group" aria-label="Projection" className="row-inline">
+            <button
+              type="button"
+              aria-pressed={ast.projection === "files"}
+              onClick={() =>
+                resetPaginationAndUpdateAst((prev) => ({ ...prev, projection: "files" }))
+              }
+            >
+              Files
+            </button>
+            <button
+              type="button"
+              aria-pressed={ast.projection === "sets"}
+              onClick={() => {
+                setBranch(null);
+                resetPaginationAndUpdateAst((prev) => ({ ...prev, projection: "sets" }));
+              }}
+            >
+              Sets
+            </button>
+          </div>
+
+          <div role="group" aria-label="Presentation" className="row-inline">
+            {PRESENTATIONS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                aria-pressed={presentation === p.id}
+                onClick={() => setPresentation(p.id)}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </header>
+
+      <nav className="controls-bar" aria-label="Query filters and controls">
+        <label>
+          Scope{" "}
+          <select
+            aria-label="Query scope"
+            value={ast.scope.scope}
+            onChange={(e) => {
+              const mode = e.target.value;
+              resetPaginationAndUpdateAst((prev) => {
+                if (mode === "group" && groups[0]) {
+                  return { ...prev, scope: { scope: "group", value: groups[0].group_id } };
+                }
+                if (mode === "virtual_groups" && groups.length > 0) {
+                  return {
+                    ...prev,
+                    scope: {
+                      scope: "virtual_groups",
+                      value: groups.map((g) => g.group_id),
+                    },
+                  };
+                }
+                return { ...prev, scope: { scope: "followed_groups" } };
+              });
+            }}
+          >
+            <option value="followed_groups">Followed Groups</option>
+            <option value="group">Single Group</option>
+            <option value="virtual_groups">All Listed Virtual Groups</option>
+          </select>
+        </label>
+
+        {ast.scope.scope === "group" && groups.length > 0 && (
+          <label>
+            Group{" "}
+            <select
+              aria-label="Select group"
+              value={ast.scope.value}
+              onChange={(e) => {
+                const gid = e.target.value;
+                resetPaginationAndUpdateAst((prev) => ({
+                  ...prev,
+                  scope: { scope: "group", value: gid },
+                }));
+              }}
+            >
+              {groups.map((g) => (
+                <option key={g.group_id} value={g.group_id}>
+                  {g.group_name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        <label>
+          Search{" "}
+          <input
+            aria-label="Search phrase"
+            type="search"
+            value={searchDraft}
+            onChange={(e) => setSearchDraft(e.target.value)}
+            placeholder="Literal FTS5 phrase..."
+          />
+        </label>
+
+        <label>
+          Filter Field{" "}
+          <select
+            aria-label="Filter attribute"
+            value={filterField}
+            onChange={(e) => setFilterField(e.target.value as AttributeKey)}
+          >
+            <option value="filename">Filename</option>
+            <option value="sender">Sender</option>
+            <option value="extension">Extension</option>
+            <option value="subject">Subject</option>
+          </select>
+        </label>
+
+        <input
+          aria-label="Filter contains value"
+          type="text"
+          value={filterText}
+          onChange={(e) => setFilterText(e.target.value)}
+          placeholder="Contains..."
+        />
+
+        <button type="button" className="primary-btn" onClick={handleApplyFilters}>
+          Apply Filters
+        </button>
+
+        <label className="row-inline">
+          <input
+            type="checkbox"
+            checked={ast.hide_known_incomplete}
+            onChange={(e) =>
+              resetPaginationAndUpdateAst((prev) => ({
+                ...prev,
+                hide_known_incomplete: e.target.checked,
+              }))
+            }
+          />
+          Hide Incomplete
+        </label>
+
+        <label>
+          Sort{" "}
+          <select
+            aria-label="Sort field"
+            value={primarySort.field}
+            onChange={(e) => {
+              const field = e.target.value as AttributeKey;
+              resetPaginationAndUpdateAst((prev) => ({
+                ...prev,
+                sort_keys: [{ ...primarySort, field }],
+              }));
+            }}
+          >
+            <option value="post_date_utc">Date</option>
+            <option value="filename">Filename</option>
+            <option value="size_bytes">Size</option>
+            <option value="sender">Sender</option>
+          </select>
+        </label>
+
+        <button
+          type="button"
+          onClick={() =>
+            resetPaginationAndUpdateAst((prev) => ({
+              ...prev,
+              sort_keys: [
+                {
+                  ...primarySort,
+                  direction: primarySort.direction === "asc" ? "desc" : "asc",
+                },
+              ],
+            }))
+          }
+        >
+          Order: {primarySort.direction.toUpperCase()}
+        </button>
+
+        <button
+          type="button"
+          onClick={() =>
+            resetPaginationAndUpdateAst((prev) => ({
+              ...prev,
+              sort_keys: [
+                {
+                  ...primarySort,
+                  null_ordering:
+                    primarySort.null_ordering === "unknown_last"
+                      ? "unknown_first"
+                      : "unknown_last",
+                },
+              ],
+            }))
+          }
+        >
+          Nulls: {primarySort.null_ordering === "unknown_last" ? "Last" : "First"}
+        </button>
+      </nav>
+
+      <div className="workspace-grid">
+        <aside className="panel" aria-label="Hierarchy tree">
+          <div className="row-inline">
+            <h2>Hierarchy</h2>
+            {branch && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCursorHistory([null]);
+                  setCursorIndex(0);
+                  setBranch(null);
+                }}
+              >
+                Clear Branch
+              </button>
+            )}
+          </div>
+          {hierarchy.length === 0 ? (
+            <p className="status-banner">Switch to Files projection to view hierarchy buckets.</p>
+          ) : (
+            hierarchy.map((group) => (
+              <section key={group.key}>
+                <h3>{group.key}</h3>
+                <ul className="bucket-list">
+                  {group.buckets.map((bucket) => (
+                    <li key={`${group.key}:${bucket.value ?? "__null__"}`}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCursorHistory([null]);
+                          setCursorIndex(0);
+                          setBranch(branchForBucket(group.key, bucket.value));
+                        }}
+                      >
+                        {bucket.value ?? "(unknown)"} ({bucket.count})
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))
+          )}
+        </aside>
+
+        <main
+          id="main-results"
+          role="tabpanel"
+          aria-labelledby={`tab-${ast.content_type}`}
+          className="panel"
+        >
+          <div role="status" aria-live="polite" className="status-banner">
+            {errorMessage ? `Error: ${errorMessage}` : statusMessage}
+            {meta ? ` · Policy gen ${meta.policy_generation}` : ""}
+          </div>
+
+          <div className="row-inline" style={{ marginTop: "0.5rem" }}>
+            <span>Selected: {selectedIds.length}</span>
+            <select
+              aria-label="Selection action kind"
+              value={actionKind}
+              onChange={(e) => setActionKind(e.target.value as ActionKind)}
+            >
+              <option value="download_matching">Download Matching</option>
+              <option value="download_entire_set">Download Entire Set</option>
+              <option value="export_nzb">Export NZB</option>
+              <option value="delete_local_copy">Delete Local Copy</option>
+            </select>
+            <button
+              type="button"
+              disabled={selectedIds.length === 0}
+              onClick={() => void handleCreateSelection()}
+            >
+              Freeze Selection Manifest
+            </button>
+            {ast.projection === "sets" && selectedIds.length >= 2 && (
+              <button type="button" onClick={() => void handleMergeSelectedSets()}>
+                Merge Selected Sets
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={cursorIndex === 0}
+              onClick={() => setCursorIndex((i) => Math.max(0, i - 1))}
+            >
+              Previous Page
+            </button>
+            <button
+              type="button"
+              disabled={!nextCursor}
+              onClick={() => {
+                if (!nextCursor) return;
+                const nextHist = [...cursorHistory.slice(0, cursorIndex + 1), nextCursor];
+                setCursorHistory(nextHist);
+                setCursorIndex(nextHist.length - 1);
+              }}
+            >
+              Next Page
+            </button>
+            <span>Total: {totalDistinct}</span>
+          </div>
+
+          {lastManifest && (
+            <p className="status-banner">
+              Manifest {lastManifest.manifest_id} (SHA/BLAKE3 {lastManifest.digest_hex})
+            </p>
+          )}
+
+          {presentation === "details" ? (
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Sel</th>
+                  <th>Name / Title</th>
+                  <th>Sender / Tag</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((item) =>
+                  isFileRow(item) ? (
+                    <tr key={item.file_id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select file ${item.display_filename ?? item.file_id}`}
+                          checked={selectedIds.includes(item.file_id)}
+                          onChange={() => toggleSelected(item.file_id)}
+                        />
+                      </td>
+                      <td>{item.display_filename ?? item.normalized_subject ?? item.file_id}</td>
+                      <td>{item.normalized_sender ?? "—"}</td>
+                      <td>
+                        {item.completeness} / {item.availability}
+                      </td>
+                      <td className="row-inline">
+                        <button
+                          type="button"
+                          onClick={() => void handleFilePolicy("hide", item.file_id)}
+                        >
+                          Hide
+                        </button>
+                        <button
+                          type="button"
+                          className="danger-btn"
+                          onClick={() => void handleFilePolicy("block", item.file_id)}
+                        >
+                          Block
+                        </button>
+                      </td>
+                    </tr>
+                  ) : (
+                    <tr key={item.set_id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select set ${item.title ?? item.set_id}`}
+                          checked={selectedIds.includes(item.set_id)}
+                          onChange={() => toggleSelected(item.set_id)}
+                        />
+                      </td>
+                      <td>{item.title ?? `Set ${item.set_id}`}</td>
+                      <td>{item.set_tag ?? "—"}</td>
+                      <td>
+                        {item.matching_count}/{item.eligible_count} matching
+                      </td>
+                      <td className="row-inline">
+                        <button type="button" onClick={() => void inspectSet(item.set_id)}>
+                          Inspect Set
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            resetPaginationAndUpdateAst((prev) => ({
+                              ...prev,
+                              projection: "files",
+                              scope: { scope: "set", value: item.set_id },
+                            }))
+                          }
+                        >
+                          Browse Set Files
+                        </button>
+                      </td>
+                    </tr>
+                  ),
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <div
+              className={
+                presentation === "gallery"
+                  ? "items-gallery"
+                  : presentation === "threaded"
+                    ? "member-list"
+                    : "items-grid"
+              }
+            >
+              {items.map((item) =>
+                isFileRow(item) ? (
+                  <article key={item.file_id} className="item-card">
+                    <label className="row-inline">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select file ${item.display_filename ?? item.file_id}`}
+                        checked={selectedIds.includes(item.file_id)}
+                        onChange={() => toggleSelected(item.file_id)}
+                      />
+                      <strong>{item.display_filename ?? item.normalized_subject ?? item.file_id}</strong>
+                    </label>
+                    <div className="status-banner">
+                      {item.normalized_sender ?? "unknown sender"} · {item.known_bytes ?? "?"} B
+                    </div>
+                    <div className="row-inline">
+                      <button
+                        type="button"
+                        onClick={() => void handleFilePolicy("hide", item.file_id)}
+                      >
+                        Hide
+                      </button>
+                      <button
+                        type="button"
+                        className="danger-btn"
+                        onClick={() => void handleFilePolicy("block", item.file_id)}
+                      >
+                        Block
+                      </button>
+                    </div>
+                  </article>
+                ) : (
+                  <article key={item.set_id} className="item-card">
+                    <label className="row-inline">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select set ${item.title ?? item.set_id}`}
+                        checked={selectedIds.includes(item.set_id)}
+                        onChange={() => toggleSelected(item.set_id)}
+                      />
+                      <strong>{item.title ?? `Set ${item.set_id}`}</strong>
+                    </label>
+                    <div className="status-banner">
+                      {item.matching_count}/{item.eligible_count} matching (total{" "}
+                      {item.total_authorized_count})
+                    </div>
+                    <div className="row-inline">
+                      <button type="button" onClick={() => void inspectSet(item.set_id)}>
+                        Inspect Set
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          resetPaginationAndUpdateAst((prev) => ({
+                            ...prev,
+                            projection: "files",
+                            scope: { scope: "set", value: item.set_id },
+                          }))
+                        }
+                      >
+                        Browse Set Files
+                      </button>
+                    </div>
+                  </article>
+                ),
+              )}
+            </div>
+          )}
+        </main>
+
+        <aside className="panel" aria-label="Set Inspector and Jobs">
+          <section>
+            <div className="row-inline">
+              <h2>Grouping & Set Inspector</h2>
+              <button type="button" onClick={() => void handleRefreshGrouping(false)}>
+                Refresh Grouping
+              </button>
+            </div>
+            {inspectedSetId ? (
+              <div>
+                <p className="status-banner">Set #{inspectedSetId}</p>
+                <div className="row-inline">
+                  <button type="button" onClick={() => void handleLockSet(true, false)}>
+                    Lock Membership
+                  </button>
+                  <button type="button" onClick={() => void handleLockSet(true, true)}>
+                    Lock Sequence
+                  </button>
+                  <button type="button" onClick={() => void handleSaveReorder()}>
+                    Save Order
+                  </button>
+                </div>
+                <ul className="member-list">
+                  {setMembers.map((m, idx) => (
+                    <li key={m.membership_id} className="row-inline">
+                      <input
+                        type="checkbox"
+                        aria-label={`Split select ${m.display_filename ?? m.file_id}`}
+                        checked={splitIds.includes(m.file_id)}
+                        onChange={() =>
+                          setSplitIds((prev) =>
+                            prev.includes(m.file_id)
+                              ? prev.filter((id) => id !== m.file_id)
+                              : [...prev, m.file_id],
+                          )
+                        }
+                      />
+                      <span>{m.display_filename ?? m.file_id}</span>
+                      <button type="button" onClick={() => moveMember(idx, -1)}>
+                        Up
+                      </button>
+                      <button type="button" onClick={() => moveMember(idx, 1)}>
+                        Down
+                      </button>
+                      <button
+                        type="button"
+                        className="danger-btn"
+                        onClick={() => void handleRejectMember(m.file_id)}
+                      >
+                        Reject
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <div className="row-inline" style={{ marginTop: "0.5rem" }}>
+                  <input
+                    aria-label="New split set title"
+                    type="text"
+                    value={splitTitle}
+                    onChange={(e) => setSplitTitle(e.target.value)}
+                    placeholder="Split set title..."
+                  />
+                  <button
+                    type="button"
+                    disabled={splitIds.length === 0}
+                    onClick={() => void handleSplitSet()}
+                  >
+                    Split Selected
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="status-banner">Select Inspect Set on a set card to edit members.</p>
+            )}
+          </section>
+
+          <section style={{ marginTop: "1rem" }}>
+            <div className="row-inline">
+              <h2>Jobs & Providers</h2>
+              <button type="button" onClick={() => void handleRefreshGrouping(true)}>
+                Queue Grouping Job
+              </button>
+            </div>
+            <p className="status-banner">
+              Providers: {providers.length} · Groups: {groups.length}
+            </p>
+            <ul className="job-list">
+              {jobs.map((job) => (
+                <li key={job.job_id} className="row-inline">
+                  <span>
+                    #{job.job_id} {job.kind} [{job.state}]
+                  </span>
+                  <button type="button" onClick={() => void client.pauseJob(job.job_id)}>
+                    Pause
+                  </button>
+                  <button type="button" onClick={() => void client.resumeJob(job.job_id)}>
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    className="danger-btn"
+                    onClick={() => void client.cancelJob(job.job_id)}
+                  >
+                    Cancel
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section style={{ marginTop: "1rem" }}>
+            <h2>Hidden Files</h2>
+            {hiddenFiles.length === 0 ? (
+              <p className="status-banner">No personally hidden files.</p>
+            ) : (
+              <ul className="member-list">
+                {hiddenFiles.map((f) => (
+                  <li key={f.file_id} className="row-inline">
+                    <span>{f.display_filename ?? f.normalized_subject ?? f.file_id}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleFilePolicy("unhide", f.file_id)}
+                    >
+                      Unhide
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </aside>
+      </div>
+    </div>
   );
 }

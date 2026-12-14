@@ -282,6 +282,7 @@ async fn crawl_range_chunk(
             content_type: parsed.content_type,
             part_number: i64::from(parsed.part_number),
             total_parts: parsed.total_parts,
+            // Overview only reports raw article sizes; true byte ranges come from yEnc `=ypart`.
             range_start: 0,
             range_end: decl,
         });
@@ -342,9 +343,6 @@ pub async fn run_header_crawl(
         let split_or_clamped = clamped_lo != u_lo
             || clamped_hi != u_hi
             || (clamped_hi - clamped_lo + 1) > MAX_INGEST_BATCH as u64;
-        if split_or_clamped {
-            catalog.mark_unresolved_range_pruned(epoch_id, u_lo, u_hi)?;
-        }
         let mut cur = clamped_lo;
         while cur <= clamped_hi {
             let step_hi = cur
@@ -361,7 +359,7 @@ pub async fn run_header_crawl(
             .await?;
             cur = step_hi.saturating_add(1);
         }
-        if clamped_lo != u_lo || clamped_hi != u_hi {
+        if split_or_clamped {
             catalog.mark_unresolved_range_pruned(epoch_id, u_lo, u_hi)?;
         }
     }

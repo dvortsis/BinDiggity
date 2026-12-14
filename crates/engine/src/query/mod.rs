@@ -26,6 +26,8 @@ pub struct QueryInputs<'a> {
     pub branch: Option<&'a MemberExpr>,
     /// Optional literal FTS5 phrase filter on the population.
     pub search_phrase: Option<&'a str>,
+    /// Omit SQL `LIMIT` so repository pagination can count total matches and slice arbitrary pages.
+    pub unbounded: bool,
 }
 
 #[derive(Default)]
@@ -176,7 +178,11 @@ pub fn compile_with_inputs(
     } else {
         ""
     };
-    let limit = c.integer(i64::from(ast.page_size));
+    let limit_clause = if inputs.unbounded {
+        String::new()
+    } else {
+        format!(" LIMIT {}", c.integer(i64::from(ast.page_size)))
+    };
     let mut sql = format!("WITH denied AS (
         SELECT target_kind,target_id FROM policy_rules WHERE enabled=1 AND axis IN ('hide','block')
       ), facts AS (
@@ -208,7 +214,7 @@ pub fn compile_with_inputs(
                 count(*) AS eligible_count,sum(f.selected) AS matching_count,
                 group_concat(f.file_id,',' ORDER BY f.ordinal,f.file_id) AS eligible_ids,
                 group_concat(f.file_id,',' ORDER BY f.ordinal,f.file_id) FILTER (WHERE f.selected) AS matching_ids
-                {from_sets} ORDER BY {order} LIMIT {limit}"));
+                {from_sets} ORDER BY {order}{limit_clause}"));
         }
         Projection::Files => {
             let in_set = if ast.set_gate.is_some() || matches!(ast.scope, QueryScope::Set(_)) {
@@ -221,7 +227,7 @@ pub fn compile_with_inputs(
             sql.push_str(&format!(" SELECT f.file_id,f.content_type,f.display_filename,f.extension,
                 f.normalized_sender,f.normalized_subject,f.post_date_utc,f.known_bytes,f.completeness,f.availability,
                 0 AS is_personally_hidden,0 AS is_personally_blocked FROM population f WHERE f.selected {in_set}
-                ORDER BY {order} LIMIT {limit}"));
+                ORDER BY {order}{limit_clause}"));
         }
     }
     Ok(CompiledQueryRequest {
