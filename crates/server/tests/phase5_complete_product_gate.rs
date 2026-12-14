@@ -914,3 +914,141 @@ async fn nzb_reconciliation_and_archive_headers() {
     c.api("POST", "nzb/export", Some(json!({"file_ids":["1"]})), 403)
         .await;
 }
+
+#[tokio::test]
+async fn effective_blocks_revoke_live_ranges_and_release_both_caches() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let f = fixture().await;
+    let c = &f.client;
+    let job = c.api("POST", "jobs", Some(f.crawl.clone()), 201).await["job_id"].clone();
+    c.succeeded(&job).await;
+    let row = &files(c).await[0];
+    let raw = row["file_id"].as_str().unwrap();
+    let file = FileId(raw.parse().unwrap());
+    let location: i64 = {
+        let db = schmooze_engine::catalog::open_contained_catalog(&f.root.path().join("catalog"))
+            .unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO sets(set_id,content_type,created_revision) VALUES(501,'photos',1);
+            UPDATE article_locations SET location_id=location_id+1000;",
+            )
+            .unwrap();
+        db.conn.execute("INSERT INTO set_members(membership_id,set_id,file_id,ordinal,origin) VALUES(601,501,?1,0,'inferred')",[file.get()]).unwrap();
+        db.conn.query_row("SELECT l.location_id FROM file_segments s JOIN article_locations l ON l.article_id=s.article_id WHERE s.file_id=?1",[file.get()],|r|r.get(0)).unwrap()
+    };
+    let predicate = json!({"node":"leaf","value":{"op":"eq","field":"filename","value":row["display_filename"]}}).to_string();
+    let path = format!("/api/v1/media/{raw}");
+    for (kind, target, body) in [
+        ("real_set", Some(501), None),
+        ("membership", Some(601), None),
+        ("source_observation", Some(location), None),
+        ("predicate", None, Some(predicate)),
+    ] {
+        assert_eq!(c.get(&path).await.status, 200);
+        assert!(f.state.media_coordinator.cache_stats().payload_entries > 0);
+        let size = 1024 * 1024;
+        f.state
+            .media
+            .insert_throttled(file, vec![42; size], Duration::from_millis(50));
+        let mut socket = TcpStream::connect(c.addr).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n",
+            c.addr, c.cookie
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.contains("206"), "{line}");
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert_eq!(stream.read_u8().await.unwrap(), 42);
+        let rule=c.api("POST","policies",Some(json!({"axis":"block","target_kind":kind,"target_id":target.map(|i|i.to_string()),"predicate_json":body})),200).await["rule"]["rule_id"].clone();
+        let mut tail = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut tail))
+            .await
+            .unwrap();
+        if let Err(e) = result {
+            assert!(matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ));
+        }
+        assert!(tail.len() + 1 < size);
+        assert!(f.state.media.get(file).is_none());
+        assert_eq!(f.state.media_coordinator.cache_stats().payload_entries, 0);
+        assert_eq!(c.get(&path).await.status, 403);
+        assert!(matches!(
+            schmooze_engine::downloads::download_and_publish(
+                &f.root,
+                &f.state.catalog,
+                &[],
+                file,
+                DestinationRoot::Downloads,
+                "denied.jpg"
+            )
+            .await,
+            Err(schmooze_contracts::ContractError::Unauthorized(_))
+        ));
+        let toggle = format!("policies/{rule}/toggle");
+        c.api("POST", &toggle, Some(json!({"enabled":false})), 200)
+            .await;
+        assert_eq!(c.get(&path).await.status, 200);
+        c.api("POST", &toggle, Some(json!({"enabled":true})), 200)
+            .await;
+        assert_eq!(c.get(&path).await.status, 403);
+        c.api("POST",&format!("policies/{rule}/exceptions"),Some(json!({"target_kind":if kind=="predicate" {"logical_file"} else {kind},"target_id":target.map(|i|i.to_string()).unwrap_or_else(||raw.to_string())})),200).await;
+        assert_eq!(c.get(&path).await.status, 200);
+    }
+}
+
+#[tokio::test]
+async fn bulk_route_body_limits_and_unknown_switch_status() {
+    let f = fixture().await;
+    let c = &f.client;
+    c.api(
+        "POST",
+        "automation/switches/unknown",
+        Some(json!({"enabled":true})),
+        400,
+    )
+    .await;
+    let padding = " ".repeat(2 * 1024 * 1024);
+    let xml = format!(
+        r#"<nzb>{padding}<file subject="photo.jpg" poster="x"><groups><group>alt.test</group></groups><segments><segment number="1" bytes="3">a@test</segment></segments></file></nzb>"#
+    );
+    for route in ["nzb/preview", "nzb/import"] {
+        c.api("POST", route, Some(json!({"xml":xml})), 200).await;
+    }
+    c.api(
+        "POST",
+        "jobs/999/supplemental-nzb",
+        Some(json!({"xml":xml})),
+        404,
+    )
+    .await;
+    c.api(
+        "POST",
+        "backups/restore-tier-a",
+        Some(json!({"bundle_json":padding})),
+        400,
+    )
+    .await;
+    assert_eq!(
+        c.request(
+            "POST",
+            "/api/v1/policies",
+            Some(json!({"axis":padding})),
+            None
+        )
+        .await
+        .status,
+        413
+    );
+}

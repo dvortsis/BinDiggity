@@ -133,6 +133,17 @@ impl AuthManager {
         }
     }
 
+    pub fn replace_blocked_files(&self, blocked: impl IntoIterator<Item = FileId>) {
+        let blocked = blocked.into_iter().collect();
+        if let Ok(mut inner) = self.inner.write()
+            && inner.blocked_files != blocked
+        {
+            inner.blocked_files = blocked;
+            self.revocation_tx
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+    }
+
     pub fn mode(&self) -> &DeploymentMode {
         &self.mode
     }

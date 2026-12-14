@@ -33,6 +33,7 @@ pub struct AppState {
     pub media: Arc<MediaRegistry>,
     pub media_coordinator: Arc<MediaCoordinator>,
     pub jobs_runner: Arc<JobRunner>,
+    policy_sync: std::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -58,6 +59,7 @@ impl AppState {
             media,
             media_coordinator,
             jobs_runner,
+            policy_sync: Default::default(),
         }))
     }
 
@@ -127,10 +129,19 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/policies/{id}/exceptions", post(policy_exception))
         .route("/api/v1/downloads/{id}", delete(delete_copy))
         .route("/api/v1/files/{id}/metadata", delete(purge_metadata))
-        .route("/api/v1/nzb/preview", post(preview_nzb))
-        .route("/api/v1/nzb/import", post(import_nzb))
+        .route(
+            "/api/v1/nzb/preview",
+            post(preview_nzb).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/nzb/import",
+            post(import_nzb).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/api/v1/nzb/export", post(export_nzb))
-        .route("/api/v1/jobs/{id}/supplemental-nzb", post(supplement_nzb))
+        .route(
+            "/api/v1/jobs/{id}/supplemental-nzb",
+            post(supplement_nzb).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/api/v1/archives/{id}/entries", get(archive_entries))
         .route("/api/v1/archives/{id}/inspect", post(inspect_archive))
         .route(
@@ -150,7 +161,10 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/storage/prune/execute", post(execute_prune))
         .route("/api/v1/storage/maintenance", post(maintenance))
         .route("/api/v1/backups", get(backups).post(create_backup))
-        .route("/api/v1/backups/restore-tier-a", post(restore_backup))
+        .route(
+            "/api/v1/backups/restore-tier-a",
+            post(restore_backup).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route(
             "/api/v1/settings/profile",
             get(profile).post(update_profile),
@@ -696,11 +710,6 @@ async fn media_thumbnail_handler(
     }
     if state.auth.is_file_blocked(id) {
         return blocked_file_response();
-    }
-    if state.media_coordinator.has_storage_and_pools()
-        && let Err(err) = require_retrieval(&state, id)
-    {
-        return media_error(err, false);
     }
     match state
         .media_coordinator
@@ -1540,15 +1549,16 @@ fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError> {
 }
 
 fn sync_policy(state: &AppState) -> Result<(), ContractError> {
+    let _guard = state
+        .policy_sync
+        .lock()
+        .map_err(|_| ContractError::Persistence("policy sync lock poisoned".into()))?;
     let ids = state.catalog.list_blocked_file_ids()?;
     for &id in &ids {
-        if !state.auth.is_file_blocked(id) {
-            state.auth.block_file(id);
-        }
         state.media.evict(id);
         state.media_coordinator.purge_file(id);
     }
-    state.auth.seed_blocked_files(ids);
+    state.auth.replace_blocked_files(ids);
     Ok(())
 }
 
@@ -1939,20 +1949,13 @@ async fn execute_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequ
 async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
     let root = root(&s)?;
     let catalog = &s.catalog;
-    let handle = schmooze_engine::catalog::open_contained_catalog(&root.path().join("catalog"))?;
     let disk_bytes = || -> Result<u64, ContractError> {
         let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
         Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
     };
     let before = disk_bytes()?;
     catalog.run_maintenance()?;
-    let check: String = handle
-        .conn
-        .query_row("PRAGMA quick_check", [], |r| r.get(0))
-        .map_err(|e| ContractError::Persistence(e.to_string()))?;
-    if check != "ok" {
-        return Err(ContractError::Persistence(check).into());
-    }
+    catalog.quick_check()?;
     Ok(json_ok(
         json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
     ))
@@ -2114,8 +2117,7 @@ async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadReque
             .catalog
             .get_local_copy_for_path(id, &managed)?
             .is_some()
-            && let Some((parent, leaf)) = managed.rsplit_once('/')
-            && let Ok(file) = open_archive_copy(&root, parent, leaf)
+            && let Some(file) = schmooze_engine::storage::open_managed_file(&root, &managed)?
             && file
                 .metadata()
                 .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
@@ -2142,93 +2144,19 @@ fn read_archive_header(
     id: FileId,
     limit: usize,
 ) -> Result<Option<Vec<u8>>, ContractError> {
-    use std::io::Read;
     for row in catalog
         .list_local_copies()?
         .into_iter()
         .filter(|r| r.file_id == id && r.state == "finalized")
     {
-        let Some((parent, leaf)) = row.managed_rel_path.rsplit_once('/') else {
-            continue;
-        };
-        if !matches!(
-            parent.split('/').next(),
-            Some("downloads" | "cache" | "backups")
-        ) || !row
-            .managed_rel_path
-            .split('/')
-            .all(crate::worker::valid_filename)
-        {
-            return Err(ContractError::UnsafePathRedirection(
-                "invalid managed path".into(),
-            ));
+        if let Some(header) = schmooze_engine::storage::read_managed_file_prefix_checked(
+            root,
+            &row.managed_rel_path,
+            limit,
+            Some(row.byte_size),
+        )? {
+            return Ok(Some(header));
         }
-        let file = match open_archive_copy(root, parent, leaf) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(ContractError::UnsafePathRedirection(e.to_string())),
-        };
-        if !file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == row.byte_size)
-        {
-            continue;
-        }
-        let mut header = Vec::new();
-        file.take(limit as u64)
-            .read_to_end(&mut header)
-            .map_err(|err| ContractError::Persistence(err.to_string()))?;
-        return Ok(Some(header));
     }
     Ok(None)
-}
-
-#[cfg(windows)]
-fn open_archive_copy(
-    root: &PrivateRootManager,
-    parent: &str,
-    leaf: &str,
-) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    let mut path = root.path().to_owned();
-    let mut options = std::fs::OpenOptions::new();
-    // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ.
-    options
-        .read(true)
-        .share_mode(1)
-        .custom_flags(0x00200000 | 0x02000000);
-    let mut pinned = Vec::new();
-    for component in std::iter::once("").chain(parent.split('/')) {
-        path.push(component);
-        let dir = options.open(&path)?;
-        let meta = dir.metadata()?;
-        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
-            return Err(std::io::Error::other("unsafe archive parent directory"));
-        }
-        pinned.push(dir);
-    }
-    let file = options.open(path.join(leaf))?;
-    if file.metadata()?.file_attributes() & 0x400 != 0 {
-        return Err(std::io::Error::other("unsafe archive file"));
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn open_archive_copy(
-    root: &PrivateRootManager,
-    parent: &str,
-    leaf: &str,
-) -> std::io::Result<std::fs::File> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-    let dir = schmooze_engine::storage::validate_dir_no_reparse(
-        root.path(),
-        std::path::Path::new(parent),
-    )
-    .map_err(std::io::Error::other)?;
-    // Linux O_NOFOLLOW | O_NONBLOCK. The descriptor pins the validated parent.
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(0o400000 | 0o4000)
-        .open(std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(leaf))
 }

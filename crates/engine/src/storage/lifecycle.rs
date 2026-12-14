@@ -11,9 +11,10 @@ use crate::catalog::SqliteCatalog;
 use crate::catalog::maintenance::{BookmarkRow, SavedSearchRow, parse_query_ast};
 use crate::jobs::coordinator::{AutomationSwitchRow, KNOWN_SWITCHES, ResourceProfile};
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use schmooze_contracts::ContractError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -684,7 +685,7 @@ pub fn create_tier_a_backup(
 }
 
 fn invalid_bundle(reason: impl std::fmt::Display) -> ContractError {
-    ContractError::Persistence(format!("invalid Tier A bundle: {reason}"))
+    ContractError::InvalidQuery(format!("invalid Tier A bundle: {reason}"))
 }
 
 fn require_json(field: &str, value: &str) -> Result<(), ContractError> {
@@ -734,8 +735,10 @@ fn validate_bundle(bundle: &TierABundle) -> Result<(), ContractError> {
         require_text("virtual scope name", &v.name)?;
         parse_query_ast(&v.query_ast_json)?;
     }
+    let mut rule_ids = HashSet::new();
     for r in &bundle.policy_rules {
         if r.rule_id <= 0
+            || !rule_ids.insert(r.rule_id)
             || !matches!(
                 r.axis.as_str(),
                 "hide" | "block" | "auto_delete" | "protect" | "group_exclude"
@@ -748,15 +751,33 @@ fn validate_bundle(bundle: &TierABundle) -> Result<(), ContractError> {
             return Err(invalid_bundle(format!("policy rule {}", r.rule_id)));
         }
         match (&r.target_kind[..], r.target_id, &r.predicate_json) {
-            ("predicate", _, Some(p)) => require_json("predicate_json", p)?,
+            ("predicate", None, Some(p)) => {
+                crate::policies::parse_predicate_rule(p).map_err(|e| {
+                    invalid_bundle(format!("invalid predicate in rule {}: {e}", r.rule_id))
+                })?;
+            }
             ("predicate", _, None) => {
                 return Err(invalid_bundle(format!(
                     "predicate rule {} lacks predicate",
                     r.rule_id
                 )));
             }
-            (_, Some(id), _) if id > 0 => {}
+            (_, Some(id), None) if r.target_kind != "predicate" && id > 0 => {}
             _ => return Err(invalid_bundle(format!("rule {} lacks a target", r.rule_id))),
+        }
+    }
+    for ex in &bundle.policy_rule_exceptions {
+        if !rule_ids.contains(&ex.rule_id)
+            || ex.target_id <= 0
+            || !matches!(
+                ex.target_kind.as_str(),
+                "logical_file" | "membership" | "real_set" | "source_observation"
+            )
+        {
+            return Err(invalid_bundle(format!(
+                "invalid exception for rule {}",
+                ex.rule_id
+            )));
         }
     }
     for s in &bundle.settings {
@@ -784,7 +805,9 @@ fn target_exists(conn: &Connection, kind: &str, id: i64) -> rusqlite::Result<boo
         "file" | "logical_file" => "SELECT EXISTS(SELECT 1 FROM files WHERE file_id=?1)",
         "set" | "real_set" => "SELECT EXISTS(SELECT 1 FROM sets WHERE set_id=?1)",
         "membership" => "SELECT EXISTS(SELECT 1 FROM set_members WHERE membership_id=?1)",
-        "source_observation" => "SELECT EXISTS(SELECT 1 FROM articles WHERE article_id=?1)",
+        "source_observation" => {
+            "SELECT EXISTS(SELECT 1 FROM article_locations WHERE location_id=?1)"
+        }
         _ => return Ok(false),
     };
     conn.query_row(sql, [id], |r| r.get(0))
@@ -855,6 +878,7 @@ pub fn restore_tier_a_bundle(
             )
             .map_err(persist)?;
     }
+    let mut rule_id_map = HashMap::new();
     for r in &bundle.policy_rules {
         let concrete_target = r.target_id.filter(|_| r.target_kind != "predicate");
         if let Some(id) = concrete_target
@@ -862,24 +886,41 @@ pub fn restore_tier_a_bundle(
         {
             continue;
         }
-        result.restored_rules += tx
-            .execute(
-                "INSERT INTO policy_rules(rule_id,axis,target_kind,target_id,predicate_json,enabled,rule_revision)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)
-                 ON CONFLICT(rule_id) DO UPDATE SET axis=excluded.axis,target_kind=excluded.target_kind,
-                     target_id=excluded.target_id,predicate_json=excluded.predicate_json,
-                     enabled=excluded.enabled,rule_revision=excluded.rule_revision",
-                params![
-                    r.rule_id,
-                    r.axis,
-                    r.target_kind,
-                    r.target_id,
-                    r.predicate_json,
-                    r.enabled,
-                    r.rule_revision.max(1)
-                ],
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT rule_id FROM policy_rules WHERE axis=?1 AND target_kind=?2
+             AND target_id IS ?3 AND predicate_json IS ?4 ORDER BY rule_id LIMIT 1",
+                params![r.axis, r.target_kind, r.target_id, r.predicate_json],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(persist)?;
+        let id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE policy_rules SET enabled=?1,rule_revision=rule_revision+1 WHERE rule_id=?2",
+                params![r.enabled, id],
             )
             .map_err(persist)?;
+            id
+        } else {
+            tx.execute("INSERT INTO policy_rules(axis,target_kind,target_id,predicate_json,enabled,rule_revision)
+                VALUES(?1,?2,?3,?4,?5,?6)", params![r.axis,r.target_kind,r.target_id,r.predicate_json,r.enabled,r.rule_revision.max(1)]).map_err(persist)?;
+            tx.last_insert_rowid()
+        };
+        rule_id_map.insert(r.rule_id, id);
+        result.restored_rules += 1;
+    }
+    for ex in &bundle.policy_rule_exceptions {
+        if let Some(id) = rule_id_map.get(&ex.rule_id)
+            && target_exists(&tx, &ex.target_kind, ex.target_id).map_err(persist)?
+        {
+            tx.execute(
+                "INSERT INTO policy_rule_exceptions(rule_id,target_kind,target_id,created_at_utc)
+                VALUES(?1,?2,?3,?4) ON CONFLICT(rule_id,target_kind,target_id) DO NOTHING",
+                params![id, ex.target_kind, ex.target_id, ex.created_at_utc],
+            )
+            .map_err(persist)?;
+        }
     }
     for s in &bundle.settings {
         result.restored_settings += tx
@@ -1093,7 +1134,7 @@ mod tests {
                 .conn
                 .execute_batch(
                     "INSERT INTO policy_rules(axis,target_kind,predicate_json,enabled)
-                     VALUES('hide','predicate','{\"op\":\"eq\"}',1);
+                     VALUES('hide','predicate','{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"filename\",\"value\":\"foo\"}}',1);
                      INSERT INTO sets(set_id,title,content_type,user_confirmed,created_revision)
                      VALUES(7,'mine','photos',1,1);
                      INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(7,2,1,'user_confirmed');
@@ -1198,6 +1239,55 @@ mod tests {
     }
 
     #[test]
+    fn restore_remaps_source_rule_and_exception_across_id_collision() {
+        let (root, catalog) = open_root("restore_remap");
+        seed_files(&catalog, 2);
+        let db = &catalog;
+        db.lock()
+            .unwrap()
+            .conn
+            .execute_batch("UPDATE article_locations SET location_id=1000+location_id;")
+            .unwrap();
+        let location = count(db, "SELECT min(location_id) FROM article_locations");
+        let engine = crate::policies::PolicyEngine(db);
+        let (rule, _) = engine
+            .create_rule("block", "source_observation", Some(location), None)
+            .unwrap();
+        engine
+            .add_exception(rule, "source_observation", location)
+            .unwrap();
+        let (_, bundle) = create_tier_a_backup(&root, db).unwrap();
+        db.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE policy_rules SET axis='protect' WHERE rule_id=?1",
+                [rule],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            restore_tier_a_bundle(db, &bundle).unwrap();
+        }
+        let rules = engine.list_rules().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.rule_id == rule && r.axis == "protect")
+        );
+        let restored = rules.iter().find(|r| r.axis == "block").unwrap();
+        assert_ne!(restored.rule_id, rule);
+        assert!(
+            engine
+                .list_exceptions()
+                .unwrap()
+                .iter()
+                .any(|ex| ex.rule_id == restored.rule_id && ex.target_id == location)
+        );
+        assert!(db.list_blocked_file_ids().unwrap().is_empty());
+    }
+
+    #[test]
     fn tier_a_restore_rejects_invalid_bundles_without_mutation() {
         let (root, catalog) = open_root("lifecycle_tiera_invalid");
         catalog
@@ -1215,6 +1305,12 @@ mod tests {
             value.to_string()
         };
         let bad = [
+            mutate(
+                &|v| v["policy_rules"] = serde_json::json!([{"rule_id":1,"axis":"block","target_kind":"predicate","target_id":null,"predicate_json":"{}","enabled":true,"rule_revision":1}]),
+            ),
+            mutate(
+                &|v| v["policy_rule_exceptions"] = serde_json::json!([{"rule_id":222,"target_kind":"logical_file","target_id":1,"created_at_utc":1}]),
+            ),
             "not json".to_owned(),
             "{}".to_owned(),
             mutate(&|v| v["format_version"] = 2.into()),

@@ -7,14 +7,14 @@
 
 use crate::catalog::SqliteCatalog;
 use crate::query::predicate_matching_file_ids;
-use crate::storage::PrivateRootManager;
+use crate::storage::{Directory, OpenMode, PrivateRootManager};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use schmooze_contracts::{
     CURRENT_SEMANTIC_VERSION, ContractError, FileId, MemberExpr, QueryPublicationMeta,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::sync::Arc;
 
 const AXES: [&str; 5] = ["hide", "block", "auto_delete", "protect", "group_exclude"];
 const RULE_TARGETS: [&str; 5] = [
@@ -151,25 +151,31 @@ fn target_exists(conn: &Connection, kind: &str, id: i64) -> Result<bool, Contrac
     conn.query_row(sql, [id], |r| r.get(0)).map_err(persistence)
 }
 
+const STRUCTURAL_MATCH: &str = "r.enabled=1 AND (
+               (r.target_kind='logical_file' AND r.target_id=f.file_id)
+               OR (r.target_kind='membership' AND EXISTS (
+                     SELECT 1 FROM set_members m WHERE m.file_id=f.file_id AND m.membership_id=r.target_id)
+                   AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=r.rule_id
+                     AND ex.target_kind='membership' AND ex.target_id=r.target_id))
+               OR (r.target_kind='real_set' AND EXISTS (
+                     SELECT 1 FROM set_members m WHERE m.file_id=f.file_id AND m.set_id=r.target_id
+                     AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=r.rule_id
+                       AND ((ex.target_kind='membership' AND ex.target_id=m.membership_id)
+                         OR (ex.target_kind='real_set' AND ex.target_id=m.set_id)))))
+               OR (r.target_kind='source_observation' AND EXISTS (
+                     SELECT 1 FROM file_segments s JOIN article_locations l ON l.article_id=s.article_id
+                     WHERE s.file_id=f.file_id AND l.location_id=r.target_id
+                       AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=r.rule_id
+                         AND ex.target_kind='source_observation' AND ex.target_id=l.location_id)))
+             ) AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=r.rule_id
+               AND ex.target_kind='logical_file' AND ex.target_id=f.file_id)";
+
 /// Axes of every enabled, non-excepted structural (non-predicate) rule reaching `file_id`
 /// directly or through one of its memberships / real sets.
 fn structural_axes(conn: &Connection, file_id: i64) -> Result<BTreeSet<String>, ContractError> {
     let mut stmt = conn
         .prepare(
-            "SELECT DISTINCT r.axis FROM policy_rules r
-             WHERE r.enabled=1 AND (
-               (r.target_kind='logical_file' AND r.target_id=?1)
-               OR (r.target_kind='membership' AND EXISTS (
-                     SELECT 1 FROM set_members m WHERE m.file_id=?1 AND m.membership_id=r.target_id)
-                   AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=r.rule_id
-                     AND ex.target_kind='membership' AND ex.target_id=r.target_id))
-               OR (r.target_kind='real_set' AND EXISTS (
-                     SELECT 1 FROM set_members m WHERE m.file_id=?1 AND m.set_id=r.target_id
-                     AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=r.rule_id
-                       AND ((ex.target_kind='membership' AND ex.target_id=m.membership_id)
-                         OR (ex.target_kind='real_set' AND ex.target_id=m.set_id)))))
-             ) AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=r.rule_id
-               AND ex.target_kind='logical_file' AND ex.target_id=?1)",
+            &format!("SELECT DISTINCT r.axis FROM files f JOIN policy_rules r WHERE f.file_id=?1 AND {STRUCTURAL_MATCH}"),
         )
         .map_err(persistence)?;
     let mut axes = BTreeSet::new();
@@ -264,57 +270,6 @@ fn managed_download_components(rel: &str) -> Result<Vec<&str>, ContractError> {
         return Err(unsafe_path());
     }
     Ok(parts)
-}
-
-#[cfg(windows)]
-fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
-    false
-}
-
-fn redirected(meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink() || is_reparse_point(meta)
-}
-
-/// Removes a regular managed file without following links. Returns whether a file was removed;
-/// a missing file (already gone) is not an error.
-fn remove_managed_download(root: &Path, parts: &[&str]) -> Result<bool, ContractError> {
-    let unsafe_path = |p: &Path| {
-        ContractError::UnsafePathRedirection(format!("refusing redirected path {}", p.display()))
-    };
-    let mut path = root.join("downloads");
-    let downloads = std::fs::symlink_metadata(&path).map_err(persistence)?;
-    if redirected(&downloads) || !downloads.is_dir() {
-        return Err(unsafe_path(&path));
-    }
-    let Some((leaf, dirs)) = parts.split_last() else {
-        return Err(unsafe_path(&path));
-    };
-    for dir in dirs {
-        path.push(dir);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if redirected(&meta) || !meta.is_dir() => return Err(unsafe_path(&path)),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(persistence(e)),
-        }
-    }
-    path.push(leaf);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if redirected(&meta) || !meta.is_file() => Err(unsafe_path(&path)),
-        Ok(_) => {
-            std::fs::remove_file(&path).map_err(persistence)?;
-            Ok(true)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(persistence(e)),
-    }
 }
 
 pub struct PolicyEngine<'a>(pub &'a SqliteCatalog);
@@ -510,16 +465,41 @@ impl PolicyEngine<'_> {
     /// predicate is an error so callers keep the fail-closed `None` path.
     pub fn resolve_predicate_denied_files(&self) -> Result<Vec<FileId>, ContractError> {
         let handle = self.0.lock()?;
+        Self::predicate_denials(&handle.conn, true)
+    }
+
+    pub fn list_effective_blocked_file_ids(&self) -> Result<Vec<FileId>, ContractError> {
+        let handle = self.0.lock()?;
         let conn = &handle.conn;
+        let mut ids: BTreeSet<_> = Self::predicate_denials(conn, false)?.into_iter().collect();
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT f.file_id FROM files f WHERE EXISTS
+            (SELECT 1 FROM policy_rules r WHERE r.axis='block' AND {STRUCTURAL_MATCH})"
+            ))
+            .map_err(persistence)?;
+        for row in stmt
+            .query_map([], |r| Ok(FileId(r.get(0)?)))
+            .map_err(persistence)?
+        {
+            ids.insert(row.map_err(persistence)?);
+        }
+        Ok(ids.into_iter().collect())
+    }
+
+    fn predicate_denials(
+        conn: &Connection,
+        include_hide: bool,
+    ) -> Result<Vec<FileId>, ContractError> {
         let mut stmt = conn
             .prepare(
                 "SELECT rule_id,predicate_json FROM policy_rules
-                 WHERE enabled=1 AND axis IN ('hide','block') AND target_kind='predicate'
+                 WHERE enabled=1 AND (axis='block' OR (?1 AND axis='hide')) AND target_kind='predicate'
                  ORDER BY rule_id",
             )
             .map_err(persistence)?;
         let rules = stmt
-            .query_map([], |r| {
+            .query_map([include_hide], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
             })
             .map_err(persistence)?
@@ -588,7 +568,14 @@ impl PolicyEngine<'_> {
             )));
         }
         let parts = managed_download_components(&rel_path)?;
-        let deleted_file = remove_managed_download(root.path(), &parts)?;
+        let (leaf, dirs) = parts
+            .split_last()
+            .ok_or_else(|| invalid("missing download name"))?;
+        let mut parent = Arc::new(Directory::open(root.path())?).child("downloads", false)?;
+        for dir in dirs {
+            parent = parent.child(dir, false)?;
+        }
+        let deleted_file = parent.leaf(leaf, OpenMode::Read)?.is_some();
         tx.execute(
             "DELETE FROM local_copies WHERE local_copy_id=?1",
             [local_copy_id],
@@ -597,6 +584,9 @@ impl PolicyEngine<'_> {
         bump_catalog_revision(&tx)?;
         let meta = publication_meta(&tx)?;
         tx.commit().map_err(persistence)?;
+        if deleted_file {
+            parent.remove(leaf)?;
+        }
         Ok(DeleteLocalCopyOutcome {
             local_copy_id,
             file_id,
@@ -639,11 +629,20 @@ impl PolicyEngine<'_> {
         }
         if count(
             "SELECT count(*) FROM set_members m JOIN sets s ON s.set_id=m.set_id
-             WHERE m.file_id=?1 AND (m.origin='user_confirmed' OR s.membership_locked=1)",
+             WHERE m.file_id=?1 AND (m.origin='user_confirmed' OR s.user_confirmed=1 OR s.membership_locked=1)",
         )? > 0
         {
             return Err(ContractError::Unauthorized(format!(
                 "file {file_id} has user-confirmed or locked set membership"
+            )));
+        }
+        if count("SELECT count(*) FROM bookmarks WHERE (target_kind='file' AND target_id=?1)
+                OR (target_kind='set' AND target_id IN (SELECT set_id FROM set_members WHERE file_id=?1))")? > 0 {
+            return Err(ContractError::Unauthorized(format!("file {file_id} is bookmarked directly or through a set")));
+        }
+        if count("SELECT count(*) FROM selection_manifest_items WHERE file_id=?1")? > 0 {
+            return Err(ContractError::ExternalFileConflict(format!(
+                "file {file_id} belongs to a selection manifest"
             )));
         }
         let fts: (Option<String>, Option<String>, Option<String>) = tx
@@ -658,7 +657,6 @@ impl PolicyEngine<'_> {
             "DELETE FROM grouping_rejections WHERE file_id=?1",
             "DELETE FROM file_segments WHERE file_id=?1",
             "DELETE FROM archive_entries WHERE file_id=?1",
-            "DELETE FROM selection_manifest_items WHERE file_id=?1",
             "DELETE FROM filesystem_operations WHERE file_id=?1",
         ] {
             tx.execute(sql, [id]).map_err(persistence)?;
@@ -939,6 +937,77 @@ mod tests {
         assert!(root.path().join("cache").join("c.jpg").exists());
         drop(root);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn purge_preserves_user_references_and_manifests() {
+        let (catalog, _dir) = catalog_with_files("purge_refs", 4);
+        let engine = PolicyEngine(&catalog);
+        catalog.lock().unwrap().conn.execute_batch(
+            "INSERT INTO sets(set_id,content_type,user_confirmed,created_revision) VALUES(1,'photos',1,1),(2,'photos',0,1);
+             INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(1,1,0,'inferred'),(2,2,0,'inferred');"
+        ).unwrap();
+        catalog.upsert_bookmark("set", 2, "keep", None).unwrap();
+        catalog.upsert_bookmark("file", 3, "keep", None).unwrap();
+        catalog
+            .create_selection_manifest("download", &[FileId(4)])
+            .unwrap();
+        for id in 1..=3 {
+            assert!(matches!(
+                engine.purge_file_metadata(FileId(id)),
+                Err(ContractError::Unauthorized(_))
+            ));
+        }
+        assert!(matches!(
+            engine.purge_file_metadata(FileId(4)),
+            Err(ContractError::ExternalFileConflict(_))
+        ));
+        assert_eq!(
+            count(&catalog, "SELECT count(*) FROM selection_manifest_items"),
+            1
+        );
+        assert_eq!(count(&catalog, "SELECT count(*) FROM files"), 4);
+    }
+
+    #[test]
+    fn delete_refuses_redirected_parent_and_preserves_bytes_on_failed_commit() {
+        let (catalog, dir) = catalog_with_files("delete_failure", 1);
+        let engine = PolicyEngine(&catalog);
+        let root = PrivateRootManager::open(&dir.join("root")).unwrap();
+        let external = dir.join("external");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(external.join("keep"), b"outside").unwrap();
+        let downloads = root.path().join("downloads");
+        let redirect = downloads.join("redirect");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, &redirect).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&redirect)
+                .arg(&external)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let copy = add_local_copy(&catalog, 1, "downloads/redirect/keep");
+        assert!(matches!(
+            engine.delete_local_copy(&root, copy),
+            Err(ContractError::UnsafePathRedirection(_))
+        ));
+        assert_eq!(std::fs::read(external.join("keep")).unwrap(), b"outside");
+        let copy = add_local_copy(&catalog, 1, "downloads/local");
+        std::fs::write(downloads.join("local"), b"original").unwrap();
+        catalog.lock().unwrap().conn.execute_batch("CREATE TABLE hold_copy(id INTEGER REFERENCES local_copies(local_copy_id) DEFERRABLE INITIALLY DEFERRED);
+            INSERT INTO hold_copy SELECT local_copy_id FROM local_copies WHERE managed_rel_path='downloads/local';").unwrap();
+        assert!(matches!(
+            engine.delete_local_copy(&root, copy),
+            Err(ContractError::Persistence(_))
+        ));
+        assert_eq!(std::fs::read(downloads.join("local")).unwrap(), b"original");
+        assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 2);
     }
 
     #[test]

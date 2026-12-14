@@ -308,25 +308,7 @@ impl SqliteCatalog {
     }
 
     pub fn list_blocked_file_ids(&self) -> Result<Vec<FileId>, ContractError> {
-        let handle = self.lock()?;
-        let mut stmt = handle
-            .conn
-            .prepare(
-                "SELECT DISTINCT target_id FROM policy_rules
-                 WHERE enabled=1 AND axis='block' AND target_kind='logical_file' AND target_id IS NOT NULL",
-            )
-            .map_err(persistence)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, i64>(0))
-            .map_err(persistence)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(
-                FileId::new(row.map_err(persistence)?)
-                    .ok_or_else(|| persistence("invalid blocked file_id"))?,
-            );
-        }
-        Ok(out)
+        crate::policies::PolicyEngine(self).list_effective_blocked_file_ids()
     }
 
     /// Freezes a deduplicated canonical set of `file_ids` into `selection_manifests`.

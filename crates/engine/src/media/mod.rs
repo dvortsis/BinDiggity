@@ -223,7 +223,10 @@ impl MediaCoordinator {
     }
 
     fn check_access(&self, file_id: FileId) -> Result<(), ContractError> {
-        if self.catalog.list_blocked_file_ids()?.contains(&file_id) {
+        if !crate::policies::PolicyEngine(&self.catalog)
+            .evaluate_file_permissions(file_id)?
+            .retrievable
+        {
             return Err(ContractError::Unauthorized(format!(
                 "file {file_id} is personally blocked"
             )));
@@ -277,18 +280,17 @@ impl MediaCoordinator {
         if !(16..=512).contains(&edge) {
             return Err(ContractError::InvalidQuery("invalid thumbnail edge".into()));
         }
-        self.check_access(file_id)?;
-        let decoder = self
-            .sources
-            .lock()
-            .unwrap()
-            .decoder
-            .clone()
-            .ok_or_else(|| {
-                ContractError::MandatorySandboxUnavailable(
-                    "no sandboxed thumbnail decoder attached".into(),
-                )
-            })?;
+        let decoder = self.sources.lock().unwrap().decoder.clone();
+        match self.check_access(file_id) {
+            // An unknown file can only be served once a decoder is available.
+            Err(ContractError::InvalidQuery(_)) if decoder.is_none() => {}
+            access => access?,
+        }
+        let decoder = decoder.ok_or_else(|| {
+            ContractError::MandatorySandboxUnavailable(
+                "no sandboxed thumbnail decoder attached".into(),
+            )
+        })?;
         let result = cached(&self.thumbnails, (file_id, edge), async {
             let bytes = self.get_or_retrieve(file_id).await?;
             let thumb = tokio::task::spawn_blocking(move || {
@@ -573,6 +575,16 @@ mod tests {
         let catalog = Arc::new(SqliteCatalog::open(&dir).unwrap());
         let media = MediaCoordinator::new(catalog.clone(), 8, 8);
         let file = FileId(1);
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "INSERT INTO files(file_id,content_type,completeness,availability,created_revision)
+             VALUES(1,'photos','structurally_complete','available',1)",
+                [],
+            )
+            .unwrap();
         media
             .payloads
             .lock()
