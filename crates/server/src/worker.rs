@@ -139,10 +139,10 @@ pub(crate) fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<()
 
 #[derive(Deserialize)]
 struct CrawlRequest {
-    group_id: GroupId,
-    epoch_id: EpochId,
+    group_id: Option<GroupId>,
+    epoch_id: Option<EpochId>,
     group_name: String,
-    chunk_size: Option<u64>,
+    chunk_size: Option<usize>,
 }
 
 type CancelSignal = (AtomicBool, Notify);
@@ -387,6 +387,11 @@ impl JobRunner {
     ) -> Result<serde_json::Value, ContractError> {
         let req: CrawlRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
+        let (Some(group_id), Some(epoch_id)) = (req.group_id, req.epoch_id) else {
+            return Err(ContractError::InvalidQuery(
+                "group_id and epoch_id required for crawl".into(),
+            ));
+        };
         if req.group_name.is_empty()
             || req
                 .group_name
@@ -406,9 +411,9 @@ impl JobRunner {
                 &self.catalog,
                 pool,
                 &req.group_name,
-                req.group_id,
-                req.epoch_id,
-                req.chunk_size.unwrap_or(500),
+                group_id,
+                epoch_id,
+                req.chunk_size.unwrap_or(500) as u64,
                 Some(&signal.0),
             ) => result?,
         };

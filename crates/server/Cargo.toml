@@ -10,6 +10,7 @@ axum.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 futures-core.workspace = true
+rustls-pki-types.workspace = true
 schmooze-contracts = { path = "../contracts" }
 schmooze-engine = { path = "../engine" }
 serde.workspace = true
@@ -23,7 +24,6 @@ crc32fast.workspace = true
 image.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 schmooze-desktop = { path = "../desktop" }
 schmooze-nntp-sim = { path = "../../tests/nntp-sim" }
 schmooze-oracle = { path = "../../tests/oracle" }

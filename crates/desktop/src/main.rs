@@ -4,39 +4,35 @@ use std::{
     env,
     error::Error,
     fs,
-    io::Write,
-    net::SocketAddr,
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
 fn admin_hash() -> AppResult<String> {
-    if let Some(hash) = env::var_os("SCHMOOZE_ADMIN_PASSWORD_HASH") {
-        let hash = hash
-            .into_string()
-            .map_err(|_| "invalid admin password hash encoding")?;
-        schmooze_server::validate_admin_hash(&hash)?;
-        return Ok(hash);
-    }
-    let password = if let Some(path) = env::var_os("SCHMOOZE_ADMIN_PASSWORD_FILE") {
+    let hash = if let Some(path) = env::var_os("SCHMOOZE_ADMIN_PASSWORD_HASH_FILE") {
         fs::read_to_string(path)?
             .trim_end_matches(['\r', '\n'])
             .to_owned()
+    } else if let Some(path) = env::var_os("SCHMOOZE_ADMIN_PASSWORD_FILE") {
+        let password = fs::read_to_string(path)?;
+        return Ok(schmooze_server::hash_admin_password(
+            password.trim_end_matches(['\r', '\n']),
+        )?);
     } else {
-        env::var("SCHMOOZE_ADMIN_PASSWORD")
-            .map_err(|_| "Docker mode requires an admin password hash, password file or password")?
+        env::var("SCHMOOZE_ADMIN_PASSWORD_HASH").map_err(
+            |_| "Docker mode requires a password hash file, password file or password hash",
+        )?
     };
-    Ok(schmooze_server::hash_admin_password(&password)?)
+    schmooze_server::validate_admin_hash(&hash)?;
+    Ok(hash)
 }
 
-fn loopback_mode(addr: SocketAddr, root: &Path) -> AppResult<DeploymentMode> {
-    if !addr.ip().is_loopback() {
-        return Err("loopback mode requires a loopback bind address".into());
-    }
-    let nonce = schmooze_server::random_256bit_hex();
-    let runtime = root.join("runtime");
+fn write_bootstrap_file(runtime: &Path, name: &str, value: &str) -> AppResult<()> {
     let temporary = runtime.join(format!("bootstrap-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -46,30 +42,75 @@ fn loopback_mode(addr: SocketAddr, root: &Path) -> AppResult<DeploymentMode> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
-    file.write_all(nonce.as_bytes())?;
-    drop(file);
-    fs::rename(temporary, runtime.join("bootstrap.nonce"))?;
+    let result = (|| {
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, runtime.join(name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    Ok(result?)
+}
+
+fn loopback_mode(addr: SocketAddr, root: &Path) -> AppResult<DeploymentMode> {
+    if !addr.ip().is_loopback() {
+        return Err("loopback mode requires a loopback bind address".into());
+    }
+    let nonce = schmooze_server::random_256bit_hex();
+    let origin = format!("http://{addr}");
+    let runtime = root.join("runtime");
+    write_bootstrap_file(&runtime, "bootstrap.nonce", &nonce)?;
+    write_bootstrap_file(&runtime, "bootstrap.url", &origin)?;
     Ok(DeploymentMode::WindowsLoopback {
         expected_host: addr.to_string(),
-        expected_origin: format!("http://{addr}"),
+        expected_origin: origin,
         bootstrap_nonce: nonce,
     })
 }
 
+fn public_port() -> AppResult<Option<u16>> {
+    match env::var("SCHMOOZE_PUBLIC_PORT") {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Ok(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value
+            .parse::<u16>()
+            .ok()
+            .filter(|&port| port != 0)
+            .map(Some)
+            .ok_or_else(|| "SCHMOOZE_PUBLIC_PORT must be in 1..=65535".into()),
+        _ => Err("SCHMOOZE_PUBLIC_PORT must be in 1..=65535".into()),
+    }
+}
+
+fn open_data_root() -> AppResult<PrivateRootManager> {
+    if let Some(path) = env::var_os("SCHMOOZE_DATA_ROOT") {
+        return Ok(PrivateRootManager::open(Path::new(&path))?);
+    }
+    #[cfg(windows)]
+    if let Some(root) = schmooze_desktop::bootstrap::open_configured_root(
+        env::args_os().skip(1).any(|arg| arg == "--pick-root"),
+    )? {
+        return Ok(root);
+    }
+    Ok(PrivateRootManager::open(Path::new("./schmoozenet-data"))?)
+}
+
+fn hostname_is_dedicated() -> bool {
+    matches!(
+        env::var("SCHMOOZE_HOSTNAME_IS_DEDICATED").as_deref(),
+        Ok("1" | "true")
+    )
+}
+
 fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
-    let root = env::var_os("SCHMOOZE_DATA_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "./schmoozenet-data".into());
-    let root = Arc::new(PrivateRootManager::open(&root)?);
+    let root = Arc::new(open_data_root()?);
     let mode = match env::var("SCHMOOZE_MODE").as_deref() {
         Ok("loopback") | Err(env::VarError::NotPresent) => loopback_mode(addr, root.path())?,
         Ok("docker") => DeploymentMode::DockerRemote {
             dedicated_hostname: env::var("SCHMOOZE_DEDICATED_HOSTNAME").ok(),
-            hostname_is_dedicated: matches!(
-                env::var("SCHMOOZE_HOSTNAME_IS_DEDICATED").as_deref(),
-                Ok("1" | "true")
-            ),
-            expected_port: Some(addr.port()),
+            hostname_is_dedicated: hostname_is_dedicated(),
+            expected_port: public_port()?,
             admin_password_hash: admin_hash()?,
         },
         _ => return Err("SCHMOOZE_MODE must be loopback or docker".into()),
@@ -85,6 +126,11 @@ fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
         MediaRegistry::new(),
     )?;
     state.attach_storage_and_pools(root, vec![]);
+    state.configure_provider_runtime(
+        env::var_os("SCHMOOZE_CA_CERT_FILE").map(PathBuf::from),
+        env::var_os("SCHMOOZE_PROVIDER_CREDENTIALS_FILE").map(PathBuf::from),
+    );
+    state.reload_provider_pools()?;
     let worker = match env::var_os("SCHMOOZE_MEDIA_WORKER") {
         Some(path) => Some(PathBuf::from(path)),
         None => {
@@ -105,6 +151,9 @@ fn main() -> AppResult<()> {
     let bind = env::var("SCHMOOZE_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()?;
+    if env::args_os().skip(1).any(|arg| arg == "--healthcheck") {
+        return healthcheck(bind);
+    }
     let static_dir = env::var_os("SCHMOOZE_STATIC_DIR").map(PathBuf::from);
     if let Some(dir) = &static_dir
         && !dir.is_dir()
@@ -112,4 +161,36 @@ fn main() -> AppResult<()> {
         return Err("SCHMOOZE_STATIC_DIR must be an existing directory".into());
     }
     schmooze_server::serve_application(bind, static_dir, initialize)
+}
+
+fn healthcheck(bind: SocketAddr) -> AppResult<()> {
+    let authority = match env::var("SCHMOOZE_MODE").as_deref() {
+        Ok("loopback") | Err(env::VarError::NotPresent) => bind.to_string(),
+        Ok("docker") => {
+            let host = schmooze_server::auth::validate_dedicated_hostname(
+                env::var("SCHMOOZE_DEDICATED_HOSTNAME").ok().as_deref(),
+                hostname_is_dedicated(),
+            )?;
+            match public_port()? {
+                Some(port) if port != 443 => format!("{host}:{port}"),
+                _ => host,
+            }
+        }
+        _ => return Err("SCHMOOZE_MODE must be loopback or docker".into()),
+    };
+    let timeout = Duration::from_secs(2);
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, bind.port()));
+    let mut stream = TcpStream::connect_timeout(&target, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    write!(
+        stream,
+        "GET /api/v1/health HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut prefix = [0; 13];
+    stream.read_exact(&mut prefix)?;
+    match &prefix {
+        b"HTTP/1.1 200 " | b"HTTP/1.0 200 " => Ok(()),
+        _ => Err("application health check failed".into()),
+    }
 }

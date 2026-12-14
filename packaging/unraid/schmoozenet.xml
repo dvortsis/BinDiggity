@@ -4,6 +4,11 @@
   <Repository>ghcr.io/schmoozenet/schmoozenet:latest</Repository>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
+  <ExtraParams>--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --tmpfs=/tmp --publish=127.0.0.1:8080:8080</ExtraParams>
   <Overview>Private, local-first Usenet binaries browser and downloader. Requires a dedicated HTTPS hostname and stable local SSD bind mount for UsenetData/catalog (never Unraid Mover or SMB/NFS).</Overview>
   <Config Name="UsenetData Private Root" Target="/var/lib/schmoozenet/UsenetData" Default="/mnt/cache/appdata/schmoozenet/UsenetData" Mode="rw" Description="Stable local SSD directory for private catalog, credentials, cache, and config." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/schmoozenet/UsenetData</Config>
+  <Config Name="Admin hash file" Target="/run/secrets/schmooze_admin_hash" Default="/mnt/cache/appdata/schmoozenet/admin.hash" Mode="ro" Description="Existing Argon2id PHC hash file readable by UID 10001." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/schmoozenet/admin.hash</Config>
+  <Config Name="Admin hash path in container" Target="SCHMOOZE_ADMIN_PASSWORD_HASH_FILE" Default="/run/secrets/schmooze_admin_hash" Description="Read-only admin hash mount." Type="Variable" Display="advanced" Required="true" Mask="false">/run/secrets/schmooze_admin_hash</Config>
+  <Config Name="Dedicated HTTPS hostname" Target="SCHMOOZE_DEDICATED_HOSTNAME" Default="" Description="Bare DNS name assigned exclusively to schmoozeNET." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Confirm hostname is dedicated" Target="SCHMOOZE_HOSTNAME_IS_DEDICATED" Default="false" Description="Set true after reserving this hostname across all ports." Type="Variable" Display="always" Required="true" Mask="false">false</Config>
 </Container>

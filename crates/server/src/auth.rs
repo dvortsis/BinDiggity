@@ -34,6 +34,13 @@ pub struct SessionInfo {
     pub csrf_token: String,
 }
 
+#[derive(serde::Serialize)]
+pub struct AuthStatus {
+    pub authenticated: bool,
+    pub mode: &'static str,
+    pub csrf_token: Option<String>,
+}
+
 #[derive(Default)]
 struct AuthInner {
     bootstrap_nonce_consumed: bool,
@@ -153,6 +160,26 @@ impl AuthManager {
             DeploymentMode::WindowsLoopback { .. } => LOOPBACK_COOKIE_NAME,
             DeploymentMode::DockerRemote { .. } => DOCKER_COOKIE_NAME,
         }
+    }
+
+    pub fn auth_status(&self, headers: &HeaderMap) -> Result<AuthStatus, AuthError> {
+        self.validate_host_and_origin(&Method::GET, headers)?;
+        let mode = match self.mode {
+            DeploymentMode::WindowsLoopback { .. } => "loopback",
+            DeploymentMode::DockerRemote { .. } => "docker",
+        };
+        let inner = self
+            .inner
+            .read()
+            .map_err(|_| AuthError::forbidden("auth_lock", "auth state poisoned"))?;
+        let csrf_token = extract_cookie(headers, self.cookie_name())
+            .and_then(|cookie| inner.sessions.get(&cookie))
+            .map(|session| session.csrf_token.clone());
+        Ok(AuthStatus {
+            authenticated: csrf_token.is_some(),
+            mode,
+            csrf_token,
+        })
     }
 
     pub fn subscribe_revocation(&self) -> watch::Receiver<u64> {

@@ -12,19 +12,37 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use schmooze_contracts::{
     ContentType, ContractError, FileId, HealthResponse, JobId, ManifestId, MemberExpr, Projection,
-    QueryAst, QueryPublicationMeta, SetId,
+    ProviderEndpointId, QueryAst, QueryPublicationMeta, SetId,
 };
-use schmooze_engine::catalog::{CatalogFileRow, CatalogReadRepository, SqliteCatalog};
+use schmooze_engine::catalog::{
+    CatalogFileRow, CatalogReadRepository, ProviderDeleteOutcome, ProviderEndpointInput,
+    ProviderEndpointRow, SqliteCatalog,
+};
 use schmooze_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use schmooze_engine::jobs::{JobKind, JobStore};
 use schmooze_engine::media::{MediaCoordinator, ThumbnailDecoder};
 use schmooze_engine::nntp::Pool;
 use schmooze_engine::query::{QueryInputs, compile_with_inputs};
-use schmooze_engine::storage::PrivateRootManager;
+use schmooze_engine::storage::{
+    PrivateRootManager, ProviderPoolBuildResult, build_provider_pools, remove_endpoint_credentials,
+    set_endpoint_credentials,
+};
 use schmooze_engine::{archives, nzb, policies::PolicyEngine, storage::lifecycle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
+
+#[derive(Default)]
+struct ProviderRuntimeState {
+    ca_cert_file: Option<PathBuf>,
+    credentials_file: Option<PathBuf>,
+    credentials_locked: bool,
+    endpoints_with_credentials: HashSet<ProviderEndpointId>,
+}
 
 pub struct AppState {
     pub catalog: Arc<SqliteCatalog>,
@@ -34,6 +52,7 @@ pub struct AppState {
     pub media_coordinator: Arc<MediaCoordinator>,
     pub jobs_runner: Arc<JobRunner>,
     policy_sync: std::sync::Mutex<()>,
+    providers: RwLock<ProviderRuntimeState>,
 }
 
 impl AppState {
@@ -63,6 +82,7 @@ impl AppState {
             media,
             media_coordinator,
             policy_sync: Default::default(),
+            providers: Default::default(),
         }))
     }
 
@@ -75,6 +95,60 @@ impl AppState {
         self.media_coordinator.attach_thumbnail_decoder(decoder);
     }
 
+    pub fn configure_provider_runtime(
+        &self,
+        ca_cert_file: Option<PathBuf>,
+        provider_credentials_file: Option<PathBuf>,
+    ) {
+        let mut runtime = self
+            .providers
+            .write()
+            .expect("provider runtime lock poisoned");
+        runtime.ca_cert_file = ca_cert_file;
+        runtime.credentials_file = provider_credentials_file;
+    }
+
+    pub fn reload_provider_pools(&self) -> Result<ProviderPoolBuildResult, ContractError> {
+        let mut runtime = self.providers.write().map_err(|_| provider_lock_error())?;
+        self.reload_provider_pools_locked(&mut runtime)
+    }
+
+    fn reload_provider_pools_locked(
+        &self,
+        runtime: &mut ProviderRuntimeState,
+    ) -> Result<ProviderPoolBuildResult, ContractError> {
+        let Some(root) = self.media_coordinator.storage_root() else {
+            return Ok(ProviderPoolBuildResult {
+                pools: vec![],
+                credentials_locked: false,
+                endpoints_with_credentials: HashSet::new(),
+            });
+        };
+        let result = build_provider_pools(
+            &self.catalog,
+            &root,
+            runtime.ca_cert_file.as_deref(),
+            runtime.credentials_file.as_deref(),
+        );
+        match &result {
+            Ok(built) => {
+                runtime.credentials_locked = built.credentials_locked;
+                runtime
+                    .endpoints_with_credentials
+                    .clone_from(&built.endpoints_with_credentials);
+                self.media_coordinator.replace_pools(built.pools.clone());
+            }
+            Err(_) => {
+                // An invalid trust configuration must not leave stale pools available to jobs.
+                self.media_coordinator.replace_pools(vec![]);
+                runtime.endpoints_with_credentials.clear();
+                runtime.credentials_locked = true;
+            }
+        }
+        self.jobs_runner.notify();
+        result
+    }
+
     pub fn start_job_runner(&self) -> tokio::task::JoinHandle<()> {
         self.jobs_runner.spawn()
     }
@@ -83,6 +157,7 @@ impl AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/auth/status", get(auth_status_handler))
         .route("/api/v1/auth/bootstrap", post(bootstrap_handler))
         .route("/api/v1/auth/login", post(login_handler))
         .route("/api/v1/auth/logout", post(logout_handler))
@@ -101,8 +176,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/cache/stats", get(cache_stats_handler))
         .route("/api/v1/cache/purge", post(cache_purge_handler))
-        .route("/api/v1/providers", get(providers_handler))
-        .route("/api/v1/groups", get(groups_handler))
         .route("/api/v1/grouping/refresh", post(grouping_refresh_handler))
         .route("/api/v1/sets/merge", post(sets_merge_handler))
         .route("/api/v1/sets/{id}/members", get(set_members_handler))
@@ -127,6 +200,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/api/v1/providers",
+            get(providers_handler).post(create_provider),
+        )
+        .route(
+            "/api/v1/providers/{id}",
+            axum::routing::put(update_provider).delete(delete_provider),
+        )
+        .route("/api/v1/groups", get(groups_handler).post(create_group))
         .route("/api/v1/policies", get(policies).post(create_policy))
         .route("/api/v1/policies/{id}/toggle", post(toggle_policy))
         .route("/api/v1/policies/{id}/exceptions", post(policy_exception))
@@ -182,7 +264,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         ))
 }
 
-fn auth_error_response(err: AuthError) -> Response {
+pub(crate) fn auth_error_response(err: AuthError) -> Response {
     (
         err.status,
         [
@@ -228,6 +310,13 @@ struct AuthSessionResponse {
 struct CreateSelectionRequest {
     action_kind: String,
     file_ids: Vec<FileId>,
+}
+
+async fn auth_status_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match state.auth.auth_status(&headers) {
+        Ok(status) => json_ok(json!(status)),
+        Err(err) => auth_error_response(err),
+    }
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -378,7 +467,7 @@ async fn block_file_handler(
         Ok(guard) => guard,
         Err(_) => {
             return json_error(
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 "block_failed",
                 "policy sync lock poisoned",
             );
@@ -392,7 +481,11 @@ async fn block_file_handler(
     state.media.evict(file_id);
     state.media_coordinator.purge_file(file_id);
     if let Err(err) = sync_policy_locked(&state) {
-        return json_error(StatusCode::BAD_REQUEST, "block_failed", err.to_string());
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "block_failed",
+            err.to_string(),
+        );
     }
     let event_id = state.events.publish(
         "file_blocked",
@@ -910,38 +1003,209 @@ fn json_ok(value: Value) -> Response {
         .into_response()
 }
 
-async fn providers_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
-        return auth_error_response(err);
-    }
-    let Ok(rows) = state.catalog.list_provider_endpoints() else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "catalog_error",
-            "unable to list provider endpoints",
-        );
-    };
-    let providers: Vec<Value> = rows
-        .into_iter()
-        .map(|p| {
-            json!({
-                "endpoint_id": p.endpoint_id,
-                "name": p.name,
-                "host": p.host,
-                "port": p.port,
-                "tls_mode": p.tls_mode,
-                "role": p.role,
-                "max_connections": p.max_connections,
-            })
-        })
-        .collect();
-    json_ok(json!({ "providers": providers }))
+fn provider_lock_error() -> ContractError {
+    ContractError::Persistence("provider runtime lock poisoned".into())
 }
 
-async fn groups_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
-        return auth_error_response(err);
+fn provider_json(row: &ProviderEndpointRow, runtime: &ProviderRuntimeState) -> Value {
+    json!({
+        "endpoint_id": row.endpoint_id, "name": row.name, "host": row.host, "port": row.port,
+        "tls_mode": row.tls_mode, "role": row.role, "max_connections": row.max_connections,
+        "has_credentials": runtime.endpoints_with_credentials.contains(&row.endpoint_id),
+        "credentials_locked": runtime.credentials_locked,
+    })
+}
+
+async fn providers_handler(State(state): State<Arc<AppState>>) -> ApiResult {
+    let runtime = state.providers.read().map_err(|_| provider_lock_error())?;
+    let rows = state.catalog.list_provider_endpoints()?;
+    let providers: Vec<_> = rows
+        .iter()
+        .map(|row| provider_json(row, &runtime))
+        .collect();
+    Ok(json_ok(json!({ "providers": providers })))
+}
+
+#[derive(Deserialize)]
+struct ProviderUpsertPayload {
+    name: String,
+    host: String,
+    port: u16,
+    tls_mode: String,
+    role: String,
+    max_connections: u32,
+    username: Option<String>,
+    password: Option<String>,
+    clear_credentials: Option<bool>,
+}
+
+type ProviderBody = Result<Json<ProviderUpsertPayload>, axum::extract::rejection::JsonRejection>;
+
+async fn create_provider(State(state): State<Arc<AppState>>, body: ProviderBody) -> ApiResult {
+    save_provider(&state, None, body)
+}
+
+async fn update_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: ProviderBody,
+) -> ApiResult {
+    save_provider(&state, Some(ProviderEndpointId(decimal_id(&id)?)), body)
+}
+
+fn existing_provider(
+    state: &AppState,
+    id: ProviderEndpointId,
+) -> Result<ProviderEndpointRow, ApiError> {
+    state
+        .catalog
+        .list_provider_endpoints()?
+        .into_iter()
+        .find(|row| row.endpoint_id == id)
+        .ok_or(ApiError::Missing("provider endpoint not found"))
+}
+
+fn save_provider(
+    state: &AppState,
+    id: Option<ProviderEndpointId>,
+    body: ProviderBody,
+) -> ApiResult {
+    // JSON extraction errors can quote input values, including credentials.
+    let Json(payload) = match body {
+        Ok(body) => body,
+        Err(err) => {
+            return Ok(json_error(
+                err.status(),
+                "invalid_request",
+                "invalid provider payload",
+            ));
+        }
+    };
+    let mut runtime = state.providers.write().map_err(|_| provider_lock_error())?;
+    let previous = id.map(|id| existing_provider(state, id)).transpose()?;
+    let input = ProviderEndpointInput {
+        name: payload.name,
+        host: payload.host,
+        port: payload.port,
+        tls_mode: payload.tls_mode,
+        role: payload.role,
+        max_connections: payload.max_connections,
+    };
+    if rustls_pki_types::ServerName::try_from(input.host.trim()).is_err() {
+        return Err(invalid("invalid TLS server name").into());
     }
+    let clear = payload.clear_credentials.unwrap_or(false);
+    let change_credentials = clear || payload.username.is_some() || payload.password.is_some();
+    let row = if change_credentials {
+        let root = root(state)?;
+        if !matches!(input.role.as_str(), "primary" | "fill" | "disabled") {
+            return Err(invalid("invalid provider role").into());
+        }
+        // Catalog and vault are separate files. A restart between writes must never
+        // connect to a new host using the previous host's credentials.
+        let staged = ProviderEndpointInput {
+            role: "disabled".into(),
+            ..input.clone()
+        };
+        let staged_id = state
+            .catalog
+            .upsert_provider_endpoint(id, &staged)?
+            .endpoint_id;
+        let result = if clear {
+            remove_endpoint_credentials(&root, staged_id)
+        } else {
+            set_endpoint_credentials(
+                &root,
+                staged_id,
+                payload.username.as_deref().unwrap_or(""),
+                payload.password.as_deref().unwrap_or(""),
+            )
+        };
+        if let Err(err) = result {
+            if let Some(old) = previous {
+                state.catalog.upsert_provider_endpoint(
+                    id,
+                    &ProviderEndpointInput {
+                        name: old.name,
+                        host: old.host,
+                        port: old.port,
+                        role: old.role,
+                        tls_mode: old.tls_mode,
+                        max_connections: old.max_connections,
+                    },
+                )?;
+            } else {
+                state.catalog.delete_provider_endpoint(staged_id)?;
+            }
+            state.reload_provider_pools_locked(&mut runtime)?;
+            return Err(err.into());
+        }
+        state
+            .catalog
+            .upsert_provider_endpoint(Some(staged_id), &input)?
+    } else {
+        state.catalog.upsert_provider_endpoint(id, &input)?
+    };
+    state.reload_provider_pools_locked(&mut runtime)?;
+    state.events.publish(
+        "providers_updated",
+        json!({ "endpoint_id": row.endpoint_id }),
+    );
+    Ok(json_ok(
+        json!({ "provider": provider_json(&row, &runtime), "credentials_locked": runtime.credentials_locked }),
+    ))
+}
+
+async fn delete_provider(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let id = ProviderEndpointId(decimal_id(&id)?);
+    let mut runtime = state.providers.write().map_err(|_| provider_lock_error())?;
+    existing_provider(&state, id)?;
+    // SQLite may reuse a deleted row ID. Remove its private vault entry first.
+    if let Some(root) = state.media_coordinator.storage_root() {
+        remove_endpoint_credentials(&root, id)?;
+    }
+    let outcome = state.catalog.delete_provider_endpoint(id);
+    state.reload_provider_pools_locked(&mut runtime)?;
+    let status = match outcome? {
+        ProviderDeleteOutcome::Deleted => "deleted",
+        ProviderDeleteOutcome::DisabledInUse => "disabled_in_use",
+        ProviderDeleteOutcome::NotFound => {
+            return Err(ApiError::Missing("provider endpoint not found"));
+        }
+    };
+    state
+        .events
+        .publish("providers_updated", json!({ "endpoint_id": id }));
+    Ok(json_ok(json!({ "status": status })))
+}
+
+#[derive(Deserialize)]
+struct GroupCreateRequest {
+    endpoint_id: ProviderEndpointId,
+    group_name: String,
+    #[serde(default = "default_true")]
+    followed: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn create_group(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<GroupCreateRequest>,
+) -> ApiResult {
+    let _guard = state.providers.read().map_err(|_| provider_lock_error())?;
+    let (group_id, epoch_id) =
+        state
+            .catalog
+            .ensure_followed_newsgroup(req.endpoint_id, &req.group_name, req.followed)?;
+    Ok(json_ok(
+        json!({ "group": { "group_id": group_id, "group_name": req.group_name.trim(), "followed": req.followed }, "epoch_id": epoch_id }),
+    ))
+}
+
+async fn groups_handler(State(state): State<Arc<AppState>>) -> Response {
     let Ok(rows) = state.catalog.list_newsgroups() else {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,

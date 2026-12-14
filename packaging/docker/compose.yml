@@ -9,9 +9,23 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs: ["/tmp"]
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      SCHMOOZE_DEDICATED_HOSTNAME: ${SCHMOOZE_DEDICATED_HOSTNAME:?Set the dedicated HTTPS hostname}
+      SCHMOOZE_HOSTNAME_IS_DEDICATED: ${SCHMOOZE_HOSTNAME_IS_DEDICATED:-false}
+      # The public HTTPS port is independent of the internal listener on 8080.
+      SCHMOOZE_PUBLIC_PORT:
+      SCHMOOZE_ADMIN_PASSWORD_HASH_FILE: /run/secrets/schmooze_admin_hash
+    secrets:
+      - schmooze_admin_hash
     volumes:
       - type: bind
-        source: ./UsenetData
+        source: ${SCHMOOZE_DATA_PATH:-./UsenetData}
         target: /var/lib/schmoozenet/UsenetData
-    # Dedicated HTTPS hostname required (never share hostname across ports; RFC 6265 §8.5).
-    # Secrets supplied ONLY via restricted read-only secret-file mount, never env vars.
+        bind:
+          create_host_path: false
+
+secrets:
+  schmooze_admin_hash:
+    file: ${SCHMOOZE_ADMIN_HASH_PATH:-/etc/schmoozenet/admin.hash}
