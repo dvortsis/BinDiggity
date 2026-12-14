@@ -206,6 +206,182 @@ export interface DurableJobDto {
   updated_at_utc: number;
 }
 
+// ---- Phase 5: policies, NZB/archives, workflow, storage/backups, settings ----
+
+export type PolicyAxis = "hide" | "block" | "protect";
+
+export interface PolicyRuleDto {
+  rule_id: number;
+  axis: string;
+  target_kind: string;
+  target_id: number | null;
+  predicate_json: string | null;
+  enabled: boolean;
+  rule_revision: number;
+}
+
+export interface PolicyExceptionDto {
+  exception_id: number;
+  rule_id: number;
+  target_kind: string;
+  target_id: number;
+  created_at_utc: number;
+}
+
+export interface NzbPreviewDto {
+  file_count: number;
+  total_segments: number;
+  total_declared_bytes: number;
+  unknown_size_files: number;
+  existing_article_overlaps: number;
+  files: {
+    subject: string;
+    filename: string | null;
+    content_type: ContentType;
+    groups: string[];
+    declared_bytes: number | null;
+    segment_count: number;
+  }[];
+}
+
+export interface ArchiveEntryDto {
+  entry_id: number;
+  file_id: DecimalId;
+  format: string;
+  member_path: string;
+  uncompressed_bytes: number | null;
+  compressed_bytes: number | null;
+  encrypted: boolean;
+  observed_at_utc: number;
+}
+
+export interface SavedSearchDto {
+  search_id: number;
+  name: string;
+  query_ast_json: string;
+  presentation: string;
+  created_at_utc: number;
+  updated_at_utc: number;
+}
+
+export interface BookmarkDto {
+  bookmark_id: number;
+  target_kind: "file" | "set";
+  target_id: DecimalId;
+  label: string;
+  note: string | null;
+  created_at_utc: number;
+}
+
+export interface VirtualScopeDto {
+  scope_id: number;
+  name: string;
+  query_ast_json: string;
+  last_reviewed_revision: number;
+  new_since_reviewed_count: number;
+  created_at_utc: number;
+  updated_at_utc: number;
+}
+
+export interface StorageDiagnosticsDto {
+  root_path: string;
+  root_uuid: string;
+  volume_total_bytes: number;
+  volume_free_bytes: number;
+  catalog_db_bytes: number;
+  catalog_wal_bytes: number;
+  catalog_shm_bytes: number;
+  downloads_bytes: number;
+  cache_dir_bytes: number;
+  media_memory_cache_bytes: number;
+  staging_bytes: number;
+  backups_bytes: number;
+  scratch_bytes: number;
+  logs_bytes: number;
+  sqlite_page_size: number;
+  sqlite_page_count: number;
+  sqlite_freelist_count: number;
+  dbstat_allocated_bytes: number;
+  article_count: number;
+  file_count: number;
+  estimated_bytes_per_article: number;
+}
+
+export interface PruneCriteria {
+  older_than_utc: number | null;
+  group_id: DecimalId | null;
+}
+
+export interface PrunePlanDto {
+  eligible_files: number;
+  eligible_articles: number;
+  affected_ranges: number;
+  skipped_protected_files: number;
+}
+
+export interface PruneOutcomeDto {
+  deleted_files: number;
+  deleted_articles: number;
+  pruned_ranges: number;
+  meta: QueryPublicationMeta;
+}
+
+export type BackupTier = "tier_a" | "tier_b";
+
+export interface BackupReceiptDto {
+  receipt_id: number;
+  tier: BackupTier;
+  rel_path: string;
+  blake3_hex: string;
+  byte_size: number;
+  schema_version: number;
+  created_at_utc: number;
+}
+
+export interface AutomationSwitchDto {
+  switch_key: string;
+  enabled: boolean;
+  updated_at_utc: number;
+}
+
+export interface EffectiveLimitsDto {
+  max_connections_per_provider: number;
+  prefetch_window: number;
+  batch_size: number;
+  max_concurrent_downloads: number;
+}
+
+export type ResourceProfile = "balanced" | "browsing" | "crawl" | "download" | "background" | "custom";
+
+export interface ProfileSettingsDto {
+  profile_name: ResourceProfile;
+  effective_limits: EffectiveLimitsDto;
+  custom_limits: EffectiveLimitsDto | null;
+}
+
+export interface DecisionEvidenceDto {
+  event_id: number;
+  policy_version: number;
+  trigger: string;
+  scope_id: string | null;
+  reason: string;
+  recorded_at_utc: number;
+}
+
+export interface ProviderStatsDto {
+  endpoint_id: DecimalId;
+  name: string;
+  host: string;
+  port: number;
+  role: string;
+  max_connections: number;
+  epoch_count: number;
+  location_count: number;
+  unscanned_or_partial_ranges: number;
+  unresolved_ranges: number;
+  pruned_ranges: number;
+}
+
 export function buildDefaultQueryAst(contentType: ContentType = "photos"): QueryAst {
   return {
     semantic_version: CURRENT_SEMANTIC_VERSION,

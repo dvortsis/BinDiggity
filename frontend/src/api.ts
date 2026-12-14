@@ -1,20 +1,41 @@
 import type {
   ActionKind,
+  ArchiveEntryDto,
+  AutomationSwitchDto,
+  BackupReceiptDto,
+  BackupTier,
+  BookmarkDto,
   CacheStatsDto,
   ContentType,
   DecimalId,
+  DecisionEvidenceDto,
   DurableJobDto,
+  EffectiveLimitsDto,
   FileRowDto,
   JobKind,
   LocalCopyDto,
   MemberExpr,
   NewsgroupDto,
+  NzbPreviewDto,
+  PolicyAxis,
+  PolicyExceptionDto,
+  PolicyRuleDto,
+  Presentation,
+  ProfileSettingsDto,
   ProviderDto,
+  ProviderStatsDto,
+  PruneCriteria,
+  PruneOutcomeDto,
+  PrunePlanDto,
   QueryAst,
   QueryPublicationMeta,
   QueryResponse,
+  ResourceProfile,
+  SavedSearchDto,
   SelectionResponse,
   SetMemberDto,
+  StorageDiagnosticsDto,
+  VirtualScopeDto,
 } from "./contracts";
 
 export interface ApiClientConfig {
@@ -33,6 +54,16 @@ export class ApiError extends Error {
   }
 }
 
+/** Reads `value[key]` as an array, tolerating missing or malformed responses. */
+export function arrayField<T>(value: unknown, key: string): T[] {
+  const field = (value as Record<string, unknown> | null | undefined)?.[key];
+  return Array.isArray(field) ? (field as T[]) : [];
+}
+
+export function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
 export class ApiClient {
   private csrfToken: string;
 
@@ -44,13 +75,13 @@ export class ApiClient {
     this.csrfToken = token;
   }
 
-  private async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = {};
-    if (method === "POST") {
+    if (body !== undefined) {
       headers["Content-Type"] = "application/json";
-      if (this.csrfToken) {
-        headers["X-CSRF-Token"] = this.csrfToken;
-      }
+    }
+    if (method !== "GET" && this.csrfToken) {
+      headers["X-CSRF-Token"] = this.csrfToken;
     }
     const resp = await fetch(path, {
       method,
@@ -72,7 +103,11 @@ export class ApiClient {
       }
       throw new ApiError(resp.status, msg, code);
     }
-    return (await resp.json()) as T;
+    if (resp.status === 204) {
+      return {} as T;
+    }
+    const text = await resp.text();
+    return (text ? JSON.parse(text) : {}) as T;
   }
 
   bootstrapAuth(nonce: string): Promise<{ csrf_token: string; cookie_name: string }> {
@@ -253,5 +288,191 @@ export class ApiClient {
 
   cancelJob(jobId: DecimalId): Promise<{ changed: boolean; job: DurableJobDto }> {
     return this.request("POST", `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {});
+  }
+
+  // ---- Phase 5: policies ----
+
+  listPolicies(): Promise<{ rules: PolicyRuleDto[]; exceptions: PolicyExceptionDto[] }> {
+    return this.request("GET", "/api/v1/policies");
+  }
+
+  createPolicy(rule: {
+    axis: PolicyAxis;
+    target_kind: string;
+    target_id: DecimalId | null;
+    predicate_json?: string | null;
+    enabled?: boolean;
+  }): Promise<{ rule: PolicyRuleDto; meta: QueryPublicationMeta }> {
+    return this.request("POST", "/api/v1/policies", {
+      axis: rule.axis,
+      target_kind: rule.target_kind,
+      target_id: rule.target_id,
+      predicate_json: rule.predicate_json ?? null,
+      enabled: rule.enabled ?? true,
+    });
+  }
+
+  togglePolicy(ruleId: number, enabled: boolean): Promise<{ rule: PolicyRuleDto; meta: QueryPublicationMeta }> {
+    return this.request("POST", `/api/v1/policies/${encodeURIComponent(ruleId)}/toggle`, { enabled });
+  }
+
+  addPolicyException(
+    ruleId: number,
+    targetKind: string,
+    targetId: DecimalId,
+  ): Promise<{ exception: PolicyExceptionDto; meta: QueryPublicationMeta }> {
+    return this.request("POST", `/api/v1/policies/${encodeURIComponent(ruleId)}/exceptions`, {
+      target_kind: targetKind,
+      target_id: targetId,
+    });
+  }
+
+  deleteLocalCopy(localCopyId: DecimalId): Promise<{ local_copy_id: DecimalId; deleted: boolean }> {
+    return this.request("DELETE", `/api/v1/downloads/${encodeURIComponent(localCopyId)}`);
+  }
+
+  purgeFileMetadata(fileId: DecimalId): Promise<{ file_id: DecimalId; meta: QueryPublicationMeta }> {
+    return this.request("DELETE", `/api/v1/files/${encodeURIComponent(fileId)}/metadata`);
+  }
+
+  // ---- Phase 5: NZB & archives ----
+
+  previewNzb(xml: string): Promise<NzbPreviewDto> {
+    return this.request("POST", "/api/v1/nzb/preview", { xml });
+  }
+
+  importNzb(
+    xml: string,
+    groupName?: string,
+  ): Promise<{ imported_files: number; imported_articles: number; meta: QueryPublicationMeta }> {
+    return this.request("POST", "/api/v1/nzb/import", { xml, group_name: groupName || null });
+  }
+
+  exportNzb(fileIds: DecimalId[]): Promise<{ xml: string; file_count: number }> {
+    return this.request("POST", "/api/v1/nzb/export", { file_ids: fileIds });
+  }
+
+  supplementalNzb(jobId: DecimalId, xml: string): Promise<{ job_id: DecimalId; added_segments: number }> {
+    return this.request("POST", `/api/v1/jobs/${encodeURIComponent(jobId)}/supplemental-nzb`, { xml });
+  }
+
+  listArchiveEntries(fileId: DecimalId): Promise<{ file_id: DecimalId; entries: ArchiveEntryDto[] }> {
+    return this.request("GET", `/api/v1/archives/${encodeURIComponent(fileId)}/entries`);
+  }
+
+  inspectArchive(fileId: DecimalId): Promise<{ file_id: DecimalId; entries: ArchiveEntryDto[] }> {
+    return this.request("POST", `/api/v1/archives/${encodeURIComponent(fileId)}/inspect`, {});
+  }
+
+  // ---- Phase 5: saved searches, bookmarks, virtual scopes ----
+
+  listSavedSearches(): Promise<{ searches: SavedSearchDto[] }> {
+    return this.request("GET", "/api/v1/saved-searches");
+  }
+
+  createSavedSearch(name: string, ast: QueryAst, presentation: Presentation): Promise<{ search: SavedSearchDto }> {
+    return this.request("POST", "/api/v1/saved-searches", { name, query_ast: ast, presentation });
+  }
+
+  deleteSavedSearch(searchId: number): Promise<{ deleted: boolean }> {
+    return this.request("DELETE", `/api/v1/saved-searches/${encodeURIComponent(searchId)}`);
+  }
+
+  listBookmarks(): Promise<{ bookmarks: BookmarkDto[] }> {
+    return this.request("GET", "/api/v1/bookmarks");
+  }
+
+  createBookmark(bookmark: {
+    target_kind: "file" | "set";
+    target_id: DecimalId;
+    label: string;
+    note?: string | null;
+  }): Promise<{ bookmark: BookmarkDto }> {
+    return this.request("POST", "/api/v1/bookmarks", { ...bookmark, note: bookmark.note ?? null });
+  }
+
+  deleteBookmark(bookmarkId: number): Promise<{ deleted: boolean }> {
+    return this.request("DELETE", `/api/v1/bookmarks/${encodeURIComponent(bookmarkId)}`);
+  }
+
+  listVirtualScopes(): Promise<{ scopes: VirtualScopeDto[] }> {
+    return this.request("GET", "/api/v1/virtual-scopes");
+  }
+
+  createVirtualScope(name: string, ast: QueryAst): Promise<{ scope: VirtualScopeDto }> {
+    return this.request("POST", "/api/v1/virtual-scopes", { name, query_ast: ast });
+  }
+
+  markVirtualScopeReviewed(scopeId: number): Promise<{ scope: VirtualScopeDto }> {
+    return this.request("POST", `/api/v1/virtual-scopes/${encodeURIComponent(scopeId)}/mark-reviewed`, {});
+  }
+
+  // ---- Phase 5: storage & backups ----
+
+  getStorageDiagnostics(): Promise<StorageDiagnosticsDto> {
+    return this.request("GET", "/api/v1/storage/diagnostics");
+  }
+
+  planPrune(criteria: PruneCriteria): Promise<PrunePlanDto> {
+    return this.request("POST", "/api/v1/storage/prune/plan", criteria);
+  }
+
+  executePrune(criteria: PruneCriteria): Promise<PruneOutcomeDto> {
+    return this.request("POST", "/api/v1/storage/prune/execute", { ...criteria, confirmed: true });
+  }
+
+  runMaintenance(): Promise<{ freed_bytes: number; integrity_ok: boolean }> {
+    return this.request("POST", "/api/v1/storage/maintenance", {});
+  }
+
+  listBackups(): Promise<{ receipts: BackupReceiptDto[] }> {
+    return this.request("GET", "/api/v1/backups");
+  }
+
+  createBackup(tier: BackupTier): Promise<{ receipt: BackupReceiptDto }> {
+    return this.request("POST", "/api/v1/backups", { tier });
+  }
+
+  restoreTierA(bundleJson: string): Promise<{ restored_rows: number; meta: QueryPublicationMeta }> {
+    return this.request("POST", "/api/v1/backups/restore-tier-a", { bundle_json: bundleJson });
+  }
+
+  // ---- Phase 5: settings & coordinator ----
+
+  getProfileSettings(): Promise<ProfileSettingsDto> {
+    return this.request("GET", "/api/v1/settings/profile");
+  }
+
+  updateProfileSettings(update: {
+    profile_name: ResourceProfile;
+    custom_limits?: EffectiveLimitsDto | null;
+  }): Promise<ProfileSettingsDto> {
+    return this.request("POST", "/api/v1/settings/profile", {
+      profile_name: update.profile_name,
+      custom_limits: update.custom_limits ?? null,
+    });
+  }
+
+  listAutomationSwitches(): Promise<{ switches: AutomationSwitchDto[] }> {
+    return this.request("GET", "/api/v1/automation/switches");
+  }
+
+  setAutomationSwitch(
+    switchKey: string,
+    enabled: boolean,
+    reason?: string,
+  ): Promise<{ switch: AutomationSwitchDto }> {
+    return this.request("POST", `/api/v1/automation/switches/${encodeURIComponent(switchKey)}`, {
+      enabled,
+      reason: reason ?? null,
+    });
+  }
+
+  listProviderStats(): Promise<{ providers: ProviderStatsDto[] }> {
+    return this.request("GET", "/api/v1/providers/stats");
+  }
+
+  listDecisionEvidence(limit = 50): Promise<{ events: DecisionEvidenceDto[] }> {
+    return this.request("GET", `/api/v1/decision-evidence?limit=${encodeURIComponent(limit)}`);
   }
 }

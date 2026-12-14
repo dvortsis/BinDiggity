@@ -1,8 +1,22 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ApiClient, ApiError } from "./api";
+import { ApiClient, ApiError, arrayField, errorText } from "./api";
+import { StorageBackupPanel } from "./components/StorageBackupPanel";
+import { PoliciesPanel, ThemeOptions, ThemesSettings, humanizeKey } from "./components/ThemesSettings";
+import { ArchiveEntriesTable, NzbArchivesView, SavedScopesView, loadArchiveEntries } from "./components/WorkflowViews";
+import {
+  type DensityMode,
+  DEFAULT_DENSITY,
+  DEFAULT_THEME_ID,
+  applyThemeToDocument,
+  findTheme,
+  isDensityMode,
+} from "./themes";
 import {
   type ActionKind,
+  type ArchiveEntryDto,
   type AttributeKey,
+  type AutomationSwitchDto,
+  type BookmarkDto,
   type CacheStatsDto,
   type ContentType,
   type DecimalId,
@@ -40,6 +54,39 @@ const PRESENTATIONS: { id: Presentation; label: string }[] = [
   { id: "threaded", label: "Threaded" },
   { id: "gallery", label: "Gallery" },
 ];
+
+type WorkspaceSection = "browse" | "saved" | "nzb" | "policies" | "storage" | "settings";
+
+const WORKSPACE_SECTIONS: { id: WorkspaceSection; label: string }[] = [
+  { id: "browse", label: "Browse" },
+  { id: "saved", label: "Saved & Scopes" },
+  { id: "nzb", label: "NZB & Archives" },
+  { id: "policies", label: "Policies" },
+  { id: "storage", label: "Storage & Backups" },
+  { id: "settings", label: "Settings & Activity" },
+];
+
+type SlideshowEnd = "stop" | "next_set" | "loop";
+
+export const SLIDESHOW_INTERVAL_MS = 4000;
+const THEME_STORAGE_KEY = "schmoozenet.theme";
+const DENSITY_STORAGE_KEY = "schmoozenet.density";
+
+function readStored(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Storage may be unavailable (private mode); the theme still applies for this session.
+  }
+}
 
 export interface AppProps {
   client?: ApiClient;
@@ -105,22 +152,71 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
   const [cacheStats, setCacheStats] = useState<CacheStatsDto | null>(null);
   const skipNextAutoQuery = useRef(false);
 
+  const [section, setSection] = useState<WorkspaceSection>("browse");
+  const [switches, setSwitches] = useState<AutomationSwitchDto[]>([]);
+  const [themeId, setThemeId] = useState(() => findTheme(readStored(THEME_STORAGE_KEY) ?? DEFAULT_THEME_ID).id);
+  const [density, setDensity] = useState<DensityMode>(() => {
+    const stored = readStored(DENSITY_STORAGE_KEY);
+    return isDensityMode(stored) ? stored : DEFAULT_DENSITY;
+  });
+  const [previewList, setPreviewList] = useState<FileRowDto[]>([]);
+  const [slideshowOn, setSlideshowOn] = useState(false);
+  const [slideshowEnd, setSlideshowEnd] = useState<SlideshowEnd>("stop");
+  const [archiveEntries, setArchiveEntries] = useState<ArchiveEntryDto[] | null>(null);
+  const [armedAction, setArmedAction] = useState<string | null>(null);
+  const stepPreviewRef = useRef<(delta: 1 | -1, fromUser: boolean) => void>(() => {});
+
+  const offlineMode = switches.find((s) => s.switch_key === "offline_mode")?.enabled ?? false;
+  const pauseAll = switches.find((s) => s.switch_key === "pause_all")?.enabled ?? false;
+
+  useEffect(() => {
+    applyThemeToDocument(themeId, density);
+    writeStored(THEME_STORAGE_KEY, themeId);
+    writeStored(DENSITY_STORAGE_KEY, density);
+  }, [themeId, density]);
+
+  const closePreview = useCallback(() => {
+    setPreviewFile(null);
+    setSlideshowOn(false);
+    setArmedAction(null);
+  }, []);
+
+  const previewOpen = previewFile !== null;
+  const previewFileId = previewFile?.file_id ?? null;
+
   useLayoutEffect(() => {
-    if (!previewFile) return;
+    if (!previewOpen) return;
     const dialog = dialogRef.current!;
     dialog.showModal();
-    const onEscape = (event: KeyboardEvent) => {
+    const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        setPreviewFile(null);
+        closePreview();
+        return;
       }
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      // Leave arrow keys to form controls and media seeking.
+      const target = event.target;
+      if (target instanceof HTMLElement && target.closest("input, select, textarea, video, audio")) return;
+      event.preventDefault();
+      stepPreviewRef.current(event.key === "ArrowRight" ? 1 : -1, true);
     };
-    document.addEventListener("keydown", onEscape);
+    document.addEventListener("keydown", onKeyDown);
     return () => {
-      document.removeEventListener("keydown", onEscape);
+      document.removeEventListener("keydown", onKeyDown);
       dialog.close();
     };
-  }, [previewFile]);
+  }, [previewOpen, closePreview]);
+
+  useEffect(() => {
+    setArchiveEntries(null);
+  }, [previewFileId]);
+
+  useEffect(() => {
+    if (!slideshowOn || !previewOpen) return;
+    const id = setInterval(() => stepPreviewRef.current(1, false), SLIDESHOW_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, [slideshowOn, previewOpen]);
 
   const currentCursor = cursorHistory[cursorIndex] ?? null;
 
@@ -181,14 +277,23 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
   );
 
   const loadAuxData = useCallback(async () => {
-    const [gRes, pRes, jRes, hRes, downloads, stats] = await Promise.allSettled([
+    const [gRes, pRes, jRes, hRes, downloads, stats, switchRes] = await Promise.allSettled([
       client.listGroups(),
       client.listProviders(),
       client.listJobs(),
       client.listHiddenFiles(),
       client.listDownloads(),
       client.getCacheStats(),
+      // Phase 5 getters are optional: older servers and test doubles may not provide them.
+      Promise.resolve().then(() => client.listAutomationSwitches()),
     ]);
+    if (switchRes.status === "fulfilled") {
+      setSwitches(
+        arrayField<AutomationSwitchDto>(switchRes.value, "switches").filter(
+          (s) => typeof s?.switch_key === "string" && typeof s.enabled === "boolean",
+        ),
+      );
+    }
     if (gRes.status === "fulfilled") setGroups(gRes.value.groups);
     if (pRes.status === "fulfilled") setProviders(pRes.value.providers);
     if (jRes.status === "fulfilled") setJobs(jRes.value.jobs);
@@ -246,6 +351,192 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
       setErrorMessage(err instanceof Error ? err.message : `File ${action} failed`);
     }
   };
+
+  const refreshCatalog = () => {
+    void Promise.all([runQuery(ast, searchPhrase, branch, currentCursor), loadAuxData()]);
+  };
+
+  const handleProtect = async (file: FileRowDto) => {
+    try {
+      setErrorMessage(null);
+      await client.createPolicy({ axis: "protect", target_kind: "logical_file", target_id: file.file_id });
+      setStatusMessage(`Protected file ${file.display_filename ?? file.file_id}`);
+    } catch (err) {
+      setErrorMessage(errorText(err, "Protect failed"));
+    }
+  };
+
+  const handleBookmark = async (targetKind: "file" | "set", targetId: DecimalId, label: string) => {
+    try {
+      setErrorMessage(null);
+      await client.createBookmark({ target_kind: targetKind, target_id: targetId, label });
+      setStatusMessage(`Bookmarked ${targetKind} ${label}`);
+    } catch (err) {
+      setErrorMessage(errorText(err, "Bookmark failed"));
+    }
+  };
+
+  const handleDeleteLocalCopy = async (localCopyId: DecimalId) => {
+    try {
+      setErrorMessage(null);
+      await client.deleteLocalCopy(localCopyId);
+      setStatusMessage(`Deleted local copy ${localCopyId}`);
+      await loadAuxData();
+    } catch (err) {
+      setErrorMessage(errorText(err, "Delete local copy failed"));
+    }
+  };
+
+  const handlePurgeMetadata = async (fileId: DecimalId) => {
+    try {
+      setErrorMessage(null);
+      await client.purgeFileMetadata(fileId);
+      if (previewFile?.file_id === fileId) closePreview();
+      await Promise.all([runQuery(ast, searchPhrase, branch, currentCursor), loadAuxData()]);
+      setStatusMessage(`Purged metadata for file ${fileId}`);
+    } catch (err) {
+      setErrorMessage(errorText(err, "Purge metadata failed"));
+    }
+  };
+
+  const handleToggleSwitch = async (switchKey: string, enabled: boolean, reason = "settings_panel") => {
+    try {
+      setErrorMessage(null);
+      const res = await client.setAutomationSwitch(switchKey, enabled, reason);
+      const confirmed = typeof res?.switch?.enabled === "boolean" ? res.switch.enabled : enabled;
+      const updated: AutomationSwitchDto = {
+        switch_key: switchKey,
+        enabled: confirmed,
+        updated_at_utc: res?.switch?.updated_at_utc ?? Math.floor(Date.now() / 1000),
+      };
+      setSwitches((prev) =>
+        prev.some((s) => s.switch_key === switchKey)
+          ? prev.map((s) => (s.switch_key === switchKey ? updated : s))
+          : [...prev, updated],
+      );
+      setStatusMessage(`${humanizeKey(switchKey)} ${confirmed ? "on" : "off"}`);
+    } catch (err) {
+      setErrorMessage(errorText(err, "Automation switch update failed"));
+    }
+  };
+
+  const openPreview = (file: FileRowDto, list?: FileRowDto[]) => {
+    const inSet = inspectedSetId !== null && setMembers.some((m) => m.file_id === file.file_id);
+    const fileRows = items.filter(isFileRow);
+    setPreviewList(list ?? (inSet ? setMembers : fileRows.some((f) => f.file_id === file.file_id) ? fileRows : [file]));
+    setArmedAction(null);
+    setPreviewFile(file);
+  };
+
+  const handleInspectArchive = async (fileId: DecimalId) => {
+    try {
+      setErrorMessage(null);
+      const entries = await loadArchiveEntries(client, fileId);
+      setArchiveEntries(entries);
+      setStatusMessage(`Archive ${fileId}: ${entries.length} member(s)`);
+    } catch (err) {
+      setErrorMessage(errorText(err, "Archive inspection failed"));
+    }
+  };
+
+  const advanceToNextSet = async (): Promise<boolean> => {
+    if (inspectedSetId === null) return false;
+    const setRows = items.filter((i): i is SetRowDto => !isFileRow(i));
+    const idx = setRows.findIndex((s) => s.set_id === inspectedSetId);
+    const next = idx >= 0 ? setRows[idx + 1] : undefined;
+    if (!next) return false;
+    try {
+      const res = await client.listSetMembers(next.set_id, ast.content_type);
+      const members = res.members ?? [];
+      if (members.length === 0) return false;
+      setInspectedSetId(next.set_id);
+      setSetMembers(members);
+      setSplitIds([]);
+      setPreviewList(members);
+      setPreviewFile(members[0]);
+      setStatusMessage(`Slideshow advanced to set ${next.set_id}`);
+      return true;
+    } catch (err) {
+      setErrorMessage(errorText(err, "Failed to load next set"));
+      return false;
+    }
+  };
+
+  const previewSequence = previewFile ? (previewList.length > 0 ? previewList : [previewFile]) : [];
+  const previewIndex = previewFile ? previewSequence.findIndex((f) => f.file_id === previewFile.file_id) : -1;
+
+  stepPreviewRef.current = (delta, fromUser) => {
+    if (!previewFile) return;
+    if (fromUser) setSlideshowOn(false);
+    setArmedAction(null);
+    const nextIdx = previewIndex + delta;
+    if (nextIdx >= 0 && nextIdx < previewSequence.length) {
+      setPreviewFile(previewSequence[nextIdx]);
+    } else if (slideshowEnd === "loop") {
+      setPreviewFile(previewSequence[(nextIdx + previewSequence.length) % previewSequence.length]);
+    } else if (delta > 0 && slideshowEnd === "next_set") {
+      void advanceToNextSet().then((advanced) => {
+        if (!advanced) setSlideshowOn(false);
+      });
+    } else {
+      setSlideshowOn(false);
+    }
+  };
+
+  const openQuery = (nextAst: QueryAst, nextPresentation: Presentation) => {
+    setBranch(null);
+    setSearchDraft("");
+    setSearchPhrase("");
+    setPresentation(nextPresentation);
+    resetPaginationAndUpdateAst(() => ({
+      ...buildDefaultQueryAst(nextAst.content_type),
+      ...nextAst,
+      evaluated_at_utc_secs: Math.floor(Date.now() / 1000),
+    }));
+    setSection("browse");
+  };
+
+  const jumpToBookmark = (bookmark: BookmarkDto) => {
+    setSection("browse");
+    if (bookmark.target_kind === "set") {
+      setBranch(null);
+      resetPaginationAndUpdateAst((prev) => ({
+        ...prev,
+        projection: "files",
+        scope: { scope: "set", value: bookmark.target_id },
+      }));
+      return;
+    }
+    const known = items.find((i): i is FileRowDto => isFileRow(i) && i.file_id === bookmark.target_id);
+    openPreview(known ?? {
+      file_id: bookmark.target_id,
+      content_type: "unidentified",
+      display_filename: bookmark.label,
+      extension: null,
+      normalized_sender: null,
+      normalized_subject: null,
+      post_date_utc: null,
+      known_bytes: null,
+      completeness: "unknown",
+      availability: "unknown",
+    });
+  };
+
+  /** Two-step destructive button: first click arms, second click confirms. */
+  const confirmButton = (key: string, label: string, action: () => Promise<void>) =>
+    armedAction === key ? (
+      <span className="row-inline confirm-inline">
+        <button type="button" className="danger-btn" onClick={() => {
+          setArmedAction(null);
+          void action();
+        }}>
+          Confirm {label}
+        </button>
+        <button type="button" aria-label={`Cancel ${label}`} onClick={() => setArmedAction(null)}>Cancel</button>
+      </span>
+    ) : (
+      <button type="button" className="danger-btn" onClick={() => setArmedAction(key)}>{label}</button>
+    );
 
   useEffect(() => {
     if (!autoLoad) return;
@@ -413,20 +704,30 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
 
   const fileActions = (file: FileRowDto, inDialog = false) => (
     <>
-      {!inDialog && <button type="button" onClick={() => setPreviewFile(file)}>Preview</button>}
-      <button type="button" onClick={() => {
-        if (inDialog) setPreviewFile(null);
-        void queueDownload(file.file_id, "file");
-      }}>Download</button>
+      {inDialog ? (
+        <button type="button" className="primary-btn" onClick={() => void queueDownload(file.file_id, "file")}>
+          Download current media
+        </button>
+      ) : (
+        <>
+          <button type="button" onClick={() => openPreview(file)}>Preview</button>
+          <button type="button" onClick={() => void queueDownload(file.file_id, "file")}>Download</button>
+        </>
+      )}
       {(["hide", "block"] as const).map((action) => (
         <button key={action} type="button" className={action === "block" ? "danger-btn" : undefined}
           onClick={() => {
-            if (inDialog) setPreviewFile(null);
+            if (inDialog) closePreview();
             void handleFilePolicy(action, file.file_id);
           }}>
           {action === "hide" ? "Hide" : "Block"}
         </button>
       ))}
+      <button type="button" onClick={() => void handleProtect(file)}>Protect</button>
+      <button type="button" onClick={() => void handleBookmark("file", file.file_id, file.display_filename ?? file.file_id)}>
+        Bookmark
+      </button>
+      {inDialog && confirmButton(`purge:${file.file_id}`, "Purge Metadata", () => handlePurgeMetadata(file.file_id))}
     </>
   );
 
@@ -520,8 +821,32 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
             ))}
           </div>
         </div>
+
+        <div className="row-inline global-controls">
+          <button type="button" aria-pressed={offlineMode}
+            onClick={() => void handleToggleSwitch("offline_mode", !offlineMode, "header_toggle")}>
+            Offline Mode
+          </button>
+          <button type="button" aria-pressed={pauseAll}
+            onClick={() => void handleToggleSwitch("pause_all", !pauseAll, "header_toggle")}>
+            Pause All
+          </button>
+          <select aria-label="Theme" value={themeId} onChange={(e) => setThemeId(findTheme(e.target.value).id)}>
+            <ThemeOptions />
+          </select>
+        </div>
       </header>
 
+      <nav className="workspace-nav" aria-label="Workspace sections">
+        {WORKSPACE_SECTIONS.map((s) => (
+          <button key={s.id} type="button" aria-current={section === s.id ? "page" : undefined}
+            onClick={() => setSection(s.id)}>
+            {s.label}
+          </button>
+        ))}
+      </nav>
+
+      <div className="browse-view" hidden={section !== "browse"}>
       <nav className="controls-bar" aria-label="Query filters and controls">
         <label>
           Scope{" "}
@@ -925,6 +1250,10 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
                       >
                         Browse Set Files
                       </button>
+                      <button type="button"
+                        onClick={() => void handleBookmark("set", item.set_id, item.title ?? `Set ${item.set_id}`)}>
+                        Bookmark
+                      </button>
                     </div>
                   </article>
                 ),
@@ -971,6 +1300,10 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
                         }
                       />
                       <span>{m.display_filename ?? m.file_id}</span>
+                      <button type="button" aria-label={`View ${m.display_filename ?? m.file_id}`}
+                        onClick={() => openPreview(m, setMembers)}>
+                        View
+                      </button>
                       <button type="button" onClick={() => moveMember(idx, -1)}>
                         Up
                       </button>
@@ -1056,7 +1389,13 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
             {localCopies.length === 0 && <p>No local copies.</p>}
             <ul className="job-list">
               {localCopies.map((copy) => (
-                <li key={copy.local_copy_id}>{copy.managed_rel_path} · {copy.byte_size} B · {copy.state}</li>
+                <li key={copy.local_copy_id} className="row-inline">
+                  <span className="grow">{copy.managed_rel_path} · {copy.byte_size} B · {copy.state}</span>
+                  {confirmButton(`delete:${copy.local_copy_id}`, "Delete Local Copy",
+                    () => handleDeleteLocalCopy(copy.local_copy_id))}
+                  {confirmButton(`purge-copy:${copy.local_copy_id}`, "Purge Metadata",
+                    () => handlePurgeMetadata(copy.file_id))}
+                </li>
               ))}
             </ul>
             <h3>Download jobs</h3>
@@ -1087,17 +1426,40 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
           </section>
         </aside>
       </div>
+      </div>
+
+      {section !== "browse" && (
+        <div className="section-view" role="region"
+          aria-label={WORKSPACE_SECTIONS.find((s) => s.id === section)?.label}>
+          {section === "saved" && (
+            <SavedScopesView client={client} currentAst={ast} presentation={presentation}
+              onOpenQuery={openQuery} onJumpBookmark={jumpToBookmark} />
+          )}
+          {section === "nzb" && (
+            <NzbArchivesView client={client} selectedFileIds={ast.projection === "files" ? selectedIds : []}
+              onCatalogChanged={refreshCatalog} />
+          )}
+          {section === "policies" && <PoliciesPanel client={client} onPoliciesChanged={refreshCatalog} />}
+          {section === "storage" && <StorageBackupPanel client={client} />}
+          {section === "settings" && (
+            <ThemesSettings client={client} themeId={themeId} density={density}
+              onThemeChange={(id) => setThemeId(findTheme(id).id)} onDensityChange={setDensity}
+              switches={switches} onToggleSwitch={(key, enabled) => void handleToggleSwitch(key, enabled)} />
+          )}
+        </div>
+      )}
+
       {previewFile && (
         <dialog ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="preview-dialog-title"
-          className="preview-dialog" onCancel={() => setPreviewFile(null)}>
+          className="preview-dialog" onCancel={closePreview}>
           <header className="row-inline">
             <h2 id="preview-dialog-title">{previewFile.display_filename ?? `File ${previewFile.file_id}`}</h2>
-            <button type="button" onClick={() => setPreviewFile(null)}>Close</button>
+            <button type="button" onClick={closePreview}>Close</button>
           </header>
           {previewFile.content_type === "photos" ? (
             <img src={client.mediaUrl(previewFile.file_id)} alt={previewFile.display_filename ?? "Photo preview"} />
           ) : previewFile.content_type === "videos" ? (
-            <video controls src={client.mediaUrl(previewFile.file_id)} />
+            <video key={previewFile.file_id} controls src={client.mediaUrl(previewFile.file_id)} />
           ) : (
             <dl>
               <dt>Sender</dt><dd>{previewFile.normalized_sender ?? "Unknown"}</dd>
@@ -1106,6 +1468,44 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
               <dt>Size</dt><dd>{previewFile.known_bytes === null ? "Unknown" : `${previewFile.known_bytes} B`}</dd>
             </dl>
           )}
+          <div className="row-inline preview-nav" role="group" aria-label="Preview navigation">
+            <button type="button" aria-label="Previous file"
+              disabled={previewIndex <= 0 && slideshowEnd !== "loop"}
+              onClick={() => stepPreviewRef.current(-1, true)}>
+              Previous
+            </button>
+            <span className="status-banner">
+              {previewIndex >= 0 ? previewIndex + 1 : "?"} / {previewSequence.length}
+            </span>
+            <button type="button" aria-label="Next file"
+              disabled={previewIndex >= previewSequence.length - 1 && slideshowEnd === "stop"}
+              onClick={() => stepPreviewRef.current(1, true)}>
+              Next
+            </button>
+            <button type="button" aria-pressed={slideshowOn} onClick={() => setSlideshowOn((on) => !on)}>
+              Slideshow
+            </button>
+            <label>
+              At end{" "}
+              <select aria-label="End of set behavior" value={slideshowEnd}
+                onChange={(e) => setSlideshowEnd(e.target.value as SlideshowEnd)}>
+                <option value="stop">Stop</option>
+                <option value="next_set">Next Set</option>
+                <option value="loop">Loop</option>
+              </select>
+            </label>
+          </div>
+          {previewFile.content_type === "archives" && (
+            <section className="archive-members">
+              <button type="button" onClick={() => void handleInspectArchive(previewFile.file_id)}>
+                Inspect Archive
+              </button>
+              {archiveEntries && <ArchiveEntriesTable entries={archiveEntries} />}
+            </section>
+          )}
+          <p className="status-banner" aria-live="polite">
+            {errorMessage ? `Error: ${errorMessage}` : statusMessage}
+          </p>
           <div className="row-inline">{fileActions(previewFile, true)}</div>
         </dialog>
       )}
