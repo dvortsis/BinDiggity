@@ -1,1 +1,27 @@
-//! Streaming yEnc/MIME/UUencode decoder & validated extent map (Phase 1 Worker A).
+//! Article decoding and sparse, variant-scoped reconstruction.
+mod extent;
+mod legacy;
+mod yenc;
+
+pub use extent::{Extent, ExtentMap, VariantId};
+pub use legacy::{MimeLeaf, MimePayload, decode_mime, decode_uuencode};
+pub use yenc::{Part, YencDecoder};
+
+#[cfg(test)]
+pub(crate) use yenc::encode_line;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("malformed or incomplete encoding")]
+    Format,
+    #[error("declared size or range mismatch")]
+    Bounds,
+    #[error("CRC32 mismatch")]
+    Checksum,
+    #[error("unknown extent variant")]
+    Variant,
+    #[error("output failed")]
+    Output(#[from] std::io::Error),
+}
+
+type Result<T> = std::result::Result<T, DecodeError>;

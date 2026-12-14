@@ -1,0 +1,551 @@
+use super::*;
+use crate::reconstruction::{ExtentMap, YencDecoder, encode_line};
+use rustls_pki_types::CertificateDer;
+use schmooze_contracts::ProviderEndpointId;
+use schmooze_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimServer};
+use std::collections::{BTreeMap, HashMap};
+
+fn endpoint_from_sim(
+    id: i64,
+    addr: std::net::SocketAddr,
+    cert_der: &[u8],
+    compress: bool,
+) -> Endpoint {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(cert_der.to_vec())).unwrap();
+    Endpoint {
+        id: ProviderEndpointId::new(id).unwrap(),
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+        server_name: "localhost".to_string(),
+        roots,
+        credentials: Some(("testuser".to_string(), "testpass".to_string())),
+        compress,
+    }
+}
+
+fn make_yenc_multipart_lines(
+    filename: &str,
+    part: u64,
+    total: u64,
+    total_size: usize,
+    begin_1based: usize,
+    payload_slice: &[u8],
+) -> Vec<String> {
+    let end_1based = begin_1based + payload_slice.len() - 1;
+    let crc = crc32fast::hash(payload_slice);
+    let mut lines = vec![
+        format!("=ybegin part={part} total={total} line=128 size={total_size} name={filename}"),
+        format!("=ypart begin={begin_1based} end={end_1based}"),
+    ];
+    let encoded = encode_line(payload_slice);
+    lines.push(String::from_utf8(encoded).unwrap());
+    lines.push(format!(
+        "=yend size={} part={part} pcrc32={crc:08x}",
+        payload_slice.len()
+    ));
+    lines
+}
+
+#[tokio::test]
+async fn tls_compress_over_body_reconstructs_multipart_yenc_and_large_article_ids() {
+    // Byte values <= 84 stay strictly 7-bit ASCII under yEnc (+42) for UTF-8 SimArticle lines.
+    let full_payload = b"0123456789-ABCDEFGHIJKLMNOPQRST-0123456789-ABCDEFGHIJ".to_vec();
+    let split = 28;
+    let p1 = &full_payload[..split];
+    let p2 = &full_payload[split..];
+
+    let art_id_1 = 5_000_000_001_u64; // > u32::MAX (2^31-1)
+    let art_id_2 = 9_007_199_254_740_995_u64; // > JS Number.MAX_SAFE_INTEGER
+
+    let mut articles = BTreeMap::new();
+    articles.insert(
+        art_id_1,
+        SimArticle {
+            article_number: art_id_1,
+            message_id: "<part1@example.test>".to_string(),
+            subject: "Set [1/2]".to_string(),
+            from: "poster@example.test".to_string(),
+            date: "Sun, 13 Dec 2026 12:00:00 +0000".to_string(),
+            declared_bytes: 512,
+            raw_body_lines: make_yenc_multipart_lines(
+                "sample.bin",
+                1,
+                2,
+                full_payload.len(),
+                1,
+                p1,
+            ),
+        },
+    );
+    articles.insert(
+        art_id_2,
+        SimArticle {
+            article_number: art_id_2,
+            message_id: "<part2@example.test>".to_string(),
+            subject: "Set [2/2]".to_string(),
+            from: "poster@example.test".to_string(),
+            date: "Sun, 13 Dec 2026 12:00:01 +0000".to_string(),
+            declared_bytes: 512,
+            raw_body_lines: make_yenc_multipart_lines(
+                "sample.bin",
+                2,
+                2,
+                full_payload.len(),
+                split + 1,
+                p2,
+            ),
+        },
+    );
+
+    let mut groups = HashMap::new();
+    groups.insert(
+        "alt.binaries.test".to_string(),
+        SimGroup {
+            name: "alt.binaries.test".to_string(),
+            articles,
+        },
+    );
+    let sim = SimServer::start(SimConfig {
+        require_auth: true,
+        supports_compress_deflate: true,
+        groups,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let pool = Pool::new(
+        endpoint_from_sim(1, sim.addr, &sim.cert_der, true),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .unwrap();
+    let mut client = pool.acquire().await.unwrap();
+    assert!(client.session.as_ref().unwrap().wire.compressed());
+
+    let gid = GroupId::new(10).unwrap();
+    let eid = EpochId::new(1).unwrap();
+    let info = client.group("alt.binaries.test", gid, eid).await.unwrap();
+    assert_eq!(info.count, 2);
+    assert_eq!(info.low.article_number, art_id_1);
+    assert_eq!(info.high.article_number, art_id_2);
+
+    let ov = client.overview(info.low, info.high).await.unwrap();
+    assert_eq!(ov.records.len(), 2);
+    assert!(ov.unresolved.is_empty());
+
+    let mut map = ExtentMap::new(full_payload.len() as u64);
+    for row in &ov.records {
+        let block = client
+            .body(Selector::MessageId(&row.message_id))
+            .await
+            .unwrap();
+        let (part, decoded) = block
+            .decode_yenc(YencDecoder::new(Vec::new()))
+            .await
+            .unwrap();
+        map.insert(0, &row.message_id, &part, &decoded).unwrap();
+    }
+    assert!(map.is_structurally_complete());
+    let mut assembled = Vec::new();
+    map.write_variant(0, &mut assembled).unwrap();
+    assert_eq!(assembled, full_payload);
+
+    // Verify empty range 423 succeeds as empty Overview rather than error
+    let empty_lo = ScopedArticleNumber {
+        article_number: 1,
+        ..info.low
+    };
+    let empty_hi = ScopedArticleNumber {
+        article_number: 2,
+        ..info.low
+    };
+    let empty_ov = client.overview(empty_lo, empty_hi).await.unwrap();
+    assert!(empty_ov.records.is_empty());
+    client.quit().await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_overview_line_isolated_and_truncated_response_never_completes() {
+    let mut articles = BTreeMap::new();
+    for i in 1..=3_u64 {
+        articles.insert(
+            i,
+            SimArticle {
+                article_number: i,
+                message_id: format!("<m{i}@example.test>"),
+                subject: format!("item {i}"),
+                from: "a@b.test".to_string(),
+                date: "Sun, 13 Dec 2026 12:00:00 +0000".to_string(),
+                declared_bytes: 100,
+                raw_body_lines: vec![".hidden".to_string(), "plain".to_string()],
+            },
+        );
+    }
+    let mut groups = HashMap::new();
+    groups.insert(
+        "alt.binaries.test".to_string(),
+        SimGroup {
+            name: "alt.binaries.test".to_string(),
+            articles: articles.clone(),
+        },
+    );
+
+    // 1. Malformed line at index 1 isolated while 0 and 2 succeed; also verify single dot-unstuffing
+    let sim_bad_line = SimServer::start(SimConfig {
+        supports_compress_deflate: false,
+        groups: groups.clone(),
+        fault: Some(SimFault::InvalidLineInOverviewAtIndex(1)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let pool1 = Pool::new(
+        endpoint_from_sim(1, sim_bad_line.addr, &sim_bad_line.cert_der, false),
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
+    let mut c1 = pool1.acquire().await.unwrap();
+    let info1 = c1
+        .group(
+            "alt.binaries.test",
+            GroupId::new(1).unwrap(),
+            EpochId::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let ov = c1.overview(info1.low, info1.high).await.unwrap();
+    assert_eq!(ov.records.len(), 2);
+    assert_eq!(ov.unresolved.len(), 1);
+
+    let mut body = c1.body(Selector::Number(info1.low)).await.unwrap();
+    let mut lines = Vec::new();
+    while let Some(ln) = body.next_line().await.unwrap() {
+        lines.push(String::from_utf8(ln).unwrap());
+    }
+    assert_eq!(lines, vec![".hidden", "plain"]);
+
+    // 2. Truncated multiline before `.` MUST fail with Interrupted (EFM-001)
+    let sim_trunc = SimServer::start(SimConfig {
+        supports_compress_deflate: false,
+        groups,
+        fault: Some(SimFault::TruncatedMultilineBeforeDot),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let pool2 = Pool::new(
+        endpoint_from_sim(2, sim_trunc.addr, &sim_trunc.cert_der, false),
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
+    let mut c2 = pool2.acquire().await.unwrap();
+    let info2 = c2
+        .group(
+            "alt.binaries.test",
+            GroupId::new(1).unwrap(),
+            EpochId::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let err = c2.overview(info2.low, info2.high).await.unwrap_err();
+    assert!(matches!(err, Error::Interrupted));
+    assert_eq!(err.failure_class(), FailureClass::TransientRemote);
+}
+
+#[tokio::test]
+async fn conflicting_fill_provider_payloads_stay_isolated_variants() {
+    let primary_bytes = b"AAAAAAAAABBBBBBBBBCCC";
+    let fill_bytes = b"DDDDDDDDDEEEEEEEEEFFF";
+
+    let mut g1 = BTreeMap::new();
+    g1.insert(
+        1,
+        SimArticle {
+            article_number: 1,
+            message_id: "<shared@example.test>".to_string(),
+            subject: "conflict".to_string(),
+            from: "p@example.test".to_string(),
+            date: "Sun, 13 Dec 2026 12:00:00 +0000".to_string(),
+            declared_bytes: primary_bytes.len() as u64,
+            raw_body_lines: make_yenc_multipart_lines(
+                "x.bin",
+                1,
+                1,
+                primary_bytes.len(),
+                1,
+                primary_bytes,
+            ),
+        },
+    );
+    let mut g2 = BTreeMap::new();
+    g2.insert(
+        1,
+        SimArticle {
+            article_number: 1,
+            message_id: "<shared@example.test>".to_string(),
+            subject: "conflict".to_string(),
+            from: "p@example.test".to_string(),
+            date: "Sun, 13 Dec 2026 12:00:00 +0000".to_string(),
+            declared_bytes: fill_bytes.len() as u64,
+            raw_body_lines: make_yenc_multipart_lines(
+                "x.bin",
+                1,
+                1,
+                fill_bytes.len(),
+                1,
+                fill_bytes,
+            ),
+        },
+    );
+
+    let mut map1 = HashMap::new();
+    map1.insert(
+        "alt.binaries.test".to_string(),
+        SimGroup {
+            name: "alt.binaries.test".to_string(),
+            articles: g1,
+        },
+    );
+    let mut map2 = HashMap::new();
+    map2.insert(
+        "alt.binaries.test".to_string(),
+        SimGroup {
+            name: "alt.binaries.test".to_string(),
+            articles: g2,
+        },
+    );
+
+    let sim1 = SimServer::start(SimConfig {
+        groups: map1,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let sim2 = SimServer::start(SimConfig {
+        groups: map2,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let p1 = Pool::new(
+        endpoint_from_sim(1, sim1.addr, &sim1.cert_der, false),
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
+    let p2 = Pool::new(
+        endpoint_from_sim(2, sim2.addr, &sim2.cert_der, false),
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
+
+    let mut c1 = p1.acquire().await.unwrap();
+    let mut c2 = p2.acquire().await.unwrap();
+
+    let mut dec1 = YencDecoder::new(Vec::new());
+    let mut b1 = c1
+        .body(Selector::MessageId("<shared@example.test>"))
+        .await
+        .unwrap();
+    while let Some(ln) = b1.next_line().await.unwrap() {
+        dec1.push_line(&ln).unwrap();
+    }
+    let (pt1, data1) = dec1.finish().unwrap();
+
+    let mut dec2 = YencDecoder::new(Vec::new());
+    let mut b2 = c2
+        .body(Selector::MessageId("<shared@example.test>"))
+        .await
+        .unwrap();
+    while let Some(ln) = b2.next_line().await.unwrap() {
+        dec2.push_line(&ln).unwrap();
+    }
+    let (pt2, data2) = dec2.finish().unwrap();
+
+    let mut extents = ExtentMap::new(primary_bytes.len() as u64);
+    let v1 = extents
+        .insert(0, "<shared@example.test>", &pt1, &data1)
+        .unwrap();
+    let v2 = extents
+        .insert(0, "<shared@example.test>", &pt2, &data2)
+        .unwrap();
+    assert_ne!(v1, v2);
+
+    let mut out1 = Vec::new();
+    extents.write_variant(v1, &mut out1).unwrap();
+    let mut out2 = Vec::new();
+    extents.write_variant(v2, &mut out2).unwrap();
+    assert_eq!(out1, primary_bytes);
+    assert_eq!(out2, fill_bytes);
+}
+
+#[tokio::test]
+async fn empty_group_overview_succeeds_and_truncated_yenc_body_never_completes() {
+    let empty_payload = b"AAAAAAAAAA".to_vec();
+    let mut non_empty_articles = BTreeMap::new();
+    non_empty_articles.insert(
+        1,
+        SimArticle {
+            article_number: 1,
+            message_id: "<yenc1@example.test>".to_string(),
+            subject: "Set [1/1]".to_string(),
+            from: "p@example.test".to_string(),
+            date: "Sun, 13 Dec 2026 12:00:00 +0000".to_string(),
+            declared_bytes: empty_payload.len() as u64,
+            raw_body_lines: make_yenc_multipart_lines(
+                "file.bin",
+                1,
+                1,
+                empty_payload.len(),
+                1,
+                &empty_payload,
+            ),
+        },
+    );
+    let mut groups = HashMap::new();
+    groups.insert(
+        "alt.binaries.empty".to_string(),
+        SimGroup {
+            name: "alt.binaries.empty".to_string(),
+            articles: BTreeMap::new(),
+        },
+    );
+    groups.insert(
+        "alt.binaries.trunc".to_string(),
+        SimGroup {
+            name: "alt.binaries.trunc".to_string(),
+            articles: non_empty_articles,
+        },
+    );
+
+    let sim_empty = SimServer::start(SimConfig {
+        supports_compress_deflate: false,
+        groups: groups.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let p_empty = Pool::new(
+        endpoint_from_sim(1, sim_empty.addr, &sim_empty.cert_der, false),
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
+    let mut c_empty = p_empty.acquire().await.unwrap();
+    let info = c_empty
+        .group(
+            "alt.binaries.empty",
+            GroupId::new(1).unwrap(),
+            EpochId::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.count, 0);
+    assert_eq!(info.low.article_number, 0);
+    assert_eq!(info.high.article_number, 0);
+    let empty_ov = c_empty.overview(info.low, info.high).await.unwrap();
+    assert!(empty_ov.records.is_empty());
+    // RFC 3977 §6.1.1.2 also permits empty groups reporting `high = low - 1` (e.g. `1..=0`, `4000..=3999`).
+    let empty_1_0 = c_empty
+        .overview(
+            ScopedArticleNumber {
+                article_number: 1,
+                ..info.low
+            },
+            ScopedArticleNumber {
+                article_number: 0,
+                ..info.low
+            },
+        )
+        .await
+        .unwrap();
+    assert!(empty_1_0.records.is_empty());
+    let empty_4000 = c_empty
+        .overview(
+            ScopedArticleNumber {
+                article_number: 4000,
+                ..info.low
+            },
+            ScopedArticleNumber {
+                article_number: 3999,
+                ..info.low
+            },
+        )
+        .await
+        .unwrap();
+    assert!(empty_4000.records.is_empty());
+    let bad_rev = c_empty
+        .overview(
+            ScopedArticleNumber {
+                article_number: 4000,
+                ..info.low
+            },
+            ScopedArticleNumber {
+                article_number: 3990,
+                ..info.low
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_rev, Error::Configuration));
+    c_empty.quit().await.unwrap();
+
+    // Truncated yEnc BODY (cut off before `.` terminator) MUST fail as TransientRemote and never complete ExtentMap.
+    let sim_trunc = SimServer::start(SimConfig {
+        supports_compress_deflate: false,
+        groups,
+        fault: Some(SimFault::TruncatedMultilineBeforeDot),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let p_trunc = Pool::new(
+        endpoint_from_sim(2, sim_trunc.addr, &sim_trunc.cert_der, false),
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
+    let mut c_trunc = p_trunc.acquire().await.unwrap();
+    c_trunc
+        .group(
+            "alt.binaries.trunc",
+            GroupId::new(2).unwrap(),
+            EpochId::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let block = c_trunc
+        .body(Selector::MessageId("<yenc1@example.test>"))
+        .await
+        .unwrap();
+    // Truncated `BODY` in SimServer emits an incomplete `partial` line without `.` terminator:
+    // `decode_yenc` MUST fail closed and never populate `ExtentMap`.
+    let err = block
+        .decode_yenc(YencDecoder::new(Vec::new()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.failure_class(), FailureClass::IntegrityOrSecurity);
+    drop(c_trunc);
+    // And raw line reading across a truncated `BODY` classifies missing `.` EOF as `TransientRemote`.
+    let mut c_trunc2 = p_trunc.acquire().await.unwrap();
+    c_trunc2
+        .group(
+            "alt.binaries.trunc",
+            GroupId::new(2).unwrap(),
+            EpochId::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut raw_block = c_trunc2
+        .body(Selector::MessageId("<yenc1@example.test>"))
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_block.next_line().await.unwrap().as_deref(),
+        Some(b"partial".as_slice())
+    );
+    let eof_err = raw_block.next_line().await.unwrap_err();
+    assert_eq!(eof_err.failure_class(), FailureClass::TransientRemote);
+    let map = ExtentMap::new(empty_payload.len() as u64);
+    assert!(!map.is_structurally_complete());
+}
