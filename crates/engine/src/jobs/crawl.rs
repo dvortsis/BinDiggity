@@ -3,6 +3,7 @@
 use crate::catalog::{CrawlCandidate, MAX_INGEST_BATCH, SqliteCatalog};
 use crate::nntp::{Error as NntpError, Pool};
 use schmooze_contracts::{ContentType, ContractError, EpochId, GroupId, ScopedArticleNumber};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -309,6 +310,21 @@ pub async fn run_header_crawl(
     epoch_id: EpochId,
     chunk_size: u64,
 ) -> Result<CrawlSummary, ContractError> {
+    run_header_crawl_cancellable(
+        catalog, pool, group_name, group_id, epoch_id, chunk_size, None,
+    )
+    .await
+}
+
+pub async fn run_header_crawl_cancellable(
+    catalog: &SqliteCatalog,
+    pool: &Pool,
+    group_name: &str,
+    group_id: GroupId,
+    epoch_id: EpochId,
+    chunk_size: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<CrawlSummary, ContractError> {
     let batch_size = chunk_size.clamp(1, MAX_INGEST_BATCH as u64);
     let mut client = pool.acquire().await.map_err(nntp_err)?;
     let info = client
@@ -345,6 +361,9 @@ pub async fn run_header_crawl(
             || (clamped_hi - clamped_lo + 1) > MAX_INGEST_BATCH as u64;
         let mut cur = clamped_lo;
         while cur <= clamped_hi {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(ContractError::Persistence("cancelled by user".into()));
+            }
             let step_hi = cur
                 .saturating_add((MAX_INGEST_BATCH as u64) - 1)
                 .min(clamped_hi);
@@ -372,6 +391,9 @@ pub async fn run_header_crawl(
 
     let mut next_lo = resume_from;
     while next_lo <= info.high.article_number {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ContractError::Persistence("cancelled by user".into()));
+        }
         let hi = next_lo
             .saturating_add(batch_size - 1)
             .min(info.high.article_number);

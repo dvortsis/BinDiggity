@@ -5,8 +5,8 @@ use schmooze_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
 };
 use schmooze_engine::catalog::{CatalogReadRepository, SqliteCatalog};
-use schmooze_engine::downloads::download_and_publish;
-use schmooze_engine::jobs::crawl::run_header_crawl;
+use schmooze_engine::downloads::download_and_publish_cancellable;
+use schmooze_engine::jobs::crawl::run_header_crawl_cancellable;
 use schmooze_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use schmooze_engine::media::MediaCoordinator;
 use schmooze_engine::storage::{DestinationRoot, PrivateRootManager};
@@ -144,12 +144,23 @@ struct CrawlRequest {
     chunk_size: Option<u64>,
 }
 
+type CancelSignal = (AtomicBool, Notify);
+
+async fn cancelled(signal: &CancelSignal) {
+    // Register before reading the flag so notify_waiters cannot pass us by.
+    let notified = signal.1.notified();
+    if !signal.0.load(Ordering::Acquire) {
+        notified.await;
+    }
+}
+
 pub struct JobRunner {
     catalog: Arc<SqliteCatalog>,
     events: Arc<EventBus>,
     media_coordinator: Arc<MediaCoordinator>,
     notify: Notify,
-    cancels: Mutex<HashMap<JobId, Arc<AtomicBool>>>,
+    download_transition: Mutex<()>,
+    cancels: Mutex<HashMap<JobId, Arc<CancelSignal>>>,
 }
 
 impl JobRunner {
@@ -163,6 +174,7 @@ impl JobRunner {
             events,
             media_coordinator,
             notify: Notify::new(),
+            download_transition: Mutex::new(()),
             cancels: Mutex::new(HashMap::new()),
         })
     }
@@ -171,11 +183,24 @@ impl JobRunner {
         self.notify.notify_one();
     }
 
+    pub(crate) fn cancel_job(&self, job_id: JobId) -> Result<bool, ContractError> {
+        let _guard = self
+            .download_transition
+            .lock()
+            .expect("download transition lock");
+        let changed = JobStore(&self.catalog).cancel(job_id)?;
+        if changed {
+            self.signal_cancel(job_id);
+        }
+        Ok(changed)
+    }
+
     pub fn signal_cancel(&self, job_id: JobId) {
         if let Ok(guard) = self.cancels.lock()
             && let Some(flag) = guard.get(&job_id)
         {
-            flag.store(true, Ordering::Release);
+            flag.0.store(true, Ordering::Release);
+            flag.1.notify_waiters();
         }
     }
 
@@ -218,10 +243,39 @@ impl JobRunner {
         let Some(job) = claimed else {
             return Ok(false);
         };
-        if job.kind == JobKind::GroupingRefresh {
-            self.execute_grouping_refresh(job).await;
-        } else {
-            self.execute_pool_job(job).await.map_err(|_| ())?;
+        let id = job.job_id;
+        let result = match job.kind {
+            JobKind::GroupingRefresh => self.execute_grouping_refresh(job).await,
+            JobKind::FileDownload => {
+                // A durable cancellation and the final synchronous publish + completion
+                // must be ordered. Release the lock whenever retrieval yields to NNTP.
+                let mut work = std::pin::pin!(self.execute_pool_job(job));
+                std::future::poll_fn(|cx| {
+                    let _guard = self
+                        .download_transition
+                        .lock()
+                        .expect("download transition lock");
+                    work.as_mut().poll(cx)
+                })
+                .await
+            }
+            _ => self.execute_pool_job(job).await,
+        };
+        if let Err(err) = result {
+            eprintln!("Unable to persist job {id} outcome: {err}");
+            match JobStore(&self.catalog).fail(
+                id,
+                FailureClass::InternalPersistence,
+                &err.to_string(),
+            ) {
+                Ok(state) => self
+                    .events
+                    .publish("job_updated", json!({"job_id":id, "state":state})),
+                Err(fallback) => {
+                    eprintln!("Unable to record persistence failure for job {id}: {fallback}");
+                    return Err(());
+                }
+            };
         }
         Ok(true)
     }
@@ -229,6 +283,7 @@ impl JobRunner {
     async fn execute_file_download(
         &self,
         job: &DurableJob,
+        signal: &CancelSignal,
     ) -> Result<serde_json::Value, ContractError> {
         let req: DownloadRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid download payload: {e}")))?;
@@ -241,15 +296,19 @@ impl JobRunner {
             .ok_or_else(|| ContractError::Persistence("download sources unavailable".into()))?;
         ensure_parents(&root, &dest)?;
         let refs = pools.iter().map(Arc::as_ref).collect::<Vec<_>>();
-        let outcome = download_and_publish(
-            &root,
-            &self.catalog,
-            &refs,
-            req.file_id,
-            DestinationRoot::Downloads,
-            &dest,
-        )
-        .await?;
+        let outcome = tokio::select! {
+            biased;
+            _ = cancelled(signal) => return Err(ContractError::Persistence("cancelled by user".into())),
+            result = download_and_publish_cancellable(
+                &root,
+                &self.catalog,
+                &refs,
+                req.file_id,
+                DestinationRoot::Downloads,
+                &dest,
+                Some(&signal.0),
+            ) => result?,
+        };
         Ok(json!({
             "file_id": req.file_id,
             "op_id": outcome.op_id,
@@ -262,6 +321,7 @@ impl JobRunner {
     async fn execute_header_crawl(
         &self,
         job: &DurableJob,
+        signal: &CancelSignal,
     ) -> Result<serde_json::Value, ContractError> {
         let req: CrawlRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
@@ -277,30 +337,46 @@ impl JobRunner {
         let pool = pools
             .first()
             .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
-        run_header_crawl(
-            &self.catalog,
-            pool,
-            &req.group_name,
-            req.group_id,
-            req.epoch_id,
-            req.chunk_size.unwrap_or(500),
-        )
-        .await?;
+        tokio::select! {
+            biased;
+            _ = cancelled(signal) => return Err(ContractError::Persistence("cancelled by user".into())),
+            result = run_header_crawl_cancellable(
+                &self.catalog,
+                pool,
+                &req.group_name,
+                req.group_id,
+                req.epoch_id,
+                req.chunk_size.unwrap_or(500),
+                Some(&signal.0),
+            ) => result?,
+        };
         Ok(json!(self.catalog.current_publication_meta()?))
     }
 
     async fn execute_pool_job(&self, job: DurableJob) -> Result<(), ContractError> {
         let id = job.job_id;
-        let flag = Arc::new(AtomicBool::new(false));
-        self.cancels
-            .lock()
-            .expect("job cancellation lock")
-            .insert(id, flag.clone());
+        let flag = Arc::new(CancelSignal::default());
+        {
+            let mut cancels = self.cancels.lock().expect("job cancellation lock");
+            if !JobStore(&self.catalog)
+                .get(id)?
+                .is_some_and(|job| job.state == JobState::Running)
+            {
+                return Ok(());
+            }
+            cancels.insert(id, flag.clone());
+        }
         self.events
             .publish("job_updated", json!({"job_id":id,"state":"running"}));
         let (event, result) = match job.kind {
-            JobKind::FileDownload => ("download_completed", self.execute_file_download(&job).await),
-            JobKind::HeaderCrawl => ("catalog_updated", self.execute_header_crawl(&job).await),
+            JobKind::FileDownload => (
+                "download_completed",
+                self.execute_file_download(&job, &flag).await,
+            ),
+            JobKind::HeaderCrawl => (
+                "catalog_updated",
+                self.execute_header_crawl(&job, &flag).await,
+            ),
             _ => unreachable!("only pool jobs dispatched here"),
         };
         self.cancels
@@ -310,12 +386,15 @@ impl JobRunner {
         let store = JobStore(&self.catalog);
         match result {
             Ok(payload) => {
-                store.update_progress(id, 1, Some(1))?;
-                let completed = !flag.load(Ordering::Acquire) && store.complete(id)?;
+                let completed = !flag.0.load(Ordering::Acquire) && store.complete(id)?;
+                if completed {
+                    store.update_progress(id, 1, Some(1))?;
+                }
                 if completed || job.kind == JobKind::HeaderCrawl {
                     self.events.publish(event, payload);
                 }
             }
+            Err(_) if flag.0.load(Ordering::Acquire) => {}
             Err(err) => {
                 let class = match &err {
                     ContractError::InvalidQuery(m) | ContractError::Persistence(m)
@@ -353,8 +432,8 @@ impl JobRunner {
         Ok(())
     }
 
-    async fn execute_grouping_refresh(&self, job: DurableJob) {
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+    async fn execute_grouping_refresh(&self, job: DurableJob) -> Result<(), ContractError> {
+        let cancel_flag = Arc::new(CancelSignal::default());
         if let Ok(mut guard) = self.cancels.lock() {
             guard.insert(job.job_id, Arc::clone(&cancel_flag));
         }
@@ -379,7 +458,7 @@ impl JobRunner {
                 let job_id = job.job_id;
                 let flag = Arc::clone(&cancel_flag);
                 let result = tokio::task::spawn_blocking(move || {
-                    if flag.load(Ordering::Acquire) {
+                    if flag.0.load(Ordering::Acquire) {
                         return Ok(None);
                     }
                     catalog
@@ -403,46 +482,22 @@ impl JobRunner {
                                 "policy_generation": summary.meta.policy_generation,
                             }),
                         );
-                        let cancelled = cancel_flag.load(Ordering::Acquire);
-                        if !cancelled && JobStore(&self.catalog).complete(job_id).unwrap_or(false) {
-                            self.events.publish(
-                                "job_updated",
-                                json!({ "job_id": job_id, "state": "succeeded" }),
-                            );
-                        } else if let Ok(Some(cur)) = JobStore(&self.catalog).get(job_id) {
-                            self.events.publish(
-                                "job_updated",
-                                json!({ "job_id": job_id, "state": cur.state }),
-                            );
-                        }
+                        JobStore(&self.catalog).complete(job_id)?;
                     }
-                    Ok(Ok(None)) => {
-                        self.events.publish(
-                            "job_updated",
-                            json!({ "job_id": job_id, "state": "cancelled" }),
-                        );
-                    }
+                    Ok(Ok(None)) => {}
                     Ok(Err(err)) => {
-                        let next_state = JobStore(&self.catalog)
-                            .fail(job_id, FailureClass::InternalPersistence, &err.to_string())
-                            .unwrap_or(JobState::Failed);
-                        self.events.publish(
-                            "job_updated",
-                            json!({ "job_id": job_id, "state": next_state }),
-                        );
+                        JobStore(&self.catalog).fail(
+                            job_id,
+                            FailureClass::InternalPersistence,
+                            &err.to_string(),
+                        )?;
                     }
                     Err(join_err) => {
-                        let next_state = JobStore(&self.catalog)
-                            .fail(
-                                job_id,
-                                FailureClass::InternalPersistence,
-                                &join_err.to_string(),
-                            )
-                            .unwrap_or(JobState::Failed);
-                        self.events.publish(
-                            "job_updated",
-                            json!({ "job_id": job_id, "state": next_state }),
-                        );
+                        JobStore(&self.catalog).fail(
+                            job_id,
+                            FailureClass::InternalPersistence,
+                            &join_err.to_string(),
+                        )?;
                     }
                 }
             }
@@ -450,18 +505,19 @@ impl JobRunner {
                 if let Ok(mut guard) = self.cancels.lock() {
                     guard.remove(&job.job_id);
                 }
-                let next_state = JobStore(&self.catalog)
-                    .fail(
-                        job.job_id,
-                        FailureClass::UserOrConfigAction,
-                        &format!("invalid grouping_refresh payload: {err}"),
-                    )
-                    .unwrap_or(JobState::Failed);
-                self.events.publish(
-                    "job_updated",
-                    json!({ "job_id": job.job_id, "state": next_state }),
-                );
+                JobStore(&self.catalog).fail(
+                    job.job_id,
+                    FailureClass::UserOrConfigAction,
+                    &format!("invalid grouping_refresh payload: {err}"),
+                )?;
             }
         }
+        if let Some(current) = JobStore(&self.catalog).get(job.job_id)? {
+            self.events.publish(
+                "job_updated",
+                json!({"job_id": job.job_id, "state": current.state}),
+            );
+        }
+        Ok(())
     }
 }
