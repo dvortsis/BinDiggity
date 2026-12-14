@@ -1,0 +1,1238 @@
+//! Storage lifecycle: disk/catalog diagnostics, Tier B (`rusqlite::backup` snapshot) and Tier A
+//! (portable JSON of user intent) backups with receipts, and validated Tier A restore.
+//!
+//! Backups are staged as `.tier?-<uuid>.tmp` inside `<root>/backups` and published with the same
+//! no-clobber hard-link + unlink pattern as the root marker, so a crash never leaves a partially
+//! written file under a final name.
+
+use super::directory::{Directory, OpenMode};
+use super::{PrivateRootManager, persist, random_uuid};
+use crate::catalog::SqliteCatalog;
+use crate::catalog::maintenance::{BookmarkRow, SavedSearchRow, parse_query_ast};
+use crate::jobs::coordinator::{AutomationSwitchRow, KNOWN_SWITCHES, ResourceProfile};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use schmooze_contracts::ContractError;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+const BACKUPS_DIR: &str = "backups";
+const TIER_A_FORMAT_VERSION: u32 = 1;
+const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 4;
+const BACKUP_PAGES_PER_STEP: i32 = 256;
+const MAX_BACKUP_BUSY_RETRIES: u32 = 2_000;
+const MAX_TIER_A_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageDiagnostics {
+    pub root_path: String,
+    pub root_uuid: String,
+    pub volume_total_bytes: u64,
+    pub volume_free_bytes: u64,
+    pub catalog_db_bytes: u64,
+    pub catalog_wal_bytes: u64,
+    pub catalog_shm_bytes: u64,
+    pub downloads_bytes: u64,
+    pub cache_dir_bytes: u64,
+    pub media_memory_cache_bytes: u64,
+    pub staging_bytes: u64,
+    pub backups_bytes: u64,
+    pub scratch_bytes: u64,
+    pub logs_bytes: u64,
+    pub sqlite_page_size: u64,
+    pub sqlite_page_count: u64,
+    pub sqlite_freelist_count: u64,
+    pub dbstat_allocated_bytes: u64,
+    pub article_count: u64,
+    pub file_count: u64,
+    pub estimated_bytes_per_article: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupReceiptRow {
+    pub receipt_id: i64,
+    pub tier: String,
+    pub rel_path: String,
+    pub blake3_hex: String,
+    pub byte_size: u64,
+    pub schema_version: i64,
+    pub created_at_utc: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierARestoreResult {
+    pub restored_searches: usize,
+    pub restored_bookmarks: usize,
+    pub restored_scopes: usize,
+    pub restored_rules: usize,
+    pub restored_settings: usize,
+    pub restored_switches: usize,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------------------------
+
+fn to_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Sum of regular-file sizes below `path` without following symlinks, junctions or reparse points.
+/// Entries that vanish or cannot be read mid-walk are skipped; diagnostics are best-effort.
+fn tree_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if is_link_or_reparse(&meta) {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            stack.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+    total
+}
+
+fn regular_file_bytes(path: &Path) -> u64 {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !is_link_or_reparse(&meta) => meta.len(),
+        _ => 0,
+    }
+}
+
+/// `(total_bytes, free_bytes_available_to_caller)` of the volume holding `path`.
+#[cfg(windows)]
+fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut available, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; all out-pointers are valid u64s.
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut total_free) };
+    if ok == 0 {
+        return Err(persist(std::io::Error::last_os_error()));
+    }
+    Ok((total, available))
+}
+
+/// `(total_bytes, free_bytes_available_to_caller)` of the volume holding `path`.
+#[cfg(unix)]
+// Field widths differ across Unix targets (e.g. `fsblkcnt_t` is 32-bit on macOS), so the
+// widening casts are required on some targets and no-ops on others.
+#[allow(clippy::unnecessary_cast)]
+fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(persist)?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c_path` is NUL-terminated and `stat` is only read after statvfs reports success.
+    let stat = unsafe {
+        if libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return Err(persist(std::io::Error::last_os_error()));
+        }
+        stat.assume_init()
+    };
+    let fragment = stat.f_frsize as u64;
+    Ok((
+        (stat.f_blocks as u64).saturating_mul(fragment),
+        (stat.f_bavail as u64).saturating_mul(fragment),
+    ))
+}
+
+pub fn collect_storage_diagnostics(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+    media_memory_cache_bytes: u64,
+) -> Result<StorageDiagnostics, ContractError> {
+    let base = root.path();
+    let (volume_total_bytes, volume_free_bytes) = volume_space(base)?;
+    // `dbstat_bytes` takes the catalog lock itself, so it must run before we hold the guard.
+    let dbstat_allocated_bytes = catalog
+        .dbstat_bytes()?
+        .iter()
+        .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
+    let (db_path, page_size, page_count, freelist_count, article_count, file_count) = {
+        let handle = catalog.lock()?;
+        let pragma = |sql: &str| -> Result<u64, ContractError> {
+            handle
+                .conn
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .map(to_u64)
+                .map_err(persist)
+        };
+        (
+            handle.db_path.clone(),
+            pragma("PRAGMA page_size")?,
+            pragma("PRAGMA page_count")?,
+            pragma("PRAGMA freelist_count")?,
+            pragma("SELECT count(*) FROM articles")?,
+            pragma("SELECT count(*) FROM files")?,
+        )
+    };
+    let sidecar = |suffix: &str| {
+        let mut name = db_path.as_os_str().to_owned();
+        name.push(suffix);
+        regular_file_bytes(Path::new(&name))
+    };
+    Ok(StorageDiagnostics {
+        root_path: base.display().to_string(),
+        root_uuid: root.root_uuid().to_owned(),
+        volume_total_bytes,
+        volume_free_bytes,
+        catalog_db_bytes: regular_file_bytes(&db_path),
+        catalog_wal_bytes: sidecar("-wal"),
+        catalog_shm_bytes: sidecar("-shm"),
+        downloads_bytes: tree_bytes(&base.join("downloads")),
+        cache_dir_bytes: tree_bytes(&base.join("cache")),
+        media_memory_cache_bytes,
+        staging_bytes: tree_bytes(&base.join("staging")),
+        backups_bytes: tree_bytes(&base.join(BACKUPS_DIR)),
+        scratch_bytes: tree_bytes(&base.join("scratch")),
+        logs_bytes: tree_bytes(&base.join("logs")),
+        sqlite_page_size: page_size,
+        sqlite_page_count: page_count,
+        sqlite_freelist_count: freelist_count,
+        dbstat_allocated_bytes,
+        article_count,
+        file_count,
+        estimated_bytes_per_article: dbstat_allocated_bytes
+            .checked_div(article_count)
+            .unwrap_or(0),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receipts and publication helpers
+// ---------------------------------------------------------------------------------------------
+
+const RECEIPT_COLUMNS: &str =
+    "receipt_id,tier,rel_path,blake3_hex,byte_size,schema_version,created_at_utc";
+
+fn receipt_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackupReceiptRow> {
+    Ok(BackupReceiptRow {
+        receipt_id: r.get(0)?,
+        tier: r.get(1)?,
+        rel_path: r.get(2)?,
+        blake3_hex: r.get(3)?,
+        byte_size: to_u64(r.get(4)?),
+        schema_version: r.get(5)?,
+        created_at_utc: r.get(6)?,
+    })
+}
+
+fn record_receipt(
+    catalog: &SqliteCatalog,
+    tier: &str,
+    rel_path: &str,
+    blake3_hex: &str,
+    byte_size: u64,
+) -> Result<BackupReceiptRow, ContractError> {
+    let size = i64::try_from(byte_size).map_err(persist)?;
+    catalog
+        .lock()?
+        .conn
+        .query_row(
+            &format!(
+                "INSERT INTO backup_receipts(tier,rel_path,blake3_hex,byte_size,schema_version,created_at_utc)
+                 SELECT ?1,?2,?3,?4,COALESCE(MAX(version),0),unixepoch() FROM schema_migrations
+                 RETURNING {RECEIPT_COLUMNS}"
+            ),
+            params![tier, rel_path, blake3_hex, size],
+            receipt_from_row,
+        )
+        .map_err(persist)
+}
+
+pub fn list_backup_receipts(
+    catalog: &SqliteCatalog,
+) -> Result<Vec<BackupReceiptRow>, ContractError> {
+    let handle = catalog.lock()?;
+    let mut stmt = handle
+        .conn
+        .prepare(&format!(
+            "SELECT {RECEIPT_COLUMNS} FROM backup_receipts ORDER BY created_at_utc DESC, receipt_id DESC"
+        ))
+        .map_err(persist)?;
+    stmt.query_map([], receipt_from_row)
+        .and_then(|rows| rows.collect())
+        .map_err(persist)
+}
+
+/// Opens `<root>/backups` through the handle-anchored, non-following directory chain.
+fn backups_directory(root: &PrivateRootManager) -> Result<Arc<Directory>, ContractError> {
+    root.directory.child(BACKUPS_DIR, true)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// `(temporary_leaf, final_leaf)` for one backup attempt.
+fn backup_names(
+    tmp_prefix: &str,
+    final_prefix: &str,
+    extension: &str,
+) -> Result<(String, String), ContractError> {
+    let id = random_uuid()?;
+    let short = &id[..8];
+    Ok((
+        format!(".{tmp_prefix}-{id}.tmp"),
+        format!("{final_prefix}-{}-{short}.{extension}", unix_now()),
+    ))
+}
+
+/// Hashes the staged file, fsyncs it, and links it under its final no-clobber name.
+fn hash_sync_publish(
+    dir: &Directory,
+    tmp_leaf: &str,
+    final_leaf: &str,
+) -> Result<(String, u64), ContractError> {
+    let mut file = dir
+        .leaf(tmp_leaf, OpenMode::Lock)?
+        .ok_or_else(|| persist("staged backup vanished"))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(persist)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size = size.saturating_add(n as u64);
+    }
+    file.sync_all().map_err(persist)?;
+    drop(file);
+    super::link(dir, tmp_leaf, dir, final_leaf)?;
+    dir.sync()?;
+    dir.remove(tmp_leaf)?;
+    Ok((hasher.finalize().to_hex().to_string(), size))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tier B: consistent SQLite snapshot
+// ---------------------------------------------------------------------------------------------
+
+fn snapshot_into(catalog: &SqliteCatalog, dst_path: &Path) -> Result<(), ContractError> {
+    let mut dst = Connection::open_with_flags(
+        dst_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(persist)?;
+    dst.execute_batch("PRAGMA synchronous=FULL;")
+        .map_err(persist)?;
+    {
+        let handle = catalog.lock()?;
+        let backup = Backup::new(&handle.conn, &mut dst).map_err(persist)?;
+        let mut retries = 0u32;
+        loop {
+            match backup.step(BACKUP_PAGES_PER_STEP).map_err(persist)? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                _ => {
+                    retries += 1;
+                    if retries > MAX_BACKUP_BUSY_RETRIES {
+                        return Err(persist("catalog stayed busy during Tier B backup"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+    // Reading first makes the destination re-parse page 1, which was copied verbatim and so carries
+    // the live catalog's WAL header flag. Switching to DELETE then rewrites it into a self-contained
+    // rollback-journal database that opens without `-wal`/`-shm` sidecars.
+    let check: String = dst
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(persist)?;
+    if check != "ok" {
+        return Err(persist(format!("snapshot quick_check failed: {check}")));
+    }
+    let mode: String = dst
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .map_err(persist)?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(persist(format!("snapshot journal_mode stayed {mode}")));
+    }
+    dst.close().map_err(|(_, e)| persist(e))
+}
+
+/// Best-effort removal of SQLite sidecars SQLite may leave beside a staged snapshot.
+fn remove_sqlite_sidecars(dir: &Directory, tmp_leaf: &str) {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let _ = dir.remove(&format!("{tmp_leaf}{suffix}"));
+    }
+}
+
+pub fn create_tier_b_backup(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+) -> Result<(BackupReceiptRow, String), ContractError> {
+    let dir = backups_directory(root)?;
+    let (tmp_leaf, final_leaf) = backup_names("tierb", "catalog-tier-b", "sqlite")?;
+    // Create the staging file exclusively (owner-only, never following links) before SQLite opens it.
+    drop(
+        dir.leaf(&tmp_leaf, OpenMode::New)?
+            .ok_or_else(|| persist("could not stage Tier B backup"))?,
+    );
+    let staged = root.path().join(BACKUPS_DIR).join(&tmp_leaf);
+    let published = snapshot_into(catalog, &staged)
+        .and_then(|()| hash_sync_publish(&dir, &tmp_leaf, &final_leaf));
+    remove_sqlite_sidecars(&dir, &tmp_leaf);
+    let (blake3_hex, byte_size) = match published {
+        Ok(done) => done,
+        Err(err) => {
+            let _ = dir.remove(&tmp_leaf);
+            return Err(err);
+        }
+    };
+    let receipt = record_receipt(catalog, "tier_b", &final_leaf, &blake3_hex, byte_size)?;
+    Ok((receipt, final_leaf))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tier A: portable user-intent bundle
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ScopeEntry {
+    name: String,
+    query_ast_json: String,
+    last_reviewed_revision: i64,
+    created_at_utc: i64,
+    updated_at_utc: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PolicyRuleEntry {
+    rule_id: i64,
+    axis: String,
+    target_kind: String,
+    target_id: Option<i64>,
+    predicate_json: Option<String>,
+    enabled: bool,
+    rule_revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PolicyRuleExceptionEntry {
+    rule_id: i64,
+    target_kind: String,
+    target_id: i64,
+    created_at_utc: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SettingEntry {
+    key: String,
+    user_value_json: Option<String>,
+    profile_name: String,
+    effective_value_json: String,
+    updated_at_utc: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct NewsgroupEntry {
+    group_name: String,
+    followed: bool,
+}
+
+/// Non-secret endpoint configuration only; credentials never leave `<root>/credentials`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ProviderEndpointEntry {
+    name: String,
+    host: String,
+    port: i64,
+    tls_mode: String,
+    role: String,
+    max_connections: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SetEntry {
+    set_id: i64,
+    title: Option<String>,
+    content_type: String,
+    user_confirmed: bool,
+    membership_locked: bool,
+    sequence_locked: bool,
+    set_tag: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SetMemberEntry {
+    set_id: i64,
+    file_id: i64,
+    ordinal: i64,
+    origin: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GroupingRejectionEntry {
+    group_key: String,
+    file_id: i64,
+    rejected_at_utc: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TierABundle {
+    format_version: u32,
+    schema_version: i64,
+    exported_at_utc: i64,
+    saved_searches: Vec<SavedSearchRow>,
+    bookmarks: Vec<BookmarkRow>,
+    virtual_scopes: Vec<ScopeEntry>,
+    policy_rules: Vec<PolicyRuleEntry>,
+    policy_rule_exceptions: Vec<PolicyRuleExceptionEntry>,
+    settings: Vec<SettingEntry>,
+    automation_switches: Vec<AutomationSwitchRow>,
+    newsgroups: Vec<NewsgroupEntry>,
+    provider_endpoints: Vec<ProviderEndpointEntry>,
+    sets: Vec<SetEntry>,
+    set_members: Vec<SetMemberEntry>,
+    grouping_rejections: Vec<GroupingRejectionEntry>,
+}
+
+/// Runs `sql` and maps every row through serde from a `{column: value}` JSON object.
+/// Integer columns named in `bool_columns` (SQLite `0`/`1` flags) become JSON booleans.
+fn select_json<T: DeserializeOwned>(
+    conn: &Connection,
+    sql: &str,
+    bool_columns: &[&str],
+) -> Result<Vec<T>, ContractError> {
+    let mut stmt = conn.prepare(sql).map_err(persist)?;
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+    let mut rows = stmt.query([]).map_err(persist)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(persist)? {
+        let mut object = serde_json::Map::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            let value = match row.get_ref(i).map_err(persist)? {
+                rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                rusqlite::types::ValueRef::Integer(n) if bool_columns.contains(&name.as_str()) => {
+                    serde_json::Value::Bool(n != 0)
+                }
+                rusqlite::types::ValueRef::Integer(n) => serde_json::Value::from(n),
+                rusqlite::types::ValueRef::Real(f) => serde_json::Value::from(f),
+                rusqlite::types::ValueRef::Text(t) => {
+                    serde_json::Value::from(String::from_utf8_lossy(t).into_owned())
+                }
+                rusqlite::types::ValueRef::Blob(_) => {
+                    return Err(persist(format!("unexpected blob in column {name}")));
+                }
+            };
+            object.insert(name.clone(), value);
+        }
+        out.push(serde_json::from_value(serde_json::Value::Object(object)).map_err(persist)?);
+    }
+    Ok(out)
+}
+
+fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
+    let schema_version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(persist)?;
+    Ok(TierABundle {
+        format_version: TIER_A_FORMAT_VERSION,
+        schema_version,
+        exported_at_utc: unix_now(),
+        saved_searches: select_json(
+            conn,
+            "SELECT search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc
+             FROM saved_searches ORDER BY search_id",
+            &[],
+        )?,
+        bookmarks: select_json(
+            conn,
+            "SELECT bookmark_id,target_kind,target_id,label,note,created_at_utc
+             FROM bookmarks ORDER BY bookmark_id",
+            &[],
+        )?,
+        virtual_scopes: select_json(
+            conn,
+            "SELECT name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc
+             FROM virtual_scopes ORDER BY scope_id",
+            &[],
+        )?,
+        policy_rules: select_json(
+            conn,
+            "SELECT rule_id,axis,target_kind,target_id,predicate_json,enabled=1 AS enabled,rule_revision
+             FROM policy_rules ORDER BY rule_id",
+            &["enabled"],
+        )?,
+        policy_rule_exceptions: select_json(
+            conn,
+            "SELECT rule_id,target_kind,target_id,created_at_utc
+             FROM policy_rule_exceptions ORDER BY exception_id",
+            &[],
+        )?,
+        settings: select_json(
+            conn,
+            "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
+             FROM settings ORDER BY key",
+            &[],
+        )?,
+        automation_switches: select_json(
+            conn,
+            "SELECT switch_key,enabled=1 AS enabled,updated_at_utc
+             FROM automation_switches ORDER BY switch_key",
+            &["enabled"],
+        )?,
+        newsgroups: select_json(
+            conn,
+            "SELECT group_name,followed=1 AS followed FROM newsgroups ORDER BY group_id",
+            &["followed"],
+        )?,
+        provider_endpoints: select_json(
+            conn,
+            "SELECT name,host,port,tls_mode,role,max_connections
+             FROM provider_endpoints ORDER BY endpoint_id",
+            &[],
+        )?,
+        sets: select_json(
+            conn,
+            "SELECT set_id,title,content_type,user_confirmed=1 AS user_confirmed,
+                    membership_locked=1 AS membership_locked,sequence_locked=1 AS sequence_locked,set_tag
+             FROM sets
+             WHERE user_confirmed=1
+                OR set_id IN (SELECT set_id FROM set_members WHERE origin='user_confirmed')
+             ORDER BY set_id",
+            &["user_confirmed", "membership_locked", "sequence_locked"],
+        )?,
+        set_members: select_json(
+            conn,
+            "SELECT set_id,file_id,ordinal,origin FROM set_members
+             WHERE origin='user_confirmed'
+                OR set_id IN (SELECT set_id FROM sets WHERE user_confirmed=1)
+             ORDER BY set_id,ordinal,file_id",
+            &[],
+        )?,
+        grouping_rejections: select_json(
+            conn,
+            "SELECT group_key,file_id,rejected_at_utc FROM grouping_rejections
+             ORDER BY group_key,file_id",
+            &[],
+        )?,
+    })
+}
+
+pub fn create_tier_a_backup(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+) -> Result<(BackupReceiptRow, String), ContractError> {
+    let bundle = {
+        let mut handle = catalog.lock()?;
+        // One read transaction so every table reflects the same catalog state.
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(persist)?;
+        let bundle = export_bundle(&tx)?;
+        tx.rollback().map_err(persist)?;
+        bundle
+    };
+    let bundle_json = serde_json::to_string_pretty(&bundle).map_err(persist)?;
+
+    let dir = backups_directory(root)?;
+    let (tmp_leaf, final_leaf) = backup_names("tiera", "tier-a", "json")?;
+    let mut file = dir
+        .leaf(&tmp_leaf, OpenMode::New)?
+        .ok_or_else(|| persist("could not stage Tier A backup"))?;
+    let written = file
+        .write_all(bundle_json.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(persist);
+    drop(file);
+    let published = written.and_then(|()| hash_sync_publish(&dir, &tmp_leaf, &final_leaf));
+    let (blake3_hex, byte_size) = match published {
+        Ok(done) => done,
+        Err(err) => {
+            let _ = dir.remove(&tmp_leaf);
+            return Err(err);
+        }
+    };
+    let receipt = record_receipt(catalog, "tier_a", &final_leaf, &blake3_hex, byte_size)?;
+    Ok((receipt, bundle_json))
+}
+
+fn invalid_bundle(reason: impl std::fmt::Display) -> ContractError {
+    ContractError::Persistence(format!("invalid Tier A bundle: {reason}"))
+}
+
+fn require_json(field: &str, value: &str) -> Result<(), ContractError> {
+    serde_json::from_str::<serde_json::Value>(value)
+        .map(drop)
+        .map_err(|e| invalid_bundle(format!("{field} is not JSON: {e}")))
+}
+
+fn require_text(field: &str, value: &str) -> Result<(), ContractError> {
+    if value.trim().is_empty() || value.chars().count() > 4000 {
+        return Err(invalid_bundle(format!(
+            "{field} must be 1..=4000 characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates every restorable item before any mutation.
+fn validate_bundle(bundle: &TierABundle) -> Result<(), ContractError> {
+    if bundle.format_version != TIER_A_FORMAT_VERSION {
+        return Err(invalid_bundle(format!(
+            "unsupported format_version {}",
+            bundle.format_version
+        )));
+    }
+    if !(1..=MAX_RESTORABLE_SCHEMA_VERSION).contains(&bundle.schema_version) {
+        return Err(invalid_bundle(format!(
+            "unsupported schema_version {}",
+            bundle.schema_version
+        )));
+    }
+    for s in &bundle.saved_searches {
+        require_text("saved search name", &s.name)?;
+        require_text("saved search presentation", &s.presentation)?;
+        parse_query_ast(&s.query_ast_json)?;
+    }
+    for b in &bundle.bookmarks {
+        if !matches!(b.target_kind.as_str(), "file" | "set") {
+            return Err(invalid_bundle(format!(
+                "bookmark target kind {}",
+                b.target_kind
+            )));
+        }
+        require_text("bookmark label", &b.label)?;
+    }
+    for v in &bundle.virtual_scopes {
+        require_text("virtual scope name", &v.name)?;
+        parse_query_ast(&v.query_ast_json)?;
+    }
+    for r in &bundle.policy_rules {
+        if r.rule_id <= 0
+            || !matches!(
+                r.axis.as_str(),
+                "hide" | "block" | "auto_delete" | "protect" | "group_exclude"
+            )
+            || !matches!(
+                r.target_kind.as_str(),
+                "logical_file" | "membership" | "real_set" | "source_observation" | "predicate"
+            )
+        {
+            return Err(invalid_bundle(format!("policy rule {}", r.rule_id)));
+        }
+        match (&r.target_kind[..], r.target_id, &r.predicate_json) {
+            ("predicate", _, Some(p)) => require_json("predicate_json", p)?,
+            ("predicate", _, None) => {
+                return Err(invalid_bundle(format!(
+                    "predicate rule {} lacks predicate",
+                    r.rule_id
+                )));
+            }
+            (_, Some(id), _) if id > 0 => {}
+            _ => return Err(invalid_bundle(format!("rule {} lacks a target", r.rule_id))),
+        }
+    }
+    for s in &bundle.settings {
+        require_text("setting key", &s.key)?;
+        require_json("effective_value_json", &s.effective_value_json)?;
+        if let Some(user) = &s.user_value_json {
+            require_json("user_value_json", user)?;
+        }
+        if s.key == "resource_profile" {
+            ResourceProfile::parse(&s.profile_name).map_err(invalid_bundle)?;
+        }
+    }
+    for s in &bundle.automation_switches {
+        if !KNOWN_SWITCHES.contains(&s.switch_key.as_str()) {
+            return Err(invalid_bundle(format!("unknown switch {}", s.switch_key)));
+        }
+    }
+    Ok(())
+}
+
+/// Existence probe for a concrete rule/bookmark target so restored intent never dangles onto
+/// an unrelated row that later reuses the identifier.
+fn target_exists(conn: &Connection, kind: &str, id: i64) -> rusqlite::Result<bool> {
+    let sql = match kind {
+        "file" | "logical_file" => "SELECT EXISTS(SELECT 1 FROM files WHERE file_id=?1)",
+        "set" | "real_set" => "SELECT EXISTS(SELECT 1 FROM sets WHERE set_id=?1)",
+        "membership" => "SELECT EXISTS(SELECT 1 FROM set_members WHERE membership_id=?1)",
+        "source_observation" => "SELECT EXISTS(SELECT 1 FROM articles WHERE article_id=?1)",
+        _ => return Ok(false),
+    };
+    conn.query_row(sql, [id], |r| r.get(0))
+}
+
+pub fn restore_tier_a_bundle(
+    catalog: &SqliteCatalog,
+    bundle_json: &str,
+) -> Result<TierARestoreResult, ContractError> {
+    if bundle_json.len() > MAX_TIER_A_BUNDLE_BYTES {
+        return Err(invalid_bundle("bundle exceeds size limit"));
+    }
+    let bundle: TierABundle = serde_json::from_str(bundle_json).map_err(invalid_bundle)?;
+    validate_bundle(&bundle)?;
+
+    let mut handle = catalog.lock()?;
+    let tx = handle
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(persist)?;
+    let current_revision: i64 = tx
+        .query_row(
+            "SELECT catalog_revision FROM catalog_meta WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(persist)?;
+    let mut result = TierARestoreResult::default();
+
+    for s in &bundle.saved_searches {
+        result.restored_searches += tx
+            .execute(
+                "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc)
+                 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
+                     presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc",
+                params![s.name, s.query_ast_json, s.presentation, s.created_at_utc, s.updated_at_utc],
+            )
+            .map_err(persist)?;
+    }
+    for b in &bundle.bookmarks {
+        if !target_exists(&tx, &b.target_kind, b.target_id).map_err(persist)? {
+            continue;
+        }
+        result.restored_bookmarks += tx
+            .execute(
+                "INSERT INTO bookmarks(target_kind,target_id,label,note,created_at_utc)
+                 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(target_kind,target_id) DO UPDATE SET label=excluded.label,note=excluded.note",
+                params![b.target_kind, b.target_id, b.label, b.note, b.created_at_utc],
+            )
+            .map_err(persist)?;
+    }
+    for v in &bundle.virtual_scopes {
+        result.restored_scopes += tx
+            .execute(
+                "INSERT INTO virtual_scopes(name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc)
+                 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
+                     updated_at_utc=excluded.updated_at_utc",
+                params![
+                    v.name,
+                    v.query_ast_json,
+                    v.last_reviewed_revision.clamp(0, current_revision),
+                    v.created_at_utc,
+                    v.updated_at_utc
+                ],
+            )
+            .map_err(persist)?;
+    }
+    for r in &bundle.policy_rules {
+        let concrete_target = r.target_id.filter(|_| r.target_kind != "predicate");
+        if let Some(id) = concrete_target
+            && !target_exists(&tx, &r.target_kind, id).map_err(persist)?
+        {
+            continue;
+        }
+        result.restored_rules += tx
+            .execute(
+                "INSERT INTO policy_rules(rule_id,axis,target_kind,target_id,predicate_json,enabled,rule_revision)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(rule_id) DO UPDATE SET axis=excluded.axis,target_kind=excluded.target_kind,
+                     target_id=excluded.target_id,predicate_json=excluded.predicate_json,
+                     enabled=excluded.enabled,rule_revision=excluded.rule_revision",
+                params![
+                    r.rule_id,
+                    r.axis,
+                    r.target_kind,
+                    r.target_id,
+                    r.predicate_json,
+                    r.enabled,
+                    r.rule_revision.max(1)
+                ],
+            )
+            .map_err(persist)?;
+    }
+    for s in &bundle.settings {
+        result.restored_settings += tx
+            .execute(
+                "INSERT INTO settings(key,user_value_json,profile_name,effective_value_json,updated_at_utc)
+                 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(key) DO UPDATE SET user_value_json=excluded.user_value_json,
+                     profile_name=excluded.profile_name,effective_value_json=excluded.effective_value_json,
+                     updated_at_utc=excluded.updated_at_utc",
+                params![s.key, s.user_value_json, s.profile_name, s.effective_value_json, s.updated_at_utc],
+            )
+            .map_err(persist)?;
+    }
+    for s in &bundle.automation_switches {
+        result.restored_switches += tx
+            .execute(
+                "INSERT INTO automation_switches(switch_key,enabled,updated_at_utc) VALUES(?1,?2,?3)
+                 ON CONFLICT(switch_key) DO UPDATE SET enabled=excluded.enabled,
+                     updated_at_utc=excluded.updated_at_utc",
+                params![s.switch_key, s.enabled, s.updated_at_utc],
+            )
+            .map_err(persist)?;
+    }
+    tx.execute(
+        "UPDATE catalog_meta SET policy_generation=policy_generation+1,
+             catalog_revision=catalog_revision+1 WHERE id=1",
+        [],
+    )
+    .map_err(persist)?;
+    tx.commit().map_err(persist)?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::test_support::{count, seed_epoch, unique_temp_dir};
+    use crate::jobs::coordinator::Coordinator;
+    use schmooze_contracts::{
+        CURRENT_SEMANTIC_VERSION, ContentType, FileId, Projection, QueryAst, QueryScope,
+    };
+
+    fn open_root(label: &str) -> (PrivateRootManager, SqliteCatalog) {
+        let root = PrivateRootManager::open(&unique_temp_dir(label).join("UsenetData")).unwrap();
+        let catalog = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        seed_epoch(&catalog);
+        (root, catalog)
+    }
+
+    fn ast_json() -> String {
+        serde_json::to_string(&QueryAst {
+            semantic_version: CURRENT_SEMANTIC_VERSION,
+            content_type: ContentType::Photos,
+            projection: Projection::Files,
+            scope: QueryScope::FollowedGroups,
+            set_gate: None,
+            member_selector: None,
+            hierarchy_keys: Vec::new(),
+            sort_keys: Vec::new(),
+            include_singletons_in_sets: false,
+            hide_known_incomplete: false,
+            evaluated_at_utc_secs: 0,
+            timezone_offset_secs: 0,
+            page_size: 50,
+        })
+        .unwrap()
+    }
+
+    fn seed_files(catalog: &SqliteCatalog, n: i64) {
+        let handle = catalog.lock().unwrap();
+        for id in 1..=n {
+            handle
+                .conn
+                .execute_batch(&format!(
+                    "INSERT INTO articles(article_id,message_id,raw_subject) VALUES({id},'<m{id}@x>','s{id}');
+                     INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc)
+                     VALUES({id},1,{id},1);
+                     INSERT INTO files(file_id,content_type,display_filename,completeness,availability,created_revision)
+                     VALUES({id},'photos','f{id}.jpg','structurally_complete','available',1);
+                     INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
+                     VALUES({id},{id},1,0,9);"
+                ))
+                .unwrap();
+        }
+    }
+
+    fn file_hash(path: &Path) -> (String, u64) {
+        let bytes = std::fs::read(path).unwrap();
+        (
+            blake3::hash(&bytes).to_hex().to_string(),
+            bytes.len() as u64,
+        )
+    }
+
+    #[test]
+    fn diagnostics_report_sizes_pragmas_and_counts() {
+        let (root, catalog) = open_root("lifecycle_diag");
+        seed_files(&catalog, 25);
+        std::fs::write(root.path().join("downloads").join("a.bin"), vec![7u8; 1234]).unwrap();
+        let nested = root.path().join("cache").join("thumbs");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("t.jpg"), vec![1u8; 100]).unwrap();
+        std::fs::write(root.path().join("logs").join("engine.log"), b"hello").unwrap();
+        #[cfg(unix)]
+        {
+            let outside = unique_temp_dir("lifecycle_diag_outside");
+            std::fs::write(outside.join("huge.bin"), vec![0u8; 50_000]).unwrap();
+            std::os::unix::fs::symlink(&outside, root.path().join("cache").join("escape")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("huge.bin"),
+                root.path().join("downloads").join("link.bin"),
+            )
+            .unwrap();
+        }
+
+        let d = collect_storage_diagnostics(&root, &catalog, 4096).unwrap();
+        assert_eq!(d.root_uuid, root.root_uuid());
+        assert!(d.volume_total_bytes > 0);
+        assert!(d.volume_free_bytes > 0 && d.volume_free_bytes <= d.volume_total_bytes);
+        assert_eq!(d.downloads_bytes, 1234, "symlinks are never followed");
+        assert_eq!(d.cache_dir_bytes, 100);
+        assert_eq!(d.logs_bytes, 5);
+        assert_eq!(d.staging_bytes, 0);
+        assert_eq!(d.media_memory_cache_bytes, 4096);
+        assert!(d.catalog_db_bytes + d.catalog_wal_bytes > 0);
+        assert!(d.sqlite_page_size >= 512);
+        assert!(d.sqlite_page_count > 0);
+        assert!(d.dbstat_allocated_bytes > 0);
+        assert_eq!((d.article_count, d.file_count), (25, 25));
+        assert_eq!(d.estimated_bytes_per_article, d.dbstat_allocated_bytes / 25);
+    }
+
+    #[test]
+    fn tier_b_backup_is_a_valid_standalone_snapshot() {
+        let (root, catalog) = open_root("lifecycle_tierb");
+        seed_files(&catalog, 40);
+        let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
+        assert_eq!(receipt.tier, "tier_b");
+        assert_eq!(receipt.rel_path, rel_path);
+        assert_eq!(receipt.schema_version, 4);
+        assert!(rel_path.starts_with("catalog-tier-b-") && rel_path.ends_with(".sqlite"));
+
+        let backups = root.path().join("backups");
+        let leftovers: Vec<_> = std::fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![rel_path.clone()],
+            "no staging or journal files remain"
+        );
+
+        let path = backups.join(&rel_path);
+        assert_eq!(
+            file_hash(&path),
+            (receipt.blake3_hex.clone(), receipt.byte_size)
+        );
+
+        let snapshot =
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let check: String = snapshot
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        let mode: String = snapshot
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let version: i64 = snapshot
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 4);
+        let files: i64 = snapshot
+            .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 40);
+        drop(snapshot);
+
+        let (second, _) = create_tier_b_backup(&root, &catalog).unwrap();
+        let receipts = list_backup_receipts(&catalog).unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0].receipt_id, second.receipt_id, "newest first");
+    }
+
+    #[test]
+    fn tier_a_export_restore_round_trip() {
+        let (root, catalog) = open_root("lifecycle_tiera");
+        seed_files(&catalog, 3);
+        catalog
+            .upsert_saved_search(None, "cats", &ast_json(), "grid")
+            .unwrap();
+        catalog
+            .upsert_bookmark("file", 2, "keep", Some("n"))
+            .unwrap();
+        catalog
+            .upsert_bookmark("file", 3, "gone later", None)
+            .unwrap();
+        catalog
+            .upsert_virtual_scope(None, "inbox", &ast_json())
+            .unwrap();
+        catalog
+            .record_personal_block(FileId::new(1).unwrap())
+            .unwrap();
+        {
+            let handle = catalog.lock().unwrap();
+            handle
+                .conn
+                .execute_batch(
+                    "INSERT INTO policy_rules(axis,target_kind,predicate_json,enabled)
+                     VALUES('hide','predicate','{\"op\":\"eq\"}',1);
+                     INSERT INTO sets(set_id,title,content_type,user_confirmed,created_revision)
+                     VALUES(7,'mine','photos',1,1);
+                     INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(7,2,1,'user_confirmed');
+                     INSERT INTO sets(set_id,content_type,created_revision) VALUES(8,'photos',1);
+                     INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(8,3,1,'inferred');",
+                )
+                .unwrap();
+        }
+        let coordinator = Coordinator(&catalog);
+        coordinator
+            .set_profile("download", Some(6), None, None)
+            .unwrap();
+        coordinator.set_switch("auto_backup", true, None).unwrap();
+
+        let (receipt, bundle_json) = create_tier_a_backup(&root, &catalog).unwrap();
+        assert_eq!(receipt.tier, "tier_a");
+        assert!(receipt.rel_path.starts_with("tier-a-") && receipt.rel_path.ends_with(".json"));
+        let path = root.path().join("backups").join(&receipt.rel_path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bundle_json);
+        assert_eq!(
+            file_hash(&path),
+            (receipt.blake3_hex.clone(), receipt.byte_size)
+        );
+
+        let value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
+        assert_eq!(value["format_version"], 1);
+        assert_eq!(value["schema_version"], 4);
+        let endpoint = &value["provider_endpoints"][0];
+        assert_eq!(endpoint["host"], "127.0.0.1");
+        let mut keys: Vec<_> = endpoint.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "host",
+                "max_connections",
+                "name",
+                "port",
+                "role",
+                "tls_mode"
+            ]
+        );
+        let lower = bundle_json.to_ascii_lowercase();
+        assert!(!lower.contains("password") && !lower.contains("credential"));
+        assert_eq!(
+            value["sets"].as_array().unwrap().len(),
+            1,
+            "only manual sets"
+        );
+        assert_eq!(value["set_members"].as_array().unwrap().len(), 1);
+        assert_eq!(value["newsgroups"][0]["group_name"], "alt.binaries.test");
+
+        // Restore into an unrelated catalog where file 3 does not exist.
+        let other =
+            SqliteCatalog::open(&unique_temp_dir("lifecycle_tiera_dst").join("catalog")).unwrap();
+        seed_epoch(&other);
+        seed_files(&other, 2);
+        let before = count(&other, "SELECT policy_generation FROM catalog_meta");
+        let restored = restore_tier_a_bundle(&other, &bundle_json).unwrap();
+        assert_eq!(
+            restored,
+            TierARestoreResult {
+                restored_searches: 1,
+                restored_bookmarks: 1,
+                restored_scopes: 1,
+                restored_rules: 2,
+                restored_settings: 1,
+                restored_switches: KNOWN_SWITCHES.len(),
+            }
+        );
+        assert_eq!(
+            count(&other, "SELECT policy_generation FROM catalog_meta"),
+            before + 1
+        );
+        assert_eq!(other.list_saved_searches().unwrap()[0].name, "cats");
+        assert_eq!(other.list_bookmarks().unwrap()[0].target_id, 2);
+        assert_eq!(other.list_virtual_scopes().unwrap()[0].name, "inbox");
+        assert_eq!(
+            other.list_blocked_file_ids().unwrap(),
+            vec![FileId::new(1).unwrap()]
+        );
+        let restored_coordinator = Coordinator(&other);
+        assert_eq!(
+            restored_coordinator.get_profile().unwrap(),
+            coordinator.get_profile().unwrap()
+        );
+        assert!(
+            restored_coordinator
+                .is_switch_enabled("auto_backup")
+                .unwrap()
+        );
+
+        // Idempotent: a second restore updates in place without duplicating rows.
+        restore_tier_a_bundle(&other, &bundle_json).unwrap();
+        assert_eq!(count(&other, "SELECT count(*) FROM saved_searches"), 1);
+        assert_eq!(count(&other, "SELECT count(*) FROM bookmarks"), 1);
+        assert_eq!(count(&other, "SELECT count(*) FROM virtual_scopes"), 1);
+        assert_eq!(count(&other, "SELECT count(*) FROM policy_rules"), 2);
+        // Restoring into the source catalog is also safe.
+        restore_tier_a_bundle(&catalog, &bundle_json).unwrap();
+        assert_eq!(count(&catalog, "SELECT count(*) FROM bookmarks"), 2);
+    }
+
+    #[test]
+    fn tier_a_restore_rejects_invalid_bundles_without_mutation() {
+        let (root, catalog) = open_root("lifecycle_tiera_invalid");
+        catalog
+            .upsert_saved_search(None, "cats", &ast_json(), "grid")
+            .unwrap();
+        let (_, bundle_json) = create_tier_a_backup(&root, &catalog).unwrap();
+        let target =
+            SqliteCatalog::open(&unique_temp_dir("lifecycle_tiera_invalid_dst").join("catalog"))
+                .unwrap();
+        let generation = count(&target, "SELECT policy_generation FROM catalog_meta");
+
+        let mutate = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
+            f(&mut value);
+            value.to_string()
+        };
+        let bad = [
+            "not json".to_owned(),
+            "{}".to_owned(),
+            mutate(&|v| v["format_version"] = 2.into()),
+            mutate(&|v| v["schema_version"] = 5.into()),
+            mutate(&|v| v["saved_searches"][0]["query_ast_json"] = "{\"x\":1}".into()),
+            mutate(&|v| {
+                v["automation_switches"].as_array_mut().unwrap().push(
+                    serde_json::json!({"switch_key":"rm_rf","enabled":true,"updated_at_utc":1}),
+                )
+            }),
+        ];
+        for json in bad {
+            assert!(restore_tier_a_bundle(&target, &json).is_err(), "{json}");
+        }
+        assert_eq!(count(&target, "SELECT count(*) FROM saved_searches"), 0);
+        assert_eq!(
+            count(&target, "SELECT policy_generation FROM catalog_meta"),
+            generation
+        );
+    }
+}

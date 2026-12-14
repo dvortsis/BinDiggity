@@ -2,6 +2,7 @@ pub mod containment;
 mod grouping_ops;
 mod ingest;
 pub mod interface;
+pub mod maintenance;
 mod read;
 mod repository;
 #[cfg(test)]
