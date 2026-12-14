@@ -243,35 +243,47 @@ impl<'a> JobStore<'a> {
     }
 
     pub fn claim_next_of_kind(&self, kind: JobKind) -> Result<Option<DurableJob>, ContractError> {
-        self.claim_next_matching(Some(kind))
+        self.claim_next_in_kinds(&[kind])
+    }
+
+    pub fn claim_next_in_kinds(
+        &self,
+        kinds: &[JobKind],
+    ) -> Result<Option<DurableJob>, ContractError> {
+        if kinds.is_empty() {
+            return Ok(None);
+        }
+        self.claim_next_matching(Some(kinds))
     }
 
     fn claim_next_matching(
         &self,
-        kind: Option<JobKind>,
+        kinds: Option<&[JobKind]>,
     ) -> Result<Option<DurableJob>, ContractError> {
         let mut handle = self.0.lock()?;
         let tx = handle
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let next_id: Option<i64> = if let Some(k) = kind {
-            tx.query_row(
-                "SELECT job_id FROM durable_jobs WHERE state='queued' AND kind=?1 ORDER BY job_id LIMIT 1",
-                [k.as_str()],
-                |r| r.get(0),
-            )
+        let mut names: Vec<_> = kinds
+            .unwrap_or_default()
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect();
+        let mut sql = String::from("SELECT job_id FROM durable_jobs WHERE state='queued'");
+        names.sort_unstable();
+        names.dedup();
+        if !names.is_empty() {
+            sql.push_str(&format!(
+                " AND kind IN ({})",
+                vec!["?"; names.len()].join(",")
+            ));
+        }
+        sql.push_str(" ORDER BY job_id LIMIT 1");
+        let next_id: Option<i64> = tx
+            .query_row(&sql, rusqlite::params_from_iter(names), |row| row.get(0))
             .optional()
-            .map_err(persistence)?
-        } else {
-            tx.query_row(
-                "SELECT job_id FROM durable_jobs WHERE state='queued' ORDER BY job_id LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(persistence)?
-        };
+            .map_err(persistence)?;
         let Some(job_id) = next_id else {
             return Ok(None);
         };
@@ -451,4 +463,32 @@ impl<'a> JobStore<'a> {
         }
         Ok(out)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn multi_kind_claim_preserves_queue_order_and_ignores_other_kinds() {
+    let dir = crate::catalog::test_support::unique_temp_dir("multi_claim");
+    let catalog = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&catalog);
+    let crawl = store.enqueue(JobKind::HeaderCrawl, "{}", None, 1).unwrap();
+    let download = store.enqueue(JobKind::FileDownload, "{}", None, 1).unwrap();
+    let retrieve = store.enqueue(JobKind::FileRetrieve, "{}", None, 1).unwrap();
+    let kinds = [
+        JobKind::FileRetrieve,
+        JobKind::FileDownload,
+        JobKind::FileRetrieve,
+    ];
+    assert!(store.claim_next_in_kinds(&[]).unwrap().is_none());
+    for id in [download, retrieve] {
+        let job = store.claim_next_in_kinds(&kinds).unwrap().unwrap();
+        assert_eq!(
+            (job.job_id, job.state, job.attempts),
+            (id, JobState::Running, 1)
+        );
+    }
+    assert!(store.claim_next_in_kinds(&kinds).unwrap().is_none());
+    assert_eq!(store.claim_next().unwrap().unwrap().job_id, crawl);
+    drop(catalog);
+    std::fs::remove_dir_all(dir).unwrap();
 }

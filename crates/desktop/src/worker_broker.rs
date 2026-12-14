@@ -51,6 +51,25 @@ impl WorkerBroker {
     }
 }
 
+impl schmooze_engine::media::ThumbnailDecoder for WorkerBroker {
+    fn decode_thumbnail(
+        &self,
+        raw_bytes: &[u8],
+        edge: u32,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, schmooze_contracts::ContractError> {
+        self.thumbnail(raw_bytes, edge, timeout)
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::InvalidInput => {
+                    schmooze_contracts::ContractError::InvalidQuery(err.to_string())
+                }
+                _ => {
+                    schmooze_contracts::ContractError::MandatorySandboxUnavailable(err.to_string())
+                }
+            })
+    }
+}
+
 fn send(out: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(&(bytes.len() as u32).to_be_bytes())?;
     out.write_all(bytes)?;
