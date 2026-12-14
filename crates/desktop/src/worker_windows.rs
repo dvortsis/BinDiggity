@@ -1,0 +1,271 @@
+use super::Worker;
+use std::{
+    ffi::{OsStr, c_void},
+    io,
+    mem::{size_of, size_of_val, zeroed},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::PathBuf,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::{
+        FreeSid,
+        Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
+        SECURITY_CAPABILITIES,
+    },
+    System::{JobObjects::*, Threading::*},
+};
+
+pub(super) struct Process {
+    job: OwnedHandle,
+    handle: OwnedHandle,
+    #[cfg(test)]
+    pub pid: u32,
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        // KILL_ON_JOB_CLOSE also applies when the broker dies without running destructors.
+        unsafe {
+            TerminateJobObject(self.job.as_raw_handle(), 1);
+            WaitForSingleObject(self.handle.as_raw_handle(), 5000);
+        }
+    }
+}
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+struct Sid(*mut c_void);
+impl Drop for Sid {
+    fn drop(&mut self) {
+        unsafe {
+            FreeSid(self.0);
+        }
+    }
+}
+static PROFILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn profile() -> io::Result<Sid> {
+    let _guard = PROFILE_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("profile lock poisoned"))?;
+    let name = wide(OsStr::new("schmoozeNET.MediaWorker"));
+    let mut sid = null_mut();
+    unsafe {
+        let hr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
+        if hr >= 0 && !sid.is_null() {
+            // Ensure profile directory exists; ignore already-exists race.
+            let mut created_sid = null_mut();
+            let chr = CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                null(),
+                0,
+                &mut created_sid,
+            );
+            if !created_sid.is_null() {
+                FreeSid(created_sid);
+            }
+            if chr >= 0 || chr == 0x800700b7u32 as i32 {
+                return Ok(Sid(sid));
+            }
+            FreeSid(sid);
+            return Err(io::Error::from_raw_os_error(chr));
+        }
+        let hr = CreateAppContainerProfile(
+            name.as_ptr(),
+            name.as_ptr(),
+            name.as_ptr(),
+            null(),
+            0,
+            &mut sid,
+        );
+        if hr == 0x800700b7u32 as i32 {
+            let hr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
+            if hr < 0 {
+                return Err(io::Error::from_raw_os_error(hr));
+            }
+        } else if hr < 0 {
+            return Err(io::Error::from_raw_os_error(hr));
+        }
+    }
+    Ok(Sid(sid))
+}
+
+fn job() -> io::Result<OwnedHandle> {
+    unsafe {
+        // NULL SECURITY_ATTRIBUTES produces a non-inheritable, unnamed job.
+        let raw = CreateJobObjectW(null(), null());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = OwnedHandle::from_raw_handle(raw);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_PROCESS_TIME;
+        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        limits.BasicLimitInformation.PerProcessUserTimeLimit = 15 * 10_000_000;
+        limits.ProcessMemoryLimit = 640 * 1024 * 1024;
+        check(SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&limits) as u32,
+        ))?;
+        Ok(handle)
+    }
+}
+
+struct Attributes(Vec<usize>);
+impl Attributes {
+    fn new() -> io::Result<Self> {
+        let mut bytes = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut bytes);
+        }
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        unsafe {
+            check(InitializeProcThreadAttributeList(
+                storage.as_mut_ptr().cast(),
+                3,
+                0,
+                &mut bytes,
+            ))?;
+        }
+        Ok(Self(storage))
+    }
+    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
+    }
+    // All pointed-to data must remain alive until the list is destroyed.
+    unsafe fn add<T>(&mut self, key: u32, value: &T) -> io::Result<()> {
+        unsafe {
+            check(UpdateProcThreadAttribute(
+                self.ptr(),
+                0,
+                key as usize,
+                (value as *const T).cast(),
+                size_of::<T>(),
+                null_mut(),
+                null(),
+            ))
+        }
+    }
+}
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteProcThreadAttributeList(self.ptr());
+        }
+    }
+}
+
+pub(super) struct Launcher(PathBuf);
+impl Launcher {
+    pub(super) fn new(executable: PathBuf) -> io::Result<Self> {
+        Ok(Self(executable))
+    }
+
+    pub(super) fn spawn(&self, self_test: bool) -> io::Result<Worker> {
+        self.start(self_test, |_| Ok(()))
+    }
+
+    pub(super) fn start(
+        &self,
+        self_test: bool,
+        suspended: impl FnOnce(u32) -> io::Result<()>,
+    ) -> io::Result<Worker> {
+        let exe = wide(self.0.as_os_str());
+        // lpApplicationName explicitly identifies the trusted image. argv[0] is a fixed display name.
+        let command = if self_test {
+            "worker --require-sandbox --self-test"
+        } else {
+            "worker --require-sandbox"
+        };
+        let mut command = wide(OsStr::new(command));
+        let sid = profile()?;
+        let caps = SECURITY_CAPABILITIES {
+            AppContainerSid: sid.0,
+            Capabilities: null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        let job = job()?;
+        let jobs = [job.as_raw_handle()];
+        let (stdin, input) = io::pipe()?;
+        let (output, stdout) = io::pipe()?;
+        let (_errors, stderr) = io::pipe()?;
+        let handles = [
+            stdin.as_raw_handle(),
+            stdout.as_raw_handle(),
+            stderr.as_raw_handle(),
+        ];
+        unsafe {
+            for h in handles {
+                check(SetHandleInformation(
+                    h,
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                ))?;
+            }
+            let mut attrs = Attributes::new()?;
+            attrs.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps)?;
+            attrs.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+            attrs.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+            let mut startup: STARTUPINFOEXW = zeroed();
+            startup.StartupInfo.cb = size_of_val(&startup) as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = handles[0];
+            startup.StartupInfo.hStdOutput = handles[1];
+            startup.StartupInfo.hStdError = handles[2];
+            startup.lpAttributeList = attrs.ptr();
+            let mut info: PROCESS_INFORMATION = zeroed();
+            check(CreateProcessW(
+                exe.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                null(),
+                null(),
+                &startup.StartupInfo,
+                &mut info,
+            ))?;
+            let process = Process {
+                job,
+                handle: OwnedHandle::from_raw_handle(info.hProcess),
+                #[cfg(test)]
+                pid: info.dwProcessId,
+            };
+            let thread = OwnedHandle::from_raw_handle(info.hThread);
+            suspended(info.dwProcessId)?;
+            if ResumeThread(thread.as_raw_handle()) == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Worker {
+                process,
+                input: Box::new(input),
+                output: Box::new(output),
+            })
+        }
+    }
+}
