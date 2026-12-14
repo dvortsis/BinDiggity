@@ -171,6 +171,64 @@
       "review_session": "66f3bc06-9896-437a-8ac8-c7a403633110",
       "status": "completed",
       "requirements": ["MED-001", "MED-002", "MED-003", "MED-004", "EFM-026", "EFM-027", "SEC-004", "SEC-005", "SEC-006", "SEC-014", "API-001", "QA-002"]
+    },
+    {
+      "task_id": "PHASE5-SCHEMA-0004",
+      "phase": "phase-5",
+      "title": "Schema 0004_complete_product (saved_searches, bookmarks, virtual_scopes, settings, automation_switches, policy_rule_exceptions, decision_evidence, backup_receipts, archive_entries) and MAX_SCHEMA_VERSION=4",
+      "owner": "claude-5schema+orchestrator",
+      "worker_session": "855c1ab0-83dd-40a9-a85b-ced2f980c851",
+      "commit_sha": "876e012",
+      "status": "completed",
+      "requirements": ["PRD-007", "PRD-008", "DAT-004", "AID-019", "SRL-028", "CFW-022"]
+    },
+    {
+      "task_id": "PHASE5-WORKER-5A",
+      "phase": "phase-5",
+      "title": "PolicyEngine with predicate_json evaluation, rule exceptions, protect guard, managed delete_local_copy & ref-safe purge_file_metadata; bounded quick-xml NZB preview/import/export/supplemental; bounded ZIP/TAR/RAR/7z header inspection",
+      "owner": "worker-5a",
+      "commit_sha": "8d433f4",
+      "status": "completed",
+      "requirements": ["PRD-007", "PRD-008", "PRD-014", "EFM-029", "EFM-030", "EFM-031", "FIC-024", "FIC-025", "FIC-026", "FIC-027", "FIC-050", "FIC-051", "CFW-004", "CFW-007", "SEC-018", "SEC-019", "SEC-020"]
+    },
+    {
+      "task_id": "PHASE5-WORKER-5B",
+      "phase": "phase-5",
+      "title": "Storage diagnostics, Tier B online SQLite backup & Tier A portable JSON backup/restore, reference-safe pruning, maintenance, workflow CRUD, Coordinator profiles/switches/circuit breaker, and desktop container_fs allowlist + spawn lock",
+      "owner": "worker-5b",
+      "commit_sha": "0c21823",
+      "status": "completed",
+      "requirements": ["SRL-011", "SRL-016", "SRL-024", "SRL-025", "SRL-028", "SRL-029", "SRL-032", "SRL-033", "AID-009", "AID-010", "AID-017", "AID-018", "AID-020", "AID-021", "AID-023", "AID-028", "AID-030", "AID-032", "CFW-001", "CFW-022", "CFW-024", "SEC-022"]
+    },
+    {
+      "task_id": "PHASE5-WORKER-5D",
+      "phase": "phase-5",
+      "title": "30 WCAG 2.2 AA themes (15 light, 15 dark), density modes, workflow/NZB/archives/policies/storage/settings UI panels, enhanced keyboard/slideshow preview dialog, and Vitest suite (15/15)",
+      "owner": "worker-5d",
+      "commit_sha": "8232f90",
+      "status": "completed",
+      "requirements": ["PRD-004", "PRD-011", "CFW-019", "CFW-022", "CFW-023", "AID-024", "AID-026", "FIC-026", "FIC-027", "SRL-033"]
+    },
+    {
+      "task_id": "PHASE5-WORKER-5C",
+      "phase": "phase-5",
+      "title": "Server Phase 5 HTTP API matching frontend/src/api.ts 1:1, auth-before-parse, predicate query wiring, offline/pause enforcement across JobRunner & MediaCoordinator, and Phase 5 integration gate",
+      "owner": "codex-5c",
+      "commit_sha": "c1dbcd1",
+      "status": "completed",
+      "requirements": ["PRD-007", "PRD-008", "PRD-014", "CFW-023", "CFW-028", "AID-018", "SEC-004", "API-001", "QA-002"]
+    },
+    {
+      "task_id": "PHASE5-COMPLETE-PRODUCT",
+      "phase": "phase-5",
+      "title": "Phase 5 Claude review fixes B1-B6 & N1/N2/N3/N5 (effective set/membership/source_observation/predicate block revocation, exception/toggle-off resync, Tier A rule/exception remap, anchored delete_local_copy, ref-safe purge, body limits, live quick_check) and cross-platform qualification",
+      "owner": "codex-5fix+orchestrator",
+      "worker_session": "01a27432-19b7-7f52-8884-5e7116d75c2d",
+      "commit_sha": "bc13594",
+      "review_verdict": "APPROVED",
+      "review_session": "b30c42c8-c3f4-471d-9346-cf5142b4c19b",
+      "status": "completed",
+      "requirements": ["PRD-007", "PRD-008", "PRD-011", "PRD-014", "EFM-029", "EFM-030", "EFM-031", "FIC-024", "FIC-025", "FIC-026", "FIC-027", "FIC-028", "FIC-050", "FIC-051", "SRL-011", "SRL-024", "SRL-025", "SRL-028", "SRL-029", "SRL-032", "SRL-033", "AID-009", "AID-010", "AID-017", "AID-018", "AID-020", "AID-021", "AID-023", "AID-028", "AID-030", "AID-032", "CFW-004", "CFW-007", "CFW-022", "CFW-023", "CFW-024", "CFW-028", "SEC-018", "SEC-019", "SEC-020", "SEC-022", "QA-002"]
     }
   ]
 }
