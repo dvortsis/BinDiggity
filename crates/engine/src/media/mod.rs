@@ -1,1 +1,759 @@
-//! Sandboxed media broker & thumbnail/playback lifecycle (Phase 4).
+//! Shared verified payload and sandboxed thumbnail retrieval.
+use crate::catalog::SqliteCatalog;
+use crate::nntp::Pool;
+use crate::retrieval::retrieve_verified_file;
+use crate::storage::PrivateRootManager;
+use schmooze_contracts::{ContractError, FileId};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+pub trait ThumbnailDecoder: Send + Sync {
+    fn decode_thumbnail(
+        &self,
+        raw_bytes: &[u8],
+        edge: u32,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ContractError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub payload_entries: usize,
+    pub payload_bytes: u64,
+    pub payload_budget_bytes: u64,
+    pub thumbnail_entries: usize,
+    pub thumbnail_bytes: u64,
+    pub thumbnail_budget_bytes: u64,
+}
+
+type Bytes = Arc<Vec<u8>>;
+type Reply = Result<Bytes, ContractError>;
+type Flight = watch::Sender<Option<Reply>>;
+
+struct Cache<K> {
+    entries: VecDeque<(K, Bytes)>,
+    bytes: u64,
+    budget: u64,
+    flights: HashMap<K, Flight>,
+}
+
+impl<K: Copy + Eq + Hash> Cache<K> {
+    fn new(budget: u64) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            budget,
+            flights: HashMap::new(),
+        }
+    }
+
+    fn hit(&mut self, key: K) -> Option<Bytes> {
+        let index = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(index)?;
+        let bytes = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(bytes)
+    }
+
+    fn insert(&mut self, key: K, bytes: Bytes) {
+        let len = bytes.len() as u64;
+        if len > self.budget || bytes.is_empty() {
+            return;
+        }
+        while self.bytes > self.budget - len {
+            let (_, evicted) = self.entries.pop_front().expect("cached byte count");
+            self.bytes -= evicted.len() as u64;
+        }
+        self.entries.push_back((key, bytes));
+        self.bytes += len;
+    }
+
+    fn purge(&mut self, matches: impl Fn(K) -> bool) {
+        self.entries.retain(|(k, b)| {
+            if matches(*k) {
+                self.bytes -= b.len() as u64;
+                false
+            } else {
+                true
+            }
+        });
+        self.flights.retain(|k, _| !matches(*k));
+    }
+}
+
+// The leader owns a sender so existing waiters receive its result even if a purge
+// detaches this flight. A detached leader cannot repopulate the cache.
+struct Leader<'a, K: Eq + Hash> {
+    cache: &'a Mutex<Cache<K>>,
+    key: K,
+    sender: Flight,
+}
+
+impl<K: Eq + Hash> Drop for Leader<'_, K> {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().unwrap();
+        if cache
+            .flights
+            .get(&self.key)
+            .is_some_and(|f| f.same_channel(&self.sender))
+        {
+            cache.flights.remove(&self.key);
+        }
+    }
+}
+
+fn copy_error(err: &ContractError) -> ContractError {
+    use ContractError::*;
+    match err {
+        Unauthorized(s) => Unauthorized(s.clone()),
+        MandatorySandboxUnavailable(s) => MandatorySandboxUnavailable(s.clone()),
+        PrivateRootInvalid(s) => PrivateRootInvalid(s.clone()),
+        UnsafePathRedirection(s) => UnsafePathRedirection(s.clone()),
+        ExternalFileConflict(s) => ExternalFileConflict(s.clone()),
+        StaleRevision => StaleRevision,
+        InvalidQuery(s) => InvalidQuery(s.clone()),
+        Persistence(s) => Persistence(s.clone()),
+    }
+}
+
+async fn cached<K: Copy + Eq + Hash>(
+    cache: &Mutex<Cache<K>>,
+    key: K,
+    load: impl Future<Output = Reply>,
+) -> Reply {
+    let (leader, mut receiver) = {
+        let mut state = cache.lock().unwrap();
+        if let Some(bytes) = state.hit(key) {
+            return Ok(bytes);
+        }
+        if let Some(flight) = state.flights.get(&key) {
+            (None, flight.subscribe())
+        } else {
+            let (sender, receiver) = watch::channel(None);
+            state.flights.insert(key, sender.clone());
+            (Some(Leader { cache, key, sender }), receiver)
+        }
+    };
+    if let Some(leader) = leader {
+        let result = load.await;
+        let mut state = cache.lock().unwrap();
+        if state
+            .flights
+            .get(&key)
+            .is_some_and(|f| f.same_channel(&leader.sender))
+        {
+            state.flights.remove(&key);
+            if let Ok(bytes) = &result {
+                state.insert(key, bytes.clone());
+            }
+        }
+        leader.sender.send_replace(Some(result));
+    } else {
+        receiver
+            .changed()
+            .await
+            .map_err(|_| ContractError::Persistence("media retrieval cancelled".into()))?;
+    }
+    receiver
+        .borrow()
+        .as_ref()
+        .expect("published result")
+        .as_ref()
+        .cloned()
+        .map_err(copy_error)
+}
+
+#[derive(Default)]
+struct Sources {
+    root: Option<Arc<PrivateRootManager>>,
+    pools: Vec<Arc<Pool>>,
+    decoder: Option<Arc<dyn ThumbnailDecoder>>,
+}
+
+pub struct MediaCoordinator {
+    catalog: Arc<SqliteCatalog>,
+    sources: Mutex<Sources>,
+    payloads: Mutex<Cache<FileId>>,
+    thumbnails: Mutex<Cache<(FileId, u32)>>,
+}
+
+impl MediaCoordinator {
+    pub fn new(
+        catalog: Arc<SqliteCatalog>,
+        payload_budget_bytes: u64,
+        thumbnail_budget_bytes: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            catalog,
+            sources: Mutex::default(),
+            payloads: Mutex::new(Cache::new(payload_budget_bytes)),
+            thumbnails: Mutex::new(Cache::new(thumbnail_budget_bytes)),
+        })
+    }
+
+    pub fn attach_storage_and_pools(&self, root: Arc<PrivateRootManager>, pools: Vec<Arc<Pool>>) {
+        let mut sources = self.sources.lock().unwrap();
+        sources.root = Some(root);
+        sources.pools = pools;
+    }
+
+    pub fn attach_thumbnail_decoder(&self, decoder: Arc<dyn ThumbnailDecoder>) {
+        self.sources.lock().unwrap().decoder = Some(decoder);
+    }
+
+    pub fn has_pools(&self) -> bool {
+        !self.sources.lock().unwrap().pools.is_empty()
+    }
+
+    pub fn has_storage_and_pools(&self) -> bool {
+        let sources = self.sources.lock().unwrap();
+        sources.root.is_some() && !sources.pools.is_empty()
+    }
+
+    pub fn storage_root(&self) -> Option<Arc<PrivateRootManager>> {
+        self.sources.lock().unwrap().root.clone()
+    }
+
+    pub fn pools(&self) -> Vec<Arc<Pool>> {
+        self.sources.lock().unwrap().pools.clone()
+    }
+
+    fn check_access(&self, file_id: FileId) -> Result<(), ContractError> {
+        if self.catalog.list_blocked_file_ids()?.contains(&file_id) {
+            return Err(ContractError::Unauthorized(format!(
+                "file {file_id} is personally blocked"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn get_or_retrieve(&self, file_id: FileId) -> Reply {
+        self.check_access(file_id)?;
+        let result = cached(&self.payloads, file_id, async {
+            let (root, pools) = {
+                let sources = self.sources.lock().unwrap();
+                (sources.root.clone(), sources.pools.clone())
+            };
+            let local = if let Some(root) = root {
+                let catalog = self.catalog.clone();
+                tokio::task::spawn_blocking(move || read_local(&catalog, &root, file_id))
+                    .await
+                    .map_err(|e| ContractError::Persistence(e.to_string()))??
+            } else {
+                None
+            };
+            let bytes = match local {
+                Some(bytes) => bytes,
+                None => {
+                    if pools.is_empty() {
+                        return Err(ContractError::Persistence(
+                            "no NNTP provider pools configured".into(),
+                        ));
+                    }
+                    let refs: Vec<_> = pools.iter().map(Arc::as_ref).collect();
+                    retrieve_verified_file(&self.catalog, &refs, file_id)
+                        .await?
+                        .bytes
+                }
+            };
+            self.check_access(file_id)?;
+            Ok(Arc::new(bytes))
+        })
+        .await?;
+        self.check_access(file_id)?;
+        Ok(result)
+    }
+
+    pub async fn get_or_create_thumbnail(&self, file_id: FileId, edge: u32) -> Reply {
+        if !(16..=512).contains(&edge) {
+            return Err(ContractError::InvalidQuery("invalid thumbnail edge".into()));
+        }
+        self.check_access(file_id)?;
+        let decoder = self
+            .sources
+            .lock()
+            .unwrap()
+            .decoder
+            .clone()
+            .ok_or_else(|| {
+                ContractError::MandatorySandboxUnavailable(
+                    "no sandboxed thumbnail decoder attached".into(),
+                )
+            })?;
+        let result = cached(&self.thumbnails, (file_id, edge), async {
+            let bytes = self.get_or_retrieve(file_id).await?;
+            let thumb = tokio::task::spawn_blocking(move || {
+                decoder.decode_thumbnail(&bytes, edge, Duration::from_secs(5))
+            })
+            .await
+            .map_err(|err| ContractError::MandatorySandboxUnavailable(err.to_string()))??;
+            self.check_access(file_id)?;
+            Ok(Arc::new(thumb))
+        })
+        .await?;
+        self.check_access(file_id)?;
+        Ok(result)
+    }
+
+    pub fn purge_file(&self, file_id: FileId) {
+        self.payloads.lock().unwrap().purge(|id| id == file_id);
+        self.thumbnails
+            .lock()
+            .unwrap()
+            .purge(|(id, _)| id == file_id);
+    }
+
+    pub fn purge_all(&self) {
+        self.payloads.lock().unwrap().purge(|_| true);
+        self.thumbnails.lock().unwrap().purge(|_| true);
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        let payloads = self.payloads.lock().unwrap();
+        let thumbnails = self.thumbnails.lock().unwrap();
+        CacheStats {
+            payload_entries: payloads.entries.len(),
+            payload_bytes: payloads.bytes,
+            payload_budget_bytes: payloads.budget,
+            thumbnail_entries: thumbnails.entries.len(),
+            thumbnail_bytes: thumbnails.bytes,
+            thumbnail_budget_bytes: thumbnails.budget,
+        }
+    }
+}
+
+fn read_local(
+    catalog: &SqliteCatalog,
+    root: &PrivateRootManager,
+    file_id: FileId,
+) -> Result<Option<Vec<u8>>, ContractError> {
+    use std::io::Read;
+    for row in catalog
+        .list_local_copies()?
+        .into_iter()
+        .filter(|row| row.file_id == file_id && row.state == "finalized")
+    {
+        let Some((parent, leaf)) = row.managed_rel_path.rsplit_once('/') else {
+            continue;
+        };
+        let mut parts = parent.split('/');
+        if !matches!(parts.next(), Some("downloads" | "cache" | "backups"))
+            || !parent.split('/').chain([leaf]).all(safe_component)
+        {
+            continue;
+        }
+        let Ok(file) = open_managed(root, parent, leaf) else {
+            continue;
+        };
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == row.byte_size)
+        {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if file
+            .take(row.byte_size.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && bytes.len() as u64 == row.byte_size
+            && blake3::hash(&bytes).to_hex().as_str() == row.blake3_hex
+        {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+fn safe_component(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"]
+            .iter()
+            .filter_map(|p| stem.strip_prefix(p))
+            .any(|s| {
+                s.chars().count() == 1 && s.chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c))
+            })
+}
+
+#[cfg(unix)]
+fn open_managed(
+    root: &PrivateRootManager,
+    parent: &str,
+    leaf: &str,
+) -> Result<std::fs::File, ContractError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let parent =
+        crate::storage::validate_dir_no_reparse(root.path(), std::path::Path::new(parent))?;
+    let leaf = std::ffi::CString::new(leaf)
+        .map_err(|e| ContractError::UnsafePathRedirection(e.to_string()))?;
+    // SAFETY: leaf is NUL-terminated; parent lives through openat. On success we own fd.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(ContractError::Persistence(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(windows)]
+fn open_managed(
+    root: &PrivateRootManager,
+    parent: &str,
+    leaf: &str,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ,
+    };
+    // Pin every ancestor against writes and renames until the leaf handle is open.
+    let mut pinned = Vec::new();
+    let mut path = root.path().to_owned();
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    for name in parent.split('/') {
+        path.push(name);
+        let directory = options.open(&path)?;
+        let meta = directory.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other("unsafe managed directory"));
+        }
+        pinned.push(directory);
+    }
+    let file = options.open(path.join(leaf))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::other("unsafe managed file"));
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::CrawlCandidate;
+    use crate::catalog::test_support::{seed_epoch, unique_temp_dir};
+    use crate::retrieval::retrieve_verified_range;
+    use crate::storage::{DestinationRoot, FilesystemIntentManager};
+    use schmooze_contracts::{ContentType, EpochId, ProviderEndpointId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Decoder(AtomicUsize);
+    impl ThumbnailDecoder for Decoder {
+        fn decode_thumbnail(
+            &self,
+            bytes: &[u8],
+            edge: u32,
+            timeout: Duration,
+        ) -> Result<Vec<u8>, ContractError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(timeout, Duration::from_secs(5));
+            Ok(vec![bytes[0], edge as u8])
+        }
+    }
+
+    #[tokio::test]
+    async fn local_payload_and_thumbnail_eviction_promotion_and_purge() {
+        let dir = unique_temp_dir("media");
+        let root = Arc::new(PrivateRootManager::open(&dir.join("root")).unwrap());
+        let catalog = Arc::new(SqliteCatalog::open(&root.path().join("catalog")).unwrap());
+        for id in 1..=3 {
+            catalog.lock().unwrap().conn.execute(
+                "INSERT INTO files(file_id,content_type,completeness,availability,created_revision)
+                VALUES(?1,'photos','structurally_complete','available',1)", [id]).unwrap();
+            FilesystemIntentManager::new(&root, &catalog)
+                .publish(
+                    FileId(id),
+                    DestinationRoot::Downloads,
+                    &format!("{id}.jpg"),
+                    &[id as u8; 3][..],
+                )
+                .unwrap();
+        }
+        let media = MediaCoordinator::new(catalog.clone(), 6, 4);
+        media.attach_storage_and_pools(root.clone(), vec![]);
+        let (a, b, c) = (FileId(1), FileId(2), FileId(3));
+        assert!(matches!(
+            media.get_or_create_thumbnail(a, 32).await,
+            Err(ContractError::MandatorySandboxUnavailable(_))
+        ));
+        let decoder = Arc::new(Decoder(AtomicUsize::new(0)));
+        media.attach_thumbnail_decoder(decoder.clone());
+        let (one, two, three) = tokio::join!(
+            media.get_or_create_thumbnail(a, 32),
+            media.get_or_create_thumbnail(a, 32),
+            media.get_or_create_thumbnail(a, 32)
+        );
+        let one = one.unwrap();
+        assert!(Arc::ptr_eq(&one, &two.unwrap()) && Arc::ptr_eq(&one, &three.unwrap()));
+        assert_eq!(*one, [1, 32]);
+        assert_eq!(decoder.0.load(Ordering::Relaxed), 1);
+
+        media.get_or_create_thumbnail(b, 16).await.unwrap();
+        media.get_or_create_thumbnail(a, 32).await.unwrap();
+        media.get_or_retrieve(a).await.unwrap();
+        media.get_or_create_thumbnail(c, 64).await.unwrap();
+        assert_eq!(
+            media.cache_stats(),
+            CacheStats {
+                payload_bytes: 6,
+                payload_entries: 2,
+                payload_budget_bytes: 6,
+                thumbnail_bytes: 4,
+                thumbnail_entries: 2,
+                thumbnail_budget_bytes: 4
+            }
+        );
+        assert!(media.payloads.lock().unwrap().hit(b).is_none());
+        assert!(media.thumbnails.lock().unwrap().hit((b, 16)).is_none());
+        media.get_or_create_thumbnail(a, 32).await.unwrap();
+        media.get_or_create_thumbnail(a, 64).await.unwrap();
+        media.purge_file(a);
+        assert_eq!(media.cache_stats().payload_entries, 1);
+        assert_eq!(media.cache_stats().thumbnail_entries, 0);
+        media.purge_all();
+        assert_eq!(media.cache_stats().payload_bytes, 0);
+        std::fs::write(root.path().join("downloads/1.jpg"), b"bad").unwrap();
+        assert!(matches!(
+            media.get_or_retrieve(a).await,
+            Err(ContractError::Persistence(_))
+        ));
+        drop((media, catalog, root));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn personal_block_during_decode_prevents_publication() {
+        struct BlockingDecoder(Arc<SqliteCatalog>, FileId);
+        impl ThumbnailDecoder for BlockingDecoder {
+            fn decode_thumbnail(
+                &self,
+                _: &[u8],
+                _: u32,
+                _: Duration,
+            ) -> Result<Vec<u8>, ContractError> {
+                self.0.record_personal_block(self.1)?;
+                Ok(vec![42])
+            }
+        }
+        let dir = unique_temp_dir("media_block");
+        let catalog = Arc::new(SqliteCatalog::open(&dir).unwrap());
+        let media = MediaCoordinator::new(catalog.clone(), 8, 8);
+        let file = FileId(1);
+        media
+            .payloads
+            .lock()
+            .unwrap()
+            .insert(file, Arc::new(vec![1]));
+        media.attach_thumbnail_decoder(Arc::new(BlockingDecoder(catalog, file)));
+        assert!(matches!(
+            media.get_or_create_thumbnail(file, 32).await,
+            Err(ContractError::Unauthorized(_))
+        ));
+        assert_eq!(media.cache_stats().thumbnail_entries, 0);
+        assert!(matches!(
+            media.get_or_retrieve(file).await,
+            Err(ContractError::Unauthorized(_))
+        ));
+        drop(media);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_flight_releases_waiters_and_allows_retry() {
+        let cache = Mutex::new(Cache::new(1));
+        let mut first = Box::pin(cached(&cache, 1, std::future::pending()));
+        let mut second = Box::pin(cached(&cache, 1, async { panic!("duplicate leader") }));
+        tokio::select! { biased; _ = &mut first => panic!(), _ = &mut second => panic!(), _ = std::future::ready(()) => {} }
+        drop(first);
+        assert!(matches!(second.await, Err(ContractError::Persistence(_))));
+        let bytes = cached(&cache, 1, async { Ok(Arc::new(vec![1, 2])) })
+            .await
+            .unwrap();
+        assert_eq!(*bytes, [1, 2]);
+        assert!(cache.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verified_range_skips_absent_nonoverlapping_article_and_handles_fallbacks() {
+        use crate::nntp::Endpoint;
+        use schmooze_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+        let dir = unique_temp_dir("range");
+        let catalog = SqliteCatalog::open(&dir).unwrap();
+        seed_epoch(&catalog);
+        let mut articles = std::collections::BTreeMap::new();
+        let mut candidates = Vec::new();
+        for (index, data) in [b"123", b"456", b"789"].into_iter().enumerate() {
+            let number = index as i64 + 1;
+            let single = number == 3;
+            let part = if single { 1 } else { number };
+            let filename = if single { "single.jpg" } else { "multi.jpg" };
+            let message = format!("<{number}@example.test>");
+            let mut lines = if single {
+                vec![format!("=ybegin line=128 size=3 name={filename}")]
+            } else {
+                vec![
+                    format!("=ybegin part={part} total=2 line=128 size=6 name={filename}"),
+                    format!("=ypart begin={} end={}", (part - 1) * 3 + 1, part * 3),
+                ]
+            };
+            lines.push(String::from_utf8(crate::reconstruction::encode_line(data)).unwrap());
+            lines.push(format!("=yend size=3 pcrc32={:08x}", crc32fast::hash(data)));
+            articles.insert(
+                number as u64,
+                SimArticle {
+                    article_number: number as u64,
+                    message_id: message.clone(),
+                    subject: filename.into(),
+                    from: "poster".into(),
+                    date: String::new(),
+                    declared_bytes: 3,
+                    raw_body_lines: lines,
+                },
+            );
+            candidates.push(CrawlCandidate {
+                message_id: Some(if number == 1 {
+                    "<missing@example.test>".into()
+                } else {
+                    message
+                }),
+                raw_subject: filename.into(),
+                base_subject: filename.into(),
+                sender: Some("poster".into()),
+                post_date_utc: None,
+                declared_bytes: Some(3),
+                article_number: number,
+                observed_at_utc: 1,
+                filename: Some(filename.into()),
+                content_type: ContentType::Photos,
+                part_number: part,
+                total_parts: if single { 1 } else { 2 },
+                range_start: (part - 1) * 3,
+                range_end: part * 3,
+            });
+        }
+        catalog
+            .ingest_crawl_batch(EpochId(1), 1, 3, "processed", &candidates)
+            .unwrap();
+        let group = SimGroup {
+            name: "alt.test".into(),
+            articles,
+        };
+        let sim = SimServer::start(SimConfig {
+            groups: [(group.name.clone(), group)].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls_pki_types::CertificateDer::from(sim.cert_der.clone()))
+            .unwrap();
+        let pool = Pool::new(
+            Endpoint {
+                id: ProviderEndpointId(1),
+                host: "127.0.0.1".into(),
+                port: sim.addr.port(),
+                server_name: "localhost".into(),
+                roots,
+                credentials: None,
+                compress: false,
+            },
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        let multi = catalog
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT file_id FROM files WHERE display_filename='multi.jpg'",
+                [],
+                |r| r.get(0).map(FileId),
+            )
+            .unwrap();
+        let single = catalog
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT file_id FROM files WHERE display_filename='single.jpg'",
+                [],
+                |r| r.get(0).map(FileId),
+            )
+            .unwrap();
+        assert_eq!(
+            retrieve_verified_range(&catalog, &[&pool], multi, 4, 5)
+                .await
+                .unwrap(),
+            (b"56".to_vec(), 6)
+        );
+        assert!(
+            retrieve_verified_range(&catalog, &[&pool], multi, 2, 3)
+                .await
+                .is_err()
+        );
+        catalog.lock().unwrap().conn.execute("UPDATE articles SET message_id='<1@example.test>' WHERE message_id='<missing@example.test>'",[]).unwrap();
+        assert_eq!(
+            retrieve_verified_range(&catalog, &[&pool], multi, 2, 3)
+                .await
+                .unwrap(),
+            (b"34".to_vec(), 6)
+        );
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE file_segments SET range_start=0 WHERE file_id=?1",
+                [multi.get()],
+            )
+            .unwrap();
+        assert_eq!(
+            retrieve_verified_range(&catalog, &[&pool], multi, 1, 4)
+                .await
+                .unwrap(),
+            (b"2345".to_vec(), 6)
+        );
+        assert_eq!(
+            retrieve_verified_range(&catalog, &[&pool], single, 1, 2)
+                .await
+                .unwrap(),
+            (b"89".to_vec(), 3)
+        );
+        assert!(matches!(
+            retrieve_verified_range(&catalog, &[&pool], single, 2, 3).await,
+            Err(ContractError::InvalidQuery(_))
+        ));
+        drop(catalog);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

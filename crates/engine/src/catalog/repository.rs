@@ -5,11 +5,23 @@ use schmooze_contracts::{
     CURRENT_SEMANTIC_VERSION, ContentType, ContractError, EpochId, FileId, GroupId, MembershipId,
     ProviderEndpointId, QueryPublicationMeta, SetId,
 };
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 pub(crate) fn persistence(error: impl std::fmt::Display) -> ContractError {
     ContractError::Persistence(error.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalCopyRow {
+    pub local_copy_id: i64,
+    pub file_id: FileId,
+    pub managed_rel_path: String,
+    pub blake3_hex: String,
+    pub byte_size: u64,
+    pub state: String,
+    pub verified_at_utc: i64,
 }
 
 pub struct SqliteCatalog {
@@ -914,6 +926,48 @@ impl SqliteCatalog {
         let meta = publication(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
         Ok(meta)
+    }
+
+    pub fn list_local_copies(&self) -> Result<Vec<LocalCopyRow>, ContractError> {
+        let handle = self.lock()?;
+        let mut stmt = handle.conn.prepare(
+            "SELECT local_copy_id, file_id, managed_rel_path, blake3_hex, byte_size, state, verified_at_utc
+             FROM local_copies ORDER BY local_copy_id DESC"
+        ).map_err(persistence)?;
+        stmt.query_map([], |row| {
+            Ok(LocalCopyRow {
+                local_copy_id: row.get(0)?,
+                file_id: FileId(row.get(1)?),
+                managed_rel_path: row.get(2)?,
+                blake3_hex: row.get(3)?,
+                byte_size: {
+                    let size: i64 = row.get(4)?;
+                    u64::try_from(size)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(4, size))?
+                },
+                state: row.get(5)?,
+                verified_at_utc: row.get(6)?,
+            })
+        })
+        .map_err(persistence)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(persistence)
+    }
+
+    pub fn get_file_display_filename(
+        &self,
+        file_id: FileId,
+    ) -> Result<Option<String>, ContractError> {
+        self.lock()?
+            .conn
+            .query_row(
+                "SELECT display_filename FROM files WHERE file_id=?1",
+                [file_id.get()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(persistence)
     }
 
     pub fn get_local_copy_for_path(
