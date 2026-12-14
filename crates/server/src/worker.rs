@@ -58,7 +58,7 @@ impl DownloadRequest {
     }
 }
 
-fn valid_filename(name: &str) -> bool {
+pub(crate) fn valid_filename(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
@@ -85,7 +85,7 @@ fn valid_filename(name: &str) -> bool {
 }
 
 // Create one validated component at a time, anchored to the open parent.
-fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<(), ContractError> {
+pub(crate) fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<(), ContractError> {
     let Some((parents, _)) = path.rsplit_once('/') else {
         return Ok(());
     };
@@ -159,6 +159,7 @@ pub struct JobRunner {
     events: Arc<EventBus>,
     media_coordinator: Arc<MediaCoordinator>,
     notify: Notify,
+    claim_transition: Arc<Mutex<()>>,
     download_transition: Mutex<()>,
     cancels: Mutex<HashMap<JobId, Arc<CancelSignal>>>,
 }
@@ -174,6 +175,7 @@ impl JobRunner {
             events,
             media_coordinator,
             notify: Notify::new(),
+            claim_transition: Arc::default(),
             download_transition: Mutex::new(()),
             cancels: Mutex::new(HashMap::new()),
         })
@@ -193,6 +195,33 @@ impl JobRunner {
             self.signal_cancel(job_id);
         }
         Ok(changed)
+    }
+
+    pub(crate) fn lock_claims(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.claim_transition.lock().expect("claim transition lock")
+    }
+
+    // The caller holds the claim lock, so requeued work cannot be claimed before
+    // the switch is durable. Ordering with each poll also covers a just-claimed job.
+    pub(crate) fn requeue_network_jobs(&self) -> Result<(), ContractError> {
+        let _guard = self
+            .download_transition
+            .lock()
+            .expect("download transition lock");
+        let store = JobStore(&self.catalog);
+        for job in store.list()? {
+            if job.state == JobState::Running
+                && matches!(job.kind, JobKind::FileDownload | JobKind::HeaderCrawl)
+                && store.pause(job.job_id)?
+            {
+                self.signal_cancel(job.job_id);
+                if store.resume(job.job_id)? {
+                    self.events
+                        .publish("job_updated", json!({"job_id":job.job_id,"state":"queued"}));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn signal_cancel(&self, job_id: JobId) {
@@ -226,14 +255,24 @@ impl JobRunner {
 
     async fn step_once(&self) -> Result<bool, ()> {
         let catalog = Arc::clone(&self.catalog);
-        let mut runnable_kinds = vec![JobKind::GroupingRefresh];
-        if self.media_coordinator.has_pools() {
-            runnable_kinds.push(JobKind::HeaderCrawl);
-        }
-        if self.media_coordinator.has_storage_and_pools() {
-            runnable_kinds.push(JobKind::FileDownload);
-        }
+        let transition = self.claim_transition.clone();
+        let has_pools = self.media_coordinator.has_pools();
+        let can_download = self.media_coordinator.has_storage_and_pools();
         let claimed = tokio::task::spawn_blocking(move || {
+            let _guard = transition.lock().expect("claim transition lock");
+            let coordinator = schmooze_engine::jobs::coordinator::Coordinator(&catalog);
+            if coordinator.is_paused_all()? {
+                return Ok(None);
+            }
+            let mut runnable_kinds = vec![JobKind::GroupingRefresh];
+            if !coordinator.is_offline()? {
+                if has_pools {
+                    runnable_kinds.push(JobKind::HeaderCrawl);
+                }
+                if can_download {
+                    runnable_kinds.push(JobKind::FileDownload);
+                }
+            }
             JobStore(&catalog).claim_next_in_kinds(&runnable_kinds)
         })
         .await
@@ -246,7 +285,7 @@ impl JobRunner {
         let id = job.job_id;
         let result = match job.kind {
             JobKind::GroupingRefresh => self.execute_grouping_refresh(job).await,
-            JobKind::FileDownload => {
+            JobKind::FileDownload | JobKind::HeaderCrawl => {
                 // A durable cancellation and the final synchronous publish + completion
                 // must be ordered. Release the lock whenever retrieval yields to NNTP.
                 let mut work = std::pin::pin!(self.execute_pool_job(job));
@@ -273,6 +312,10 @@ impl JobRunner {
                     .publish("job_updated", json!({"job_id":id, "state":state})),
                 Err(fallback) => {
                     eprintln!("Unable to record persistence failure for job {id}: {fallback}");
+                    if let Ok(Some(current)) = JobStore(&self.catalog).get(id) {
+                        self.events
+                            .publish("job_updated", json!({"job_id":id,"state":current.state}));
+                    }
                     return Err(());
                 }
             };
