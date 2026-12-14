@@ -55,6 +55,7 @@ let host: HTMLDivElement;
 
 async function mount() {
   const responses: Record<string, unknown> = {
+    "/api/v1/auth/status": { authenticated: true, mode: "loopback" },
     "/api/v1/query": {
       meta: { semantic_version: 1, catalog_revision: 1, policy_generation: 1 },
       total_distinct: 1, next_cursor: null, hierarchy: [],
@@ -175,5 +176,35 @@ describe("PRD-011 / AID-037 workspace accessibility", () => {
         Reflect.deleteProperty(proto, "close");
       }
     }
+  });
+});
+
+describe("authentication and configuration accessibility", () => {
+  it.each(["docker", "loopback"] as const)("labels the %s gate and announces empty submissions", async mode => {
+    vi.stubGlobal("fetch", async () => Response.json({ authenticated: false, mode }));
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => root.render(<App />));
+    const main = host.querySelector("main")!;
+    expect(main.querySelector("h1")?.textContent).toBe("schmoozeNET");
+    auditControls(main);
+    const field = main.querySelector("input")!;
+    expect(field.labels?.[0].textContent).toBe(mode === "docker" ? "Admin Password" : "Bootstrap Nonce");
+    expect(field.type).toBe("password");
+    await act(async () => main.querySelector("form button")!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(main.querySelector('[role="alert"]')?.textContent).toContain("Enter your");
+  });
+
+  it("names the provider and follow forms and their fields", async () => {
+    await mount();
+    const settings = [...host.querySelectorAll("nav button")].find(el => el.textContent === "Settings & Activity") as HTMLButtonElement;
+    await act(async () => settings.click());
+    const panel = host.querySelector('[aria-labelledby="provider-heading"]')!;
+    expect(panel.querySelector("h2")?.textContent).toBe("Providers & Newsgroups");
+    expect([...panel.querySelectorAll("form")].map(form =>
+      document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent
+    )).toEqual(["Add Provider", "Follow Newsgroup & Queue Crawl"]);
+    auditControls(panel);
   });
 });

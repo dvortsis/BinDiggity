@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, onTestFinished, describe, expect, it, vi } from "vitest";
 import { App, SLIDESHOW_INTERVAL_MS } from "./App";
@@ -7,6 +7,7 @@ import { THEMES, applyThemeToDocument, contrastRatio } from "./themes";
 import {
   buildDefaultQueryAst,
   type MemberExpr,
+  type ProviderDto,
   type QueryAst,
   type SetGateExpr,
 } from "./contracts";
@@ -125,6 +126,7 @@ async function setupWorkspace() {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/api/v1/auth/status") return Response.json({ authenticated: true, mode: "loopback" });
       const method = init?.method ?? "GET";
       const headers = (init?.headers ?? {}) as Record<string, string>;
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -567,6 +569,7 @@ describe("schmoozeNET browsing & grouping workspace", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
+        if (url === "/api/v1/auth/status") return Response.json({ authenticated: true, mode: "loopback" });
         const body = init?.body ? JSON.parse(String(init.body)) : undefined;
         const auxiliary = downloadInspectorResponse(url);
         if (auxiliary) return auxiliary;
@@ -759,6 +762,7 @@ async function setupPhase5Workspace() {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/api/v1/auth/status") return Response.json({ authenticated: true, mode: "loopback" });
       const method = init?.method ?? "GET";
       const headers = (init?.headers ?? {}) as Record<string, string>;
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -1386,5 +1390,179 @@ describe("Phase 5 complete-product workspace", () => {
 
     key("Escape");
     expect(root.querySelector('[role="dialog"]')).toBeNull();
+  });
+});
+type SessionRoute = (url: string, init: RequestInit) => Response | undefined;
+
+function sessionServer(route: SessionRoute) {
+  const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+    const response = route(url, init);
+    if (response) return response;
+    const defaults: Record<string, unknown> = {
+      "/api/v1/query": { meta: META, total_distinct: 0, items: [], hierarchy: [], next_cursor: null },
+      "/api/v1/groups": { groups: [] }, "/api/v1/providers": { providers: [] },
+      "/api/v1/jobs": { jobs: [] }, "/api/v1/downloads": { jobs: [], local_copies: [] },
+      "/api/v1/cache/stats": cacheStats,
+    };
+    return Response.json(defaults[url] ?? {});
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  onTestFinished(() => vi.unstubAllGlobals());
+  return fetchMock;
+}
+
+function input(scope: ParentNode, name: string) {
+  return scope.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+}
+
+describe("session lifecycle", () => {
+  it("recovers from a failed status check without opening the workspace early", async () => {
+    let ready = false;
+    const fetchMock = sessionServer(url => {
+      if (url.endsWith("/auth/status")) return ready
+        ? Response.json({ authenticated: true, mode: "docker", csrf_token: "restored" })
+        : new Response(null, { status: 503 });
+    });
+    const root = mountApp(new ApiClient());
+    await flushAsync();
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain("503");
+    expect(root.querySelector("form")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    ready = true;
+    await clickAndFlush(button(root, "Retry Session Check"));
+    expect(fetchMock.mock.calls.find(([url]) => url.endsWith("/query"))?.[1].headers).toMatchObject({ "X-CSRF-Token": "restored" });
+  });
+
+  it("loads the catalog for a legacy client without session methods", async () => {
+    const fetchMock = sessionServer(() => undefined);
+    const client = new ApiClient();
+    Object.defineProperty(client, "getAuthStatus", { value: undefined });
+    Object.defineProperty(client, "logout", { value: undefined });
+    const root = mountApp(client);
+    await flushAsync();
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/query"))).toBe(true);
+    expect(root.querySelector("header")?.textContent).not.toContain("Sign Out");
+  });
+
+  it("waits for Docker login, sends the session CSRF token, and signs out", async () => {
+    const fetchMock = sessionServer(url => {
+      if (url.endsWith("/auth/status")) return Response.json({ authenticated: false, mode: "docker" });
+      if (url.endsWith("/login")) return Response.json({ csrf_token: "session-token" });
+    });
+    const client = new ApiClient();
+    const root = mountApp(client);
+    await flushAsync();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/v1/auth/status"]);
+    setFieldValue(input(root, "secret"), " password ");
+    await clickAndFlush(button(root, "Sign In"));
+    const requests = fetchMock.mock.calls;
+    expect(requests[1][1].body).toBe(JSON.stringify({ password: " password " }));
+    const query = requests.find(([url]) => url.endsWith("/query"));
+    expect(query?.[1]).toMatchObject({ credentials: "same-origin", headers: { "X-CSRF-Token": "session-token" } });
+    const clear = vi.spyOn(client, "setCsrfToken");
+    await clickAndFlush(button(root, "Sign Out"));
+    expect(requests.at(-1)).toMatchObject(["/api/v1/auth/logout", { method: "POST", headers: { "X-CSRF-Token": "session-token" } }]);
+    expect(clear).toHaveBeenCalledWith(null);
+    expect(root.querySelector("input")?.autocomplete).toBe("current-password");
+    expect(root.querySelector(".browse-view")).toBeNull();
+  });
+
+  it("consumes the bootstrap fragment once under StrictMode and preserves the query string", async () => {
+    history.replaceState(null, "", "/?view=desktop#bootstrap=a%2Bb");
+    onTestFinished(() => history.replaceState(null, "", "/"));
+    const fetchMock = sessionServer((url, init) => {
+      if (url.endsWith("/bootstrap")) {
+        expect(location.hash).toBe("");
+        expect(location.search).toBe("?view=desktop");
+        expect(JSON.parse(String(init.body))).toEqual({ nonce: "a+b" });
+        return Response.json({ csrf_token: "desktop-token" });
+      }
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    activeRoot = createRoot(container);
+    await act(async () => activeRoot!.render(<StrictMode><App /></StrictMode>));
+    expect(fetchMock.mock.calls.filter(([url]) => url.includes("/auth/")).map(([url]) => url)).toEqual(["/api/v1/auth/bootstrap"]);
+    expect(fetchMock.mock.calls.find(([url]) => url.endsWith("/query"))?.[1].headers).toMatchObject({ "X-CSRF-Token": "desktop-token" });
+  });
+
+  it("unlocks manually and clears a revoked session on a protected auxiliary request", async () => {
+    const fetchMock = sessionServer(url => {
+      if (url.endsWith("/status")) return Response.json({ mode: "loopback", authenticated: false });
+      if (url.endsWith("/bootstrap")) return Response.json({ csrf_token: "manual-token" });
+      if (url.endsWith("/providers")) return new Response(null, { status: 401 });
+    });
+    const client = new ApiClient();
+    const csrf = vi.spyOn(client, "setCsrfToken");
+    const root = mountApp(client);
+    await flushAsync();
+    expect(root.textContent).toContain("runtime/bootstrap.nonce");
+    setFieldValue(input(root, "secret"), " manual ");
+    await clickAndFlush(button(root, "Unlock Session"));
+    expect(fetchMock.mock.calls[1][1].body).toBe(JSON.stringify({ nonce: "manual" }));
+    expect(csrf).toHaveBeenCalledWith("manual-token");
+    expect(csrf).toHaveBeenLastCalledWith(null);
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain("Session expired");
+    expect(input(root, "secret").value).toBe("");
+  });
+});
+
+describe("provider and newsgroup configuration", () => {
+  it("manages write-only credentials, follows a group, queues its epoch, and handles both removal outcomes", async () => {
+    const client = new ApiClient();
+    let providers: ProviderDto[] = [];
+    const fetchMock = sessionServer((url, init) => {
+      if (url.endsWith("/auth/status")) return Response.json({ authenticated: true, mode: "docker", csrf_token: "active" });
+      if (url.endsWith("/providers") && init.method === "GET") return Response.json({ providers });
+      if ((url.endsWith("/providers") && init.method === "POST") || init.method === "PUT") {
+        const { username, password, clear_credentials, ...data } = JSON.parse(String(init.body));
+        providers = [{ ...data, endpoint_id: "5", credentials_locked: init.method === "POST", has_credentials: !clear_credentials }];
+        return Response.json({ provider: providers[0], credentials_locked: providers[0].credentials_locked });
+      }
+      if (url.endsWith("/groups") && init.method === "POST") {
+        return Response.json({ group: { group_name: "alt.test", group_id: "7", followed: true }, epoch_id: "8" });
+      }
+      if (init.method === "DELETE") {
+        const inUse = providers[0].role !== "disabled";
+        providers = inUse ? [{ ...providers[0], role: "disabled" }] : [];
+        return Response.json({ status: inUse ? "disabled_in_use" : "deleted" });
+      }
+    });
+    const root = mountApp(client);
+    await flushAsync();
+    const view = await openSection(root, "Settings & Activity");
+    setFieldValue(input(view, "name"), "News");
+    setFieldValue(input(view, "host"), "news.example.org");
+    setFieldValue(input(view, "username"), "reader");
+    setFieldValue(input(view, "password"), "secret");
+    await clickAndFlush(button(view, "Add Provider"));
+    const create = fetchMock.mock.calls.find(([url, init]) => url.endsWith("/providers") && init.method === "POST")!;
+    expect(create[1].headers).toMatchObject({ "X-CSRF-Token": "active" });
+    expect(JSON.parse(String(create[1].body))).toMatchObject({ port: 563, username: "reader", password: "secret" });
+    expect(view.querySelector('[role="alert"]')?.textContent).toContain("re-enter");
+    await clickAndFlush(button(view, "Edit"));
+    expect(input(view, "password").value).toBe("");
+    expect(input(view, "username").value).toBe("");
+    await clickAndFlush(button(view, "Save Changes"));
+    const update = fetchMock.mock.calls.find(([url, init]) => url.endsWith("/providers/5") && init.method === "PUT")!;
+    expect(JSON.parse(String(update[1].body))).toEqual({ name: "News", host: "news.example.org", port: 563,
+      tls_mode: "implicit_tls", role: "primary", max_connections: 4 });
+    expect(view.textContent).toContain("Stored");
+    await clickAndFlush(button(view, "Edit"));
+    await clickAndFlush(view.querySelector<HTMLInputElement>('.provider-fields input[type="checkbox"]')!);
+    await clickAndFlush(button(view, "Save Changes"));
+    expect(view.textContent).toContain("None");
+    setFieldValue(input(view, "group_name"), "alt.test");
+    await clickAndFlush(button(view, "Add & Follow Group"));
+    await clickAndFlush(button(view, "Crawl Now · alt.test"));
+    const bodyFor = (path: string) => JSON.parse(String(fetchMock.mock.calls.find(([url, init]) =>
+      url === path && init.method === "POST")![1].body));
+    expect(bodyFor("/api/v1/groups")).toEqual({ endpoint_id: "5", group_name: "alt.test", followed: true });
+    expect(bodyFor("/api/v1/jobs")).toEqual({ kind: "header_crawl", payload: { group_name: "alt.test", group_id: "7", epoch_id: "8" } });
+    await clickAndFlush(button(view, "Remove / Disable"));
+    expect(view.textContent).toContain("was disabled");
+    await clickAndFlush(button(view, "Remove / Disable"));
+    expect(view.textContent).toContain("Provider removed");
+    expect(view.querySelector(".provider-table")).toBeNull();
   });
 });

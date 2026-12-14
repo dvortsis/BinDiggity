@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiClient, ApiError, arrayField, errorText } from "./api";
+import { AuthGate } from "./components/AuthGate";
+import { ProvidersPanel } from "./components/ProvidersPanel";
 import { StorageBackupPanel } from "./components/StorageBackupPanel";
 import { PoliciesPanel, ThemeOptions, ThemesSettings, humanizeKey } from "./components/ThemesSettings";
 import { ArchiveEntriesTable, NzbArchivesView, SavedScopesView, loadArchiveEntries } from "./components/WorkflowViews";
@@ -112,6 +114,133 @@ function megabytes(bytes: number) {
 
 export function App({ client: providedClient, autoLoad = true }: AppProps) {
   const client = useMemo(() => providedClient ?? new ApiClient(), [providedClient]);
+
+  return <Session client={client} autoLoad={autoLoad} />;
+}
+
+function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean }) {
+  const [authState, setAuthState] = useState<"checking" | "authenticated" | "unauthenticated">("checking");
+  const [authMode, setAuthMode] = useState<"loopback" | "docker" | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const density = readStored(DENSITY_STORAGE_KEY);
+    applyThemeToDocument(findTheme(readStored(THEME_STORAGE_KEY) ?? DEFAULT_THEME_ID).id,
+      isDensityMode(density) ? density : DEFAULT_DENSITY);
+  }, []);
+
+  useEffect(() => {
+    let current = true;
+    setAuthState("checking");
+    setAuthError(null);
+    // Defer consumption until the effect survives StrictMode's setup/cleanup replay.
+    void Promise.resolve().then(async () => {
+      if (!current) return;
+      try {
+        const fragment = new URLSearchParams(window.location.hash.slice(1));
+        if (autoLoad && fragment.has("bootstrap") && typeof client.bootstrapAuth === "function") {
+          const nonce = fragment.get("bootstrap")!;
+          window.history.replaceState(null, "", window.location.pathname + window.location.search);
+          setAuthMode("loopback");
+          await client.bootstrapAuth(nonce);
+        } else if (autoLoad && typeof client.getAuthStatus === "function") {
+          const status = await client.getAuthStatus();
+          if (!current) return;
+          setAuthMode(status.mode);
+          if (!status.authenticated) {
+            client.setCsrfToken?.(null);
+            setAuthState("unauthenticated");
+            return;
+          }
+          if (status.csrf_token) client.setCsrfToken?.(status.csrf_token);
+        }
+        if (current) setAuthState("authenticated");
+      } catch (err) {
+        if (!current) return;
+        client.setCsrfToken?.(null);
+        setAuthError(errorText(err, "Unable to check the session."));
+        setAuthState("unauthenticated");
+      }
+    });
+    return () => { current = false; };
+  }, [client, autoLoad, attempt]);
+
+  async function authenticate(secret: string) {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const method = authMode === "docker" ? client.login : client.bootstrapAuth;
+      if (typeof method !== "function") throw new Error("Authentication is unavailable.");
+      await method.call(client, secret);
+      setAuthState("authenticated");
+    } catch (err) {
+      setAuthError(errorText(err, "Authentication failed."));
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  const expire = useCallback(() => {
+    client.setCsrfToken?.(null);
+    setAuthError("Session expired or revoked. Sign in again.");
+    setAuthState("unauthenticated");
+  }, [client]);
+
+  async function signOut() {
+    setAuthBusy(true);
+    try {
+      await client.logout();
+      setAuthError(null);
+    } catch (err) {
+      setAuthError(err instanceof ApiError && err.status === 401
+        ? "Session expired or revoked. Sign in again."
+        : "Could not confirm sign-out. Retry the session check.");
+    } finally {
+      setAuthState("unauthenticated");
+      setAuthBusy(false);
+    }
+  }
+
+  if (authState === "checking") return <main className="auth-gate panel"><h1>schmoozeNET</h1><p role="status">Checking session…</p></main>;
+  if (authState === "unauthenticated" && !authMode) return <main className="auth-gate panel">
+    <h1>schmoozeNET</h1><p role="alert">{authError}</p>
+    <button type="button" onClick={() => setAttempt(n => n + 1)}>Retry Session Check</button>
+  </main>;
+  if (authState === "unauthenticated" && authMode) return <AuthGate mode={authMode} busy={authBusy} errorMessage={authError}
+    onLogin={authenticate} onBootstrap={authenticate} onRetryStatus={() => setAttempt(n => n + 1)} />;
+  return <Workspace source={client} autoLoad={autoLoad} onExpired={expire}
+    signOut={typeof client.logout === "function" ? signOut : undefined} signingOut={authBusy} />;
+}
+
+function Workspace({ source, autoLoad, onExpired, signOut, signingOut }: {
+  source: ApiClient;
+  autoLoad: boolean;
+  onExpired: () => void;
+  signOut?: () => Promise<void>;
+  signingOut: boolean;
+}) {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  // Observe rejected requests from every workspace panel, including injected clients.
+  const client = useMemo(() => new Proxy(source, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        const result = value.apply(target, args);
+        if (typeof result?.catch !== "function") return result;
+        return result.catch((err: unknown) => {
+          if (mounted.current && err instanceof ApiError && err.status === 401) onExpired();
+          throw err;
+        });
+      };
+    },
+  }), [source, onExpired]);
 
   const [ast, setAst] = useState<QueryAst>(() => buildDefaultQueryAst("photos"));
   const [presentation, setPresentation] = useState<Presentation>("grid");
@@ -836,6 +965,7 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
         </div>
 
         <div className="row-inline global-controls">
+          {signOut && <button type="button" disabled={signingOut} onClick={signOut}>Sign Out</button>}
           <button type="button" aria-pressed={offlineMode}
             onClick={() => void handleToggleSwitch("offline_mode", !offlineMode, "header_toggle")}>
             Offline Mode
@@ -1371,16 +1501,16 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
                   <span>
                     #{job.job_id} {job.kind} [{job.state}]
                   </span>
-                  <button type="button" onClick={() => void client.pauseJob(job.job_id)}>
+                  <button type="button" onClick={() => void client.pauseJob(job.job_id).catch(err => setErrorMessage(errorText(err, "Unable to pause job.")))}>
                     Pause
                   </button>
-                  <button type="button" onClick={() => void client.resumeJob(job.job_id)}>
+                  <button type="button" onClick={() => void client.resumeJob(job.job_id).catch(err => setErrorMessage(errorText(err, "Unable to resume job.")))}>
                     Resume
                   </button>
                   <button
                     type="button"
                     className="danger-btn"
-                    onClick={() => void client.cancelJob(job.job_id)}
+                    onClick={() => void client.cancelJob(job.job_id).catch(err => setErrorMessage(errorText(err, "Unable to cancel job.")))}
                   >
                     Cancel
                   </button>
@@ -1455,9 +1585,12 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
           {section === "policies" && <PoliciesPanel client={client} onPoliciesChanged={refreshCatalog} />}
           {section === "storage" && <StorageBackupPanel client={client} />}
           {section === "settings" && (
-            <ThemesSettings client={client} themeId={themeId} density={density}
+            <>
+              <ProvidersPanel client={client} providers={providers} onChanged={loadAuxData} />
+              <ThemesSettings client={client} themeId={themeId} density={density}
               onThemeChange={(id) => setThemeId(findTheme(id).id)} onDensityChange={setDensity}
               switches={switches} onToggleSwitch={(key, enabled) => void handleToggleSwitch(key, enabled)} />
+            </>
           )}
         </div>
       )}

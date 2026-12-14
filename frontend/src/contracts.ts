@@ -147,7 +147,33 @@ export interface NewsgroupDto {
   followed: boolean;
 }
 
+export interface AuthStatusDto {
+  authenticated: boolean;
+  mode: "loopback" | "docker";
+  csrf_token?: string | null;
+}
+
+export interface ProviderUpsertPayload {
+  name: string;
+  host: string;
+  port: number;
+  tls_mode: "implicit_tls" | "starttls";
+  role: "primary" | "fill" | "disabled";
+  max_connections: number;
+  username?: string | null;
+  password?: string | null;
+  clear_credentials?: boolean;
+}
+
+export interface GroupCreatePayload {
+  endpoint_id: DecimalId;
+  group_name: string;
+  followed?: boolean;
+}
+
 export interface ProviderDto {
+  has_credentials?: boolean;
+  credentials_locked?: boolean;
   endpoint_id: DecimalId;
   name: string;
   host: string;
