@@ -1,0 +1,503 @@
+use super::{
+    OpenMode, PrivateRootManager, persist, private_root::verify_private_file, random_uuid,
+};
+use crate::{
+    catalog::SqliteCatalog,
+    nntp::{Endpoint, Pool, default_root_cert_store},
+};
+use schmooze_contracts::{ContractError, ProviderEndpointId};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    io::{Read, Write},
+    num::NonZeroUsize,
+    path::Path,
+    sync::Arc,
+};
+use zeroize::Zeroizing;
+
+const VAULT: &str = "provider_credentials.json";
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ProviderCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for ProviderCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProviderCredentials([REDACTED])")
+    }
+}
+
+impl ProviderCredentials {
+    fn valid(&self) -> bool {
+        !(self.username.is_empty() && self.password.is_empty())
+            && !self.username.contains(['\r', '\n', '\0'])
+            && !self.password.contains(['\r', '\n', '\0'])
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LoadedCredentials {
+    pub entries: HashMap<ProviderEndpointId, ProviderCredentials>,
+    pub name_entries: HashMap<String, ProviderCredentials>,
+    pub credentials_locked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialFile {
+    version: u32,
+    entries: HashMap<ProviderEndpointId, ProviderCredentials>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    name_entries: HashMap<String, ProviderCredentials>,
+}
+
+impl Default for CredentialFile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            entries: HashMap::new(),
+            name_entries: HashMap::new(),
+        }
+    }
+}
+
+fn locked() -> ContractError {
+    persist("provider credentials locked")
+}
+
+fn parse(bytes: &[u8], external: bool) -> Result<CredentialFile, ContractError> {
+    // Serde errors can quote the input. Only expose a fixed message.
+    let file: CredentialFile = serde_json::from_slice(bytes).map_err(|_| locked())?;
+    if file.version != 1
+        || (!external && !file.name_entries.is_empty())
+        || !file
+            .entries
+            .values()
+            .chain(file.name_entries.values())
+            .all(ProviderCredentials::valid)
+    {
+        return Err(locked());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn dpapi(
+    root: &PrivateRootManager,
+    bytes: &[u8],
+    encrypt: bool,
+) -> Result<Zeroizing<Vec<u8>>, ContractError> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+    use zeroize::Zeroize;
+
+    let mut uuid = uuid::Uuid::parse_str(root.root_uuid())
+        .map_err(|_| locked())?
+        .into_bytes();
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: 16,
+        pbData: uuid.as_mut_ptr(),
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len().try_into().map_err(|_| locked())?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // The input and entropy outlive the call. DPAPI allocates the output with LocalAlloc.
+    let success = unsafe {
+        if encrypt {
+            CryptProtectData(
+                &input,
+                null(),
+                &entropy,
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                &entropy,
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+    };
+    if success == 0 {
+        return Err(persist(format!(
+            "DPAPI failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if output.pbData.is_null() {
+        return Err(locked());
+    }
+    unsafe {
+        let raw = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let result = Zeroizing::new(raw.to_vec());
+        raw.zeroize();
+        LocalFree(output.pbData.cast());
+        Ok(result)
+    }
+}
+
+fn read_vault(root: &PrivateRootManager) -> Result<CredentialFile, ContractError> {
+    let Some(mut file) = root.runtime.leaf(VAULT, OpenMode::Read)? else {
+        return Ok(CredentialFile::default());
+    };
+    verify_private_file(&file)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes).map_err(persist)?;
+    #[cfg(windows)]
+    let bytes = dpapi(root, &bytes, false)?;
+    parse(&bytes, false)
+}
+
+pub fn load_credentials(
+    root: &PrivateRootManager,
+    extra_secret_file: Option<&Path>,
+) -> Result<LoadedCredentials, ContractError> {
+    let _guard = root.credentials.lock().map_err(|_| locked())?;
+    let Ok(vault) = read_vault(root) else {
+        // A locked override may shadow any external entry.
+        return Ok(LoadedCredentials {
+            credentials_locked: true,
+            ..Default::default()
+        });
+    };
+    let external = extra_secret_file.map_or_else(
+        || Ok(CredentialFile::default()),
+        |path| {
+            let bytes = Zeroizing::new(std::fs::read(path).map_err(persist)?);
+            parse(&bytes, true)
+        },
+    );
+    let credentials_locked = external.is_err();
+    let mut merged = external.unwrap_or_default();
+    merged.entries.extend(vault.entries);
+    Ok(LoadedCredentials {
+        entries: merged.entries,
+        name_entries: merged.name_entries,
+        credentials_locked,
+    })
+}
+
+fn update(
+    root: &PrivateRootManager,
+    id: ProviderEndpointId,
+    credentials: Option<ProviderCredentials>,
+) -> Result<(), ContractError> {
+    if id.get() <= 0 {
+        return Err(ContractError::InvalidQuery(
+            "invalid provider endpoint ID".into(),
+        ));
+    }
+    let _guard = root.credentials.lock().map_err(|_| locked())?;
+    let mut vault = read_vault(root)?;
+    if let Some(value) = credentials {
+        vault.entries.insert(id, value);
+    } else if vault.entries.remove(&id).is_none() {
+        return Ok(());
+    }
+    let bytes = Zeroizing::new(serde_json::to_vec(&vault).map_err(|_| locked())?);
+    #[cfg(windows)]
+    let bytes = dpapi(root, &bytes, true)?;
+    let temp = format!(".providers-{}.tmp", random_uuid()?);
+    let mut file = root
+        .runtime
+        .leaf(&temp, OpenMode::New)?
+        .ok_or_else(locked)?;
+    let result = (|| {
+        verify_private_file(&file)?;
+        file.write_all(&bytes).map_err(persist)?;
+        file.sync_all().map_err(persist)?;
+        drop(file);
+        root.runtime.replace(&temp, VAULT)
+    })();
+    if result.is_err() {
+        let _ = root.runtime.remove(&temp);
+    }
+    result
+}
+
+pub fn set_endpoint_credentials(
+    root: &PrivateRootManager,
+    endpoint_id: ProviderEndpointId,
+    username: &str,
+    password: &str,
+) -> Result<(), ContractError> {
+    let credentials = ProviderCredentials {
+        username: username.into(),
+        password: password.into(),
+    };
+    if !credentials.valid() {
+        return Err(ContractError::InvalidQuery(
+            "invalid provider credentials".into(),
+        ));
+    }
+    update(root, endpoint_id, Some(credentials))
+}
+
+pub fn remove_endpoint_credentials(
+    root: &PrivateRootManager,
+    endpoint_id: ProviderEndpointId,
+) -> Result<(), ContractError> {
+    update(root, endpoint_id, None)
+}
+
+pub struct ProviderPoolBuildResult {
+    pub pools: Vec<Arc<Pool>>,
+    pub credentials_locked: bool,
+    pub endpoints_with_credentials: HashSet<ProviderEndpointId>,
+}
+
+pub fn build_provider_pools(
+    catalog: &SqliteCatalog,
+    root: &PrivateRootManager,
+    extra_ca_pem: Option<&Path>,
+    extra_secret_file: Option<&Path>,
+) -> Result<ProviderPoolBuildResult, ContractError> {
+    let mut endpoints = catalog.list_provider_endpoints()?;
+    endpoints.sort_by_key(|e| e.role != "primary");
+    let loaded = load_credentials(root, extra_secret_file)?;
+    let roots = default_root_cert_store(extra_ca_pem)
+        .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+    let mut pools = Vec::new();
+    let mut endpoints_with_credentials = HashSet::new();
+    for row in endpoints {
+        let credentials = loaded
+            .entries
+            .get(&row.endpoint_id)
+            .or_else(|| loaded.name_entries.get(&row.name));
+        if credentials.is_some() {
+            endpoints_with_credentials.insert(row.endpoint_id);
+        }
+        let Some(limit) = NonZeroUsize::new(row.max_connections as usize) else {
+            continue;
+        };
+        if row.role == "disabled" {
+            continue;
+        }
+        let endpoint = Endpoint {
+            id: row.endpoint_id,
+            server_name: row.host.clone(),
+            host: row.host,
+            port: row.port,
+            credentials: credentials.map(|c| (c.username.clone(), c.password.clone())),
+            roots: roots.clone(),
+            compress: true,
+        };
+        pools.push(Arc::new(
+            Pool::new_with_tls_mode(endpoint, limit, row.tls_mode == "starttls")
+                .map_err(|e| ContractError::InvalidQuery(e.to_string()))?,
+        ));
+    }
+    Ok(ProviderPoolBuildResult {
+        pools,
+        credentials_locked: loaded.credentials_locked,
+        endpoints_with_credentials,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{ProviderEndpointInput, test_support::unique_temp_dir};
+    use std::{fs, path::PathBuf};
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            Self(unique_temp_dir("vault"))
+        }
+        fn root(&self, name: &str) -> PrivateRootManager {
+            PrivateRootManager::open(&self.0.join(name)).unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn round_trip_validation_and_redaction() {
+        let fixture = Fixture::new();
+        let root = fixture.root("private");
+        let id = ProviderEndpointId::new(1).unwrap();
+        for (user, pass) in [
+            ("", ""),
+            ("bad\ruser", "x"),
+            ("x", "bad\npass"),
+            ("\0", "x"),
+        ] {
+            assert!(matches!(
+                set_endpoint_credentials(&root, id, user, pass),
+                Err(ContractError::InvalidQuery(_))
+            ));
+        }
+        set_endpoint_credentials(&root, id, "private-user", "private-pass").unwrap();
+        let loaded = load_credentials(&root, None).unwrap();
+        assert!(!loaded.credentials_locked);
+        let entry = &loaded.entries[&id];
+        assert_eq!(
+            (entry.username.as_str(), entry.password.as_str()),
+            ("private-user", "private-pass")
+        );
+        let debug = format!("{loaded:?}");
+        assert!(debug.contains("REDACTED") && !debug.contains("private-"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(root.path().join("runtime").join(VAULT))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        #[cfg(windows)]
+        assert!(
+            !fs::read(root.path().join("runtime").join(VAULT))
+                .unwrap()
+                .windows(8)
+                .any(|s| s == b"private-")
+        );
+        remove_endpoint_credentials(&root, id).unwrap();
+        assert!(load_credentials(&root, None).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn external_secrets_are_read_only_and_local_overrides_are_independent() {
+        let fixture = Fixture::new();
+        let root = fixture.root("private");
+        let secret = fixture.0.join("external.json");
+        let data = br#"{"version":1,"entries":{"1":{"username":"external","password":"secret"},"2":{"username":"second","password":"secret"}},"name_entries":{"news":{"username":"named","password":"secret"}}}"#;
+        fs::write(&secret, data).unwrap();
+        let id = ProviderEndpointId::new(1).unwrap();
+        set_endpoint_credentials(&root, id, "local", "override").unwrap();
+        let loaded = load_credentials(&root, Some(&secret)).unwrap();
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.entries[&id].username, "local");
+        assert_eq!(loaded.name_entries["news"].username, "named");
+        let local_only = load_credentials(&root, None).unwrap();
+        assert_eq!(local_only.entries.len(), 1);
+        assert!(local_only.name_entries.is_empty());
+        remove_endpoint_credentials(&root, id).unwrap();
+        assert_eq!(
+            load_credentials(&root, Some(&secret)).unwrap().entries[&id].username,
+            "external"
+        );
+        assert_eq!(fs::read(&secret).unwrap(), data);
+        fs::write(&secret, b"corrupt").unwrap();
+        assert!(
+            load_credentials(&root, Some(&secret))
+                .unwrap()
+                .credentials_locked
+        );
+    }
+
+    #[test]
+    fn damaged_vault_locks_and_preserves_original_bytes() {
+        let fixture = Fixture::new();
+        let root = fixture.root("private");
+        let id = ProviderEndpointId::new(1).unwrap();
+        set_endpoint_credentials(&root, id, "u", "p").unwrap();
+        let path = root.path().join("runtime").join(VAULT);
+        fs::write(&path, b"corrupt").unwrap();
+        let loaded = load_credentials(&root, None).unwrap();
+        assert!(loaded.credentials_locked && loaded.entries.is_empty());
+        assert!(set_endpoint_credentials(&root, id, "new", "p").is_err());
+        assert!(remove_endpoint_credentials(&root, id).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"corrupt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_ciphertext_is_bound_to_root_uuid() {
+        let fixture = Fixture::new();
+        let first = fixture.root("one");
+        let second = fixture.root("two");
+        let id = ProviderEndpointId::new(1).unwrap();
+        set_endpoint_credentials(&first, id, "u", "p").unwrap();
+        fs::copy(
+            first.path().join("runtime").join(VAULT),
+            second.path().join("runtime").join(VAULT),
+        )
+        .unwrap();
+        assert!(load_credentials(&second, None).unwrap().credentials_locked);
+    }
+
+    #[test]
+    fn builds_only_enabled_pools_and_matches_secret_by_name() {
+        let fixture = Fixture::new();
+        let root = fixture.root("private");
+        let catalog = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        let mut ids = vec![];
+        for (name, role, count, mode) in [
+            ("one", "primary", 2, "implicit_tls"),
+            ("two", "fill", 1, "starttls"),
+            ("three", "fill", 0, "starttls"),
+            ("four", "disabled", 1, "implicit_tls"),
+        ] {
+            ids.push(
+                catalog
+                    .upsert_provider_endpoint(
+                        None,
+                        &ProviderEndpointInput {
+                            name: name.into(),
+                            role: role.into(),
+                            max_connections: count,
+                            tls_mode: mode.into(),
+                            host: "localhost".into(),
+                            port: 563,
+                        },
+                    )
+                    .unwrap()
+                    .endpoint_id,
+            );
+        }
+        let secret = fixture.0.join("external.json");
+        fs::write(
+            &secret,
+            br#"{"version":1,"entries":{},"name_entries":{"two":{"username":"u","password":"p"}}}"#,
+        )
+        .unwrap();
+        let built = build_provider_pools(&catalog, &root, None, Some(&secret)).unwrap();
+        assert_eq!(built.pools.len(), 2);
+        assert_eq!(built.endpoints_with_credentials, HashSet::from([ids[1]]));
+        assert!(!built.credentials_locked);
+        // Startup must still construct active pools if a previous vault cannot be read.
+        root.runtime
+            .leaf(VAULT, OpenMode::New)
+            .unwrap()
+            .unwrap()
+            .write_all(b"damaged")
+            .unwrap();
+        let locked = build_provider_pools(&catalog, &root, None, Some(&secret)).unwrap();
+        assert!(locked.credentials_locked);
+        assert_eq!(locked.pools.len(), 2);
+        assert!(locked.endpoints_with_credentials.is_empty());
+        let media = crate::media::MediaCoordinator::new(Arc::new(catalog), 1, 1);
+        media.attach_storage_and_pools(Arc::new(root), vec![]);
+        media.replace_pools(built.pools);
+        assert!(media.has_storage_and_pools());
+        media.replace_pools(vec![]);
+        assert!(!media.has_pools() && media.storage_root().is_some());
+    }
+}

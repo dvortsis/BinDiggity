@@ -117,15 +117,16 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
 }
 
 /// Howard Hinnant's civil-from-days inverse (`1970-01-01` -> `0`).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let year = i128::from(year);
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let m = month as i64;
-    let d = day as i64;
+    let m = i128::from(month);
+    let d = i128::from(day);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    (era * 146_097 + doe - 719_468).try_into().ok()
 }
 
 /// Parses an RFC 5322 / Usenet `Date:` header (e.g. `Sun, 13 Dec 2026 12:00:00 +0000`) into Unix UTC seconds.
@@ -221,7 +222,7 @@ pub fn parse_rfc5322_date_utc(input: &str) -> Option<i64> {
         }
     };
 
-    let days = days_from_civil(year, month, day);
+    let days = days_from_civil(year, month, day)?;
     let local_secs = days
         .checked_mul(86_400)?
         .checked_add(hour * 3600 + minute * 60 + second)?;

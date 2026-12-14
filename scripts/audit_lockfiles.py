@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
+import subprocess
 import sys
 import tomllib
 from urllib.parse import unquote
@@ -27,6 +29,100 @@ BANNED_NPM_SUBSTRINGS = (
     "langchain",
     "@huggingface/transformers",
 )
+
+
+def license_allowed(expression: str, allowed: set[str], *, cargo: bool = False) -> bool:
+    """Evaluate SPDX with WITH, AND, OR precedence and a per-license copyleft veto."""
+    if not isinstance(expression, str) or not expression.strip():
+        return False
+    if expression == "Public Domain":
+        return expression in allowed
+    if cargo:
+        expression = expression.replace("/", " OR ")  # Legacy Cargo dual-license syntax
+    tokens = iter(re.findall(r"[^\s()]+|[()]", expression))
+    current = next(tokens, None)
+
+    def consume():
+        nonlocal current
+        previous = current
+        current = next(tokens, None)
+        return previous
+
+    def identifier():
+        if current in (None, "(", ")", "AND", "OR", "WITH") or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9.+-]*", current
+        ):
+            raise ValueError("expected license identifier")
+        return consume()
+
+    def clause():
+        if current == "(":
+            consume()
+            result = alternatives()
+            if consume() != ")":
+                raise ValueError("expected closing parenthesis")
+            return result
+        name = identifier()
+        copyleft = re.search(r"(?:AGPL|LGPL|GPL)(?:[-+.\d]|\b)", name, re.IGNORECASE)
+        if current == "WITH":
+            consume()
+            name = f"{name} WITH {identifier()}"
+        return copyleft is None and name in allowed
+
+    def conjunction():
+        result = clause()
+        while current == "AND":
+            consume()
+            result = clause() and result
+        return result
+
+    def alternatives():
+        result = conjunction()
+        while current == "OR":
+            consume()
+            result = conjunction() or result
+        return result
+
+    try:
+        result = alternatives()
+        return current is None and result
+    except (ValueError, RecursionError):
+        return False
+
+
+def cargo_license_errors(packages, allowed):
+    try:
+        run = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", "Cargo.toml"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True,
+        )
+        metadata = json.loads(run.stdout)
+    except subprocess.CalledProcessError as error:
+        return [f"cargo metadata failed: {error.stderr.strip()}"]
+    except (OSError, ValueError) as error:
+        return [f"cannot read cargo metadata: {error}"]
+    workspace = set(metadata["workspace_members"])
+    resolved = {node["id"] for node in metadata["resolve"]["nodes"]}
+    by_id = {p["id"]: p for p in metadata["packages"]}
+    if not workspace or not workspace <= resolved or not resolved - workspace or resolved != by_id.keys():
+        return ["incomplete Cargo workspace or resolved dependency metadata"]
+    if {(p["name"], p["version"]) for p in by_id.values()} != {
+        (p["name"], p["version"]) for p in packages
+    }:
+        return ["Cargo metadata does not cover every locked package"]
+    errors = []
+    for pkg in by_id.values():
+        license_id = pkg["license"]
+        exceptions = set()
+        if pkg["id"] in workspace:
+            if license_id is None:
+                continue
+            exceptions.update(("UNLICENSED", "Public Domain"))
+        if pkg["name"] in {"libsqlite3-sys", "sqlite-wasm-rs"}:
+            exceptions.update(("Public Domain", "UNLICENSED"))
+        if not license_allowed(license_id, allowed | exceptions, cargo=True):
+            errors.append(f"{pkg['name']} {pkg['version']}: unapproved Cargo license {license_id!r}")
+    return errors
 
 
 def main() -> int:
@@ -61,7 +157,12 @@ def main() -> int:
         if "source" in pkg and pkg["source"] != "registry+https://github.com/rust-lang/crates.io-index":
             print(f"ERROR: Unexpected Cargo source for {pkg['name']}", file=sys.stderr)
             return 1
+        if "source" in pkg and not re.fullmatch(r"[0-9a-f]{64}", pkg.get("checksum", "")):
+            print(f"ERROR: Missing or invalid crates.io checksum for {pkg['name']}", file=sys.stderr)
+            return 1
 
+    allowed = set(policy["licenses"]["allow"])
+    errors = []
     for path, entry in npm_data["packages"].items():
         # Aliases can hide the original name in a tarball URL or a git dependency spec.
         specs = [entry.get(field, "") for field in ("name", "resolved", "version")]
@@ -71,6 +172,20 @@ def main() -> int:
         if any(banned in unquote(spec).lower() for spec in specs for banned in BANNED_NPM_SUBSTRINGS):
             print(f"ERROR: Banned npm dependency name or source in {path or 'root package'}", file=sys.stderr)
             return 1
+        license_id = entry.get("license")
+        if not path and license_id in (None, "UNLICENSED", "Public Domain"):
+            continue
+        npm_allowed = allowed | {"MIT-0"}
+        if entry.get("dev") is True:
+            npm_allowed.add("CC-BY-4.0")
+        if not license_allowed(license_id, npm_allowed):
+            errors.append(f"{path}: unapproved npm license {license_id!r}")
+
+    errors.extend(cargo_license_errors(data["package"], allowed))
+    if errors:
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
 
     print(f"Lockfile audit passed: {len(pkgs)} Cargo packages, {len(npm_pkgs)} npm entries; 0 banned AI/copyleft deps.")
     return 0

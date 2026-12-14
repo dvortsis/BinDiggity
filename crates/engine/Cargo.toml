@@ -15,6 +15,7 @@ quick-xml.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+webpki-roots.workspace = true
 schmooze-contracts = { path = "../contracts" }
 serde.workspace = true
 serde_json.workspace = true
@@ -23,12 +24,15 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rcgen.workspace = true
 schmooze-nntp-sim = { path = "../../tests/nntp-sim" }
 schmooze-oracle = { path = "../../tests/oracle" }
 uuid.workspace = true

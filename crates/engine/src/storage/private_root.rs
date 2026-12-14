@@ -27,7 +27,8 @@ pub struct PrivateRootManager {
     pub(super) intents: std::sync::Mutex<()>,
     pub(super) directory: Arc<Directory>,
     _lock: File,
-    _runtime: Arc<Directory>,
+    pub(super) runtime: Arc<Directory>,
+    pub(super) credentials: std::sync::Mutex<()>,
 }
 
 impl PrivateRootManager {
@@ -120,7 +121,8 @@ impl PrivateRootManager {
             uuid,
             directory,
             _lock: lock,
-            _runtime: runtime,
+            runtime,
+            credentials: Default::default(),
             intents: Default::default(),
         })
     }
@@ -158,7 +160,7 @@ pub(super) fn verify_private(file: &File) -> Result<(), ContractError> {
     }
 }
 
-fn verify_private_file(file: &File) -> Result<(), ContractError> {
+pub(super) fn verify_private_file(file: &File) -> Result<(), ContractError> {
     #[cfg(windows)]
     {
         super::windows_acl::verify(file)

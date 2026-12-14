@@ -154,6 +154,24 @@ impl Directory {
         }
     }
 
+    pub fn replace(&self, temporary: &str, destination: &str) -> Result<(), ContractError> {
+        validate_leaf(temporary)?;
+        validate_leaf(destination)?;
+        #[cfg(windows)]
+        std::fs::rename(self.path.join(temporary), self.path.join(destination)).map_err(persist)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let from = std::ffi::CString::new(temporary).map_err(unsafe_path)?;
+            let to = std::ffi::CString::new(destination).map_err(unsafe_path)?;
+            let fd = self.file.as_raw_fd();
+            if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+                return Err(persist(io::Error::last_os_error()));
+            }
+        }
+        self.sync()
+    }
+
     pub fn remove(&self, name: &str) -> Result<(), ContractError> {
         validate_leaf(name)?;
         #[cfg(windows)]

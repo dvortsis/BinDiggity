@@ -18,4 +18,7 @@ pub use ingest::*;
 pub use interface::*;
 use read::content_type_name;
 pub use read::{FilePageWithHierarchy, HierarchyBucket};
-pub use repository::{CheckpointMetrics, CrawlCandidate, LocalCopyRow, SqliteCatalog};
+pub use repository::{
+    CheckpointMetrics, CrawlCandidate, LocalCopyRow, NewsgroupRow, ProviderDeleteOutcome,
+    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
+};

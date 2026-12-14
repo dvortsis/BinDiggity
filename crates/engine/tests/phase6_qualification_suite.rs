@@ -9,6 +9,7 @@ use schmooze_engine::{
     jobs::{
         JobStore,
         coordinator::{CircuitState, EndpointCircuitBreaker},
+        parse_binary_subject, parse_rfc5322_date,
     },
     nntp::{Endpoint, Pool},
     nzb::parse_nzb,
@@ -67,12 +68,23 @@ proptest! {
             (b"Content-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj",|raw|{let _=decode_mime(raw);}),
             (br#"<nzb><file subject="a"><groups><group>alt.test</group></groups><segments><segment number="1">a@x</segment></segments></file></nzb>"#,|raw|{let _=parse_nzb(raw);}),
             (b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",|raw|{let _=inspect_archive_bytes(raw);}),
+            (br#"post "sample.jpg" yEnc (1/2)"#, |raw| { let _ = parse_binary_subject(&String::from_utf8_lossy(raw)); }),
+            (b"Sun, 13 Dec 2026 12:00:00 +0000", |raw| { let _ = parse_rfc5322_date(&String::from_utf8_lossy(raw)); }),
+            (b"1 Jan -9223372036854775808 00:00 GMT", |raw| { let _ = parse_rfc5322_date(&String::from_utf8_lossy(raw)); }),
+            (br#"{"semantic_version":1,"content_type":"photos","projection":"files","scope":{"scope":"followed_groups"},"hierarchy_keys":[],"sort_keys":[],"include_singletons_in_sets":true,"hide_known_incomplete":false,"evaluated_at_utc_secs":1700020000,"timezone_offset_secs":0,"page_size":25}"#, |raw| {
+                if let Ok(ast) = serde_json::from_slice::<QueryAst>(raw) {
+                    let _ = compile_with_inputs(&ast, &QueryInputs::default());
+                }
+            }),
         ];
         for &(seed,parse) in parsers {
             let at=usize::from(cut)%(seed.len()+1);
+            let start = Instant::now();
+            parse(seed);
             parse(&noise);
             parse(&seed[..at]);
             parse(&[&seed[..at],noise.as_slice(),&seed[at..]].concat());
+            prop_assert!(start.elapsed() < Duration::from_millis(250), "parser exceeded 250 ms for seed {:?}", seed);
         }
     }
 }
