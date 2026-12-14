@@ -249,6 +249,11 @@ impl MediaCoordinator {
             let bytes = match local {
                 Some(bytes) => bytes,
                 None => {
+                    if crate::jobs::coordinator::Coordinator(&self.catalog).is_offline()? {
+                        return Err(ContractError::Persistence(
+                            "offline mode enabled; network retrieval disabled".into(),
+                        ));
+                    }
                     if pools.is_empty() {
                         return Err(ContractError::Persistence(
                             "no NNTP provider pools configured".into(),

@@ -8,18 +8,20 @@ use crate::worker::{DownloadRequest, JobRunner};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use schmooze_contracts::{
     ContentType, ContractError, FileId, HealthResponse, JobId, ManifestId, MemberExpr, Projection,
     QueryAst, QueryPublicationMeta, SetId,
 };
 use schmooze_engine::catalog::{CatalogFileRow, CatalogReadRepository, SqliteCatalog};
+use schmooze_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use schmooze_engine::jobs::{JobKind, JobStore};
 use schmooze_engine::media::{MediaCoordinator, ThumbnailDecoder};
 use schmooze_engine::nntp::Pool;
 use schmooze_engine::query::{QueryInputs, compile_with_inputs};
 use schmooze_engine::storage::PrivateRootManager;
+use schmooze_engine::{archives, nzb, policies::PolicyEngine, storage::lifecycle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -114,7 +116,53 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/jobs/{id}/pause", post(job_pause_handler))
         .route("/api/v1/jobs/{id}/resume", post(job_resume_handler))
         .route("/api/v1/jobs/{id}/cancel", post(job_cancel_handler))
+        .merge(phase_five_router(state.clone()))
         .with_state(state)
+}
+
+fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/policies", get(policies).post(create_policy))
+        .route("/api/v1/policies/{id}/toggle", post(toggle_policy))
+        .route("/api/v1/policies/{id}/exceptions", post(policy_exception))
+        .route("/api/v1/downloads/{id}", delete(delete_copy))
+        .route("/api/v1/files/{id}/metadata", delete(purge_metadata))
+        .route("/api/v1/nzb/preview", post(preview_nzb))
+        .route("/api/v1/nzb/import", post(import_nzb))
+        .route("/api/v1/nzb/export", post(export_nzb))
+        .route("/api/v1/jobs/{id}/supplemental-nzb", post(supplement_nzb))
+        .route("/api/v1/archives/{id}/entries", get(archive_entries))
+        .route("/api/v1/archives/{id}/inspect", post(inspect_archive))
+        .route(
+            "/api/v1/saved-searches",
+            get(saved_searches).post(save_search),
+        )
+        .route("/api/v1/saved-searches/{id}", delete(delete_search))
+        .route("/api/v1/bookmarks", get(bookmarks).post(save_bookmark))
+        .route("/api/v1/bookmarks/{id}", delete(delete_bookmark))
+        .route("/api/v1/virtual-scopes", get(scopes).post(save_scope))
+        .route(
+            "/api/v1/virtual-scopes/{id}/mark-reviewed",
+            post(review_scope),
+        )
+        .route("/api/v1/storage/diagnostics", get(diagnostics))
+        .route("/api/v1/storage/prune/plan", post(plan_prune))
+        .route("/api/v1/storage/prune/execute", post(execute_prune))
+        .route("/api/v1/storage/maintenance", post(maintenance))
+        .route("/api/v1/backups", get(backups).post(create_backup))
+        .route("/api/v1/backups/restore-tier-a", post(restore_backup))
+        .route(
+            "/api/v1/settings/profile",
+            get(profile).post(update_profile),
+        )
+        .route("/api/v1/automation/switches", get(switches))
+        .route("/api/v1/automation/switches/{key}", post(update_switch))
+        .route("/api/v1/providers/stats", get(provider_stats))
+        .route("/api/v1/decision-evidence", get(decision_evidence))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state,
+            authenticate_request,
+        ))
 }
 
 fn auth_error_response(err: AuthError) -> Response {
@@ -418,7 +466,12 @@ async fn query_handler(
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
+    let denials = match PolicyEngine(&state.catalog).resolve_predicate_denied_files() {
+        Ok(ids) => ids,
+        Err(err) => return contract_err_response(err),
+    };
     let inputs = QueryInputs {
+        resolved_predicate_denials: Some(denials),
         search_phrase: search_phrase.as_deref(),
         branch: branch.as_ref(),
         unbounded: true,
@@ -557,6 +610,13 @@ async fn media_handler(
             "invalid file id",
         );
     };
+    if !matches!(
+        state.media.get(file_id),
+        Some(crate::range::MediaEntry::Unavailable)
+    ) && let Err(err) = require_retrieval(&state, file_id)
+    {
+        return media_error(err, false);
+    }
     if state.media.get(file_id).is_some() {
         return serve_media(
             state.auth.clone(),
@@ -571,6 +631,7 @@ async fn media_handler(
     }
     // The coordinator checks persisted blocks before and after retrieval, including cache hits.
     match state.media_coordinator.get_or_retrieve(file_id).await {
+        Ok(_) if require_retrieval(&state, file_id).is_err() => blocked_file_response(),
         Ok(bytes) => serve_bytes_with_range(
             state.auth.clone(),
             session.token,
@@ -636,11 +697,17 @@ async fn media_thumbnail_handler(
     if state.auth.is_file_blocked(id) {
         return blocked_file_response();
     }
+    if state.media_coordinator.has_storage_and_pools()
+        && let Err(err) = require_retrieval(&state, id)
+    {
+        return media_error(err, false);
+    }
     match state
         .media_coordinator
         .get_or_create_thumbnail(id, edge)
         .await
     {
+        Ok(_) if require_retrieval(&state, id).is_err() => blocked_file_response(),
         Ok(bytes) => (
             [
                 (header::CONTENT_TYPE, "image/png"),
@@ -720,7 +787,13 @@ async fn downloads_enqueue_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
-    if !state.media_coordinator.has_storage_and_pools() {
+    let offline = match Coordinator(&state.catalog).is_offline() {
+        Ok(offline) => offline,
+        Err(err) => return contract_err_response(err),
+    };
+    if state.media_coordinator.storage_root().is_none()
+        || (!offline && !state.media_coordinator.has_pools())
+    {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "downloads_unavailable",
@@ -750,20 +823,22 @@ async fn downloads_enqueue_handler(
             Err(e) => return contract_err_response(e),
         },
     };
-    let blocked = match state.catalog.list_blocked_file_ids() {
-        Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
-        Err(e) => return contract_err_response(e),
-    };
     let mut payloads = Vec::new();
     for mut req in requests {
-        if blocked.contains(&req.file_id) || state.auth.is_file_blocked(req.file_id) {
-            return blocked_file_response();
+        if let Err(err) = require_retrieval(&state, req.file_id) {
+            return contract_err_response(err);
         }
         req.dest_rel_path = match req.destination(&state.catalog) {
             Ok(path) => Some(path),
             Err(e) => return contract_err_response(e),
         };
         payloads.push(req);
+    }
+    if offline {
+        return match publish_offline_downloads(&state, payloads).await {
+            Ok(response) => response,
+            Err(err) => err.into_response(),
+        };
     }
     let store = JobStore(&state.catalog);
     let mut jobs = Vec::new();
@@ -965,6 +1040,7 @@ fn contract_err_response(err: ContractError) -> Response {
     let (status, code) = match &err {
         ContractError::InvalidQuery(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
         ContractError::StaleRevision => (StatusCode::CONFLICT, "stale_revision"),
+        ContractError::ExternalFileConflict(_) => (StatusCode::CONFLICT, "conflict"),
         ContractError::Unauthorized(_) => (StatusCode::FORBIDDEN, "forbidden"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
@@ -1396,4 +1472,763 @@ async fn job_cancel_handler(
     headers: HeaderMap,
 ) -> Response {
     job_transition(state, job_id, headers, "cancel").await
+}
+
+async fn authenticate_request(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !request.headers().contains_key(header::ORIGIN)
+        && !matches!(*request.method(), Method::GET | Method::HEAD)
+        && let Err(err) = state.auth.authenticate(&Method::GET, request.headers())
+    {
+        return auth_error_response(err);
+    }
+    if let Err(err) = state.auth.authenticate(request.method(), request.headers()) {
+        return auth_error_response(err);
+    }
+    next.run(request).await
+}
+
+enum ApiError {
+    Contract(ContractError),
+    Unavailable(&'static str),
+    Missing(&'static str),
+}
+
+impl From<ContractError> for ApiError {
+    fn from(err: ContractError) -> Self {
+        Self::Contract(err)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Contract(err) => contract_err_response(err),
+            Self::Unavailable(message) => {
+                json_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message)
+            }
+            Self::Missing(message) => json_error(StatusCode::NOT_FOUND, "not_found", message),
+        }
+    }
+}
+
+type ApiResult = Result<Response, ApiError>;
+
+fn invalid(message: impl Into<String>) -> ContractError {
+    ContractError::InvalidQuery(message.into())
+}
+
+fn decimal_id(text: &str) -> Result<i64, ContractError> {
+    text.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && text.bytes().all(|c| c.is_ascii_digit()))
+        .ok_or_else(|| invalid("expected a positive decimal ID"))
+}
+
+fn file_id(text: &str) -> Result<FileId, ContractError> {
+    FileId::new(decimal_id(text)?).ok_or_else(|| invalid("invalid file ID"))
+}
+
+fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError> {
+    state
+        .media_coordinator
+        .storage_root()
+        .ok_or(ApiError::Unavailable("private storage is not attached"))
+}
+
+fn sync_policy(state: &AppState) -> Result<(), ContractError> {
+    let ids = state.catalog.list_blocked_file_ids()?;
+    for &id in &ids {
+        if !state.auth.is_file_blocked(id) {
+            state.auth.block_file(id);
+        }
+        state.media.evict(id);
+        state.media_coordinator.purge_file(id);
+    }
+    state.auth.seed_blocked_files(ids);
+    Ok(())
+}
+
+async fn policies(State(s): State<Arc<AppState>>) -> ApiResult {
+    let engine = PolicyEngine(&s.catalog);
+    Ok(json_ok(
+        json!({"rules":engine.list_rules()?, "exceptions":engine.list_exceptions()?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RuleRequest {
+    axis: String,
+    target_kind: String,
+    target_id: Option<String>,
+    predicate_json: Option<String>,
+    enabled: Option<bool>,
+}
+
+fn rule_response(s: &AppState, id: i64, meta: QueryPublicationMeta) -> ApiResult {
+    sync_policy(s)?;
+    let rule = PolicyEngine(&s.catalog)
+        .list_rules()?
+        .into_iter()
+        .find(|r| r.rule_id == id)
+        .ok_or(ApiError::Missing("unknown rule"))?;
+    Ok(json_ok(json!({"rule":rule, "meta":meta})))
+}
+
+async fn create_policy(State(s): State<Arc<AppState>>, Json(req): Json<RuleRequest>) -> ApiResult {
+    let engine = PolicyEngine(&s.catalog);
+    let (id, mut meta) = engine.create_rule(
+        &req.axis,
+        &req.target_kind,
+        req.target_id.as_deref().map(decimal_id).transpose()?,
+        req.predicate_json.as_deref(),
+    )?;
+    if req.enabled == Some(false) {
+        meta = engine.toggle_rule(id, false)?.1;
+    }
+    rule_response(&s, id, meta)
+}
+
+#[derive(Deserialize)]
+struct SwitchRequest {
+    enabled: bool,
+    reason: Option<String>,
+}
+
+async fn toggle_policy(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SwitchRequest>,
+) -> ApiResult {
+    let id = decimal_id(&id)?;
+    let (_, meta) = PolicyEngine(&s.catalog).toggle_rule(id, req.enabled)?;
+    rule_response(&s, id, meta)
+}
+
+#[derive(Deserialize)]
+struct Target {
+    target_kind: String,
+    target_id: String,
+}
+
+async fn policy_exception(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<Target>,
+) -> ApiResult {
+    let engine = PolicyEngine(&s.catalog);
+    let (id, meta) = engine.add_exception(
+        decimal_id(&id)?,
+        &req.target_kind,
+        decimal_id(&req.target_id)?,
+    )?;
+    sync_policy(&s)?;
+    let exception = engine
+        .list_exceptions()?
+        .into_iter()
+        .find(|e| e.exception_id == id)
+        .ok_or(ApiError::Missing("unknown exception"))?;
+    Ok(json_ok(json!({"exception":exception, "meta":meta})))
+}
+
+async fn delete_copy(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let outcome =
+        PolicyEngine(&s.catalog).delete_local_copy(root(&s)?.as_ref(), decimal_id(&id)?)?;
+    s.media_coordinator.purge_file(outcome.file_id);
+    Ok(json_ok(
+        json!({"local_copy_id":outcome.local_copy_id.to_string(),"deleted":true}),
+    ))
+}
+
+async fn purge_metadata(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let id = file_id(&id)?;
+    let outcome = PolicyEngine(&s.catalog).purge_file_metadata(id)?;
+    s.media.evict(id);
+    s.media_coordinator.purge_file(id);
+    Ok(json_ok(json!({"file_id":id,"meta":outcome.meta})))
+}
+
+#[derive(Deserialize)]
+struct NzbRequest {
+    xml: String,
+}
+
+async fn preview_nzb(State(s): State<Arc<AppState>>, Json(req): Json<NzbRequest>) -> ApiResult {
+    Ok(json_ok(json!(nzb::parse_nzb_preview(
+        &s.catalog,
+        req.xml.as_bytes()
+    )?)))
+}
+
+#[derive(Deserialize)]
+struct ImportRequest {
+    xml: String,
+    group_name: Option<String>,
+}
+
+async fn import_nzb(State(s): State<Arc<AppState>>, Json(req): Json<ImportRequest>) -> ApiResult {
+    if let Some(group) = req
+        .group_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+    {
+        let files = nzb::parse_nzb(req.xml.as_bytes())?;
+        if files
+            .iter()
+            .any(|file| !file.groups.iter().any(|g| g.eq_ignore_ascii_case(group)))
+        {
+            return Err(invalid("target group differs from the groups declared in the NZB").into());
+        }
+    }
+    let out = nzb::import_nzb_into_catalog(&s.catalog, req.xml.as_bytes())?;
+    Ok(json_ok(
+        json!({"imported_files":out.imported_files,"imported_articles":out.imported_segments,"meta":out.meta}),
+    ))
+}
+
+fn require_retrieval(s: &AppState, id: FileId) -> Result<(), ContractError> {
+    if !PolicyEngine(&s.catalog)
+        .evaluate_file_permissions(id)?
+        .retrievable
+        || s.auth.is_file_blocked(id)
+    {
+        return Err(ContractError::Unauthorized(
+            "retrieval denied by policy".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ExportRequest {
+    file_ids: std::collections::BTreeSet<FileId>,
+}
+
+async fn export_nzb(State(s): State<Arc<AppState>>, Json(req): Json<ExportRequest>) -> ApiResult {
+    for id in &req.file_ids {
+        require_retrieval(&s, *id)?;
+    }
+    let ids: Vec<_> = req.file_ids.into_iter().collect();
+    let xml = nzb::export_nzb(&s.catalog, &ids)?;
+    Ok(json_ok(json!({"xml":xml,"file_count":ids.len()})))
+}
+
+async fn supplement_nzb(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<NzbRequest>,
+) -> ApiResult {
+    let id = JobId::new(decimal_id(&id)?).ok_or_else(|| invalid("invalid job ID"))?;
+    let job = JobStore(&s.catalog)
+        .get(id)?
+        .ok_or(ApiError::Missing("unknown job"))?;
+    if job.kind != JobKind::FileDownload {
+        return Err(invalid("supplemental NZB requires a download job").into());
+    }
+    let download: DownloadRequest =
+        serde_json::from_str(&job.payload_json).map_err(|e| invalid(e.to_string()))?;
+    require_retrieval(&s, download.file_id)?;
+    let segments: std::collections::HashSet<_> = s
+        .catalog
+        .get_file_segments(download.file_id)?
+        .into_iter()
+        .map(|s| s.message_id.trim_matches(['<', '>']).to_owned())
+        .collect();
+    for file in nzb::parse_nzb(req.xml.as_bytes())? {
+        if !file
+            .segments
+            .iter()
+            .any(|part| segments.contains(&part.message_id))
+        {
+            return Err(
+                invalid("supplemental file does not reference a segment of this job").into(),
+            );
+        }
+    }
+    let out = nzb::reconcile_supplemental_nzb(&s.catalog, req.xml.as_bytes())?;
+    Ok(json_ok(
+        json!({"job_id":id,"added_segments":out.added_segments}),
+    ))
+}
+
+async fn archive_entries(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let id = file_id(&id)?;
+    require_retrieval(&s, id)?;
+    Ok(json_ok(
+        json!({"file_id":id,"entries":archives::list_archive_entries(&s.catalog,id)?}),
+    ))
+}
+
+async fn inspect_archive(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    const MAX_HEADER: usize = 2 * 1024 * 1024;
+    let id = file_id(&id)?;
+    require_retrieval(&s, id)?;
+    let local = if let Some(root) = s.media_coordinator.storage_root() {
+        read_archive_header(&s.catalog, &root, id, MAX_HEADER)?
+    } else {
+        None
+    };
+    let bytes = if let Some(bytes) = local {
+        Arc::new(bytes)
+    } else {
+        match s.media.get(id) {
+            Some(crate::range::MediaEntry::Available { data, .. }) => data,
+            _ => match s.media_coordinator.get_or_retrieve(id).await {
+                Ok(bytes) => bytes,
+                Err(err) => return Ok(media_error(err, false)),
+            },
+        }
+    };
+    let inspection = archives::inspect_archive_bytes(&bytes[..bytes.len().min(MAX_HEADER)])?;
+    require_retrieval(&s, id)?;
+    let entries = archives::record_archive_entries(&s.catalog, id, &inspection)?;
+    Ok(json_ok(json!({"file_id":id,"entries":entries})))
+}
+
+async fn saved_searches(State(s): State<Arc<AppState>>) -> ApiResult {
+    Ok(json_ok(
+        json!({"searches":s.catalog.list_saved_searches()?}),
+    ))
+}
+
+async fn scopes(State(s): State<Arc<AppState>>) -> ApiResult {
+    Ok(json_ok(json!({"scopes":s.catalog.list_virtual_scopes()?})))
+}
+
+async fn provider_stats(State(s): State<Arc<AppState>>) -> ApiResult {
+    Ok(json_ok(
+        json!({"providers":s.catalog.provider_contribution_stats()?}),
+    ))
+}
+
+async fn delete_search(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    Ok(json_ok(
+        json!({"deleted":s.catalog.delete_saved_search(decimal_id(&id)?)?}),
+    ))
+}
+
+async fn delete_bookmark(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    Ok(json_ok(
+        json!({"deleted":s.catalog.delete_bookmark(decimal_id(&id)?)?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct SearchRequest {
+    name: String,
+    query_ast: QueryAst,
+    presentation: String,
+}
+
+#[derive(Deserialize)]
+struct ScopeRequest {
+    name: String,
+    query_ast: QueryAst,
+}
+
+fn ast_json(ast: &QueryAst) -> Result<String, ContractError> {
+    schmooze_engine::query::compile_query(ast)?;
+    serde_json::to_string(ast).map_err(|err| invalid(err.to_string()))
+}
+
+async fn save_search(State(s): State<Arc<AppState>>, Json(req): Json<SearchRequest>) -> ApiResult {
+    let search = s.catalog.upsert_saved_search(
+        None,
+        &req.name,
+        &ast_json(&req.query_ast)?,
+        &req.presentation,
+    )?;
+    Ok(json_with_status(
+        StatusCode::CREATED,
+        json!({"search":search}),
+    ))
+}
+
+async fn save_scope(State(s): State<Arc<AppState>>, Json(req): Json<ScopeRequest>) -> ApiResult {
+    let scope = s
+        .catalog
+        .upsert_virtual_scope(None, &req.name, &ast_json(&req.query_ast)?)?;
+    Ok(json_with_status(
+        StatusCode::CREATED,
+        json!({"scope":scope}),
+    ))
+}
+
+async fn review_scope(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    Ok(json_ok(
+        json!({"scope":s.catalog.mark_virtual_scope_reviewed(decimal_id(&id)?)?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct BookmarkRequest {
+    #[serde(flatten)]
+    target: Target,
+    label: String,
+    note: Option<String>,
+}
+
+fn bookmark_json(row: schmooze_engine::catalog::maintenance::BookmarkRow) -> Value {
+    let mut dto = json!(row);
+    dto["target_id"] = json!(row.target_id.to_string());
+    dto
+}
+
+async fn bookmarks(State(s): State<Arc<AppState>>) -> ApiResult {
+    let rows = s
+        .catalog
+        .list_bookmarks()?
+        .into_iter()
+        .map(bookmark_json)
+        .collect::<Vec<_>>();
+    Ok(json_ok(json!({"bookmarks":rows})))
+}
+
+async fn save_bookmark(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<BookmarkRequest>,
+) -> ApiResult {
+    let row = s.catalog.upsert_bookmark(
+        &req.target.target_kind,
+        decimal_id(&req.target.target_id)?,
+        &req.label,
+        req.note.as_deref(),
+    )?;
+    Ok(json_with_status(
+        StatusCode::CREATED,
+        json!({"bookmark":bookmark_json(row)}),
+    ))
+}
+
+async fn diagnostics(State(s): State<Arc<AppState>>) -> ApiResult {
+    let stats = s.media_coordinator.cache_stats();
+    Ok(json_ok(json!(lifecycle::collect_storage_diagnostics(
+        root(&s)?.as_ref(),
+        &s.catalog,
+        stats.payload_bytes + stats.thumbnail_bytes
+    )?)))
+}
+
+#[derive(Deserialize)]
+struct PruneRequest {
+    older_than_utc: Option<i64>,
+    group_id: Option<schmooze_contracts::GroupId>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+async fn plan_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequest>) -> ApiResult {
+    Ok(json_ok(json!(
+        s.catalog.plan_prune(req.older_than_utc, req.group_id)?
+    )))
+}
+
+async fn execute_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequest>) -> ApiResult {
+    if !req.confirmed {
+        return Err(invalid("prune requires confirmation").into());
+    }
+    let out = s.catalog.execute_prune(req.older_than_utc, req.group_id)?;
+    s.media_coordinator.purge_all();
+    Ok(json_ok(json!(out)))
+}
+
+async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
+    let root = root(&s)?;
+    let catalog = &s.catalog;
+    let handle = schmooze_engine::catalog::open_contained_catalog(&root.path().join("catalog"))?;
+    let disk_bytes = || -> Result<u64, ContractError> {
+        let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
+        Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
+    };
+    let before = disk_bytes()?;
+    catalog.run_maintenance()?;
+    let check: String = handle
+        .conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| ContractError::Persistence(e.to_string()))?;
+    if check != "ok" {
+        return Err(ContractError::Persistence(check).into());
+    }
+    Ok(json_ok(
+        json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
+    ))
+}
+
+async fn backups(State(s): State<Arc<AppState>>) -> ApiResult {
+    Ok(json_ok(
+        json!({"receipts":lifecycle::list_backup_receipts(&s.catalog)?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct BackupRequest {
+    tier: String,
+}
+
+async fn create_backup(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<BackupRequest>,
+) -> ApiResult {
+    let root = root(&s)?;
+    let (receipt, _) = match req.tier.as_str() {
+        "tier_a" => lifecycle::create_tier_a_backup(&root, &s.catalog)?,
+        "tier_b" => lifecycle::create_tier_b_backup(&root, &s.catalog)?,
+        _ => return Err(invalid("unknown backup tier").into()),
+    };
+    Ok(json_ok(json!({"receipt":receipt})))
+}
+
+#[derive(Deserialize)]
+struct RestoreRequest {
+    bundle_json: String,
+}
+
+async fn restore_backup(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<RestoreRequest>,
+) -> ApiResult {
+    let _claims = s.jobs_runner.lock_claims();
+    let r = lifecycle::restore_tier_a_bundle(&s.catalog, &req.bundle_json)?;
+    if Coordinator(&s.catalog).is_offline()? {
+        s.jobs_runner.requeue_network_jobs()?;
+    }
+    s.media_coordinator.purge_all();
+    sync_policy(&s)?;
+    s.jobs_runner.notify();
+    let count = r.restored_searches
+        + r.restored_bookmarks
+        + r.restored_scopes
+        + r.restored_rules
+        + r.restored_settings
+        + r.restored_switches;
+    Ok(json_ok(
+        json!({"restored_rows":count,"meta":s.catalog.current_publication_meta()?}),
+    ))
+}
+
+fn profile_dto(name: String, limits: EffectiveLimits) -> ApiResult {
+    let defaults = ResourceProfile::parse(&name)?.base_limits();
+    Ok(json_ok(
+        json!({"profile_name":name,"effective_limits":limits,"defaults":defaults,"custom_limits":(name=="custom").then_some(limits)}),
+    ))
+}
+
+async fn profile(State(s): State<Arc<AppState>>) -> ApiResult {
+    let (name, limits) = Coordinator(&s.catalog).get_profile()?;
+    profile_dto(name, limits)
+}
+
+#[derive(Deserialize)]
+struct ProfileRequest {
+    profile_name: String,
+    custom_limits: Option<EffectiveLimits>,
+}
+
+async fn update_profile(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<ProfileRequest>,
+) -> ApiResult {
+    let defaults = ResourceProfile::parse(&req.profile_name)
+        .map_err(|_| invalid("unknown resource profile"))?
+        .base_limits();
+    let l = req.custom_limits.as_ref();
+    if l.is_some_and(|limits| limits.max_concurrent_downloads != defaults.max_concurrent_downloads)
+    {
+        return Err(
+            invalid("the coordinator currently fixes concurrent downloads per profile").into(),
+        );
+    }
+    let (name, limits) = Coordinator(&s.catalog).set_profile(
+        &req.profile_name,
+        l.map(|l| l.max_connections_per_provider),
+        l.map(|l| l.prefetch_window),
+        l.map(|l| l.batch_size),
+    )?;
+    profile_dto(name, limits)
+}
+
+async fn switches(State(s): State<Arc<AppState>>) -> ApiResult {
+    Ok(json_ok(
+        json!({"switches":Coordinator(&s.catalog).get_switches()?}),
+    ))
+}
+
+async fn update_switch(
+    State(s): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Json(req): Json<SwitchRequest>,
+) -> ApiResult {
+    let coordinator = Coordinator(&s.catalog);
+    let _claims = s.jobs_runner.lock_claims();
+    let previous = coordinator.is_switch_enabled(&key)?;
+    let switches = coordinator.set_switch(&key, req.enabled, req.reason.as_deref())?;
+    let switch = switches
+        .into_iter()
+        .find(|r| r.switch_key == key)
+        .ok_or(ApiError::Missing("unknown switch"))?;
+    if key == "offline_mode" && switch.enabled {
+        s.jobs_runner.requeue_network_jobs()?;
+    }
+    if previous != switch.enabled {
+        s.events.publish("automation_updated", json!(switch));
+        s.jobs_runner.notify();
+    }
+    Ok(json_ok(json!({"switch":switch})))
+}
+
+#[derive(Deserialize)]
+struct EvidenceQuery {
+    limit: Option<usize>,
+}
+
+async fn decision_evidence(
+    State(s): State<Arc<AppState>>,
+    Query(req): Query<EvidenceQuery>,
+) -> ApiResult {
+    Ok(json_ok(
+        json!({"events":Coordinator(&s.catalog).list_decision_evidence(req.limit.unwrap_or(50))?}),
+    ))
+}
+
+async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadRequest>) -> ApiResult {
+    use schmooze_engine::storage::{DestinationRoot, FilesystemIntentManager};
+    let root = root(state)?;
+    for request in requests {
+        let id = request.file_id;
+        require_retrieval(state, id)?;
+        let bytes = match state.media.get(id) {
+            Some(crate::range::MediaEntry::Available { data, .. }) => data,
+            _ => match state.media_coordinator.get_or_retrieve(id).await {
+                Ok(bytes) => bytes,
+                Err(err) => return Ok(media_error(err, false)),
+            },
+        };
+        require_retrieval(state, id)?;
+        let destination = request.destination(&state.catalog)?;
+        let managed = format!("downloads/{destination}");
+        if state
+            .catalog
+            .get_local_copy_for_path(id, &managed)?
+            .is_some()
+            && let Some((parent, leaf)) = managed.rsplit_once('/')
+            && let Ok(file) = open_archive_copy(&root, parent, leaf)
+            && file
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        {
+            let mut hash = blake3::Hasher::new();
+            if hash.update_reader(file).is_ok() && hash.finalize() == blake3::hash(&bytes) {
+                continue;
+            }
+        }
+        crate::worker::ensure_parents(&root, &destination)?;
+        FilesystemIntentManager::new(&root, &state.catalog).publish(
+            id,
+            DestinationRoot::Downloads,
+            &destination,
+            bytes.as_slice(),
+        )?;
+    }
+    Ok(json_ok(json!({"jobs":[]})))
+}
+
+fn read_archive_header(
+    catalog: &SqliteCatalog,
+    root: &PrivateRootManager,
+    id: FileId,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, ContractError> {
+    use std::io::Read;
+    for row in catalog
+        .list_local_copies()?
+        .into_iter()
+        .filter(|r| r.file_id == id && r.state == "finalized")
+    {
+        let Some((parent, leaf)) = row.managed_rel_path.rsplit_once('/') else {
+            continue;
+        };
+        if !matches!(
+            parent.split('/').next(),
+            Some("downloads" | "cache" | "backups")
+        ) || !row
+            .managed_rel_path
+            .split('/')
+            .all(crate::worker::valid_filename)
+        {
+            return Err(ContractError::UnsafePathRedirection(
+                "invalid managed path".into(),
+            ));
+        }
+        let file = match open_archive_copy(root, parent, leaf) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(ContractError::UnsafePathRedirection(e.to_string())),
+        };
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == row.byte_size)
+        {
+            continue;
+        }
+        let mut header = Vec::new();
+        file.take(limit as u64)
+            .read_to_end(&mut header)
+            .map_err(|err| ContractError::Persistence(err.to_string()))?;
+        return Ok(Some(header));
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn open_archive_copy(
+    root: &PrivateRootManager,
+    parent: &str,
+    leaf: &str,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut path = root.path().to_owned();
+    let mut options = std::fs::OpenOptions::new();
+    // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ.
+    options
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x00200000 | 0x02000000);
+    let mut pinned = Vec::new();
+    for component in std::iter::once("").chain(parent.split('/')) {
+        path.push(component);
+        let dir = options.open(&path)?;
+        let meta = dir.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("unsafe archive parent directory"));
+        }
+        pinned.push(dir);
+    }
+    let file = options.open(path.join(leaf))?;
+    if file.metadata()?.file_attributes() & 0x400 != 0 {
+        return Err(std::io::Error::other("unsafe archive file"));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_archive_copy(
+    root: &PrivateRootManager,
+    parent: &str,
+    leaf: &str,
+) -> std::io::Result<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let dir = schmooze_engine::storage::validate_dir_no_reparse(
+        root.path(),
+        std::path::Path::new(parent),
+    )
+    .map_err(std::io::Error::other)?;
+    // Linux O_NOFOLLOW | O_NONBLOCK. The descriptor pins the validated parent.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400000 | 0o4000)
+        .open(std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(leaf))
 }
