@@ -442,3 +442,27 @@ select:focus-visible {
 .download-inspector {
   overflow-wrap: anywhere;
 }
+
+.auth-gate {
+  width: min(30rem, calc(100% - 2rem));
+  margin: 8vh auto;
+}
+
+.auth-gate form, .provider-fields, .provider-fields label {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.provider-fields {
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.providers-panel {
+  margin-bottom: 1rem;
+}
+
+.provider-table {
+  overflow-x: auto;
+}

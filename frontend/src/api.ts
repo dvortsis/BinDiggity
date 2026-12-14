@@ -1,5 +1,8 @@
 import type {
   ActionKind,
+  AuthStatusDto,
+  ProviderUpsertPayload,
+  GroupCreatePayload,
   ArchiveEntryDto,
   AutomationSwitchDto,
   BackupReceiptDto,
@@ -71,11 +74,11 @@ export class ApiClient {
     this.csrfToken = config.csrfToken ?? "";
   }
 
-  setCsrfToken(token: string): void {
-    this.csrfToken = token;
+  setCsrfToken(token: string | null): void {
+    this.csrfToken = token ?? "";
   }
 
-  private async request<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = {};
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -110,12 +113,30 @@ export class ApiClient {
     return (text ? JSON.parse(text) : {}) as T;
   }
 
-  bootstrapAuth(nonce: string): Promise<{ csrf_token: string; cookie_name: string }> {
-    return this.request("POST", "/api/v1/auth/bootstrap", { nonce });
+  getAuthStatus(): Promise<AuthStatusDto> {
+    return this.request("GET", "/api/v1/auth/status");
   }
 
-  login(password: string): Promise<{ csrf_token: string; cookie_name: string }> {
-    return this.request("POST", "/api/v1/auth/login", { password });
+  private async authenticate(path: string, body: { nonce: string } | { password: string }) {
+    const result = await this.request<{ csrf_token: string; cookie_name: string }>("POST", path, body);
+    this.setCsrfToken(result.csrf_token);
+    return result;
+  }
+
+  bootstrapAuth(nonce: string) {
+    return this.authenticate("/api/v1/auth/bootstrap", { nonce });
+  }
+
+  login(password: string) {
+    return this.authenticate("/api/v1/auth/login", { password });
+  }
+
+  async logout(): Promise<{ status: string }> {
+    try {
+      return await this.request("POST", "/api/v1/auth/logout");
+    } finally {
+      this.setCsrfToken(null);
+    }
   }
 
   queryCatalog(payload: {
@@ -227,6 +248,22 @@ export class ApiClient {
 
   listProviders(): Promise<{ providers: ProviderDto[] }> {
     return this.request("GET", "/api/v1/providers");
+  }
+
+  createProvider(payload: ProviderUpsertPayload): Promise<{ provider: ProviderDto; credentials_locked: boolean }> {
+    return this.request("POST", "/api/v1/providers", payload);
+  }
+
+  updateProvider(endpointId: DecimalId, payload: ProviderUpsertPayload): Promise<{ provider: ProviderDto; credentials_locked: boolean }> {
+    return this.request("PUT", `/api/v1/providers/${encodeURIComponent(endpointId)}`, payload);
+  }
+
+  deleteProvider(endpointId: DecimalId): Promise<{ status: "deleted" | "disabled_in_use" }> {
+    return this.request("DELETE", `/api/v1/providers/${encodeURIComponent(endpointId)}`);
+  }
+
+  createGroup(payload: GroupCreatePayload): Promise<{ group: NewsgroupDto; epoch_id: DecimalId }> {
+    return this.request("POST", "/api/v1/groups", payload);
   }
 
   listGroups(): Promise<{ groups: NewsgroupDto[] }> {
