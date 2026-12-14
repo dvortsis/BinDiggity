@@ -82,7 +82,49 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     // Ordered migrations are applied exactly once and the initial publication is revision 1.
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM schema_migrations"),
-        3
+        4
+    );
+    for table in [
+        "saved_searches",
+        "bookmarks",
+        "virtual_scopes",
+        "settings",
+        "automation_switches",
+        "policy_rule_exceptions",
+        "decision_evidence",
+        "backup_receipts",
+        "archive_entries",
+    ] {
+        assert_eq!(
+            count(
+                &fx.catalog,
+                &format!(
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '{table}'"
+                ),
+            ),
+            1,
+            "schema 4 table {table} missing"
+        );
+    }
+    // Destructive and connectivity-affecting automation is seeded off.
+    for switch in [
+        "offline_mode",
+        "pause_all",
+        "auto_delete_on_block",
+        "auto_extract",
+    ] {
+        assert_eq!(
+            count(
+                &fx.catalog,
+                &format!("SELECT enabled FROM automation_switches WHERE switch_key = '{switch}'"),
+            ),
+            0,
+            "automation switch {switch} must default to disabled"
+        );
+    }
+    assert_eq!(
+        count(&fx.catalog, "SELECT count(*) FROM automation_switches"),
+        9
     );
     let meta = fx.catalog.current_publication_meta().unwrap();
     assert_eq!(meta.semantic_version, CURRENT_SEMANTIC_VERSION);
@@ -112,7 +154,7 @@ fn sqlite_catalog_reopen_preserves_schema_and_revision() {
     let reopened = SqliteCatalog::open(&base.join("catalog")).unwrap();
     assert_eq!(
         count(&reopened, "SELECT count(*) FROM schema_migrations"),
-        3
+        4
     );
     assert_eq!(
         reopened
