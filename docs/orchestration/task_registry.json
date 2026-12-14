@@ -124,10 +124,53 @@
       "phase": "phase-3",
       "title": "Schema 0003 monotonic grouping ledger, cursor pagination, hierarchy branch invariance, persistent grouping & set corrections, reversible personal hide, background GroupingRefresh JobRunner, and React/TS accessible browsing workspace",
       "owner": "orchestrator",
+      "commit_sha": "69fa1d2",
       "review_verdict": "APPROVED",
       "review_session": "f20fa82c-31d5-4eb6-81dc-46068f041b54",
       "status": "completed",
       "requirements": ["PRD-003", "PRD-008", "PRD-011", "FIC-009", "FIC-013", "FIC-040", "FIC-041", "FIC-053", "EFM-014", "AID-001", "API-001", "SEC-004", "QA-002"]
+    },
+    {
+      "task_id": "PHASE4-WORKER-4A",
+      "phase": "phase-4",
+      "title": "MediaCoordinator single-flight & LRU cache, fail-closed ThumbnailDecoder on WorkerBroker, selective verified range retrieval, local copy queries, and claim_next_in_kinds",
+      "owner": "codex-4a",
+      "worker_session": "01a272d6-5929-7833-9287-290386ef8ec8",
+      "commit_sha": "9c3987d",
+      "status": "completed",
+      "requirements": ["MED-001", "MED-002", "MED-003", "MED-004", "SEC-006", "SEC-014", "NNT-001"]
+    },
+    {
+      "task_id": "PHASE4-WORKER-4B",
+      "phase": "phase-4",
+      "title": "React/TS Phase 4 media preview modal, lazy sandboxed thumbnails, downloads/cache management UI, and preserved 409 recovery banner",
+      "owner": "codex-4b",
+      "worker_session": "01a272d6-80e2-7b73-a755-316a84d57106",
+      "commit_sha": "cb50fdf",
+      "status": "completed",
+      "requirements": ["PRD-004", "PRD-005", "PRD-011", "MED-001", "API-001", "QA-002"]
+    },
+    {
+      "task_id": "PHASE4-WORKER-4C",
+      "phase": "phase-4",
+      "title": "Server range/thumbnail/media/downloads/cache routes, multi-kind JobRunner (HeaderCrawl & FileDownload), immediate personal-block cache purge, and Phase 4 gate",
+      "owner": "codex-4c",
+      "worker_session": "01a272df-0a0e-7aa3-a8b7-e32e41680b26",
+      "commit_sha": "f1e995a",
+      "status": "completed",
+      "requirements": ["MED-001", "MED-002", "EFM-026", "EFM-027", "SEC-004", "SEC-005", "SEC-006", "API-001", "QA-002"]
+    },
+    {
+      "task_id": "PHASE4-MEDIA-DOWNLOADS",
+      "phase": "phase-4",
+      "title": "Phase 4 review fixes (wrapped {stats} purge DTO + preemptive download/crawl cancellation serialized with publish) and cross-platform qualification",
+      "owner": "codex-4fix+orchestrator",
+      "worker_session": "01a272ee-7de5-7c41-b872-cef64d9c37d5",
+      "commit_sha": "0865087",
+      "review_verdict": "APPROVED",
+      "review_session": "66f3bc06-9896-437a-8ac8-c7a403633110",
+      "status": "completed",
+      "requirements": ["MED-001", "MED-002", "MED-003", "MED-004", "EFM-026", "EFM-027", "SEC-004", "SEC-005", "SEC-006", "SEC-014", "API-001", "QA-002"]
     }
   ]
 }

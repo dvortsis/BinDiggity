@@ -1,7 +1,7 @@
 {
   "project": "schmoozeNET",
-  "current_phase": "phase-3-complete-ready-for-phase-4",
-  "last_verified_commit": "7d46381",
+  "current_phase": "phase-4-complete-ready-for-phase-5",
+  "last_verified_commit": "0865087",
   "requirement_summary": {
     "total": 401,
     "mandatory": 396,
@@ -40,10 +40,6 @@
     "claude_reviews": {
       "phase2_core_engine": "APPROVED (session 5f1b56ab-19b9-4d73-8d2e-17fad673af16)"
     },
-    "deferred_to_phase3_or_4": [
-      "Background worker execution loop driving queued durable_jobs to completion",
-      "POST /api/v1/jobs HTTP enqueue endpoint (with worker cancellation signaling)"
-    ],
     "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
     "lockfile_audit": "199 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
   },
@@ -55,9 +51,30 @@
     "claude_reviews": {
       "phase3_browsing_grouping": "APPROVED (session f20fa82c-31d5-4eb6-81dc-46068f041b54)"
     },
-    "deferred_to_phase4": [
-      "Pool-backed JobRunner handlers for HeaderCrawl, FileRetrieve, and FileDownload (enqueue HTTP restricted to grouping_refresh)"
-    ],
+    "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
+    "lockfile_audit": "199 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
+  },
+  "phase4_evidence": {
+    "commits": {
+      "worker_4a": "9c3987d",
+      "worker_4b": "cb50fdf",
+      "worker_4c": "f1e995a",
+      "wave2_merge": "f61be63",
+      "review_fix": "842f7fc",
+      "review_fix_merge": "0865087"
+    },
+    "windows_tests": "80 passed, 0 failed (contracts=3, desktop=6, engine=57, media-worker=1, nntp-sim=2, oracle=1, phase1_vertical_gate=2, phase2_durable_core_gate=4, phase3_browsing_grouping_gate=1, phase4_media_downloads_gate=3); fmt --check and clippy -D warnings clean",
+    "linux_docker_tests": "78 passed, 0 failed (contracts=3, desktop=5, engine=56, media-worker=1, nntp-sim=2, oracle=1, phase1_vertical_gate=2, phase2_durable_core_gate=4, phase3_browsing_grouping_gate=1, phase4_media_downloads_gate=3); clippy -D warnings clean",
+    "frontend_build_and_test": "tsc -b + vite build clean; Vitest 7 passed across 2 suites (App.test.ts=1, App.test.tsx=6)",
+    "codex_worker_sessions": {
+      "worker_4a": "01a272d6-5929-7833-9287-290386ef8ec8",
+      "worker_4b": "01a272d6-80e2-7b73-a755-316a84d57106",
+      "worker_4c": "01a272df-0a0e-7aa3-a8b7-e32e41680b26",
+      "review_fix": "01a272ee-7de5-7c41-b872-cef64d9c37d5"
+    },
+    "claude_reviews": {
+      "phase4_media_downloads": "APPROVED (session 66f3bc06-9896-437a-8ac8-c7a403633110)"
+    },
     "traceability_gate": "401 unique requirements, 411 matrix checks, 0 errors",
     "lockfile_audit": "199 Cargo packages, 191 npm entries, 0 banned AI/copyleft deps"
   },
@@ -76,9 +93,13 @@
     "PHASE1-WORKER-A",
     "PHASE1-INTEGRATOR",
     "PHASE2-CORE-ENGINE",
-    "PHASE3-BROWSING-GROUPING"
+    "PHASE3-BROWSING-GROUPING",
+    "PHASE4-WORKER-4A",
+    "PHASE4-WORKER-4B",
+    "PHASE4-WORKER-4C",
+    "PHASE4-MEDIA-DOWNLOADS"
   ],
-  "ready_tasks": ["PHASE4-MEDIA-DOWNLOADS"],
+  "ready_tasks": ["PHASE5-COMPLETE-PRODUCT"],
   "blocked_tasks": [],
   "codex_review_session_id": "01a271ad-1201-7752-bb81-95e3b59cb570",
   "claude_review_sessions": {
@@ -86,7 +107,8 @@
     "worker_a": "7fcf2373-a50b-4f1f-be2c-34555e9497bf",
     "integrator_server": "0c72a4bd-c25c-4357-8ff6-310d0ef2c457",
     "phase2_core_engine": "5f1b56ab-19b9-4d73-8d2e-17fad673af16",
-    "phase3_browsing_grouping": "f20fa82c-31d5-4eb6-81dc-46068f041b54"
+    "phase3_browsing_grouping": "f20fa82c-31d5-4eb6-81dc-46068f041b54",
+    "phase4_media_downloads": "66f3bc06-9896-437a-8ac8-c7a403633110"
   },
-  "updated_at": "2026-12-14T03:12:00Z"
+  "updated_at": "2026-12-14T05:12:00Z"
 }
