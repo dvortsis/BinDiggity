@@ -2,21 +2,24 @@
 //! query execution, selection manifest snapshots, personal blocking, SSE, and Range streaming.
 
 use crate::auth::{AuthError, AuthManager};
-use crate::range::{MediaRegistry, serve_media};
+use crate::range::{MediaRegistry, serve_bytes_with_range, serve_media};
 use crate::sse::{EventBus, stream_events, unauthorized_sse_response};
-use crate::worker::JobRunner;
+use crate::worker::{DownloadRequest, JobRunner};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use schmooze_contracts::{
-    ContentType, ContractError, FileId, HealthResponse, JobId, MemberExpr, Projection, QueryAst,
-    QueryPublicationMeta, SetId,
+    ContentType, ContractError, FileId, HealthResponse, JobId, ManifestId, MemberExpr, Projection,
+    QueryAst, QueryPublicationMeta, SetId,
 };
 use schmooze_engine::catalog::{CatalogFileRow, CatalogReadRepository, SqliteCatalog};
 use schmooze_engine::jobs::{JobKind, JobStore};
+use schmooze_engine::media::{MediaCoordinator, ThumbnailDecoder};
+use schmooze_engine::nntp::Pool;
 use schmooze_engine::query::{QueryInputs, compile_with_inputs};
+use schmooze_engine::storage::PrivateRootManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -26,6 +29,7 @@ pub struct AppState {
     pub auth: Arc<AuthManager>,
     pub events: Arc<EventBus>,
     pub media: Arc<MediaRegistry>,
+    pub media_coordinator: Arc<MediaCoordinator>,
     pub jobs_runner: Arc<JobRunner>,
 }
 
@@ -41,14 +45,27 @@ impl AppState {
         // Hydrate persisted personal blocks from `policy_rules` fail-closed at startup.
         let blocked = catalog.list_blocked_file_ids()?;
         auth.seed_blocked_files(blocked);
-        let jobs_runner = JobRunner::new(Arc::clone(&catalog), Arc::clone(&events));
+        let media_coordinator =
+            MediaCoordinator::new(catalog.clone(), 64 * 1024 * 1024, 16 * 1024 * 1024);
+        let jobs_runner =
+            JobRunner::new(catalog.clone(), events.clone(), media_coordinator.clone());
         Ok(Arc::new(Self {
             catalog,
             auth,
             events,
             media,
+            media_coordinator,
             jobs_runner,
         }))
+    }
+
+    pub fn attach_storage_and_pools(&self, root: Arc<PrivateRootManager>, pools: Vec<Arc<Pool>>) {
+        self.media_coordinator.attach_storage_and_pools(root, pools);
+        self.jobs_runner.notify();
+    }
+
+    pub fn attach_thumbnail_decoder(&self, decoder: Arc<dyn ThumbnailDecoder>) {
+        self.media_coordinator.attach_thumbnail_decoder(decoder);
     }
 
     pub fn start_job_runner(&self) -> tokio::task::JoinHandle<()> {
@@ -70,6 +87,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/selections", post(create_selection_handler))
         .route("/api/v1/events", get(events_handler))
         .route("/api/v1/media/{id}", get(media_handler))
+        .route("/api/v1/media/{id}/thumbnail", get(media_thumbnail_handler))
+        .route(
+            "/api/v1/downloads",
+            get(downloads_list_handler).post(downloads_enqueue_handler),
+        )
+        .route("/api/v1/cache/stats", get(cache_stats_handler))
+        .route("/api/v1/cache/purge", post(cache_purge_handler))
         .route("/api/v1/providers", get(providers_handler))
         .route("/api/v1/groups", get(groups_handler))
         .route("/api/v1/grouping/refresh", post(grouping_refresh_handler))
@@ -290,6 +314,8 @@ async fn block_file_handler(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, "block_failed", err.to_string()),
     };
     state.auth.block_file(file_id);
+    state.media.evict(file_id);
+    state.media_coordinator.purge_file(file_id);
     let event_id = state.events.publish(
         "file_blocked",
         json!({
@@ -531,13 +557,245 @@ async fn media_handler(
             "invalid file id",
         );
     };
-    serve_media(
-        state.auth.clone(),
-        state.media.clone(),
-        session.token,
-        file_id,
-        &headers,
+    if state.media.get(file_id).is_some() {
+        return serve_media(
+            state.auth.clone(),
+            state.media.clone(),
+            session.token,
+            file_id,
+            &headers,
+        );
+    }
+    if state.auth.is_file_blocked(file_id) {
+        return blocked_file_response();
+    }
+    // The coordinator checks persisted blocks before and after retrieval, including cache hits.
+    match state.media_coordinator.get_or_retrieve(file_id).await {
+        Ok(bytes) => serve_bytes_with_range(
+            state.auth.clone(),
+            session.token,
+            file_id,
+            bytes,
+            None,
+            &headers,
+        ),
+        Err(err) => media_error(err, false),
+    }
+}
+
+fn blocked_file_response() -> Response {
+    media_error(
+        ContractError::Unauthorized("file is personally blocked".into()),
+        false,
     )
+}
+
+fn media_error(err: ContractError, thumbnail: bool) -> Response {
+    let (status, code) = match &err {
+        ContractError::Unauthorized(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        ContractError::InvalidQuery(m) if thumbnail && !m.contains("no segments") => {
+            (StatusCode::BAD_REQUEST, "invalid_thumbnail")
+        }
+        ContractError::InvalidQuery(_) => (StatusCode::NOT_FOUND, "media_not_found"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "media_unavailable"),
+    };
+    let mut response = json_error(status, code, err.to_string());
+    crate::range::apply_base_security_headers(response.headers_mut());
+    response
+}
+
+#[derive(Deserialize)]
+struct ThumbnailQuery {
+    edge: Option<u32>,
+}
+
+async fn media_thumbnail_handler(
+    State(state): State<Arc<AppState>>,
+    Path(raw_id): Path<i64>,
+    headers: HeaderMap,
+    Query(query): Query<ThumbnailQuery>,
+) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
+        return auth_error_response(err);
+    }
+    let Some(id) = FileId::new(raw_id) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_file_id",
+            "invalid file id",
+        );
+    };
+    let edge = query.edge.unwrap_or(256);
+    if !(16..=512).contains(&edge) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_edge",
+            "thumbnail edge must be between 16 and 512",
+        );
+    }
+    if state.auth.is_file_blocked(id) {
+        return blocked_file_response();
+    }
+    match state
+        .media_coordinator
+        .get_or_create_thumbnail(id, edge)
+        .await
+    {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; sandbox",
+                ),
+            ],
+            bytes::Bytes::copy_from_slice(&bytes),
+        )
+            .into_response(),
+        Err(err) => media_error(err, true),
+    }
+}
+
+async fn cache_stats_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
+        return auth_error_response(err);
+    }
+    json_ok(json!(state.media_coordinator.cache_stats()))
+}
+
+async fn cache_purge_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
+        return auth_error_response(err);
+    }
+    state.media_coordinator.purge_all();
+    json_ok(json!(state.media_coordinator.cache_stats()))
+}
+
+async fn downloads_list_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
+        return auth_error_response(err);
+    }
+    let copies = match state.catalog.list_local_copies() {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "local_copy_id": r.local_copy_id.to_string(),
+                    "file_id": r.file_id,
+                    "managed_rel_path": r.managed_rel_path,
+                    "blake3_hex": r.blake3_hex,
+                    "byte_size": r.byte_size,
+                    "state": r.state,
+                    "verified_at_utc": r.verified_at_utc,
+                })
+            })
+            .collect::<Vec<_>>(),
+        Err(err) => return contract_err_response(err),
+    };
+    match JobStore(&state.catalog).list() {
+        Ok(jobs) => json_ok(
+            json!({"local_copies":copies, "jobs":jobs.into_iter().filter(|j| j.kind == JobKind::FileDownload).collect::<Vec<_>>()}),
+        ),
+        Err(err) => contract_err_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DownloadsRequest {
+    File(DownloadRequest),
+    Manifest { manifest_id: ManifestId },
+}
+
+async fn downloads_enqueue_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DownloadsRequest>,
+) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
+        return auth_error_response(err);
+    }
+    if !state.media_coordinator.has_storage_and_pools() {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "downloads_unavailable",
+            "download storage and providers are required",
+        );
+    }
+    let requests = match req {
+        DownloadsRequest::File(r) => vec![r],
+        DownloadsRequest::Manifest { manifest_id } => match state
+            .catalog
+            .list_selection_manifest_items(manifest_id.get())
+        {
+            Ok(ids) if ids.is_empty() => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "manifest_not_found",
+                    "empty or unknown manifest",
+                );
+            }
+            Ok(ids) => ids
+                .into_iter()
+                .map(|file_id| DownloadRequest {
+                    file_id,
+                    dest_rel_path: None,
+                })
+                .collect(),
+            Err(e) => return contract_err_response(e),
+        },
+    };
+    let blocked = match state.catalog.list_blocked_file_ids() {
+        Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
+        Err(e) => return contract_err_response(e),
+    };
+    let mut payloads = Vec::new();
+    for mut req in requests {
+        if blocked.contains(&req.file_id) || state.auth.is_file_blocked(req.file_id) {
+            return blocked_file_response();
+        }
+        req.dest_rel_path = match req.destination(&state.catalog) {
+            Ok(path) => Some(path),
+            Err(e) => return contract_err_response(e),
+        };
+        payloads.push(req);
+    }
+    let store = JobStore(&state.catalog);
+    let mut jobs = Vec::new();
+    for payload in payloads {
+        let key = format!("dl:{}", payload.file_id);
+        let job = match store
+            .enqueue(
+                JobKind::FileDownload,
+                &json!(payload).to_string(),
+                Some(&key),
+                3,
+            )
+            .and_then(|id| store.get(id))
+        {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "jobs_error",
+                    "missing job",
+                );
+            }
+            Err(e) => return contract_err_response(e),
+        };
+        state.events.publish(
+            "job_updated",
+            json!({"job_id":job.job_id,"state":job.state}),
+        );
+        jobs.push(job);
+    }
+    state.jobs_runner.notify();
+    json_with_status(StatusCode::CREATED, json!({"jobs":jobs}))
 }
 
 fn json_ok(value: Value) -> Response {
@@ -733,11 +991,17 @@ async fn jobs_enqueue_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
-    if req.kind != JobKind::GroupingRefresh {
+    let supported = match req.kind {
+        JobKind::GroupingRefresh => true,
+        JobKind::HeaderCrawl => state.media_coordinator.has_pools(),
+        JobKind::FileDownload => state.media_coordinator.has_storage_and_pools(),
+        JobKind::FileRetrieve => false,
+    };
+    if !supported {
         return json_error(
             StatusCode::BAD_REQUEST,
             "unsupported_job_kind",
-            "only grouping_refresh jobs can be enqueued via HTTP currently",
+            "job kind is unavailable with the current configuration",
         );
     }
     let payload_json = match req.payload {

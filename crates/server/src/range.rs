@@ -63,6 +63,13 @@ impl MediaRegistry {
             .insert(file_id, MediaEntry::Unavailable);
     }
 
+    pub fn evict(&self, file_id: FileId) {
+        self.entries
+            .write()
+            .expect("media registry lock")
+            .remove(&file_id);
+    }
+
     pub fn get(&self, file_id: FileId) -> Option<MediaEntry> {
         self.entries
             .read()
@@ -150,7 +157,7 @@ impl Stream for MediaChunkStream {
     }
 }
 
-fn apply_base_security_headers(headers: &mut HeaderMap) {
+pub(crate) fn apply_base_security_headers(headers: &mut HeaderMap) {
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -215,7 +222,21 @@ pub fn serve_media(
         }
     };
 
-    let total = data.len() as u64;
+    serve_bytes_with_range(auth, session_token, file_id, data, chunk_delay, headers)
+}
+
+pub fn serve_bytes_with_range(
+    auth: Arc<AuthManager>,
+    session_token: String,
+    file_id: FileId,
+    bytes: Arc<Vec<u8>>,
+    chunk_delay: Option<Duration>,
+    headers: &HeaderMap,
+) -> Response {
+    if auth.is_file_blocked(file_id) {
+        return security_error_response(StatusCode::FORBIDDEN, "file is personally blocked");
+    }
+    let total = bytes.len() as u64;
     let parsed = match parse_single_range(headers, total) {
         Ok(r) => r,
         Err(()) => {
@@ -280,7 +301,7 @@ pub fn serve_media(
                     }
                 }
                 let next_end = (offset + STREAM_CHUNK_BYTES).min(stop);
-                let chunk = Bytes::copy_from_slice(&data[offset..next_end]);
+                let chunk = Bytes::copy_from_slice(&bytes[offset..next_end]);
                 tokio::select! {
                     biased;
                     changed = rev_rx.changed() => {

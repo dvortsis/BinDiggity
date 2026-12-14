@@ -1,10 +1,16 @@
-//! Background durable-job execution runner (`GroupingRefresh` and future pool-backed tasks).
+//! Background durable-job execution runner for grouping, header crawls, and downloads.
 
 use crate::sse::EventBus;
-use schmooze_contracts::{ContentType, FailureClass, JobId};
-use schmooze_engine::catalog::SqliteCatalog;
+use schmooze_contracts::{
+    ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
+};
+use schmooze_engine::catalog::{CatalogReadRepository, SqliteCatalog};
+use schmooze_engine::downloads::download_and_publish;
+use schmooze_engine::jobs::crawl::run_header_crawl;
 use schmooze_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
-use serde::Deserialize;
+use schmooze_engine::media::MediaCoordinator;
+use schmooze_engine::storage::{DestinationRoot, PrivateRootManager};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,18 +34,134 @@ fn default_block_cap() -> usize {
     500
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DownloadRequest {
+    pub file_id: FileId,
+    pub dest_rel_path: Option<String>,
+}
+
+impl DownloadRequest {
+    pub(crate) fn destination(&self, catalog: &SqliteCatalog) -> Result<String, ContractError> {
+        if let Some(path) = &self.dest_rel_path {
+            if path.split('/').all(valid_filename) {
+                return Ok(path.clone());
+            }
+            return Err(ContractError::InvalidQuery(
+                "invalid download destination".into(),
+            ));
+        }
+        Ok(catalog
+            .get_file_display_filename(self.file_id)?
+            .filter(|name| valid_filename(name))
+            .unwrap_or_else(|| format!("file_{}.bin", self.file_id)))
+    }
+}
+
+fn valid_filename(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.ends_with(['.', ' '])
+        && !name.eq_ignore_ascii_case(".inflight")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"]
+            .iter()
+            .filter_map(|p| stem.strip_prefix(p))
+            .any(|s| {
+                s.chars().count() == 1 && s.chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c))
+            })
+}
+
+// Create one validated component at a time, anchored to the open parent.
+fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<(), ContractError> {
+    let Some((parents, _)) = path.rsplit_once('/') else {
+        return Ok(());
+    };
+    let persist = |e: std::io::Error| ContractError::Persistence(e.to_string());
+    #[cfg(windows)]
+    let mut pinned = Vec::new();
+    let mut relative = std::path::PathBuf::from("downloads");
+    for name in parents.split('/') {
+        #[cfg(unix)]
+        let created = {
+            use std::os::{fd::AsRawFd, unix::fs::DirBuilderExt};
+            let parent = schmooze_engine::storage::validate_dir_no_reparse(root.path(), &relative)?;
+            std::fs::DirBuilder::new().mode(0o700).create(
+                std::path::PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+                    .join(name),
+            )
+        };
+        #[cfg(windows)]
+        let created = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            // Pin the root and successive directories against rename and reparse changes.
+            let root_to_pin = pinned.is_empty().then(|| root.path().to_owned());
+            for dir in root_to_pin.into_iter().chain([root.path().join(&relative)]) {
+                let handle = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .custom_flags(0x02000000 | 0x00200000)
+                    .open(&dir)
+                    .map_err(persist)?;
+                let meta = handle.metadata().map_err(persist)?;
+                if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+                    return Err(ContractError::UnsafePathRedirection(
+                        "unsafe downloads directory".into(),
+                    ));
+                }
+                pinned.push(handle);
+            }
+            std::fs::create_dir(root.path().join(&relative).join(name))
+        };
+        if let Err(e) = created
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(persist(e));
+        }
+        relative.push(name);
+    }
+    schmooze_engine::storage::validate_dir_no_reparse(root.path(), &relative)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct CrawlRequest {
+    group_id: GroupId,
+    epoch_id: EpochId,
+    group_name: String,
+    chunk_size: Option<u64>,
+}
+
 pub struct JobRunner {
     catalog: Arc<SqliteCatalog>,
     events: Arc<EventBus>,
+    media_coordinator: Arc<MediaCoordinator>,
     notify: Notify,
     cancels: Mutex<HashMap<JobId, Arc<AtomicBool>>>,
 }
 
 impl JobRunner {
-    pub fn new(catalog: Arc<SqliteCatalog>, events: Arc<EventBus>) -> Arc<Self> {
+    pub fn new(
+        catalog: Arc<SqliteCatalog>,
+        events: Arc<EventBus>,
+        media_coordinator: Arc<MediaCoordinator>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             catalog,
             events,
+            media_coordinator,
             notify: Notify::new(),
             cancels: Mutex::new(HashMap::new()),
         })
@@ -79,8 +201,15 @@ impl JobRunner {
 
     async fn step_once(&self) -> Result<bool, ()> {
         let catalog = Arc::clone(&self.catalog);
+        let mut runnable_kinds = vec![JobKind::GroupingRefresh];
+        if self.media_coordinator.has_pools() {
+            runnable_kinds.push(JobKind::HeaderCrawl);
+        }
+        if self.media_coordinator.has_storage_and_pools() {
+            runnable_kinds.push(JobKind::FileDownload);
+        }
         let claimed = tokio::task::spawn_blocking(move || {
-            JobStore(&catalog).claim_next_of_kind(JobKind::GroupingRefresh)
+            JobStore(&catalog).claim_next_in_kinds(&runnable_kinds)
         })
         .await
         .map_err(|_| ())?
@@ -89,8 +218,139 @@ impl JobRunner {
         let Some(job) = claimed else {
             return Ok(false);
         };
-        self.execute_grouping_refresh(job).await;
+        if job.kind == JobKind::GroupingRefresh {
+            self.execute_grouping_refresh(job).await;
+        } else {
+            self.execute_pool_job(job).await.map_err(|_| ())?;
+        }
         Ok(true)
+    }
+
+    async fn execute_file_download(
+        &self,
+        job: &DurableJob,
+    ) -> Result<serde_json::Value, ContractError> {
+        let req: DownloadRequest = serde_json::from_str(&job.payload_json)
+            .map_err(|e| ContractError::InvalidQuery(format!("invalid download payload: {e}")))?;
+        let dest = req.destination(&self.catalog)?;
+        let pools = self.media_coordinator.pools();
+        let root = self
+            .media_coordinator
+            .storage_root()
+            .filter(|_| !pools.is_empty())
+            .ok_or_else(|| ContractError::Persistence("download sources unavailable".into()))?;
+        ensure_parents(&root, &dest)?;
+        let refs = pools.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let outcome = download_and_publish(
+            &root,
+            &self.catalog,
+            &refs,
+            req.file_id,
+            DestinationRoot::Downloads,
+            &dest,
+        )
+        .await?;
+        Ok(json!({
+            "file_id": req.file_id,
+            "op_id": outcome.op_id,
+            "managed_rel_path": outcome.managed_rel_path,
+            "blake3_hex": outcome.blake3_hex,
+            "byte_size": outcome.byte_size,
+        }))
+    }
+
+    async fn execute_header_crawl(
+        &self,
+        job: &DurableJob,
+    ) -> Result<serde_json::Value, ContractError> {
+        let req: CrawlRequest = serde_json::from_str(&job.payload_json)
+            .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
+        if req.group_name.is_empty()
+            || req
+                .group_name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ContractError::InvalidQuery("invalid newsgroup name".into()));
+        }
+        let pools = self.media_coordinator.pools();
+        let pool = pools
+            .first()
+            .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
+        run_header_crawl(
+            &self.catalog,
+            pool,
+            &req.group_name,
+            req.group_id,
+            req.epoch_id,
+            req.chunk_size.unwrap_or(500),
+        )
+        .await?;
+        Ok(json!(self.catalog.current_publication_meta()?))
+    }
+
+    async fn execute_pool_job(&self, job: DurableJob) -> Result<(), ContractError> {
+        let id = job.job_id;
+        let flag = Arc::new(AtomicBool::new(false));
+        self.cancels
+            .lock()
+            .expect("job cancellation lock")
+            .insert(id, flag.clone());
+        self.events
+            .publish("job_updated", json!({"job_id":id,"state":"running"}));
+        let (event, result) = match job.kind {
+            JobKind::FileDownload => ("download_completed", self.execute_file_download(&job).await),
+            JobKind::HeaderCrawl => ("catalog_updated", self.execute_header_crawl(&job).await),
+            _ => unreachable!("only pool jobs dispatched here"),
+        };
+        self.cancels
+            .lock()
+            .expect("job cancellation lock")
+            .remove(&id);
+        let store = JobStore(&self.catalog);
+        match result {
+            Ok(payload) => {
+                store.update_progress(id, 1, Some(1))?;
+                let completed = !flag.load(Ordering::Acquire) && store.complete(id)?;
+                if completed || job.kind == JobKind::HeaderCrawl {
+                    self.events.publish(event, payload);
+                }
+            }
+            Err(err) => {
+                let class = match &err {
+                    ContractError::InvalidQuery(m) | ContractError::Persistence(m)
+                        if m.contains("no segments") || m.contains("SourceAbsent") =>
+                    {
+                        FailureClass::SourceAbsent
+                    }
+                    ContractError::InvalidQuery(_)
+                    | ContractError::Unauthorized(_)
+                    | ContractError::UnsafePathRedirection(_)
+                    | ContractError::ExternalFileConflict(_) => FailureClass::UserOrConfigAction,
+                    ContractError::Persistence(m) if m.contains("IntegrityOrSecurity") => {
+                        FailureClass::IntegrityOrSecurity
+                    }
+                    ContractError::Persistence(m) if m.contains("UserOrConfigAction") => {
+                        FailureClass::UserOrConfigAction
+                    }
+                    ContractError::Persistence(m)
+                        if m.contains("NNTP")
+                            || m.contains("TransientRemote")
+                            || m.contains("unavailable")
+                            || m.contains("no crawl pools") =>
+                    {
+                        FailureClass::TransientRemote
+                    }
+                    _ => FailureClass::InternalPersistence,
+                };
+                store.fail(id, class, &err.to_string())?;
+            }
+        }
+        if let Some(current) = store.get(id)? {
+            self.events
+                .publish("job_updated", json!({"job_id":id,"state":current.state}));
+        }
+        Ok(())
     }
 
     async fn execute_grouping_refresh(&self, job: DurableJob) {
