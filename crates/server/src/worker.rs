@@ -1,5 +1,6 @@
 //! Background durable-job execution runner for grouping, header crawls, and downloads.
 
+use crate::api::{AppState, sync_policy};
 use crate::sse::EventBus;
 use schmooze_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
@@ -155,6 +156,7 @@ async fn cancelled(signal: &CancelSignal) {
 }
 
 pub struct JobRunner {
+    state: std::sync::Weak<AppState>,
     catalog: Arc<SqliteCatalog>,
     events: Arc<EventBus>,
     media_coordinator: Arc<MediaCoordinator>,
@@ -170,7 +172,17 @@ impl JobRunner {
         events: Arc<EventBus>,
         media_coordinator: Arc<MediaCoordinator>,
     ) -> Arc<Self> {
+        Self::with_state(catalog, events, media_coordinator, Default::default())
+    }
+
+    pub(crate) fn with_state(
+        catalog: Arc<SqliteCatalog>,
+        events: Arc<EventBus>,
+        media_coordinator: Arc<MediaCoordinator>,
+        state: std::sync::Weak<AppState>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            state,
             catalog,
             events,
             media_coordinator,
@@ -234,9 +246,16 @@ impl JobRunner {
     }
 
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.spawn_until(Arc::default())
+    }
+
+    pub(crate) fn spawn_until(
+        self: &Arc<Self>,
+        stopping: Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
         let runner = Arc::clone(self);
         tokio::spawn(async move {
-            loop {
+            while !stopping.load(Ordering::Acquire) {
                 match runner.step_once().await {
                     Ok(true) => continue,
                     Ok(false) => {
@@ -429,6 +448,11 @@ impl JobRunner {
         let store = JobStore(&self.catalog);
         match result {
             Ok(payload) => {
+                if job.kind == JobKind::HeaderCrawl
+                    && let Some(state) = self.state.upgrade()
+                {
+                    sync_policy(&state)?;
+                }
                 let completed = !flag.0.load(Ordering::Acquire) && store.complete(id)?;
                 if completed {
                     store.update_progress(id, 1, Some(1))?;
@@ -516,6 +540,9 @@ impl JobRunner {
 
                 match result {
                     Ok(Ok(Some(summary))) => {
+                        if let Some(state) = self.state.upgrade() {
+                            sync_policy(&state)?;
+                        }
                         // DB changes already committed inside `refresh_grouping`: always publish
                         // catalog_updated even if pause/cancel raced with completion.
                         self.events.publish(

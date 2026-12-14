@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "schmooze-app"
+path = "src/main.rs"
+
 [dependencies]
 blake3.workspace = true
 schmooze-contracts = { path = "../contracts" }
