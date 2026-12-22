@@ -385,6 +385,19 @@ impl<'a> JobStore<'a> {
         Ok(())
     }
 
+    /// Takes back the attempt charged to a running job, because it made progress.
+    pub fn refund_attempt(&self, job_id: JobId) -> Result<(), ContractError> {
+        self.0
+            .lock()?
+            .conn
+            .execute(
+                "UPDATE durable_jobs SET attempts=attempts-1 WHERE job_id=?1 AND state='running' AND attempts>0",
+                [job_id.get()],
+            )
+            .map(drop)
+            .map_err(persistence)
+    }
+
     pub fn pause(&self, job_id: JobId) -> Result<bool, ContractError> {
         let changed = self
             .0

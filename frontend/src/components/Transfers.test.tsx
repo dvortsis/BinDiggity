@@ -1,0 +1,122 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiClient } from "../api";
+import type { DurableJobDto, RepairPlanDto } from "../contracts";
+import { exportWarnings, readNzbFile, SupplementalNzb } from "./NzbExchange";
+import { jobFailureText, TransfersView } from "./TransfersView";
+import type { TransfersInventory } from "./useTransfers";
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root;
+let host: HTMLDivElement;
+const status = vi.fn();
+
+function render(node: React.ReactNode) {
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  act(() => root.render(node));
+}
+async function click(label: string) {
+  const button = [...host.querySelectorAll("button")].find(b => b.textContent === label || b.getAttribute("aria-label") === label);
+  expect(button, label).toBeTruthy();
+  await act(async () => { button!.click(); });
+}
+afterEach(() => { act(() => root.unmount()); host.remove(); status.mockReset(); });
+
+function job(over: Partial<DurableJobDto>): DurableJobDto {
+  return { job_id: "7", kind: "file_download", state: "failed", payload_json: JSON.stringify({ file_id: "31", dest_rel_path: "show.part1.rar" }),
+    dedupe_key: null, attempts: 1, max_attempts: 3, failure_class: "source_absent", last_error: "2 parts missing",
+    progress_done: 1_500_000_000, progress_total: 2_000_000_000, created_at_utc: 1, updated_at_utc: 2, ...over };
+}
+function view(client: Partial<ApiClient>, mode: "queue" | "downloads", over: Partial<TransfersInventory> = {}) {
+  const inventory = { jobs: [job({})], downloads: { jobs: [], local_copies: [], partials: [] }, summary: null, busy: false, errors: "", jobsError: "",
+    downloadsError: "", jobsStale: false, downloadsStale: false, refresh: vi.fn(), reconcileJob: vi.fn(), ...over } as unknown as TransfersInventory;
+  render(<TransfersView client={client as ApiClient} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} downloadFilter={false}
+    setDownloadFilter={vi.fn()} selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} focusJob={null} />);
+  return inventory;
+}
+const plan: RepairPlanDto = { file_id: "31", verdict: "possible", block_size: 1_000_000, total_blocks: 100, missing_blocks: 3, recovery_blocks: 8,
+  recovery_files: 4, fetch_bytes: 4_000_000, files: [{ filename: "show.part1.rar", file_id: "31", byte_size: 9, blocks: 50, missing_blocks: 3, state: "partly_downloaded" }] };
+
+describe("downloads", () => {
+  it("shows byte progress and queues a PAR2 repair after a check", async () => {
+    const client = { getRepairPlan: vi.fn().mockResolvedValue(plan), enqueueRepair: vi.fn().mockResolvedValue({ jobs: [job({ job_id: "8" })] }) };
+    view(client, "queue");
+    expect(host.textContent).toContain("show.part1.rar");
+    expect(host.textContent).toContain("75% · 1.5 GB / 2 GB");
+    await click("Check PAR2 Repair");
+    expect(host.textContent).toContain("3 of 100 (estimate)");
+    expect(client.enqueueRepair).not.toHaveBeenCalled();
+    await click("Start Repair");
+    expect(client.enqueueRepair).toHaveBeenCalledWith("31");
+    expect(status).toHaveBeenCalledWith("Queued repair as job 8.");
+  });
+
+  it("shows the advice of a failed job and never the technical text as the message", () => {
+    const advice = "4 of 149 parts are missing or damaged at your providers. Try PAR2 repair.";
+    expect(jobFailureText(job({ last_error: advice }))).toBe(advice);
+    expect(jobFailureText(job({ last_error: "internal persistence error: incomplete after 145 of 149 parts" })))
+      .toBe("The requested content was unavailable from the source.");
+  });
+
+  it("does not offer a repair that cannot succeed", async () => {
+    view({ getRepairPlan: vi.fn().mockResolvedValue({ ...plan, verdict: "not_enough_recovery_blocks" }) }, "queue");
+    await click("Check PAR2 Repair");
+    expect(host.textContent).toContain("not enough recovery blocks");
+    expect(host.textContent).not.toContain("Start Repair");
+  });
+
+  it("resumes or discards an interrupted download, but not a running one", async () => {
+    const partial = { file_id: "31", dest_rel_path: "show.part1.rar", bytes_done: 5_000_000, byte_size: 9_000_000, updated_at_utc: 5 };
+    const client = { enqueueDownload: vi.fn().mockResolvedValue({ jobs: [] }), discardPartialDownload: vi.fn().mockResolvedValue({ discarded: true }) };
+    const downloads = { jobs: [], local_copies: [], partials: [partial, { ...partial, file_id: "32", dest_rel_path: "b.rar" }] };
+    view(client, "downloads", { downloads, jobs: [job({ state: "running", payload_json: JSON.stringify({ file_id: "32" }) })] });
+    expect(host.textContent).toContain("5 MB of 9 MB");
+    expect(host.querySelector('[aria-label="Resume download b.rar"]')).toBeNull();
+    await click("Resume download show.part1.rar");
+    expect(client.enqueueDownload).toHaveBeenCalledWith("31", "show.part1.rar");
+    await click("Discard partial download show.part1.rar");
+    expect(client.discardPartialDownload).not.toHaveBeenCalled();
+    await click("Confirm Discard Parts");
+    expect(client.discardPartialDownload).toHaveBeenCalledWith("31");
+  });
+});
+
+describe("NZB exchange", () => {
+  it("asks before a match by name only and passes the answer on", async () => {
+    const client = {
+      previewSupplementalNzb: vi.fn().mockResolvedValue({ file_id: "31", expected_parts: 3, missing_parts_before: 1, missing_parts_after: 0, unmatched_files: 2,
+        needs_confirmation: true, matches: [{ subject: "s", evidence: "name_and_poster", shared_articles: 0, new_parts: [2], alternative_parts: [1, 3], new_declared_bytes: 0 }] }),
+      supplementalNzb: vi.fn().mockResolvedValue({ job_id: "7", added_segments: 1, added_alternatives: 2 }),
+    };
+    render(<SupplementalNzb client={client as unknown as ApiClient} jobId="7" nzb="<nzb/>" onAttached={status} />);
+    await click("Review Supplemental NZB");
+    expect(host.textContent).toContain("matches by filename and poster only");
+    expect(client.supplementalNzb).not.toHaveBeenCalled();
+    await click("Attach Supplemental NZB");
+    expect(client.supplementalNzb).toHaveBeenCalledWith("7", "<nzb/>", true);
+    expect(status).toHaveBeenCalledWith(expect.stringContaining("added 1 part and 2 alternative articles"));
+  });
+
+  it("keeps files that are not UTF-8 as files and sends them unchanged", async () => {
+    render(null);
+    const latin = new File([new Uint8Array([60, 233, 62])], "a.nzb");
+    expect(await readNzbFile(latin)).toBe(latin);
+    expect(await readNzbFile(new File(["<nzb/>"], "b.nzb"))).toBe("<nzb/>");
+    const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
+    await new ApiClient().importNzb(latin, "alt.b&c");
+    const [url, init] = send.mock.calls[0]!;
+    expect(url).toBe("/api/v1/nzb/import?group_name=alt.b%26c");
+    expect(init!.body).toBe(latin);
+    expect(init!.headers).toMatchObject({ "Content-Type": "application/x-nzb" });
+    send.mockRestore();
+  });
+
+  it("lists what an export lacks", () => {
+    render(null);
+    expect(exportWarnings({ file_count: 2, total_segments: 3, missing_parts: 2, incomplete_files: ["1"], empty_files: [], unnamed_files: 0,
+      without_groups: 0, unconfirmed_availability: 2, unavailable_files: 0 })).toEqual([
+      "1 file is incomplete: 2 parts missing.", "Availability of 2 files has not been checked."]);
+  });
+});

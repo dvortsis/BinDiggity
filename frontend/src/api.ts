@@ -28,7 +28,12 @@ import type {
   LocalCopyDto,
   MemberExpr,
   NewsgroupDto,
+  NzbDocument,
+  NzbExportDto,
   NzbPreviewDto,
+  PartialDownloadDto,
+  RepairPlanDto,
+  SupplementalProposalDto,
   PolicyAxis,
   PolicyExceptionDto,
   PolicyRuleDto,
@@ -103,7 +108,7 @@ export class ApiClient {
   private async request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = {};
     if (body !== undefined) {
-      headers["Content-Type"] = "application/json";
+      headers["Content-Type"] = body instanceof Blob ? "application/x-nzb" : "application/json";
     }
     if (method !== "GET" && this.csrfToken) {
       headers["X-CSRF-Token"] = this.csrfToken;
@@ -112,7 +117,7 @@ export class ApiClient {
       method,
       headers,
       credentials: "same-origin",
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
     });
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
@@ -352,12 +357,25 @@ export class ApiClient {
     return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}`;
   }
 
-  listDownloads(): Promise<{ local_copies: LocalCopyDto[]; jobs: DurableJobDto[] }> {
+  listDownloads(): Promise<{ local_copies: LocalCopyDto[]; partials?: PartialDownloadDto[]; jobs: DurableJobDto[] }> {
     return this.request("GET", "/api/v1/downloads");
   }
 
   enqueueDownload(fileId: DecimalId, destRelPath?: string): Promise<{ jobs: DurableJobDto[] }> {
     return this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath });
+  }
+
+  /** Checks whether PAR2 data can complete a file. Fetches a small recovery file if none is cached. */
+  getRepairPlan(fileId: DecimalId): Promise<RepairPlanDto> {
+    return this.request("GET", `/api/v1/files/${encodeURIComponent(fileId)}/repair-plan`);
+  }
+
+  enqueueRepair(fileId: DecimalId): Promise<{ jobs: DurableJobDto[] }> {
+    return this.request("POST", "/api/v1/downloads", { file_id: fileId, repair: true });
+  }
+
+  discardPartialDownload(fileId: DecimalId): Promise<{ file_id: DecimalId; discarded: boolean }> {
+    return this.request("DELETE", `/api/v1/downloads/partials/${encodeURIComponent(fileId)}`);
   }
 
   enqueueManifestDownload(manifestId: DecimalId): Promise<{ jobs: DurableJobDto[] }> {
@@ -482,23 +500,37 @@ export class ApiClient {
 
   // ---- Phase 5: NZB & archives ----
 
-  previewNzb(xml: string): Promise<NzbPreviewDto> {
-    return this.request("POST", "/api/v1/nzb/preview", { xml });
+  /** Text goes as JSON. A file goes as it is, with the options in the query. */
+  private sendNzb<T>(path: string, nzb: NzbDocument, options: Record<string, string | boolean | null> = {}): Promise<T> {
+    if (typeof nzb === "string") return this.request("POST", path, { xml: nzb, ...options });
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(options)) if (value !== null) query.set(key, String(value));
+    return this.request("POST", query.size ? `${path}?${query}` : path, nzb);
+  }
+
+  previewNzb(nzb: NzbDocument): Promise<NzbPreviewDto> {
+    return this.sendNzb("/api/v1/nzb/preview", nzb);
   }
 
   importNzb(
-    xml: string,
+    nzb: NzbDocument,
     groupName?: string,
-  ): Promise<{ imported_files: number; imported_articles: number; meta: QueryPublicationMeta }> {
-    return this.request("POST", "/api/v1/nzb/import", { xml, group_name: groupName || null });
+  ): Promise<{ imported_files: number; imported_articles: number; skipped_duplicates?: number; meta: QueryPublicationMeta }> {
+    return this.sendNzb("/api/v1/nzb/import", nzb, { group_name: groupName || null });
   }
 
-  exportNzb(fileIds: DecimalId[]): Promise<{ xml: string; file_count: number }> {
-    return this.request("POST", "/api/v1/nzb/export", { file_ids: fileIds });
+  exportNzb(fileIds: DecimalId[], allowIncomplete = false): Promise<NzbExportDto> {
+    return this.request("POST", "/api/v1/nzb/export", { file_ids: fileIds, ...(allowIncomplete && { allow_incomplete: true }) });
   }
 
-  supplementalNzb(jobId: DecimalId, xml: string): Promise<{ job_id: DecimalId; added_segments: number }> {
-    return this.request("POST", `/api/v1/jobs/${encodeURIComponent(jobId)}/supplemental-nzb`, { xml });
+  previewSupplementalNzb(jobId: DecimalId, nzb: NzbDocument): Promise<SupplementalProposalDto> {
+    return this.sendNzb(`/api/v1/jobs/${encodeURIComponent(jobId)}/supplemental-nzb/preview`, nzb);
+  }
+
+  supplementalNzb(jobId: DecimalId, nzb: NzbDocument, acceptNameMatch = false): Promise<{
+    job_id: DecimalId; added_segments: number; added_alternatives?: number; missing_parts?: number;
+  }> {
+    return this.sendNzb(`/api/v1/jobs/${encodeURIComponent(jobId)}/supplemental-nzb`, nzb, acceptNameMatch ? { accept_name_match: true } : {});
   }
 
   listArchiveEntries(fileId: DecimalId): Promise<{ file_id: DecimalId; entries: ArchiveEntryDto[] }> {

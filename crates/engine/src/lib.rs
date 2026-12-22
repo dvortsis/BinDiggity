@@ -12,5 +12,6 @@ pub mod nzb;
 pub mod policies;
 pub mod query;
 pub mod reconstruction;
+pub mod repair;
 pub mod retrieval;
 pub mod storage;

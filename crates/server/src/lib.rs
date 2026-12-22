@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+mod failure_text;
 pub mod range;
 pub mod sse;
 pub mod static_ui;

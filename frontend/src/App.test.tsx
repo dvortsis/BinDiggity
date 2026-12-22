@@ -898,6 +898,10 @@ async function setupPhase5Workspace() {
       }
       if (url === "/api/v1/nzb/import") return Response.json({ imported_files: 2, imported_articles: 42, meta: META });
       if (url === "/api/v1/nzb/export") return Response.json({ xml: "<nzb><file subject=\"p1\"/></nzb>", file_count: body.file_ids.length });
+      if (/^\/api\/v1\/jobs\/\d+\/supplemental-nzb\/preview$/.test(url)) {
+        return Response.json({ file_id: "301", expected_parts: 3, missing_parts_before: 1, missing_parts_after: 0, unmatched_files: 0, needs_confirmation: false,
+          matches: [{ subject: "set", evidence: "shared_articles", shared_articles: 2, new_parts: [3], alternative_parts: [], new_declared_bytes: 700_000 }] });
+      }
       if ((m = url.match(/^\/api\/v1\/jobs\/(\d+)\/supplemental-nzb$/))) {
         return Response.json({ job_id: m[1], added_segments: 7 });
       }
@@ -1268,6 +1272,8 @@ describe("Phase 5 complete-product workspace", () => {
     expect(byLabel<HTMLTextAreaElement>(view, "Exported NZB").value).toContain("<nzb>");
 
     setFieldValue(byLabel<HTMLInputElement>(view, "Supplemental job ID"), "88");
+    await clickAndFlush(button(view, "Review Supplemental NZB"));
+    expect(view.textContent).toContain("Adds 1 missing part (700 KB)");
     await clickAndFlush(button(view, "Attach Supplemental NZB"));
     expect(lastCall(calls, "POST", "/api/v1/jobs/88/supplemental-nzb").body).toEqual({ xml: nzbXml });
 

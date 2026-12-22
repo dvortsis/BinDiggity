@@ -263,7 +263,7 @@ fn schema_durability_and_disk_reserve() {
     let (dir, cat, epoch) = fixture();
     let writer = open_contained_catalog(&dir.0).unwrap();
     for (sql, expected) in [
-        ("SELECT max(version) FROM schema_migrations", 9),
+        ("SELECT max(version) FROM schema_migrations", 12),
         ("PRAGMA synchronous", 2),
         ("PRAGMA foreign_keys", 1),
         ("PRAGMA trusted_schema", 0),

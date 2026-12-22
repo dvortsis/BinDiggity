@@ -6,7 +6,7 @@ A private, single-user Usenet binaries browser. It crawls newsgroup headers from
 
 ## Known limits today
 
-- Files larger than 128 MiB cannot be previewed or downloaded (retrieval is in memory).
+- NZB export is the only handoff to SABnzbd or NZBGet; there is no direct connection to them.
 - The catalog is SQLite only. It is fast to about 100k files per query population and slows beyond that; the RocksDB cold tier that fixes this is built but not connected.
 - Provider passwords are encrypted at rest on Windows (DPAPI) but not on Linux/Docker, where they are protected by file permissions only.
 - No video transcoding, no scheduled crawls, no detached or full-screen viewer.

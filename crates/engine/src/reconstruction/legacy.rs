@@ -139,6 +139,87 @@ pub fn decode_uuencode(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     Err(DecodeError::Format)
 }
 
+/// One article of a uuencoded post. Posters split the encoded text at line ends, so
+/// each article decodes on its own, but only the first has `begin` and the last `end`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UuFragment {
+    pub name: Option<Vec<u8>>,
+    pub ended: bool,
+    pub data: Vec<u8>,
+}
+
+/// Decodes the uuencoded lines of one article body (CRLF line ends, dot-unstuffed).
+/// Text before the first encoded line and after the last one is ignored. Trailing
+/// spaces that a gateway stripped from a line are restored.
+pub fn decode_uu_fragment(body: &[u8]) -> Result<UuFragment> {
+    let mut lines = body
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .peekable();
+    let mut fragment = UuFragment {
+        name: None,
+        ended: false,
+        data: Vec::with_capacity(body.len() / 4 * 3),
+    };
+    // A full line carries 45 bytes and starts with 'M'. A shorter one is only
+    // trusted after `begin`, because ordinary words can look like one.
+    let full = |l: &[u8]| l.first() == Some(&b'M') && uu_line(l).is_some();
+    loop {
+        let line = lines.peek().ok_or(DecodeError::Format)?;
+        if let Some(rest) = line.strip_prefix(b"begin ") {
+            if let [m @ .., b' '] = rest.get(..4).unwrap_or_default()
+                && m.iter().all(|b| matches!(b, b'0'..=b'7'))
+                && rest.len() > 4
+            {
+                fragment.name = Some(rest[4..].to_vec());
+                lines.next();
+                break;
+            }
+        } else if full(line) {
+            break;
+        }
+        lines.next();
+    }
+    let mut zero = false;
+    for line in lines {
+        if line == b"end" && (zero || !fragment.data.is_empty()) {
+            fragment.ended = true;
+            break;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let Some(data) = uu_line(line) else { break };
+        zero = data.is_empty();
+        fragment.data.extend_from_slice(&data);
+    }
+    if fragment.data.is_empty() && !fragment.ended {
+        return Err(DecodeError::Format);
+    }
+    Ok(fragment)
+}
+
+fn uu_line(line: &[u8]) -> Option<Vec<u8>> {
+    let (&count, encoded) = line.split_first()?;
+    let n = usize::from(sextet(count).ok()?);
+    let width = n.div_ceil(3) * 4;
+    // Some encoders append a checksum character.
+    if n > 45 || encoded.len() > width + 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n + 2);
+    for at in (0..width).step_by(4) {
+        let mut v = [0u8; 4];
+        for (i, v) in v.iter_mut().enumerate() {
+            *v = sextet(encoded.get(at + i).copied().unwrap_or(b' ')).ok()?;
+        }
+        let [a, b, c, d] = v;
+        out.extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]);
+    }
+    out.truncate(n);
+    Some(out)
+}
+
 fn sextet(byte: u8) -> Result<u8> {
     if !(32..=96).contains(&byte) {
         return Err(DecodeError::Format);
@@ -149,6 +230,46 @@ fn sextet(byte: u8) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uu_encode(data: &[u8]) -> Vec<String> {
+        data.chunks(45)
+            .map(|chunk| {
+                let mut line = String::from((32 + chunk.len() as u8) as char);
+                for g in chunk.chunks(3) {
+                    let b = [g[0], *g.get(1).unwrap_or(&0), *g.get(2).unwrap_or(&0)];
+                    for v in [
+                        b[0] >> 2,
+                        (b[0] & 3) << 4 | b[1] >> 4,
+                        (b[1] & 15) << 2 | b[2] >> 6,
+                        b[2] & 63,
+                    ] {
+                        line.push(if v == 0 { '`' } else { (32 + v) as char });
+                    }
+                }
+                line
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uu_fragments_rejoin_in_order_and_ignore_surrounding_text() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 256) as u8).collect();
+        let lines = uu_encode(&data);
+        let first = format!(
+            "Holiday picture, part 1\r\n\r\nbegin 644 my photo.jpg\r\n{}\r\n",
+            lines[..10].join("\r\n")
+        );
+        let last = format!(
+            "part 2\r\n{}\r\n`\r\nend\r\n-- \r\nsignature\r\n",
+            lines[10..].join("\r\n")
+        );
+        let a = decode_uu_fragment(first.as_bytes()).unwrap();
+        let b = decode_uu_fragment(last.as_bytes()).unwrap();
+        assert_eq!(a.name.as_deref(), Some(&b"my photo.jpg"[..]));
+        assert!(!a.ended && b.ended && b.name.is_none());
+        assert_eq!([a.data, b.data].concat(), data);
+        assert!(decode_uu_fragment(b"just some text\r\nand more\r\n").is_err());
+    }
 
     #[test]
     fn decode_uuencode_and_mime_base64_attachments() {

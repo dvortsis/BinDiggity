@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import type { ApiClient } from "../api";
-import type { DecimalId, DurableJobDto } from "../contracts";
+import { errorText, type ApiClient } from "../api";
+import type { DecimalId, DurableJobDto, NzbDocument } from "../contracts";
+import { readNzbFile, SupplementalNzb } from "./NzbExchange";
+import { RepairPanel } from "./RepairPanel";
 import { NzbArchivesView } from "./WorkflowViews";
 import { SectionTabs, ReadStatus, useResource } from "./WorkspacePanels";
 import { useOperation } from "./FileDetails";
@@ -16,7 +18,26 @@ const KIND_LABELS: Record<string, string> = {
 const KIND_ICONS = { header_crawl: GroupsIcon, file_retrieve: DownloadIcon, file_download: DownloadIcon, grouping_refresh: LayersIcon };
 export function jobLabel(job: DurableJobDto) { return KIND_LABELS[job.kind] ?? job.kind.replaceAll("_", " "); }
 
-function formatJobFailureSummary(job: DurableJobDto) {
+/** What a download job works on, as far as its payload says. */
+function downloadTarget(job: DurableJobDto): { fileId: DecimalId | null; path: string | null; repair: boolean } {
+  try {
+    const payload = JSON.parse(job.payload_json) as { file_id?: unknown; dest_rel_path?: unknown; repair?: unknown };
+    return {
+      fileId: typeof payload.file_id === "string" ? payload.file_id : null,
+      path: typeof payload.dest_rel_path === "string" ? payload.dest_rel_path : null,
+      repair: payload.repair === true,
+    };
+  } catch {
+    return { fileId: null, path: null, repair: false };
+  }
+}
+
+/** Jobs that failed in an older version stored the technical text instead of a sentence. */
+const TECHNICAL_ERROR = /^(internal persistence error|invalid query AST|authentication or authorization denied|unsafe filesystem path|external file conflict)/;
+
+/** What happened to a failed job, in words for the user. */
+export function jobFailureText(job: DurableJobDto) {
+  if (job.last_error && !TECHNICAL_ERROR.test(job.last_error)) return job.last_error;
   switch (job.failure_class) {
     case "transient_remote": return "The provider was temporarily unavailable.";
     case "user_or_config_action": return "Check the job settings and provider configuration.";
@@ -35,11 +56,15 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
 }) {
   const row = useRef<HTMLLIElement>(null);
   useEffect(() => { if (focus) row.current?.focus(); }, [focus]);
-  const [xml, setXml] = useState("");
+  const [nzb, setNzb] = useState<NzbDocument>("");
   const op = useOperation();
   const id = job.job_id;
   const total = job.progress_total;
   const measured = total !== null && Number.isFinite(total) && total > 0 && Number.isFinite(job.progress_done) && job.progress_done >= 0 && job.progress_done <= total;
+  const isDownload = job.kind === "file_download";
+  const target = isDownload ? downloadTarget(job) : null;
+  // Downloads count bytes. A finished one without a known size reports a single step.
+  const amount = (n: number) => isDownload && total! > 1 ? formatBytes(n) : n.toLocaleString();
   const Icon = KIND_ICONS[job.kind] ?? QueueIcon;
   const canRetry = (job.state === "failed" || job.state === "cancelled") && typeof client.retryJob === "function";
   const hasFailure = Boolean(job.failure_class || job.last_error);
@@ -54,11 +79,12 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
   }
   return <li ref={row} tabIndex={-1} className="job-row" data-state={job.state} data-focused={focus || undefined}>
     <span className="job-kind-icon" aria-hidden="true"><Icon /></span>
-    <div className="job-identity"><strong>{jobLabel(job)} · #{id}</strong>
+    <div className="job-identity"><strong>{target?.repair ? "PAR2 repair" : jobLabel(job)} · #{id}</strong>
+      {target?.path && <small>{target.path}</small>}
       <small>Updated {formatUtc(job.updated_at_utc)} · Attempt {job.attempts} of {job.max_attempts}</small></div>
     <span className="state-pill" data-state={job.state}>{job.state === "succeeded" ? "Completed" : job.state}</span>
     <div className="job-progress">{measured ? <><progress value={job.progress_done} max={total!}
-      aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {job.progress_done.toLocaleString()} / {total!.toLocaleString()}</span></>
+      aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {amount(job.progress_done)} / {amount(total!)}</span></>
       : <span className="muted">{job.state === "running" ? "Progress not reported" : "-"}</span>}</div>
     <div className="job-actions">
       {activeJob(job) && <button aria-label={`Pause job ${id}`} disabled={op.busy} onClick={() => transition("pauseJob")}><PauseIcon size={16} />Pause</button>}
@@ -69,23 +95,27 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
       {canRetry && <button type="button" aria-label={`Retry job ${id}`} disabled={op.busy}
         onClick={() => transition("retryJob")}><RefreshIcon size={16} />Retry</button>}
     </div>
-    {hasFailure && <p className="job-error" role="note"><AlertIcon size={16} /> {formatJobFailureSummary(job)}
-      {canRetry && !op.busy && " Select Retry to try again."}</p>}
+    {hasFailure && <p className="job-error" role="note"><AlertIcon size={16} /> {jobFailureText(job)}</p>}
     <details className="job-details"><summary aria-label={`Job details for ${jobLabel(job)} #${id}`}>Job Details</summary>
       <p>Attempts {job.attempts} / {job.max_attempts}</p>
       <p>Created {formatUtc(job.created_at_utc)} · Updated {formatUtc(job.updated_at_utc)}</p>
       {hasFailure && <div><strong>Technical details</strong><dl>
         {job.failure_class && <><dt>Failure class</dt><dd><code>{job.failure_class}</code></dd></>}
-        {job.last_error && <><dt>Last error</dt><dd><code>{job.last_error}</code></dd></>}
+        {job.last_error && job.last_error !== jobFailureText(job) && <><dt>Last error</dt><dd><code>{job.last_error}</code></dd></>}
       </dl></div>}
       {job.kind === "file_download" && <>
-        <label>Supplemental NZB for job {id}<textarea disabled={op.busy} value={xml} onChange={e => setXml(e.target.value)} /></label>
-        <button disabled={op.busy || !xml.trim()} onClick={() => op.run(async () => {
-          const res = await client.supplementalNzb(id, xml);
-          status(`Added ${res.added_segments} segments to job ${id}.`);
-          setXml("");
-          refresh();
-        })}>Attach Supplemental NZB</button>
+        {target?.fileId && !target.repair && (job.state === "failed" || job.state === "cancelled") &&
+          <RepairPanel client={client} fileId={target.fileId} onQueued={jobs => {
+            status(jobs[0] ? `Queued repair as job ${jobs[0].job_id}.` : "Repair finished."); refresh();
+          }} />}
+        <label>Supplemental NZB file for job {id}<input type="file" accept=".nzb" disabled={op.busy} onChange={e => {
+          const file = e.target.files?.[0];
+          if (file) void op.run(async () => setNzb(await readNzbFile(file)));
+        }} /></label>
+        {typeof nzb === "string" ? <label>Supplemental NZB for job {id}<textarea disabled={op.busy} value={nzb} onChange={e => setNzb(e.target.value)} /></label>
+          : <p>{formatBytes(nzb.size)} NZB file loaded.</p>}
+        <SupplementalNzb client={client} jobId={id} nzb={nzb} disabled={op.busy}
+          onAttached={text => { status(text); setNzb(""); refresh(); }} />
       </>}
     </details>{op.error && <p role="alert">{op.error}</p>}</li>;
 }
@@ -193,6 +223,26 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
       {!downloads && !downloadsError && <p role="status">Loading local copies.</p>}
       {downloadsError && <p role="alert">{downloadsError} {downloadsStale ? "Showing the last successful local copy reading." : "Local copy inventory unavailable."}</p>}
       {downloads?.local_copies.length === 0 && <p className="empty-note">No managed local copies.</p>}
+      {Boolean(downloads?.partials?.length) && <section aria-label="Interrupted downloads"><h3>Interrupted downloads</h3>
+        <ul className="copy-list">{downloads!.partials!.map((part, i) => {
+          const running = [...(jobs ?? []), ...downloads!.jobs].some(job => activeJob(job) && job.kind === "file_download" && downloadTarget(job).fileId === part.file_id);
+          return <li key={`${part.file_id}:${i}`} className="copy-row">
+            <span className="job-kind-icon" aria-hidden="true"><DownloadIcon /></span>
+            <div className="job-identity"><strong>{part.dest_rel_path}</strong>
+              <small>File #{part.file_id} · Updated {formatUtc(part.updated_at_utc)}</small></div>
+            <span className="state-pill" data-state={running ? "running" : "paused"}>{running ? "In progress" : "Interrupted"}</span>
+            <span className="copy-size">{formatBytes(part.bytes_done)} of {part.byte_size === null ? "unknown" : formatBytes(part.byte_size)}</span>
+            {!running && <div className="job-actions">
+              <button type="button" aria-label={`Resume download ${part.dest_rel_path}`} onClick={() => {
+                client.enqueueDownload(part.file_id, part.dest_rel_path)
+                  .then(() => { onStatus(`Queued ${part.dest_rel_path}.`); refresh(); }, err => onStatus(errorText(err, "Could not resume the download.")));
+              }}><PlayIcon size={16} />Resume</button>
+              <ConfirmButton ariaLabel={`Discard partial download ${part.dest_rel_path}`} label="Discard" confirmLabel="Discard Parts" target={part.file_id}
+                description={`Delete the ${formatBytes(part.bytes_done)} already downloaded for ${part.dest_rel_path}?`}
+                onConfirm={async () => { await client.discardPartialDownload(part.file_id); onStatus("Partial download discarded."); refresh(); }} />
+            </div>}
+          </li>;
+        })}</ul></section>}
       <ul className="copy-list">{downloads?.local_copies.map(copy => <li key={copy.local_copy_id} className="copy-row">
         <span className="job-kind-icon" aria-hidden="true"><FolderIcon /></span>
         <div className="job-identity"><strong>{copy.managed_rel_path}</strong><small>Copy #{copy.local_copy_id} · File #{copy.file_id} · {copy.byte_size} bytes · {copy.state}</small>
