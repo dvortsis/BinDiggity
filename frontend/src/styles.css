@@ -58,7 +58,6 @@ select option:disabled, .pill-select select option:disabled { background: var(--
 @container canvas (width < 52rem) {
   .job-columns { display: none; }
   .job-row, .copy-row { grid-template-columns: 40px minmax(0, 1fr) auto; }
-  .job-progress, .job-actions, .copy-size { grid-column: 2 / -1; justify-content: flex-start; }
 }
 .status-footer, .footer-summary { flex-wrap: wrap; }
 .footer-status { flex: 1 1 12rem; min-width: 0; white-space: normal; }

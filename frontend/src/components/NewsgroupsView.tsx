@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
-import type { CrawlDirection, DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, GroupRemovalPlanDto, NewsgroupDto, ProviderDto } from "../contracts";
-import { useCrawlQueue, type CrawlOptions, type FollowResult } from "./crawlQueue";
+import type { DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, GroupRemovalPlanDto, NewsgroupDto, ProviderDto } from "../contracts";
+import { GroupCrawl } from "./GroupCrawl";
+import { useCrawlQueue } from "./crawlQueue";
 import { Modal } from "./interaction";
 import { formatBytes } from "./StorageBackupPanel";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
@@ -23,80 +24,6 @@ interface Props {
   onBrowse: (id: DecimalId) => void;
   onProviders: () => void;
   onTransfers: (id: DecimalId) => void;
-}
-
-const crawlWindows = [[50000, "50K"], [250000, "250K"], [1000000, "1M"]] as const;
-
-function GroupCrawl({ client, group, providers, onJobChanged, onTransfers, refresh }: Pick<Props,
-  "client" | "onJobChanged" | "onTransfers" | "refresh"> & { group: NewsgroupDto; providers: ProviderDto[] }) {
-  const [provider, setProvider] = useState(providers[0].endpoint_id);
-  const [confirmed, setConfirmed] = useState<FollowResult | null>(null);
-  const [job, setJob] = useState<{ id: DecimalId; direction: CrawlDirection } | null>(null);
-  const [preset, setPreset] = useState(group.followed ? "new" : "50000");
-  const [rangeStart, setRangeStart] = useState("");
-  const [rangeEnd, setRangeEnd] = useState("");
-  const [backfillCount, setBackfillCount] = useState(50000);
-  const rangeErrorId = useId();
-  const op = useOperation();
-  const crawl = useCrawlQueue(client);
-  const available = providers.some(p => p.endpoint_id === provider);
-  const followed = group.followed || !!confirmed;
-  const start = Number(rangeStart), end = Number(rangeEnd);
-  const startValid = Number.isSafeInteger(start) && start >= 1;
-  const endValid = Number.isSafeInteger(end) && end >= 1 && (!startValid || end >= start);
-  const rangeInvalid = preset === "custom" && (!startValid || !endValid);
-
-  function enqueue(options: CrawlOptions) {
-    return op.run(async () => {
-      const follow = confirmed ?? await client.createGroup({ endpoint_id: provider, group_name: group.group_name, followed: true });
-      setConfirmed(follow);
-      if (!group.followed) refresh();
-      await crawl.queue(follow, options, queued => {
-        setJob({ id: queued.job_id, direction: options.direction ?? "forward" });
-        onJobChanged();
-      });
-    });
-  }
-
-  function crawlForward() {
-    if (rangeInvalid) return;
-    if (preset === "custom") return enqueue({ range_start: start, range_end: end });
-    if (preset === "new") return enqueue({});
-    if (preset === "full") return enqueue({ backfill: true, initial_window: 0 });
-    return enqueue({ initial_window: Number(preset) });
-  }
-
-  return <div className="group-crawl"><div className="field-row"><label>Provider <select value={available ? provider : ""} disabled={op.busy}
-    onChange={e => { setProvider(e.target.value); setConfirmed(null); setJob(null); crawl.dismiss(); }}>
-    {!available && <option value="">Choose a provider</option>}
-    {providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
-    <label>Window preset <select value={preset} disabled={op.busy} onChange={e => { setPreset(e.target.value); setJob(null); crawl.dismiss(); }}>
-      {group.followed && <option value="new">New since last crawl</option>}
-      {crawlWindows.map(([count, label]) => <option key={count} value={count}>Recent {label}</option>)}
-      <option value="full">Full group</option><option value="custom">Custom range</option>
-    </select></label>
-    {preset === "custom" && <>
-      <label>Range start <input type="number" min="1" required value={rangeStart} disabled={op.busy}
-        aria-invalid={!startValid} aria-describedby={!startValid ? rangeErrorId : undefined}
-        onChange={e => { setRangeStart(e.target.value); setJob(null); }} /></label>
-      <label>Range end <input type="number" min={startValid ? start : 1} required value={rangeEnd} disabled={op.busy}
-        aria-invalid={!endValid} aria-describedby={!endValid ? rangeErrorId : undefined}
-        onChange={e => { setRangeEnd(e.target.value); setJob(null); }} /></label>
-      {rangeInvalid && <small id={rangeErrorId}>Enter whole article numbers starting at 1. Range end must be at least range start.</small>}
-    </>}
-    <button aria-label={(followed ? "Crawl Now " : "Follow and Crawl ") + group.group_name}
-      disabled={!available || op.busy || rangeInvalid || job?.direction === "forward"} onClick={crawlForward}>
-      {followed ? "Crawl Now" : "Follow and Crawl"}</button></div>
-    {followed && <div className="field-row">
-      <label>Older header count <select value={backfillCount} disabled={op.busy} onChange={e => { setBackfillCount(Number(e.target.value)); setJob(null); }}>
-        {crawlWindows.map(([count, label]) => <option key={count} value={count}>{label}</option>)}
-      </select></label>
-      <button aria-label={"Crawl older headers " + group.group_name} disabled={!available || op.busy || job?.direction === "backward"}
-        onClick={() => enqueue({ direction: "backward", backfill_count: backfillCount })}>Crawl older headers</button>
-    </div>}
-    {crawl.prompt}
-    {job && <div><button onClick={() => onTransfers(job.id)}>View job {job.id} in Queue</button></div>}
-    {op.error && <p role="alert">{op.error}</p>}</div>;
 }
 
 export function NewsgroupsView({ client, providers, groups, error, refresh, onJobChanged, initialGroup = "", initialProvider, onBrowse, onProviders, onTransfers, onGroupRemoved, onStatus, onUndoNotice }: Props) {
