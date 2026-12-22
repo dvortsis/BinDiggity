@@ -156,18 +156,23 @@ function CrawlSize({ client, groupName, follow, options }: {
   const request = JSON.stringify({ group_name: groupName,
     ...(follow && { group_id: follow.group.group_id, epoch_id: follow.epoch_id }), ...options });
   const [answer, setAnswer] = useState<{ request: string; estimate: CrawlEstimateDto | null } | null>(null);
+  const [found, setFound] = useState<{ request: string; share: number } | null>(null);
   useEffect(() => {
-    let current = true;
+    const stop = new AbortController();
     // Each answer costs the provider a connection, so wait until typing stops.
     const timer = setTimeout(async () => {
-      const estimate = await client.estimateCrawl(JSON.parse(request)).catch(() => null);
-      if (current) setAnswer({ request, estimate });
+      const estimate = await client.estimateCrawl(JSON.parse(request), {
+        signal: stop.signal,
+        onSearching: share => { if (!stop.signal.aborted) setFound({ request, share }); },
+      }).catch(() => null);
+      if (!stop.signal.aborted) setAnswer({ request, estimate });
     }, 500);
-    return () => { current = false; clearTimeout(timer); };
+    return () => { stop.abort(); clearTimeout(timer); };
   }, [client, request]);
 
   const estimate = answer?.request === request ? answer.estimate : undefined;
-  return <p className="muted" role="status">{estimate === undefined ? "Checking the size…"
+  return <p className="muted" role="status">{estimate === undefined
+      ? found?.request === request ? `Finding these dates at your provider… ${Math.round(found.share * 100)}%` : "Checking the size…"
     : estimate === null ? "The size is unknown because the provider did not answer."
     : describe(estimate, options.stop_at_catalog_bytes)}</p>;
 }
@@ -178,6 +183,7 @@ function describe(estimate: CrawlEstimateDto, stopAt?: number) {
   const after = catalog_total_bytes + catalog_bytes;
   return [
     `${headers.toLocaleString()} header${headers === 1 ? "" : "s"}, estimated at ${seconds < 60 ? "under a minute" : `about ${roughDuration(seconds)}`} and ${formatBytes(catalog_bytes)}.`,
+    estimate.speed_measured ? "" : "The time is a cautious guess until a crawl from this provider has been measured.",
     `The catalog is ${formatBytes(catalog_total_bytes)} and ${formatBytes(volume_free_bytes)} is free.`,
     stopAt !== undefined && after > stopAt ? "The crawl will probably stop at your limit before it finishes." : "",
     catalog_bytes > volume_free_bytes ? "This probably needs more space than is free." : "",
