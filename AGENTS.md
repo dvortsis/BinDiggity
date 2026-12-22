@@ -10,6 +10,7 @@
 - `crates/contracts/` — Frozen shared IDs (64-bit decimal-string serialized), wire DTOs, error taxonomy, `semantic_version: 1` `QueryAst`, worker report schema.
 - `crates/engine/` — Core modular monolith (`nntp`, `catalog`, `reconstruction`, `query`, `grouping`, `retrieval`, `media`, `downloads`, `jobs`, `policies`, `storage`).
 - `crates/media-worker/` — Dedicated OS-sandboxed media decoder binary (`AppContainer` + `JobObject` on Windows; `Landlock` + `seccomp-bpf` + `RLIMIT_*` + `PR_SET_PDEATHSIG` on Linux).
+- `crates/video-job/` — The FFmpeg jobs and their command-line arguments, shared by the worker (Linux) and the broker (Windows).
 - `crates/server/` — Axum HTTP + SSE + RFC 9110 Range server & unified same-origin auth.
 - `crates/cold-store/` — RocksDB cold tier with a contained C++ filesystem shim. Linked but **not opened by the shipped runtime** (see [PLAN_AMENDMENTS_v21.1.md](docs/specifications/PLAN_AMENDMENTS_v21.1.md) §2).
 - `crates/desktop/` — `bindiggity-app` binary: configuration, private-root selection (Win32 folder picker), media-worker broker, health check. The Tauri 2 / WebView2 shell is **planned, not implemented**; the UI is opened in a browser today.

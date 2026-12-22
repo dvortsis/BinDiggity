@@ -19,6 +19,7 @@ A private, single-user Usenet binaries browser. It crawls newsgroup headers from
 | `crates/engine` | NNTP client, catalog, reconstruction, query, grouping, retrieval, media, jobs, policies, storage |
 | `crates/cold-store` | RocksDB cold tier (built, not yet used by the runtime) |
 | `crates/media-worker` | Sandboxed image decoder (AppContainer + Job Object on Windows; Landlock + seccomp on Linux) |
+| `crates/video-job` | FFmpeg jobs and their arguments, shared by the worker and the launcher |
 | `crates/server` | HTTP, SSE and Range API with same-origin authentication |
 | `crates/desktop` | `bindiggity-app` launcher binary |
 | `frontend` | React + TypeScript + Vite user interface |

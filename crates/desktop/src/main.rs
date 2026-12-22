@@ -204,6 +204,7 @@ fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
     #[cfg(target_os = "linux")]
     let _verified = bindiggity_desktop::container_fs::verify_catalog_directory(&catalog_dir)?;
     let catalog = Arc::new(SqliteCatalog::open(&catalog_dir)?);
+    let scratch = root.path().join("scratch");
     let state = AppState::new(
         catalog,
         AuthManager::new(mode),
@@ -231,8 +232,7 @@ fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
         }
     };
     if let Some(worker) = worker {
-        #[cfg(target_os = "linux")]
-        attach_video_tools(&state, &worker)?;
+        attach_video_tools(&state, &worker, &scratch)?;
         state.attach_thumbnail_decoder(Arc::new(
             bindiggity_desktop::worker_broker::WorkerBroker::new(&worker)?,
         ));
@@ -242,19 +242,19 @@ fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
 
 /// FFmpeg from `BINDIGGITY_FFMPEG`, or else next to the application, with `ffprobe` beside it.
 /// Without it the browser still plays what it supports by itself.
-#[cfg(target_os = "linux")]
-fn attach_video_tools(state: &AppState, worker: &std::path::Path) -> AppResult<()> {
+fn attach_video_tools(state: &AppState, worker: &Path, scratch: &Path) -> AppResult<()> {
     let ffmpeg = match env::var_os("BINDIGGITY_FFMPEG").filter(|path| !path.is_empty()) {
         Some(path) => PathBuf::from(path),
         None => {
-            let bundled = env::current_exe()?.with_file_name("ffmpeg");
+            let bundled =
+                env::current_exe()?.with_file_name(format!("ffmpeg{}", env::consts::EXE_SUFFIX));
             if !bundled.is_file() {
                 return Ok(());
             }
             bundled
         }
     };
-    match bindiggity_desktop::video_tools::VideoTools::new(worker, &ffmpeg) {
+    match bindiggity_desktop::video_tools::VideoTools::new(worker, &ffmpeg, scratch) {
         Ok(tools) => state
             .media_coordinator
             .attach_playback_engine(Arc::new(tools)),

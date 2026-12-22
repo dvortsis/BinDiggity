@@ -1,12 +1,13 @@
 use super::*;
 use bindiggity_engine::media::playback::{AudioOutput, OutputContainer, VideoOutput};
+use std::fs::File;
 use std::process::Command;
 use std::sync::Arc;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `BINDIGGITY_TEST_FFMPEG`, or the system's FFmpeg. CI sets the variable, so there a missing
-/// tool fails the test. The same program makes the samples and is run in the sandbox.
+/// `BINDIGGITY_TEST_FFMPEG`, or the system's FFmpeg, makes the samples. CI sets the variable, so
+/// there a missing tool fails the test.
 fn ffmpeg() -> Option<PathBuf> {
     let required = std::env::var_os("BINDIGGITY_TEST_FFMPEG").map(PathBuf::from);
     if let Some(path) = &required {
@@ -19,13 +20,26 @@ fn ffmpeg() -> Option<PathBuf> {
     found
 }
 
+/// The program that runs in the sandbox: the small build that ships when
+/// `BINDIGGITY_TEST_SHIPPED_FFMPEG` names it, or else the one that makes the samples.
+fn confined(ffmpeg: &Path) -> PathBuf {
+    std::env::var_os("BINDIGGITY_TEST_SHIPPED_FFMPEG").map_or_else(|| ffmpeg.into(), PathBuf::from)
+}
+
+fn tools(ffmpeg: &Path, samples: &Samples) -> VideoTools {
+    VideoTools::new(&worker(), &confined(ffmpeg), &samples.0).unwrap()
+}
+
 fn worker() -> PathBuf {
     std::env::current_exe()
         .unwrap()
         .parent()
         .and_then(Path::parent)
         .unwrap()
-        .join("bindiggity-media-worker")
+        .join(format!(
+            "bindiggity-media-worker{}",
+            std::env::consts::EXE_SUFFIX
+        ))
 }
 
 struct Samples(PathBuf);
@@ -74,15 +88,19 @@ fn collect(tools: &VideoTools, input: &MediaInput, recipe: StreamRecipe, start: 
 fn samples_are_inspected_seeked_and_repackaged_in_the_sandbox() {
     let Some(ffmpeg) = ffmpeg() else { return };
     let samples = Samples::new("video_seek");
-    let tools = VideoTools::new(&worker(), &ffmpeg).unwrap();
+    let tools = tools(&ffmpeg, &samples);
     assert!(tools.describe().starts_with("FFmpeg "));
 
     let avc = ["-c:v", "mpeg4", "-c:a", "aac"];
     let indexed = samples.make(&ffmpeg, "indexed.mkv", &avc);
+    // Its index is at the end, so it can only be read by seeking.
+    let index_last = samples.make(&ffmpeg, "index_last.mp4", &avc);
     let unindexed = samples.make(&ffmpeg, "unindexed.ts", &avc);
     for (input, slack) in [
         (memory(&indexed), 0),
         (MediaInput::File(File::open(&indexed).unwrap()), 0),
+        (memory(&index_last), 0),
+        (MediaInput::File(File::open(&index_last).unwrap()), 0),
         (memory(&unindexed), 100),
     ] {
         let info = tools.inspect(&input, TIMEOUT).unwrap();
@@ -125,7 +143,7 @@ fn samples_are_inspected_seeked_and_repackaged_in_the_sandbox() {
 fn a_conversion_plays_from_the_exact_position_and_ends_when_dropped() {
     let Some(ffmpeg) = ffmpeg() else { return };
     let samples = Samples::new("video_convert");
-    let tools = VideoTools::new(&worker(), &ffmpeg).unwrap();
+    let tools = tools(&ffmpeg, &samples);
     let old = samples.make(&ffmpeg, "old.avi", &["-c:v", "mpeg4", "-c:a", "ac3"]);
     let input = memory(&old);
     let recipe = StreamRecipe {
@@ -149,7 +167,8 @@ fn a_conversion_plays_from_the_exact_position_and_ends_when_dropped() {
 #[test]
 fn files_that_are_not_video_are_refused() {
     let Some(ffmpeg) = ffmpeg() else { return };
-    let tools = VideoTools::new(&worker(), &ffmpeg).unwrap();
+    let samples = Samples::new("video_refused");
+    let tools = tools(&ffmpeg, &samples);
     // A playlist must not make the worker open anything else.
     let playlist = b"#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n".to_vec();
     for bytes in [vec![], vec![0x55; 100_000], playlist] {
@@ -176,4 +195,32 @@ fn reports_are_read_defensively() {
         parse_pictures(b"0.083,K__\nN/A,__\n2.0001,___\n"),
         [(83, true), (2_001, false)]
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_confined_tool_reads_its_input_and_no_path() {
+    use crate::worker_broker::platform::{Limits, start_confined};
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let samples = Samples::new("video_path");
+    let sample = samples.make(&ffmpeg, "a sample.mp4", &["-c:v", "mpeg4", "-c:a", "aac"]);
+    let ffprobe = confined(&ffmpeg).with_file_name("ffprobe.exe");
+    let formats = |url: &str| {
+        let (_process, mut output) = start_confined(
+            &ffprobe,
+            &format!("ffprobe -v quiet -show_entries format=format_name -of csv=p=0 \"{url}\""),
+            File::open(&sample).unwrap().into(),
+            Limits {
+                cpu_seconds: 20,
+                memory_bytes: 1 << 30,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut report = String::new();
+        output.read_to_string(&mut report).unwrap();
+        report
+    };
+    assert!(formats("fd:").contains("mp4"));
+    assert_eq!(formats(sample.to_str().unwrap()), "");
 }

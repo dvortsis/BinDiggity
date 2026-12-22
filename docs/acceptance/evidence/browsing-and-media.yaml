@@ -48,6 +48,9 @@ entries:
   - crates/desktop/src/video_tools_tests.rs::a_conversion_plays_from_the_exact_position_and_ends_when_dropped
   - crates/desktop/src/video_tools_tests.rs::files_that_are_not_video_are_refused
   - crates/desktop/src/video_tools_tests.rs::reports_are_read_defensively
+  - crates/desktop/src/video_tools_tests.rs::a_confined_tool_reads_its_input_and_no_path
+  - crates/desktop/src/video_tools_windows.rs::windows_reads_back_the_same_arguments
+  - crates/desktop/src/video_tools_windows.rs::a_file_from_memory_is_written_once_and_leaves_nothing_behind
   - crates/server/tests/playback_and_schedule_gate.rs::plans_follow_the_browser_the_policy_and_blocks
   - crates/server/tests/playback_and_schedule_gate.rs::a_generated_stream_ends_when_replaced_left_or_revoked
   - crates/server/tests/playback_and_schedule_gate.rs::only_two_videos_are_generated_at_once
@@ -55,8 +58,10 @@ entries:
   - "frontend/src/viewer/playback.test.tsx::offers conversion, and turns it on only when asked"
   files:
   - packaging/ffmpeg/build.sh
+  - packaging/ffmpeg/build-windows.sh
+  - .github/workflows/ci.yml
   - packaging/ffmpeg/configure-flags.txt
-  gap: Repackaging and conversion work on Linux only; Windows has no confined FFmpeg yet. Two viewers of the same file each run their own worker. The time and output limits have no test.
+  gap: Two viewers of the same file each run their own worker. The time and output limits have no test.
 - id: MRC-023
   status: partial
   tests:

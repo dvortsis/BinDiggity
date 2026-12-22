@@ -14,6 +14,9 @@ bindiggity-contracts = { path = "../contracts" }
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+bindiggity-video-job = { path = "../video-job" }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 

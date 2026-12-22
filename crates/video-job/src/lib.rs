@@ -1,12 +1,10 @@
-//! Runs FFmpeg or ffprobe on standard input. The broker names the job; the arguments are built
-//! here, after the process confined itself, so no file name, address or option comes from media
-//! or from a request.
+//! What FFmpeg or ffprobe is asked to do with its standard input. Every argument is built here
+//! from a typed job, so no file name, address or option comes from media or from a request.
+//!
+//! On Linux the media worker builds them after it confined itself, and then becomes the tool.
+//! Windows cannot replace a process, so there the broker starts the tool confined.
 
-use crate::linux::{self, Limits};
 use serde::Deserialize;
-use std::io;
-use std::os::unix::process::CommandExt;
-use std::process::Command;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +50,15 @@ pub enum Job {
     },
 }
 
+/// Standard input, opened so that it can be seeked. FFmpeg before 6.0 has no `fd:` protocol.
+#[cfg(not(windows))]
 const INPUT: &str = "/proc/self/fd/0";
+#[cfg(not(windows))]
+const PROTOCOLS: &str = "file,pipe";
+#[cfg(windows)]
+const INPUT: &str = "fd:";
+#[cfg(windows)]
+const PROTOCOLS: &str = "fd,pipe";
 /// Demuxers that read one self-contained file. Playlists and lists of files are not among them.
 const FORMATS: &str =
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,asf,flv,ogg,rm";
@@ -66,23 +72,27 @@ fn seconds(ms: i64) -> String {
     )
 }
 
+/// Address space on Linux and committed memory on Windows, for every job.
+pub const MEMORY_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
 impl Job {
-    pub fn limits(self) -> &'static Limits {
+    /// Processor time that the job may use.
+    pub fn cpu_seconds(self) -> u64 {
         match self {
-            Self::Version | Self::Inspect | Self::Pictures { .. } => &linux::INSPECT,
+            Self::Version | Self::Inspect | Self::Pictures { .. } => 20,
             Self::Stream { video, audio, .. } if video == Video::Vp9 || audio == Audio::Opus => {
-                &linux::CONVERT
+                12 * 60 * 60
             }
-            Self::Stream { .. } => &linux::REPACKAGE,
+            Self::Stream { .. } => 30 * 60,
         }
     }
 
-    fn arguments(self) -> Vec<String> {
+    pub fn arguments(self) -> Vec<String> {
         let mut args: Vec<String> = Vec::new();
         let mut add = |list: &[&str]| args.extend(list.iter().map(|arg| arg.to_string()));
         let input = [
             "-protocol_whitelist",
-            "file,pipe",
+            PROTOCOLS,
             "-format_whitelist",
             FORMATS,
             "-probesize",
@@ -193,10 +203,5 @@ impl Job {
             }
         }
         args
-    }
-
-    /// Replaces this process with the tool. Returns only when that failed.
-    pub fn exec(self, tool: &std::path::Path) -> io::Error {
-        Command::new(tool).args(self.arguments()).env_clear().exec()
     }
 }

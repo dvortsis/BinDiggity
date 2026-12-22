@@ -3,7 +3,7 @@
 pub mod bootstrap;
 #[cfg(target_os = "linux")]
 pub mod container_fs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod video_tools;
 #[cfg(any(target_os = "linux", windows))]
 pub mod worker_broker;

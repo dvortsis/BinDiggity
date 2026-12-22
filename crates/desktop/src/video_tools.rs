@@ -1,20 +1,23 @@
 //! FFmpeg and ffprobe behind the media worker's sandbox (`MRC-020`, `MRC-022`).
 
-use crate::worker_broker::platform::{Launcher, Process};
-use crate::worker_broker::status;
+use crate::worker_broker::platform::Process;
 use bindiggity_contracts::ContractError;
 use bindiggity_engine::media::playback::{
     MediaInfo, MediaInput, PlaybackEngine, RunningStream, StreamRecipe, VideoInfo,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::fd::FromRawFd;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+#[path = "video_tools_linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "video_tools_windows.rs"]
+mod platform;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPORT_BYTES: u64 = 1024 * 1024;
@@ -22,7 +25,7 @@ const MAX_REPORT_BYTES: u64 = 1024 * 1024;
 const KEYFRAME_SEARCH_MS: i64 = 60_000;
 
 pub struct VideoTools {
-    launcher: Launcher,
+    runner: platform::Runner,
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
     description: String,
@@ -52,42 +55,6 @@ fn before_deadline<T: Send + 'static>(
         ));
     }
     Ok((process, result.expect("checked above")?))
-}
-
-/// A sealed, anonymous copy of the bytes that can be opened and seeked like a file.
-fn memory_file(bytes: &[u8]) -> io::Result<File> {
-    // SAFETY: the name is NUL-terminated; on success this owns the new descriptor.
-    let mut file = unsafe {
-        let fd = libc::memfd_create(
-            c"media".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        );
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        File::from_raw_fd(fd)
-    };
-    file.write_all(bytes)?;
-    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    // SAFETY: scalar arguments on a descriptor owned by `file`.
-    if unsafe {
-        libc::fcntl(
-            std::os::fd::AsRawFd::as_raw_fd(&file),
-            libc::F_ADD_SEALS,
-            seals,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(file)
-}
-
-fn descriptor(input: &MediaInput) -> io::Result<Stdio> {
-    Ok(match input {
-        MediaInput::Memory(bytes) => memory_file(bytes)?.into(),
-        MediaInput::File(file) => file.try_clone()?.into(),
-    })
 }
 
 fn milliseconds(seconds: &str) -> Option<i64> {
@@ -171,17 +138,20 @@ fn parse_pictures(list: &[u8]) -> Vec<(i64, bool)> {
 }
 
 impl VideoTools {
-    /// Checks that both tools start inside the sandbox.
-    pub fn new(worker: &Path, ffmpeg: &Path) -> io::Result<Self> {
+    /// Checks that both tools start inside the sandbox. `scratch` is a private directory where
+    /// Windows keeps a file from memory while it plays. Linux needs no copy on disk.
+    pub fn new(worker: &Path, ffmpeg: &Path, scratch: &Path) -> io::Result<Self> {
         let ffmpeg = ffmpeg.canonicalize()?;
         let mut tools = Self {
-            launcher: Launcher::new(worker.canonicalize()?)?,
-            ffprobe: ffmpeg.with_file_name("ffprobe").canonicalize()?,
+            runner: platform::Runner::new(worker, scratch)?,
+            ffprobe: ffmpeg
+                .with_file_name(format!("ffprobe{}", std::env::consts::EXE_SUFFIX))
+                .canonicalize()?,
             ffmpeg,
             description: String::new(),
         };
         for tool in [&tools.ffprobe, &tools.ffmpeg] {
-            let report = tools.report(tool, &json!({"op":"version"}), Stdio::null())?;
+            let report = tools.report(tool, &json!({"op":"version"}), None, START_TIMEOUT)?;
             let report = String::from_utf8_lossy(&report);
             let mut words = report.split_whitespace();
             let (Some(_), Some("version"), Some(version)) =
@@ -195,26 +165,14 @@ impl VideoTools {
         Ok(tools)
     }
 
-    fn start(&self, tool: &Path, job: &Value, input: Stdio) -> io::Result<(Process, ChildStdout)> {
-        let (process, mut output) = self.launcher.tool(tool, job, input)?;
-        before_deadline(process, START_TIMEOUT, move || {
-            status(&mut output, "SANDBOX_READY")?;
-            Ok(output)
-        })
-    }
-
-    fn report(&self, tool: &Path, job: &Value, input: Stdio) -> io::Result<Vec<u8>> {
-        self.report_within(tool, job, input, START_TIMEOUT)
-    }
-
-    fn report_within(
+    fn report(
         &self,
         tool: &Path,
         job: &Value,
-        input: Stdio,
+        input: Option<&MediaInput>,
         timeout: Duration,
     ) -> io::Result<Vec<u8>> {
-        let (process, output) = self.start(tool, job, input)?;
+        let (process, output) = self.runner.start(tool, job, input)?;
         let (_, report) = before_deadline(process, timeout, move || {
             let mut report = Vec::new();
             output.take(MAX_REPORT_BYTES).read_to_end(&mut report)?;
@@ -230,10 +188,13 @@ impl PlaybackEngine for VideoTools {
     }
 
     fn inspect(&self, input: &MediaInput, timeout: Duration) -> Result<MediaInfo, ContractError> {
-        let report = descriptor(input)
-            .and_then(|input| {
-                self.report_within(&self.ffprobe, &json!({"op":"inspect"}), input, timeout)
-            })
+        let report = self
+            .report(
+                &self.ffprobe,
+                &json!({"op":"inspect"}),
+                Some(input),
+                timeout,
+            )
             .map_err(unavailable)?;
         parse_report(&report)
             .ok_or_else(|| ContractError::InvalidQuery("not a readable video file".into()))
@@ -250,17 +211,14 @@ impl PlaybackEngine for VideoTools {
             .unwrap_or(i64::MAX / 2)
             .saturating_add(info.start_ms);
         let list = |from_ms: i64, to_ms: Option<i64>| {
-            descriptor(input)
-                .and_then(|input| {
-                    self.report_within(
-                        &self.ffprobe,
-                        &json!({"op":"pictures","from_ms":from_ms,"to_ms":to_ms}),
-                        input,
-                        timeout,
-                    )
-                })
-                .map(|report| parse_pictures(&report))
-                .map_err(unavailable)
+            self.report(
+                &self.ffprobe,
+                &json!({"op":"pictures","from_ms":from_ms,"to_ms":to_ms}),
+                Some(input),
+                timeout,
+            )
+            .map(|report| parse_pictures(&report))
+            .map_err(unavailable)
         };
         // An indexed container goes straight to the right picture. Others land near it.
         let direct = list(target, None)?
@@ -291,8 +249,9 @@ impl PlaybackEngine for VideoTools {
         let mut job = json!(recipe);
         job["op"] = json!("stream");
         job["start_ms"] = json!(start_ms);
-        let (process, output) = descriptor(input)
-            .and_then(|input| self.start(&self.ffmpeg, &job, input))
+        let (process, output) = self
+            .runner
+            .start(&self.ffmpeg, &job, Some(input))
             .map_err(unavailable)?;
         Ok(RunningStream {
             output: Box::new(output),

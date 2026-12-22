@@ -26,16 +26,13 @@ pub const DECODE: Limits = Limits {
     open_files: 16,
 };
 
-const fn tool(cpu_seconds: u64) -> Limits {
+pub fn tool(cpu_seconds: u64) -> Limits {
     Limits {
-        address_space: 3 * 1024 * 1024 * 1024,
+        address_space: bindiggity_video_job::MEMORY_BYTES,
         cpu_seconds,
         open_files: 32,
     }
 }
-pub const INSPECT: Limits = tool(20);
-pub const REPACKAGE: Limits = tool(30 * 60);
-pub const CONVERT: Limits = tool(12 * 60 * 60);
 
 pub fn lockdown(parent: libc::pid_t, limits: &Limits, tool: Option<&Path>) -> io::Result<()> {
     // SAFETY: scalar prctl arguments. Check the parent immediately after arming the signal.
