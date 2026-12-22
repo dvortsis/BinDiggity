@@ -129,7 +129,7 @@ If the log says that permission was denied, run `chown 99:100 /mnt/cache/appdata
 
 ## Build the files yourself
 
-You need Docker and a copy of this repository. The first build takes about half an hour.
+You need Docker and a copy of this repository. The first build takes 10 to 30 minutes.
 
 ```sh
 # The Docker image, for Docker, Compose and Unraid
