@@ -1,0 +1,63 @@
+name: Linux packages
+# Builds and tests the Docker image and the download for Linux without Docker. Publishes nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: Keep the results as artifacts of this run
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      keep:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - run: docker build -f packaging/docker/Dockerfile -t ghcr.io/dvortsis/bindiggity:build .
+      - run: docker build -f packaging/docker/Dockerfile --target linux-download --output packages .
+      - run: docker run --rm --read-only --cap-drop=ALL ghcr.io/dvortsis/bindiggity:build --version
+      - run: docker run --rm --entrypoint /bin/ls ghcr.io/dvortsis/bindiggity:build /app/bindiggity-media-worker /app/dist/index.html /app/LICENSE /app/third-party/THIRD_PARTY_NOTICES.txt /app/third-party/sbom.cdx.json /app/third-party/ffmpeg/COPYING.LGPLv2.1
+      # Videos can be converted, by a build that the licence allows to ship.
+      - run: docker run --rm --entrypoint /app/ffmpeg ghcr.io/dvortsis/bindiggity:build -hide_banner -L | grep "GNU Lesser General Public"
+      - run: docker run --rm --entrypoint /bin/grep ghcr.io/dvortsis/bindiggity:build -F "pkg:deb/debian/ffmpeg@" /app/third-party/sbom.cdx.json
+      - run: python3 scripts/test_packages.py compose ghcr.io/dvortsis/bindiggity:build
+      - run: python3 scripts/test_packages.py unraid ghcr.io/dvortsis/bindiggity:build
+      - name: Install the Linux download as a service
+        run: |
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          timeout 30 sh -c 'until systemctl --user is-system-running | grep -qE "running|degraded"; do sleep 1; done'
+          python3 scripts/test_packages.py linux packages/*.tar.gz
+      - name: The Linux download starts on other distributions
+        run: |
+          mkdir unpacked && tar xzf packages/*.tar.gz -C unpacked --strip-components=1
+          for image in ubuntu:22.04 debian:12 debian:13 fedora:latest; do
+            echo "$image"
+            docker run --rm -v "$PWD/unpacked:/app:ro" "$image" /app/bindiggity-app --version
+          done
+      - if: inputs.keep
+        run: docker save ghcr.io/dvortsis/bindiggity:build | gzip > docker-image.tar.gz
+      - if: inputs.keep
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: docker-image
+          path: docker-image.tar.gz
+          compression-level: 0
+          retention-days: 7
+      - if: inputs.keep
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-packages
+          path: packages/*
+          compression-level: 0
+          retention-days: 7

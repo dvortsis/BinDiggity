@@ -69,15 +69,5 @@ jobs:
         run: python3 scripts/generate_third_party.py --out "$RUNNER_TEMP/third-party"
 
   docker-image:
-    # Builds the image that is deployed and starts it far enough to prove both
-    # binaries and the notices are in place.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
-      - run: docker build -f packaging/docker/Dockerfile -t bindiggity:ci .
-      - run: docker run --rm --read-only --cap-drop=ALL bindiggity:ci --version
-      - run: docker run --rm --entrypoint /bin/ls bindiggity:ci /app/bindiggity-media-worker /app/dist/index.html /app/LICENSE /app/third-party/THIRD_PARTY_NOTICES.txt /app/third-party/sbom.cdx.json /app/third-party/ffmpeg/COPYING.LGPLv2.1
-      # Videos can be converted, by a build that the licence allows to ship.
-      - run: docker run --rm --entrypoint /app/ffmpeg bindiggity:ci -hide_banner -L | grep "GNU Lesser General Public"
-      - run: docker run --rm --entrypoint /bin/grep bindiggity:ci -F "pkg:deb/debian/ffmpeg@" /app/third-party/sbom.cdx.json
+    # The Docker image and the Linux download, installed and started the way a user does.
+    uses: ./.github/workflows/linux-package.yml
