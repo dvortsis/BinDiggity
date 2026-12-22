@@ -246,7 +246,7 @@ fn scoped_ctes(
         .unwrap_or_else(|| "1".into());
     let honor =
         inputs.resolved_predicate_denials.is_some() || inputs.inline_predicate_rules.is_some();
-    // Schema 0010 keeps `file_groups`; the fixtures without exceptions predate it.
+    // Schema 0014 keeps `file_groups`; the fixtures without exceptions predate it.
     let by_group = |cond: &str| {
         format!(
             "CASE WHEN EXISTS (SELECT 1 FROM denied WHERE target_kind='source_observation')

@@ -159,6 +159,17 @@ fn stage_policy_targets(tx: &Connection) -> Result<(), ContractError> {
 // The caller has staged the eligible files, emptied sets, referenced articles,
 // and structural policy targets inside the same immediate transaction.
 fn delete_removal_rows(tx: &Connection) -> Result<(usize, usize, usize, usize), ContractError> {
+    // Taking a file out of the search index costs more than indexing one again.
+    let rebuild_search = count(tx, "SELECT count(*) FROM removal_files")? * 4
+        > count(tx, "SELECT count(*) FROM files")?;
+    if !rebuild_search {
+        tx.execute_batch(
+            "INSERT INTO files_fts(files_fts,rowid,display_filename,normalized_subject,normalized_sender)
+             SELECT 'delete',file_id,display_filename,normalized_subject,normalized_sender
+             FROM files WHERE file_id IN (SELECT file_id FROM removal_files);",
+        )
+        .map_err(persistence)?;
+    }
     for table in [
         "selection_manifest_items",
         "filesystem_operations",
@@ -195,6 +206,10 @@ fn delete_removal_rows(tx: &Connection) -> Result<(usize, usize, usize, usize), 
             [],
         )
         .map_err(persistence)?;
+    if rebuild_search && deleted_files > 0 {
+        tx.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')", [])
+            .map_err(persistence)?;
+    }
     // idx_file_segments_article keeps the segment lookup indexed for each candidate article.
     let deleted_articles=tx.execute("DELETE FROM articles WHERE article_id IN removal_articles AND NOT EXISTS(SELECT 1 FROM file_segments s WHERE s.article_id=articles.article_id)
             AND NOT EXISTS(SELECT 1 FROM article_locations l WHERE l.article_id=articles.article_id)",[]).map_err(persistence)?;
@@ -208,7 +223,28 @@ struct AppliedRemoval {
     policies: usize,
 }
 
+/// Take the removed files, and with a group everything in it, out of the browse projection.
+fn delete_projection(tx: &Connection, group: Option<GroupId>) -> rusqlite::Result<()> {
+    let group = group.map(GroupId::get);
+    tx.execute(
+        "WITH gone AS (SELECT group_id,kind,count(*) AS files FROM file_groups
+                       WHERE group_id=?1 OR file_id IN (SELECT file_id FROM removal_files)
+                       GROUP BY group_id,kind)
+         UPDATE group_file_counts SET file_count=file_count-gone.files FROM gone
+         WHERE group_file_counts.group_id=gone.group_id AND group_file_counts.kind=gone.kind",
+        [group],
+    )?;
+    tx.execute(
+        "DELETE FROM file_groups WHERE group_id=?1 OR file_id IN (SELECT file_id FROM removal_files)",
+        [group],
+    )?;
+    tx.execute("DELETE FROM group_file_counts WHERE group_id=?1", [group])?;
+    Ok(())
+}
+
 fn apply_removal(tx: &Connection, group: Option<GroupId>) -> Result<AppliedRemoval, ContractError> {
+    let _off = super::repository::WithoutTriggers::new(tx).map_err(persistence)?;
+    delete_projection(tx, group).map_err(persistence)?;
     tx.execute("DELETE FROM removal_sets WHERE EXISTS(SELECT 1 FROM set_members m WHERE m.set_id=removal_sets.set_id AND file_id NOT IN (SELECT file_id FROM removal_files))",[]).map_err(persistence)?;
     stage_policy_targets(tx)?;
     if let Some(id) = group {
@@ -310,10 +346,6 @@ fn remove_batch<'a>(
         }
     }
     let applied = apply_removal(&tx, if failed_paths.is_empty() { group } else { None })?;
-    if applied.files > 0 {
-        tx.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')", [])
-            .map_err(persistence)?;
-    }
     let deleted_file_ids = values::<i64>(
         &tx,
         "SELECT file_id FROM removal_files ORDER BY file_id",

@@ -18,8 +18,10 @@ use rusqlite::{Connection, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-/// Populations up to this size are sorted directly.
+/// Counting a population up to this size is quick enough to wait for.
 pub(super) const SMALL: u64 = 20_000;
+/// Up to this size, sorting the whole population is as fast as walking an index.
+const SORT_AT_ONCE: u64 = 1_000;
 #[cfg(test)]
 thread_local! {
     /// Take the walk even for small populations.
@@ -642,9 +644,9 @@ impl PopulationSpec {
         limit: usize,
     ) -> Result<IdPage, ContractError> {
         #[cfg(test)]
-        let small = if FORCE_WALK.get() { 0 } else { SMALL };
+        let small = if FORCE_WALK.get() { 0 } else { SORT_AT_ONCE };
         #[cfg(not(test))]
-        let small = SMALL;
+        let small = SORT_AT_ONCE;
         let drive = if size.files <= small {
             Drive::Scope
         } else if small > 0 && matches(db, self.search_phrase.as_deref())?.is_some() {

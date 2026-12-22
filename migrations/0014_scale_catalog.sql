@@ -1,3 +1,39 @@
+-- Part 1: Message-IDs leave SQLite's own index.
+--
+-- A Message-ID is random text, so with `UNIQUE` every stored article changed a
+-- random page of an index as large as the rest of the catalog. Beyond a few
+-- million articles that was nearly all of the crawl's work. The mapping now lives
+-- in a derived, rebuildable index beside this database (catalog/message_index.rs),
+-- and the single writer keeps Message-IDs unique through it. AUTOINCREMENT, because
+-- that index must never see an article ID used again.
+-- The opener turns foreign keys off around this migration, so the tables that
+-- refer to `articles` keep doing so by name.
+CREATE TABLE articles_new (
+    article_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Exact case-sensitive RFC 5536 Message-ID (DAT-001, NNT-010); NULL only for isolated unresolved malformed posts.
+    message_id TEXT,
+    raw_subject TEXT NOT NULL,
+    raw_sender TEXT,
+    post_date_utc INTEGER,
+    post_date_raw TEXT,
+    declared_bytes INTEGER CHECK (declared_bytes IS NULL OR declared_bytes >= 0),
+    sender_id INTEGER REFERENCES senders(sender_id)
+) STRICT;
+INSERT INTO articles_new
+SELECT article_id, message_id, raw_subject, raw_sender, post_date_utc, post_date_raw, declared_bytes, sender_id
+FROM articles ORDER BY article_id;
+DROP TABLE articles;
+ALTER TABLE articles_new RENAME TO articles;
+
+-- Ties the derived index to this catalog.
+CREATE TABLE message_index_owner (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    token TEXT NOT NULL
+) STRICT;
+INSERT INTO message_index_owner VALUES (1, lower(hex(randomblob(16))));
+
+-- Part 2: browsing.
+--
 -- One row per (newsgroup, logical file). Browsing a newsgroup previously had to
 -- walk file_segments -> article_locations -> numbering_epochs for every file.
 -- The table is derived: triggers below keep it equal to that join, and it can be

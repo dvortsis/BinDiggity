@@ -1,6 +1,7 @@
 //! The ordered walk must return exactly what sorting the whole population would.
 use super::{
-    AggregateWait, FileBrowseRequest, IngestRecord, SqliteCatalog, generate_synthetic_corpus,
+    AggregateWait, CrawlCandidate, FileBrowseRequest, IngestRecord, SqliteCatalog,
+    generate_synthetic_corpus,
     test_support::count,
     tests::Fixture,
     threaded::{
@@ -393,6 +394,10 @@ fn the_newsgroup_projection_follows_every_change() {
     }
     cat.execute_group_removal(groups[1], true, false).unwrap();
     assert_projection(cat, "remove newsgroup");
+    sql(
+        cat,
+        "INSERT INTO files_fts(files_fts,rank) VALUES('integrity-check',1)",
+    );
     fx.cleanup();
 }
 
@@ -556,4 +561,154 @@ fn reads_finish_while_a_crawl_commit_holds_the_writer() {
         result.expect("a read waited for the writer");
     });
     fx.cleanup();
+}
+
+#[test]
+fn crawl_batches_group_parts_and_cross_posts_and_keep_derived_rows() {
+    let (fx, _, epochs) = catalog(0);
+    let cat = &fx.catalog;
+    let part = |number: i64, name: &str, part: i64, id: &str| CrawlCandidate {
+        message_id: Some(id.into()),
+        raw_subject: format!("{name} ({part}/3)"),
+        base_subject: name.into(),
+        sender: Some("Poster@Example".into()),
+        post_date_utc: Some(1_700_000_000 + number),
+        declared_bytes: Some(10),
+        article_number: number,
+        observed_at_utc: 1,
+        filename: name.ends_with(".jpg").then(|| name.into()),
+        content_type: ContentType::Photos,
+        part_number: part,
+        total_parts: 3,
+        range_start: (part - 1) * 10,
+        range_end: part * 10 - 1,
+    };
+    let store = |epoch, rows: &[CrawlCandidate]| {
+        let lo = rows.iter().map(|r| r.article_number).min().unwrap() as u64;
+        let hi = rows.iter().map(|r| r.article_number).max().unwrap() as u64;
+        let counts = cat
+            .ingest_crawl_batch(epoch, lo, hi, "processed", rows)
+            .unwrap();
+        assert_projection(cat, "crawl batch");
+        // Fails if the search index differs from the files table.
+        sql(
+            cat,
+            "INSERT INTO files_fts(files_fts,rank) VALUES('integrity-check',1)",
+        );
+        (counts.inserted, counts.ignored)
+    };
+    let shape = || {
+        cat.with_reader(|db| {
+            Ok(db
+                .prepare(
+                    "SELECT file_id,group_concat(part_number,',') FROM
+                     (SELECT * FROM file_segments ORDER BY part_number) GROUP BY file_id ORDER BY file_id",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<(i64, String)>>>()
+                .unwrap())
+        })
+        .unwrap()
+    };
+    // The same name posted twice, out of order, over two batches.
+    let first = [
+        part(1, "a.jpg", 2, "<a2>"),
+        part(2, "a.jpg", 1, "<a1>"),
+        part(3, "a.jpg", 2, "<b2>"),
+        part(4, "words", 1, "<w1>"),
+    ];
+    assert_eq!(store(epochs[0], &first), (4, 0));
+    let before = shape();
+    let ids: Vec<i64> = before.iter().map(|f| f.0).collect();
+    let second = [
+        part(5, "a.jpg", 1, "<b1>"),
+        part(6, "a.jpg", 3, "<b3>"),
+        part(7, "a.jpg", 3, "<a3>"),
+        part(8, "words", 2, "<w2>"),
+    ];
+    store(epochs[0], &second);
+    let expected = vec![
+        (ids[0], "1,2,3".to_owned()),
+        (ids[1], "1,2,3".to_owned()),
+        (ids[2], "1,2".to_owned()),
+    ];
+    assert_eq!(shape(), expected);
+    // A repeated crawl of the same range changes nothing.
+    let revision = fx.revision();
+    assert_eq!(store(epochs[0], &second), (0, 4));
+    assert_eq!((shape(), fx.revision()), (expected.clone(), revision));
+    // A cross-post joins the other newsgroup with the file it already has.
+    let cross = [part(1, "a.jpg", 1, "<a1>"), part(2, "a.jpg", 2, "<a2>")];
+    assert_eq!(store(epochs[1], &cross), (2, 0));
+    assert_eq!(shape(), expected);
+    assert_eq!(count(cat, "SELECT count(*) FROM file_groups"), 4);
+    fx.cleanup();
+}
+
+#[test]
+fn message_ids_are_found_after_a_crash_a_restore_and_a_foreign_insert() {
+    let (fx, _, epochs) = catalog(0);
+    let cat = &fx.catalog;
+    let dir = cat.catalog_dir().to_owned();
+    let find = |cat: &SqliteCatalog, id: &str| {
+        let writer = cat.lock().unwrap();
+        cat.messages.begin(&writer.conn).unwrap();
+        cat.messages.find(&writer.conn, &[id]).unwrap().remove(id)
+    };
+    let insert = |id: i64, message: &str| {
+        sql(
+            cat,
+            &format!(
+                "INSERT INTO articles(article_id,message_id,raw_subject) VALUES({id},'{message}','s')"
+            ),
+        );
+    };
+    ingest(cat, &epochs, 0, 30);
+    // Written without the index, as a restore does.
+    insert(1000, "<raw@x>");
+    assert_eq!(find(cat, "<raw@x>"), Some(1000));
+    assert_eq!(find(cat, "<absent@x>"), None);
+    // A deleted article is gone at once, and its ID never returns.
+    sql(cat, "DELETE FROM articles WHERE article_id=1000");
+    assert_eq!(find(cat, "<raw@x>"), None);
+    sql(
+        cat,
+        "INSERT INTO articles(message_id,raw_subject) VALUES('<next@x>','s')",
+    );
+    assert_eq!(find(cat, "<next@x>"), Some(1001));
+    // An entry from a transaction that was rolled back names nothing.
+    {
+        let writer = cat.lock().unwrap();
+        writer.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        cat.messages.begin(&writer.conn).unwrap();
+        writer
+            .conn
+            .execute_batch("INSERT INTO articles(message_id,raw_subject) VALUES('<undone@x>','s')")
+            .unwrap();
+        cat.messages.inserted("<undone@x>", 1002).unwrap();
+        writer.conn.execute_batch("ROLLBACK").unwrap();
+    }
+    assert_eq!(find(cat, "<undone@x>"), None);
+    insert(1002, "<other@x>");
+    assert_eq!(find(cat, "<undone@x>"), None);
+    assert_eq!(find(cat, "<other@x>"), Some(1002));
+    // An older catalog under a newer index, and an index that cannot be read.
+    sql(
+        cat,
+        "DELETE FROM articles WHERE article_id>1001; UPDATE sqlite_sequence SET seq=1001 WHERE name='articles'",
+    );
+    insert(1002, "<restored@x>");
+    let Fixture { base, catalog } = fx;
+    drop(catalog);
+    let cat = SqliteCatalog::open(&dir).unwrap();
+    sql(&cat, "UPDATE message_index_owner SET token='another'");
+    assert_eq!(find(&cat, "<restored@x>"), Some(1002));
+    drop(cat);
+    std::fs::write(dir.join("message-index/CURRENT"), "damaged").unwrap();
+    let cat = SqliteCatalog::open(&dir).unwrap();
+    assert_eq!(find(&cat, "<next@x>"), Some(1001));
+    drop(cat);
+    let _ = std::fs::remove_dir_all(base);
 }

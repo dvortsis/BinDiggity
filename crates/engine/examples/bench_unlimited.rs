@@ -3,13 +3,15 @@
 //! counts describe the initial corpus before the concurrency and removal probes.
 //! Peak is the largest observed sum of catalog.db, -wal and -shm (and, for hybrid,
 //! the cold-store directory) after commits and maintenance operations.
+#![recursion_limit = "256"]
 use bindiggity_contracts::{
     AttributeKey, ContentType, EpochId, FieldPredicate, FileId, GroupId, MemberExpr, Projection,
     QueryAst, QueryScope, SortDirection,
 };
 use bindiggity_engine::{
     catalog::{
-        CatalogRuntimeConfig, CrawlCandidate, IngestRecord, MAX_INGEST_BATCH, SqliteCatalog,
+        AggregateWait, CatalogRuntimeConfig, CrawlCandidate, FileBrowseRequest, IngestRecord,
+        MAX_INGEST_BATCH, SqliteCatalog,
         threaded::{
             ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadPathSegment, ThreadSortBy,
         },
@@ -17,7 +19,6 @@ use bindiggity_engine::{
     jobs::crawl::isolate_unresolved_subranges,
     nzb::import_nzb_into_catalog,
     policies::PolicyEngine,
-    query::{QueryInputs, compile_browse},
 };
 use serde_json::{Value, json};
 use std::{
@@ -262,7 +263,8 @@ impl Batch {
             // Reobserve the logical segment selected by the crawl in the other epoch.
             let reader = cat.checkout_reader()?;
             let mut owner = reader.prepare_cached(
-                "SELECT s.file_id FROM article_locations l JOIN file_segments s USING(article_id)
+                "SELECT s.file_id,s.range_start,s.range_end
+                 FROM article_locations l JOIN file_segments s USING(article_id)
                  WHERE l.epoch_id=? AND l.article_number=? AND s.part_number=?
                  ORDER BY s.segment_id DESC LIMIT 1",
             )?;
@@ -273,9 +275,10 @@ impl Batch {
                 if !cross && !duplicate {
                     continue;
                 }
-                let file_id = owner
+                // The range can come from an earlier NZB import of the same article.
+                let (file_id, range_start, range_end) = owner
                     .query_row((primary.get(), r.article_number, r.part_number), |row| {
-                        row.get(0)
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })?;
                 let record = IngestRecord {
                     message_id: r.message_id.clone(),
@@ -291,8 +294,8 @@ impl Batch {
                     content_type: r.content_type,
                     known_bytes: r.declared_bytes,
                     part_number: r.part_number,
-                    range_start: r.range_start,
-                    range_end: r.range_end,
+                    range_start,
+                    range_end,
                 };
                 if duplicate {
                     copies.push(record.clone());
@@ -363,6 +366,9 @@ fn cancel_ack(cat: &SqliteCatalog) -> Result<Duration> {
 
 struct ReadMetrics {
     browse: Vec<Duration>,
+    next_page: Vec<Duration>,
+    /// One evaluation of the whole newsgroup, which requests do not wait for.
+    count: Duration,
     expand: Vec<Duration>,
     commits: u64,
     peak: u64,
@@ -395,16 +401,16 @@ fn read_under_ingest(
         timezone_offset_secs: 0,
         page_size: 50,
     };
-    let compiled = compile_browse(
-        &ast,
-        &QueryInputs {
-            inline_predicate_rules: Some(rules.clone()),
-            unbounded: true,
-            ..Default::default()
-        },
-    )?;
+    let request = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: None,
+        branch: None,
+        cursor: None,
+    };
+    // What the HTTP handlers use.
+    let wait = AggregateWait::default();
     let mut tree = ThreadNodesRequest {
-        scope: ast.scope,
+        scope: ast.scope.clone(),
         content_type: Some(ast.content_type),
         member_selector: None,
         search_phrase: None,
@@ -421,7 +427,9 @@ fn read_under_ingest(
         cursor: None,
         page_size: Some(50),
     };
+    let counting = Instant::now();
     let root = cat.query_thread_nodes(&tree, &rules)?;
+    let count = counting.elapsed();
     let branch = root
         .branches
         .first()
@@ -431,8 +439,8 @@ fn read_under_ingest(
         value: branch.value.clone(),
         set_id: branch.set_id,
     });
-    if cat.execute_file_query_page(&compiled, 0)?.items.is_empty()
-        || cat.query_thread_nodes(&tree, &rules)?.files.is_empty()
+    if cat.browse_files(request, wait)?.items.is_empty()
+        || cat.browse_thread_nodes(&tree, wait)?.files.is_empty()
     {
         return Err("cannot warm browse or thread expansion on an empty result".into());
     }
@@ -465,30 +473,43 @@ fn read_under_ingest(
         let probes = (|| -> Result<_> {
             started.recv()?;
             let mut browse = Vec::with_capacity(SAMPLES);
+            let mut next_page = Vec::with_capacity(SAMPLES);
             let mut expand = Vec::with_capacity(SAMPLES);
             let first_commit = commits.load(Ordering::SeqCst);
             for _ in 0..SAMPLES {
                 let start = Instant::now();
-                cat.execute_file_query_page(&compiled, 0)?;
+                let page = cat.browse_files(request, wait)?;
                 browse.push(start.elapsed());
                 let start = Instant::now();
-                cat.query_thread_nodes(&tree, &rules)?;
+                cat.browse_files(
+                    FileBrowseRequest {
+                        cursor: page.next_cursor.as_deref(),
+                        ..request
+                    },
+                    wait,
+                )?;
+                next_page.push(start.elapsed());
+                let start = Instant::now();
+                cat.browse_thread_nodes(&tree, wait)?;
                 expand.push(start.elapsed());
             }
             Ok((
                 browse,
+                next_page,
                 expand,
                 commits.load(Ordering::SeqCst) - first_commit,
             ))
         })();
         drop(stop);
         let peak = writer.join().expect("writer panicked")?;
-        let (browse, expand, commits) = probes?;
+        let (browse, next_page, expand, commits) = probes?;
         if commits == 0 {
             return Err("reader probe did not overlap additional writer commits".into());
         }
         Ok(ReadMetrics {
             browse,
+            next_page,
+            count,
             expand,
             commits,
             peak,
@@ -528,6 +549,9 @@ fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
         let batch = Batch::new(&options.profile, offset, end);
         batch.ingest(&cat, primary, second, offset, &mut stats)?;
         stats.peak = stats.peak.max(Footprint::measure(dir)?.total());
+        if end / 1_000_000 != offset / 1_000_000 {
+            eprintln!("{end} articles after {:.0?}", start.elapsed());
+        }
         if end == options.scale {
             break batch;
         }
@@ -587,6 +611,8 @@ fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
         "duplicate_replay_ms":duplicate_replay_ms, "duplicate_replay_count":replay.ignored,
         "duplicate_wal_growth_bytes":after.wal.saturating_sub(sizes.wal),
         "warm_browse_p50_ms":percentile(&reads.browse,50), "warm_browse_p95_ms":percentile(&reads.browse,95),
+        "next_page_p50_ms":percentile(&reads.next_page,50), "next_page_p95_ms":percentile(&reads.next_page,95),
+        "background_count_ms":ms(reads.count),
         "thread_expand_p50_ms":percentile(&reads.expand,50), "thread_expand_p95_ms":percentile(&reads.expand,95),
         "background_commits":reads.commits, "cancel_ack_p95_ms":percentile(&cancel,95),
         "group_removal_ms":group_removal_ms, "group_removal_deleted_files":removal.deleted_files,

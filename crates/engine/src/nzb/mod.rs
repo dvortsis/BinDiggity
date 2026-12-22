@@ -4,6 +4,7 @@
 //! numeric character references), so external-entity and expansion attacks are rejected.
 //! Exports carry only Usenet metadata: never credentials, provider hosts, or filesystem paths.
 
+use crate::catalog::message_index::Messages;
 use crate::catalog::{SqliteCatalog, content_type_name};
 use crate::jobs::crawl::parse_binary_subject;
 use crate::policies::{persistence, publication_meta};
@@ -400,12 +401,6 @@ fn preview_file(file: &ParsedNzbFile) -> NzbFilePreviewDto {
     }
 }
 
-fn article_exists(conn: &Connection, bare_id: &str) -> Result<bool, ContractError> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM articles WHERE message_id=?1)")
-        .and_then(|mut q| q.query_row([catalog_message_id(bare_id)], |r| r.get(0)))
-        .map_err(persistence)
-}
-
 /// Previews an NZB and counts segments whose Message-ID is already catalogued.
 pub fn parse_nzb_preview(
     catalog: &SqliteCatalog,
@@ -413,12 +408,16 @@ pub fn parse_nzb_preview(
 ) -> Result<NzbPreview, ContractError> {
     let files = parse_nzb(bytes)?;
     let handle = catalog.lock()?;
-    let mut overlaps = 0;
-    for segment in files.iter().flat_map(|f| &f.segments) {
-        if article_exists(&handle.conn, &segment.message_id)? {
-            overlaps += 1;
-        }
-    }
+    let messages: Vec<_> = files
+        .iter()
+        .flat_map(|f| &f.segments)
+        .map(|s| catalog_message_id(&s.message_id))
+        .collect();
+    let messages: Vec<&str> = messages.iter().map(|m| &**m).collect();
+    catalog.messages.begin(&handle.conn)?;
+    let known = catalog.messages.find(&handle.conn, &messages)?;
+    let overlaps = messages.iter().filter(|m| known.contains_key(**m)).count();
+    drop(handle);
     let previews: Vec<_> = files.iter().map(preview_file).collect();
     Ok(NzbPreview {
         file_count: previews.len(),
@@ -440,15 +439,12 @@ pub fn parse_nzb_preview(
 /// Returns the article for `segment`, inserting an unlocated article when it is new.
 fn upsert_article(
     conn: &Connection,
+    messages: &Messages,
     file: &ParsedNzbFile,
     segment: &NzbSegmentDto,
 ) -> Result<i64, ContractError> {
     let message_id = catalog_message_id(&segment.message_id);
-    let existing: Option<i64> = conn
-        .prepare_cached("SELECT article_id FROM articles WHERE message_id=?1")
-        .and_then(|mut q| q.query_row([&message_id], |r| r.get(0)).optional())
-        .map_err(persistence)?;
-    if let Some(id) = existing {
+    if let Some(id) = messages.find(conn, &[&message_id])?.remove(&*message_id) {
         return Ok(id);
     }
     let declared = segment
@@ -456,20 +452,23 @@ fn upsert_article(
         .map(i64::try_from)
         .transpose()
         .map_err(persistence)?;
-    conn.prepare_cached(
-        "INSERT INTO articles(message_id,raw_subject,raw_sender,post_date_utc,declared_bytes)
+    let id = conn
+        .prepare_cached(
+            "INSERT INTO articles(message_id,raw_subject,raw_sender,post_date_utc,declared_bytes)
          VALUES(?1,?2,?3,?4,?5)",
-    )
-    .and_then(|mut q| {
-        q.insert(params![
-            message_id,
-            file.subject,
-            file.poster,
-            file.post_date_utc,
-            declared
-        ])
-    })
-    .map_err(persistence)
+        )
+        .and_then(|mut q| {
+            q.insert(params![
+                message_id,
+                file.subject,
+                file.poster,
+                file.post_date_utc,
+                declared
+            ])
+        })
+        .map_err(persistence)?;
+    messages.inserted(&message_id, id)?;
+    Ok(id)
 }
 
 /// Byte ranges are unknown until yEnc part headers are fetched, so segments start as `0..=0`.
@@ -490,20 +489,22 @@ fn insert_segment(
 
 fn segment_owner_ids(
     conn: &Connection,
+    messages: &Messages,
     file: &ParsedNzbFile,
 ) -> Result<BTreeSet<i64>, ContractError> {
+    let ids: Vec<_> = file
+        .segments
+        .iter()
+        .map(|s| catalog_message_id(&s.message_id))
+        .collect();
+    let ids: Vec<&str> = ids.iter().map(|m| &**m).collect();
     let mut owners = BTreeSet::new();
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT DISTINCT s.file_id FROM file_segments s
-             JOIN articles a ON a.article_id=s.article_id WHERE a.message_id=?1",
-        )
+        .prepare_cached("SELECT DISTINCT file_id FROM file_segments WHERE article_id=?1")
         .map_err(persistence)?;
-    for segment in &file.segments {
+    for article in messages.find(conn, &ids)?.into_values() {
         for id in stmt
-            .query_map([catalog_message_id(&segment.message_id)], |r| {
-                r.get::<_, i64>(0)
-            })
+            .query_map([article], |r| r.get::<_, i64>(0))
             .map_err(persistence)?
         {
             owners.insert(id.map_err(persistence)?);
@@ -528,12 +529,13 @@ pub fn import_nzb_into_catalog(
         .catalog_revision
         .checked_add(1)
         .ok_or_else(|| persistence("catalog revision overflow"))?;
+    catalog.messages.begin(&tx)?;
     let mut next_file_id = crate::catalog::file_id_floor(&tx)?;
     let mut imported_segments = 0;
     let mut skipped_duplicates = 0;
     let mut file_ids = Vec::new();
     for file in &files {
-        if !segment_owner_ids(&tx, file)?.is_empty() {
+        if !segment_owner_ids(&tx, &catalog.messages, file)?.is_empty() {
             skipped_duplicates += 1;
             continue;
         }
@@ -575,7 +577,7 @@ pub fn import_nzb_into_catalog(
         )
         .map_err(persistence)?;
         for segment in &file.segments {
-            let article_id = upsert_article(&tx, file, segment)?;
+            let article_id = upsert_article(&tx, &catalog.messages, file, segment)?;
             insert_segment(&tx, file_id, article_id, segment.number)?;
             imported_segments += 1;
         }
@@ -613,11 +615,12 @@ pub fn reconcile_supplemental_nzb(
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(persistence)?;
+    catalog.messages.begin(&tx)?;
     let mut matched_files = 0;
     let mut added_segments = 0;
     let mut skipped_existing = 0;
     for file in &files {
-        let mut owners = segment_owner_ids(&tx, file)?;
+        let mut owners = segment_owner_ids(&tx, &catalog.messages, file)?;
         if owners.is_empty()
             && let Some(name) = parse_binary_subject(&file.subject).filename
         {
@@ -652,7 +655,7 @@ pub fn reconcile_supplemental_nzb(
                 skipped_existing += 1;
                 continue;
             }
-            let article_id = upsert_article(&tx, file, segment)?;
+            let article_id = upsert_article(&tx, &catalog.messages, file, segment)?;
             insert_segment(&tx, file_id, article_id, segment.number)?;
             added_segments += 1;
         }

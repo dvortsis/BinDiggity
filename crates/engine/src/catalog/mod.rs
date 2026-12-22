@@ -3,6 +3,7 @@ mod browse;
 #[cfg(test)]
 mod browse_tests;
 pub mod containment;
+mod crawl_ingest;
 pub mod directory;
 pub mod facets;
 mod grouped;
@@ -22,6 +23,7 @@ pub mod interface;
 pub mod lazy_singleton;
 pub mod lookup_tickets;
 pub mod maintenance;
+pub(crate) mod message_index;
 pub mod published_cut;
 mod read;
 mod repository;
