@@ -22,8 +22,6 @@ fn overview_reasons_preserve_in_range_numbers_and_opaque_columns() {
         (b"18446744073709551616", InvalidArticleNumber, None),
         (b"10", OutOfRangeArticleNumber, None),
         (b"5\ts\tf\td\t<bad id>\t\t0\t0", InvalidMessageId, Some(5)),
-        (b"6\ts\tf\td\t<id>\t\t-1\t0", InvalidBytes, Some(6)),
-        (b"7\ts\tf\td\t<id>\t\t1\t", InvalidLines, Some(7)),
         (b"8\ts\tf\td\t<\xff>\t\t1\t0", InvalidUtf8, Some(8)),
     ];
     let mut chunk = Overview::default();
@@ -34,10 +32,25 @@ fn overview_reasons_preserve_in_range_numbers_and_opaque_columns() {
         let sample = chunk.unresolved_stats.samples.last().unwrap();
         assert_eq!((sample.reason, sample.article_number), (reason, number));
     }
-    assert_eq!(chunk.unresolved_numbers, [4, 5, 6, 7, 8]);
+    assert_eq!(chunk.unresolved_numbers, [4, 5, 8]);
     let row = parse_overview(b"3\t\xff\tf\td\t<id>\t\t0\t1\tXref: extra", scope, &range).unwrap();
     assert_eq!(row.subject, [0xff]);
-    assert_eq!((row.bytes, row.lines), (0, 1));
+    assert_eq!((row.bytes, row.lines), (Some(0), Some(1)));
+
+    // F-013: the counts are advisory, so an unusable one never costs the article.
+    for (counts, expected) in [
+        (&b"\t-1\t0"[..], (None, Some(0))),
+        (b"\t1\t", (Some(1), None)),
+        (b"\t\t", (None, None)),
+        (b"\t12k\tn/a", (None, None)),
+        (b"\t18446744073709551616\t2", (None, Some(2))),
+        (b"\t7", (Some(7), None)),
+        (b"", (None, None)),
+    ] {
+        let line = [b"6\ts\tf\td\t<id>\t", counts].concat();
+        let row = parse_overview(&line, scope, &range).unwrap();
+        assert_eq!((row.bytes, row.lines), expected, "{counts:?}");
+    }
 }
 
 #[test]
@@ -116,7 +129,7 @@ async fn overview_stream_reports_chunk_and_stream_totals() {
     let rows = [
         "1\ts\tf\td\t<one>\t\t1\t2",
         "4\ts\tf\td\tbad\t\t1\t2",
-        "2\ts\tf\td\t<two>\t\tx\t2",
+        "2\ts\tf\td\t<two\t\t1\t2",
         "4\ts\tf\td\tbad\t\t1\t2",
         "3\ts\tf\td\t<three>\t\t1\t2\textra",
     ];
@@ -152,9 +165,8 @@ async fn overview_stream_reports_chunk_and_stream_totals() {
     assert_eq!(stats.total, 3);
     assert_eq!(
         stats.by_reason[&OverviewUnresolvedReason::InvalidMessageId],
-        2
+        3
     );
-    assert_eq!(stats.by_reason[&OverviewUnresolvedReason::InvalidBytes], 1);
     assert_eq!(
         stats
             .samples

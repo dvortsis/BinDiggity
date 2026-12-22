@@ -156,9 +156,9 @@ pub async fn serve_application(
         }
     };
     stopping.store(true, Ordering::Release);
-    // Hand a running download or crawl back to the queue and cancel it, so the
+    // Hand running jobs back to the queue and cancel them, so the
     // process exits promptly and the interruption does not spend an attempt.
-    if let Err(err) = state.jobs_runner.requeue_network_jobs() {
+    if let Err(err) = state.jobs_runner.requeue_for_shutdown() {
         tracing::warn!(error = %err, "unable to re-queue running jobs at shutdown");
     }
     state.jobs_runner.notify();

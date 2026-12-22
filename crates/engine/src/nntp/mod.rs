@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -115,8 +116,13 @@ struct PoolInner {
     connector: TlsConnector,
     name: ServerName<'static>,
     permits: Arc<Semaphore>,
+    /// Callers blocked in `acquire` because every connection is leased.
+    waiting: AtomicUsize,
     idle: Mutex<Vec<(Instant, Session)>>,
 }
+
+/// The right to hold one connection of a pool.
+pub(crate) struct Reservation(OwnedSemaphorePermit);
 
 #[derive(Clone)]
 pub struct Pool(Arc<PoolInner>);
@@ -153,18 +159,55 @@ impl Pool {
             connector: TlsConnector::from(Arc::new(config)),
             name,
             permits: Arc::new(Semaphore::new(max_connections.get())),
+            waiting: AtomicUsize::new(0),
             idle: Mutex::default(),
         })))
     }
 
-    pub async fn acquire(&self) -> Result<Client> {
-        let permit = self
-            .0
+    /// Connections nobody has leased right now.
+    pub fn spare(&self) -> usize {
+        self.0.permits.available_permits()
+    }
+
+    /// Whether someone is waiting for a connection. Long-running users such as
+    /// crawls check this between requests and hand theirs over.
+    pub fn contended(&self) -> bool {
+        self.0.waiting.load(Ordering::Acquire) > 0
+    }
+
+    async fn permit(&self) -> Result<OwnedSemaphorePermit> {
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if let Ok(permit) = self.0.permits.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        self.0.waiting.fetch_add(1, Ordering::AcqRel);
+        let _waiting = Waiting(&self.0.waiting);
+        self.0
             .permits
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| Error::Interrupted)?;
+            .map_err(|_| Error::Interrupted)
+    }
+
+    /// Reserve a connection only when at least one more stays free for others.
+    pub(crate) fn reserve_beyond_last(&self) -> Option<Reservation> {
+        let mut two = self.0.permits.clone().try_acquire_many_owned(2).ok()?;
+        two.split(1).map(Reservation)
+    }
+
+    pub async fn acquire(&self) -> Result<Client> {
+        let permit = self.permit().await?;
+        self.connect(Reservation(permit)).await
+    }
+
+    /// Open or reuse a session for a connection that is already reserved.
+    pub(crate) async fn connect(&self, Reservation(permit): Reservation) -> Result<Client> {
         // Providers close idle sessions; reusing one that sat too long only
         // produces a transient failure, so drop those and connect fresh.
         let idle = {
@@ -873,8 +916,9 @@ pub struct OverviewRow {
     pub date: Vec<u8>,
     pub message_id: String,
     pub references: Vec<u8>,
-    pub bytes: u64,
-    pub lines: u64,
+    /// Advisory counts. `None` when the server sent nothing usable.
+    pub bytes: Option<u64>,
+    pub lines: Option<u64>,
 }
 
 fn atom(s: &str) -> bool {
@@ -912,8 +956,10 @@ fn parse_overview(
         return Err(InvalidMessageId);
     }
     let references = column()?;
-    let bytes = decimal(column()?).ok_or(InvalidBytes)?;
-    let lines = decimal(column()?).ok_or(InvalidLines)?;
+    // RFC 3977 section 8.3.2: the counts are advisory and may be empty, so a
+    // malformed or absent one never costs the article.
+    let bytes = f.next().and_then(decimal);
+    let lines = f.next().and_then(decimal);
     Ok(OverviewRow {
         number: ScopedArticleNumber {
             article_number: n,
