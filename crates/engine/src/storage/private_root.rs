@@ -149,6 +149,19 @@ impl PrivateRootManager {
         self.directory.child("downloads", false)
     }
 
+    /// `cache/<name>`, or `None` when it does not exist and `create` is off.
+    pub(crate) fn cache_dir(
+        &self,
+        name: &str,
+        create: bool,
+    ) -> Result<Option<Arc<Directory>>, ContractError> {
+        if !create && !self.path.join("cache").join(name).is_dir() {
+            return Ok(None);
+        }
+        let cache = self.directory.child("cache", false)?;
+        cache.child(name, create).map(Some)
+    }
+
     pub fn root_uuid(&self) -> &str {
         &self.uuid
     }

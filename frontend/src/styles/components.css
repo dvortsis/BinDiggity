@@ -188,7 +188,6 @@ button.link-button:not(:disabled):hover { background: transparent; text-decorati
 }
 .confirm-box > span:first-child { flex: 1 1 14rem; }
 .confirm-box .danger-btn { background: var(--danger); color: var(--surface); border-color: var(--danger); }
-.photo-thumbnail { display: block; width: 100%; height: 9rem; object-fit: cover; background: var(--surface-alt); }
 .thumbnail-placeholder {
   display: grid; place-content: center; justify-items: center; gap: 4px; width: 100%; height: 100%; min-height: 6rem;
   background: var(--surface-alt); color: var(--muted); font-size: .8rem;

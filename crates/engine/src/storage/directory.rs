@@ -247,18 +247,29 @@ impl Directory {
     }
 
     pub fn remove(&self, name: &str) -> Result<(), ContractError> {
+        self.unlink(name)?.map_err(persist)?;
+        self.sync()
+    }
+
+    /// Removes a file without waiting for the disk, so that many can go before one
+    /// [`Self::sync`]. The outer error is a name that is never allowed.
+    pub fn unlink(&self, name: &str) -> Result<io::Result<()>, ContractError> {
         validate_leaf(name)?;
         #[cfg(windows)]
-        std::fs::remove_file(self.path.join(name)).map_err(persist)?;
+        {
+            Ok(std::fs::remove_file(self.path.join(name)))
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
             let name = std::ffi::CString::new(name).map_err(unsafe_path)?;
-            if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-                return Err(persist(io::Error::last_os_error()));
-            }
+            let rc = unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) };
+            Ok(if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            })
         }
-        self.sync()
     }
 
     pub fn sync(&self) -> Result<(), ContractError> {

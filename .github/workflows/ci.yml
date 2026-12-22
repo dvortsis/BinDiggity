@@ -36,6 +36,12 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
           echo "BINDIGGITY_TEST_FFMPEG=/usr/bin/ffmpeg" >> "$GITHUB_ENV"
+      # The app window is tested with the real interface.
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          (cd frontend && npm ci && npm run build)
+          echo "BINDIGGITY_TEST_UI=$(cygpath -w "$PWD/frontend/dist")" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked --no-fail-fast
 
   traceability-and-frontend:
@@ -64,7 +70,9 @@ jobs:
           curl -fsSLo deny.tar.gz "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$DENY.tar.gz"
           echo "$DENY_SHA256  deny.tar.gz" | sha256sum -c -
           tar xzf deny.tar.gz -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/$DENY/cargo-deny" --locked check
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            "$RUNNER_TEMP/$DENY/cargo-deny" --locked --target "$target" check
+          done
       - name: Licence notices and SBOM
         run: python3 scripts/generate_third_party.py --out "$RUNNER_TEMP/third-party"
 

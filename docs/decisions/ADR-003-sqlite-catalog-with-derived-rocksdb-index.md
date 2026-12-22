@@ -90,6 +90,10 @@ A sample of 3 million real headers from the five largest groups, at four dates, 
 
 A few weeks of the very largest groups are still too much to store. alt.binaries.boneless received about 282 million posts in one day in December 2026, which is about 110 GB of catalog and 17 hours of crawling at 4,612 headers/s. For such groups the crawl window has to be days or less.
 
+### Removing old posts
+
+Each newsgroup can have a limit in days. On a catalog of 10 million synthetic articles, 718,188 expired articles went in 76 steps and 13 seconds of writing. The longest step held the writer for 0.37 seconds, and the crawl gets at least as much time between steps. The prune by hand is one transaction, and took about 45 seconds for 1 million articles. The database file keeps its size, and new posts use the freed space.
+
 ## 4. When to reopen this
 
 - A catalog of the size a user really has misses a latency budget in ADR-002.

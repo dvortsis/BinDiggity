@@ -3,11 +3,10 @@ import { type ApiClient, arrayField, errorText } from "../api";
 import type {
   ArchiveEntryDto,
   DecimalId,
-  NzbDocument,
   NzbExportDto,
-  NzbPreviewDto,
 } from "../contracts";
-import { NzbExportResult, readNzbFile, SupplementalNzb } from "./NzbExchange";
+import { NzbExportResult, SupplementalNzb } from "./NzbExchange";
+import { type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
 import { formatBytes, formatUtc } from "./StorageBackupPanel";
 
 export function validTargetId(value: string) {
@@ -48,32 +47,23 @@ export async function loadArchiveEntries(client: ApiClient, fileId: DecimalId, f
   return arrayField<ArchiveEntryDto>(await client.inspectArchive(fileId), "entries");
 }
 
-/** A huge NZB would otherwise add a table row for each of its files. */
-const MAX_PREVIEW_ROWS = 500;
-
 export interface NzbArchivesViewProps {
   client: ApiClient;
+  intake: NzbIntake;
   selectedFileIds: DecimalId[];
-  onCatalogChanged: () => void;
   onTransfersChanged?: () => void;
 }
 
 /** NZB intake (preview/import), export, supplemental attach, and archive member inspection. */
-export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onTransfersChanged }: NzbArchivesViewProps) {
-  const [nzb, setNzb] = useState<NzbDocument>("");
-  const [groupName, setGroupName] = useState("");
-  const [preview, setPreview] = useState<NzbPreviewDto | null>(null);
+export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersChanged }: NzbArchivesViewProps) {
+  const attachable = useReadEntries(intake);
   const [exported, setExported] = useState<NzbExportDto | null>(null);
   const [jobId, setJobId] = useState("");
   const [archiveFileId, setArchiveFileId] = useState("");
   const [entries, setEntries] = useState<ArchiveEntryDto[] | null>(null);
   const [message, setMessage] = useState("");
 
-  const xmlRevision = useRef(0);
   const archiveRevision = useRef(0);
-  const [writing, setWriting] = useState(false);
-  const writeLock = useRef(false);
-  const [previewPending, setPreviewPending] = useState(false);
   const [inspectPending, setInspectPending] = useState(false);
   const [exportPending, setExportPending] = useState(false);
   const selection = selectedFileIds.join(",");
@@ -93,13 +83,6 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
     }
   };
 
-  async function write(action: (report: Report) => Promise<void>, failure: string) {
-    if (writeLock.current) return;
-    writeLock.current = true; setWriting(true);
-    try { await guard(action, failure); }
-    finally { writeLock.current = false; setWriting(false); }
-  }
-  const hasXml = typeof nzb !== "string" || nzb.trim().length > 0;
   function exportSelected(allowIncomplete: boolean) {
     setExportPending(true);
     void guard(async report => {
@@ -114,83 +97,7 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
     <div className="section-columns">
       <p className="status-banner section-message" aria-live="polite">{message}</p>
 
-      <section className="panel" aria-labelledby="nzb-intake-heading">
-        <h2 id="nzb-intake-heading">NZB Intake</h2>
-        <label className="stacked-label">
-          NZB file
-          <input aria-label="NZB file" type="file" disabled={writing} accept=".nzb" onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (!file) return;
-            const revision = ++xmlRevision.current;
-            setNzb(""); setPreview(null);
-            void guard(async report => {
-              const loaded = await readNzbFile(file);
-              if (revision !== xmlRevision.current) return;
-              setNzb(loaded);
-              report(`Loaded ${file.name}`);
-            }, "Could not read NZB file", () => revision === xmlRevision.current);
-          }} />
-        </label>
-        {typeof nzb === "string" ? <label className="stacked-label">
-          NZB XML
-          <textarea aria-label="NZB XML" rows={8} disabled={writing} value={nzb}
-            onChange={(e) => { xmlRevision.current++; setNzb(e.target.value); setPreview(null); }} placeholder="<nzb>...</nzb>" />
-        </label> : <p className="row-inline">{formatBytes(nzb.size)} NZB file loaded.
-          <button type="button" disabled={writing} onClick={() => { xmlRevision.current++; setNzb(""); setPreview(null); }}>Clear</button></p>}
-        <div className="field-row">
-          <label>Target group (optional)<input disabled={writing} aria-label="Target group (optional)" type="text" value={groupName}
-            onChange={(e) => setGroupName(e.target.value)} placeholder="alt.binaries.example" /></label></div>
-        <div className="form-actions">
-          <button type="button" disabled={!hasXml || previewPending || writing} onClick={() => {
-            const revision = ++xmlRevision.current;
-            setPreviewPending(true);
-            void guard(async report => {
-            const res = await client.previewNzb(nzb);
-            if (revision !== xmlRevision.current) return;
-            setPreview(res);
-            report(`Previewed ${res.file_count} file(s)`);
-          }, "NZB preview failed", () => revision === xmlRevision.current).finally(() => setPreviewPending(false));
-          }}>Preview NZB</button>
-          <button type="button" className="primary-btn" disabled={!hasXml || writing} onClick={() => void write(async report => {
-            const res = await client.importNzb(nzb, groupName.trim() || undefined);
-            report(`Imported ${res.imported_files ?? 0} file(s), ${res.imported_articles ?? 0} article(s)${res.skipped_duplicates ? `, skipped ${res.skipped_duplicates} already in the catalog` : ""}`);
-            onCatalogChanged();
-            onTransfersChanged?.();
-          }, "NZB import failed")}>Import NZB</button>
-        </div>
-        {preview && (
-          <div className="nzb-preview">
-            <dl className="stat-grid">
-              <dt>Files</dt><dd>{preview.file_count}</dd>
-              <dt>Segments</dt><dd>{preview.total_segments}</dd>
-              <dt>Declared size</dt><dd>{formatBytes(preview.total_declared_bytes)}</dd>
-              <dt>Unknown-size files</dt><dd>{preview.unknown_size_files}</dd>
-              <dt>Already-known articles</dt><dd>{preview.existing_article_overlaps}</dd>
-              <dt>Files already in the catalog</dt><dd>{preview.existing_files ?? 0}</dd>
-            </dl>
-            <div className="table-scroll"><table className="data-table" aria-label="NZB preview files">
-              <thead><tr><th scope="col">File</th><th scope="col">Type</th><th scope="col">Groups</th><th scope="col">Segments</th><th scope="col">Size</th><th scope="col">Notes</th></tr></thead>
-              <tbody>
-                {(preview.files ?? []).slice(0, MAX_PREVIEW_ROWS).map((f, idx) => (
-                  <tr key={`${idx}:${f.subject}`}>
-                    <td>{f.filename ?? f.subject}{f.filename && f.filename !== f.subject && <small className="stacked-label">{f.subject}</small>}</td>
-                    <td>{f.content_type}</td>
-                    <td>{f.groups.join(", ")}</td>
-                    <td>{f.segment_count}</td>
-                    <td>{f.declared_bytes === null ? "Unknown" : formatBytes(f.declared_bytes)}</td>
-                    <td>{[
-                      f.missing_segment_count ? `${f.missing_segment_count} missing` : "",
-                      f.duplicate_segment_count ? `${f.duplicate_segment_count} duplicates ignored` : "",
-                      f.download_active ? "Downloading now" : f.existing_file_id ? "Already in catalog" : "",
-                    ].filter(Boolean).join(", ")}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table></div>
-            {preview.files.length > MAX_PREVIEW_ROWS && <p>And {(preview.files.length - MAX_PREVIEW_ROWS).toLocaleString()} more files.</p>}
-          </div>
-        )}
-      </section>
+      <NzbIntakePanel intake={intake} />
 
       <section className="panel" aria-labelledby="nzb-export-heading">
         <h2 id="nzb-export-heading">Export &amp; Supplemental NZB</h2>
@@ -198,14 +105,16 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
         <button type="button" disabled={selectedFileIds.length === 0 || exportPending} onClick={() => exportSelected(false)}>Export Selected NZB</button>
         {exported && <NzbExportResult result={exported} busy={exportPending} onAllow={() => exportSelected(true)} />}
         <h3>Attach to download job</h3>
-        <p className="status-banner">Adds missing parts from the NZB on this page to a download.</p>
+        <p className="status-banner">Adds missing parts from an NZB in the list to a download.</p>
         <div className="field-row">
-          <label>Supplemental job ID<input disabled={writing} aria-invalid={!!jobId && !validTargetId(jobId)}
+          {attachable.read.length > 1 && <label>NZB to attach<select value={attachable.entry?.id} onChange={e => attachable.choose(Number(e.target.value))}>
+            {attachable.read.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select></label>}
+          <label>Supplemental job ID<input aria-invalid={!!jobId && !validTargetId(jobId)}
             aria-describedby={jobId && !validTargetId(jobId) ? "job-id-error" : undefined} aria-label="Supplemental job ID" type="text" inputMode="numeric" value={jobId}
             onChange={(e) => setJobId(e.target.value)} placeholder="Job ID" /></label>
           {jobId && !validTargetId(jobId) && <small id="job-id-error">Enter a job ID from 1 through 9223372036854775807.</small>}
         </div>
-        <SupplementalNzb client={client} jobId={jobId.trim()} nzb={nzb} disabled={writing || !validTargetId(jobId)}
+        <SupplementalNzb client={client} jobId={jobId.trim()} nzb={attachable.entry?.nzb ?? ""} disabled={!validTargetId(jobId)}
           onAttached={text => { feedbackRevision.current++; setMessage(text); onTransfersChanged?.(); }} />
       </section>
 

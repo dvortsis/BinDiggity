@@ -25,6 +25,8 @@ jobs:
       - run: docker build -f packaging/docker/Dockerfile -t ghcr.io/dvortsis/bindiggity:build .
       - run: docker build -f packaging/docker/Dockerfile --target linux-download --output packages .
       - run: docker run --rm --read-only --cap-drop=ALL ghcr.io/dvortsis/bindiggity:build --version
+      # The catalog, the interface, sign-in and both sandboxes work inside the container.
+      - run: docker run --rm --read-only --cap-drop=ALL --tmpfs /tmp ghcr.io/dvortsis/bindiggity:build --self-check
       - run: docker run --rm --entrypoint /bin/ls ghcr.io/dvortsis/bindiggity:build /app/bindiggity-media-worker /app/dist/index.html /app/LICENSE /app/third-party/THIRD_PARTY_NOTICES.txt /app/third-party/sbom.cdx.json /app/third-party/ffmpeg/COPYING.LGPLv2.1
       # Videos can be converted, by a build that the licence allows to ship.
       - run: docker run --rm --entrypoint /app/ffmpeg ghcr.io/dvortsis/bindiggity:build -hide_banner -L | grep "GNU Lesser General Public"
@@ -38,12 +40,12 @@ jobs:
           export XDG_RUNTIME_DIR
           timeout 30 sh -c 'until systemctl --user is-system-running | grep -qE "running|degraded"; do sleep 1; done'
           python3 scripts/test_packages.py linux packages/*.tar.gz
-      - name: The Linux download starts on other distributions
+      - name: The Linux download works on other distributions
         run: |
           mkdir unpacked && tar xzf packages/*.tar.gz -C unpacked --strip-components=1
           for image in ubuntu:22.04 debian:12 debian:13 fedora:latest; do
             echo "$image"
-            docker run --rm -v "$PWD/unpacked:/app:ro" "$image" /app/bindiggity-app --version
+            docker run --rm --tmpfs /tmp -v "$PWD/unpacked:/app:ro" "$image" /app/bindiggity-app --self-check
           done
       - if: inputs.keep
         run: docker save ghcr.io/dvortsis/bindiggity:build | gzip > docker-image.tar.gz

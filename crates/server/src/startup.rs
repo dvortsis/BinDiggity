@@ -10,8 +10,12 @@ use tokio::{
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Colours are the Modern skin's, because the visitor's own skin is not known yet.
+/// It reloads by script, because a refresh does nothing at an address with a fragment, and the
+/// one-time code comes in one. The page contains nothing foreign, so its nonce is no secret.
 const PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width\"><meta http-equiv=\"refresh\" content=\"5\">\
+<meta name=\"viewport\" content=\"width=device-width\">\
+<script nonce=\"starting\">setTimeout(()=>location.reload(),5000)</script>\
+<noscript><meta http-equiv=\"refresh\" content=\"5\"></noscript>\
 <title>BinDiggity is starting</title>\
 <style>:root{color-scheme:light dark;--bg:#f2f3f8;--surface:#fff;--text:#161b30;--muted:#535a6e}\
 @media (prefers-color-scheme:dark){:root{--bg:#0e1222;--surface:#171c30;--text:#f3f4fa;--muted:#b4b9cc}}\
@@ -53,7 +57,7 @@ async fn reply(mut stream: TcpStream) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html; charset=utf-8\r\n\
          Content-Length: {}\r\nRetry-After: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'nonce-starting'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n",
         PAGE.len()
     );
@@ -90,6 +94,8 @@ mod tests {
         };
         assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
         assert!(reply.contains("Retry-After: 5\r\n") && reply.ends_with("</html>"));
+        assert!(reply.contains("script-src 'nonce-starting'"));
+        assert!(reply.contains("<script nonce=\"starting\">setTimeout(()=>location.reload()"));
 
         let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
         client.unwrap();

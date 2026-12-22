@@ -49,6 +49,27 @@ entries:
   - crates/engine/src/catalog/tests.rs::synthetic_corpus_10k_checkpoint_passive_and_dbstat_telemetry
   - crates/engine/src/catalog/tests.rs::runtime_page_size_cache_and_disk_admission
   gap: Log size and checkpoint progress are reported, and new batches stop at the free-space reserve. There are no thresholds on the size of the log itself.
+- id: SRL-023
+  status: partial
+  tests:
+  - crates/engine/src/catalog/retention.rs::rules_are_checked_recorded_and_forgotten_with_the_newsgroup
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::old_posts_are_removed_daily_only_where_the_user_asked
+  - "frontend/src/components/RetentionPanel.test.tsx::turns cleanup on only after a preview, and off at once"
+  gap: Age limits for catalog posts are built. Limits by size, and separate policies for obsolete epochs, suggestions and backups, are not.
+- id: SRL-024
+  status: partial
+  tests:
+  - crates/engine/src/catalog/retention.rs::old_posts_go_in_steps_and_protected_ones_stay
+  - crates/engine/src/catalog/retention.rs::a_crossposted_file_stays_until_every_newsgroup_lets_it_go
+  - crates/engine/src/catalog/retention.rs::a_protect_rule_with_conditions_stops_everything
+  - crates/engine/src/catalog/maintenance.rs::prune_is_reference_safe_and_marks_ranges
+  gap: The preview counts expired files before protections are checked, and kept files are reported as one number without the reasons.
+- id: SRL-025
+  status: partial
+  tests:
+  - crates/engine/src/catalog/retention.rs::old_posts_go_in_steps_and_protected_ones_stay
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::old_posts_are_removed_daily_only_where_the_user_asked
+  gap: Pruned ranges are marked and not crawled again, but a range does not record which limit removed its posts.
 - id: SRL-035
   status: partial
   files:
