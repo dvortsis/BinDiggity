@@ -391,7 +391,7 @@ async fn mounted_logins_require_matching_targets_after_id_reuse_and_renaming() {
     assert_eq!(rejected.status, 400);
     assert_eq!(
         rejected.json()["message"],
-        "invalid query AST: both username and password are required to update provider credentials"
+        "both username and password are required to update provider credentials"
     );
     assert_pool_auth(&state, true).await;
     assert_eq!(

@@ -1,6 +1,7 @@
 //! Background durable-job execution runner for grouping, header crawls, and downloads.
 
 use crate::api::{AppState, sync_policy};
+use crate::failure_text;
 use crate::sse::EventBus;
 use bindiggity_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
@@ -256,6 +257,10 @@ impl Drop for ActiveJob<'_> {
     fn drop(&mut self) {
         self.0.active().remove(&self.1);
     }
+}
+
+fn is_repair(job: &DurableJob) -> bool {
+    serde_json::from_str::<DownloadRequest>(&job.payload_json).is_ok_and(|req| req.repair)
 }
 
 impl JobRunner {
@@ -634,6 +639,7 @@ impl JobRunner {
         &self,
         job: &DurableJob,
         signal: &CancelSignal,
+        stopped_at: &mut DownloadProgress,
     ) -> Result<serde_json::Value, ContractError> {
         let req: DownloadRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid download payload: {e}")))?;
@@ -677,6 +683,7 @@ impl JobRunner {
         )
         .await;
         if result.is_err() {
+            *stopped_at = latest;
             self.report_download(job_id, latest);
             // An attempt that moved the file forward is not a failed attempt, so a
             // long download survives any number of short outages.
@@ -905,10 +912,12 @@ impl JobRunner {
         }
         self.events
             .publish("job_updated", json!({"job_id":id,"state":"running"}));
+        let mut stopped_at = DownloadProgress::default();
         let (event, result) = match job.kind {
             JobKind::FileDownload => (
                 "download_completed",
-                self.execute_file_download(&job, &flag).await,
+                self.execute_file_download(&job, &flag, &mut stopped_at)
+                    .await,
             ),
             JobKind::HeaderCrawl => (
                 "catalog_updated",
@@ -956,41 +965,18 @@ impl JobRunner {
                 }
             }
             Err(err) => {
-                let class = match &err {
-                    ContractError::InvalidQuery(m) | ContractError::Persistence(m)
-                        if m.contains("no segments") || m.contains("SourceAbsent") =>
-                    {
-                        FailureClass::SourceAbsent
-                    }
-                    ContractError::InvalidQuery(_)
-                    | ContractError::Unauthorized(_)
-                    | ContractError::UnsafePathRedirection(_)
-                    | ContractError::ExternalFileConflict(_) => FailureClass::UserOrConfigAction,
-                    ContractError::Persistence(m) if m.contains("ResourcePressure") => {
-                        FailureClass::ResourcePressure
-                    }
-                    ContractError::Persistence(m) if m.contains("IntegrityOrSecurity") => {
-                        FailureClass::IntegrityOrSecurity
-                    }
-                    ContractError::Persistence(m) if m.contains("UserOrConfigAction") => {
-                        FailureClass::UserOrConfigAction
-                    }
-                    ContractError::Persistence(m)
-                        if m.contains("NNTP")
-                            || m.contains("TransientRemote")
-                            || m.contains("unavailable")
-                            || m.contains("no crawl pools") =>
-                    {
-                        FailureClass::TransientRemote
-                    }
-                    _ => FailureClass::InternalPersistence,
-                };
+                let class = failure_text::classify(&err);
                 tracing::warn!(job_id = %id, kind = ?job.kind, class = ?class, error = %err, "job failed");
                 transient = class == FailureClass::TransientRemote;
                 let worked_before = job.kind == JobKind::HeaderCrawl
                     && store.get(id)?.is_some_and(|job| job.progress_done > 0);
                 let patience = if worked_before { CRAWL_PATIENCE } else { 0 };
-                store.fail_with_patience(id, class, &err.to_string(), patience)?;
+                let text = match job.kind {
+                    JobKind::FileDownload if is_repair(&job) => failure_text::repair(&err),
+                    JobKind::FileDownload => failure_text::download(&err, &stopped_at),
+                    _ => failure_text::common(&err),
+                };
+                store.fail_with_patience(id, class, &text, patience)?;
             }
         }
         if transient {
