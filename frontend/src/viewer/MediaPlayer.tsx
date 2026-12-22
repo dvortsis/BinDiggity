@@ -10,6 +10,7 @@ import { bufferedAhead, formatTime, MAX_HOLD_MS, prefersDirect, resumeTarget, St
 const SCRUB_DELAY_MS = 250;
 const CUT_OFF_SECS = 3;
 const REOPEN_AFTER_MS = 30_000;
+const SETTLED_MS = 1_000;
 
 export interface MediaPlayerProps {
   client: ApiClient;
@@ -91,15 +92,17 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
   const scrub = useRef<number>(undefined);
   const reopened = useRef<number | null>(null);
   const stalls = useRef(new StallTracker());
-  const hold = useRef<{ timer: number; since: number; from: number } | null>(null);
+  const hold = useRef<number | null>(null);
+  /** Whether this source has played since it was opened or moved. Until then, waiting is not a stall. */
+  const underway = useRef(false);
   const base = source && source.mode !== "direct" ? source.base : 0;
   const duration = plan?.duration_ms != null ? plan.duration_ms / 1000 : null;
   const current = useRef({ base, duration, source });
   current.current = { base, duration, source };
 
   const releaseHold = useCallback((play: boolean) => {
-    if (!hold.current) return;
-    window.clearInterval(hold.current.timer);
+    if (hold.current === null) return;
+    window.clearInterval(hold.current);
     hold.current = null;
     if (play) void video.current?.play()?.catch(() => { /* The browser may require a click first. */ });
   }, []);
@@ -108,14 +111,14 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     position.current = () => {
       const v = video.current;
       if (!v) return undefined;
-      return { time: v.currentTime + current.current.base, paused: v.paused && !hold.current, volume: v.volume, muted: v.muted };
+      return { time: v.currentTime + current.current.base, paused: v.paused && hold.current === null, volume: v.volume, muted: v.muted };
     };
     return () => { position.current = null; };
   }, [position]);
   useEffect(() => () => {
     seekGeneration.current++;
     window.clearTimeout(scrub.current);
-    if (hold.current) window.clearInterval(hold.current.timer);
+    if (hold.current !== null) window.clearInterval(hold.current);
   }, []);
   // The element is created before React applies volume, so restore it on mount and on each new source.
   useLayoutEffect(() => {
@@ -161,19 +164,23 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
 
   function startHold() {
     const v = video.current;
-    if (!v || hold.current || v.seeking || v.ended) return;
+    if (!v || !underway.current || hold.current !== null || v.seeking || v.ended) return;
     if (stalls.current.record(performance.now())) setStruggling(true);
     v.pause();
     const since = performance.now();
     const from = bufferedAhead(v.buffered, v.currentTime);
+    let last = { ahead: from, at: since };
     const check = () => {
       const ahead = bufferedAhead(v.buffered, v.currentTime);
       const elapsed = performance.now() - since;
       const total = Number.isFinite(v.duration) ? v.duration : current.current.duration === null ? Infinity : current.current.duration - current.current.base;
       const rate = elapsed > 500 ? (ahead - from) / (elapsed / 1000) : null;
-      if (ahead >= resumeTarget(rate, Math.max(0, total - v.currentTime - 0.5)) || elapsed >= MAX_HOLD_MS) releaseHold(true);
+      if (ahead > last.ahead) last = { ahead, at: performance.now() };
+      // A paused player may stop loading before the target. It says that it has enough, so believe it.
+      const settled = v.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA && performance.now() - last.at > SETTLED_MS;
+      if (settled || ahead >= resumeTarget(rate, Math.max(0, total - v.currentTime - 0.5)) || elapsed >= MAX_HOLD_MS) releaseHold(true);
     };
-    hold.current = { since, from, timer: window.setInterval(check, 250) };
+    hold.current = window.setInterval(check, 250);
     setStatus("buffering");
   }
 
@@ -216,20 +223,21 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     }
   }
   return <div className="video-player">
-    {source && !failed && <video ref={video} key={source.url} src={source.url} aria-label={fileName(file)} preload="metadata"
+    {source && !failed && <video ref={video} key={source.url} src={source.url} aria-label={fileName(file)} preload={source.mode === "direct" ? "metadata" : "auto"}
       controls={source.mode === "direct"} playsInline
       onLoadedMetadata={e => {
         const v = e.currentTarget;
+        underway.current = false;
         if (source.mode === "direct" && wanted.current.time > 0) v.currentTime = wanted.current.time;
         setStatus(v.paused ? "paused" : "playing");
         if (wanted.current.playing) void v.play()?.catch(() => { /* The browser may require a click first. */ });
       }}
-      onLoadedData={() => setTarget(null)}
+      onLoadedData={e => { setTarget(null); setNow(e.currentTarget.currentTime + base); }}
       onTimeUpdate={e => { const time = e.currentTarget.currentTime + base; if (target === null) { wanted.current.time = time; setNow(time); } }}
-      onSeeking={() => setStatus("seeking")}
+      onSeeking={() => { underway.current = false; setStatus("seeking"); }}
       onSeeked={e => { setNow(e.currentTarget.currentTime + base); setStatus(e.currentTarget.paused ? "paused" : "playing"); }}
-      onPlaying={() => { releaseHold(false); setTarget(null); setPlaying(true); setStatus("playing"); wanted.current.playing = true; }}
-      onPause={() => { setPlaying(false); if (!hold.current) { setStatus("paused"); wanted.current.playing = false; } }}
+      onPlaying={() => { underway.current = true; releaseHold(false); setTarget(null); setPlaying(true); setStatus("playing"); wanted.current.playing = true; }}
+      onPause={() => { setPlaying(false); if (hold.current === null) { setStatus("paused"); wanted.current.playing = false; } }}
       onWaiting={startHold}
       onEnded={e => {
         releaseHold(false);

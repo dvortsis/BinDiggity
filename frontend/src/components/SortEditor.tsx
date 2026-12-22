@@ -1,9 +1,11 @@
 import { useLayoutEffect, useRef } from "react";
-import type { AttributeKey, SortKey } from "../contracts";
+import type { AttributeKey, MediaAttribute, SortKey } from "../contracts";
 import { ChevronDownIcon, ChevronUpIcon, CloseIcon, PlusIcon } from "./Icons";
+import { isMediaAttribute, MEDIA_LABELS } from "./mediaFields";
 
-/** Every attribute the catalog can order by, with the wording of its two directions. */
-const SORT_FIELDS: Record<AttributeKey, { label: string; asc: string; desc: string }> = {
+interface SortWords { label: string; asc: string; desc: string }
+/** Every attribute the catalog can order by, with the wording of its two directions. Media attributes follow below. */
+const SORT_FIELDS: Record<Exclude<AttributeKey, MediaAttribute>, SortWords> = {
   post_date_utc: { label: "Date", asc: "Oldest", desc: "Newest" },
   filename: { label: "Filename", asc: "A–Z", desc: "Z–A" },
   size_bytes: { label: "Size", asc: "Smallest", desc: "Largest" },
@@ -17,11 +19,15 @@ const SORT_FIELDS: Record<AttributeKey, { label: string; asc: string; desc: stri
   content_type: { label: "File type", asc: "A–Z", desc: "Z–A" },
 };
 const FIELDS = Object.keys(SORT_FIELDS) as AttributeKey[];
+function wordsFor(field: AttributeKey): SortWords {
+  if (!isMediaAttribute(field)) return SORT_FIELDS[field] ?? { label: field, asc: "Ascending", desc: "Descending" };
+  return { label: MEDIA_LABELS[field], ...(field.endsWith("_codec") ? { asc: "A–Z", desc: "Z–A" } : { asc: "Lowest", desc: "Highest" }) };
+}
 export const MAX_SORT_KEYS = 5;
 export const DEFAULT_SORT: SortKey = { field: "post_date_utc", direction: "desc", null_ordering: "unknown_last" };
 
-const labelOf = (key: SortKey) => SORT_FIELDS[key.field]?.label ?? key.field;
-const describeKey = (key: SortKey) => `${labelOf(key)} (${SORT_FIELDS[key.field]?.[key.direction] ?? key.direction})`;
+const labelOf = (key: SortKey) => wordsFor(key.field).label;
+const describeKey = (key: SortKey) => `${labelOf(key)} (${wordsFor(key.field)[key.direction]})`;
 
 /** Text for the toolbar button. Later keys are counted, so the button keeps its width. */
 export function sortSummary(keys: readonly SortKey[]) {
@@ -33,7 +39,9 @@ export function sortDescription(keys: readonly SortKey[]) {
     .map(key => `${labelOf(key)}, ${key.direction === "asc" ? "ascending" : "descending"}`).join(", then ");
 }
 
-export function SortEditor({ keys, onChange }: { keys: readonly SortKey[]; onChange: (keys: SortKey[]) => void }) {
+export function SortEditor({ keys, mediaFields = [], onChange }: {
+  keys: readonly SortKey[]; mediaFields?: readonly MediaAttribute[]; onChange: (keys: SortKey[]) => void;
+}) {
   const list = useRef<HTMLOListElement>(null);
   const focusAfter = useRef<{ index: number; control: string } | null>(null);
   useLayoutEffect(() => {
@@ -45,7 +53,8 @@ export function SortEditor({ keys, onChange }: { keys: readonly SortKey[]; onCha
     (row?.querySelector<HTMLElement>(`[data-control="${next.control}"]:not(:disabled)`) ?? row?.querySelector("select"))?.focus();
   }, [keys]);
   const rows = keys.length ? keys : [DEFAULT_SORT];
-  const unused = FIELDS.filter(field => !rows.some(key => key.field === field));
+  const available: AttributeKey[] = [...FIELDS, ...mediaFields];
+  const unused = available.filter(field => !rows.some(key => key.field === field));
   const update = (index: number, patch: Partial<SortKey>) => onChange(rows.map((key, i) => i === index ? { ...key, ...patch } : key));
   function move(from: number, to: number, control: string) {
     const next = [...rows];
@@ -56,13 +65,13 @@ export function SortEditor({ keys, onChange }: { keys: readonly SortKey[]; onCha
   return <div className="sort-editor">
     <ol ref={list} aria-label="Sort order">{rows.map((key, index) => {
       const name = labelOf(key);
-      const words = SORT_FIELDS[key.field] ?? { asc: "Ascending", desc: "Descending" };
+      const words = wordsFor(key.field);
       return <li key={key.field}>
         <span className="sort-position">{index ? "Then" : "Sort"}</span>
         <select aria-label={index ? `Sort key ${index + 1}` : "Sort"} value={key.field}
           onChange={e => update(index, { field: e.target.value as AttributeKey })}>
-          {[key.field, ...unused].sort((a, b) => FIELDS.indexOf(a) - FIELDS.indexOf(b)).map(field =>
-            <option key={field} value={field}>{SORT_FIELDS[field]?.label ?? field}</option>)}</select>
+          {[key.field, ...unused].sort((a, b) => available.indexOf(a) - available.indexOf(b)).map(field =>
+            <option key={field} value={field}>{wordsFor(field).label}</option>)}</select>
         <select aria-label={`${name} direction`} value={key.direction}
           onChange={e => update(index, { direction: e.target.value as SortKey["direction"] })}>
           <option value="asc">{words.asc}</option><option value="desc">{words.desc}</option></select>

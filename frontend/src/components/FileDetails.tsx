@@ -4,6 +4,7 @@ import type { ArchiveEntryDto, DecimalId, FileRowDto } from "../contracts";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes } from "./StorageBackupPanel";
+import { PresetDownloadDialog } from "./PresetDownloads";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
 import type { UndoNotice } from "./UndoToast";
 
@@ -111,6 +112,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
   const options = useRef<HTMLDetailsElement>(null);
   const [invalidPath, setInvalidPath] = useState(false);
   const [queuedJob, setQueuedJob] = useState<DecimalId | null>(null);
+  const [presetOpen, setPresetOpen] = useState(false);
   const removed = () => { onUnavailable(id); onRefresh(); };
   return <div className="file-actions" aria-busy={busy}>
     <div className="primary-actions"><button type="button" className="primary-btn" disabled={busy} onClick={() => run(async () => {
@@ -131,6 +133,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
         aria-describedby={invalidPath ? pathErrorId : undefined}
         onChange={e => { setDestination(e.target.value); setInvalidPath(false); }} /></label>
       {invalidPath && <p role="alert" id={pathErrorId}>Enter a relative path without a drive prefix or parent directory (..).</p>}
+      {typeof client.previewPreset === "function" && <button type="button" onClick={() => setPresetOpen(true)}>Use a Destination Preset…</button>}
     </details>
     <div className="secondary-actions"><button type="button" disabled={busy} onClick={() => run(async () => {
       await client.createBookmark({ target_kind: "file", target_id: id, label: name }); onStatus("Bookmarked " + name);
@@ -149,6 +152,9 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
     <ConfirmButton label="Purge Metadata" target={id} disabled={busy} description={`Remove catalog metadata for ${name} (file ${id})?`}
       onConfirm={() => run(async () => { await client.purgeFileMetadata(id); onStatus("Purged metadata for " + name); removed(); })} /></div>
     {error && <p role="alert">{error}</p>}
+    {presetOpen && <PresetDownloadDialog client={client} fileIds={[id]} onClose={() => setPresetOpen(false)} onQueued={jobs => {
+      setQueuedJob(jobs[0]?.job_id ?? null); onStatus(`Queued ${jobs.length} download job(s) for ${name}.`); onRefresh();
+    }} />}
   </div>;
 }
 

@@ -152,6 +152,9 @@ pub struct PoolLoad {
     pub bytes_received: u64,
 }
 
+/// The right to hold one connection of a pool.
+pub(crate) struct ReservedSlot(Slot);
+
 #[derive(Clone)]
 pub struct Pool(Arc<PoolInner>);
 
@@ -267,12 +270,35 @@ impl Pool {
         self.0.slots.set_hard(limit);
     }
 
+    /// Connections nobody has leased right now.
+    pub fn spare(&self) -> usize {
+        self.0.slots.spare()
+    }
+
+    /// Whether someone is waiting for a connection. Long-running users such as
+    /// crawls check this between requests and hand theirs over.
+    pub fn contended(&self) -> bool {
+        self.0.slots.load().1 > 0
+    }
+
+    /// Reserve a connection only when at least one more stays free for others.
+    pub(crate) fn reserve_beyond_last(&self) -> Option<ReservedSlot> {
+        self.0.slots.take_beyond_last().map(ReservedSlot)
+    }
+
     pub async fn acquire(&self) -> Result<Client> {
+        if self.meter().exhausted() {
+            return Err(Error::AllowanceExhausted);
+        }
+        self.connect(ReservedSlot(self.0.slots.take().await)).await
+    }
+
+    /// Open or reuse a session for a connection that is already reserved.
+    pub(crate) async fn connect(&self, ReservedSlot(slot): ReservedSlot) -> Result<Client> {
         let tap = self.tap();
         if tap.meter.exhausted() {
             return Err(Error::AllowanceExhausted);
         }
-        let slot = self.0.slots.take().await;
         // Providers close idle sessions; reusing one that sat too long only
         // produces a transient failure, so drop those and connect fresh.
         let idle = {
@@ -283,7 +309,7 @@ impl Pool {
         let fresh = idle.is_none();
         let session = match idle {
             Some(session) => session,
-            None => async { self.secure(self.connect().await?, tap).await }
+            None => async { self.secure(self.dial().await?, tap).await }
                 .await
                 .inspect_err(|err| self.count_error(err, true))?,
         };
@@ -308,7 +334,7 @@ impl Pool {
         }
     }
 
-    async fn connect(&self) -> Result<TcpStream> {
+    async fn dial(&self) -> Result<TcpStream> {
         let endpoint = &self.0.endpoint;
         Ok(timeout(
             IO_TIMEOUT,
@@ -1039,8 +1065,9 @@ pub struct OverviewRow {
     pub date: Vec<u8>,
     pub message_id: String,
     pub references: Vec<u8>,
-    pub bytes: u64,
-    pub lines: u64,
+    /// Advisory counts. `None` when the server sent nothing usable.
+    pub bytes: Option<u64>,
+    pub lines: Option<u64>,
 }
 
 fn atom(s: &str) -> bool {
@@ -1078,8 +1105,10 @@ fn parse_overview(
         return Err(InvalidMessageId);
     }
     let references = column()?;
-    let bytes = decimal(column()?).ok_or(InvalidBytes)?;
-    let lines = decimal(column()?).ok_or(InvalidLines)?;
+    // RFC 3977 section 8.3.2: the counts are advisory and may be empty, so a
+    // malformed or absent one never costs the article.
+    let bytes = f.next().and_then(decimal);
+    let lines = f.next().and_then(decimal);
     Ok(OverviewRow {
         number: ScopedArticleNumber {
             article_number: n,

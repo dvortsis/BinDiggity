@@ -6,7 +6,7 @@
 
 use super::Error;
 use bindiggity_contracts::ProviderEndpointId;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -249,7 +249,9 @@ impl Tap {
 #[derive(Default)]
 struct SlotState {
     active: usize,
-    waiting: usize,
+    /// Tickets of blocked callers, oldest first.
+    waiting: VecDeque<u64>,
+    next_ticket: u64,
     /// Upper bound set by the user.
     hard: usize,
     /// Lower bound that automatic tuning may choose. Never raises `hard`.
@@ -259,6 +261,10 @@ struct SlotState {
 impl SlotState {
     fn limit(&self) -> usize {
         self.hard.min(self.soft).max(1)
+    }
+
+    fn free(&self) -> usize {
+        self.limit().saturating_sub(self.active)
     }
 }
 
@@ -270,12 +276,21 @@ pub(super) struct Slots {
     changed: Notify,
 }
 
-/// Counts a waiter even when its future is dropped.
-struct Waiting<'a>(&'a Slots);
+/// A place in the queue, given up when the caller stops waiting.
+struct Waiting<'a>(&'a Slots, u64);
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.lock().waiting -= 1;
+        let was_waiting = {
+            let mut state = self.0.lock();
+            let before = state.waiting.len();
+            state.waiting.retain(|ticket| *ticket != self.1);
+            state.waiting.len() < before
+        };
+        if was_waiting {
+            // The callers behind this one moved up.
+            self.0.changed.notify_waiters();
+        }
     }
 }
 
@@ -298,7 +313,7 @@ impl Slots {
     /// Returns `(active, waiting, effective limit, hard limit)`.
     pub fn load(&self) -> (usize, usize, usize, usize) {
         let state = self.lock();
-        (state.active, state.waiting, state.limit(), state.hard)
+        (state.active, state.waiting.len(), state.limit(), state.hard)
     }
 
     pub fn set_hard(&self, limit: usize) {
@@ -318,26 +333,50 @@ impl Slots {
         self.changed.notify_waiters();
     }
 
-    fn try_take(&self) -> bool {
-        let mut state = self.lock();
-        let free = state.active < state.limit();
-        state.active += usize::from(free);
-        free
+    /// Slots that a new caller would get at once.
+    pub fn spare(&self) -> usize {
+        let state = self.lock();
+        state.free().saturating_sub(state.waiting.len())
     }
 
-    pub async fn take(self: &Arc<Self>) -> Slot {
-        if self.try_take() {
-            return Slot(self.clone());
+    /// Takes a slot only when another one stays free.
+    pub fn take_beyond_last(self: &Arc<Self>) -> Option<Slot> {
+        let mut state = self.lock();
+        if state.free().saturating_sub(state.waiting.len()) < 2 {
+            return None;
         }
-        self.lock().waiting += 1;
-        let _waiting = Waiting(self);
+        state.active += 1;
+        Some(Slot(self.clone()))
+    }
+
+    /// Callers are served in order, so a crawl that hands over its slot and asks again cannot
+    /// overtake the user who was waiting for it.
+    pub async fn take(self: &Arc<Self>) -> Slot {
+        let ticket = {
+            let mut state = self.lock();
+            if state.free() > state.waiting.len() {
+                state.active += 1;
+                return Slot(self.clone());
+            }
+            let ticket = state.next_ticket;
+            state.next_ticket += 1;
+            state.waiting.push_back(ticket);
+            ticket
+        };
+        let _waiting = Waiting(self, ticket);
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             // Register before checking, so a release in between is not missed.
             changed.as_mut().enable();
-            if self.try_take() {
-                return Slot(self.clone());
+            {
+                let mut state = self.lock();
+                let position = state.waiting.iter().position(|t| *t == ticket);
+                if let Some(index) = position.filter(|index| *index < state.free()) {
+                    state.waiting.remove(index);
+                    state.active += 1;
+                    return Slot(self.clone());
+                }
             }
             changed.await;
         }
@@ -431,5 +470,34 @@ mod tests {
         assert_eq!(slots.load().2, 1, "tuning cannot pass the user's limit");
         slots.set_hard(2);
         let _c = slots.take().await;
+    }
+
+    /// Polls once.
+    async fn blocked(future: &mut (impl Future + Unpin)) -> bool {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx).is_pending())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_released_slot_goes_to_the_oldest_waiter() {
+        let slots = Arc::new(Slots::new(1));
+        let crawl = slots.take().await;
+        let mut user = Box::pin(slots.take());
+        assert!(blocked(&mut user).await);
+        drop(crawl);
+        // The crawl asks again before the user's task runs.
+        let mut crawl = Box::pin(slots.take());
+        assert!(blocked(&mut crawl).await);
+        let served = user.await;
+        assert!(slots.take_beyond_last().is_none());
+        // A caller that gives up does not hold back the ones behind it.
+        let mut next = Box::pin(slots.take());
+        assert!(blocked(&mut next).await);
+        drop(crawl);
+        drop(served);
+        next.await;
+        assert_eq!((slots.load().1, slots.spare()), (0, 1));
     }
 }

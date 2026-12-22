@@ -136,6 +136,102 @@ fn binary_subject_parser_extracts_parts_filename_and_content_type() {
     assert_eq!(p2.content_type, ContentType::Photos);
 }
 
+/// F-006: only the `(part/total)` after the filename counts article parts. File
+/// indexes stay in the base subject, where grouping reads them.
+#[test]
+fn binary_subject_parser_separates_file_index_from_part_marker() {
+    // (subject, part/total, filename, base subject)
+    let cases = [
+        (
+            r#"Trip [03/12] - "beach.jpg" yEnc (2/5)"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"Trip [03/12] - "beach.jpg""#,
+        ),
+        // Marker glued to the filename, and a size after the marker.
+        (
+            r#"[3/12] "beach.jpg"(2/5)"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"[3/12] "beach.jpg""#,
+        ),
+        (
+            r#""beach.jpg" yEnc (02/05) 734003"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#""beach.jpg" 734003"#,
+        ),
+        // Parenthesised file index before the name; single-part post without a marker.
+        (
+            r#"Trip (3/12) "beach.jpg" yEnc (2/5)"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"Trip (3/12) "beach.jpg""#,
+        ),
+        (
+            r#"Trip (3/12) "beach.jpg" yEnc"#,
+            (1, 1),
+            Some("beach.jpg"),
+            r#"Trip (3/12) "beach.jpg""#,
+        ),
+        (
+            r#"Trip "beach.jpg" yEnc (2/5) [3/12]"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"Trip "beach.jpg" [3/12]"#,
+        ),
+        (
+            "Trip [3/12] beach.jpg",
+            (1, 1),
+            Some("beach.jpg"),
+            "Trip [3/12] beach.jpg",
+        ),
+        // Pre-yEnc posts close with the part marker.
+        (
+            "Trip beach.jpg [2/5]",
+            (2, 5),
+            Some("beach.jpg"),
+            "Trip beach.jpg",
+        ),
+        ("Trip [2/5]", (1, 1), None, "Trip [2/5]"),
+        // Bracketed parts directly after the keyword.
+        (
+            "Trip beach.jpg yEnc [2/5]",
+            (2, 5),
+            Some("beach.jpg"),
+            "Trip beach.jpg",
+        ),
+        (
+            "[3/12] beach.jpg yEnc [2/5]",
+            (2, 5),
+            Some("beach.jpg"),
+            "[3/12] beach.jpg",
+        ),
+        // Obfuscated name: the index must survive to keep the files apart.
+        (
+            "[03/12] - a8f3 yEnc (1/50)",
+            (1, 50),
+            None,
+            "[03/12] - a8f3",
+        ),
+        // Part 0 is a description post, not a segment.
+        ("Trip info (0/5)", (1, 1), None, "Trip info (0/5)"),
+        ("Café (1/2", (1, 1), None, "Café (1/2"),
+        (
+            r#""film.r07" yEnc (1/9)"#,
+            (1, 9),
+            Some("film.r07"),
+            r#""film.r07""#,
+        ),
+    ];
+    for (subject, parts, filename, base) in cases {
+        let parsed = parse_binary_subject(subject);
+        assert_eq!((parsed.part_number, parsed.total_parts), parts, "{subject}");
+        assert_eq!(parsed.filename.as_deref(), filename, "{subject}");
+        assert_eq!(parsed.base_subject, base, "{subject}");
+    }
+}
+
 #[test]
 fn rfc5322_date_parser_handles_offsets_names_leap_days_and_invalid_inputs() {
     assert_eq!(
@@ -658,14 +754,28 @@ async fn concurrent_crawl_repairs_gaps_releases_leases_and_aggregates_reasons() 
         END;",
         )
         .unwrap();
+    let watched = pool.clone();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = finished.clone();
+    let least_spare = tokio::spawn(async move {
+        let mut least = usize::MAX;
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            least = least.min(watched.spare());
+            tokio::task::yield_now().await;
+        }
+        least
+    });
     let summary = crawl_options(&db, &pool, Default::default()).await.unwrap();
+    finished.store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(
         (summary.inserted, summary.unresolved, summary.high_water),
         (20, 4, Some(28))
     );
     assert_eq!(summary.unresolved_stats.by_reason[&InvalidMessageId], 4);
     assert_eq!(summary.unresolved_stats.samples.len(), 4);
-    assert_eq!(count(&db, "SELECT max(n) FROM concurrency"), 3);
+    // Three workers ran side by side and never took the fourth connection.
+    assert!(count(&db, "SELECT max(n) FROM concurrency") >= 3);
+    assert_eq!(least_spare.await.unwrap(), 1);
     assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
     assert_eq!(db.covered_ranges(epoch, 1, 28).unwrap(), [(1, 28)]);
     let mut bad = db.list_unresolved_ranges(epoch, 8).unwrap();
@@ -723,4 +833,206 @@ fn a_higher_priority_job_starts_first_and_equal_jobs_keep_their_order() {
         .collect();
     assert_eq!(order, [second, high, first, low]);
     assert!(!store.set_priority(high, 0).unwrap());
+}
+
+/// Forward to `target`, cutting each connection once it has carried `limit` bytes
+/// from the server.
+async fn cutting_proxy(
+    target: std::net::SocketAddr,
+    limit: usize,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cuts = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = cuts.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(target).await.unwrap();
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let upload = tokio::io::copy(&mut client_read, &mut server_write);
+                let download = async {
+                    let mut left = limit;
+                    let mut buffer = [0; 1024];
+                    while left > 0 {
+                        let n = server_read.read(&mut buffer).await.unwrap_or(0);
+                        if n == 0
+                            || client_write
+                                .write_all(&buffer[..n.min(left)])
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                        left -= n.min(left);
+                    }
+                    counter.fetch_add(1, Ordering::AcqRel);
+                };
+                tokio::select! { _ = upload => {}, _ = download => {} }
+            });
+        }
+    });
+    (port, cuts)
+}
+
+#[tokio::test]
+async fn crawl_reconnects_after_dropped_connections_without_losing_articles() {
+    use crate::nntp::{Endpoint, Pool};
+    let (sim, _direct) = crawl_sim(600, 1, &[], None).await;
+    let (port, cuts) = cutting_proxy(sim.addr, 12_000).await;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(sim.cert_der.clone().into()).unwrap();
+    let pool = Pool::new(
+        Endpoint {
+            id: bindiggity_contracts::ProviderEndpointId(1),
+            host: "127.0.0.1".into(),
+            port,
+            server_name: "localhost".into(),
+            credentials: None,
+            compress: false,
+            roots,
+        },
+        std::num::NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let dir = unique_temp_dir("cut_crawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let summary = crawl_options(&db, &pool, Default::default()).await.unwrap();
+    assert_eq!((summary.inserted, summary.unresolved), (600, 0));
+    assert!(cuts.load(std::sync::atomic::Ordering::Acquire) >= 3);
+    let epoch = bindiggity_contracts::EpochId(1);
+    assert_eq!(db.covered_ranges(epoch, 1, 600).unwrap(), [(1, 600)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reply_over_the_malformed_row_limit_is_split_instead_of_ending_the_crawl() {
+    // 2,600 malformed rows exceed the 1,024 a single reply may carry.
+    let bad: Vec<u64> = (101..=2_700).collect();
+    let (_sim, pool) = crawl_sim(3_000, 3, &bad, None).await;
+    let dir = unique_temp_dir("oversized_crawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let summary = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        bindiggity_contracts::GroupId(1),
+        epoch,
+        5_000,
+        None,
+        Default::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((summary.inserted, summary.unresolved), (400, 2_600));
+    assert_eq!(db.covered_ranges(epoch, 1, 3_000).unwrap(), [(1, 3_000)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A preview or download must get a connection while a crawl of a huge group runs.
+#[tokio::test]
+async fn crawl_hands_its_only_connection_to_a_waiting_user() {
+    let (_sim, pool) = crawl_sim(2_000, 1, &[], None).await;
+    let dir = unique_temp_dir("polite_crawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = progress.clone();
+    let crawl = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        bindiggity_contracts::GroupId(1),
+        bindiggity_contracts::EpochId(1),
+        20,
+        None,
+        Default::default(),
+        |p| seen.store(p.done, std::sync::atomic::Ordering::Release),
+    );
+    let user = async {
+        while progress.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(pool.acquire().await.unwrap());
+        progress.load(std::sync::atomic::Ordering::Acquire)
+    };
+    let (summary, done_when_served) = tokio::join!(crawl, user);
+    assert_eq!(summary.unwrap().inserted, 2_000);
+    assert!(done_when_served < 2_000, "served only after the crawl");
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn progress_restores_attempts_and_busy_jobs_are_passed_over() {
+    let dir = unique_temp_dir("patient_jobs");
+    let db = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&db);
+    let enqueue = || {
+        store
+            .enqueue(JobKind::GroupingRefresh, "{}", None, 2)
+            .unwrap()
+    };
+    let (first, second) = (enqueue(), enqueue());
+    let claim = |busy: &[JobId]| {
+        store
+            .claim_next_excluding(&[JobKind::GroupingRefresh], busy)
+            .unwrap()
+            .map(|job| (job.job_id, job.attempts))
+    };
+    assert_eq!(claim(&[first]), Some((second, 1)));
+    assert_eq!(claim(&[first, second]), None);
+    let fail = |patience| {
+        store
+            .fail_with_patience(first, FailureClass::TransientRemote, "outage", patience)
+            .unwrap()
+    };
+    // Without progress the limit of two attempts holds.
+    assert_eq!(claim(&[]), Some((first, 1)));
+    assert_eq!(fail(0), JobState::Queued);
+    assert_eq!(claim(&[]), Some((first, 2)));
+    // Progress makes the count start over, so the next outage is the first again.
+    store.restart_attempts(first).unwrap();
+    assert_eq!(fail(0), JobState::Queued);
+    assert_eq!(claim(&[]), Some((first, 2)));
+    // Patience extends the limit, but not for permanent failures.
+    assert_eq!(fail(3), JobState::Queued);
+    assert_eq!(claim(&[]), Some((first, 3)));
+    assert_eq!(fail(3), JobState::Failed);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// EFM-002: contradictory numbers withhold their own range and nothing else.
+#[tokio::test]
+async fn renumbered_articles_withhold_only_their_chunk() {
+    use crate::catalog::test_support::count;
+    let (_sim, pool) = crawl_sim(12, 4, &[], None).await;
+    let dir = unique_temp_dir("renumbered");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let mut old = crate::catalog::generate_synthetic_corpus(0, 1);
+    old[0].epoch_id = epoch;
+    old[0].article_number = 6;
+    db.ingest_batch(&old).unwrap();
+    for _ in 0..2 {
+        crawl_options(&db, &pool, Default::default()).await.unwrap();
+        assert_eq!(db.list_unresolved_ranges(epoch, 8).unwrap(), [(5, 8)]);
+        // Eight new articles and the original owner of number 6.
+        assert_eq!(count(&db, "SELECT count(*) FROM article_locations"), 9);
+    }
+    assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

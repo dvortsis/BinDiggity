@@ -73,6 +73,16 @@ async function mount() {
       max_connections_per_provider: 4, prefetch_window: 2, batch_size: 100, max_concurrent_downloads: 1,
     }},
     "/api/v1/backups": {receipts: []}, "/api/v1/decision-evidence": {events: []},
+    "/api/v1/provider-usage": { connections: {}, providers: [{ endpoint_id: "5", name: "News", role: "primary", allowance_bytes: 1e9,
+      reset_at_utc: null, reset_timezone: null, allow_optional: false, observed_bytes: 5, reserved_bytes: 0, period_started_at_utc: null,
+      reported_remaining_bytes: null, reported_at_utc: null, exhausted: false, optional_work_allowed: true }] },
+    "/api/v1/bandwidth": { policy: { bytes_per_sec: null, until_utc: null, then_bytes_per_sec: null }, effective_bytes_per_sec: null },
+    "/api/v1/watches": { watches: [{ watch_id: 1, name: "New photos", enabled: true, new_items: 1, backlog: 0, dropped_items: 0,
+      seed_state: "complete", evaluated_at_utc: 1, last_error: null }] },
+    "/api/v1/review-items": { next_before: null, items: [{ item_id: 1, watch_id: 1, watch_name: "New photos", file_id: "1",
+      display_filename: "sample.jpg", reason: "new_file", state: "new", known_bytes: 128, post_date_utc: 1 }] },
+    "/api/v1/destination-presets": { tokens: ["group"], presets: [{ preset_id: 1, name: "By group", path_template: "{group}", collision: "rename", priority: 1 }] },
+    "/api/v1/download-history": { enabled: true, since_utc: 1, entries: 2, max_entries: 100 },
     "/api/v1/jobs": { jobs: [] }, "/api/v1/downloads": { jobs: [], local_copies: [] },
   };
   vi.stubGlobal("fetch", async (url: string) => Response.json(responses[url.split("?")[0]] ?? {}));
@@ -116,7 +126,7 @@ const sections = ["Home", "Discover", "Groups", "Saved views", "Queue", "Downloa
 const librarySections = ["Photos", "Videos", "Archives"];
 const pageTitles: Record<string, string> = { Discover: "Browse Usenet", Rules: "Rules & review" };
 const subtabs: Record<string, string[]> = {
-  Downloads: ["Local copies", "NZB", "Cache"],
+  Downloads: ["Local copies", "NZB", "Cache", "Presets", "History"],
   Rules: ["Rules", "Hidden files", "Decision evidence"],
   Settings: ["Appearance", "Providers", "Automation", "Storage", "Shortcuts", "About"],
 };

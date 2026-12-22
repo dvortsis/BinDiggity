@@ -7,6 +7,8 @@ import { useOperation } from "./FileDetails";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./StorageBackupPanel";
 import { activeJob, type TransfersInventory, type TransferTab } from "./useTransfers";
+import { HistoryPanel } from "./FileEvidence";
+import { PresetsPanel, PRIORITIES } from "./PresetDownloads";
 import { AlertIcon, DownloadIcon, FolderIcon, GroupsIcon, LayersIcon, PauseIcon, PlayIcon, QueueIcon, RefreshIcon } from "./Icons";
 
 const KIND_LABELS: Record<string, string> = {
@@ -61,6 +63,14 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
       aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {job.progress_done.toLocaleString()} / {total!.toLocaleString()}</span></>
       : <span className="muted">{job.state === "running" ? "Progress not reported" : "-"}</span>}</div>
     <div className="job-actions">
+      {job.kind === "file_download" && job.state === "queued" && typeof client.setJobPriority === "function" &&
+        <select aria-label={`Priority of job ${id}`} title="Priority" disabled={op.busy} value={job.priority ?? 0} onChange={e => {
+          const priority = Number(e.target.value);
+          void op.run(async () => {
+            try { reconcile((await client.setJobPriority(id, priority)).job); status(`Changed the priority of job ${id}.`); }
+            finally { refresh(); }
+          });
+        }}>{PRIORITIES.map(([value, label]) => <option key={value} value={value}>{label} priority</option>)}</select>}
       {activeJob(job) && <button aria-label={`Pause job ${id}`} disabled={op.busy} onClick={() => transition("pauseJob")}><PauseIcon size={16} />Pause</button>}
       {job.state === "paused" && <button aria-label={`Resume job ${id}`} disabled={op.busy} onClick={() => transition("resumeJob")}><PlayIcon size={16} />Resume</button>}
       {(activeJob(job) || job.state === "paused") && <ConfirmButton ariaLabel={`Cancel job ${id}`} label="Cancel" confirmLabel="Cancel Job" target={id + job.state}
@@ -187,7 +197,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
         <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>Next page</button>
       </nav>}
     </section></div>;
-  return <SectionTabs label="Downloads" value={tab} tabs={["Local copies", "NZB", "Cache"] as const} change={setTab}>
+  return <SectionTabs label="Downloads" value={tab} tabs={["Local copies", "NZB", "Cache", "Presets", "History"] as const} change={setTab}>
     {tab === "Local copies" && <section className="panel"><h2>Local copies</h2>
       {toolbar}
       {!downloads && !downloadsError && <p role="status">Loading local copies.</p>}
@@ -208,5 +218,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
       </li>)}</ul></section>}
     {tab === "NZB" && <NzbArchivesView client={client} selectedFileIds={selectedFileIds} onCatalogChanged={onCatalogChanged} onTransfersChanged={refresh} />}
     {tab === "Cache" && <Cache client={client} refresh={refresh} />}
+    {tab === "Presets" && <PresetsPanel client={client} />}
+    {tab === "History" && <HistoryPanel client={client} />}
   </SectionTabs>;
 }

@@ -1,8 +1,15 @@
 //! Resumable header-crawl ingestion from NNTP `OVER`/`XOVER` into `SqliteCatalog`.
 
-use crate::catalog::{CrawlCandidate, MAX_INGEST_BATCH, SqliteCatalog};
-use crate::nntp::{Client, Error as NntpError, OverviewRow, OverviewUnresolvedStats, Pool};
-use bindiggity_contracts::{ContentType, ContractError, EpochId, GroupId, ScopedArticleNumber};
+use super::header_text::decode_header_text;
+use crate::catalog::{
+    CrawlCandidate, IngestCounts, MAX_INGEST_BATCH, NUMBERING_CONFLICT, SqliteCatalog,
+};
+use crate::nntp::{
+    Client, Error as NntpError, OverviewRow, OverviewUnresolvedStats, Pool, ReservedSlot,
+};
+use bindiggity_contracts::{
+    ContentType, ContractError, EpochId, FailureClass, GroupId, ScopedArticleNumber,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -73,6 +80,13 @@ fn classify_extension(filename: Option<&str>) -> ContentType {
         "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" => ContentType::Photos,
         "mkv" | "mp4" | "avi" | "mov" | "webm" | "wmv" | "m4v" => ContentType::Videos,
         "rar" | "zip" | "7z" | "tar" | "gz" | "par2" | "nzb" => ContentType::Archives,
+        // Old-style RAR and split ZIP volumes: .r00, .s00, .z01.
+        _ if ext.len() == 3
+            && ext.starts_with(['r', 's', 'z'])
+            && ext.bytes().skip(1).all(|b| b.is_ascii_digit()) =>
+        {
+            ContentType::Archives
+        }
         _ => ContentType::Unidentified,
     }
 }
@@ -84,40 +98,87 @@ fn is_known_binary_ext(token: &str) -> bool {
         })
 }
 
-fn parse_part_marker(token: &str) -> Option<(u32, u32)> {
-    let inner = token
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .or_else(|| token.strip_prefix('(').and_then(|s| s.strip_suffix(')')))?;
+fn parse_counter(token: &str, open: char, close: char) -> Option<(u32, u32)> {
+    let inner = token.strip_prefix(open)?.strip_suffix(close)?;
     let (p, n) = inner.split_once('/')?;
     let part: u32 = p.parse().ok()?;
     let total: u32 = n.parse().ok()?;
     (part >= 1 && total >= part).then_some((part, total))
 }
 
-pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
-    let mut part_number = 1;
-    let mut total_parts = 1;
-    let mut kept_tokens = Vec::new();
-    let mut filename: Option<String> = None;
+/// Byte range and value of the yEnc part marker, if the subject carries one.
+///
+/// The convention is `[comment] "filename" yEnc (part/total) [size]`, so the part
+/// marker is the last `(n/m)` that follows the filename and the `yEnc` keyword.
+/// `[n/m]`, and any `(n/m)` before the filename, count files in a posting.
+/// Without any `(n/m)` marker two bracket forms count as parts: directly after
+/// `yEnc`, and, in older posts without the keyword, closing the subject right
+/// after the filename (`photo.jpg [1/2]`).
+fn find_part_marker(subject: &str, after: usize) -> Option<(std::ops::Range<usize>, (u32, u32))> {
+    let counter_at = |start: usize, open: char, close: char| {
+        let end = start + subject[start..].find(close)? + 1;
+        Some((
+            start..end,
+            parse_counter(&subject[start..end], open, close)?,
+        ))
+    };
+    if let Some(found) = subject[after..]
+        .rmatch_indices('(')
+        .find_map(|(i, _)| counter_at(after + i, '(', ')'))
+    {
+        return Some(found);
+    }
+    let Some(yenc) = find_yenc(subject).map(|y| y.end) else {
+        let start = subject.rfind('[')?;
+        let name = subject[..start].trim_end().trim_end_matches(['"', '\'']);
+        let name = &name[name.rfind(char::is_whitespace).map_or(0, |i| i + 1)..];
+        return counter_at(start, '[', ']').filter(|(range, _)| {
+            subject[range.end..].trim().is_empty() && is_known_binary_ext(name)
+        });
+    };
+    let rest = &subject[yenc..];
+    let start = yenc + (rest.len() - rest.trim_start().len());
+    counter_at(start, '[', ']')
+}
 
+/// The last standalone `yEnc` keyword.
+fn find_yenc(subject: &str) -> Option<std::ops::Range<usize>> {
+    let bytes = subject.as_bytes();
+    (0..bytes.len().saturating_sub(3)).rev().find_map(|i| {
+        let boundary = |b: Option<&u8>| b.is_none_or(|b| !b.is_ascii_alphanumeric() && *b < 0x80);
+        (bytes[i..i + 4].eq_ignore_ascii_case(b"yenc")
+            && boundary(i.checked_sub(1).map(|p| &bytes[p]))
+            && boundary(bytes.get(i + 4)))
+        .then_some(i..i + 4)
+    })
+}
+
+pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
+    let mut filename: Option<String> = None;
+    let mut name_end = 0;
     if let Some(first_q) = subject.find('"')
         && let Some(rel_end) = subject[first_q + 1..].find('"')
     {
         let quoted = subject[first_q + 1..first_q + 1 + rel_end].trim();
         if is_known_binary_ext(quoted) {
             filename = Some(quoted.to_string());
+            name_end = first_q + rel_end + 2;
         }
     }
 
-    for raw_tok in subject.split_whitespace() {
+    // With a yEnc keyword, an earlier (n/m) is a file index even without quotes.
+    let after = find_yenc(subject).map_or(name_end, |y| y.end.max(name_end));
+    let marker = find_part_marker(subject, after);
+    let (part_number, total_parts) = marker.as_ref().map_or((1, 1), |(_, counts)| *counts);
+    let without_marker = match &marker {
+        Some((range, _)) => format!("{} {}", &subject[..range.start], &subject[range.end..]),
+        None => subject.to_owned(),
+    };
+
+    let mut kept_tokens = Vec::new();
+    for raw_tok in without_marker.split_whitespace() {
         let trimmed = raw_tok.trim_matches(|c| c == '"' || c == '\'' || c == ',');
         if trimmed.eq_ignore_ascii_case("yenc") {
-            continue;
-        }
-        if let Some((p, n)) = parse_part_marker(trimmed) {
-            part_number = p;
-            total_parts = n;
             continue;
         }
         if filename.is_none() && is_known_binary_ext(trimmed) {
@@ -274,23 +335,23 @@ fn nntp_err(e: NntpError) -> ContractError {
 const MAX_UNRESOLVED_RETRIES_PER_RUN: usize = 8;
 
 fn parse_candidate(row: OverviewRow, now_utc: i64) -> Result<CrawlCandidate, ContractError> {
-    let subj = String::from_utf8_lossy(&row.subject).into_owned();
-    let parsed = parse_binary_subject(&subj);
+    let subject = decode_header_text(&row.subject);
+    let parsed = parse_binary_subject(&subject);
     let date_str = String::from_utf8_lossy(&row.date);
     let post_date_utc = parse_rfc5322_date_utc(&date_str);
 
     let article_num = i64::try_from(row.number.article_number)
         .map_err(|_| ContractError::Persistence("article number overflow".into()))?;
-    let decl = i64::try_from(row.bytes)
-        .map_err(|_| ContractError::Persistence("declared bytes overflow".into()))?;
+    // An absurd advertised size is as useless as a missing one.
+    let decl = row.bytes.and_then(|n| i64::try_from(n).ok());
 
     Ok(CrawlCandidate {
         message_id: Some(row.message_id),
-        raw_subject: subj,
+        raw_subject: String::from_utf8_lossy(&row.subject).into_owned(),
         base_subject: parsed.base_subject,
-        sender: Some(String::from_utf8_lossy(&row.from).into_owned()),
+        sender: Some(decode_header_text(&row.from)),
         post_date_utc,
-        declared_bytes: Some(decl),
+        declared_bytes: decl,
         article_number: article_num,
         observed_at_utc: now_utc,
         filename: parsed.filename,
@@ -299,7 +360,7 @@ fn parse_candidate(row: OverviewRow, now_utc: i64) -> Result<CrawlCandidate, Con
         total_parts: parsed.total_parts,
         // Overview only reports raw article sizes; true byte ranges come from yEnc `=ypart`.
         range_start: 0,
-        range_end: decl,
+        range_end: decl.unwrap_or(0),
     })
 }
 
@@ -415,13 +476,18 @@ struct Fetched {
     stats: OverviewUnresolvedStats,
 }
 
+enum FetchError {
+    Nntp(NntpError),
+    Fatal(ContractError),
+}
+
 async fn fetch_chunk(
     client: &mut Client,
     scope: ScopedArticleNumber,
     range: Range,
     now: i64,
     stop: Arc<AtomicBool>,
-) -> Result<Fetched, ContractError> {
+) -> Result<Fetched, FetchError> {
     let (lo, hi) = range;
     const PARSE_ROWS: usize = 256;
     // overview_stream's callback is synchronous. The protocol bounds each OVER by
@@ -458,8 +524,12 @@ async fn fetch_chunk(
         )
         .await;
     drop(tx);
-    let rows = parse.await.map_err(worker_error)??;
-    let stream = stream.map_err(nntp_err)?;
+    let rows = parse
+        .await
+        .map_err(worker_error)
+        .and_then(|rows| rows)
+        .map_err(FetchError::Fatal)?;
+    let stream = stream.map_err(FetchError::Nntp)?;
     // The parser validates the number before the other columns. These two
     // reasons are precisely the malformed rows without an in-range number,
     // even when duplicate article numbers or the sample cap hide individual rows.
@@ -478,6 +548,106 @@ async fn fetch_chunk(
         rows,
         stats: stream.unresolved_stats,
     })
+}
+
+/// Everything a fetch task needs to open its own connection.
+#[derive(Clone)]
+struct Source {
+    pool: Pool,
+    group: String,
+    group_id: GroupId,
+    epoch: EpochId,
+    now: i64,
+    stop: Arc<AtomicBool>,
+}
+
+enum Connection {
+    Open(Box<Client>),
+    Reserved(ReservedSlot),
+    /// Queue for one like everyone else.
+    Wait,
+}
+
+impl Source {
+    async fn connect(&self, reserved: Option<ReservedSlot>) -> Result<Client, NntpError> {
+        let mut client = match reserved {
+            Some(reserved) => self.pool.connect(reserved).await?,
+            None => self.pool.acquire().await?,
+        };
+        client.group(&self.group, self.group_id, self.epoch).await?;
+        Ok(client)
+    }
+
+    /// Fetch `range`, reconnecting after a dropped connection and halving the
+    /// request when a response exceeds a protocol limit. One bad article or one
+    /// lost connection must not end a crawl of millions.
+    async fn fetch(
+        &self,
+        connection: Connection,
+        scope: ScopedArticleNumber,
+        range: Range,
+    ) -> Result<(Option<Client>, Fetched), ContractError> {
+        const RETRIES: u32 = 4;
+        let (mut client, mut reserved) = match connection {
+            Connection::Open(client) => (Some(*client), None),
+            Connection::Reserved(reserved) => (None, Some(reserved)),
+            Connection::Wait => (None, None),
+        };
+        let mut fetched = Fetched {
+            range,
+            subranges: Vec::new(),
+            rows: Vec::new(),
+            stats: Default::default(),
+        };
+        let mut todo = vec![range];
+        let mut failures = 0;
+        while let Some((lo, hi)) = todo.pop() {
+            let part = async {
+                let mut live = match client.take() {
+                    Some(live) => live,
+                    None => self
+                        .connect(reserved.take())
+                        .await
+                        .map_err(FetchError::Nntp)?,
+                };
+                let part =
+                    fetch_chunk(&mut live, scope, (lo, hi), self.now, self.stop.clone()).await?;
+                Ok((live, part))
+            }
+            .await;
+            match part {
+                Ok((live, part)) => {
+                    client = Some(live);
+                    failures = 0;
+                    fetched.subranges.extend(part.subranges);
+                    fetched.rows.extend(part.rows);
+                    merge_stats(&mut fetched.stats, part.stats);
+                }
+                Err(FetchError::Nntp(NntpError::Limit)) if lo < hi => {
+                    let mid = lo + (hi - lo) / 2;
+                    todo.extend([(mid + 1, hi), (lo, mid)]);
+                }
+                Err(FetchError::Nntp(NntpError::Limit)) => {
+                    tracing::warn!(article = lo, "overview row exceeds the protocol limits");
+                    fetched.subranges.push((lo, hi, "unresolved"));
+                }
+                Err(FetchError::Nntp(err))
+                    if failures < RETRIES
+                        && !self.stop.load(Ordering::Acquire)
+                        && (err.failure_class() == FailureClass::TransientRemote
+                            || matches!(err, NntpError::Protocol)) =>
+                {
+                    tracing::debug!(%err, lo, hi, "retrying an overview request");
+                    tokio::time::sleep(Duration::from_millis(250 << failures)).await;
+                    failures += 1;
+                    todo.push((lo, hi));
+                }
+                Err(FetchError::Nntp(err)) => return Err(nntp_err(err)),
+                Err(FetchError::Fatal(err)) => return Err(err),
+            }
+        }
+        Ok((client, fetched))
+    }
 }
 
 // The writer owns leases from claim through commit. Closing the command channel
@@ -532,27 +702,32 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// Extend every lease this crawl holds, including queued and in-flight
+    /// chunks, and verify that the ranges about to commit are still owned.
     fn renew_for_commit(&self, ranges: &[Range]) -> Result<(), ContractError> {
         let mut db = self.db.lock()?;
         let tx = db.conn.transaction().map_err(worker_error)?;
+        tx.execute(
+            "UPDATE crawl_range_leases SET expires_at_utc=unixepoch()+?1
+             WHERE epoch_id=?2 AND owner_token=?3",
+            rusqlite::params![LEASE_TTL_SECS, self.epoch.get(), self.owner],
+        )
+        .map_err(worker_error)?;
         {
-            let mut renew = tx
+            let mut owned = tx
                 .prepare_cached(
-                    "UPDATE crawl_range_leases SET expires_at_utc=unixepoch()+?1
-                 WHERE epoch_id=?2 AND range_start=?3 AND range_end=?4 AND owner_token=?5",
+                    "SELECT EXISTS(SELECT 1 FROM crawl_range_leases
+                     WHERE epoch_id=?1 AND range_start=?2 AND range_end=?3 AND owner_token=?4)",
                 )
                 .map_err(worker_error)?;
             for &(lo, hi) in ranges {
-                let renewed = renew
-                    .execute(rusqlite::params![
-                        LEASE_TTL_SECS,
-                        self.epoch.get(),
-                        lo as i64,
-                        hi as i64,
-                        self.owner
-                    ])
+                let held: bool = owned
+                    .query_row(
+                        rusqlite::params![self.epoch.get(), lo as i64, hi as i64, self.owner],
+                        |r| r.get(0),
+                    )
                     .map_err(worker_error)?;
-                if renewed != 1 {
+                if !held {
                     return Err(worker_error(format!("lost crawl lease for {lo}..={hi}")));
                 }
             }
@@ -561,27 +736,54 @@ impl<'a> Writer<'a> {
     }
 
     fn commit(&mut self, batch: Vec<Fetched>) -> Result<(u64, CrawlSummary), ContractError> {
+        let ranges: Vec<Range> = batch.iter().map(|chunk| chunk.range).collect();
+        // A fetch or its wait behind earlier chunks can outlive the initial lease.
+        self.renew_for_commit(&ranges)?;
         let mut summary = CrawlSummary::default();
         let mut done = 0;
-        let mut ranges = Vec::new();
-        let mut subranges = Vec::new();
         let mut rows = Vec::new();
+        // Per chunk: its range, outcome and share of `rows`.
+        let mut chunks = Vec::new();
         for chunk in batch {
             let (lo, hi) = chunk.range;
             done += hi - lo + 1;
             summary.high_water = Some(summary.high_water.unwrap_or(0).max(hi));
             merge_stats(&mut summary.unresolved_stats, chunk.stats);
-            ranges.push(chunk.range);
-            subranges.extend(chunk.subranges);
+            let start = rows.len();
             rows.extend(chunk.rows);
+            chunks.push((chunk.range, chunk.subranges, start..rows.len()));
         }
-        // A fetch or its wait behind earlier chunks can outlive the initial lease.
-        self.renew_for_commit(&ranges)?;
-        // ingest_crawl_subranges checks the configured disk reserve, including
-        // estimated DB and WAL growth, immediately before the transaction.
-        let counts = self
-            .db
-            .ingest_crawl_subranges(self.epoch, &subranges, &rows)?;
+        let subranges: Vec<_> = chunks.iter().flat_map(|c| c.1.iter().copied()).collect();
+        let ingest = |subranges: &[Subrange], rows: &[CrawlCandidate]| {
+            // Checks the configured disk reserve, including estimated DB and WAL
+            // growth, immediately before the transaction.
+            self.db.ingest_crawl_subranges(self.epoch, subranges, rows)
+        };
+        let mut counts = IngestCounts::default();
+        match ingest(&subranges, &rows) {
+            Ok(all) => counts = all,
+            Err(err) if !is_numbering_conflict(&err) => return Err(err),
+            // The provider now serves other articles under numbers already on
+            // record. Withhold only the chunks that contradict the catalog, and
+            // leave them unresolved so that a later run checks them again.
+            Err(_) => {
+                for ((lo, hi), subranges, share) in chunks {
+                    let part = match ingest(&subranges, &rows[share]) {
+                        Err(err) if is_numbering_conflict(&err) => {
+                            tracing::warn!(
+                                lo,
+                                hi,
+                                "article numbers changed at the provider; range withheld"
+                            );
+                            ingest(&[(lo, hi, "unresolved")], &[])?
+                        }
+                        part => part?,
+                    };
+                    counts.inserted += part.inserted;
+                    counts.ignored += part.ignored;
+                }
+            }
+        }
         summary.scanned_articles = rows.len();
         summary.unresolved = summary.unresolved_stats.total as usize;
         summary.inserted = counts.inserted;
@@ -611,6 +813,10 @@ impl Drop for Writer<'_> {
             }
         }
     }
+}
+
+fn is_numbering_conflict(err: &ContractError) -> bool {
+    matches!(err, ContractError::Persistence(m) if m.contains(NUMBERING_CONFLICT))
 }
 
 type Command = Box<dyn FnOnce(&mut Writer<'_>) + Send>;
@@ -709,7 +915,10 @@ impl CrawlPlan {
                 break;
             }
         }
-        if !page.is_empty() || self.low > self.high {
+        if !page.is_empty() {
+            return self.claim(writer, page.into()).await;
+        }
+        if self.low > self.high {
             return Ok(page);
         }
         let (lo, hi, batch, backward) = (self.low, self.high, self.batch, self.backward);
@@ -735,7 +944,24 @@ impl CrawlPlan {
                 self.low = end + 1;
             }
         }
-        Ok(chunks.into())
+        self.claim(writer, chunks).await
+    }
+
+    /// Lease a planned page. When another crawl took every chunk in it first,
+    /// plan the next one, so that an empty page always means the end.
+    async fn claim(
+        &mut self,
+        writer: &CatalogWriter,
+        chunks: Vec<Range>,
+    ) -> Result<VecDeque<Range>, ContractError> {
+        if chunks.is_empty() {
+            return Ok(VecDeque::new());
+        }
+        let claimed = writer.call(move |w| w.claim(chunks)).await?;
+        if claimed.is_empty() {
+            return Box::pin(self.page(writer)).await;
+        }
+        Ok(claimed.into())
     }
 }
 
@@ -754,6 +980,19 @@ impl From<&Arc<SqliteCatalog>> for CrawlCatalog<'_> {
     fn from(db: &Arc<SqliteCatalog>) -> Self {
         Self::Shared(db.clone())
     }
+}
+
+type Step<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ContractError>> + Send + 'a>>;
+
+/// Drive an optional step to completion and clear it. Pends while there is none.
+async fn step<T>(slot: &mut Option<Step<'_, T>>) -> Result<T, ContractError> {
+    let Some(work) = slot else {
+        return std::future::pending().await;
+    };
+    let result = work.await;
+    *slot = None;
+    result
 }
 
 struct CrawlSession<'a> {
@@ -776,44 +1015,29 @@ impl CrawlSession<'_> {
         }
     }
 
-    async fn clients(&self, first: Client, desired: usize) -> Result<Vec<Client>, ContractError> {
-        let mut clients = vec![first];
-        if desired <= 1 {
-            return Ok(clients);
-        }
-        // Pool capacity can differ from the durable endpoint setting. Probe actual
-        // permits once and leave the last spare connection available to downloads.
-        let mut spare = None;
-        while clients.len() < desired {
-            self.check_cancel()?;
-            let Ok(result) =
-                tokio::time::timeout(Duration::from_millis(250), self.pool.acquire()).await
-            else {
-                break;
-            };
-            let Ok(next) = result else { break };
-            if let Some(mut extra) = spare.replace(next) {
-                extra
-                    .group(self.group, self.group_id, self.epoch)
-                    .await
-                    .map_err(nntp_err)?;
-                clients.push(extra);
-            }
-        }
-        Ok(clients)
-    }
-
     async fn run(
         &self,
         writer: CatalogWriter,
         mut progress: impl FnMut(CrawlProgress),
     ) -> Result<CrawlSummary, ContractError> {
         self.check_cancel()?;
+        let source = Source {
+            pool: self.pool.clone(),
+            group: self.group.to_owned(),
+            group_id: self.group_id,
+            epoch: self.epoch,
+            now: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+            stop: self.stop.clone(),
+        };
         let mut first = self.pool.acquire().await.map_err(nntp_err)?;
         let info = first
             .group(self.group, self.group_id, self.epoch)
             .await
             .map_err(nntp_err)?;
+        let scope = info.low;
         let (low, high) = (info.low.article_number, info.high.article_number);
         let mut summary = CrawlSummary::default();
         if info.count == 0 || high == 0 || low > high {
@@ -821,30 +1045,15 @@ impl CrawlSession<'_> {
             return Ok(summary);
         }
         let (batch, options) = (self.batch, self.options);
-        let mut plan = writer
+        let plan = writer
             .call(move |w| CrawlPlan::new(w, low, high, batch, options))
             .await?;
-        let mut page = plan.page(&writer).await?;
         let total = plan.total;
         progress(CrawlProgress {
             total,
             ..Default::default()
         });
         let mut done = 0;
-        let mut clients = self
-            .clients(
-                first,
-                options
-                    .max_fetch_workers
-                    .unwrap_or(4)
-                    .clamp(1, 4)
-                    .min(page.len()),
-            )
-            .await?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
         let mut report = |len, delta: CrawlSummary| {
             done += len;
             summary.scanned_articles += delta.scanned_articles;
@@ -861,74 +1070,128 @@ impl CrawlSession<'_> {
                 high_water: summary.high_water,
             });
         };
-        while !page.is_empty() {
+
+        // Planning, fetching and committing overlap: connections keep working
+        // while the single catalog writer is busy. `window` bounds the chunks
+        // held in memory, so a slow disk throttles the network.
+        let workers = options.max_fetch_workers.unwrap_or(4).clamp(1, 16);
+        let window = workers * 2 + 2;
+        let next_page = |mut plan: CrawlPlan| -> Step<'_, (CrawlPlan, VecDeque<Range>)> {
+            let writer = &writer;
+            Box::pin(async move {
+                let page = plan.page(writer).await?;
+                Ok((plan, page))
+            })
+        };
+        let mut planning = Some(next_page(plan));
+        let mut committing: Option<Step<'_, (u64, CrawlSummary)>> = None;
+        // The plan rests here between pages.
+        let mut spare_plan: Option<CrawlPlan> = None;
+        let mut page = VecDeque::new();
+        let mut clients = vec![first];
+        let mut fetches = JoinSet::new();
+        // Publish completed prefixes in dispatch order, including backward
+        // pages. A crash cannot move the backfill floor past unfinished work.
+        let mut ready: std::collections::BTreeMap<u64, Fetched> = std::collections::BTreeMap::new();
+        let (mut dispatched, mut next) = (0u64, 0u64);
+        let mut pending: Vec<Fetched> = Vec::new();
+        let mut failure: Option<ContractError> = None;
+        loop {
             self.check_cancel()?;
-            let wave = page.drain(..clients.len().min(page.len())).collect();
-            let claimed = writer.call(move |w| w.claim(wave)).await?;
-            let mut fetches = JoinSet::new();
-            for (index, range) in claimed.into_iter().enumerate() {
-                self.check_cancel()?;
-                let mut client = clients.pop().expect("one client per claimed chunk");
-                let stop = self.stop.clone();
-                let scope = info.low;
+            if self.pool.contended() {
+                clients.clear();
+            }
+            if failure.is_none()
+                && page.len() <= window
+                && let Some(plan) = spare_plan.take()
+            {
+                planning = Some(next_page(plan));
+            }
+            while failure.is_none()
+                && fetches.len() < workers
+                && fetches.len() + ready.len() + pending.len() < window
+                && !page.is_empty()
+            {
+                // Grow into idle connections, but leave the last one to
+                // previews and downloads.
+                let connection = if let Some(client) = clients.pop() {
+                    Connection::Open(Box::new(client))
+                } else if let Some(reserved) = self.pool.reserve_beyond_last() {
+                    Connection::Reserved(reserved)
+                } else if fetches.is_empty() {
+                    Connection::Wait
+                } else {
+                    break;
+                };
+                let range = page.pop_front().expect("nonempty page");
+                let (index, source) = (dispatched, source.clone());
+                dispatched += 1;
                 fetches.spawn(async move {
-                    let chunk = fetch_chunk(&mut client, scope, range, now, stop).await?;
+                    let (client, chunk) = source.fetch(connection, scope, range).await?;
                     Ok::<_, ContractError>((index, client, chunk))
                 });
             }
-            // Publish completed prefixes in dispatch order, including backward
-            // pages. A crash cannot move the backfill floor past unfinished work.
-            let mut ready = std::collections::BTreeMap::new();
-            let mut next = 0;
-            let mut pending = Vec::new();
-            let mut rows = 0;
-            let mut flush_at = None;
-            while !fetches.is_empty() {
-                let completion = if let Some(deadline) = flush_at {
-                    tokio::time::timeout_at(deadline, fetches.join_next())
-                        .await
-                        .ok()
-                        .flatten()
-                } else {
-                    fetches.join_next().await
-                };
-                if let Some(result) = completion {
-                    let (index, client, chunk) = result.map_err(worker_error)??;
-                    clients.push(client);
-                    ready.insert(index, chunk);
-                }
-                while let Some(chunk) = ready.remove(&next) {
-                    if rows + chunk.rows.len() > MAX_INGEST_BATCH && !pending.is_empty() {
-                        let batch = std::mem::take(&mut pending);
-                        let (len, delta) = writer.call(move |w| w.commit(batch)).await?;
-                        report(len, delta);
-                        rows = 0;
-                        flush_at = None;
-                    }
-                    rows += chunk.rows.len();
-                    pending.push(chunk);
-                    next += 1;
-                    flush_at.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + Duration::from_millis(100)
-                    });
-                }
-                if !pending.is_empty()
-                    && (rows >= 5_000
-                        || fetches.is_empty()
-                        || flush_at.is_some_and(|at| tokio::time::Instant::now() >= at))
+            while let Some(chunk) = ready.remove(&next) {
+                pending.push(chunk);
+                next += 1;
+            }
+            // Commit as soon as the writer is free. While it is busy, chunks pile up
+            // and the next batch grows, so batches adapt to the disk.
+            if committing.is_none() && !pending.is_empty() {
+                let mut size = pending[0].rows.len();
+                let mut count = 1;
+                while let Some(chunk) = pending.get(count)
+                    && size + chunk.rows.len() <= MAX_INGEST_BATCH
                 {
-                    self.check_cancel()?;
-                    let batch = std::mem::take(&mut pending);
-                    let (len, delta) = writer.call(move |w| w.commit(batch)).await?;
-                    report(len, delta);
-                    rows = 0;
-                    flush_at = None;
+                    size += chunk.rows.len();
+                    count += 1;
+                }
+                let batch: Vec<_> = pending.drain(..count).collect();
+                let writer = &writer;
+                committing = Some(Box::pin(async move {
+                    writer.call(move |w| w.commit(batch)).await
+                }));
+            }
+            if fetches.is_empty() && committing.is_none() && pending.is_empty() {
+                if let Some(err) = failure {
+                    return Err(err);
+                }
+                if planning.is_none() && page.is_empty() {
+                    break;
                 }
             }
-            if page.is_empty() {
-                page = plan.page(&writer).await?;
+            tokio::select! {
+                Some(result) = fetches.join_next() => match result {
+                    Ok(Ok((index, client, chunk))) => {
+                        ready.insert(index, chunk);
+                        clients.extend(client);
+                    }
+                    Err(err) if err.is_cancelled() && failure.is_some() => {}
+                    result => {
+                        // Keep what already arrived in order, then report.
+                        let err = match result {
+                            Ok(result) => result.err().expect("failed fetch"),
+                            Err(err) => worker_error(err),
+                        };
+                        failure.get_or_insert(err);
+                        fetches.abort_all();
+                    }
+                },
+                result = step(&mut committing) => {
+                    let (len, delta) = result?;
+                    report(len, delta);
+                }
+                result = step(&mut planning) => {
+                    let (plan, more) = result?;
+                    // An empty page ends the plan. Otherwise prepare the next one early.
+                    if !more.is_empty() {
+                        page.extend(more);
+                        spare_plan = Some(plan);
+                    }
+                }
             }
         }
+        drop(clients);
         writer
             .call(|w| {
                 if w.commits > 0 {

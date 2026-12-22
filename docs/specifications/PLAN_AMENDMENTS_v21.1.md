@@ -41,12 +41,20 @@ Until then: the milestone is "hybrid store built and benchmarked; runtime cutove
 | §13.2 (credentials at rest) | Encrypted with DPAPI on Windows only. On Linux and Docker the vault is plaintext inside the owner-only root. An encrypted key file is roadmap item R6. |
 | §17.2 (observability) | Before this audit no log subscriber was installed and every event was dropped. Structured logs now go to stderr (`BINDIGGITY_LOG`). Subjects, filenames, message-IDs and credentials must stay out of log fields (SEC-009). |
 | §9.5 (pagination consistency) | Browse cursors are offset-based and are rejected when the catalog revision changes. While a crawl is committing, paging past page 1 keeps resetting to page 1 (F-004). Keyset cursors are roadmap item R3. |
-| §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is `bindiggity-app --restore-tier-b`, run while the application is stopped; there is no retention and no scheduled backup. |
+| §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is `bindiggity-app --restore-tier-b`, run while the application is stopped; there is no retention. A daily Tier A backup can be turned on; Tier B is manual. |
 | §18 (verification) | CI ran on Windows only, so the Linux sandbox, container filesystem checks and all `cfg(unix)` code were never compiled or tested automatically; Linux `clippy -D warnings` was failing. CI now runs both platforms and builds the binaries the suites need. |
 
 ## 4. Controls that are shown but do nothing
 
-These must be either implemented or visibly marked "not yet active" before release (F-008): Smart crawl cadence, Smart retry, Smart prefetch, Auto grouping, Auto backup, Auto prune, Adaptive connections (seven of nine automation switches; only Pause All and Offline Mode are read by the runner); the resource profile's connection, prefetch, batch and concurrent-download limits; the endpoint circuit breaker; `auto_delete_allowed`.
+Resolved (F-008): the resource profile's connection, batch and concurrent-download limits now apply without a restart, and these switches act:
+
+- **Auto backup** writes one Tier A backup a day. Old backups are never deleted automatically.
+- **Auto maintenance** checkpoints and optimizes the catalog once a day while no job is running.
+- **Auto delete on block** deletes the downloaded copy when a file becomes blocked by a user action.
+- **Auto extract** lists the contents of a downloaded archive. It never unpacks, because the plan rules out automatic extraction.
+- **Optional automation** is the master switch for all of the above.
+
+Still marked "Not yet active" in Settings: Auto crawl and Auto prefetch (with the prefetch limit).
 
 ## 5. Mandatory requirements with no implementation
 
@@ -58,7 +66,7 @@ Sampled by the audit; the list is not exhaustive and each needs a build, defer o
 | PRD-003 | UI edits one sort key only |
 | MRC-003, MRC-020–022 | No prefetch executor, no video remux or transcode (no FFmpeg) |
 | AID-013–015, AID-018 | No scheduler or crawl cadence; crawls are manual |
-| CFW-002, CFW-003, CFW-010, CFW-013, CFW-014, CFW-017 | Provider priority and usage accounting, review queue, destination presets and related workflows absent |
+| CFW-002, CFW-003, CFW-010, CFW-013, CFW-014, CFW-017 | Built. Remaining gaps are listed in `docs/acceptance/evidence/accounts-watches-and-presets.yaml` |
 | DEP-016 | No SBOM or third-party notices |
 | SEC (plan §17.3) | No release pipeline, signing or update mechanism |
 

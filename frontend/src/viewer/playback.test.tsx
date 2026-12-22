@@ -110,6 +110,22 @@ describe("generated streams (MRC-020, MRC-022)", () => {
     expect(host.querySelector('[role="alert"]')!.textContent).toContain("The converted stream stopped");
     expect(onEnded).not.toHaveBeenCalled();
   });
+  it("holds playback after a stall, and not while a new position is opening (MRC-021)", async () => {
+    await play();
+    const pause = vi.mocked(HTMLMediaElement.prototype.pause);
+    await fire("waiting");
+    expect(pause).not.toHaveBeenCalled();
+    await fire("playing"); await fire("waiting");
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("Buffering");
+    const resume = vi.mocked(HTMLMediaElement.prototype.play);
+    resume.mockClear();
+    await wait(3_000);
+    expect(resume).not.toHaveBeenCalled();
+    Object.defineProperty(video(), "readyState", { value: HTMLMediaElement.HAVE_ENOUGH_DATA, configurable: true });
+    await wait(500);
+    expect(resume).toHaveBeenCalledTimes(1);
+  });
   it("offers conversion, and turns it on only when asked", async () => {
     const { client, getPlan } = await play({ status: "unsupported", mode: "transcode", transcode_available: true, reason: "Has to be converted." });
     vi.spyOn(client, "getPlaybackSettings").mockResolvedValue(playbackSettings);
