@@ -17,6 +17,16 @@ entries:
   - crates/engine/tests/par2_repair.rs::keeps_a_damaged_finished_copy_and_publishes_a_repaired_one
   - frontend/src/components/Transfers.test.tsx::does not offer a repair that cannot succeed
   - crates/server/tests/phase5_complete_product_gate.rs::nzb_reconciliation_and_archive_headers
+- id: CFW-007
+  status: partial
+  tests:
+  - frontend/src/components/NzbIntake.test.tsx::previews every dropped file and imports nothing by itself
+  - frontend/src/components/NzbIntake.test.tsx::does not let one bad file block the others
+  - frontend/src/components/NzbIntake.test.tsx::names and skips other file types and files that are already listed
+  - frontend/src/components/NzbIntake.test.tsx::opens Downloads, NZB from any section and keeps the list when leaving it
+  - crates/engine/src/nzb/mod.rs::rejects_malformed_and_oversized_documents
+  - crates/engine/src/nzb/mod.rs::preview_counts_missing_parts_and_existing_overlaps
+  gap: The preview does not say that two NZB documents have the same parsed contents, and it does not show a download destination, because an import only adds files to the catalog.
 - id: CFW-015
   status: partial
   tests:
