@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api";
 import type { DurableJobDto, RepairPlanDto } from "../contracts";
 import { exportWarnings, readNzbFile, SupplementalNzb } from "./NzbExchange";
-import { TransfersView } from "./TransfersView";
+import { jobFailureText, TransfersView } from "./TransfersView";
 import type { TransfersInventory } from "./useTransfers";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -51,6 +51,13 @@ describe("downloads", () => {
     await click("Start Repair");
     expect(client.enqueueRepair).toHaveBeenCalledWith("31");
     expect(status).toHaveBeenCalledWith("Queued repair as job 8.");
+  });
+
+  it("shows the advice of a failed job and never the technical text as the message", () => {
+    const advice = "4 of 149 parts are missing or damaged at your providers. Try PAR2 repair.";
+    expect(jobFailureText(job({ last_error: advice }))).toBe(advice);
+    expect(jobFailureText(job({ last_error: "internal persistence error: incomplete after 145 of 149 parts" })))
+      .toBe("The requested content was unavailable from the source.");
   });
 
   it("does not offer a repair that cannot succeed", async () => {

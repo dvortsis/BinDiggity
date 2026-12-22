@@ -1,6 +1,7 @@
 //! Background durable-job execution runner for grouping, header crawls, and downloads.
 
 use crate::api::{AppState, sync_policy};
+use crate::failure_text;
 use crate::sse::EventBus;
 use bindiggity_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
@@ -11,7 +12,7 @@ use bindiggity_engine::downloads::{
 };
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::{
-    CrawlDirection, CrawlEstimate, CrawlOptions, CrawlProgress, DEFAULT_INITIAL_CRAWL_WINDOW,
+    CrawlDirection, CrawlOptions, CrawlProgress, DEFAULT_INITIAL_CRAWL_WINDOW,
     UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl, run_header_crawl_with_progress,
 };
 use bindiggity_engine::jobs::schedule::ScheduleStore;
@@ -167,6 +168,14 @@ struct CrawlRequest {
     range_end: Option<u64>,
     #[serde(default)]
     backfill_count: Option<u64>,
+    /// Read headers posted in this window, in Unix seconds.
+    #[serde(default)]
+    since_utc: Option<i64>,
+    #[serde(default)]
+    until_utc: Option<i64>,
+    /// Stop once the catalog holds this many bytes.
+    #[serde(default)]
+    stop_at_catalog_bytes: Option<u64>,
     /// Catch up by at most this many articles. Automatic scans send it.
     #[serde(default)]
     max_articles: Option<u64>,
@@ -209,6 +218,9 @@ impl CrawlRequest {
             direction: self.direction,
             range_start: self.range_start,
             range_end: self.range_end,
+            since_utc: self.since_utc,
+            until_utc: self.until_utc,
+            stop_at_catalog_bytes: self.stop_at_catalog_bytes,
             backfill_count: self.backfill_count,
             max_fetch_workers: None,
         }
@@ -259,6 +271,10 @@ impl Drop for ActiveJob<'_> {
     fn drop(&mut self) {
         self.0.active().remove(&self.1);
     }
+}
+
+fn is_repair(job: &DurableJob) -> bool {
+    serde_json::from_str::<DownloadRequest>(&job.payload_json).is_ok_and(|req| req.repair)
 }
 
 impl JobRunner {
@@ -687,6 +703,7 @@ impl JobRunner {
         &self,
         job: &DurableJob,
         signal: &CancelSignal,
+        stopped_at: &mut DownloadProgress,
     ) -> Result<serde_json::Value, ContractError> {
         let req: DownloadRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid download payload: {e}")))?;
@@ -730,6 +747,7 @@ impl JobRunner {
         )
         .await;
         if result.is_err() {
+            *stopped_at = latest;
             self.report_download(job_id, latest);
             // An attempt that moved the file forward is not a failed attempt, so a
             // long download survives any number of short outages.
@@ -824,15 +842,24 @@ impl JobRunner {
     pub(crate) async fn estimate_crawl(
         &self,
         payload: serde_json::Value,
-    ) -> Result<CrawlEstimate, ContractError> {
-        let req: CrawlRequest = serde_json::from_value(payload)
+    ) -> Result<serde_json::Value, ContractError> {
+        let mut req: CrawlRequest = serde_json::from_value(payload)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
-        let (group_id, epoch_id) = req.target()?;
         let pools = self.media_coordinator.pools();
         let pool = pools
             .first()
             .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
-        estimate_header_crawl(
+        // A group can be sized before it is followed, when it has no IDs yet.
+        // Nothing is on record under these placeholders.
+        if req.epoch_id.is_none() {
+            let known = self
+                .catalog
+                .active_epoch(pool.endpoint_id(), &req.group_name)?;
+            req.epoch_id = known.or(EpochId::new(i64::MAX));
+        }
+        req.group_id = req.group_id.or(GroupId::new(i64::MAX));
+        let (group_id, epoch_id) = req.target()?;
+        let estimate = estimate_header_crawl(
             &self.catalog,
             pool,
             &req.group_name,
@@ -840,7 +867,11 @@ impl JobRunner {
             epoch_id,
             req.options(),
         )
-        .await
+        .await?;
+        let mut reply = json!(estimate);
+        reply["catalog_total_bytes"] = json!(self.catalog.catalog_bytes()?);
+        reply["volume_free_bytes"] = json!(self.catalog.volume_free_bytes()?);
+        Ok(reply)
     }
 
     async fn execute_header_crawl(
@@ -964,10 +995,12 @@ impl JobRunner {
         }
         self.events
             .publish("job_updated", json!({"job_id":id,"state":"running"}));
+        let mut stopped_at = DownloadProgress::default();
         let (event, result) = match job.kind {
             JobKind::FileDownload => (
                 "download_completed",
-                self.execute_file_download(&job, &flag).await,
+                self.execute_file_download(&job, &flag, &mut stopped_at)
+                    .await,
             ),
             JobKind::HeaderCrawl => (
                 "catalog_updated",
@@ -1015,41 +1048,18 @@ impl JobRunner {
                 }
             }
             Err(err) => {
-                let class = match &err {
-                    ContractError::InvalidQuery(m) | ContractError::Persistence(m)
-                        if m.contains("no segments") || m.contains("SourceAbsent") =>
-                    {
-                        FailureClass::SourceAbsent
-                    }
-                    ContractError::InvalidQuery(_)
-                    | ContractError::Unauthorized(_)
-                    | ContractError::UnsafePathRedirection(_)
-                    | ContractError::ExternalFileConflict(_) => FailureClass::UserOrConfigAction,
-                    ContractError::Persistence(m) if m.contains("ResourcePressure") => {
-                        FailureClass::ResourcePressure
-                    }
-                    ContractError::Persistence(m) if m.contains("IntegrityOrSecurity") => {
-                        FailureClass::IntegrityOrSecurity
-                    }
-                    ContractError::Persistence(m) if m.contains("UserOrConfigAction") => {
-                        FailureClass::UserOrConfigAction
-                    }
-                    ContractError::Persistence(m)
-                        if m.contains("NNTP")
-                            || m.contains("TransientRemote")
-                            || m.contains("unavailable")
-                            || m.contains("no crawl pools") =>
-                    {
-                        FailureClass::TransientRemote
-                    }
-                    _ => FailureClass::InternalPersistence,
-                };
+                let class = failure_text::classify(&err);
                 tracing::warn!(job_id = %id, kind = ?job.kind, class = ?class, error = %err, "job failed");
                 transient = class == FailureClass::TransientRemote;
                 let worked_before = job.kind == JobKind::HeaderCrawl
                     && store.get(id)?.is_some_and(|job| job.progress_done > 0);
                 let patience = if worked_before { CRAWL_PATIENCE } else { 0 };
-                store.fail_with_patience(id, class, &err.to_string(), patience)?;
+                let text = match job.kind {
+                    JobKind::FileDownload if is_repair(&job) => failure_text::repair(&err),
+                    JobKind::FileDownload => failure_text::download(&err, &stopped_at),
+                    _ => failure_text::common(&err),
+                };
+                store.fail_with_patience(id, class, &text, patience)?;
             }
         }
         if transient {
