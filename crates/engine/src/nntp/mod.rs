@@ -8,6 +8,7 @@ mod wire;
 use bindiggity_contracts::{
     EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
 };
+pub use diagnostics::{ConnectionProbe, ConnectionReport, ThroughputLimits, ThroughputReport};
 use governor::{BODY_ESTIMATE, OVERVIEW_ROW_ESTIMATE, Reservation, Slot, Slots, Tap};
 pub use governor::{MIN_BANDWIDTH, Meter, NetworkGovernor};
 use rustls::{ClientConfig, RootCertStore};

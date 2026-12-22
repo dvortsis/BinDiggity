@@ -10,6 +10,8 @@ use super::{PrivateRootManager, persist, random_uuid};
 use crate::catalog::maintenance::{BookmarkRow, SavedSearchRow, parse_query_ast};
 use crate::catalog::{SqliteCatalog, interface::CatalogReadRepository};
 use crate::jobs::coordinator::{AutomationSwitchRow, KNOWN_SWITCHES, ResourceProfile};
+use crate::presets::{PresetInput, Presets};
+use crate::watches::{WatchInput, Watches};
 use bindiggity_contracts::ContractError;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -70,6 +72,10 @@ pub struct TierARestoreResult {
     pub restored_rules: usize,
     pub restored_settings: usize,
     pub restored_switches: usize,
+    #[serde(default)]
+    pub restored_watches: usize,
+    #[serde(default)]
+    pub restored_presets: usize,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -704,6 +710,16 @@ struct TierABundle {
     sets: Vec<SetEntry>,
     set_members: Vec<SetMemberEntry>,
     grouping_rejections: Vec<GroupingRejectionEntry>,
+    #[serde(default)]
+    watches: Vec<WatchEntry>,
+    #[serde(default)]
+    destination_presets: Vec<PresetInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WatchEntry {
+    enabled: bool,
+    watch: WatchInput,
 }
 
 /// Runs `sql` and maps every row through serde from a `{column: value}` JSON object.
@@ -739,6 +755,34 @@ fn select_json<T: DeserializeOwned>(
         out.push(serde_json::from_value(serde_json::Value::Object(object)).map_err(persist)?);
     }
     Ok(out)
+}
+
+fn export_watches(conn: &Connection) -> Result<Vec<WatchEntry>, ContractError> {
+    let rows: Vec<(bool, String, String, Option<String>, bool)> = conn
+        .prepare(
+            "SELECT enabled,name,query_ast_json,search_phrase,include_existing
+             FROM watches ORDER BY name",
+        )
+        .and_then(|mut q| {
+            q.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect()
+        })
+        .map_err(persist)?;
+    rows.into_iter()
+        .map(|(enabled, name, ast, search_phrase, include_existing)| {
+            Ok(WatchEntry {
+                enabled,
+                watch: WatchInput {
+                    name,
+                    query_ast: serde_json::from_str(&ast).map_err(persist)?,
+                    search_phrase,
+                    include_existing,
+                },
+            })
+        })
+        .collect()
 }
 
 fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
@@ -786,7 +830,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
         settings: select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor') ORDER BY key",
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history') ORDER BY key",
             &[],
         )?,
         automation_switches: select_json(
@@ -828,6 +872,12 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
             conn,
             "SELECT group_key,file_id,rejected_at_utc FROM grouping_rejections
              ORDER BY group_key,file_id",
+            &[],
+        )?,
+        watches: export_watches(conn)?,
+        destination_presets: select_json(
+            conn,
+            "SELECT name,path_template,collision,priority FROM destination_presets ORDER BY name",
             &[],
         )?,
     })
@@ -918,6 +968,12 @@ fn validate_bundle(bundle: &TierABundle) -> Result<(), ContractError> {
             )));
         }
         require_text("bookmark label", &b.label)?;
+    }
+    for w in &bundle.watches {
+        crate::watches::validated(&w.watch).map_err(invalid_bundle)?;
+    }
+    for p in &bundle.destination_presets {
+        crate::presets::validate(p).map_err(invalid_bundle)?;
     }
     for v in &bundle.virtual_scopes {
         require_text("virtual scope name", &v.name)?;
@@ -1148,6 +1204,26 @@ pub fn restore_tier_a_bundle(
     )
     .map_err(persist)?;
     tx.commit().map_err(persist)?;
+    drop(handle);
+
+    // Both are replaced by name. A restored watch starts from the files that exist now.
+    let watches = Watches(catalog);
+    let existing = watches.list()?;
+    for entry in &bundle.watches {
+        let current = existing.iter().find(|w| w.name == entry.watch.name.trim());
+        let id = watches.save(current.map(|w| w.watch_id), &entry.watch)?;
+        watches.set_enabled(id, entry.enabled)?;
+        result.restored_watches += 1;
+    }
+    let presets = Presets(catalog);
+    let existing = presets.list()?;
+    for preset in &bundle.destination_presets {
+        let current = existing
+            .iter()
+            .find(|p| p.preset.name == preset.name.trim());
+        presets.save(current.map(|p| p.preset_id), preset)?;
+        result.restored_presets += 1;
+    }
     Ok(result)
 }
 
@@ -1509,6 +1585,26 @@ mod tests {
             .set_profile("download", Some(6), None, None)
             .unwrap();
         coordinator.set_switch("auto_backup", true, None).unwrap();
+        let mut query_ast = parse_query_ast(&ast_json()).unwrap();
+        query_ast.projection = bindiggity_contracts::Projection::Files;
+        let watch = WatchInput {
+            name: "watched".into(),
+            query_ast,
+            search_phrase: Some("cats".into()),
+            include_existing: false,
+        };
+        let watch = Watches(&catalog).save(None, &watch).unwrap();
+        Watches(&catalog).set_enabled(watch, false).unwrap();
+        let preset = PresetInput {
+            name: "By group".into(),
+            path_template: "{group}".into(),
+            collision: crate::presets::Collision::Rename,
+            priority: 0,
+        };
+        Presets(&catalog).save(None, &preset).unwrap();
+        crate::duplicates::DownloadHistory(&catalog)
+            .set_enabled(true, 1)
+            .unwrap();
 
         let (receipt, bundle_json) = create_tier_a_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_a");
@@ -1548,6 +1644,8 @@ mod tests {
         assert_eq!(value["set_members"].as_array().unwrap().len(), 1);
         assert_eq!(value["newsgroups"][0]["group_name"], "alt.binaries.test");
 
+        assert!(!bundle_json.contains("download_history"));
+
         // Restore into an unrelated catalog where file 3 does not exist.
         let other =
             SqliteCatalog::open(&unique_temp_dir("lifecycle_tiera_dst").join("catalog")).unwrap();
@@ -1564,6 +1662,8 @@ mod tests {
                 restored_rules: 2,
                 restored_settings: 1,
                 restored_switches: KNOWN_SWITCHES.len(),
+                restored_watches: 1,
+                restored_presets: 1,
             }
         );
         assert_eq!(
@@ -1571,6 +1671,8 @@ mod tests {
             before + 1
         );
         assert_eq!(other.list_saved_searches().unwrap()[0].name, "cats");
+        assert!(!Watches(&other).list().unwrap()[0].enabled);
+        assert_eq!(Presets(&other).list().unwrap()[0].preset.name, "By group");
         assert_eq!(
             other.list_saved_searches().unwrap()[0]
                 .thread_config_json

@@ -6,7 +6,8 @@
 use crate::catalog::SqliteCatalog;
 use crate::jobs::coordinator::record_evidence;
 use crate::nntp::{MIN_BANDWIDTH, NetworkGovernor};
-use bindiggity_contracts::{ContractError, ProviderEndpointId};
+use crate::settings;
+use bindiggity_contracts::{ContractError, EpochId, FileId, GroupId, ProviderEndpointId};
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -334,6 +335,61 @@ impl ProviderAccounts<'_> {
     }
 }
 
+/// What a provider test may ask for. Every value comes from the local catalog.
+#[derive(Clone, Debug, Default)]
+pub struct TestSamples {
+    pub group: Option<(String, GroupId, EpochId)>,
+    pub message_ids: Vec<String>,
+}
+
+/// Picks a group and articles this provider listed, or the articles of one file the user chose.
+pub fn test_samples(
+    catalog: &SqliteCatalog,
+    id: ProviderEndpointId,
+    group: Option<GroupId>,
+    file: Option<FileId>,
+    limit: usize,
+) -> Result<TestSamples, ContractError> {
+    catalog.with_reader(|db| {
+        require_provider(db, id)?;
+        let group = db
+            .query_row(
+                "SELECT ng.group_name,ng.group_id,e.epoch_id FROM numbering_epochs e
+                 JOIN newsgroups ng USING(group_id)
+                 WHERE e.endpoint_id=?1 AND e.status='active' AND (?2 IS NULL OR ng.group_id=?2)
+                 ORDER BY ng.followed DESC,ng.group_name LIMIT 1",
+                params![id.get(), group.map(|g| g.get())],
+                |r| Ok((r.get(0)?, GroupId(r.get(1)?), EpochId(r.get(2)?))),
+            )
+            .optional()
+            .map_err(persistence)?;
+        let ids = |sql: &str, key: i64| {
+            db.prepare(sql)
+                .and_then(|mut q| {
+                    q.query_map(params![key, limit as i64], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .map_err(persistence)
+        };
+        let message_ids = match (file, &group) {
+            (Some(file), _) => ids(
+                "SELECT a.message_id FROM file_segments s JOIN articles a USING(article_id)
+                 WHERE s.file_id=?1 AND a.message_id IS NOT NULL
+                 ORDER BY s.variant_id,s.part_number LIMIT ?2",
+                file.get(),
+            )?,
+            (None, Some((_, _, epoch))) => ids(
+                "SELECT a.message_id FROM article_locations l JOIN articles a USING(article_id)
+                 WHERE l.epoch_id=?1 AND a.message_id IS NOT NULL
+                 ORDER BY l.article_number DESC LIMIT ?2",
+                epoch.get(),
+            )?,
+            (None, None) => Vec::new(),
+        };
+        Ok(TestSamples { group, message_ids })
+    })
+}
+
 /// The aggregate cap across all providers. `None` means unlimited.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -358,17 +414,8 @@ impl BandwidthPolicy {
 }
 
 pub fn bandwidth_policy(catalog: &SqliteCatalog) -> Result<BandwidthPolicy, ContractError> {
-    let saved: Option<String> = catalog.with_reader(|db| {
-        db.query_row(
-            "SELECT effective_value_json FROM settings WHERE key=?",
-            [BANDWIDTH_KEY],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(persistence)
-    })?;
-    Ok(saved
-        .and_then(|json| serde_json::from_str(&json).ok())
+    Ok(catalog
+        .with_reader(|db| settings::read(db, BANDWIDTH_KEY))?
         .unwrap_or_default())
 }
 
@@ -399,14 +446,7 @@ pub fn set_bandwidth_policy(
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(persistence)?;
-    tx.execute(
-        "INSERT INTO settings(key,user_value_json,effective_value_json,updated_at_utc)
-         VALUES(?1,?2,?2,unixepoch()) ON CONFLICT(key) DO UPDATE SET
-            user_value_json=excluded.user_value_json,
-            effective_value_json=excluded.effective_value_json,updated_at_utc=excluded.updated_at_utc",
-        params![BANDWIDTH_KEY, json],
-    )
-    .map_err(persistence)?;
+    settings::write(&tx, BANDWIDTH_KEY, &json)?;
     record_evidence(
         &tx,
         "set_bandwidth",

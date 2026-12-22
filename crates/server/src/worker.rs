@@ -449,7 +449,7 @@ impl JobRunner {
             let mut runnable_kinds = vec![JobKind::GroupingRefresh];
             let held = ScheduleStore(&catalog)
                 .load()?
-                .holds_queue(crate::scheduler::utc_now());
+                .holds_queue(crate::automation::now());
             if !held && !coordinator.is_offline()? {
                 if has_pools {
                     runnable_kinds.push(JobKind::HeaderCrawl);
@@ -537,6 +537,13 @@ impl JobRunner {
                 Some(&signal.0),
             ) => result?,
         };
+        if let Some(state) = self.state.upgrade() {
+            let (id, hash, size) = (req.file_id, outcome.blake3_hex.clone(), outcome.byte_size);
+            // This future is polled under the download lock, so the disk work runs elsewhere.
+            tokio::task::spawn_blocking(move || {
+                crate::automation::after_download(&state, id, &hash, size);
+            });
+        }
         Ok(json!({
             "file_id": req.file_id,
             "op_id": outcome.op_id,

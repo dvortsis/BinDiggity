@@ -88,6 +88,8 @@ fn hierarchy_column(key: AttributeKey) -> Result<&'static str, ContractError> {
         AttributeKey::Subject => Ok("normalized_subject"),
         AttributeKey::Filename => Ok("display_filename"),
         AttributeKey::ContentType => Ok("content_type"),
+        AttributeKey::VideoCodec => Ok("media_video_codec"),
+        AttributeKey::AudioCodec => Ok("media_audio_codec"),
         _ => Err(ContractError::InvalidQuery(format!(
             "unsupported hierarchy key: {key:?}"
         ))),
@@ -249,6 +251,14 @@ fn run_hierarchy_buckets(
             "({} SELECT * FROM __distinct)",
             distinct_cte(select, "file_id")
         )
+    };
+    let source = if key.is_media() {
+        format!(
+            "(SELECT mf.video_codec AS media_video_codec, mf.audio_codec AS media_audio_codec
+              FROM {source} src LEFT JOIN file_media_facts mf ON mf.file_id=src.file_id)"
+        )
+    } else {
+        source
     };
     let sql = format!(
         "SELECT {col} AS bucket_val, count(*) AS bucket_cnt

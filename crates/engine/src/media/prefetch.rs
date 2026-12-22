@@ -4,7 +4,7 @@
 //! fetched into the ordinary payload cache, inside a fixed byte budget and only while nothing a
 //! person asked for is waiting. A new scope replaces the previous one.
 
-use super::{MediaCoordinator, Reply};
+use super::{MediaCoordinator, Purpose, Reply};
 use crate::catalog::SqliteCatalog;
 use crate::jobs::coordinator::Coordinator;
 use crate::jobs::schedule::{HoldReason, ScheduleStore};
@@ -73,7 +73,6 @@ struct State {
     scope: Option<(PrefetchScope, Instant)>,
     /// Files already tried for the current scope.
     tried: HashSet<FileId>,
-    loading: Option<FileId>,
     /// Fetched ahead and not opened yet.
     ready: BTreeMap<FileId, u64>,
     outcomes: VecDeque<bool>,
@@ -129,10 +128,6 @@ pub(super) struct Prefetcher {
 impl Prefetcher {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("prefetch lock")
-    }
-
-    pub(super) fn is_loading(&self, file_id: FileId) -> bool {
-        self.lock().loading == Some(file_id)
     }
 
     /// A person opened this file.
@@ -292,22 +287,17 @@ impl MediaCoordinator {
     }
 
     async fn prefetch_one(&self, file_id: FileId, reserved: u64) {
-        {
-            let mut state = self.prefetch.lock();
-            state.tried.insert(file_id);
-            state.loading = Some(file_id);
-        }
+        self.prefetch.lock().tried.insert(file_id);
         let outcome: Option<Reply> = tokio::select! {
             reply = tokio::time::timeout(
                 FETCH_TIMEOUT,
-                self.retrieve(file_id, self.background_pools(), Some(reserved)),
+                self.retrieve_for(file_id, Purpose::Prefetch { limit: reserved }),
             ) => Some(reply.unwrap_or_else(|_| {
                 Err(ContractError::Persistence("prefetch time limit reached".into()))
             })),
             () = self.prefetch.unwanted(self, file_id) => None,
         };
         let mut state = self.prefetch.lock();
-        state.loading = None;
         match outcome {
             Some(Ok(bytes)) => {
                 state.failures = 0;
@@ -570,8 +560,7 @@ mod tests {
         let hold = || f.media.prefetch_hold().unwrap();
         assert_eq!(hold(), None);
         {
-            f.media.foreground.active.fetch_add(1, Ordering::AcqRel);
-            let _opening = super::super::ForegroundGuard(&f.media.foreground.active);
+            let _opening = super::super::ForegroundGuard::new(&f.media.foreground.active);
             assert_eq!(hold(), Some(PrefetchHold::RequestedWork));
         }
         f.pool.set_active_limit(2);

@@ -19,6 +19,7 @@ CREATE TABLE watches (
     watch_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     query_ast_json TEXT NOT NULL,
+    search_phrase TEXT,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     watch_revision INTEGER NOT NULL DEFAULT 1,
     include_existing INTEGER NOT NULL DEFAULT 0 CHECK (include_existing IN (0, 1)),
@@ -55,17 +56,26 @@ CREATE TABLE review_items (
 CREATE INDEX idx_review_items_file ON review_items(file_id);
 CREATE INDEX idx_review_items_state ON review_items(watch_id, state, item_id);
 
--- Files whose searchable evidence changed while a watch was active.
+-- Files a watch has already passed whose searchable evidence changed afterwards. New files need
+-- no row, because every watch reads them in file_id order, unless a purged ID was used again.
 CREATE TABLE watch_dirty_files (
     change_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id INTEGER NOT NULL UNIQUE ON CONFLICT REPLACE
+    file_id INTEGER NOT NULL UNIQUE ON CONFLICT REPLACE,
+    is_new INTEGER NOT NULL DEFAULT 0 CHECK (is_new IN (0, 1))
 ) STRICT;
 CREATE TRIGGER trg_watch_file_changed
 AFTER UPDATE OF content_type, display_filename, extension, normalized_sender, normalized_subject,
     post_date_utc, known_bytes, completeness, availability ON files
-WHEN EXISTS (SELECT 1 FROM watches WHERE enabled = 1)
+WHEN EXISTS (SELECT 1 FROM watches WHERE enabled = 1 AND cursor_file_id >= new.file_id)
 BEGIN
-    INSERT INTO watch_dirty_files(file_id) VALUES (new.file_id);
+    INSERT INTO watch_dirty_files(file_id, is_new) VALUES (new.file_id,
+        coalesce((SELECT is_new FROM watch_dirty_files WHERE file_id = new.file_id), 0));
+END;
+CREATE TRIGGER trg_watch_file_id_reused
+AFTER INSERT ON files
+WHEN EXISTS (SELECT 1 FROM watches WHERE enabled = 1 AND cursor_file_id >= new.file_id)
+BEGIN
+    INSERT INTO watch_dirty_files(file_id, is_new) VALUES (new.file_id, 1);
 END;
 
 -- Opt-in record of finished downloads. Holds content hashes only, never names or paths.
@@ -98,6 +108,14 @@ CREATE TABLE file_media_facts (
     evidence TEXT NOT NULL CHECK (evidence IN ('verified_bytes')),
     read_at_utc INTEGER NOT NULL
 ) STRICT;
+
+CREATE TRIGGER trg_watch_media_facts_read
+AFTER INSERT ON file_media_facts
+WHEN EXISTS (SELECT 1 FROM watches WHERE enabled = 1 AND cursor_file_id >= new.file_id)
+BEGIN
+    INSERT INTO watch_dirty_files(file_id, is_new) VALUES (new.file_id,
+        coalesce((SELECT is_new FROM watch_dirty_files WHERE file_id = new.file_id), 0));
+END;
 
 CREATE TABLE destination_presets (
     preset_id INTEGER PRIMARY KEY,

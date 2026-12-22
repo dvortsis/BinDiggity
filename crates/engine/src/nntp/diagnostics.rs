@@ -94,7 +94,7 @@ impl ConnectionReport {
 
 fn explain(err: &Error) -> String {
     match err {
-        Error::Status(480 | 481 | 482) => format!("The provider refused the sign-in ({err})."),
+        Error::Status(480..=482) => format!("The provider refused the sign-in ({err})."),
         Error::Status(502) => {
             format!("The provider refused access or its connection limit is reached ({err}).")
         }

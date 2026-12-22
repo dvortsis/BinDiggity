@@ -9,7 +9,7 @@ use super::persistence;
 use crate::catalog::SqliteCatalog;
 use bindiggity_contracts::{ContractError, GroupId, JobId, ProviderEndpointId};
 use jiff::{Timestamp, tz::TimeZone};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
@@ -222,19 +222,7 @@ fn write_setting(
     value: &impl Serialize,
 ) -> Result<(), ContractError> {
     let json = serde_json::to_string(value).map_err(persistence)?;
-    catalog
-        .lock()?
-        .conn
-        .execute(
-            "INSERT INTO settings(key,user_value_json,effective_value_json,updated_at_utc)
-             VALUES(?1,?2,?2,unixepoch())
-             ON CONFLICT(key) DO UPDATE SET user_value_json=excluded.user_value_json,
-                 effective_value_json=excluded.effective_value_json,
-                 updated_at_utc=excluded.updated_at_utc",
-            params![key, json],
-        )
-        .map_err(persistence)?;
-    Ok(())
+    crate::settings::write(&catalog.lock()?.conn, key, &json)
 }
 
 pub struct ScheduleStore<'a>(pub &'a SqliteCatalog);

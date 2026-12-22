@@ -1,7 +1,8 @@
 //! Quiet hours, pauses, scan cadence and connection use (`AID-013` to `AID-015`, `AID-018`).
 
 use crate::api::{ApiResult, AppState, json_ok};
-use crate::scheduler::{current_scan_hold, pause_scans, resume_jobs, utc_now};
+use crate::automation::now as utc_now;
+use crate::scheduler::{current_scan_hold, pause_scans, resume_jobs};
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};

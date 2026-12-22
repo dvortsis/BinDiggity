@@ -48,7 +48,7 @@ function Appearance({ appearance, onAppearanceChange: change }: AppearanceProps)
 const LIMIT_BOUNDS: Record<keyof EffectiveLimitsDto, readonly [number, number]> = {
   max_connections_per_provider: [1, 16],
   prefetch_window: [0, 32],
-  batch_size: [1, 2000],
+  batch_size: [1, 25000],
   max_concurrent_downloads: [1, 16],
 };
 

@@ -2,7 +2,21 @@ use super::*;
 
 pub(crate) fn scalar(field: AttributeKey) -> String {
     use AttributeKey::*;
+    let media = |value: &str| {
+        format!("(SELECT {value} FROM file_media_facts mf WHERE mf.file_id=f.file_id)")
+    };
     let raw = match field {
+        Width => &media("mf.width"),
+        Height => &media("mf.height"),
+        PixelCount => &media("mf.width*mf.height"),
+        DurationMs => &media("mf.duration_ms"),
+        AspectRatioMilli => &media("(mf.width*1000+mf.height/2)/mf.height"),
+        VideoCodec => &media("mf.video_codec"),
+        AudioCodec => &media("mf.audio_codec"),
+        FrameRateMilli => &media("mf.frame_rate_milli"),
+        BitRate => &media("mf.bit_rate"),
+        AudioSampleRate => &media("mf.audio_sample_rate"),
+        AudioChannels => &media("mf.audio_channels"),
         Sender => "f.normalized_sender",
         Subject => "f.normalized_subject",
         Filename => "f.display_filename",
@@ -18,11 +32,63 @@ pub(crate) fn scalar(field: AttributeKey) -> String {
     applicable_value(field, raw)
 }
 
+/// `scalar` as text, so numeric media values compare with text operands and bucket keys.
+pub(crate) fn text_scalar(field: AttributeKey) -> String {
+    if field.is_media() && field.is_numeric() {
+        format!("CAST({} AS TEXT)", scalar(field))
+    } else {
+        scalar(field)
+    }
+}
+
+/// Condition that holds when `field` has no meaning for the file.
+fn not_applicable(field: AttributeKey) -> String {
+    let observed = format!("(f.na & {})<>0", field_bit(field));
+    let types: Vec<_> = [
+        ContentType::Photos,
+        ContentType::Videos,
+        ContentType::Archives,
+        ContentType::Unidentified,
+    ]
+    .into_iter()
+    .filter(|t| field.never_applies_to(*t))
+    .map(|t| format!("'{}'", content_name(t)))
+    .collect();
+    if types.is_empty() {
+        format!("({observed})")
+    } else {
+        format!("({observed} OR f.content_type IN ({}))", types.join(","))
+    }
+}
+
+/// Condition that holds when sources disagree about `field`.
+fn conflicting(field: AttributeKey) -> String {
+    let observed = format!("(f.conflict & {})<>0", field_bit(field));
+    if field == AttributeKey::DurationMs {
+        format!(
+            "({observed} OR EXISTS (SELECT 1 FROM file_media_facts mf
+              WHERE mf.file_id=f.file_id AND mf.duration_conflict=1))"
+        )
+    } else {
+        format!("({observed})")
+    }
+}
+
+/// Condition that holds when `field` could have one agreed value.
+fn applicable(field: AttributeKey) -> String {
+    if field.is_media() {
+        format!(
+            "(NOT {} AND NOT {})",
+            not_applicable(field),
+            conflicting(field)
+        )
+    } else {
+        format!("((f.na | f.conflict) & {})=0", field_bit(field))
+    }
+}
+
 fn applicable_value(field: AttributeKey, raw: &str) -> String {
-    format!(
-        "CASE WHEN ((f.na | f.conflict) & {})=0 THEN {raw} END",
-        field_bit(field)
-    )
+    format!("CASE WHEN {} THEN {raw} END", applicable(field))
 }
 
 fn collection(field: AttributeKey) -> Option<&'static str> {
@@ -61,7 +127,7 @@ impl Compiler {
                         comparison("value")
                     )
                 } else {
-                    comparison(&scalar(*field))
+                    comparison(&text_scalar(*field))
                 };
                 if matches!(p, NoneInCollection { .. }) {
                     format!("(NOT ({test}))")
@@ -70,7 +136,7 @@ impl Compiler {
                 }
             }
             GteI64 { field, value } | LteI64 { field, value } => {
-                if !matches!(field, AttributeKey::SizeBytes | AttributeKey::PostDateUtc) {
+                if !field.is_numeric() {
                     return "NULL".into();
                 }
                 let op = if matches!(p, GteI64 { .. }) {
@@ -84,13 +150,10 @@ impl Compiler {
                 let col = collection(*field)
                     .map(str::to_owned)
                     .unwrap_or_else(|| scalar(*field));
-                format!(
-                    "(((f.na | f.conflict) & {})=0 AND ({col}) IS NULL)",
-                    field_bit(*field)
-                )
+                format!("({} AND ({col}) IS NULL)", applicable(*field))
             }
-            IsNotApplicable { field } => format!("((f.na & {})<>0)", field_bit(*field)),
-            HasConflict { field } => format!("((f.conflict & {})<>0)", field_bit(*field)),
+            IsNotApplicable { field } => not_applicable(*field),
+            HasConflict { field } => conflicting(*field),
         }
     }
 

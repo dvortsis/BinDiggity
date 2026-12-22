@@ -1,4 +1,7 @@
 //! Shared verified payload and sandboxed thumbnail retrieval.
+pub mod facts;
+pub mod probe;
+
 use crate::catalog::SqliteCatalog;
 use crate::nntp::{NetworkGovernor, Pool};
 use crate::retrieval::retrieve_verified_file;
@@ -126,17 +129,16 @@ fn copy_error(err: &ContractError) -> ContractError {
     }
 }
 
-const CANCELLED: &str = "media retrieval cancelled";
-
+/// Also reports whether this call loaded the value, rather than joining another caller's load.
 async fn cached<K: Copy + Eq + Hash>(
     cache: &Mutex<Cache<K>>,
     key: K,
     load: impl Future<Output = Reply>,
-) -> Reply {
+) -> (Reply, bool) {
     let (leader, mut receiver) = {
         let mut state = cache.lock().unwrap();
         if let Some(bytes) = state.hit(key) {
-            return Ok(bytes);
+            return (Ok(bytes), false);
         }
         if let Some(flight) = state.flights.get(&key) {
             (None, flight.subscribe())
@@ -146,6 +148,7 @@ async fn cached<K: Copy + Eq + Hash>(
             (Some(Leader { cache, key, sender }), receiver)
         }
     };
+    let led = leader.is_some();
     if let Some(leader) = leader {
         let result = load.await;
         let mut state = cache.lock().unwrap();
@@ -160,19 +163,29 @@ async fn cached<K: Copy + Eq + Hash>(
             }
         }
         leader.sender.send_replace(Some(result));
-    } else {
-        receiver
-            .changed()
-            .await
-            .map_err(|_| ContractError::Persistence(CANCELLED.into()))?;
+    } else if receiver.changed().await.is_err() {
+        let cancelled = ContractError::Persistence("media retrieval cancelled".into());
+        return (Err(cancelled), false);
     }
-    receiver
+    let reply = receiver
         .borrow()
         .as_ref()
         .expect("published result")
         .as_ref()
         .cloned()
-        .map_err(copy_error)
+        .map_err(copy_error);
+    (reply, led)
+}
+
+/// Who asked for a file. Decides which provider accounts may be used to fetch it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    /// The user opened or downloads this file.
+    Requested,
+    /// Thumbnails and other work that nobody asked for.
+    Optional,
+    /// A neighbour of the open file, at most `limit` bytes.
+    Prefetch { limit: u64 },
 }
 
 #[derive(Default)]
@@ -205,6 +218,13 @@ const MIN_WAIT_SAMPLES: usize = 3;
 const MIB: u64 = 1024 * 1024;
 
 struct ForegroundGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ForegroundGuard<'a> {
+    fn new(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(active)
+    }
+}
 
 impl Drop for ForegroundGuard<'_> {
     fn drop(&mut self) {
@@ -379,26 +399,33 @@ impl MediaCoordinator {
     }
 
     pub async fn get_or_retrieve(&self, file_id: FileId) -> Reply {
-        self.foreground.active.fetch_add(1, Ordering::AcqRel);
-        let _waiting = ForegroundGuard(&self.foreground.active);
-        self.prefetch.note_use(file_id);
-        let speculative = self.prefetch.is_loading(file_id);
-        let reply = self.retrieve(file_id, self.pools(), None).await;
-        match &reply {
-            // The retrieval it joined was dropped, or was a prefetch, which may use fewer
-            // providers than this one is entitled to.
-            Err(ContractError::Persistence(m)) if speculative || m == CANCELLED => {
-                self.retrieve(file_id, self.pools(), None).await
-            }
-            _ => reply,
-        }
+        self.retrieve_for(file_id, Purpose::Requested).await
     }
 
-    /// `limit` marks a speculative retrieval and bounds its size.
-    async fn retrieve(&self, file_id: FileId, pools: Vec<Arc<Pool>>, limit: Option<u64>) -> Reply {
-        self.check_access(file_id)?;
-        let result = cached(&self.payloads, file_id, async {
+    pub async fn retrieve_for(&self, file_id: FileId, purpose: Purpose) -> Reply {
+        let requested = purpose == Purpose::Requested;
+        let _waiting = requested.then(|| ForegroundGuard::new(&self.foreground.active));
+        if requested {
+            self.prefetch.note_use(file_id);
+        }
+        let (reply, led) = self.retrieve_once(file_id, purpose).await;
+        if reply.is_err() && !led && requested {
+            // The load that this call joined may have been dropped, or limited to fewer providers.
+            return self.retrieve_once(file_id, purpose).await.0;
+        }
+        reply
+    }
+
+    async fn retrieve_once(&self, file_id: FileId, purpose: Purpose) -> (Reply, bool) {
+        if let Err(err) = self.check_access(file_id) {
+            return (Err(err), true);
+        }
+        let (reply, led) = cached(&self.payloads, file_id, async {
             let root = self.storage_root();
+            let pools = match purpose {
+                Purpose::Requested => self.pools(),
+                Purpose::Optional | Purpose::Prefetch { .. } => self.background_pools(),
+            };
             let local = if let Some(root) = root {
                 let catalog = self.catalog.clone();
                 tokio::task::spawn_blocking(move || read_local(&catalog, &root, file_id))
@@ -416,16 +443,19 @@ impl MediaCoordinator {
                         ));
                     }
                     if pools.is_empty() {
-                        return Err(ContractError::Persistence(
-                            "no NNTP provider pools configured".into(),
-                        ));
+                        let reason = if self.has_pools() {
+                            "provider accounts are reserved for requested downloads"
+                        } else {
+                            "no NNTP provider pools configured"
+                        };
+                        return Err(ContractError::Persistence(reason.into()));
                     }
                     let refs: Vec<_> = pools.iter().map(Arc::as_ref).collect();
                     let started = Instant::now();
                     let bytes = retrieve_verified_file(&self.catalog, &refs, file_id)
                         .await?
                         .bytes;
-                    if limit.is_none() {
+                    if purpose == Purpose::Requested {
                         let wait = started.elapsed().as_millis() as u64 * MIB
                             / (bytes.len() as u64).max(MIB);
                         let mut waits = self.foreground.waits.lock().unwrap();
@@ -437,17 +467,63 @@ impl MediaCoordinator {
                     bytes
                 }
             };
-            if limit.is_some_and(|limit| bytes.len() as u64 > limit) {
+            if matches!(purpose, Purpose::Prefetch { limit } if bytes.len() as u64 > limit) {
                 return Err(ContractError::Persistence(
                     "larger than the space reserved for it".into(),
                 ));
             }
             self.check_access(file_id)?;
+            self.note_media_facts(file_id, &mut std::io::Cursor::new(&bytes));
             Ok(Arc::new(bytes))
         })
-        .await?;
-        self.check_access(file_id)?;
-        Ok(result)
+        .await;
+        (
+            reply.and_then(|bytes| self.check_access(file_id).map(|()| bytes)),
+            led,
+        )
+    }
+
+    /// Stores what a verified file's own header says. Metadata is a by-product, so a failure
+    /// here never fails the retrieval.
+    pub fn note_media_facts(
+        &self,
+        file_id: FileId,
+        source: &mut (impl std::io::Read + std::io::Seek),
+    ) {
+        if let Some(facts) = probe::probe_media(source)
+            && let Err(err) = facts::record_media_facts(&self.catalog, file_id, &facts)
+        {
+            tracing::warn!(file_id = %file_id, error = %err, "unable to store media metadata");
+        }
+    }
+
+    /// Reads media facts from a finished download without loading the whole file.
+    pub fn note_local_media_facts(&self, file_id: FileId) -> Result<(), ContractError> {
+        let Some(root) = self.storage_root() else {
+            return Ok(());
+        };
+        let copies: Vec<(String, u64)> = self.catalog.with_reader(|db| {
+            db.prepare(
+                "SELECT managed_rel_path,byte_size FROM local_copies
+                 WHERE file_id=? AND state='finalized'",
+            )
+            .and_then(|mut q| {
+                q.query_map([file_id.get()], |r| {
+                    Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect()
+            })
+            .map_err(|e| ContractError::Persistence(e.to_string()))
+        })?;
+        for (path, size) in copies {
+            if let Some(file) = crate::storage::open_managed_file(&root, &path)?
+                && file.metadata().is_ok_and(|meta| meta.len() == size)
+            {
+                self.note_media_facts(file_id, &mut std::io::BufReader::new(file));
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_or_create_thumbnail(&self, file_id: FileId, edge: u32) -> Reply {
@@ -466,7 +542,7 @@ impl MediaCoordinator {
             )
         })?;
         let result = cached(&self.thumbnails, (file_id, edge), async {
-            let bytes = self.get_or_retrieve(file_id).await?;
+            let bytes = self.retrieve_for(file_id, Purpose::Optional).await?;
             let thumb = tokio::task::spawn_blocking(move || {
                 decoder.decode_thumbnail(&bytes, edge, Duration::from_secs(5))
             })
@@ -475,7 +551,8 @@ impl MediaCoordinator {
             self.check_access(file_id)?;
             Ok(Arc::new(thumb))
         })
-        .await?;
+        .await
+        .0?;
         self.check_access(file_id)?;
         Ok(result)
     }
@@ -787,9 +864,10 @@ mod tests {
         let mut second = Box::pin(cached(&cache, 1, async { panic!("duplicate leader") }));
         tokio::select! { biased; _ = &mut first => panic!(), _ = &mut second => panic!(), _ = std::future::ready(()) => {} }
         drop(first);
-        assert!(matches!(second.await, Err(ContractError::Persistence(_))));
+        assert!(matches!(second.await.0, Err(ContractError::Persistence(_))));
         let bytes = cached(&cache, 1, async { Ok(Arc::new(vec![1, 2])) })
             .await
+            .0
             .unwrap();
         assert_eq!(*bytes, [1, 2]);
         assert!(cache.lock().unwrap().entries.is_empty());

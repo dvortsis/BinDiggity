@@ -6,6 +6,7 @@
 //! missed while the application was off runs once, however many were missed.
 
 use crate::api::AppState;
+use crate::automation::now as utc_now;
 use bindiggity_contracts::{ContractError, EpochId, GroupId, JobId, ProviderEndpointId};
 use bindiggity_engine::jobs::adaptive::{
     ConnectionEnvelope, EnvelopeSample, SAMPLE_INTERVAL, ScanCadence, ScanOutcome,
@@ -432,12 +433,6 @@ impl Scheduler {
         }
         Ok(started)
     }
-}
-
-pub(crate) fn utc_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The settings that stop automatic scans, without looking at the disk or the backlog.

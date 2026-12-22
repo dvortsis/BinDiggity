@@ -109,6 +109,9 @@ impl AppState {
         let _claims = self.jobs_runner.lock_claims();
         self.media_coordinator
             .attach_storage_and_pools(root.clone(), pools);
+        // Allowances and the bandwidth cap must hold before the first transfer.
+        self.accounts().load()?;
+        crate::automation::apply_bandwidth(self)?;
         // Finish or abandon download publications interrupted by a crash, and
         // reclaim their `.inflight` residue. One unrecoverable intent must not
         // keep the application from starting, so a failure is reported and skipped.
@@ -131,6 +134,13 @@ impl AppState {
             .purge_files(&recovered.deleted_file_ids);
         self.jobs_runner.notify();
         Ok(())
+    }
+
+    pub(crate) fn accounts(&self) -> bindiggity_engine::accounts::ProviderAccounts<'_> {
+        bindiggity_engine::accounts::ProviderAccounts {
+            catalog: &self.catalog,
+            governor: self.media_coordinator.governor(),
+        }
     }
 
     pub fn attach_thumbnail_decoder(&self, decoder: Arc<dyn ThumbnailDecoder>) {
@@ -181,6 +191,8 @@ impl AppState {
                     .endpoints_with_credentials
                     .clone_from(&built.endpoints_with_credentials);
                 self.media_coordinator.replace_pools(built.pools.clone());
+                // A new account or role changes which work each provider may do.
+                self.accounts().load()?;
             }
             Err(_) => {
                 // An invalid trust configuration must not leave stale pools available to jobs.
@@ -239,6 +251,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/jobs/{id}/resume", post(job_resume_handler))
         .route("/api/v1/jobs/{id}/cancel", post(job_cancel_handler))
         .merge(phase_five_router(state.clone()))
+        .merge(
+            crate::accounts_api::routes()
+                .merge(crate::library_api::routes())
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    authenticate_request,
+                )),
+        )
         .with_state(state)
 }
 
@@ -534,6 +554,10 @@ async fn block_file_handler(
             "invalid file id",
         );
     };
+    let cleanup = match crate::automation::BlockCleanup::prepare(&state) {
+        Ok(cleanup) => cleanup,
+        Err(err) => return contract_err_response(err),
+    };
     let mut guard = match lock_policy_sync(&state) {
         Ok(guard) => guard,
         Err(err) => {
@@ -558,6 +582,8 @@ async fn block_file_handler(
             err.to_string(),
         );
     }
+    drop(guard);
+    cleanup.finish(&state);
     let event_id = state.events.publish(
         "file_blocked",
         json!({
@@ -905,7 +931,7 @@ fn blocked_file_response() -> Response {
     )
 }
 
-fn media_error(err: ContractError, thumbnail: bool) -> Response {
+pub(crate) fn media_error(err: ContractError, thumbnail: bool) -> Response {
     let (status, code) = match &err {
         ContractError::Unauthorized(_) => (StatusCode::FORBIDDEN, "forbidden"),
         ContractError::InvalidQuery(m) if thumbnail && !m.contains("no segments") => {
@@ -1086,7 +1112,7 @@ async fn downloads_enqueue_handler(
             payloads.push(req);
         }
         if !offline {
-            return enqueue_downloads(&state, payloads);
+            return enqueue_downloads(&state, payloads, 0);
         }
         payloads
     };
@@ -1096,17 +1122,22 @@ async fn downloads_enqueue_handler(
     }
 }
 
-fn enqueue_downloads(state: &AppState, payloads: Vec<DownloadRequest>) -> Response {
+pub(crate) fn enqueue_downloads(
+    state: &AppState,
+    payloads: Vec<DownloadRequest>,
+    priority: i64,
+) -> Response {
     let store = JobStore(&state.catalog);
     let mut jobs = Vec::new();
     for payload in payloads {
         let key = format!("dl:{}", payload.file_id);
         let job = match store
-            .enqueue(
+            .enqueue_with_priority(
                 JobKind::FileDownload,
                 &json!(payload).to_string(),
                 Some(&key),
                 3,
+                priority,
             )
             .and_then(|id| store.get(id))
         {
@@ -1642,7 +1673,7 @@ async fn job_transition(
     json_ok(json!({ "changed": changed, "job": job }))
 }
 
-fn json_with_status(status: StatusCode, value: Value) -> Response {
+pub(crate) fn json_with_status(status: StatusCode, value: Value) -> Response {
     (
         status,
         [
@@ -2150,22 +2181,22 @@ impl IntoResponse for ApiError {
 
 pub(crate) type ApiResult = Result<Response, ApiError>;
 
-fn invalid(message: impl Into<String>) -> ContractError {
+pub(crate) fn invalid(message: impl Into<String>) -> ContractError {
     ContractError::InvalidQuery(message.into())
 }
 
-fn decimal_id(text: &str) -> Result<i64, ContractError> {
+pub(crate) fn decimal_id(text: &str) -> Result<i64, ContractError> {
     text.parse::<i64>()
         .ok()
         .filter(|id| *id > 0 && text.bytes().all(|c| c.is_ascii_digit()))
         .ok_or_else(|| invalid("expected a positive decimal ID"))
 }
 
-fn file_id(text: &str) -> Result<FileId, ContractError> {
+pub(crate) fn file_id(text: &str) -> Result<FileId, ContractError> {
     FileId::new(decimal_id(text)?).ok_or_else(|| invalid("invalid file ID"))
 }
 
-fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError> {
+pub(crate) fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError> {
     state
         .media_coordinator
         .storage_root()
@@ -2264,8 +2295,10 @@ async fn category_policy(
     State(s): State<Arc<AppState>>,
     Json(req): Json<bindiggity_engine::policies::CategoryPolicyRequest>,
 ) -> ApiResult {
+    let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
     let result = PolicyEngine(&s.catalog).apply_category_policy(&req)?;
     sync_policy(&s)?;
+    cleanup.finish(&s);
     s.events.publish("policy_updated", json!(&result.meta));
     Ok(json_ok(json!(result)))
 }
@@ -2340,6 +2373,7 @@ fn rule_response(s: &AppState, id: i64, meta: QueryPublicationMeta) -> ApiResult
 }
 
 async fn create_policy(State(s): State<Arc<AppState>>, Json(req): Json<RuleRequest>) -> ApiResult {
+    let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
     let engine = PolicyEngine(&s.catalog);
     let (id, mut meta) = engine.create_rule(
         &req.axis,
@@ -2350,7 +2384,9 @@ async fn create_policy(State(s): State<Arc<AppState>>, Json(req): Json<RuleReque
     if req.enabled == Some(false) {
         meta = engine.toggle_rule(id, false)?.1;
     }
-    rule_response(&s, id, meta)
+    let response = rule_response(&s, id, meta)?;
+    cleanup.finish(&s);
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -2365,8 +2401,11 @@ async fn toggle_policy(
     Json(req): Json<SwitchRequest>,
 ) -> ApiResult {
     let id = decimal_id(&id)?;
+    let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
     let (_, meta) = PolicyEngine(&s.catalog).toggle_rule(id, req.enabled)?;
-    rule_response(&s, id, meta)
+    let response = rule_response(&s, id, meta)?;
+    cleanup.finish(&s);
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -2451,7 +2490,7 @@ async fn import_nzb(State(s): State<Arc<AppState>>, Json(req): Json<ImportReques
     ))
 }
 
-fn require_retrieval(s: &AppState, id: FileId) -> Result<(), ContractError> {
+pub(crate) fn require_retrieval(s: &AppState, id: FileId) -> Result<(), ContractError> {
     if !PolicyEngine(&s.catalog)
         .evaluate_file_permissions(id)?
         .retrievable
@@ -2806,6 +2845,10 @@ async fn update_profile(
         l.map(|l| l.batch_size),
         l.map(|l| l.max_concurrent_downloads),
     )?;
+    for pool in s.media_coordinator.pools() {
+        pool.set_connection_limit(limits.max_connections_per_provider as usize);
+    }
+    s.jobs_runner.notify();
     profile_dto(name, limits)
 }
 
@@ -2871,7 +2914,10 @@ async fn decision_evidence(
     ))
 }
 
-async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadRequest>) -> ApiResult {
+pub(crate) async fn publish_offline_downloads(
+    state: &AppState,
+    requests: Vec<DownloadRequest>,
+) -> ApiResult {
     use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager};
     let root = root(state)?;
     for request in requests {
@@ -2909,6 +2955,8 @@ async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadReque
             &destination,
             bytes.as_slice(),
         )?;
+        let hash = blake3::hash(&bytes).to_hex();
+        crate::automation::after_download(state, id, &hash, bytes.len() as u64);
     }
     Ok(json_ok(json!({"jobs":[]})))
 }
