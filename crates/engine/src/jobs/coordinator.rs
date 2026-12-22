@@ -125,7 +125,7 @@ struct ProfileOverrides {
     max_concurrent_downloads: Option<u32>,
 }
 
-fn record_evidence(
+pub(crate) fn record_evidence(
     conn: &Connection,
     trigger: &str,
     scope_id: Option<&str>,

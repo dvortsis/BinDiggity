@@ -38,6 +38,7 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 bindiggity-nntp-sim = { path = "../../tests/nntp-sim" }
 bindiggity-oracle = { path = "../../tests/oracle" }

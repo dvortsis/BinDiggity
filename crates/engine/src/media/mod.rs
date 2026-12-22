@@ -1,6 +1,6 @@
 //! Shared verified payload and sandboxed thumbnail retrieval.
 use crate::catalog::SqliteCatalog;
-use crate::nntp::Pool;
+use crate::nntp::{NetworkGovernor, Pool};
 use crate::retrieval::retrieve_verified_file;
 use crate::storage::PrivateRootManager;
 use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
@@ -176,6 +176,7 @@ struct Sources {
 
 pub struct MediaCoordinator {
     catalog: Arc<SqliteCatalog>,
+    governor: Arc<NetworkGovernor>,
     sources: Mutex<Sources>,
     payloads: Mutex<Cache<FileId>>,
     thumbnails: Mutex<Cache<(FileId, u32)>>,
@@ -189,6 +190,7 @@ impl MediaCoordinator {
     ) -> Arc<Self> {
         Arc::new(Self {
             catalog,
+            governor: Arc::default(),
             sources: Mutex::default(),
             payloads: Mutex::new(Cache::new(payload_budget_bytes)),
             thumbnails: Mutex::new(Cache::new(thumbnail_budget_bytes)),
@@ -196,6 +198,7 @@ impl MediaCoordinator {
     }
 
     pub fn attach_storage_and_pools(&self, root: Arc<PrivateRootManager>, pools: Vec<Arc<Pool>>) {
+        self.govern(&pools);
         let mut sources = self.sources.lock().unwrap();
         sources.root = Some(root);
         sources.pools = pools;
@@ -205,7 +208,19 @@ impl MediaCoordinator {
         self.sources.lock().unwrap().decoder = Some(decoder);
     }
 
+    fn govern(&self, pools: &[Arc<Pool>]) {
+        for pool in pools {
+            pool.attach_governor(self.governor.clone());
+        }
+    }
+
+    /// Usage counters and the bandwidth cap shared by every pool.
+    pub fn governor(&self) -> &Arc<NetworkGovernor> {
+        &self.governor
+    }
+
     pub fn replace_pools(&self, pools: Vec<Arc<Pool>>) {
+        self.govern(&pools);
         self.sources.lock().unwrap().pools = pools;
     }
 
@@ -243,6 +258,14 @@ impl MediaCoordinator {
 
     pub fn pools(&self) -> Vec<Arc<Pool>> {
         self.sources.lock().unwrap().pools.clone()
+    }
+
+    /// Pools that work nobody asked for may use. Fill accounts are left out unless the user
+    /// allowed them, and so is any account close to its allowance.
+    pub fn optional_pools(&self) -> Vec<Arc<Pool>> {
+        let mut pools = self.pools();
+        pools.retain(|pool| pool.meter().allows_optional());
+        pools
     }
 
     fn check_access(&self, file_id: FileId) -> Result<(), ContractError> {
