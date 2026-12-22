@@ -1417,6 +1417,56 @@ async fn crawl_outgrows_a_provider_that_is_slow_to_answer_and_remembers_its_spee
 }
 
 #[tokio::test]
+async fn a_raised_connection_limit_reaches_a_running_crawl_and_leaves_one_free() {
+    use bindiggity_contracts::{EpochId, GroupId};
+    use std::time::Duration;
+    const LAST: u64 = 20_000;
+    let (sim, direct) = crawl_sim(LAST, 4, &[], None).await;
+    drop(direct);
+    let (port, _) = slow_proxy(sim.addr, Duration::from_millis(50)).await;
+    let pool = sim_pool(&sim, port, 4);
+    pool.set_active_limit(2);
+    let dir = unique_temp_dir("raised_limit");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let crawl = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        GroupId(1),
+        EpochId(1),
+        200,
+        None,
+        Default::default(),
+        |_| {},
+    );
+    // Stands in for the automatic tuning: one step up for each reported shortage.
+    let (mut most, mut before_raise) = (0, 0);
+    let tuning = async {
+        loop {
+            let load = pool.load();
+            assert!(load.active < load.active_limit, "one stays free: {load:?}");
+            most = most.max(load.active);
+            if load.active_limit == 2 {
+                before_raise = most;
+            }
+            if load.active == load.active_limit - 1 && pool.shortages() > 0 {
+                pool.set_active_limit((load.active_limit + 1).min(4));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let summary = tokio::select! {
+        summary = crawl => summary.unwrap(),
+        () = tuning => unreachable!(),
+    };
+    assert_eq!(summary.inserted as u64, LAST);
+    assert_eq!((before_raise, most), (1, 3));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release_leases() {
     use crate::catalog::test_support::count;
     use crate::nntp::OverviewUnresolvedReason::InvalidArticleNumber;

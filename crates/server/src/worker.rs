@@ -857,7 +857,8 @@ impl JobRunner {
         let pool = pools
             .first()
             .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
-        let limits = Coordinator(&self.catalog).get_profile()?.1;
+        let (profile, limits) = Coordinator(&self.catalog).get_profile()?;
+        let options = req.options();
         // Progress writes wait for the catalog writer, which a crawl keeps busy.
         // Do them off the async runtime and only ever write the latest value.
         let (report, mut latest) = tokio::sync::watch::channel(CrawlProgress::default());
@@ -932,7 +933,9 @@ impl JobRunner {
             Some(signal),
             CrawlOptions {
                 max_fetch_workers: Some(limits.max_connections_per_provider as usize),
-                ..req.options()
+                // A batch size that the user chose is a limit, not a starting point.
+                grow_requests: options.grow_requests && profile != "custom",
+                ..options
             },
             |progress| {
                 report.send_replace(progress);
