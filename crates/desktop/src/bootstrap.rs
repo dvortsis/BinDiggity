@@ -22,6 +22,9 @@ use windows_sys::Win32::{
     System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
 };
 
+/// The error when the user closes the folder dialog without a choice.
+pub const CANCELLED: &str = "data folder selection cancelled";
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RootLocator {
@@ -116,9 +119,7 @@ pub fn open_configured_root(
             || path.join(PrivateRootManager::LEGACY_MARKER).try_exists()?)
     };
     if pick_root {
-        let selected = Win32RootFolderPicker
-            .pick_root()?
-            .ok_or("data folder selection cancelled")?;
+        let selected = Win32RootFolderPicker.pick_root()?.ok_or(CANCELLED)?;
         let path = if has_marker(&selected)? {
             selected
         } else {
@@ -243,7 +244,7 @@ unsafe extern "system" {
 impl RootFolderPicker for Win32RootFolderPicker {
     fn pick_root(&self) -> io::Result<Option<PathBuf>> {
         let title = wide(OsStr::new(
-            "Select an existing BinDiggity data folder or a parent for UsenetData",
+            "Choose where BinDiggity keeps its catalog and downloads. It creates the folder UsenetData there, or opens a data folder that you have.",
         ));
         let mut display = [0u16; 260];
         let mut path = vec![0u16; 32768];
