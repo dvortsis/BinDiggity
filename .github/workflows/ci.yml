@@ -80,3 +80,4 @@ jobs:
       - run: docker run --rm --entrypoint /bin/ls bindiggity:ci /app/bindiggity-media-worker /app/dist/index.html /app/third-party/THIRD_PARTY_NOTICES.txt /app/third-party/sbom.cdx.json /app/third-party/ffmpeg/COPYING.LGPLv2.1
       # Videos can be converted, by a build that the licence allows to ship.
       - run: docker run --rm --entrypoint /app/ffmpeg bindiggity:ci -hide_banner -L | grep "GNU Lesser General Public"
+      - run: docker run --rm --entrypoint /bin/grep bindiggity:ci -F "pkg:deb/debian/ffmpeg@" /app/third-party/sbom.cdx.json

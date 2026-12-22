@@ -7,6 +7,14 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
+# Repackages and converts videos for the browser. Only the parts that are needed, LGPL only.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS ffmpeg
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev nasm pkg-config libvpx-dev libopus-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY packaging/ffmpeg/ /build/
+RUN apt-get update && /build/build.sh /out
+
 FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS rust
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang libclang-dev g++ pkg-config python3 \
@@ -20,15 +28,8 @@ RUN cargo build --locked --release --bin bindiggity-app --bin bindiggity-media-w
 COPY scripts/generate_third_party.py scripts/
 COPY --from=ui /build/frontend/package-lock.json frontend/
 COPY --from=ui /build/frontend/node_modules/ frontend/node_modules/
-RUN python3 scripts/generate_third_party.py --out /build/third-party
-
-# Repackages and converts videos for the browser. Only the parts that are needed, LGPL only.
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS ffmpeg
-RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev nasm pkg-config libvpx-dev libopus-dev \
-    && rm -rf /var/lib/apt/lists/*
-COPY packaging/ffmpeg/ /build/
-RUN apt-get update && /build/build.sh /out
+COPY --from=ffmpeg /out/licences/ /build/ffmpeg-licences/
+RUN python3 scripts/generate_third_party.py --extra /build/ffmpeg-licences/components.json --out /build/third-party
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN groupadd --gid 10001 bindiggity && useradd --uid 10001 --gid 10001 --no-create-home bindiggity \
