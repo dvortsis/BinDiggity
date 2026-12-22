@@ -56,6 +56,13 @@ pub struct CrawlOptions {
     pub direction: CrawlDirection,
     pub range_start: Option<u64>,
     pub range_end: Option<u64>,
+    /// Read articles posted from here on, in Unix seconds. With `until_utc` this
+    /// becomes an article range once the provider has been asked for dates.
+    pub since_utc: Option<i64>,
+    /// Read articles posted before this, in Unix seconds.
+    pub until_utc: Option<i64>,
+    /// Stop once the catalog holds this many bytes.
+    pub stop_at_catalog_bytes: Option<u64>,
     pub backfill_count: Option<u64>,
     pub max_fetch_workers: Option<usize>,
 }
@@ -86,6 +93,28 @@ pub struct ParsedSubject {
     pub total_parts: u32,
     pub base_subject: String,
     pub content_type: ContentType,
+    /// Numbered `(0/n)`: the text that introduces a posting, not a part of it.
+    pub part_zero: bool,
+}
+
+/// Overview size, headers included, under which a post may be just text.
+const TEXT_POST_BYTES: u64 = 8 * 1024;
+
+/// Whether this is most likely a reply or an introduction that only mentions a
+/// file. Replies copy the subject, filename and counter of the post they answer.
+/// Real files are posted under `Re:` subjects too, so size decides, and the last
+/// part of a multipart file may be small.
+fn is_text_post(subject: &str, parsed: &ParsedSubject, bytes: Option<u64>) -> bool {
+    let reply = subject
+        .trim_start()
+        .split_once(':')
+        .is_some_and(|(tag, _)| {
+            ["re", "aw", "sv", "antw"]
+                .iter()
+                .any(|known| tag.trim_end().eq_ignore_ascii_case(known))
+        });
+    let last_of_many = parsed.total_parts > 1 && parsed.part_number == parsed.total_parts;
+    bytes.is_some_and(|n| n < TEXT_POST_BYTES) && (parsed.part_zero || reply && !last_of_many)
 }
 
 fn classify_extension(filename: Option<&str>) -> ContentType {
@@ -188,6 +217,14 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
     // With a yEnc keyword, an earlier (n/m) is a file index even without quotes.
     let after = find_yenc(subject).map_or(name_end, |y| y.end.max(name_end));
     let marker = find_part_marker(subject, after);
+    let part_zero = marker.is_none()
+        && subject[after..].rsplit('(').any(|rest| {
+            rest.split_once(')')
+                .and_then(|(counter, _)| counter.split_once('/'))
+                .is_some_and(|(part, total)| {
+                    part.parse() == Ok(0u32) && total.parse::<u32>().is_ok()
+                })
+        });
     let (part_number, total_parts) = marker.as_ref().map_or((1, 1), |(_, counts)| *counts);
     let without_marker = match &marker {
         Some((range, _)) => format!("{} {}", &subject[..range.start], &subject[range.end..]),
@@ -209,6 +246,7 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
     let base_subject = kept_tokens.join(" ");
     let content_type = classify_extension(filename.as_deref());
     ParsedSubject {
+        part_zero,
         filename,
         part_number,
         total_parts,
@@ -356,7 +394,10 @@ const HELD_RANGE_POLL: Duration = Duration::from_millis(500);
 
 fn parse_candidate(row: OverviewRow, now_utc: i64) -> Result<CrawlCandidate, ContractError> {
     let subject = decode_header_text(&row.subject);
-    let parsed = parse_binary_subject(&subject);
+    let mut parsed = parse_binary_subject(&subject);
+    if is_text_post(&subject, &parsed, row.bytes) {
+        parsed.content_type = ContentType::Unidentified;
+    }
     let date_str = String::from_utf8_lossy(&row.date);
     let post_date_utc = parse_rfc5322_date_utc(&date_str);
 
@@ -676,6 +717,7 @@ struct Writer<'a> {
     db: &'a SqliteCatalog,
     epoch: EpochId,
     owner: String,
+    stop_at_bytes: Option<u64>,
     leased: std::collections::BTreeSet<Range>,
     commits: usize,
 }
@@ -696,6 +738,7 @@ impl<'a> Writer<'a> {
             db,
             epoch,
             owner,
+            stop_at_bytes: None,
             leased: Default::default(),
             commits: 0,
         }
@@ -774,7 +817,21 @@ impl<'a> Writer<'a> {
         tx.commit().map_err(worker_error)
     }
 
+    fn check_catalog_size(&self) -> Result<(), ContractError> {
+        let Some(limit) = self.stop_at_bytes else {
+            return Ok(());
+        };
+        if self.db.catalog_bytes()? < limit {
+            return Ok(());
+        }
+        Err(ContractError::InvalidQuery(format!(
+            "stopped at the catalog size limit of {:.1} GB; headers read so far are kept. Raise the limit or free space, then start the crawl again",
+            limit as f64 / 1e9
+        )))
+    }
+
     fn commit(&mut self, batch: Vec<Fetched>) -> Result<(u64, CrawlSummary), ContractError> {
+        self.check_catalog_size()?;
         let ranges: Vec<Range> = batch.iter().map(|chunk| chunk.range).collect();
         // A fetch or its wait behind earlier chunks can outlive the initial lease.
         self.renew_for_commit(&ranges)?;
@@ -1065,9 +1122,115 @@ impl CrawlPlan {
     }
 }
 
+/// Posters set the date header and servers receive articles out of order, so a
+/// date window reaches this far past both ends.
+const DATE_MARGIN_SECS: i64 = 3600;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DateEdge {
+    /// The first article dated at or after the target.
+    From,
+    /// The article after the last one dated before the target.
+    Before,
+}
+
+async fn dated_articles(
+    client: &mut Client,
+    scope: ScopedArticleNumber,
+    lo: u64,
+    hi: u64,
+) -> Result<Vec<(u64, i64)>, ContractError> {
+    let at = |article_number| ScopedArticleNumber {
+        article_number,
+        ..scope
+    };
+    let overview = client.overview(at(lo), at(hi)).await.map_err(nntp_err)?;
+    Ok(overview
+        .records
+        .iter()
+        .filter_map(|row| {
+            let date = parse_rfc5322_date_utc(&String::from_utf8_lossy(&row.date))?;
+            Some((row.number.article_number, date))
+        })
+        .collect())
+}
+
+/// Binary-search the group for a date: a few dozen small requests even among
+/// billions of articles. Returns a number in `low..=high + 1`.
+async fn article_at_date(
+    client: &mut Client,
+    scope: ScopedArticleNumber,
+    (low, high): Range,
+    target: i64,
+    edge: DateEdge,
+) -> Result<u64, ContractError> {
+    // One wrong date must not misdirect the search, so each step asks several articles.
+    const SAMPLE: usize = 9;
+    const SCAN: u64 = 500;
+    let (mut lo, mut hi) = (low, high + 1);
+    while hi - lo > SCAN {
+        let mid = lo + (hi - lo) / 2;
+        let mut sample = Vec::new();
+        let mut from = mid;
+        // Expired and cancelled articles leave holes; look further before giving up.
+        for span in [100, 1_000, 10_000, 10_000, 10_000] {
+            if from >= hi || !sample.is_empty() {
+                break;
+            }
+            let to = (from + span).min(hi) - 1;
+            sample = dated_articles(client, scope, from, to).await?;
+            from = to + 1;
+        }
+        sample.truncate(SAMPLE);
+        let mut dates: Vec<i64> = sample.iter().map(|s| s.1).collect();
+        dates.sort_unstable();
+        match dates.get(dates.len() / 2) {
+            Some(&date) if date < target => lo = mid + 1,
+            Some(_) => hi = mid,
+            None if from >= hi => hi = mid,
+            // A huge hole: err towards reading too much.
+            None if edge == DateEdge::From => hi = mid,
+            None => lo = mid + 1,
+        }
+    }
+    let (lo, hi) = (lo.saturating_sub(SCAN).max(low), (hi + SCAN).min(high + 1));
+    let dated = dated_articles(client, scope, lo, hi - 1).await?;
+    Ok(match edge {
+        DateEdge::From => dated.iter().find(|a| a.1 >= target).map_or(hi, |a| a.0),
+        DateEdge::Before => dated
+            .iter()
+            .rev()
+            .find(|a| a.1 < target)
+            .map_or(lo, |a| a.0 + 1),
+    })
+}
+
+/// Turn a date window into the article range it covers at this provider.
+async fn resolve_dates(
+    client: &mut Client,
+    scope: ScopedArticleNumber,
+    range: Range,
+    mut options: CrawlOptions,
+) -> Result<CrawlOptions, ContractError> {
+    if let Some(since) = options.since_utc.take() {
+        let target = since.saturating_sub(DATE_MARGIN_SECS);
+        let first = article_at_date(client, scope, range, target, DateEdge::From).await?;
+        options.range_start = Some(first.max(options.range_start.unwrap_or(0)));
+    }
+    if let Some(until) = options.until_utc.take() {
+        let target = until.saturating_add(DATE_MARGIN_SECS);
+        let next = article_at_date(client, scope, range, target, DateEdge::Before).await?;
+        options.range_end = Some((next - 1).min(options.range_end.unwrap_or(u64::MAX)));
+    }
+    Ok(options)
+}
+
 /// Size of a crawl before it starts. The time and disk figures are rough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CrawlEstimate {
+    /// Lowest and highest article number in the plan, absent when it is empty.
+    pub first_article: Option<u64>,
+    pub last_article: Option<u64>,
     pub headers: u64,
     pub seconds: u64,
     pub catalog_bytes: u64,
@@ -1077,6 +1240,8 @@ pub struct CrawlEstimate {
 impl CrawlEstimate {
     fn new(headers: u64) -> Self {
         Self {
+            first_article: None,
+            last_article: None,
             headers,
             seconds: headers.div_ceil(HEADERS_PER_SECOND),
             catalog_bytes: headers.saturating_mul(CATALOG_BYTES_PER_HEADER),
@@ -1102,22 +1267,28 @@ pub async fn estimate_header_crawl(
     epoch_id: EpochId,
     options: CrawlOptions,
 ) -> Result<CrawlEstimate, ContractError> {
-    let info = {
-        let mut client = pool.acquire().await.map_err(nntp_err)?;
-        client
-            .group(group_name, group_id, epoch_id)
-            .await
-            .map_err(nntp_err)?
-    };
+    let mut client = pool.acquire().await.map_err(nntp_err)?;
+    let info = client
+        .group(group_name, group_id, epoch_id)
+        .await
+        .map_err(nntp_err)?;
     let (low, high) = (info.low.article_number, info.high.article_number);
     if info.count == 0 || high == 0 || low > high {
         return Ok(CrawlEstimate::new(0));
     }
+    let options = resolve_dates(&mut client, info.low, (low, high), options).await?;
+    drop(client);
     let db = catalog.clone();
     let plan = tokio::task::spawn_blocking(move || {
         CrawlPlan::new(&Writer::new(&db, epoch_id), low, high, 1, options)
     });
-    Ok(CrawlEstimate::new(plan.await.map_err(worker_error)??.total))
+    let plan = plan.await.map_err(worker_error)??;
+    let mut estimate = CrawlEstimate::new(plan.total);
+    if plan.total > 0 && plan.backward.is_none() && plan.extent.0 <= plan.extent.1 {
+        estimate.first_article = Some(plan.extent.0);
+        estimate.last_article = Some(plan.extent.1);
+    }
+    Ok(estimate)
 }
 
 pub enum CrawlCatalog<'a> {
@@ -1199,9 +1370,14 @@ impl CrawlSession<'_> {
             progress(CrawlProgress::default());
             return Ok(summary);
         }
-        let (batch, options) = (self.batch, self.options);
+        let options = resolve_dates(&mut first, scope, (low, high), self.options).await?;
+        let batch = self.batch;
         let plan = writer
-            .call(move |w| CrawlPlan::new(w, low, high, batch, options))
+            .call(move |w| {
+                w.stop_at_bytes = options.stop_at_catalog_bytes;
+                w.check_catalog_size()?;
+                CrawlPlan::new(w, low, high, batch, options)
+            })
             .await?;
         let total = plan.total;
         if options.refuse_above.is_some_and(|most| total > most) {

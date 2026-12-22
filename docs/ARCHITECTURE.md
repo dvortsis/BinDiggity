@@ -13,7 +13,7 @@ Header crawling separates network, parsing and SQLite writes so a slow stage can
 - **Parse:** The overview callback sends 256-row chunks into a bounded channel drained by a `spawn_blocking` parser.
 - **Commit:** Results commit in dispatch order through a single blocking catalog writer fed by a bounded command channel. A batch commits as soon as the writer is free, up to `MAX_INGEST_BATCH = 25_000` rows. A passive WAL checkpoint and crawl-range coalescing run every 32 commits.
 - **Senders:** `ingest_batch` interns normalized senders into `senders` with a per-batch cache and checks the disk reserve before its `IMMEDIATE` transaction. [Ingest](../crates/engine/src/catalog/ingest.rs)
-- **Size:** A crawl over `UNCONFIRMED_CRAWL_LIMIT` (10 million headers) is refused unless the job carries the size the user confirmed. `POST /api/v1/crawls/estimate` returns the size, time and disk estimate. Catch-up crawls start after the newest range on record; older gaps belong to backward and custom-range crawls.
+- **Size:** A crawl over `UNCONFIRMED_CRAWL_LIMIT` (10 million headers) is refused unless the job carries the size the user confirmed. `POST /api/v1/crawls/estimate` returns the size, time and disk estimate. A date window becomes an article range through a binary search of overview dates, widened by an hour at each end. `stop_at_catalog_bytes` ends a crawl before the next batch once the catalog has reached that size. Catch-up crawls start after the newest range on record; older gaps belong to backward and custom-range crawls.
 - The crawl currently commits to `SqliteCatalog::ingest_crawl_subranges`, not to the hybrid coordinator below.
 
 ## Phase 2B: Hybrid Hot SQLite / Cold RocksDB Topology

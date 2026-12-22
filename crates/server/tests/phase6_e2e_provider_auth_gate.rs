@@ -391,7 +391,7 @@ async fn mounted_logins_require_matching_targets_after_id_reuse_and_renaming() {
     assert_eq!(rejected.status, 400);
     assert_eq!(
         rejected.json()["message"],
-        "invalid query AST: both username and password are required to update provider credentials"
+        "both username and password are required to update provider credentials"
     );
     assert_pool_auth(&state, true).await;
     assert_eq!(
@@ -505,6 +505,18 @@ async fn provider_crawl_thumbnail_download_and_revocation() {
     );
     assert!(estimate["headers"].as_u64().unwrap() > 0);
     assert_eq!(estimate["confirmation_required"], false);
+    assert!(estimate["catalog_total_bytes"].as_u64().unwrap() > 0);
+    assert!(estimate["volume_free_bytes"].as_u64().unwrap() > 0);
+    // A group can be sized before it has any IDs.
+    let unfollowed = success_json(
+        &client
+            .post(
+                "/api/v1/crawls/estimate",
+                json!({"group_name":"alt.test","since_utc":0}),
+            )
+            .await,
+    );
+    assert_eq!(unfollowed["headers"], estimate["headers"]);
     let crawl = success_json(
         &client
             .post(

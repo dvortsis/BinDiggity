@@ -452,7 +452,8 @@ export class ApiClient {
     return this.request("GET", "/api/v1/files/hidden");
   }
 
-  estimateCrawl(payload: HeaderCrawlPayload): Promise<CrawlEstimateDto> {
+  /** IDs may be left out for a group that is not followed yet. */
+  estimateCrawl(payload: Omit<HeaderCrawlPayload, "group_id" | "epoch_id"> & Partial<HeaderCrawlPayload>): Promise<CrawlEstimateDto> {
     return this.request("POST", "/api/v1/crawls/estimate", payload);
   }
 
