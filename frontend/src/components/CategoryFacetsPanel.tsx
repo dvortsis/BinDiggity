@@ -137,7 +137,7 @@ export function CategoryActions(props: CategoryTarget & { multiple?: boolean; li
     onRefresh();
   }
   return <div className="category-actions">
-    <small>{policyScope}</small>
+    <small className={multiple ? undefined : "visually-hidden"}>{policyScope}</small>
     <button aria-label={"Hide " + label} disabled={op.busy} onClick={() => op.run(() => apply("hide"))}>Hide{suffix}</button>
     <ConfirmButton label={"Block" + suffix} ariaLabel={"Block " + label} target={JSON.stringify([policyFilters, predicates, policyScope])} disabled={op.busy}
       description={"Block retrieval of files matching " + label + "? " + policyScope} onConfirm={() => apply("block")} />
@@ -213,6 +213,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
         <button title={limitToFilters ? "Narrow the current branch" : "Replace the current branch with the selected categories"} onClick={() => filter(checked, true)}>Filter selected</button>}
       <CategoryActions {...props} multiple limitToFilters={limitToFilters} predicates={checked.map(b => b.predicate!)} label={checked.map(b => b.label).join(", ")} />
     </div>}
+    {!!buckets?.length && <p className="muted facet-note">Hide and Block apply to your whole catalog, also to files that arrive later. Delete removes the files that match now.</p>}
     <ul className="facet-list">{buckets?.map(bucket => <li key={JSON.stringify(bucket.value)}>
       {bucket.predicate && <input type="checkbox" aria-label={"Select " + bucket.label} checked={checked.includes(bucket)}
         onChange={e => setChecked(e.target.checked ? [...checked, bucket] : checked.filter(b => b !== bucket))} />}

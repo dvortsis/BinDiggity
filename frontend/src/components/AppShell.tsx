@@ -220,7 +220,7 @@ export function AppShell(props: AppShellProps) {
       <form className="catalog-search" role="search" onSubmit={e => { e.preventDefault(); if (!browsing) navigate("discover"); props.onSearch(searchText.trim()); }}>
         <button type="submit" aria-label="Search catalog"><SearchIcon size={18} /></button>
         <input type="search" aria-label="Search" value={searchText} onChange={e => setSearchText(e.target.value)}
-          placeholder={'Search Usenet (e.g., "4K nature", "S01E01", "photo set")'} />
+          placeholder="Search file names and subjects" />
         <button type="button" className="kbd-chip" aria-label="Search or run a command" onClick={() => setDialog("commands")} title="Command palette (Ctrl+K)"><kbd className="kbd-chip-text">Ctrl K</kbd></button>
       </form>
       <div className="status-widgets">

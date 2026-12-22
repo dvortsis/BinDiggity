@@ -51,7 +51,8 @@ export function PresetDownloadDialog({ client, fileIds, onClose, onQueued, onMan
         <th scope="col">Destination</th><th scope="col">Result</th></tr></thead>
         <tbody>{plan.items.map(i => <tr key={i.file_id}><td>{i.dest_rel_path}{i.reason && <p className="muted">{i.reason}</p>}</td>
           <td><span className={"badge tone-" + PLAN_STATES[i.state][1]}>{PLAN_STATES[i.state][0]}</span></td></tr>)}</tbody></table></div></>}
-    <div className="row-inline"><button type="button" className="primary-btn" disabled={op.busy || !ready.length || !plan || plan.preset !== presetId}
+    <div className="dialog-actions"><button type="button" disabled={op.busy} onClick={onClose}>Close</button>
+      <button type="button" className="primary-btn" disabled={op.busy || !ready.length || !plan || plan.preset !== presetId}
       onClick={() => op.run(async () => {
         try {
           const receipt = await client.downloadWithPreset(plan!.preset, ready.map(({ file_id, dest_rel_path }) => ({ file_id, dest_rel_path })));
@@ -62,8 +63,7 @@ export function PresetDownloadDialog({ client, fileIds, onClose, onQueued, onMan
           setNotice(err.message);
           retry(n => n + 1);
         }
-      })}>Queue Downloads</button>
-      <button type="button" disabled={op.busy} onClick={onClose}>Close</button></div>
+      })}>Queue Downloads</button></div>
     {op.error && <p role="alert">{op.error}</p>}
   </Modal>;
 }
@@ -81,16 +81,16 @@ function PresetForm({ initial, tokens, save, cancel }: {
     void op.run(async () => { await save({ ...draft, name: draft.name.trim(), path_template: draft.path_template.trim() }); if (!cancel) setDraft(EMPTY); });
   }}><fieldset className="provider-fields" disabled={op.busy}>
     <label>Preset name<input required value={draft.name} onChange={e => change({ name: e.target.value })} /></label>
-    <label>Folders<input value={draft.path_template} placeholder="{group}/{year}-{month}" onChange={e => change({ path_template: e.target.value })} /></label>
-    <div className="row-inline" role="group" aria-label="Insert a folder token">{tokens.map(token =>
+    <div className="field wide"><label>Folders<input value={draft.path_template} placeholder="{group}/{year}-{month}" onChange={e => change({ path_template: e.target.value })} /></label>
+    <div className="row-inline token-row" role="group" aria-label="Insert a folder token">{tokens.map(token =>
       <button type="button" key={token} onClick={() => change({ path_template: draft.path_template + `{${token}}` })}>{`{${token}}`}</button>)}</div>
-    <small className="muted">Folders are created inside the managed downloads folder. Leave this empty to use that folder itself.</small>
+    <small className="muted">Folders are created inside the managed downloads folder. Leave this empty to use that folder itself.</small></div>
     <label>When the destination is taken<select value={draft.collision} onChange={e => change({ collision: e.target.value as PresetPayload["collision"] })}>
       <option value="reject">Leave the file out</option><option value="rename">Add a number to the name</option></select></label>
     <label>Priority<select value={draft.priority} onChange={e => change({ priority: Number(e.target.value) })}>
       {PRIORITIES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-    <div className="row-inline"><button type="submit" disabled={!draft.name.trim()}>Save Preset</button>
-      {cancel && <button type="button" onClick={cancel}>Cancel Edit</button>}</div>
+    <div className="form-actions"><button type="submit" className="primary-btn" disabled={!draft.name.trim()}>Save Preset</button>
+      {cancel && <button type="button" onClick={cancel}>Cancel</button>}</div>
   </fieldset>{op.error && <p role="alert">{op.error}</p>}</form>;
 }
 
@@ -101,17 +101,17 @@ export function PresetsPanel({ client }: { client: ApiClient }) {
   return <section className="panel"><h2>Destination Presets</h2>
     <p className="muted">A preset names a folder pattern, what to do about taken names, and a queue priority. Changing it later does not move queued or finished files.</p>
     <ReadStatus {...presets} retry={presets.refresh} loading={!presets.data && !presets.error} />
-    {presets.data?.presets.length === 0 && <p>No destination presets.</p>}
+    {presets.data?.presets.length === 0 && <p className="empty-note">No destination presets.</p>}
     <ul className="member-list">{presets.data?.presets.map(p => <li key={p.preset_id} className="inventory-row">
       <div className="grow"><strong>{p.name}</strong><p className="muted">{p.path_template || "Downloads folder"} · {p.collision === "rename" ? "Renames taken names" : "Leaves out taken names"}
         {" "}· {PRIORITIES.find(([value]) => value === p.priority)?.[1] ?? p.priority} priority</p></div>
-      <button type="button" aria-label={`Edit preset ${p.name}`} onClick={() => setEditing(p)}>Edit</button>
+      <div className="row-actions"><button type="button" aria-label={`Edit preset ${p.name}`} onClick={() => setEditing(p)}>Edit</button>
       <ConfirmButton label="Delete" ariaLabel={`Delete preset ${p.name}`} confirmLabel="Delete Preset" target={String(p.preset_id)}
         description={`Delete preset "${p.name}"? Files are not affected.`} onConfirm={async () => {
           await client.deletePreset(p.preset_id);
           if (editing?.preset_id === p.preset_id) setEditing(null);
           await presets.refresh();
-        }} /></li>)}</ul>
+        }} /></div></li>)}</ul>
     <h3>{editing ? "Edit Preset" : "New Preset"}</h3>
     {editing ? <PresetForm key={editing.preset_id} tokens={tokens} cancel={() => setEditing(null)}
       initial={{ name: editing.name, path_template: editing.path_template, collision: editing.collision, priority: editing.priority }}

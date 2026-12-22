@@ -114,8 +114,13 @@ export function arrayField<T>(value: unknown, key: string): T[] {
   return Array.isArray(field) ? (field as T[]) : [];
 }
 
+/** The server names its error category first. The person only needs the reason. */
+const ERROR_CATEGORY = /^invalid query AST: /;
+
 export function errorText(err: unknown, fallback: string): string {
-  return err instanceof Error ? err.message : fallback;
+  if (!(err instanceof Error)) return fallback;
+  const reason = err.message.replace(ERROR_CATEGORY, "");
+  return reason === err.message ? reason : reason.charAt(0).toUpperCase() + reason.slice(1);
 }
 
 export class ApiClient {

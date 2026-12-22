@@ -15,12 +15,13 @@ export function PlaybackPanel({ client }: { client: ApiClient }) {
   const { data } = settings;
   return <section className="panel"><h2>Video playback</h2>
     <ReadStatus {...settings} loading={!data && !settings.error} retry={settings.refresh}/>
-    {data && <><ul className="member-list">{CHOICES.map(([key, label, detail]) => <li key={key} className="inventory-row">
-      <label className="check-row"><input type="checkbox" checked={data.policy[key]} disabled={op.busy || !data.engine_available} aria-describedby={"playback-" + key}
+    {data && <><ul className="member-list">{CHOICES.map(([key, label, detail]) => <li key={key} className="setting">
+      <input id={"playback-choice-" + key} type="checkbox" checked={data.policy[key]} disabled={op.busy || !data.engine_available} aria-describedby={"playback-" + key}
         onChange={e => { const policy = { ...data.policy, [key]: e.target.checked };
-          void op.run(async () => settings.setData(await client.savePlaybackSettings(policy))); }}/> {label}</label>
+          void op.run(async () => settings.setData(await client.savePlaybackSettings(policy))); }}/>
+      <label htmlFor={"playback-choice-" + key}>{label}</label>
       <small id={"playback-" + key}>{detail}</small></li>)}</ul>
-      <p><small>{data.engine_detail}</small></p></>}
+      <p className="muted"><small>{data.engine_detail}</small></p></>}
     {op.error && <p role="alert">{op.error}</p>}
   </section>;
 }

@@ -92,23 +92,23 @@ export function WatchesPanel({ client, query, revision, onChanged, onOpenFile, o
       <button type="submit" disabled={!title || taken || !watches.data || !!query.ast.set_gate}>Watch Current Search</button></fieldset></form>
     {op.error && <p role="alert">{op.error}</p>}
     <ReadStatus {...watches} retry={watches.refresh} loading={!watches.data && !watches.error} />
-    {watches.data?.watches.length === 0 && <p>No watches.</p>}
+    {watches.data?.watches.length === 0 && <p className="empty-note">No watches.</p>}
     <ul className="member-list">{watches.data?.watches.map(w => <li key={w.watch_id} className="inventory-row">
       <div className="grow"><strong>{w.name}</strong><p className="muted">{coverage(w)}</p></div>
       <span className="badge">{w.new_items.toLocaleString()} new</span>
-      <label><input type="checkbox" checked={w.enabled} disabled={op.busy} aria-label={`Watch ${w.name} is on`}
+      <label className="check-row"><input type="checkbox" checked={w.enabled} disabled={op.busy} aria-label={`Watch ${w.name} is on`}
         onChange={e => { const { checked } = e.target; void change(() => client.setWatchEnabled(w.watch_id, checked)); }} />On</label>
-      <ConfirmButton label="Use Current Search" ariaLabel={`Use the current search for watch ${w.name}`} variant="default" target={`${w.watch_id}/${JSON.stringify(query)}`}
+      <div className="row-actions"><ConfirmButton label="Use Current Search" ariaLabel={`Use the current search for watch ${w.name}`} variant="default" target={`${w.watch_id}/${JSON.stringify(query)}`}
         disabled={op.busy || !!query.ast.set_gate} description={`Replace the search of "${w.name}" with the current search?`}
         onConfirm={() => change(() => client.updateWatch(w.watch_id, watchInput(query, w.name, w.include_existing)))} />
       <ConfirmButton label="Delete" ariaLabel={`Delete watch ${w.name}`} confirmLabel="Delete Watch" target={String(w.watch_id)} disabled={op.busy}
         description={`Delete watch "${w.name}" and its inbox entries?`}
-        onConfirm={() => change(async () => { await client.deleteWatch(w.watch_id); if (watchId === w.watch_id) setWatchId(undefined); })} />
+        onConfirm={() => change(async () => { await client.deleteWatch(w.watch_id); if (watchId === w.watch_id) setWatchId(undefined); })} /></div>
     </li>)}</ul></section>
     <section className="panel section-wide" aria-label="Review inbox"><div className="panel-heading"><h2>Review Inbox{total > 0 && ` (${total.toLocaleString()})`}</h2>
       <label>Watch <select value={watchId ?? ""} onChange={e => setWatchId(e.target.value ? Number(e.target.value) : undefined)}>
         <option value="">All watches</option>{watches.data?.watches.map(w => <option key={w.watch_id} value={w.watch_id}>{w.name}</option>)}</select></label>
-      <label><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} /> Show reviewed</label>
+      <label className="check-row"><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} /> Show reviewed</label>
       <button type="button" disabled={op.busy || !items.some(i => i.state === "new")} onClick={() => change(async () => {
         const result = await client.markReviewItems({ watch_id: watchId });
         onStatus(`Marked ${result.reviewed.toLocaleString()} files as reviewed.`);
@@ -120,9 +120,9 @@ export function WatchesPanel({ client, query, revision, onChanged, onOpenFile, o
         return <li key={item.item_id} className="inventory-row"><div className="grow"><strong>{label}</strong>
           <p className="muted">{[item.watch_name, REASONS[item.reason] ?? item.reason, item.known_bytes === null ? null : formatBytes(item.known_bytes),
             item.post_date_utc === null ? null : "Posted " + formatUtc(item.post_date_utc)].filter(Boolean).join(" · ")}</p></div>
-          <button type="button" aria-label={`Open ${label}`} onClick={() => onOpenFile(item.file_id)}>Open</button>
+          <div className="row-actions"><button type="button" aria-label={`Open ${label}`} onClick={() => onOpenFile(item.file_id)}>Open</button>
           {item.state === "new" && <button type="button" disabled={op.busy} aria-label={`Mark ${label} reviewed`}
-            onClick={() => change(() => client.markReviewItems({ item_ids: [item.item_id] }))}>Mark Reviewed</button>}</li>;
+            onClick={() => change(() => client.markReviewItems({ item_ids: [item.item_id] }))}>Mark Reviewed</button>}</div></li>;
       })}</ul>
       {next !== null && <button type="button" disabled={op.busy} onClick={() => op.run(() => load(next))}>Load More</button>}
     </section></>;

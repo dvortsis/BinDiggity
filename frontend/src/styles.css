@@ -4,6 +4,7 @@
 @import "./styles/workspace.css";
 @import "./styles/groups.css";
 @import "./styles/browse-facets-threaded.css";
+@import "./styles/patterns.css";
 @import "./styles/skins.css";
 
 :root { --control-border: var(--muted); }
@@ -37,7 +38,6 @@ select option:disabled, .pill-select select option:disabled { background: var(--
 }
 
 .provider-table .data-table th, .provider-table .data-table td, .table-scroll .data-table th { white-space: nowrap; }
-.provider-table .data-table td:last-child > * + * { margin-inline-start: var(--space-2); }
 
 :where(.panel, .row-inline, .inventory-row) > :where(label:not([class]):has(> input, > select)) {
   display: inline-flex;
@@ -137,28 +137,6 @@ h1[tabindex="-1"]:focus:not(:focus-visible) { outline: none; box-shadow: none; }
 }
 .badge-muted { color: var(--muted); font-size: 0.78rem; font-weight: 500; }
 
-.groups-view input[type="search"] { min-width: min(18rem, 100%); }
-.inventory-row.group-card {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--control-radius);
-  background: color-mix(in srgb, var(--surface-alt) 55%, var(--surface));
-}
-.group-card + .group-card { margin-top: var(--space-2); }
-.member-list > .group-card + .group-card { margin-top: 0; }
 .group-card-main { display: grid; gap: var(--space-1); min-width: 0; overflow-wrap: anywhere; }
-.group-card-header, .group-meta, .group-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
-.group-meta { gap: var(--space-1) var(--space-2); }
-.group-meta:empty { display: none; }
-@media (width >= 768px) { .group-actions .danger-btn { margin-inline-start: auto; } }
-.group-crawl {
-  margin-top: var(--space-1);
-  padding: var(--space-3);
-  border-radius: var(--control-radius);
-  background: var(--surface);
-  border: 1px solid var(--border-soft);
-}
+.group-card-header { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
 dialog.group-removal { border: 1px solid var(--border-soft); background: var(--surface); color: var(--text); max-width: min(34rem, calc(100vw - 2rem)); border-radius: var(--panel-radius); padding: calc(var(--panel-pad) + 10px); }

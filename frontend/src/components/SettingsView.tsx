@@ -4,6 +4,7 @@ import type { AutomationSwitchDto, EffectiveLimitsDto, NewsgroupDto, ProfileSett
 import { defaultAppearancePreferences, FONT_SCALES, resolvePaletteTokens, SKINS, type AppearancePreferences, type FontScale } from "../skins";
 import { AccountsPanel } from "./AccountsPanel";
 import { ProvidersPanel } from "./ProvidersPanel";
+import { RefreshIcon } from "./Icons";
 import { PlaybackPanel } from "./PlaybackPanel";
 import { SchedulePanel } from "./SchedulePanel";
 import { ShortcutReference } from "./ShortcutsDialog";
@@ -35,13 +36,13 @@ function Appearance({ appearance, onAppearanceChange: change }: AppearanceProps)
       {([["Light", LIGHT_THEMES], ["Dark", DARK_THEMES]] as const).map(([label, themes]) => <section key={label}>
         <h3>{label} ({themes.length})</h3><div className="theme-gallery">{themes.map(t => <ThemeSwatch key={t.id} theme={t}
           selected={appearance.palette === t.id} onSelect={() => change({ palette: t.id })} />)}</div></section>)}</section>
-    <section className="panel"><h2>Display</h2><div className="row-inline"><label>Density <select value={appearance.density}
+    <section className="panel"><h2>Display</h2><div className="field-row"><label>Density <select value={appearance.density}
       onChange={e => change({ density: e.target.value as AppearancePreferences["density"] })}>
       {["compact", "comfortable", "spacious"].map(d => <option key={d} value={d}>{humanizeKey(d)}</option>)}</select></label>
       <label>Font Size <select value={appearance.fontScale} onChange={e => change({ fontScale: e.target.value as FontScale })}>
         {Object.keys(FONT_SCALES).map(s => <option key={s} value={s}>{s}%</option>)}</select></label>
-      <label><input type="checkbox" checked={appearance.showFileTypeIcons} onChange={e => change({ showFileTypeIcons: e.target.checked })}/> Show file type icons</label>
-      <label><input type="checkbox" checked={appearance.showItemCounts} onChange={e => change({ showItemCounts: e.target.checked })}/> Show item counts</label>
+      <label className="check-row"><input type="checkbox" checked={appearance.showFileTypeIcons} onChange={e => change({ showFileTypeIcons: e.target.checked })}/> Show file type icons</label>
+      <label className="check-row"><input type="checkbox" checked={appearance.showItemCounts} onChange={e => change({ showItemCounts: e.target.checked })}/> Show item counts</label>
     </div></section>
     <div className="row-inline"><button type="button" onClick={() => change(defaultAppearancePreferences())}>Reset all appearance settings</button></div>
   </div>;
@@ -90,7 +91,7 @@ function ProfileForm({ confirmed, save }: {
         {profile === "custom" && LIMIT_FIELDS.map(({key, label}) => {
           const [min, max] = LIMIT_BOUNDS[key];
           const id = `${hintId}-${key}`;
-          return <div key={key}><label>{label}<input type="number" step="1" min={min} max={max}
+          return <div key={key} className="field"><label>{label}<input type="number" step="1" min={min} max={max}
             aria-describedby={id} required value={limits[key]} onChange={e => setLimits({ ...limits, [key]: e.target.value })}/></label>
             <small id={id} className="muted">Allowed range: {min}–{max}</small></div>;
         })}
@@ -111,6 +112,17 @@ const SWITCH_EFFECTS: Record<string, string> = {
   auto_extract: "Lists the contents of each downloaded archive. Nothing is unpacked.",
 };
 
+const MASTER_SWITCH = "optional_automation";
+
+function SwitchRow({ item, disabled, onSwitch }: { item: AutomationSwitchDto; disabled: boolean; onSwitch: (key: string, enabled: boolean) => void }) {
+  const id = "switch-" + item.switch_key;
+  return <li className="setting" title={"Changed " + formatUtc(item.updated_at_utc)}>
+    <input id={id} type="checkbox" checked={item.enabled} disabled={disabled} aria-describedby={id + "-effect"}
+      onChange={e => onSwitch(item.switch_key, e.target.checked)} />
+    <label htmlFor={id}>{humanizeKey(item.switch_key)}</label>
+    <small id={id + "-effect"}>{SWITCH_EFFECTS[item.switch_key]}</small></li>;
+}
+
 type Switches = ReturnType<typeof useResource<{switches: AutomationSwitchDto[]}>>;
 function Automation({ client, providers, switches, pendingSwitch, onSwitch }: {
   client: ApiClient; providers: Providers; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
@@ -121,22 +133,26 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch }: {
       Number.isFinite(result.effective_limits?.[key]))) throw new Error("Resource profile unavailable.");
     return result;
   });
-  return <div className="section-columns"><section className="panel"><h2>Resource Profile</h2>
+  const rows = new Map(switches.data?.switches.map(s => [s.switch_key, s]));
+  const row = (s: AutomationSwitchDto) => <SwitchRow key={s.switch_key} item={s} disabled={pendingSwitch !== null} onSwitch={onSwitch} />;
+  const master = rows.get(MASTER_SWITCH);
+  const dependents = [...rows.values()].filter(s => s.switch_key.startsWith("auto_"));
+  const general = [...rows.values()].filter(s => s !== master && !dependents.includes(s));
+  return <div className="section-columns"><div className="panel-column">
+    <section className="panel"><h2>Automation Switches</h2><ReadStatus {...switches} loading={!switches.data && !switches.error} retry={switches.refresh}/>
+    {rows.size === 0 && switches.data && <p className="empty-note">No automation switches reported.</p>}
+    {rows.size > 0 && <ul className="member-list">{general.map(row)}
+      {master && row(master)}{dependents.length > 0 && <li className="switch-dependents" data-off={master && !master.enabled || undefined}>
+        <ul className="member-list" aria-label="Automatic work">{dependents.map(row)}</ul></li>}</ul>}</section>
+    <PlaybackPanel client={client}/>
+    <section className="panel"><h2>Resource Profile</h2>
     <ReadStatus {...profile} loading={!profile.data && !profile.error} retry={profile.refresh} />
     {profile.data && <ProfileForm confirmed={profile.data} save={async (profile_name, custom_limits) => {
       const saved = await client.updateProfileSettings({ profile_name, custom_limits });
       profile.setData(saved);
       return saved;
-    }} />}</section>
-    <section className="panel"><h2>Automation Switches</h2><ReadStatus {...switches} loading={!switches.data && !switches.error} retry={switches.refresh}/>
-    {switches.data?.switches.length === 0 && <p>No automation switches reported.</p>}
-    <ul className="member-list">{switches.data?.switches.map(s => <li key={s.switch_key} className="inventory-row">
-      <label><input type="checkbox" checked={s.enabled} disabled={pendingSwitch !== null} onChange={e => onSwitch(s.switch_key, e.target.checked)} />
-        {humanizeKey(s.switch_key)}</label>
-      <small className="muted grow">{SWITCH_EFFECTS[s.switch_key]}</small>
-      <small>Updated {formatUtc(s.updated_at_utc)}</small></li>)}</ul></section>
-    <SchedulePanel client={client} providers={providers.data?.providers ?? []} onSwitchesChanged={() => void switches.refresh()}/>
-    <PlaybackPanel client={client}/></div>;
+    }} />}</section></div>
+    <div className="panel-column"><SchedulePanel client={client} providers={providers.data?.providers ?? []} onSwitchesChanged={() => void switches.refresh()}/></div></div>;
 }
 
 type Providers = ReturnType<typeof useResource<{providers: ProviderDto[]}>>;
@@ -152,7 +168,9 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
       await Promise.all([providers.refresh(), stats.refresh()]);
     }}/>
     <AccountsPanel client={client} revision={JSON.stringify([usageRevision, providers.data?.providers])} />
-    <section className="panel"><h2>Provider Contribution</h2><button disabled={stats.pending} onClick={stats.refresh}>Refresh Activity</button>
+    {(endpoints.size > 0 || stats.error) && <section className="panel"><div className="panel-heading"><h2>Provider Contribution</h2>
+      <button disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} />Refresh Activity</button></div>
+      <p className="panel-lead">What each provider has added to your catalog, and which ranges are still open.</p>
       <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
       {!endpoints.size && (stats.data || stats.error) && <p>Statistics unavailable.</p>}
       {!!endpoints.size && <div className="table-scroll"><table className="data-table" aria-label="Provider contribution"><thead><tr>
@@ -160,10 +178,10 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
       </tr></thead><tbody>{[...endpoints.values()].map(p => {
         const s = records.get(p.endpoint_id);
         const values = s && [s.epoch_count, s.location_count, s.unscanned_or_partial_ranges, s.unresolved_ranges, s.pruned_ranges];
-        return <tr key={p.endpoint_id}><th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{p.role}</td><td>{p.max_connections}</td>
+        return <tr key={p.endpoint_id}><th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{humanizeKey(p.role)}</td><td>{p.max_connections}</td>
           {values?.some(Number.isFinite) ? values.map((v,i) => <td key={i}>{Number.isFinite(v) ? v : "Unavailable"}</td>) :
             <td colSpan={5}>Statistics unavailable.</td>}</tr>;
-      })}</tbody></table></div>}</section></>;
+      })}</tbody></table></div>}</section>}</>;
 }
 
 interface SettingsProps extends AppearanceProps {

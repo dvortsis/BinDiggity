@@ -376,7 +376,6 @@
 .inspector-drawer .section-tabs [role="tab"] { flex: 1; padding: 8px 6px; }
 .inspector-drawer details { border-top: 1px solid var(--border-soft); padding-top: 8px; }
 .inspector-drawer fieldset { display: grid; min-width: 0; gap: var(--space-2); border: 1px solid var(--border-soft); border-radius: 12px; }
-.member-list li { padding: 6px 0; border-bottom: 1px solid var(--border-soft); }
 .member-list li > button { min-height: 0; padding: 0; border: 0; background: transparent; color: var(--accent-soft-text); font-weight: 600; text-align: start; }
 .member-list li > button:not(:disabled):hover { background: transparent; text-decoration: underline; }
 .inspector-drawer progress { width: 100%; accent-color: var(--accent); }
@@ -469,7 +468,6 @@
 }
 
 /* ============ Other sections ============ */
-.group-crawl { flex-basis: 100%; }
 .archive-members .table-scroll { margin-top: 8px; }
 .media-stage :is(img, video) { background: #0b0d16; }
 

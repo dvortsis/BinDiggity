@@ -128,16 +128,17 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
 
 function Cache({ client, refresh }: { client: ApiClient; refresh: () => void }) {
   const stats = useResource(() => client.getCacheStats());
-  return <section className="panel"><h2>Cache</h2>
-    <button type="button" disabled={stats.pending} onClick={stats.refresh}>Refresh cache statistics</button>
+  return <section className="panel"><div className="panel-heading"><h2>Cache</h2>
+    <button type="button" disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} />Refresh cache statistics</button></div>
+    <p className="panel-lead">Recently loaded files and thumbnails, kept in memory so that they open faster.</p>
     <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
-    {stats.data && <table className="data-table" aria-label="Cache statistics"><thead><tr>
-      {["Category", "Entries", "Bytes used", "Budget (bytes)"].map(label => <th key={label} scope="col">{label}</th>)}
+    {stats.data && <div className="table-scroll"><table className="data-table" aria-label="Cache statistics"><thead><tr>
+      {["Category", "Entries", "Used", "Limit"].map(label => <th key={label} scope="col">{label}</th>)}
     </tr></thead>
       <tbody>{(["payload", "thumbnail"] as const).map(key => <tr key={key}><th scope="row">{key === "payload" ? "Payload" : "Thumbnail"}</th>
-        <td>{stats.data![`${key}_entries`]}</td><td>{stats.data![`${key}_bytes`]}</td><td>{stats.data![`${key}_budget_bytes`]}</td></tr>)}</tbody></table>}
-    <ConfirmButton label="Purge Cache" target="payload and thumbnail cache" description="Purge cached payloads and thumbnails? Offline items may need to be fetched again."
-      onConfirm={async () => { const res = await client.purgeCache(); stats.setData(res.stats); refresh(); }} /></section>;
+        <td>{stats.data![`${key}_entries`]?.toLocaleString()}</td><td>{formatBytes(stats.data![`${key}_bytes`])}</td><td>{formatBytes(stats.data![`${key}_budget_bytes`])}</td></tr>)}</tbody></table></div>}
+    <div className="form-actions panel-footer"><ConfirmButton label="Purge Cache" target="payload and thumbnail cache" description="Purge cached payloads and thumbnails? Offline items may need to be fetched again."
+      onConfirm={async () => { const res = await client.purgeCache(); stats.setData(res.stats); refresh(); }} /></div></section>;
 }
 
 const STATE_TILES = [
@@ -188,16 +189,17 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
     setDownloadFilter(downloadsOnly);
     setPage(0);
   }
-  const toolbar = <div className="row-inline transfer-toolbar"><button disabled={busy} onClick={refresh}><RefreshIcon size={16} />Refresh</button></div>;
+  const refreshButton = <button type="button" disabled={busy} onClick={refresh}><RefreshIcon size={16} />Refresh</button>;
 
   if (mode === "queue") return <div className="workspace-section queue-page">
     <dl className="stat-tiles" aria-label="Queue summary">{STATE_TILES.map(tile => <div key={tile.state} data-state={tile.state}>
       <dt>{tile.label}</dt><dd>{baseJobs ? baseJobs.filter(job => job.state === tile.state).length : "-"}</dd></div>)}</dl>
-    <section className="panel"><div className="panel-heading"><h2>Queue</h2>
+    <section className="panel"><div className="panel-heading"><h2>Jobs</h2>
       <div className="segmented-control" role="group" aria-label="Job filter">
         <button type="button" aria-pressed={!downloadFilter} onClick={() => selectInventory(false)}>All jobs</button>
         <button type="button" aria-pressed={downloadFilter} onClick={() => selectInventory(true)}>Download jobs</button></div>
-      <div className="segmented-control" role="group" aria-label="Job state filter">
+      {refreshButton}</div>
+      <div className="queue-filters"><div className="segmented-control" role="group" aria-label="Job state filter">
         <button type="button" aria-pressed={stateFilter === "all"} onClick={() => selectState("all")}>All{baseJobs ? ` (${baseJobs.length})` : ""}</button>
         {JOB_FILTER_STATES.map(tile => <button type="button" key={tile.state} aria-pressed={stateFilter === tile.state}
           onClick={() => selectState(tile.state)}>{tile.label}{baseJobs ? ` (${baseJobs.filter(job => job.state === tile.state).length})` : ""}</button>)}
@@ -205,8 +207,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
       <div className="segmented-control" role="group" aria-label="Job sort order">
         <button type="button" aria-pressed={newestFirst} onClick={() => { setNewestFirst(true); setPage(0); }}>Newest first</button>
         <button type="button" aria-pressed={!newestFirst} onClick={() => { setNewestFirst(false); setPage(0); }}>Oldest first</button>
-      </div>
-      {toolbar}</div>
+      </div></div>
       {jobsError && <p role="alert">Job inventory: {jobsError}{jobsStale && " Showing the last successful job reading."}</p>}
       {downloadFilter && downloadsError && <p role="alert">Download jobs: {downloadsError}{downloadsStale && " Showing the last successful download reading."}</p>}
       {!baseJobs && !(downloadFilter ? downloadsError : jobsError) && <p role="status">Loading jobs.</p>}
@@ -217,15 +218,14 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
       {shown.length > 0 && <div className="job-columns" aria-hidden="true"><span /><span>Job</span><span>Status</span><span>Progress</span><span>Actions</span></div>}
       <ul className="job-list">{visibleJobs.map(job => <JobRow key={job.job_id} client={client} job={job} focus={job.job_id === focusJob}
         reconcile={inventory.reconcileJob} refresh={refresh} status={onStatus} />)}</ul>
-      {shown.length > PAGE_SIZE && <nav className="row-inline" aria-label="Queue pages">
+      {shown.length > PAGE_SIZE && <nav className="pager" aria-label="Queue pages">
         <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous page</button>
         <span role="status">Page {currentPage + 1} of {pageCount}</span>
         <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>Next page</button>
       </nav>}
     </section></div>;
   return <SectionTabs label="Downloads" value={tab} tabs={["Local copies", "NZB", "Cache", "Presets", "History"] as const} change={setTab}>
-    {tab === "Local copies" && <section className="panel"><h2>Local copies</h2>
-      {toolbar}
+    {tab === "Local copies" && <section className="panel"><div className="panel-heading"><h2>Local copies</h2>{refreshButton}</div>
       {!downloads && !downloadsError && <p role="status">Loading local copies.</p>}
       {downloadsError && <p role="alert">{downloadsError} {downloadsStale ? "Showing the last successful local copy reading." : "Local copy inventory unavailable."}</p>}
       {downloads?.local_copies.length === 0 && <p className="empty-note">No managed local copies.</p>}
@@ -251,8 +251,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
         })}</ul></section>}
       <ul className="copy-list">{downloads?.local_copies.map(copy => <li key={copy.local_copy_id} className="copy-row">
         <span className="job-kind-icon" aria-hidden="true"><FolderIcon /></span>
-        <div className="job-identity"><strong>{copy.managed_rel_path}</strong><small>Copy #{copy.local_copy_id} · File #{copy.file_id} · {copy.byte_size} bytes · {copy.state}</small>
-        <small>Verified {formatUtc(copy.verified_at_utc)}</small></div>
+        <div className="job-identity"><strong>{copy.managed_rel_path}</strong><small>Copy #{copy.local_copy_id} · File #{copy.file_id} · Verified {formatUtc(copy.verified_at_utc)}</small></div>
         <span className="state-pill" data-state={copy.state === "verified" ? "succeeded" : copy.state}>{copy.state}</span>
         <span className="copy-size">{formatBytes(copy.byte_size)}</span>
         <div className="job-actions"><ConfirmButton ariaLabel={`Delete local copy ${copy.managed_rel_path}`} label="Delete Local Copy" target={copy.local_copy_id}

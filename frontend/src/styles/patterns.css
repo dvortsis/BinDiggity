@@ -1,0 +1,155 @@
+/* Shared page patterns. One rule per recurring job, so that every section lays out the same way:
+   fields, form actions, list rows, row actions, facts and side-by-side panels. */
+
+/* ---- Fields: the label sits above its control, help sits under it. ---- */
+.provider-fields, .form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+  align-items: start;
+  gap: var(--space-3) var(--space-4);
+  max-width: 44rem;
+}
+/* Only fields share a row. Everything else in a form keeps its own row and its natural width. */
+.provider-fields > :not(label, .field), .provider-fields > .check-row, .field-wide { grid-column: 1 / -1; }
+.provider-fields > :is(button, .confirm-inline > button) { justify-self: start; }
+.provider-fields :is(p, small, h3) { margin: 0; }
+.provider-fields .check-row { font-weight: 500; }
+.field { display: grid; align-content: start; gap: var(--space-1); min-width: 0; }
+.field > small, .field-hint { color: var(--muted); font-size: .8125rem; line-height: 1.4; }
+.field.wide, .provider-fields > label:has(> textarea) { grid-column: 1 / -1; }
+
+/* A short form or a set of filters on one line. Controls line up along their bottom edge. */
+.field-row { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-3); }
+.field-row > label:not(.check-row) { display: grid; gap: var(--space-1); font-size: .9rem; font-weight: 600; min-width: 0; }
+.field-row > label:not(.check-row):has(> input:is(:not([type]), [type="text"], [type="search"])) { flex: 1 1 14rem; max-width: 26rem; }
+.field-row > label > :is(input, select) { width: 100%; font-weight: 400; }
+.field-row > .check-row { min-height: 36px; }
+.field-row > small { flex-basis: 100%; color: var(--muted); }
+.panel > .field-row + *, .panel > form.field-row + * { margin-block-start: var(--space-3); }
+
+.form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+/* A question about one action replaces the actions beside it until it is answered. */
+.confirm-box { flex: 1 1 100%; margin-block-start: 0; }
+.confirm-box > span:first-child { white-space: normal; }
+:is(.form-actions, .row-actions, .job-actions):has(> .confirm-box) > :not(.confirm-box, [role="alert"]) { display: none; }
+.row-actions:has(> .confirm-box) { flex: 1 1 100%; }
+
+/* ---- Rows: a line between rows, none after the last one, actions kept together at the end. ---- */
+.member-list { gap: 0; margin: 0; }
+.member-list:empty { display: none; }
+.member-list > li { padding-block: var(--space-3); border: 0; }
+.member-list > li + li { border-block-start: 1px solid var(--border-soft); }
+.member-list > li:first-child { padding-block-start: var(--space-1); }
+.member-list > li:last-child { padding-block-end: var(--space-1); }
+.member-list p { margin: 2px 0 0; }
+.job-row:last-child, .copy-row:last-child { border-block-end: 0; }
+.inventory-row > .grow { flex: 1 1 12rem; }
+.inventory-row > .grow > p, .inventory-row > .grow > small { color: var(--muted); font-size: .85rem; }
+.row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.data-table .row-actions { flex-wrap: nowrap; }
+.data-table .row-actions:has(> .confirm-box) { flex-wrap: wrap; min-width: 20rem; }
+@media (pointer: fine) {
+  .row-actions button { min-height: 32px; padding: 0 var(--space-3); font-size: .875rem; }
+}
+
+/* A setting that is on or off: control, name, and what it does. */
+.setting { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px var(--space-3); align-items: start; }
+.setting > input { margin: 1px 0 0; }
+.setting > label { font-weight: 600; }
+.setting > small { grid-column: 2; color: var(--muted); font-size: .85rem; line-height: 1.45; }
+
+/* ---- Facts: name and value pairs, never stretched so far apart that a line is hard to follow. ---- */
+.stat-grid { column-gap: 0; max-width: 34rem; }
+.stat-grid dt { padding-inline-end: var(--space-6); }
+.stat-grid > .stat-row:last-child > :is(dt, dd) { border-block-end: 0; }
+.fact-table { width: 100%; }
+.fact-table tbody { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); column-gap: var(--space-8); }
+.fact-table tr { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-4); border-block-end: 1px solid var(--border-soft); }
+.fact-table :is(th, td) { padding-inline: 0; border: 0; }
+.fact-table th[scope="row"] { color: var(--muted); font-weight: 500; }
+.fact-table td { text-align: end; }
+
+/* ---- Panels ---- */
+.panel > :first-child { margin-block-start: 0; }
+.panel > :last-child { margin-block-end: 0; }
+.panel > p[role="status"]:empty { display: none; }
+.panel p:not(.empty-note) { max-width: 72ch; }
+.panel > :is(p, .status-banner) { margin-block: 0 var(--space-3); }
+.panel > h2 { margin: 0 0 var(--space-3); font-size: 1.15rem; font-weight: 700; }
+.panel > h3, .panel section > h3 { margin-block: var(--space-6) var(--space-2); }
+.panel-heading > .field-row, .panel-heading > label { flex: none; }
+.empty-note { margin: 0; }
+.panel-lead { color: var(--muted); }
+
+/* Two panels where one holds the content and the other a short form. */
+.section-columns:has(> .panel-main) { grid-template-columns: minmax(0, 1fr); }
+@container canvas (width >= 60rem) {
+  .section-columns:has(> .panel-main) { grid-template-columns: minmax(0, 1.9fr) minmax(18rem, 1fr); }
+  .section-columns:has(> .panel-main:last-child) { grid-template-columns: minmax(18rem, 1fr) minmax(0, 1.9fr); }
+}
+/* Independent columns, so that a tall panel leaves no hole beside it. */
+.panel-column { display: grid; align-content: start; gap: var(--space-4); min-width: 0; }
+
+/* ---- Newsgroups ---- */
+.group-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2) var(--space-4); }
+.group-row > .group-crawl, .group-row > .row-actions:has(> .confirm-box) { grid-column: 1 / -1; }
+.group-facts { display: flex; flex-wrap: wrap; gap: 2px var(--space-4); color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.group-facts:empty { display: none; }
+.group-facts b { color: var(--text); font-weight: 600; }
+.group-description { margin: 0; font-size: .875rem; }
+.group-search { display: block; margin-block-end: var(--space-3); }
+.group-search input { width: 100%; }
+.group-toolbar { display: grid; gap: var(--space-4); }
+.group-toolbar > .field-row + .field-row { padding-block-start: var(--space-4); border-block-start: 1px solid var(--border-soft); }
+.group-crawl { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 0; background: var(--surface-alt); }
+.pager { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); font-variant-numeric: tabular-nums; }
+@container canvas (width < 44rem) {
+  .group-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ---- Rules ---- */
+.rule-card { display: grid; gap: var(--space-2); }
+.rule-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
+.rule-head > .grow { flex: 1 1 14rem; }
+.rule-card :is(h4, p) { margin: 0; }
+.rule-card details > :not(summary) { margin-block-start: var(--space-2); }
+.rule-card code { font-size: .8rem; overflow-wrap: anywhere; }
+.rule-card ul { margin: 0; padding-inline-start: 1.25rem; }
+.rule-author form, .rule-author fieldset { display: grid; gap: var(--space-3); padding: 0; border: 0; }
+.rule-author label { margin: 0; font-size: .9rem; font-weight: 600; }
+.rule-author h3 { margin-block: var(--space-4) var(--space-1); }
+
+/* ---- Queue ---- */
+.queue-filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); margin-block-end: var(--space-3); }
+
+/* ---- Shortcut reference: the same key column in every table. ---- */
+.shortcut-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: var(--space-2) var(--space-8); }
+.shortcut-groups h3 { margin-block: var(--space-4) var(--space-1); }
+.shortcut-groups .data-table { table-layout: fixed; }
+.shortcut-groups th { width: 9.5rem; padding-inline-start: 0; }
+.shortcut-groups tr:last-child > * { border-block-end: 0; }
+
+/* ---- Dialogs: title and close on one line, actions at the end. ---- */
+.dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-block-end: var(--space-3); }
+.dialog-heading h2 { margin: 0; font-size: 1.25rem; }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); margin-block-start: var(--space-4); }
+.command-palette input:is([type="checkbox"], [type="radio"]) { width: 20px; min-height: 20px; }
+
+/* ---- Home: every card's link sits on the same line. ---- */
+.home-card { grid-template-rows: auto auto 1fr auto; }
+
+/* ---- Browse: the closed category picker is a button, not an empty panel. ---- */
+.category-panel:not(:has(> [aria-expanded="true"])) { padding: 0; border: 0; background: none; box-shadow: none; }
+.category-panel:not(:has(> [aria-expanded="true"]))::before { content: none; }
+@container canvas (width < 1240px) { .filter-row .toolbar-end > .toolbar-label { display: none; } }
+
+/* ---- Small additions ---- */
+.switch-dependents { padding-block: 0; }
+.switch-dependents > .member-list { margin-inline-start: var(--space-8); }
+.switch-dependents[data-off] > .member-list { opacity: .72; }
+.member-list > .switch-dependents:last-child { padding-block-end: 0; }
+.panel-footer { margin-block-start: var(--space-3); }
+.panel > .panel-footer.check-row { padding-block-start: var(--space-3); border-block-start: 1px solid var(--border-soft); }
+.shortcuts-dialog { width: min(60rem, calc(100% - 2rem)); }
+.token-row button { min-height: 30px; padding: 0 var(--space-2); font-family: var(--font-mono); font-size: .8rem; font-weight: 500; }

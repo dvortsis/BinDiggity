@@ -2,6 +2,7 @@ import { useId, useState } from "react";
 import type { ApiClient } from "../api";
 import type { FileRowDto, MemberExpr, PolicyExceptionDto, PolicyRuleDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
+import { RefreshIcon } from "./Icons";
 import { fileName, useOperation } from "./FileDetails";
 import { isMemberExpr, normalizePredicateText } from "./queryValidation";
 import { formatUtc } from "./StorageBackupPanel";
@@ -107,7 +108,7 @@ function RuleAuthor({ client, initialFile, changed }: { client: ApiClient; initi
       <label>{target === "sender" ? "Sender substring" : target === "group" ? "Exact group name" :
         target === "extension" ? "Extension" : target === "subject" ? "Subject substring" : "Target ID"}
         <input {...criteriaProps} value={input} inputMode={target === "real_set" || target === "logical_file" ? "numeric" : "text"} onChange={e => setInput(e.target.value)} /></label>}
-    <label><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Enabled when created</label></fieldset>
+    <label className="check-row"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Enabled when created</label></fieldset>
     <h3>Rule Preview</h3><p id={validationId} aria-live="polite">{draft ? humanizeKey(axis) + " " + draft.summary + ". This rule will be " +
       (enabled ? "enabled" : "disabled") + " when created." : validation}</p>
     {payload && <details><summary>Advanced · Compiled JSON</summary><pre>{JSON.stringify(payload, null, 2)}</pre>
@@ -135,27 +136,27 @@ function RuleCard({ client, rule, entries, changed }: {
     try { const expression: unknown = JSON.parse(summary); if (isMemberExpr(expression)) summary = describe(expression); }
     catch { /* Preserve the recorded predicate text. */ }
   }
-  return <li className="rule-card"><div className="row-inline"><strong>Rule {numericId(rule.rule_id)}</strong>
-    <span className="badge">{rule.axis === "auto_delete" ? rule.axis : humanizeKey(rule.axis)}</span><span>Revision {rule.rule_revision}</span>
-    <span>{rule.enabled ? "Enabled" : "Disabled"}{!editable && " · Read-only"}</span></div>
-    <p>{humanizeKey(rule.target_kind)} {rule.target_id !== null && numericId(rule.target_id)} {summary}</p>
-    {rule.predicate_json && <details><summary>Recorded predicate JSON</summary><code>{rule.predicate_json}</code></details>}
-    {editable && <button aria-label={`${rule.enabled ? "Disable" : "Enable"} rule ${rule.rule_id}`} disabled={op.busy} onClick={() => op.run(async () => {
+  return <li className="rule-card"><div className="rule-head"><div className="grow row-inline"><strong>Rule {numericId(rule.rule_id)}</strong>
+    <span className="badge">{rule.axis === "auto_delete" ? rule.axis : humanizeKey(rule.axis)}</span>
+    <small className="muted">{rule.enabled ? "Enabled" : "Disabled"}{!editable && " · Read-only"} · Revision {rule.rule_revision}</small></div>
+    {editable && <div className="row-actions"><button aria-label={`${rule.enabled ? "Disable" : "Enable"} rule ${rule.rule_id}`} disabled={op.busy} onClick={() => op.run(async () => {
       await changed(await client.togglePolicy(rule.rule_id, !rule.enabled));
-    })}>{rule.enabled ? "Disable" : "Enable"}</button>}
-    {editable && <ConfirmButton ariaLabel={`Delete rule ${rule.rule_id}`} label="Delete Rule" target={String(rule.rule_id)} disabled={op.busy}
+    })}>{rule.enabled ? "Disable" : "Enable"}</button>
+    <ConfirmButton ariaLabel={`Delete rule ${rule.rule_id}`} label="Delete Rule" target={String(rule.rule_id)} disabled={op.busy}
       description={`Delete ${rule.axis} rule ${rule.rule_id}?`} onConfirm={async () => {
         await client.deletePolicy(rule.rule_id); await changed({ deleted: rule.rule_id });
-      }} />}
-    <h4>Exceptions</h4>{!Number.isSafeInteger(rule.rule_id) ? <p>Cannot identify exceptions at this precision.</p> :
-      entries.length ? <ul>{entries.map((e, index) => <li key={index}>{humanizeKey(e.target_kind)} {numericId(e.target_id)}</li>)}</ul> : <p>No exceptions.</p>}
-    {editable && <div className="row-inline"><label>Exception target<select value={kind} onChange={e => setKind(e.target.value)}>
+      }} /></div>}</div>
+    <p>{humanizeKey(rule.target_kind)} {rule.target_id !== null && numericId(rule.target_id)} {summary}</p>
+    {rule.predicate_json && <details><summary>Recorded predicate JSON</summary><code>{rule.predicate_json}</code></details>}
+    <details open={entries.length > 0 || undefined}><summary>Exceptions{entries.length > 0 && ` (${entries.length})`}</summary>{!Number.isSafeInteger(rule.rule_id) ? <p>Cannot identify exceptions at this precision.</p> :
+      entries.length ? <ul>{entries.map((e, index) => <li key={index}>{humanizeKey(e.target_kind)} {numericId(e.target_id)}</li>)}</ul> : <p className="muted">No exceptions.</p>}
+    {editable && <div className="field-row"><label>Exception target<select value={kind} onChange={e => setKind(e.target.value)}>
       {exceptions.map(k => <option key={k} value={k}>{humanizeKey(k)}</option>)}</select></label>
       <label>Exception target ID<input inputMode="numeric" aria-invalid={invalidId} aria-describedby={invalidId ? exceptionErrorId : undefined} value={id} onChange={e => setId(e.target.value)} /></label>
       {invalidId && <small id={exceptionErrorId}>Enter a decimal target ID between 1 and 9223372036854775807.</small>}
       <ConfirmButton ariaLabel={`Add exception to rule ${rule.rule_id}`} label="Add Exception" disabled={op.busy || !validTargetId(id)} target={JSON.stringify([rule.rule_id, kind, id])}
         description={`Except ${humanizeKey(kind)} ${id.trim()} from rule ${rule.rule_id}?`}
-        onConfirm={async () => { await changed(await client.addPolicyException(rule.rule_id, kind, id.trim())); setId(""); }} /></div>}
+        onConfirm={async () => { await changed(await client.addPolicyException(rule.rule_id, kind, id.trim())); setId(""); }} variant="default" /></div>}</details>
     {op.error && <p role="alert">{op.error}</p>}
   </li>;
 }
@@ -175,19 +176,19 @@ function Rules({ client, initialFile, onChanged }: { client: ApiClient; initialF
     onChanged(); await policies.refresh();
   }
   return <div className="section-columns"><RuleAuthor {...{ client, initialFile, changed }} />
-    <section className="panel"><h2>Policy rules</h2><ReadStatus {...policies} loading={!policies.data && !policies.error} retry={policies.refresh} />
-      {policies.data?.rules.length === 0 && <p>No policy rules.</p>}
+    <section className="panel panel-main"><h2>Policy rules</h2><ReadStatus {...policies} loading={!policies.data && !policies.error} retry={policies.refresh} />
+      {policies.data?.rules.length === 0 && <p className="empty-note">No policy rules.</p>}
       <ul className="member-list">{policies.data?.rules.map((rule, i) => <RuleCard key={Number.isSafeInteger(rule.rule_id) ? rule.rule_id : "unsafe-" + i}
         {...{ client, rule, changed }} entries={policies.data?.exceptions.filter(e => e.rule_id === rule.rule_id) ?? []} />)}</ul></section></div>;
 }
 function Evidence({ client }: { client: ApiClient }) {
   const events = useResource(() => inventoryResponse(client.listDecisionEvidence(), "events"));
-  return <section className="panel"><h2>Decision evidence</h2><button onClick={events.refresh}>Refresh Activity</button>
+  return <section className="panel"><div className="panel-heading"><h2>Decision evidence</h2><button onClick={events.refresh}><RefreshIcon size={16} />Refresh</button></div>
     <ReadStatus {...events} loading={!events.data && !events.error} retry={events.refresh} />
-    {!events.error && events.data?.events.length === 0 && <p>No recorded decisions.</p>}
-    <ol>{events.data?.events.slice().sort((a,b) => b.recorded_at_utc - a.recorded_at_utc || b.event_id - a.event_id).map(ev =>
-      <li key={ev.event_id}><strong>{ev.trigger}</strong> · {formatUtc(ev.recorded_at_utc)} · Policy version {ev.policy_version}
-        {ev.scope_id && " · Scope " + ev.scope_id}<p>{ev.reason}</p></li>)}</ol></section>;
+    {!events.error && events.data?.events.length === 0 && <p className="empty-note">No recorded decisions.</p>}
+    <ul className="member-list">{events.data?.events.slice().sort((a,b) => b.recorded_at_utc - a.recorded_at_utc || b.event_id - a.event_id).map(ev =>
+      <li key={ev.event_id}><strong>{ev.trigger}</strong> <small className="muted">{formatUtc(ev.recorded_at_utc)} · Policy version {ev.policy_version}
+        {ev.scope_id && " · Scope " + ev.scope_id}</small><p>{ev.reason}</p></li>)}</ul></section>;
 }
 export function RulesReviewView({ client, initialFile, onChanged, hidden, onUndoNotice }: {
   client: ApiClient; initialFile: FileRowDto | null; onChanged: () => void;
@@ -202,11 +203,11 @@ export function RulesReviewView({ client, initialFile, onChanged, hidden, onUndo
     {tab === "Rules" && <Rules {...{ client, initialFile, onChanged }} />}
     {tab === "Decision evidence" && <Evidence client={client} />}
     {tab === "Hidden files" && <section className="panel"><h2>Hidden files</h2><ReadStatus {...hidden} loading={!hidden.data && !hidden.error} retry={hidden.refresh} />
-      {hidden.data?.files.length === 0 && <p>No personally hidden files.</p>}
-      <ul className="member-list">{hidden.data?.files.map(f => <li className="inventory-row" key={f.file_id}><strong>{fileName(f)}</strong>
-        <button aria-label={`Unhide ${f.display_filename ?? f.normalized_subject ?? f.file_id}`} disabled={op.busy} onClick={() => op.run(async () => {
+      {hidden.data?.files.length === 0 && <p className="empty-note">No personally hidden files.</p>}
+      <ul className="member-list">{hidden.data?.files.map(f => <li className="inventory-row" key={f.file_id}><strong className="grow">{fileName(f)}</strong>
+        <div className="row-actions"><button aria-label={`Unhide ${f.display_filename ?? f.normalized_subject ?? f.file_id}`} disabled={op.busy} onClick={() => op.run(async () => {
           await client.unhideFile(f.file_id); onChanged();
           onUndoNotice({ message: "Unhidden " + fileName(f), onUndo: async () => { await client.hideFile(f.file_id); onChanged(); } });
-        })}>Unhide</button></li>)}</ul>{op.error && <p role="alert">{op.error}</p>}</section>}
+        })}>Unhide</button></div></li>)}</ul>{op.error && <p role="alert">{op.error}</p>}</section>}
   </SectionTabs>;
 }

@@ -4,6 +4,7 @@ import type { AllowancePayload, BandwidthPolicyDto, ConnectionReportDto, Provide
 import { ConfirmButton } from "./ConfirmButton";
 import { ConnectionReport, useStoppableTest } from "./ConnectionTest";
 import { useOperation } from "./FileDetails";
+import { RefreshIcon } from "./Icons";
 import { formatBytes, formatUtc } from "./StorageBackupPanel";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
@@ -43,10 +44,10 @@ function AllowanceForm({ usage, save }: { usage: ProviderUsageDto; save: (allowa
     });
   }}><fieldset className="provider-fields" disabled={op.busy}>
     <label>Data allowance (GB)<input type="number" min="0.001" step="any" value={allowance} placeholder="No limit" onChange={e => setAllowance(e.target.value)} /></label>
-    <label>Resets on ({zone})<input type="datetime-local" value={resetAt} onChange={e => setResetAt(e.target.value)} /></label>
-    <small className="muted">Usage restarts at zero once, on this date. Enter the next date yourself afterwards. Billing periods are never guessed.</small>
-    <label>Remaining according to the provider (GB)<input type="number" min="0" step="any" value={remaining} placeholder="Not entered" onChange={e => setRemaining(e.target.value)} /></label>
-    <small className="muted">For your reference. It is shown next to the measured usage and never replaces it.</small>
+    <div className="field"><label>Resets on ({zone})<input type="datetime-local" value={resetAt} onChange={e => setResetAt(e.target.value)} /></label>
+    <small className="muted">Usage restarts at zero once, on this date. Enter the next date yourself afterwards. Billing periods are never guessed.</small></div>
+    <div className="field"><label>Remaining according to the provider (GB)<input type="number" min="0" step="any" value={remaining} placeholder="Not entered" onChange={e => setRemaining(e.target.value)} /></label>
+    <small className="muted">For your reference. It is shown next to the measured usage and never replaces it.</small></div>
     <label className="check-row"><input type="checkbox" checked={optional} onChange={e => setOptional(e.target.checked)} />
       Allow previews and prefetch on this account</label>
     <button type="submit">Save Allowance</button>
@@ -137,9 +138,9 @@ function BandwidthForm({ policy, save }: { policy: BandwidthPolicyDto; save: (po
     void op.run(() => save({ bytes_per_sec: optionalNumber(cap, MB), until_utc: fromLocalInput(until),
       then_bytes_per_sec: until ? optionalNumber(then, MB) : null }));
   }}><fieldset className="provider-fields" disabled={op.busy}>
-    <label>Bandwidth cap (MB per second)<input type="number" min="0.001" step="any" placeholder="No cap" value={cap} aria-describedby={noteId}
+    <div className="field"><label>Bandwidth cap (MB per second)<input type="number" min="0.001" step="any" placeholder="No cap" value={cap} aria-describedby={noteId}
       onChange={e => setCap(e.target.value)} /></label>
-    <small id={noteId} className="muted">Shared by every account and all work. Changes apply at once.</small>
+    <small id={noteId} className="muted">Shared by every account and all work. Changes apply at once.</small></div>
     <label>Until (optional)<input type="datetime-local" value={until} onChange={e => setUntil(e.target.value)} /></label>
     {until && <label>Then (MB per second)<input type="number" min="0.001" step="any" placeholder="No cap" value={then} onChange={e => setThen(e.target.value)} /></label>}
     <button type="submit">Apply Bandwidth Cap</button></fieldset>
@@ -159,7 +160,7 @@ export function AccountsPanel({ client, revision }: { client: ApiClient; revisio
   }, [revision, refresh, supported]);
   if (!supported) return null;
   return <><section className="panel"><div className="panel-heading"><h2>Data Usage</h2>
-    <button type="button" disabled={usage.pending} onClick={usage.refresh}>Refresh Usage</button></div>
+    <button type="button" disabled={usage.pending} onClick={usage.refresh}><RefreshIcon size={16} />Refresh Usage</button></div>
     <p className="muted">Counts the bytes this app received, including retries. Use by other apps, and how your provider bills, can differ.</p>
     <ReadStatus {...usage} loading={!usage.data && !usage.error} retry={usage.refresh} />
     {usage.data?.providers?.length === 0 && <p>Add a provider to measure its usage.</p>}

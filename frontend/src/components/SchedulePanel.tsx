@@ -150,7 +150,7 @@ export function SchedulePanel({ client, providers, onSwitchesChanged }: {
             {control(name, { scope: "provider", id: endpoint_id }, pausedProviders[endpoint_id])}</li>;
         })}
       </ul>
-      <label className="check-row"><input type="checkbox" checked={!fixed_connections} disabled={op.busy}
+      <label className="check-row panel-footer"><input type="checkbox" checked={!fixed_connections} disabled={op.busy}
         onChange={e => void run(() => client.updateWorkSchedule({ quiet_hours, fixed_connections: !e.target.checked }))}/> Adjust the number of connections to what helps, within your limit</label>
     </section>
     <section className="panel"><h2>Quiet Hours</h2>
