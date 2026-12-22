@@ -1,8 +1,10 @@
 //! Provider usage, the bandwidth cap and explicit provider tests (CFW-002, CFW-003, CFW-017).
 
-use crate::api::{ApiError, ApiResult, AppState, decimal_id, invalid, json_ok};
+use crate::api::{
+    ApiError, ApiResult, AppState, ProviderDraft, decimal_id, draft_pool, invalid, json_ok,
+};
 use crate::automation::{apply_bandwidth, network_stopped, now, require_network};
-use axum::extract::{Path, State};
+use axum::extract::{Path, State, rejection::JsonRejection};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use bindiggity_contracts::{FileId, GroupId, ProviderEndpointId};
@@ -17,6 +19,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/provider-usage", get(usage))
         .route("/api/v1/provider-usage/{id}", put(set_allowance))
         .route("/api/v1/provider-usage/{id}/reset", post(reset_usage))
+        .route("/api/v1/providers/test", post(test_draft))
         .route("/api/v1/providers/{id}/test", post(test_connection))
         .route(
             "/api/v1/providers/{id}/test-throughput",
@@ -125,6 +128,26 @@ async fn test_connection(
     };
     let group = samples.group.map(|(name, ..)| name);
     Ok(json_ok(json!({"report":report,"group_name":group})))
+}
+
+/// Tries the provider form before it is saved. Nothing is stored, and no newsgroup is opened.
+async fn test_draft(
+    State(s): State<Arc<AppState>>,
+    body: Result<Json<ProviderDraft>, JsonRejection>,
+) -> ApiResult {
+    // JSON extraction errors can quote input values, including credentials.
+    let Ok(Json(draft)) = body else {
+        return Err(invalid("invalid provider payload").into());
+    };
+    require_network(&s)?;
+    let (pool, credentials) = draft_pool(&s, &draft)?;
+    let report = tokio::select! {
+        report = pool.test_connection(ConnectionProbe::default()) => report,
+        () = network_stopped(&s) => {
+            return Err(ApiError::Unavailable("the test stopped because network work was turned off"));
+        }
+    };
+    Ok(json_ok(json!({"report":report,"credentials":credentials})))
 }
 
 #[derive(Deserialize)]

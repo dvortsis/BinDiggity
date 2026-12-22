@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { AllowancePayload, BandwidthPolicyDto, ConnectionReportDto, ProviderUsageDto, ThroughputReportDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
+import { ConnectionReport, useStoppableTest } from "./ConnectionTest";
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatUtc } from "./StorageBackupPanel";
 import { ReadStatus, useResource } from "./WorkspacePanels";
@@ -52,8 +53,6 @@ function AllowanceForm({ usage, save }: { usage: ProviderUsageDto; save: (allowa
   </fieldset>{op.error && <p role="alert">{op.error}</p>}</form>;
 }
 
-const STAGES: Record<string, string> = { local_limits: "Free connection", dns: "Find the server", connect: "Connect", tls: "Secure the connection", sign_in: "Sign in",
-  group: "Open a group", overview: "Read a header listing", body: "Read an article" };
 const ENDED: Record<string, string> = { bytes: "the data limit", seconds: "the time limit", files: "the end of the known articles", error: "an error" };
 
 function ProviderTests({ client, usage }: { client: ApiClient; usage: ProviderUsageDto }) {
@@ -62,48 +61,28 @@ function ProviderTests({ client, usage }: { client: ApiClient; usage: ProviderUs
   const [megabytes, setMegabytes] = useState("50");
   const [seconds, setSeconds] = useState("15");
   const [connections, setConnections] = useState("2");
-  const [running, setRunning] = useState<AbortController | null>(null);
-  const active = useRef<AbortController | null>(null);
-  const op = useOperation();
-  // Leaving the page stops a running test.
-  useEffect(() => () => active.current?.abort(), []);
+  const test = useStoppableTest();
   const id = usage.endpoint_id;
-  function start(test: (signal: AbortSignal) => Promise<void>) {
-    return op.run(async () => {
-      const controller = new AbortController();
-      active.current = controller;
-      setRunning(controller);
-      try { await test(controller.signal); }
-      catch (err) { if (!controller.signal.aborted) throw err; }
-      finally { active.current = null; setRunning(null); }
-    });
-  }
   const limits = { max_bytes: Math.round(Number(megabytes) * MB), max_seconds: Number(seconds), connections: Number(connections) };
   const valid = limits.max_bytes >= MB && limits.max_seconds >= 1 && Number.isInteger(limits.max_seconds) &&
     limits.connections >= 1 && Number.isInteger(limits.connections);
   const fill = usage.role === "fill";
   return <div className="provider-fields">
-    <div className="row-inline"><button type="button" disabled={op.busy} onClick={() => start(async signal => {
+    <div className="row-inline"><button type="button" disabled={test.busy} onClick={() => test.start(async signal => {
       setConnection(null); setConnection(await client.testProvider(id, signal));
     })}>Test Connection</button>
-      {running && <><span role="status">Testing {usage.name}.</span><button type="button" onClick={() => running.abort()}>Stop Test</button></>}</div>
-    {connection && <div><p role="status">{connection.report.ok ? "The connection works." : "The connection test failed."}
-      {connection.group_name && ` Group used: ${connection.group_name}.`}</p>
-      <div className="table-scroll"><table className="data-table" aria-label={"Connection test for " + usage.name}><thead><tr>
-        {["Stage", "Result", "Time", "Detail"].map(h => <th key={h} scope="col">{h}</th>)}</tr></thead>
-        <tbody>{connection.report.stages.map(s => <tr key={s.stage}><th scope="row">{STAGES[s.stage] ?? s.stage}</th>
-          <td><span className={"badge tone-" + ({ passed: "success", failed: "warning", skipped: "neutral" }[s.status])}>{s.status}</span></td>
-          <td>{s.status === "skipped" ? "-" : s.elapsed_ms.toLocaleString() + " ms"}</td><td>{s.detail}</td></tr>)}</tbody></table></div>
-      {connection.report.capabilities.length > 0 && <details><summary>Server capabilities</summary><p>{connection.report.capabilities.join(", ")}</p></details>}</div>}
+      {test.running && <><span role="status">Testing {usage.name}.</span><button type="button" onClick={test.stop}>Stop Test</button></>}</div>
+    {connection && <ConnectionReport report={connection.report} name={usage.name}
+      summary={connection.group_name ? `Group used: ${connection.group_name}.` : ""} />}
     <details><summary>Speed test</summary><div className="provider-fields">
       <p>Downloads known articles from {usage.name} and discards them. It uses up to the amount below of your account data. It never runs by itself.</p>
       <label>Data limit (MB)<input type="number" min="1" step="1" value={megabytes} onChange={e => setMegabytes(e.target.value)} /></label>
       <label>Time limit (seconds)<input type="number" min="1" step="1" value={seconds} onChange={e => setSeconds(e.target.value)} /></label>
       <label>Connections<input type="number" min="1" step="1" value={connections} onChange={e => setConnections(e.target.value)} /></label>
-      <ConfirmButton label="Test Speed" confirmLabel="Start Speed Test" variant="default" disabled={op.busy || !valid} target={JSON.stringify([id, limits])}
+      <ConfirmButton label="Test Speed" confirmLabel="Start Speed Test" variant="default" disabled={test.busy || !valid} target={JSON.stringify([id, limits])}
         description={`Download up to ${formatBytes(limits.max_bytes)} from ${usage.name}?` +
           (fill ? " This is a fill account, which often has a paid allowance." : "")}
-        onConfirm={() => start(async signal => {
+        onConfirm={() => test.start(async signal => {
           setSpeed(null);
           setSpeed((await client.testProviderThroughput(id, { ...limits, confirmed: true, allow_fill: fill }, signal)).report);
         })} />
@@ -113,7 +92,7 @@ function ProviderTests({ client, usage }: { client: ApiClient; usage: ProviderUs
           {speed.bandwidth_cap !== null && ` Your bandwidth cap of ${formatBytes(speed.bandwidth_cap)}/s applied.`}</p>
         {speed.error && <p>{speed.error}</p>}</div>}
     </div></details>
-    {op.error && <p role="alert">{op.error}</p>}
+    {test.error && <p role="alert">{test.error}</p>}
   </div>;
 }
 

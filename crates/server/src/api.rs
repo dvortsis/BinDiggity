@@ -27,8 +27,9 @@ use bindiggity_engine::nntp::Pool;
 use bindiggity_engine::policies::{PolicySyncCursor, PolicySyncDelta};
 use bindiggity_engine::query::QueryInputs;
 use bindiggity_engine::storage::{
-    FilesystemIntentManager, PrivateRootManager, ProviderPoolBuildResult, build_provider_pools,
-    remove_endpoint_credentials, set_endpoint_credentials,
+    DraftCredentials, DraftEndpoint, FilesystemIntentManager, PrivateRootManager,
+    ProviderPoolBuildResult, build_draft_pool, build_provider_pools, remove_endpoint_credentials,
+    set_endpoint_credentials,
 };
 use bindiggity_engine::{archives, nzb, policies::PolicyEngine, storage::lifecycle};
 use serde::{Deserialize, Serialize};
@@ -1250,6 +1251,91 @@ fn existing_provider(
         .ok_or(ApiError::Missing("provider endpoint not found"))
 }
 
+/// The user name and password in a provider form. Both or neither must be given.
+fn entered_credentials<'a>(
+    username: Option<&'a str>,
+    password: Option<&'a str>,
+    clear: bool,
+) -> Result<Option<(&'a str, &'a str)>, ApiError> {
+    match (username, password) {
+        (None, None) => Ok(None),
+        _ if clear => Ok(None),
+        (Some(user), Some(pass))
+            if !user.is_empty()
+                && !pass.is_empty()
+                && !user.contains(['\r', '\n', '\0'])
+                && !pass.contains(['\r', '\n', '\0']) =>
+        {
+            Ok(Some((user, pass)))
+        }
+        _ => Err(
+            invalid("both username and password are required to update provider credentials")
+                .into(),
+        ),
+    }
+}
+
+/// The connection part of the provider form, before it is saved.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProviderDraft {
+    /// The provider being edited. Absent while adding one.
+    endpoint_id: Option<ProviderEndpointId>,
+    host: String,
+    port: u16,
+    tls_mode: String,
+    username: Option<String>,
+    password: Option<String>,
+    #[serde(default)]
+    clear_credentials: bool,
+}
+
+/// The connection to test for unsaved settings, and which credentials it signs in with.
+pub(crate) fn draft_pool(
+    state: &AppState,
+    draft: &ProviderDraft,
+) -> Result<(Arc<Pool>, DraftCredentials), ApiError> {
+    let entered = entered_credentials(
+        draft.username.as_deref(),
+        draft.password.as_deref(),
+        draft.clear_credentials,
+    )?;
+    if rustls_pki_types::ServerName::try_from(draft.host.trim()).is_err() {
+        return Err(invalid("invalid TLS server name").into());
+    }
+    let root = root(state)?;
+    let runtime = state.providers.read().map_err(|_| provider_lock_error())?;
+    let saved = draft
+        .endpoint_id
+        .map(|id| existing_provider(state, id))
+        .transpose()?;
+    let (pool, source) = build_draft_pool(
+        &root,
+        runtime.ca_cert_file.as_deref(),
+        runtime.credentials_file.as_deref(),
+        &DraftEndpoint {
+            saved: saved.as_ref(),
+            host: &draft.host,
+            port: draft.port,
+            tls_mode: &draft.tls_mode,
+            entered,
+            use_stored: !draft.clear_credentials,
+        },
+    )?;
+    if let Some(saved) = &saved {
+        // Unchanged settings use the provider's own connections, which may all be busy. The
+        // provider would refuse one more.
+        if source == DraftCredentials::Stored
+            && let Some(own) = state.media_coordinator.pool_for_endpoint(saved.endpoint_id)
+        {
+            return Ok((own, source));
+        }
+        // Everything else on a known account still counts toward its allowance.
+        pool.attach_governor(state.media_coordinator.governor().clone());
+    }
+    Ok((Arc::new(pool), source))
+}
+
 fn save_provider(
     state: &AppState,
     id: Option<ProviderEndpointId>,
@@ -1267,24 +1353,11 @@ fn save_provider(
         }
     };
     let clear = payload.clear_credentials.unwrap_or(false);
-    let credentials = match (payload.username.as_deref(), payload.password.as_deref()) {
-        (None, None) => None,
-        _ if clear => None,
-        (Some(user), Some(pass))
-            if !user.is_empty()
-                && !pass.is_empty()
-                && !user.contains(['\r', '\n', '\0'])
-                && !pass.contains(['\r', '\n', '\0']) =>
-        {
-            Some((user, pass))
-        }
-        _ => {
-            return Err(invalid(
-                "both username and password are required to update provider credentials",
-            )
-            .into());
-        }
-    };
+    let credentials = entered_credentials(
+        payload.username.as_deref(),
+        payload.password.as_deref(),
+        clear,
+    )?;
     let input = ProviderEndpointInput {
         name: payload.name,
         host: payload.host,

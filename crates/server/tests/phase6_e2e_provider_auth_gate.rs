@@ -342,6 +342,85 @@ async fn partial_update_preserves_login_and_host_change_clears_it() {
 }
 
 #[tokio::test]
+async fn unsaved_settings_can_be_tested_without_storing_or_redirecting_a_login() {
+    let tmp = TempDir::new("draft_test");
+    let (original, other, ca) = tls_peers(&tmp.0).await;
+    let (state, client, server) = provider_api(&tmp, Some(ca), None).await;
+    let test = format!("{PROVIDERS}/test");
+    let target = |port: u16| json!({"host":"localhost","port":port,"tls_mode":"implicit_tls"});
+    let login = |mut draft: Value, password: &str| {
+        draft["username"] = json!(USER);
+        draft["password"] = json!(password);
+        draft
+    };
+    let sign_in = |result: &Value| {
+        let stages = result["report"]["stages"].as_array().unwrap();
+        let stage = stages.iter().find(|s| s["stage"] == "sign_in").unwrap();
+        stage["status"].clone()
+    };
+
+    // Adding: the typed login is tried, and neither the provider nor the login is kept.
+    let draft = login(target(original.addr.port()), PASSWORD);
+    let response = client.post(&test, draft).await;
+    assert_redacted(&response);
+    let result = success_json(&response);
+    assert_eq!(result["report"]["ok"], true, "{result}");
+    assert_eq!(result["credentials"], "entered");
+    let refused = login(target(original.addr.port()), "wrong");
+    let result = success_json(&client.post(&test, refused).await);
+    assert_eq!(result["report"]["ok"], false);
+    assert_eq!(sign_in(&result), "failed");
+    let anonymous = success_json(&client.post(&test, target(original.addr.port())).await);
+    assert_eq!(anonymous["credentials"], "none");
+    assert_eq!(
+        success_json(&client.get(PROVIDERS).await)["providers"],
+        json!([])
+    );
+    assert!(state.media_coordinator.pools().is_empty());
+
+    // Bad input is refused without quoting it.
+    for bad in [
+        json!({"host":"localhost","port":563,"tls_mode":"none"}),
+        json!({"host":"not a host","port":563,"tls_mode":"implicit_tls"}),
+        json!({"host":"localhost","port":563,"tls_mode":"implicit_tls","username":USER}),
+        json!({"host":"localhost","port":PASSWORD,"tls_mode":"implicit_tls"}),
+    ] {
+        let response = client.post(&test, bad).await;
+        assert_eq!(response.status, 400);
+        assert_redacted(&response);
+    }
+
+    // Editing: the stored login is used for the saved target only.
+    let saved = provider_config("saved", "localhost", original.addr.port());
+    let created = success_json(&client.post(PROVIDERS, login(saved, PASSWORD)).await);
+    let id = created["provider"]["endpoint_id"].clone();
+    let editing = |port: u16| {
+        let mut draft = target(port);
+        draft["endpoint_id"] = id.clone();
+        draft
+    };
+    let result = success_json(&client.post(&test, editing(original.addr.port())).await);
+    assert_eq!(result["credentials"], "stored");
+    assert_eq!(result["report"]["ok"], true, "{result}");
+    // This peer drops the session on any AUTHINFO, so success proves that none was sent.
+    let result = success_json(&client.post(&test, editing(other.addr.port())).await);
+    assert_eq!(result["credentials"], "none");
+    assert_eq!(result["report"]["ok"], true, "{result}");
+    let mut cleared = editing(original.addr.port());
+    cleared["clear_credentials"] = json!(true);
+    let result = success_json(&client.post(&test, cleared).await);
+    assert_eq!(result["credentials"], "none");
+    assert_pool_auth(&state, true).await;
+
+    let offline = "/api/v1/automation/switches/offline_mode";
+    success_json(&client.post(offline, json!({"enabled":true})).await);
+    let response = client.post(&test, target(original.addr.port())).await;
+    assert_eq!(response.status, 503);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn deleting_unused_provider_and_reusing_id_drops_private_login() {
     let tmp = TempDir::new("private_id_reuse");
     let (_, client, server) = provider_api(&tmp, None, None).await;

@@ -5,6 +5,8 @@ import type {
   ActionKind,
   AuthStatusDto,
   ProviderUpsertPayload,
+  ProviderDraftPayload,
+  DraftTestResponse,
   GroupCreatePayload,
   ArchiveEntryDto,
   AutomationSwitchDto,
@@ -735,7 +737,11 @@ export class ApiClient {
     return this.request("POST", `/api/v1/provider-usage/${encodeURIComponent(id)}/reset`, {});
   }
 
-  /** Aborting the request stops the test. */
+  /** Tries a provider form without saving it. Aborting any test request stops the test. */
+  testProviderDraft(draft: ProviderDraftPayload, signal?: AbortSignal): Promise<DraftTestResponse> {
+    return this.request("POST", "/api/v1/providers/test", draft, signal);
+  }
+
   testProvider(id: DecimalId, signal?: AbortSignal): Promise<{ report: ConnectionReportDto; group_name: string | null }> {
     return this.request("POST", `/api/v1/providers/${encodeURIComponent(id)}/test`, {}, signal);
   }

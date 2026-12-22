@@ -392,6 +392,13 @@ export interface ProviderUpsertPayload {
   clear_credentials?: boolean;
 }
 
+/** Unsaved connection settings to try. */
+export interface ProviderDraftPayload extends Pick<ProviderUpsertPayload,
+  "host" | "port" | "tls_mode" | "username" | "password" | "clear_credentials"> {
+  /** The provider being edited. Its stored credentials are used only for the target they were saved for. */
+  endpoint_id?: DecimalId;
+}
+
 export interface GroupCreatePayload {
   endpoint_id: DecimalId;
   group_name: string;
@@ -759,6 +766,11 @@ export interface ConnectionReportDto {
     detail: string;
     failure_class: string | null;
   }[];
+}
+
+export interface DraftTestResponse {
+  report: ConnectionReportDto;
+  credentials: "entered" | "stored" | "none";
 }
 
 export interface ThroughputTestPayload {
