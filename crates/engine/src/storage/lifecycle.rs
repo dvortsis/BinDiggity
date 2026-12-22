@@ -1293,8 +1293,8 @@ pub fn restore_tier_a_bundle(
                 | "monotonic_group_id_floor"
                 | "monotonic_epoch_id_floor"
                 | "legacy_file_job_retry_floor"
-                | crate::catalog::RETENTION_KEY
                 | super::backup_upkeep::STATUS_KEY
+                | crate::catalog::RETENTION_KEY
         ) {
             continue;
         }
