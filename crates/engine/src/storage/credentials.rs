@@ -301,6 +301,7 @@ pub fn build_provider_pools(
     let loaded = load_credentials(root, extra_secret_file)?;
     let roots = default_root_cert_store(extra_ca_pem)
         .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+    let (_, limits) = crate::jobs::coordinator::Coordinator(catalog).get_profile()?;
     let mut pools = Vec::new();
     let mut endpoints_with_credentials = HashSet::new();
     for row in endpoints {
@@ -327,10 +328,10 @@ pub fn build_provider_pools(
             roots: roots.clone(),
             compress: true,
         };
-        pools.push(Arc::new(
-            Pool::new_with_tls_mode(endpoint, limit, row.tls_mode == "starttls")
-                .map_err(|e| ContractError::InvalidQuery(e.to_string()))?,
-        ));
+        let pool = Pool::new_with_tls_mode(endpoint, limit, row.tls_mode == "starttls")
+            .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+        pool.set_connection_limit(limits.max_connections_per_provider as usize);
+        pools.push(Arc::new(pool));
     }
     Ok(ProviderPoolBuildResult {
         pools,

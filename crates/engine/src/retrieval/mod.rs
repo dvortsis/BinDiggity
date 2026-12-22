@@ -54,6 +54,11 @@ async fn fetch_segment(
                     last_err = Some(nntp_fail(e));
                     break;
                 }
+                // Another provider that the user configured may still have allowance.
+                Err(e @ NntpError::AllowanceExhausted) => {
+                    last_err = Some(nntp_fail(e));
+                    break;
+                }
                 Err(e) => return Err(nntp_fail(e)),
             };
             // The session returns to the pool when `client` drops, unless a
@@ -67,7 +72,10 @@ async fn fetch_segment(
                     }
                     break;
                 }
-                Err(e) if e.failure_class() == FailureClass::SourceAbsent => {
+                Err(e)
+                    if e.failure_class() == FailureClass::SourceAbsent
+                        || matches!(e, NntpError::AllowanceExhausted) =>
+                {
                     last_err = Some(nntp_fail(e));
                     break;
                 }

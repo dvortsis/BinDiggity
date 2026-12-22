@@ -1,11 +1,15 @@
 //! TLS-only NNTP reader. Each lease owns its session through the final CRLF.
 
+pub mod diagnostics;
+mod governor;
 #[cfg(test)]
 mod tests;
 mod wire;
 use bindiggity_contracts::{
     EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
 };
+use governor::{BODY_ESTIMATE, OVERVIEW_ROW_ESTIMATE, Reservation, Slot, Slots, Tap};
+pub use governor::{MIN_BANDWIDTH, Meter, NetworkGovernor};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde::{Deserialize, Serialize};
@@ -13,11 +17,11 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use wire::{IO_TIMEOUT, Wire};
@@ -49,6 +53,8 @@ pub enum Error {
     Status(u16),
     #[error("article number scope or identity conflict")]
     EpochConflict,
+    #[error("provider usage allowance reached")]
+    AllowanceExhausted,
 }
 
 impl From<std::io::Error> for Error {
@@ -66,9 +72,10 @@ impl Error {
     pub fn failure_class(&self) -> FailureClass {
         match self {
             Self::Status(423 | 430 | 411) => FailureClass::SourceAbsent,
-            Self::Status(480..=483 | 502) | Self::Configuration | Self::Tls => {
-                FailureClass::UserOrConfigAction
-            }
+            Self::Status(480..=483 | 502)
+            | Self::Configuration
+            | Self::Tls
+            | Self::AllowanceExhausted => FailureClass::UserOrConfigAction,
             Self::Status(500 | 501 | 503) => FailureClass::UnsupportedOrAmbiguous,
             Self::Protocol | Self::EpochConflict => FailureClass::IntegrityOrSecurity,
             Self::Limit => FailureClass::ResourcePressure,
@@ -114,8 +121,34 @@ struct PoolInner {
     starttls: bool,
     connector: TlsConnector,
     name: ServerName<'static>,
-    permits: Arc<Semaphore>,
+    slots: Arc<Slots>,
+    /// The provider's configured maximum. Other limits may only lower it.
+    connection_cap: usize,
+    tap: Mutex<Tap>,
     idle: Mutex<Vec<(Instant, Session)>>,
+    counters: Counters,
+}
+
+#[derive(Default)]
+struct Counters {
+    connect_limit_errors: AtomicU64,
+    transient_errors: AtomicU64,
+    completed_commands: AtomicU64,
+}
+
+/// A pool's current occupancy and its running totals since it was built.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PoolLoad {
+    pub active: usize,
+    pub waiting: usize,
+    pub active_limit: usize,
+    pub hard_cap: usize,
+    /// Sign-in attempts that the provider refused because of its own connection limit.
+    pub connect_limit_errors: u64,
+    pub transient_errors: u64,
+    pub completed_commands: u64,
+    /// Bytes this provider account transferred while the application has been running.
+    pub bytes_received: u64,
 }
 
 #[derive(Clone)]
@@ -135,7 +168,7 @@ impl Pool {
         max_connections: NonZeroUsize,
         starttls: bool,
     ) -> Result<Self> {
-        if max_connections.get() > Semaphore::MAX_PERMITS || endpoint.id.get() <= 0 {
+        if endpoint.id.get() <= 0 {
             return Err(Error::Configuration);
         }
         let name =
@@ -147,24 +180,98 @@ impl Pool {
         .map_err(|_| Error::Configuration)?
         .with_root_certificates(endpoint.roots.clone())
         .with_no_client_auth();
+        let governor = Arc::new(NetworkGovernor::default());
+        let tap = Tap {
+            meter: governor.meter(endpoint.id),
+            governor,
+        };
         Ok(Self(Arc::new(PoolInner {
             endpoint,
             starttls,
             connector: TlsConnector::from(Arc::new(config)),
             name,
-            permits: Arc::new(Semaphore::new(max_connections.get())),
+            slots: Arc::new(Slots::new(max_connections.get())),
+            connection_cap: max_connections.get(),
+            tap: Mutex::new(tap),
+            counters: Counters::default(),
             idle: Mutex::default(),
         })))
     }
 
+    /// Reports usage to, and takes limits from, a governor shared with other pools.
+    pub fn attach_governor(&self, governor: Arc<NetworkGovernor>) {
+        *self.0.tap.lock().expect("pool tap lock") = Tap {
+            meter: governor.meter(self.endpoint_id()),
+            governor,
+        };
+    }
+
+    fn tap(&self) -> Tap {
+        self.0.tap.lock().expect("pool tap lock").clone()
+    }
+
+    /// This provider's usage counter.
+    pub fn meter(&self) -> Arc<Meter> {
+        self.tap().meter
+    }
+
+    pub fn connection_cap(&self) -> usize {
+        self.0.connection_cap
+    }
+
+    pub fn connection_limit(&self) -> usize {
+        self.0.slots.load().2
+    }
+
+    /// Lowers concurrency below the user's limit, for automatic tuning. Open connections finish
+    /// normally.
+    pub fn set_active_limit(&self, limit: usize) {
+        self.0.slots.set_soft(limit.max(1));
+    }
+
+    pub fn load(&self) -> PoolLoad {
+        let (active, waiting, active_limit, hard_cap) = self.0.slots.load();
+        let counters = &self.0.counters;
+        PoolLoad {
+            active,
+            waiting,
+            active_limit,
+            hard_cap,
+            connect_limit_errors: counters.connect_limit_errors.load(Ordering::Relaxed),
+            transient_errors: counters.transient_errors.load(Ordering::Relaxed),
+            completed_commands: counters.completed_commands.load(Ordering::Relaxed),
+            bytes_received: self.meter().transferred(),
+        }
+    }
+
+    fn count_error(&self, error: &Error, connecting: bool) {
+        let counters = &self.0.counters;
+        if connecting && matches!(error, Error::Status(400 | 502)) {
+            counters
+                .connect_limit_errors
+                .fetch_add(1, Ordering::Relaxed);
+        } else if error.failure_class() == FailureClass::TransientRemote {
+            counters.transient_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Applies at once, also to callers already waiting. The result stays within 1 and the
+    /// provider's configured maximum, and open connections are never cut.
+    pub fn set_connection_limit(&self, limit: usize) {
+        let limit = limit.clamp(1, self.0.connection_cap);
+        if limit < self.connection_limit() {
+            // Parked sessions still occupy the account's connections.
+            self.0.idle.lock().expect("idle pool lock").clear();
+        }
+        self.0.slots.set_hard(limit);
+    }
+
     pub async fn acquire(&self) -> Result<Client> {
-        let permit = self
-            .0
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Interrupted)?;
+        let tap = self.tap();
+        if tap.meter.exhausted() {
+            return Err(Error::AllowanceExhausted);
+        }
+        let slot = self.0.slots.take().await;
         // Providers close idle sessions; reusing one that sat too long only
         // produces a transient failure, so drop those and connect fresh.
         let idle = {
@@ -175,57 +282,71 @@ impl Pool {
         let fresh = idle.is_none();
         let session = match idle {
             Some(session) => session,
-            None => {
-                let endpoint = &self.0.endpoint;
-                let mut tcp = timeout(
-                    IO_TIMEOUT,
-                    TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
-                )
+            None => async { self.secure(self.connect().await?, tap).await }
                 .await
-                .map_err(|_| Error::Interrupted)??;
-                if self.0.starttls {
-                    timeout(IO_TIMEOUT, negotiate_starttls(&mut tcp))
-                        .await
-                        .map_err(|_| Error::Tls)?
-                        .map_err(|_| Error::Tls)?;
-                }
-                let tls = timeout(
-                    IO_TIMEOUT,
-                    self.0.connector.connect(self.0.name.clone(), tcp),
-                )
-                .await
-                .map_err(|_| {
-                    if self.0.starttls {
-                        Error::Tls
-                    } else {
-                        Error::Interrupted
-                    }
-                })?
-                .map_err(|e| {
-                    if self.0.starttls || e.kind() == std::io::ErrorKind::InvalidData {
-                        Error::Tls
-                    } else {
-                        Error::Interrupted
-                    }
-                })?;
-                Session {
-                    wire: Wire::new(tls),
-                    capabilities: Capabilities::new(),
-                }
-            }
+                .inspect_err(|err| self.count_error(err, true))?,
         };
-        let mut client = Client {
-            pool: self.clone(),
-            session: Some(session),
-            _permit: permit,
-            ready: !fresh,
-            group: None,
-        };
+        let mut client = self.client(session, slot, !fresh);
         if fresh && let Err(error) = client.initialize().await {
             client.ready = false;
+            self.count_error(&error, true);
             return Err(error);
         }
         Ok(client)
+    }
+
+    fn client(&self, session: Session, slot: Slot, ready: bool) -> Client {
+        Client {
+            pool: self.clone(),
+            session: Some(session),
+            reservation: None,
+            _slot: slot,
+            ready,
+            signing_in: false,
+            group: None,
+        }
+    }
+
+    async fn connect(&self) -> Result<TcpStream> {
+        let endpoint = &self.0.endpoint;
+        Ok(timeout(
+            IO_TIMEOUT,
+            TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+        )
+        .await
+        .map_err(|_| Error::Interrupted)??)
+    }
+
+    async fn secure(&self, mut tcp: TcpStream, tap: Tap) -> Result<Session> {
+        if self.0.starttls {
+            timeout(IO_TIMEOUT, negotiate_starttls(&mut tcp))
+                .await
+                .map_err(|_| Error::Tls)?
+                .map_err(|_| Error::Tls)?;
+        }
+        let tls = timeout(
+            IO_TIMEOUT,
+            self.0.connector.connect(self.0.name.clone(), tcp),
+        )
+        .await
+        .map_err(|_| {
+            if self.0.starttls {
+                Error::Tls
+            } else {
+                Error::Interrupted
+            }
+        })?
+        .map_err(|e| {
+            if self.0.starttls || e.kind() == std::io::ErrorKind::InvalidData {
+                Error::Tls
+            } else {
+                Error::Interrupted
+            }
+        })?;
+        Ok(Session {
+            wire: Wire::new(tls, tap),
+            capabilities: Capabilities::new(),
+        })
     }
 }
 
@@ -277,8 +398,11 @@ pub struct ActiveGroupEntry {
 pub struct Client {
     pool: Pool,
     session: Option<Session>,
-    _permit: OwnedSemaphorePermit,
+    /// Estimate held for the response now being read.
+    reservation: Option<Reservation>,
+    _slot: Slot,
     ready: bool,
+    signing_in: bool,
     group: Option<(GroupId, EpochId)>,
 }
 
@@ -312,7 +436,31 @@ impl Client {
         Ok((code, line.get(4..).unwrap_or_default().to_vec()))
     }
 
+    /// Refuses a transfer that could pass the provider's allowance. The session stays usable.
+    fn reserve(&mut self, estimate: u64) -> Result<Reservation> {
+        self.pool.meter().reserve(estimate)
+    }
+
     async fn command(&mut self, command: &str, expected: &[u16]) -> Result<(u16, Vec<u8>)> {
+        let result = self.exchange(command, expected).await;
+        match &result {
+            Ok(_) => {
+                self.pool
+                    .0
+                    .counters
+                    .completed_commands
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            // Sign-in failures are counted once, by `acquire`.
+            Err(error) if !self.signing_in => {
+                self.pool.count_error(error, false);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn exchange(&mut self, command: &str, expected: &[u16]) -> Result<(u16, Vec<u8>)> {
         if !self.ready {
             return Err(Error::Interrupted);
         }
@@ -320,6 +468,7 @@ impl Client {
             return Err(Error::Configuration);
         }
         self.ready = false;
+        self.reservation = None;
         self.session().wire.command(command).await?;
         let (code, detail) = self.status().await?;
         if !expected.contains(&code) {
@@ -331,6 +480,13 @@ impl Client {
     }
 
     async fn initialize(&mut self) -> Result<()> {
+        self.signing_in = true;
+        let result = self.sign_in().await;
+        self.signing_in = false;
+        result
+    }
+
+    async fn sign_in(&mut self) -> Result<()> {
         if !self.pool.0.starttls {
             let (greeting, _) = self.status().await?;
             if !matches!(greeting, 200 | 201) {
@@ -446,6 +602,9 @@ impl Client {
             Some(w) => format!("LIST {verb} {w}"),
             None => format!("LIST {verb}"),
         };
+        if self.pool.meter().exhausted() {
+            return Err(Error::AllowanceExhausted);
+        }
         self.command(&command, &[215]).await?;
         timeout(LIST_DEADLINE, async {
             let mut block = Block::new(self);
@@ -654,6 +813,7 @@ impl Client {
             return Err(Error::Configuration);
         }
         let range = format!("{lo}-{hi}");
+        let reservation = self.reserve((hi - lo + 1).saturating_mul(OVERVIEW_ROW_ESTIMATE))?;
         let result = if self.capabilities().contains_key("OVER") {
             self.command(&format!("OVER {range}"), &[224]).await
         } else {
@@ -674,6 +834,7 @@ impl Client {
                 res?;
             }
         }
+        self.reservation = Some(reservation);
         Ok(Some(Block::new(self)))
     }
 
@@ -714,12 +875,16 @@ impl Client {
     }
 
     pub async fn body(&mut self, selector: Selector<'_>) -> Result<Block<'_>> {
+        let reservation = self.reserve(BODY_ESTIMATE)?;
         self.article_command("BODY", selector, 222).await?;
+        self.reservation = Some(reservation);
         Ok(Block::new(self))
     }
 
     pub async fn article(&mut self, selector: Selector<'_>) -> Result<Block<'_>> {
+        let reservation = self.reserve(BODY_ESTIMATE)?;
         self.article_command("ARTICLE", selector, 220).await?;
+        self.reservation = Some(reservation);
         Ok(Block::new(self))
     }
 
@@ -985,6 +1150,7 @@ impl<'a> Block<'a> {
         let mut line = self.client.session().wire.line().await?;
         if line == b"." {
             self.client.ready = true;
+            self.client.reservation = None;
             return Ok(None);
         }
         if line.starts_with(b".") {

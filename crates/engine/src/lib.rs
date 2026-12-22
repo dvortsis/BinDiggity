@@ -1,6 +1,7 @@
 //! BinDiggity core modular monolith engine.
 //! Module boundaries follow §3.1 of USENET_BROWSER_MASTER_PLAN_v21.md.
 
+pub mod accounts;
 pub mod archives;
 pub mod catalog;
 pub mod downloads;

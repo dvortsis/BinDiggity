@@ -561,7 +561,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 9] = [
+        let migrations: [(i64, &str, &str); 10] = [
             (
                 1,
                 "0001_init",
@@ -607,8 +607,13 @@ impl SqliteCatalog {
                 "0009_hybrid_cold_store",
                 include_str!("../../../../migrations/0009_hybrid_cold_store.sql"),
             ),
+            (
+                13,
+                "0013_accounts_watches_presets",
+                include_str!("../../../../migrations/0013_accounts_watches_presets.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 9;
+        const MAX_SCHEMA_VERSION: i64 = 13;
         if current_version > MAX_SCHEMA_VERSION {
             return Err(persistence(format!(
                 "database schema version {current_version} is newer than supported version {MAX_SCHEMA_VERSION}"
