@@ -51,6 +51,8 @@ import type {
   ProviderDto,
   ProviderStatsDto,
   PruneCriteria,
+  RetentionPlanDto,
+  RetentionResponse,
   PruneOutcomeDto,
   PrunePlanDto,
   QueryAst,
@@ -686,6 +688,19 @@ export class ApiClient {
 
   executePrune(criteria: PruneCriteria): Promise<PruneOutcomeDto> {
     return this.request("POST", "/api/v1/storage/prune/execute", { ...criteria, confirmed: true });
+  }
+
+  getRetention(): Promise<RetentionResponse> {
+    return this.request("GET", "/api/v1/storage/retention");
+  }
+
+  planRetention(groupId: DecimalId, keepDays: number): Promise<RetentionPlanDto> {
+    return this.request("POST", "/api/v1/storage/retention/plan", { group_id: groupId, keep_days: keepDays });
+  }
+
+  /** `null` turns the cleanup of the newsgroup off. */
+  setRetention(groupId: DecimalId, keepDays: number | null): Promise<RetentionResponse> {
+    return this.request("PUT", "/api/v1/storage/retention", { group_id: groupId, keep_days: keepDays, confirmed: true });
   }
 
   runMaintenance(): Promise<{ freed_bytes: number; integrity_ok: boolean }> {

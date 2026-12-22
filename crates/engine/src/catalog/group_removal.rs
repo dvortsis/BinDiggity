@@ -344,6 +344,65 @@ fn apply_removal(
     })
 }
 
+/// What one step of a removal needs, empty.
+pub(super) fn create_step_tables(tx: &Connection) -> Result<(), ContractError> {
+    reset_removal_tables(tx)?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0);
+         CREATE TEMP TABLE removal_locations(location_id INTEGER PRIMARY KEY, article_id INTEGER);
+         CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);",
+    )
+    .map_err(persistence)
+}
+
+/// Remove every file in `removal_files`, and the sets in `removal_sets` that this empties.
+/// A file goes whole, with its articles outside this step. An article that a remaining
+/// file needs keeps its place in the group.
+fn remove_staged_files(tx: &Connection) -> Result<(Vec<FileId>, AppliedRemoval), ContractError> {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO removal_locations SELECT l.location_id,l.article_id FROM removal_files
+            CROSS JOIN file_segments seg USING(file_id) CROSS JOIN article_locations l USING(article_id);
+         DELETE FROM removal_locations WHERE EXISTS(SELECT 1 FROM file_segments seg
+            WHERE seg.article_id=removal_locations.article_id AND seg.file_id NOT IN (SELECT file_id FROM removal_files));
+         INSERT INTO removal_articles SELECT article_id FROM removal_locations
+            UNION SELECT seg.article_id FROM removal_files CROSS JOIN file_segments seg USING(file_id);",
+    )
+    .map_err(persistence)?;
+    let ids = values::<i64>(tx, "SELECT file_id FROM removal_files ORDER BY file_id", [])?
+        .into_iter()
+        .map(FileId)
+        .collect();
+    Ok((ids, apply_removal(tx, None, true)?))
+}
+
+/// Remove the files in `temp.prune_eligible`, and mark their crawl ranges `pruned` so that
+/// they are not presented as fully searchable. Returns the files and the number of articles.
+pub(super) fn remove_expired_files(tx: &Connection) -> Result<(Vec<FileId>, usize), ContractError> {
+    create_step_tables(tx)?;
+    tx.execute_batch(
+        "INSERT INTO removal_files(file_id,shared) SELECT file_id,0 FROM temp.prune_eligible;
+         INSERT INTO removal_sets SELECT DISTINCT set_id FROM removal_files CROSS JOIN set_members USING(file_id);
+         UPDATE crawl_ranges SET state='pruned',updated_at_utc=unixepoch()
+         WHERE state='processed' AND range_id IN (
+            SELECT (SELECT CASE WHEN r.range_start<=l.article_number THEN r.range_id END FROM crawl_ranges r
+                    WHERE r.epoch_id=l.epoch_id AND r.range_end>=l.article_number
+                    ORDER BY r.range_end LIMIT 1)
+            FROM removal_files CROSS JOIN file_segments seg USING(file_id)
+            CROSS JOIN article_locations l USING(article_id));",
+    )
+    .map_err(persistence)?;
+    let (ids, applied) = remove_staged_files(tx)?;
+    if !ids.is_empty() {
+        bump_catalog_revision(tx)?;
+    }
+    if applied.policies > 0 {
+        bump_policy_generation(tx)?;
+    }
+    reset_removal_tables(tx)?;
+    Ok((ids, applied.articles))
+}
+
 struct RemovalBatch {
     applied: AppliedRemoval,
     successful_paths: Vec<String>,
@@ -558,14 +617,7 @@ impl SqliteCatalog {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        reset_removal_tables(&tx)?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0);
-             CREATE TEMP TABLE removal_locations(location_id INTEGER PRIMARY KEY, article_id INTEGER);
-             CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
-             CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);",
-        )
-        .map_err(persistence)?;
+        create_step_tables(&tx)?;
         let mut next = None;
         for epoch in values::<i64>(
             &tx,
@@ -611,27 +663,9 @@ impl SqliteCatalog {
         )
         .map_err(persistence)?;
         mark_protected(&tx)?;
-        // A file goes whole, with its articles outside this step. An article that a
-        // remaining file needs keeps its place in the group.
-        tx.execute_batch(
-            "DELETE FROM removal_files WHERE shared OR protected;
-             INSERT OR IGNORE INTO removal_locations SELECT l.location_id,l.article_id FROM removal_files
-                CROSS JOIN file_segments seg USING(file_id) CROSS JOIN article_locations l USING(article_id);
-             DELETE FROM removal_locations WHERE EXISTS(SELECT 1 FROM file_segments seg
-                WHERE seg.article_id=removal_locations.article_id AND seg.file_id NOT IN (SELECT file_id FROM removal_files));
-             INSERT INTO removal_articles SELECT article_id FROM removal_locations
-                UNION SELECT seg.article_id FROM removal_files CROSS JOIN file_segments seg USING(file_id);",
-        )
-        .map_err(persistence)?;
-        let deleted_file_ids = values::<i64>(
-            &tx,
-            "SELECT file_id FROM removal_files ORDER BY file_id",
-            [],
-        )?
-        .into_iter()
-        .map(FileId)
-        .collect();
-        let applied = apply_removal(&tx, None, true)?;
+        tx.execute("DELETE FROM removal_files WHERE shared OR protected", [])
+            .map_err(persistence)?;
+        let (deleted_file_ids, applied) = remove_staged_files(&tx)?;
         bump_catalog_revision(&tx)?;
         if applied.policies > 0 {
             bump_policy_generation(&tx)?;

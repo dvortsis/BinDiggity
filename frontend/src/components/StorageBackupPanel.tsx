@@ -2,6 +2,7 @@ import { useState } from "react";
 import { type ApiClient, errorText } from "../api";
 import { ConfirmButton } from "./ConfirmButton";
 import { RefreshIcon } from "./Icons";
+import { RetentionPanel } from "./RetentionPanel";
 import type {
   NewsgroupDto,
   BackupTier,
@@ -127,6 +128,8 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
         )}
         {!diag && !diagnostics.error && <p role="status">Loading diagnostics…</p>}
       </section>
+
+      <RetentionPanel client={client} groups={groups} />
 
       <section className="panel" aria-labelledby="prune-heading">
         <h2 id="prune-heading">Prune Old Catalog Entries</h2>

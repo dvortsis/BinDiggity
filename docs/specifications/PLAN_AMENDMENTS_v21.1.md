@@ -33,6 +33,7 @@ SQLite stays the only authoritative catalog, and RocksDB holds a derived Message
 | §17.2 (observability) | Before this audit no log subscriber was installed and every event was dropped. Structured logs now go to stderr (`BINDIGGITY_LOG`). Subjects, filenames, message-IDs and credentials must stay out of log fields (SEC-009). |
 | §9.5 (pagination consistency) | File pages and threads continue from the last row shown, so a running crawl does not disturb them (F-004 resolved). A change of hide or block rules still returns to page 1. Pages of sets use an offset and still restart when the catalog changes. |
 | §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is `bindiggity-app --restore-tier-b`, run while the application is stopped; there is no retention. A daily Tier A backup can be turned on; Tier B is manual. |
+| §15.8 SRL-023 to SRL-025 (retention) | A limit in days can be set for each newsgroup under Settings, Storage. It is off by default and needs a preview and a confirmation. Expired posts are removed once a day, in steps of at most 20,000 articles, and each step checks the rule and the protections again. There is no limit by size. Posts without a date are never removed by age. An enabled protect rule with search conditions stops all pruning, and the screen says so. Settings backups leave the limits out, because newsgroup IDs belong to one catalog. |
 | §18 (verification) | CI ran on Windows only, so the Linux sandbox, container filesystem checks and all `cfg(unix)` code were never compiled or tested automatically; Linux `clippy -D warnings` was failing. CI now runs both platforms and builds the binaries the suites need. |
 
 ## 4. Controls that are shown but do nothing
@@ -43,6 +44,7 @@ Resolved (F-008): the resource profile's connection, batch and concurrent-downlo
 - **Auto maintenance** checkpoints and optimizes the catalog once a day while no job is running.
 - **Auto delete on block** deletes the downloaded copy when a file becomes blocked by a user action.
 - **Auto extract** lists the contents of a downloaded archive. It never unpacks, because the plan rules out automatic extraction.
+- The cleanup of old posts has its own limits under Settings, Storage, and also waits while optional automation is off.
 - **Optional automation** is the master switch for all automatic work.
 - **Auto crawl** scans followed groups for new posts, every 5 to 60 minutes depending on how much is posted.
 - **Auto prefetch** loads the next files of the current view, within the profile's prefetch limit, when nothing that was asked for is waiting.
