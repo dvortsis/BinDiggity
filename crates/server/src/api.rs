@@ -933,7 +933,7 @@ pub(crate) fn media_error(err: ContractError, thumbnail: bool) -> Response {
         ContractError::InvalidQuery(_) => (StatusCode::NOT_FOUND, "media_not_found"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "media_unavailable"),
     };
-    let mut response = json_error(status, code, err.to_string());
+    let mut response = json_error(status, code, crate::failure_text::response(&err));
     crate::range::apply_base_security_headers(response.headers_mut());
     response
 }
@@ -1702,7 +1702,7 @@ fn contract_err_response(err: ContractError) -> Response {
         ContractError::Unauthorized(_) => (StatusCode::FORBIDDEN, "forbidden"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
-    json_error(status, code, err.to_string())
+    json_error(status, code, crate::failure_text::response(&err))
 }
 
 #[derive(Deserialize)]
@@ -1733,7 +1733,7 @@ async fn crawl_estimate_handler(
         Ok(Err(err)) => json_error(
             StatusCode::BAD_GATEWAY,
             "provider_unavailable",
-            err.to_string(),
+            crate::failure_text::response(&err),
         ),
         Err(_) => json_error(
             StatusCode::GATEWAY_TIMEOUT,

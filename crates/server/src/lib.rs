@@ -4,6 +4,7 @@ mod accounts_api;
 pub mod api;
 pub mod auth;
 pub mod automation;
+mod failure_text;
 mod library_api;
 pub mod range;
 pub mod sse;

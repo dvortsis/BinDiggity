@@ -34,7 +34,12 @@ function downloadTarget(job: DurableJobDto): { fileId: DecimalId | null; path: s
   }
 }
 
-function formatJobFailureSummary(job: DurableJobDto) {
+/** Jobs that failed in an older version stored the technical text instead of a sentence. */
+const TECHNICAL_ERROR = /^(internal persistence error|invalid query AST|authentication or authorization denied|unsafe filesystem path|external file conflict)/;
+
+/** What happened to a failed job, in words for the user. */
+export function jobFailureText(job: DurableJobDto) {
+  if (job.last_error && !TECHNICAL_ERROR.test(job.last_error)) return job.last_error;
   switch (job.failure_class) {
     case "transient_remote": return "The provider was temporarily unavailable.";
     case "user_or_config_action": return "Check the job settings and provider configuration.";
@@ -100,14 +105,13 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
       {canRetry && <button type="button" aria-label={`Retry job ${id}`} disabled={op.busy}
         onClick={() => transition("retryJob")}><RefreshIcon size={16} />Retry</button>}
     </div>
-    {hasFailure && <p className="job-error" role="note"><AlertIcon size={16} /> {formatJobFailureSummary(job)}
-      {canRetry && !op.busy && " Select Retry to try again."}</p>}
+    {hasFailure && <p className="job-error" role="note"><AlertIcon size={16} /> {jobFailureText(job)}</p>}
     <details className="job-details"><summary aria-label={`Job details for ${jobLabel(job)} #${id}`}>Job Details</summary>
       <p>Attempts {job.attempts} / {job.max_attempts}</p>
       <p>Created {formatUtc(job.created_at_utc)} · Updated {formatUtc(job.updated_at_utc)}</p>
       {hasFailure && <div><strong>Technical details</strong><dl>
         {job.failure_class && <><dt>Failure class</dt><dd><code>{job.failure_class}</code></dd></>}
-        {job.last_error && <><dt>Last error</dt><dd><code>{job.last_error}</code></dd></>}
+        {job.last_error && job.last_error !== jobFailureText(job) && <><dt>Last error</dt><dd><code>{job.last_error}</code></dd></>}
       </dl></div>}
       {job.kind === "file_download" && <>
         {target?.fileId && !target.repair && (job.state === "failed" || job.state === "cancelled") &&
