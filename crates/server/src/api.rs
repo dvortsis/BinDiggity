@@ -393,6 +393,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/providers/stats", get(provider_stats))
         .route("/api/v1/decision-evidence", get(decision_evidence))
         .route("/api/v1/prefetch", post(prefetch))
+        .merge(crate::retention::router())
         .merge(crate::schedule_api::router())
         .merge(crate::playback_api::router())
         .route_layer(axum::middleware::from_fn_with_state(

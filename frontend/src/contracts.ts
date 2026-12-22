@@ -685,6 +685,31 @@ export interface PrunePlanDto {
   skipped_protected_files: number;
 }
 
+export type RetentionHold = "protect_rule" | "switched_off" | "pause_all" | "optional_paused" | "quiet_hours";
+
+export interface RetentionRuleDto {
+  group_id: DecimalId;
+  group_name: string;
+  keep_days: number;
+  last_run_utc: number | null;
+  last_removed_files: number;
+  last_kept_files: number;
+  last_error: string | null;
+}
+
+export interface RetentionResponse {
+  rules: RetentionRuleDto[];
+  /** Why no newsgroup is cleaned up now. */
+  hold: RetentionHold | null;
+}
+
+export interface RetentionPlanDto {
+  /** Before protections are checked. */
+  expired_files: number;
+  oldest_post_utc: number | null;
+  undated_files: number;
+}
+
 export interface PruneOutcomeDto {
   deleted_files: number;
   deleted_articles: number;

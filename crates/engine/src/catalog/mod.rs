@@ -29,6 +29,7 @@ pub(crate) mod message_index;
 pub mod published_cut;
 mod read;
 mod repository;
+mod retention;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
@@ -51,4 +52,8 @@ pub use repository::{
 };
 pub(crate) use repository::{
     allocate_file_id, current_manifest_action, file_id_floor, preserve_file_id_floor,
+};
+pub(crate) use retention::RETENTION_KEY;
+pub use retention::{
+    GroupRetention, RetentionCursor, RetentionPlan, RetentionRule, RetentionStep, StepLimit,
 };

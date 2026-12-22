@@ -11,13 +11,14 @@ use bindiggity_engine::storage::PrivateRootManager;
 use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimHandle, SimServer};
 use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, automation, build_router,
-    random_256bit_hex,
+    random_256bit_hex, retention::Cleaner,
 };
 use http::{Client, TempDir, send_http};
 use rustls::RootCertStore;
 use rustls_pki_types::CertificateDer;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
@@ -528,4 +529,80 @@ async fn the_new_routes_need_a_session() {
             response.status
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_posts_are_removed_daily_only_where_the_user_asked() {
+    let f = Fixture::start("retention").await;
+    f.crawl().await;
+    let files = f.files().await;
+    let clean = |clock: i64, stop: bool| {
+        Cleaner::default()
+            .run_due(&f.state, || clock, &AtomicBool::new(stop))
+            .unwrap();
+    };
+    clean(now(), false);
+    assert_eq!(f.files().await, files, "nothing is removed by default");
+    assert_eq!(
+        f.get("storage/retention").await,
+        json!({"rules":[],"hold":null})
+    );
+
+    let rule = json!({"group_id":f.group_id,"keep_days":1});
+    let plan = f
+        .api("POST", "storage/retention/plan", Some(rule.clone()), 200)
+        .await;
+    assert_eq!(plan["expired_files"], 4);
+    f.api("PUT", "storage/retention", Some(rule), 400).await;
+    let bookmark = json!({"target_kind":"file","target_id":files[0],"label":"keep"});
+    f.api("POST", "bookmarks", Some(bookmark), 201).await;
+    let set = |days: Value| json!({"group_id":f.group_id,"keep_days":days,"confirmed":true});
+    f.api("PUT", "storage/retention", Some(set(json!(0))), 400)
+        .await;
+    let view = f
+        .api("PUT", "storage/retention", Some(set(json!(1))), 200)
+        .await;
+    assert_eq!(view["rules"][0]["group_name"], GROUP);
+    assert_eq!(view["rules"][0]["last_run_utc"], Value::Null);
+
+    f.switch("optional_automation", false).await;
+    clean(now(), false);
+    assert_eq!(f.files().await, files, "all automatic work is off");
+    assert_eq!(f.get("storage/retention").await["hold"], "switched_off");
+    f.switch("optional_automation", true).await;
+
+    // Neither a shutdown nor a pause of automatic work loses the run; it stays due.
+    clean(now(), true);
+    let pause = json!({"scope":"optional","minutes":null});
+    f.api("POST", "automation/pause", Some(pause), 200).await;
+    clean(now(), false);
+    assert_eq!(f.files().await, files);
+    assert_eq!(f.get("storage/retention").await["hold"], "optional_paused");
+    let resume = json!({"scope":"optional"});
+    f.api("POST", "automation/resume", Some(resume), 200).await;
+
+    let ran = now();
+    clean(ran, false);
+    assert_eq!(f.files().await, files[..1], "the bookmarked file stays");
+    let rule = &f.get("storage/retention").await["rules"][0];
+    assert_eq!(rule["last_run_utc"], ran);
+    assert_eq!(rule["last_removed_files"], 3);
+    assert_eq!(rule["last_kept_files"], 1);
+
+    f.crawl().await;
+    assert_eq!(
+        f.files().await,
+        files[..1],
+        "a crawl does not bring them back"
+    );
+
+    f.api("DELETE", "bookmarks/1", None, 200).await;
+    clean(ran + 86_399, false);
+    assert_eq!(f.files().await.len(), 1, "once a day");
+    let off = f
+        .api("PUT", "storage/retention", Some(set(Value::Null)), 200)
+        .await;
+    assert_eq!(off["rules"], json!([]));
+    clean(ran + 90_000, false);
+    assert_eq!(f.files().await.len(), 1, "off again");
 }

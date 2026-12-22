@@ -954,6 +954,7 @@ async function setupPhase5Workspace() {
           estimated_bytes_per_article: 512,
         });
       }
+      if (url === "/api/v1/storage/retention") return Response.json({ rules: [], hold: null });
       if (url === "/api/v1/storage/prune/plan") {
         return Response.json({ eligible_files: 12, eligible_articles: 340, affected_ranges: 3, skipped_protected_files: 2 });
       }
