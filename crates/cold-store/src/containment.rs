@@ -3,10 +3,16 @@ use rocksdb::Env;
 use std::{
     ffi::{CStr, CString, c_char},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-pub(crate) use path_checks::checked_path;
+/// Check a path and return it in the form that RocksDB can extend with file names.
+pub(crate) fn checked_path(path: &Path) -> Result<PathBuf, path_checks::PathError> {
+    let path = path_checks::checked_path(path)?;
+    #[cfg(windows)]
+    let path = path_checks::drive_form(path);
+    Ok(path)
+}
 
 impl From<path_checks::PathError> for ColdStoreError {
     fn from(value: path_checks::PathError) -> Self {
@@ -37,7 +43,7 @@ unsafe extern "C" fn bd_path_allowed(root: *const c_char, name: *const c_char) -
         return false;
     };
     let path = Path::new(name);
-    path.is_absolute() && path.starts_with(root) && checked_path(path).is_ok()
+    path.is_absolute() && path.starts_with(root) && path_checks::checked_path(path).is_ok()
 }
 
 pub(crate) fn environment(root: &Path) -> Result<Env, ColdStoreError> {

@@ -42,11 +42,13 @@ COPY --from=ffmpeg /out/licences/ /app/third-party/ffmpeg/
 RUN find /app/dist -type d -exec chmod 0755 {} + \
     && find /app/dist -type f -exec chmod 0644 {} +
 USER 10001:10001
+# SQLite's temporary files can reach gigabytes, and /tmp is in memory in the documented setups.
 ENV BINDIGGITY_BIND=0.0.0.0:8080 \
     BINDIGGITY_DATA_ROOT=/var/lib/bindiggity/UsenetData \
     BINDIGGITY_STATIC_DIR=/app/dist \
     BINDIGGITY_MEDIA_WORKER=/app/bindiggity-media-worker \
-    BINDIGGITY_MODE=docker
+    BINDIGGITY_MODE=docker \
+    SQLITE_TMPDIR=/var/lib/bindiggity/UsenetData
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["/app/bindiggity-app", "--healthcheck"]
 ENTRYPOINT ["/app/bindiggity-app"]

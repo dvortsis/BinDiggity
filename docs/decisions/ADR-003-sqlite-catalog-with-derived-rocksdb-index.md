@@ -32,6 +32,37 @@ Read these with care:
 - Bytes per article include the write-ahead log, which now grows to about 64 MB before it is copied back.
 - The corpus is synthetic. No full newsgroup from a live provider was crawled.
 
+### Growth to 100 million articles
+
+One later run on the same machine, after two unused indexes were dropped and single-part posts left the two name-matching indexes. It ended at 100 million articles. Compilers and tests ran beside it for much of the time, so the store rates are low estimates. Each p95 covers successive pages of one newsgroup.
+
+| | 1M | 10M | 50M | 100M |
+|---|---|---|---|---|
+| Stored articles/s since the previous step | 42,955 | 33,587 | 28,698 | 26,696 |
+| Bytes per article | 426 | 392 | 399 | 401 |
+| Newest photos p95 | 2 ms | 15 ms | 8 ms | 11 ms |
+| Largest photos p95 | 2 ms | 2 ms | 8 ms | 2 ms |
+| Newest unidentified p95 | 2 ms | 4 ms | 7 ms | 4 ms |
+| Photos of one sender p95 | 23 ms | 42 ms | 71 ms | 60 ms |
+| Search for a common word p95 | 64 ms | 54 ms | 46 ms | 52 ms |
+| Search for one file p95 | 2 ms | 2 ms | 7 ms | 3 ms |
+
+Page time does not grow with the catalog, because a page walks an index from the last row shown. Disk use is linear, and storing slows down gradually. Peak memory was about 345 MB.
+
+Counts and removal were timed on that 100 million catalog afterwards, by a new process with nothing cached, on a slow virtual disk and beside test runs. One hide rule was active. Without rules or filters a newsgroup's total is a stored number and needs no scan.
+
+| At 100M | First page | Exact count | Files counted |
+|---|---|---|---|
+| Newest photos | 0.11 s | 209 s | 1,958,764 |
+| Newest unidentified | 0.10 s | 287 s | 48,969,066 |
+| Photos of one sender | 0.13 s | 4.6 s | 20,618 |
+| Search for a common word | 0.17 s | 6.0 s | 1,958,764 |
+| Search for one file | 6 ms | 7 ms | 1 |
+
+- The later rows found some of the data already read by the earlier ones.
+- The page never waits for the count. It shows an upper bound until the count is ready, which can take minutes in a huge newsgroup with a rule or a filter.
+- Removing a newsgroup in steps of 20,000 articles took 0.30 s per step (median of 30 steps, longest 0.47 s), about 43,700 removed articles a second. Other writes run between steps. Only the first 600,000 articles were removed, so removing 100 million is not measured; at that rate it would take about 40 minutes.
+
 ## 3. Why not the hybrid store
 
 - The latency budgets, which were the reason for it, are now met at 10 million articles without it.
@@ -39,13 +70,21 @@ Read these with care:
 - Two authoritative stores need a commit protocol between them. A derived index needs only a rebuild.
 - It does use a third of the disk space, and that advantage is real.
 
-The ingest target of 50,000 articles/s is not met by either store. What slows SQLite down as it grows is random inserts into the indexes on file name, subject and sender.
+The ingest target of 50,000 articles/s is not met by either store. It is also not what limits a crawl today: a live crawl at a real provider reached 4,612 headers/s with 4 connections.
+
+### Groups of billions of articles
+
+The largest groups at a real provider hold 59 to 174 billion articles. Extrapolated from the figures above, alt.binaries.boneless with 174.2 billion would need about 70 TB in SQLite and 26 TB in the hybrid store, and reading its headers at 4,612/s would take about 437 days. Neither store makes that practical. The application therefore crawls a chosen window (dates, article range or newest headers), shows its size first, and can stop at a catalog size.
+
+One billion articles would need about 400 GB, 2.5 days of crawling at 4,612/s, and about 10 hours of storing. The page times suggest that SQLite can carry that, but nothing above 100 million was measured.
+
+A store with one row per file and a packed list of article numbers might need a few bytes per article. It would no longer hold rows for posts that cannot be joined into files, nor every Message-ID. It is not decided. A sample of real headers has to show first how many posts can be joined.
 
 ## 4. When to reopen this
 
 - A catalog of the size a user really has misses a latency budget in ADR-002.
-- Disk space becomes the limit. At about 450 bytes per article, 1 billion articles need about 450 GB, against about 150 GB for the hybrid store. Neither figure was measured at that size.
-- Crawling is limited by the catalog instead of by the provider's connection.
+- Disk space becomes the limit. At about 400 bytes per article, 1 billion articles need about 400 GB, against about 150 GB for the hybrid store. Neither figure was measured at that size.
+- Crawling is limited by the catalog instead of by the provider's connection. At the measured provider speed that takes roughly 15 busy connections.
 
 ## 5. Consequences
 
