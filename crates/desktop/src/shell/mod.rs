@@ -526,8 +526,10 @@ impl Shell {
     }
 
     /// Also reached when the user signs out of Windows or shuts it down.
+    /// The process then exits without dropping anything.
     fn finish(&mut self) {
         self.save();
+        self.tray.remove_icon();
         self.close_browsers();
         self.stop.stop();
         let started = Instant::now();

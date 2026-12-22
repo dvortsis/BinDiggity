@@ -185,6 +185,15 @@ impl Tray {
         self.state.shown.get()
     }
 
+    /// Windows keeps the icon of a process that ends without this until the mouse is over it.
+    pub fn remove_icon(&self) {
+        self.state.shown.set(false);
+        // SAFETY: at worst there is no such icon.
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &icon_data(self.window));
+        }
+    }
+
     pub fn notify(&self, title: &str, text: &str) {
         let mut data = icon_data(self.window);
         data.uFlags = NIF_INFO;
@@ -200,9 +209,9 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        self.remove_icon();
         // SAFETY: the window belongs to this thread, and the state is unlinked first.
         unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &icon_data(self.window));
             SetWindowLongPtrW(self.window, GWLP_USERDATA, 0);
             DestroyWindow(self.window);
         }
