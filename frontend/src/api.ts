@@ -5,6 +5,10 @@ import type {
   GroupCreatePayload,
   ArchiveEntryDto,
   AutomationSwitchDto,
+  PlaybackPlanDto,
+  PlaybackPolicyDto,
+  PlaybackSeekDto,
+  PlaybackSettingsDto,
   BackupReceiptDto,
   BackupTier,
   BookmarkDto,
@@ -348,6 +352,32 @@ export class ApiClient {
 
   thumbnailUrl(fileId: DecimalId, edge = 256): string {
     return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}`;
+  }
+
+  getPlaybackPlan(fileId: DecimalId, codecs: readonly string[], directFailed = false): Promise<PlaybackPlanDto> {
+    const params = new URLSearchParams({ codecs: codecs.join(","), direct_failed: String(directFailed) });
+    return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}?${params}`);
+  }
+
+  planSeek(fileId: DecimalId, mode: "remux" | "transcode", targetMs: number): Promise<PlaybackSeekDto> {
+    return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}/seek?mode=${mode}&t_ms=${targetMs}`);
+  }
+
+  playbackStreamUrl(fileId: DecimalId, mode: "remux" | "transcode", startMs: number): string {
+    return `/api/v1/playback/${encodeURIComponent(fileId)}/stream?mode=${mode}&start_ms=${startMs}`;
+  }
+
+  getPlaybackSettings(): Promise<PlaybackSettingsDto> {
+    return this.request("GET", "/api/v1/settings/playback");
+  }
+
+  savePlaybackSettings(policy: PlaybackPolicyDto): Promise<PlaybackSettingsDto> {
+    return this.request("POST", "/api/v1/settings/playback", policy);
+  }
+
+  /** Declares what is on screen, so nearby media can be fetched early. */
+  declareViewerScope(scope: { generation: number; current: DecimalId | null; candidates: readonly DecimalId[] }): Promise<{ accepted: number }> {
+    return this.request("POST", "/api/v1/prefetch", scope);
   }
 
   listDownloads(): Promise<{ local_copies: LocalCopyDto[]; jobs: DurableJobDto[] }> {

@@ -12,7 +12,7 @@ import { formatBytes } from "./StorageBackupPanel";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
-import { editableTarget, ignoreKey, openPopover } from "./interaction";
+import { editableTarget, ignoreKey, openPopover, MODAL_SELECTOR } from "./interaction";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 
 interface BrowsePage extends CatalogPage { pageNumber?: number }
@@ -248,7 +248,7 @@ function Results(props: BrowseViewProps & {
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
       if (event.key !== "Escape" || ignoreKey(event) || event.altKey || event.ctrlKey || event.shiftKey ||
-        busy || !totalSelected || editableTarget(event.target) || openPopover() || document.querySelector("dialog[open]")) return;
+        busy || !totalSelected || editableTarget(event.target) || openPopover() || document.querySelector(MODAL_SELECTOR)) return;
       const main = list.current?.closest("main");
       if (!main || main.inert || !(event.target === document || event.target === document.body || main === event.target ||
         (event.target instanceof Node && list.current?.contains(event.target)))) return;

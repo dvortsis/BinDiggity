@@ -13,6 +13,9 @@ import { BrowseView, useBrowsePage, type BrowseQuery } from "./components/Browse
 import { publicationKey } from "./components/browseCatalog";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
 import { MediaViewerDialog } from "./components/MediaViewerDialog";
+import { DetachedViewer } from "./viewer/DetachedViewer";
+import { viewerIdFromLocation, type ViewerState } from "./viewer/handoff";
+import { useDetachedWindows } from "./viewer/useDetachedWindows";
 import { NewsgroupsView } from "./components/NewsgroupsView";
 import { RulesReviewView } from "./components/RulesReviewView";
 import { SavedViewsPanel } from "./components/SavedViewsPanel";
@@ -140,6 +143,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const signingOut = useRef(false);
+  const [detachedId] = useState(() => viewerIdFromLocation(window.location));
   const [attempt, setAttempt] = useState(0);
 
   const [appearance, setAppearance] = useState(loadAppearancePreferences);
@@ -238,6 +242,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
     errorMessage={authError ?? "Unable to determine the session mode."} onRetryStatus={() => setAttempt(n => n + 1)} />;
   if (authState === "unauthenticated" && authMode) return <AuthGate mode={authMode} busy={authBusy} errorMessage={authError}
     onLogin={authenticate} onBootstrap={authenticate} onRetryStatus={() => setAttempt(n => n + 1)} />;
+  if (detachedId !== null) return <DetachedViewer id={detachedId} client={client} onExpired={expire} />;
   return <Workspace source={client} autoLoad={autoLoad} onExpired={expire} sessionMode={authMode}
     appearance={appearance} onAppearanceChange={changeAppearance}
     signOut={typeof client.logout === "function" ? signOut : undefined} signingOut={authBusy} />;
@@ -308,7 +313,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const selected = selection?.snapshot === snapshot ? selection.ids : [];
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [item, setItem] = useState<InspectorItem | null>(null);
-  const [viewer, setViewer] = useState<{file: FileRowDto; sequence?: readonly FileRowDto[]; setId?: DecimalId} | null>(null);
+  const [viewer, setViewer] = useState<{file: FileRowDto; sequence?: readonly FileRowDto[]; setId?: DecimalId; resume?: ViewerState} | null>(null);
+  const [viewerDocked, setViewerDocked] = useState(false);
   const [protect, setProtect] = useState<FileRowDto | null>(null);
   const jumpRequest = useRef(0);
   const { toast, onUndoNotice } = useUndoNotice();
@@ -372,7 +378,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   function leave(next: WorkspaceSection) {
     if (next === section) return;
     jumpRequest.current++;
-    setFocusJob(null); setViewer(null); setProtect(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
+    setFocusJob(null); if (!viewerDocked) setViewer(null); setProtect(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
     if (!isBrowseSection(next)) setInspectorOpen(false);
   }
   function navigate(next: WorkspaceSection) {
@@ -429,6 +435,11 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     onProtect: (file: FileRowDto) => { navigate("rules"); setProtect(file); },
     onUnavailable: (id: DecimalId) => { setItem(current => current && "file_id" in current && current.file_id === id ? null : current); },
   };
+  const detach = useDetachedWindows({
+    onAdopted: () => setViewer(null),
+    onReturned: state => { setViewerDocked(false); setViewer({ file: state.sequence[state.index], resume: state }); },
+    onProtect: actions.onProtect, onViewJob: viewJob, onRefresh: workChanged,
+  });
   const offline = switches.data?.switches.find(s => s.switch_key === "offline_mode");
   const paused = switches.data?.switches.find(s => s.switch_key === "pause_all");
   // Set mutations can return an identity before the next catalog page contains its metadata.
@@ -440,7 +451,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const followedCount = groups.data?.groups.filter(g => g.followed).length ?? null;
   return <AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} hiddenCount={hidden.data?.files.length ?? null}
-    catalogCount={page.result?.total_distinct ?? null} offlineMode={offline?.enabled} pauseAll={paused?.enabled}
+    catalogCount={isBrowseSection(section) ? page.result?.total_distinct ?? null : null} offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")}
     onProviders={() => settings("Providers")} sessionMode={sessionMode}
     transfersStale={!!jobsError} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
@@ -449,6 +460,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       matching={page.result?.total_distinct ?? null} projection={query.ast.projection} /> : undefined}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
+        docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
         onClose={() => setViewer(null)} onSessionCheck={checkMediaSession} />}
       {toast}
     </>}

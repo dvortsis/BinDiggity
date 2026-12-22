@@ -7,7 +7,7 @@ import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, Rules
   ChevronDownIcon, CheckCircleIcon, AlertIcon, KeyboardIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog";
-import { editableTarget, ignoreKey, openPopover, useMediaQuery } from "./interaction";
+import { editableTarget, ignoreKey, openPopover, useMediaQuery, MODAL_SELECTOR } from "./interaction";
 
 export type WorkspaceSection = "home" | "discover" | "groups" | "photos" | "videos" | "archives" | "saved" |
   "queue" | "downloads" | "rules" | "settings";
@@ -156,7 +156,7 @@ export function AppShell(props: AppShellProps) {
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
       const sectionShortcut = e.altKey && !e.ctrlKey && !e.shiftKey && new RegExp(`^[1-${SHORTCUT_SECTIONS.length}]$`).test(e.key);
-      if (ignoreKey(e, sectionShortcut) || document.querySelector("dialog[open]") || dialog) return;
+      if (ignoreKey(e, sectionShortcut) || document.querySelector(MODAL_SELECTOR) || dialog) return;
       if (openPopover()) return;
       const plain = !e.ctrlKey && !e.altKey;
       if (railOpen && e.key === "Escape" && plain) closeRail();

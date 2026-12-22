@@ -1,0 +1,89 @@
+import { useLayoutEffect, useRef } from "react";
+import type { AttributeKey, SortKey } from "../contracts";
+import { ChevronDownIcon, ChevronUpIcon, CloseIcon, PlusIcon } from "./Icons";
+
+/** Every attribute the catalog can order by, with the wording of its two directions. */
+const SORT_FIELDS: Record<AttributeKey, { label: string; asc: string; desc: string }> = {
+  post_date_utc: { label: "Date", asc: "Oldest", desc: "Newest" },
+  filename: { label: "Filename", asc: "A–Z", desc: "Z–A" },
+  size_bytes: { label: "Size", asc: "Smallest", desc: "Largest" },
+  sender: { label: "Sender", asc: "A–Z", desc: "Z–A" },
+  subject: { label: "Subject", asc: "A–Z", desc: "Z–A" },
+  extension: { label: "Extension", asc: "A–Z", desc: "Z–A" },
+  group_name: { label: "Group", asc: "A–Z", desc: "Z–A" },
+  completeness: { label: "Completeness", asc: "A–Z", desc: "Z–A" },
+  availability: { label: "Availability", asc: "A–Z", desc: "Z–A" },
+  set_tag: { label: "Set tag", asc: "A–Z", desc: "Z–A" },
+  content_type: { label: "File type", asc: "A–Z", desc: "Z–A" },
+};
+const FIELDS = Object.keys(SORT_FIELDS) as AttributeKey[];
+export const MAX_SORT_KEYS = 5;
+export const DEFAULT_SORT: SortKey = { field: "post_date_utc", direction: "desc", null_ordering: "unknown_last" };
+
+const labelOf = (key: SortKey) => SORT_FIELDS[key.field]?.label ?? key.field;
+const describeKey = (key: SortKey) => `${labelOf(key)} (${SORT_FIELDS[key.field]?.[key.direction] ?? key.direction})`;
+
+/** Text for the toolbar button. Later keys are counted, so the button keeps its width. */
+export function sortSummary(keys: readonly SortKey[]) {
+  const [first = DEFAULT_SORT, ...rest] = keys;
+  return describeKey(first) + (rest.length ? ` +${rest.length}` : "");
+}
+export function sortDescription(keys: readonly SortKey[]) {
+  return "Sort by " + (keys.length ? keys : [DEFAULT_SORT])
+    .map(key => `${labelOf(key)}, ${key.direction === "asc" ? "ascending" : "descending"}`).join(", then ");
+}
+
+export function SortEditor({ keys, onChange }: { keys: readonly SortKey[]; onChange: (keys: SortKey[]) => void }) {
+  const list = useRef<HTMLOListElement>(null);
+  const focusAfter = useRef<{ index: number; control: string } | null>(null);
+  useLayoutEffect(() => {
+    const next = focusAfter.current;
+    if (!next) return;
+    focusAfter.current = null;
+    const row = list.current?.children[next.index];
+    // A move to either end disables the button that was used, so fall back to the row's field.
+    (row?.querySelector<HTMLElement>(`[data-control="${next.control}"]:not(:disabled)`) ?? row?.querySelector("select"))?.focus();
+  }, [keys]);
+  const rows = keys.length ? keys : [DEFAULT_SORT];
+  const unused = FIELDS.filter(field => !rows.some(key => key.field === field));
+  const update = (index: number, patch: Partial<SortKey>) => onChange(rows.map((key, i) => i === index ? { ...key, ...patch } : key));
+  function move(from: number, to: number, control: string) {
+    const next = [...rows];
+    next.splice(to, 0, next.splice(from, 1)[0]);
+    focusAfter.current = { index: to, control };
+    onChange(next);
+  }
+  return <div className="sort-editor">
+    <ol ref={list} aria-label="Sort order">{rows.map((key, index) => {
+      const name = labelOf(key);
+      const words = SORT_FIELDS[key.field] ?? { asc: "Ascending", desc: "Descending" };
+      return <li key={key.field}>
+        <span className="sort-position">{index ? "Then" : "Sort"}</span>
+        <select aria-label={index ? `Sort key ${index + 1}` : "Sort"} value={key.field}
+          onChange={e => update(index, { field: e.target.value as AttributeKey })}>
+          {[key.field, ...unused].sort((a, b) => FIELDS.indexOf(a) - FIELDS.indexOf(b)).map(field =>
+            <option key={field} value={field}>{SORT_FIELDS[field]?.label ?? field}</option>)}</select>
+        <select aria-label={`${name} direction`} value={key.direction}
+          onChange={e => update(index, { direction: e.target.value as SortKey["direction"] })}>
+          <option value="asc">{words.asc}</option><option value="desc">{words.desc}</option></select>
+        <select aria-label={`${name} unknown values`} value={key.null_ordering}
+          onChange={e => update(index, { null_ordering: e.target.value as SortKey["null_ordering"] })}>
+          <option value="unknown_last">Unknown last</option><option value="unknown_first">Unknown first</option></select>
+        <span className="sort-actions">
+          <button type="button" className="icon-button" data-control="up" aria-label={`Move ${name} up`} disabled={!index}
+            onClick={() => move(index, index - 1, "up")}><ChevronUpIcon size={16} /></button>
+          <button type="button" className="icon-button" data-control="down" aria-label={`Move ${name} down`} disabled={index === rows.length - 1}
+            onClick={() => move(index, index + 1, "down")}><ChevronDownIcon size={16} /></button>
+          <button type="button" className="icon-button" aria-label={`Remove ${name} from sort`} disabled={rows.length === 1}
+            onClick={() => { focusAfter.current = { index: Math.max(0, index - 1), control: "field" }; onChange(rows.filter((_, i) => i !== index)); }}>
+            <CloseIcon size={16} /></button>
+        </span>
+      </li>;
+    })}</ol>
+    <button type="button" disabled={rows.length >= MAX_SORT_KEYS || !unused.length}
+      onClick={() => {
+        focusAfter.current = { index: rows.length, control: "field" };
+        onChange([...rows, { field: unused[0], direction: "asc", null_ordering: "unknown_last" }]);
+      }}><PlusIcon size={16} />Add sort key</button>
+  </div>;
+}

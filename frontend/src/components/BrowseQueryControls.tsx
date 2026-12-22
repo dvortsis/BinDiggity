@@ -2,8 +2,9 @@ import { useId, useState } from "react";
 import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, GalleryIcon, ThreadedIcon, FilterIcon, LayersIcon,
   UserIcon, TagIcon, CalendarIcon, DatabaseIcon, ShieldIcon, ChevronDownIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon } from "./Icons";
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
-  type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr, type SortKey } from "../contracts";
+  type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr } from "../contracts";
 import { ignoreKey } from "./interaction";
+import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
 import { normalizePredicateText } from "./queryValidation";
 
 export interface BrowseQuery {
@@ -18,10 +19,6 @@ export function clearBrowseFilters(query: BrowseQuery): BrowseQuery {
 
 export const contentTypes: readonly ContentType[] = ["photos", "videos", "archives", "unidentified"];
 const filterFields = ["filename", "sender", "extension", "subject"] as const;
-const sortLabels: Partial<Record<AttributeKey, string>> = { post_date_utc: "Date", filename: "Filename", size_bytes: "Size", sender: "Sender" };
-const directionLabels: Partial<Record<AttributeKey, [string, string]>> = {
-  post_date_utc: ["Oldest", "Newest"], filename: ["A–Z", "Z–A"], size_bytes: ["Smallest", "Largest"], sender: ["A–Z", "Z–A"],
-};
 export const titleCase = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
 const CONTENT_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
 export function ContentTabs({ value, onChange, counts }: {
@@ -102,8 +99,6 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   function update(patch: Partial<QueryAst>, resetBranch = false) {
     onQueryChange({ ...query, ast: { ...ast, ...patch }, branch: resetBranch ? null : branch });
   }
-  const sort: SortKey = ast.sort_keys[0] ?? { field: "post_date_utc", direction: "desc", null_ordering: "unknown_last" };
-  const changeSort = (patch: Partial<SortKey>) => update({ sort_keys: [{ ...sort, ...patch }, ...ast.sort_keys.slice(1)] });
   const selectors = ast.member_selector?.node === "and" ? ast.member_selector.value : ast.member_selector ? [ast.member_selector] : [];
   function setSelectors(parts: MemberExpr[]) {
     update({ member_selector: !parts.length ? null : parts.length === 1 ? parts[0] : { node: "and", value: parts } });
@@ -127,8 +122,6 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   }
   const sender = filterValue("sender", "eq");
   const posted = filterValue("post_date_utc", "gte_i64");
-  const directions = directionLabels[sort.field] ?? ["Ascending", "Descending"];
-  const sortText = `${sortLabels[sort.field] ?? sort.field} (${directions[sort.direction === "asc" ? 0 : 1]})`;
   const minimumSize = filterValue("size_bytes", "gte_i64");
   const sizePresets = [10, 100, 1000];
   const listed = new Set(groups.map(group => group.group_id));
@@ -221,20 +214,10 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
         <option value="">Any completeness</option><option value="structurally_complete">Structurally complete</option><option value="known_incomplete">Known incomplete</option><option value="unknown">Unknown completeness</option></select><ChevronDownIcon size={16} /></label>
       <div className="toolbar-end">
         <span className="toolbar-label">Sort:</span>
-        <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={`Sort by ${sortLabels[sort.field] ?? sort.field}, ${sort.direction === "asc" ? "ascending" : "descending"}`}>
-          <SortIcon size={16} />{sortText}<ChevronDownIcon size={16} /></button>
+        <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={sortDescription(ast.sort_keys)}>
+          <SortIcon size={16} />{sortSummary(ast.sort_keys)}<ChevronDownIcon size={16} /></button>
         <div popover="auto" id={sortId} className="panel browse-popover" aria-label="Sort options">
-          <label>Sort <select value={sort.field} onChange={e => changeSort({ field: e.target.value as AttributeKey })}>
-            {Object.entries(sortLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            {!["post_date_utc", "filename", "size_bytes", "sender"].includes(sort.field) && <option value={sort.field}>{sort.field}</option>}
-          </select></label>
-          <div className="segmented-control" role="group" aria-label="Sort direction">
-            {(["desc", "asc"] as const).map(direction => <button type="button" key={direction} aria-pressed={sort.direction === direction}
-              onClick={() => changeSort({ direction })}>{direction === "asc" ? "Ascending" : "Descending"}</button>)}</div>
-          <label>Unknown values <select value={sort.null_ordering}
-            onChange={e => changeSort({ null_ordering: e.target.value as SortKey["null_ordering"] })}>
-            <option value="unknown_last">Last</option><option value="unknown_first">First</option>
-          </select></label></div>
+          <SortEditor keys={ast.sort_keys} onChange={sort_keys => update({ sort_keys })} /></div>
         <button type="button" className="pill" onClick={onSaveSearch}><BookmarkIcon size={16} />Save search…</button>
       </div>
     </div>

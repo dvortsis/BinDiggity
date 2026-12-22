@@ -20,7 +20,7 @@ const groups = {
   Workspace: [["Ctrl+K", "Search or run a command"], ["/", "Search the catalog"], ["Alt+1 through Alt+8", "Open Home, Discover, Groups, Saved views, Queue, Downloads, Rules or Settings"], ["[", "Toggle navigation"], ["?", "Open shortcuts"]],
   "Browse & Selection": [["j / k", "Next or previous result"], ["Arrow keys", "Move between results"], ["Space / x", "Toggle selection"], ["Enter", "Inspect set or preview file"], ["i", "Toggle Details"], ["Escape", "Dismiss a layer or clear selection"]],
   Tabs: [["Left / Right", "Previous or next tab"], ["Home / End", "First or last tab"]],
-  "Media Viewer": [["Left / Right", "Previous or next file and stop slideshow"], ["Escape", "Close viewer"]],
+  "Media Viewer": [["Left / Right", "Previous or next file and stop slideshow"], ["f", "Enter or leave full screen"], ["d", "Dock the viewer beside results, or expand it"], ["Escape", "Leave full screen, or close viewer"]],
 };
 export function ShortcutReference() {
   const checked = useSingleCharacterShortcuts();

@@ -647,3 +647,21 @@ export function branchForBucket(key: AttributeKey, value: string | null): Member
   }
   return { node: "leaf", value: { op: "eq", field: key, value } };
 }
+
+/** How a video will be played. Only `ready` plans have a usable `mode`. */
+export interface PlaybackPlanDto {
+  status: "ready" | "unsupported" | "unavailable" | "blocked";
+  mode: "direct" | "remux" | "transcode";
+  reason: string | null;
+  duration_ms: number | null;
+  container: string | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  width: number | null;
+  height: number | null;
+  transcode_available: boolean;
+  transcode_enabled: boolean;
+}
+export interface PlaybackSeekDto { requested_ms: number; actual_ms: number }
+export interface PlaybackPolicyDto { remux: boolean; transcode: boolean }
+export interface PlaybackSettingsDto { policy: PlaybackPolicyDto; engine_available: boolean; engine_detail: string }
