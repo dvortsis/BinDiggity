@@ -557,16 +557,17 @@ mod tests {
         let root = unique_temp_dir("preset_plan_root");
         let folder = root.join("downloads/alt.binaries.test/2023-11-14");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("One.jpg"), b"mine").unwrap();
+        std::fs::write(folder.join("disk.jpg"), b"mine").unwrap();
         for (id, name) in [
             (1, "one.jpg"),
             (2, "two.jpg"),
             (3, "TWO.jpg"),
             (4, "One.jpg"),
+            (5, "disk.jpg"),
         ] {
             add_file(&c, id, "photos", name);
         }
-        let ids: Vec<_> = (1..=4).map(FileId).collect();
+        let ids: Vec<_> = (1..=5).map(FileId).collect();
         let template = "{group}/{date}";
         let plan = |collision| {
             Presets(&c)
@@ -578,14 +579,17 @@ mod tests {
             strict[1].dest_rel_path,
             "alt.binaries.test/2023-11-14/two.jpg"
         );
+        assert_eq!(strict[0].state, PlanState::Ready);
         assert_eq!(strict[1].state, PlanState::Ready);
-        assert_eq!(strict[2].state, PlanState::Conflict);
-        assert_eq!(strict[3].state, PlanState::Conflict);
+        for taken in &strict[2..] {
+            assert_eq!(taken.state, PlanState::Conflict, "{}", taken.dest_rel_path);
+        }
 
         let renamed = plan(Collision::Rename);
         assert_eq!(renamed[2].state, PlanState::Renamed);
         assert!(renamed[2].dest_rel_path.ends_with("/TWO (2).jpg"));
         assert!(renamed[3].dest_rel_path.ends_with("/One (2).jpg"));
+        assert!(renamed[4].dest_rel_path.ends_with("/disk (2).jpg"));
         // The same plan comes back when the user confirms.
         assert_eq!(plan(Collision::Rename), renamed);
     }
