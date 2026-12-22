@@ -103,64 +103,88 @@ enum ParsedRange {
     Partial { start: u64, end: u64 },
 }
 
-fn parse_ascii_u64(s: &str) -> Result<u64, ()> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(());
+/// `Err` means a well-formed range that this file cannot satisfy (416). Malformed
+/// and multi-range requests are ignored, as RFC 9110 section 14.2 allows, so the
+/// client gets the whole file instead of an error.
+fn parse_single_range(headers: &HeaderMap, total: u64) -> Result<ParsedRange, ()> {
+    let mut values = headers.get_all(header::RANGE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return Ok(ParsedRange::Full);
+    };
+    let Some((start, end)) = value.to_str().ok().and_then(byte_range) else {
+        return Ok(ParsedRange::Full);
+    };
+    match (start, end) {
+        (None, Some(suffix)) if suffix > 0 && total > 0 => Ok(ParsedRange::Partial {
+            start: total.saturating_sub(suffix),
+            end: total - 1,
+        }),
+        (Some(start), end) if start < total => Ok(ParsedRange::Partial {
+            start,
+            end: end.map_or(total - 1, |end| end.min(total - 1)),
+        }),
+        _ => Err(()),
     }
-    s.parse::<u64>().map_err(|_| ())
 }
 
-fn parse_single_range(headers: &HeaderMap, total: u64) -> Result<ParsedRange, ()> {
-    let mut range_headers = headers.get_all(header::RANGE).iter();
-    let Some(hdr) = range_headers.next() else {
-        return Ok(ParsedRange::Full);
+/// The single range of a valid `bytes=` header: first and last position, or a
+/// suffix length in second place when the first is absent.
+fn byte_range(value: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let (unit, spec) = value.trim().split_once('=')?;
+    let (start, end) = spec.trim().split_once('-')?;
+    // Positions past u64 are valid syntax and lie beyond any file.
+    let position = |s: &str| match s {
+        "" => Some(None),
+        _ if s.bytes().all(|b| b.is_ascii_digit()) => Some(Some(s.parse().unwrap_or(u64::MAX))),
+        _ => None,
     };
-    if range_headers.next().is_some() {
-        return Err(());
-    }
-    let raw = hdr.to_str().map_err(|_| ())?.trim();
-    let Some((unit, spec)) = raw.split_once('=') else {
-        return Err(());
+    let range = (position(start)?, position(end)?);
+    let valid = match range {
+        (None, None) => false,
+        (Some(start), Some(end)) => start <= end,
+        _ => true,
     };
-    // RFC 9110 §14.2: a server MUST ignore a Range header with an unknown range unit.
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return Ok(ParsedRange::Full);
-    }
-    if spec.contains(',') {
-        return Err(());
-    }
-    let spec = spec.trim();
-    let Some((start_s, end_s)) = spec.split_once('-') else {
-        return Err(());
-    };
-    if total == 0 {
-        return Err(());
-    }
-    if start_s.is_empty() {
-        let suffix = parse_ascii_u64(end_s)?;
-        if suffix == 0 {
-            return Err(());
+    (unit.eq_ignore_ascii_case("bytes") && valid).then_some(range)
+}
+
+#[cfg(test)]
+mod range_header_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_and_multiple_ranges_are_ignored_and_only_unsatisfiable_ones_fail() {
+        let parse = |values: &[&str], total| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(header::RANGE, HeaderValue::from_str(value).unwrap());
+            }
+            parse_single_range(&headers, total).map(|range| match range {
+                ParsedRange::Full => None,
+                ParsedRange::Partial { start, end } => Some((start, end)),
+            })
+        };
+        for (value, expected) in [
+            ("bytes=0-9", Ok(Some((0, 9)))),
+            ("bytes=90-", Ok(Some((90, 99)))),
+            ("bytes=-10", Ok(Some((90, 99)))),
+            ("bytes=-500", Ok(Some((0, 99)))),
+            ("bytes=5-99999999999999999999999", Ok(Some((5, 99)))),
+            ("bytes=100-", Err(())),
+            ("bytes=99999999999999999999999-", Err(())),
+            ("bytes=-0", Err(())),
+            ("bytes=0-1,5-6", Ok(None)),
+            ("bytes=9-5", Ok(None)),
+            ("bytes=-", Ok(None)),
+            ("bytes=a-b", Ok(None)),
+            ("bytes", Ok(None)),
+            ("items=0-9", Ok(None)),
+        ] {
+            assert_eq!(parse(&[value], 100), expected, "{value}");
         }
-        let start = total.saturating_sub(suffix);
-        return Ok(ParsedRange::Partial {
-            start,
-            end: total - 1,
-        });
+        assert_eq!(parse(&["bytes=0-1", "bytes=3-4"], 100), Ok(None));
+        assert_eq!(parse(&["bytes=0-"], 0), Err(()));
+        assert_eq!(parse(&[], 100), Ok(None));
     }
-    let start = parse_ascii_u64(start_s)?;
-    if start >= total {
-        return Err(());
-    }
-    let end = if end_s.is_empty() {
-        total - 1
-    } else {
-        let end = parse_ascii_u64(end_s)?;
-        if end < start {
-            return Err(());
-        }
-        end.min(total - 1)
-    };
-    Ok(ParsedRange::Partial { start, end })
 }
 
 struct MediaChunkStream {

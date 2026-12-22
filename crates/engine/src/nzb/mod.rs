@@ -313,6 +313,15 @@ pub fn parse_nzb(bytes: &[u8]) -> Result<Vec<ParsedNzbFile>, ContractError> {
                     }
                 }
             }
+            // `&amp;` and the like arrive as their own event between text pieces.
+            Event::GeneralRef(name) => {
+                if let Some(cap) = capture.as_mut() {
+                    let text = unescape_xml(&format!("&{};", &*name))?;
+                    match cap {
+                        Capture::Group(s) | Capture::Segment { text: s, .. } => s.push_str(&text),
+                    }
+                }
+            }
             Event::CData(t) => {
                 if let Some(cap) = capture.as_mut() {
                     let text: &str = t.as_ref();
@@ -356,7 +365,7 @@ pub fn parse_nzb(bytes: &[u8]) -> Result<Vec<ParsedNzbFile>, ContractError> {
             },
             Event::Eof => break,
             // Declarations, comments, processing instructions and DOCTYPE are inert, but any
-            // other event inside captured text (e.g. an entity reference) is refused.
+            // other event inside captured text is refused.
             _ => {
                 if capture.is_some() {
                     return Err(malformed("unsupported content inside group or segment"));
@@ -844,6 +853,16 @@ mod tests {
         let dir = unique_temp_dir(label);
         let catalog = SqliteCatalog::open(&dir.join("catalog")).unwrap();
         (catalog, dir)
+    }
+
+    /// F-027: an escaped character inside a Message-ID or group name.
+    #[test]
+    fn escaped_text_is_decoded_and_unknown_entities_are_refused() {
+        let xml = nzb(&[("a.jpg", &[(1, "&lt;x&amp;y&#38;z$1@test&gt;")])]);
+        let files = parse_nzb(xml.as_bytes()).unwrap();
+        assert_eq!(files[0].segments[0].message_id, "x&y&z$1@test");
+        let custom = nzb(&[("a.jpg", &[(1, "x&secret;y@test")])]);
+        assert!(parse_nzb(custom.as_bytes()).is_err());
     }
 
     #[test]

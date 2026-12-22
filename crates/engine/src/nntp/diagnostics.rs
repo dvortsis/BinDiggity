@@ -157,7 +157,7 @@ impl Pool {
             return report.finish();
         }
         let Some(tcp) = report
-            .run("connect", self.connect(), |_| {
+            .run("connect", self.dial(), |_| {
                 format!("Port {} answered.", endpoint.port)
             })
             .await

@@ -374,7 +374,7 @@ async fn phase1_vertical_slice_end_to_end_gate() {
             subject: String::from_utf8_lossy(&row.subject).into_owned(),
             sender: Some(String::from_utf8_lossy(&row.from).into_owned()),
             post_date_utc: Some(1_765_627_200 + idx as i64),
-            declared_bytes: Some(row.bytes as i64),
+            declared_bytes: row.bytes.map(|n| n as i64),
             epoch_id,
             article_number: row.number.article_number as i64,
             observed_at_utc: 1_765_627_210,

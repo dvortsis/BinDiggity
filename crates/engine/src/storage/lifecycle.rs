@@ -1198,13 +1198,14 @@ pub fn restore_tier_a_bundle(
     tx.commit().map_err(persist)?;
     drop(handle);
 
-    // Both are replaced by name. A restored watch starts from the files that exist now.
+    // Both are replaced by name. A restored watch stays off until the user
+    // has looked at it and turns it on (CFW-024).
     let watches = Watches(catalog);
     let existing = watches.list()?;
     for entry in &bundle.watches {
         let current = existing.iter().find(|w| w.name == entry.watch.name.trim());
         let id = watches.save(current.map(|w| w.watch_id), &entry.watch)?;
-        watches.set_enabled(id, entry.enabled)?;
+        watches.set_enabled(id, false)?;
         result.restored_watches += 1;
     }
     let presets = Presets(catalog);
@@ -1585,8 +1586,7 @@ mod tests {
             search_phrase: Some("cats".into()),
             include_existing: false,
         };
-        let watch = Watches(&catalog).save(None, &watch).unwrap();
-        Watches(&catalog).set_enabled(watch, false).unwrap();
+        Watches(&catalog).save(None, &watch).unwrap();
         let preset = PresetInput {
             name: "By group".into(),
             path_template: "{group}".into(),
