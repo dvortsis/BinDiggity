@@ -104,15 +104,21 @@ pub struct ParsedSubject {
     pub content_type: ContentType,
     /// Numbered `(0/n)`: the text that introduces a posting, not a part of it.
     pub part_zero: bool,
+    /// Carries a part counter such as `(1/12)`.
+    pub counted: bool,
 }
 
 /// Overview size, headers included, under which a post may be just text.
 const TEXT_POST_BYTES: u64 = 8 * 1024;
+/// Overview size under which there is no room for a JPEG picture or a video next
+/// to the article's own headers. PNG and GIF files can be this small.
+const NO_ROOM_BYTES: u64 = 1536;
 
 /// Whether this is most likely a reply or an introduction that only mentions a
 /// file. Replies copy the subject, filename and counter of the post they answer.
 /// Real files are posted under `Re:` subjects too, so size decides, and the last
-/// part of a multipart file may be small.
+/// part of a multipart file may be small. Posting software adds a counter, so a
+/// tiny post without one that names a picture is text as well.
 fn is_text_post(subject: &str, parsed: &ParsedSubject, bytes: Option<u64>) -> bool {
     let reply = subject
         .trim_start()
@@ -122,6 +128,12 @@ fn is_text_post(subject: &str, parsed: &ParsedSubject, bytes: Option<u64>) -> bo
                 .iter()
                 .any(|known| tag.trim_end().eq_ignore_ascii_case(known))
         });
+    let ext = parsed.filename.as_deref().and_then(|f| f.rsplit_once('.'));
+    let needs_room = parsed.content_type == ContentType::Videos
+        || ext.is_some_and(|(_, e)| ["jpg", "jpeg"].iter().any(|j| e.eq_ignore_ascii_case(j)));
+    if !parsed.counted && needs_room && bytes.is_some_and(|n| n < NO_ROOM_BYTES) {
+        return true;
+    }
     let last_of_many = parsed.total_parts > 1 && parsed.part_number == parsed.total_parts;
     bytes.is_some_and(|n| n < TEXT_POST_BYTES) && (parsed.part_zero || reply && !last_of_many)
 }
@@ -256,6 +268,7 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
     let content_type = classify_extension(filename.as_deref());
     ParsedSubject {
         part_zero,
+        counted: marker.is_some(),
         filename,
         part_number,
         total_parts,

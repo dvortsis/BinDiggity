@@ -1138,7 +1138,11 @@ async fn text_replies_and_introductions_are_not_listed_as_photos() {
         ("AW: Trains engine.jpg (1/3)", 3_000, false),
         ("Trains engine.jpg (0/1)", 900, false),
         (r#"Trains "engine.jpg" yEnc (00/12)"#, 5_000, false),
+        (r#"Neon Saturn - "saturn.jpg"  yEnc"#, 1_159, false),
         // Real files, whatever their subject starts with.
+        (r#"Neon Saturn - "small.jpg" yEnc"#, 2_400, true),
+        (r#"Neon Saturn - "last.jpg" yEnc (9/9)"#, 900, true),
+        (r#"Neon Saturn - "dot.gif" yEnc"#, 900, true),
         (r#"Re: Trains - "request1.jpg" yEnc (1/1)"#, 240_000, true),
         ("Re: Trains request2.jpg (1/2)", 390_000, true),
         ("Re: Trains request2.jpg (2/2)", 2_000, true),

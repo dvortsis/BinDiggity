@@ -5,6 +5,7 @@ mod governor;
 #[cfg(test)]
 mod tests;
 mod wire;
+mod xzver;
 use crate::jobs::date_search::DateSearch;
 use bindiggity_contracts::{
     EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
@@ -19,7 +20,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -132,6 +133,27 @@ struct PoolInner {
     /// The last search for a date window in each group, to continue or reuse.
     date_searches: Mutex<BTreeMap<String, (Instant, DateSearch)>>,
     counters: Counters,
+    compressed: CompressedOverview,
+}
+
+/// How `XZVER` works out with this provider. A provider that offers it but answers
+/// badly is asked for plain overview until the pool is rebuilt.
+#[derive(Default)]
+struct CompressedOverview {
+    replies: AtomicU64,
+    /// Replies in a row that broke off. One may be an ordinary lost connection.
+    broken: AtomicU64,
+    off: AtomicBool,
+}
+
+const MAX_BROKEN_COMPRESSED_REPLIES: u64 = 2;
+
+impl CompressedOverview {
+    fn give_up(&self, reason: &dyn std::fmt::Display) {
+        if !self.off.swap(true, Ordering::Relaxed) {
+            tracing::warn!(%reason, "compressed overview does not work; using plain overview");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -214,6 +236,7 @@ impl Pool {
             connection_cap: max_connections.get(),
             tap: Mutex::new(tap),
             counters: Counters::default(),
+            compressed: CompressedOverview::default(),
             idle: Mutex::default(),
             date_searches: Mutex::default(),
         })))
@@ -308,6 +331,11 @@ impl Pool {
     /// crawls check this between requests and hand theirs over.
     pub fn contended(&self) -> bool {
         self.0.slots.load().1 > 0
+    }
+
+    /// Overview replies that arrived compressed by `XZVER` and were used.
+    pub fn compressed_overviews(&self) -> u64 {
+        self.0.compressed.replies.load(Ordering::Relaxed)
     }
 
     /// Running count of the times a crawl or download had a request ready and no connection
@@ -812,7 +840,7 @@ impl Client {
 
         let deadline = Instant::now() + OVERVIEW_DEADLINE;
         let mut summary = OverviewStreamSummary::default();
-        let Some(mut block) = timeout_at(deadline, self.overview_block(first, last))
+        let Some(mut rows) = timeout_at(deadline, self.overview_rows(first, last))
             .await
             .map_err(|_| Error::Interrupted)??
         else {
@@ -826,7 +854,7 @@ impl Client {
             if Instant::now() >= deadline {
                 return Err(Error::Interrupted);
             }
-            let Some(line) = timeout_at(deadline, block.next_line())
+            let Some(line) = timeout_at(deadline, rows.next_line())
                 .await
                 .map_err(|_| Error::Interrupted)??
             else {
@@ -856,7 +884,8 @@ impl Client {
             }
         }
         // next_line consumed the dot. Guard the lease during the final callback too.
-        block.client.ready = false;
+        let client = rows.client();
+        client.ready = false;
         if !chunk.records.is_empty() || !chunk.unresolved.is_empty() {
             summary.deliver(chunk, &mut on_chunk)?;
         }
@@ -865,15 +894,15 @@ impl Client {
         }
         summary.unresolved_numbers.sort_unstable();
         summary.unresolved_numbers.dedup();
-        block.client.ready = true;
+        client.ready = true;
         Ok(summary)
     }
 
-    async fn overview_block(
+    async fn overview_rows(
         &mut self,
         first: ScopedArticleNumber,
         last: ScopedArticleNumber,
-    ) -> Result<Option<Block<'_>>> {
+    ) -> Result<Option<Rows<'_>>> {
         if self.number(first.article_number)? != first || self.number(last.article_number)? != last
         {
             return Err(Error::EpochConflict);
@@ -890,6 +919,15 @@ impl Client {
         }
         let range = format!("{lo}-{hi}");
         let reservation = self.reserve((hi - lo + 1).saturating_mul(OVERVIEW_ROW_ESTIMATE))?;
+        if self.offers_xzver()
+            && let Some(rows) = self.compressed_overview(&range).await?
+        {
+            return Ok(Some(Rows::Unpacked {
+                client: self,
+                rows,
+                at: 0,
+            }));
+        }
         let result = if self.capabilities().contains_key("OVER") {
             self.command(&format!("OVER {range}"), &[224]).await
         } else {
@@ -911,7 +949,53 @@ impl Client {
             }
         }
         self.reservation = Some(reservation);
-        Ok(Some(Block::new(self)))
+        Ok(Some(Rows::Wire(Block::new(self))))
+    }
+
+    fn offers_xzver(&mut self) -> bool {
+        self.pool.0.endpoint.compress
+            && !self.pool.0.compressed.off.load(Ordering::Relaxed)
+            && self.capabilities().contains_key("XZVER")
+            && !self.session().wire.compressed()
+    }
+
+    /// The rows from `XZVER`, or `None` when plain overview has to be asked for on
+    /// this connection. An empty range is left to plain overview as well.
+    async fn compressed_overview(&mut self, range: &str) -> Result<Option<Vec<u8>>> {
+        let pool = self.pool.clone();
+        let state = &pool.0.compressed;
+        match self.command(&format!("XZVER {range}"), &[224]).await {
+            Ok(_) => {}
+            Err(Error::Status(420 | 423)) => return Ok(None),
+            Err(Error::Status(code)) if self.ready => {
+                state.give_up(&format_args!("status {code}"));
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        // Compression that makes a reply larger than the plain one is of no use.
+        let body = match self.session().wire.body(MAX_OVERVIEW_BYTES).await {
+            Ok(body) => body,
+            Err(error) => {
+                if state.broken.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_BROKEN_COMPRESSED_REPLIES
+                {
+                    state.give_up(&error);
+                }
+                return Err(error);
+            }
+        };
+        self.ready = true;
+        state.broken.store(0, Ordering::Relaxed);
+        match xzver::unpack(&body, MAX_OVERVIEW_BYTES) {
+            Ok(rows) => {
+                state.replies.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(rows))
+            }
+            Err(fault) => {
+                state.give_up(&fault);
+                Ok(None)
+            }
+        }
     }
 
     async fn article_command(
@@ -1285,6 +1369,42 @@ impl YencBlockError {
         match self {
             Self::Transport(err) => err.failure_class(),
             Self::Decode(_) => FailureClass::IntegrityOrSecurity,
+        }
+    }
+}
+
+/// Overview rows, read from the connection or unpacked from a compressed reply.
+enum Rows<'a> {
+    Wire(Block<'a>),
+    Unpacked {
+        client: &'a mut Client,
+        rows: Vec<u8>,
+        at: usize,
+    },
+}
+
+impl<'a> Rows<'a> {
+    async fn next_line(&mut self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Wire(block) => block.next_line().await,
+            Self::Unpacked { rows, at, .. } => {
+                let rest = &rows[*at..];
+                // Some servers compress the terminator too.
+                if rest.is_empty() || rest == b".\r\n" {
+                    return Ok(None);
+                }
+                let len = memchr::memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
+                *at += len;
+                let line = rest[..len].strip_suffix(b"\n").unwrap_or(&rest[..len]);
+                Ok(Some(line.strip_suffix(b"\r").unwrap_or(line).to_vec()))
+            }
+        }
+    }
+
+    fn client(self) -> &'a mut Client {
+        match self {
+            Self::Wire(block) => block.client,
+            Self::Unpacked { client, .. } => client,
         }
     }
 }

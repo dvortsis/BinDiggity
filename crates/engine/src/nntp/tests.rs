@@ -1077,3 +1077,172 @@ async fn empty_group_overview_succeeds_and_truncated_yenc_body_never_completes()
     let map = ExtentMap::new(empty_payload.len() as u64);
     assert!(!map.is_structurally_complete());
 }
+
+fn overview_row(number: u64) -> String {
+    format!(
+        "{number}\tpost {number}\ta@b\tFri, 1 May 2026 12:00:00 +0000\t<{number}@x>\t\t100\t2\r\n"
+    )
+}
+
+/// A command and the reply to it.
+type Exchange = (&'static str, Option<Vec<u8>>);
+
+/// Serves the scripted exchanges, one list per connection. A reply of `None`
+/// closes the connection halfway through it.
+async fn scripted_pool(
+    capabilities: &'static str,
+    sessions: Vec<Vec<Exchange>>,
+) -> (Pool, tokio::task::JoinHandle<()>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), true);
+    endpoint.credentials = None;
+    let acceptor = tls_acceptor(&cert);
+    let server = tokio::spawn(async move {
+        for session in sessions {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut wire = acceptor.accept(tcp).await.unwrap();
+            wire.write_all(b"200 ready\r\n").await.unwrap();
+            let caps = format!("101 capabilities\r\nVERSION 2\r\n{capabilities}.\r\n");
+            let greeting = [
+                ("CAPABILITIES", Some(caps.into_bytes())),
+                ("GROUP alt.test", Some(b"211 3 1 3 alt.test\r\n".to_vec())),
+            ];
+            for (command, reply) in greeting.into_iter().chain(session) {
+                let mut bytes = vec![0; command.len() + 2];
+                wire.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(String::from_utf8(bytes).unwrap(), format!("{command}\r\n"));
+                let Some(reply) = reply else {
+                    wire.write_all(b"224 follows\r\n=ybegin line=128 size=-1\r\nabc")
+                        .await
+                        .unwrap();
+                    break;
+                };
+                wire.write_all(&reply).await.unwrap();
+                wire.flush().await.unwrap();
+            }
+            let _ = wire.shutdown().await;
+        }
+    });
+    (Pool::new(endpoint, NonZeroUsize::MIN).unwrap(), server)
+}
+
+async fn grouped(pool: &Pool) -> (Client, GroupInfo) {
+    let mut client = pool.acquire().await.unwrap();
+    let info = client
+        .group("alt.test", GroupId(1), EpochId(1))
+        .await
+        .unwrap();
+    (client, info)
+}
+
+fn plain_overview() -> Vec<u8> {
+    format!(
+        "224 follows\r\n{}.\r\n",
+        (1..=3).map(overview_row).collect::<String>()
+    )
+    .into_bytes()
+}
+
+fn compressed_overview(rows: &[u8]) -> Vec<u8> {
+    [b"224 follows\r\n", &xzver::tests::pack(rows)[..], b".\r\n"].concat()
+}
+
+const OFFERS_XZVER: &str = "OVER\r\nXZVER\r\n";
+
+#[tokio::test]
+async fn compressed_overview_gives_the_same_rows_and_keeps_the_session() {
+    let rows: String = (1..=3).map(overview_row).collect();
+    // A terminator inside the compressed data is not a row either.
+    let dotted = format!("{rows}.\r\n");
+    let bad_row = rows.replacen("2\tpost", "x\tpost", 1);
+    let ok = |rows: &str| Some(compressed_overview(rows.as_bytes()));
+    let (pool, server) = scripted_pool(
+        OFFERS_XZVER,
+        vec![vec![
+            ("XZVER 1-3", ok(&rows)),
+            ("XZVER 1-3", ok(&dotted)),
+            ("XZVER 1-3", ok(&bad_row)),
+            ("XZVER 1-3", Some(b"423 empty\r\n".to_vec())),
+            ("OVER 1-3", Some(b"423 empty\r\n".to_vec())),
+            ("XZVER 1-3", ok(&rows)),
+        ]],
+    )
+    .await;
+    let (mut client, info) = grouped(&pool).await;
+    for (count, unresolved) in [(3, 0), (3, 0), (2, 1), (0, 0), (3, 0)] {
+        let overview = client.overview(info.low, info.high).await.unwrap();
+        assert_eq!(overview.records.len(), count);
+        assert_eq!(overview.unresolved.len(), unresolved);
+    }
+    assert_eq!(pool.compressed_overviews(), 4);
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn bad_compressed_overview_falls_back_to_plain_on_the_same_session() {
+    let mut damaged = compressed_overview(overview_row(1).as_bytes());
+    let at = damaged.len() / 2;
+    damaged[at] ^= 1;
+    let bomb = compressed_overview(&vec![b'x'; MAX_OVERVIEW_BYTES + 1]);
+    for reply in [
+        damaged,
+        bomb,
+        b"224 follows\r\nnot compressed\r\n.\r\n".to_vec(),
+        b"500 what?\r\n".to_vec(),
+        b"502 not for you\r\n".to_vec(),
+    ] {
+        let (pool, server) = scripted_pool(
+            OFFERS_XZVER,
+            vec![vec![
+                ("XZVER 1-3", Some(reply)),
+                ("OVER 1-3", Some(plain_overview())),
+                // Not tried again.
+                ("OVER 1-3", Some(plain_overview())),
+            ]],
+        )
+        .await;
+        let (mut client, info) = grouped(&pool).await;
+        for _ in 0..2 {
+            let overview = client.overview(info.low, info.high).await.unwrap();
+            assert_eq!(overview.records.len(), 3);
+        }
+        assert_eq!(pool.compressed_overviews(), 0);
+        drop(client);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn compressed_overview_that_keeps_breaking_off_is_given_up() {
+    let (pool, server) = scripted_pool(
+        OFFERS_XZVER,
+        vec![
+            vec![("XZVER 1-3", None)],
+            vec![("XZVER 1-3", None)],
+            vec![("OVER 1-3", Some(plain_overview()))],
+        ],
+    )
+    .await;
+    for _ in 0..2 {
+        let (mut client, info) = grouped(&pool).await;
+        let error = client.overview(info.low, info.high).await.unwrap_err();
+        assert!(matches!(error, Error::Interrupted), "{error}");
+    }
+    let (mut client, info) = grouped(&pool).await;
+    let overview = client.overview(info.low, info.high).await.unwrap();
+    assert_eq!(overview.records.len(), 3);
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn compressed_overview_is_only_used_when_offered() {
+    let script = || vec![vec![("OVER 1-3", Some(plain_overview()))]];
+    let (pool, server) = scripted_pool("OVER\r\n", script()).await;
+    let (mut client, info) = grouped(&pool).await;
+    client.overview(info.low, info.high).await.unwrap();
+    drop(client);
+    server.await.unwrap();
+}
