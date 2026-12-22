@@ -1166,7 +1166,7 @@ impl PolicyEngine<'_> {
         }
         if count(
             "SELECT count(*) FROM filesystem_operations
-             WHERE file_id=?1 AND state IN ('staging','publishing')",
+             WHERE file_id=?1 AND (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials)))",
         )? > 0
         {
             return Err(ContractError::ExternalFileConflict(format!(

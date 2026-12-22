@@ -8,7 +8,7 @@ use tokio_rustls::client::TlsStream;
 
 // Bound memory even when a peer never sends a newline, including after inflation.
 const MAX_LINE: usize = 1024 * 1024;
-const CHUNK: usize = 8192;
+const CHUNK: usize = 32 * 1024;
 pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Wire {
@@ -23,6 +23,7 @@ pub(super) struct Wire {
     plain: Vec<u8>,
     pos: usize,
     stream_end: bool,
+    chunk: Vec<u8>,
 }
 
 impl Wire {
@@ -38,6 +39,7 @@ impl Wire {
             plain: Vec::new(),
             pos: 0,
             stream_end: false,
+            chunk: Vec::new(),
         }
     }
 
@@ -73,7 +75,15 @@ impl Wire {
     async fn refill(&mut self) -> Result<()> {
         self.plain.clear();
         self.pos = 0;
-        let mut chunk = [0; CHUNK];
+        // On the heap: a buffer this size would bloat every future that holds it.
+        let mut chunk = mem::take(&mut self.chunk);
+        chunk.resize(CHUNK, 0);
+        let result = self.refill_with(&mut chunk).await;
+        self.chunk = chunk;
+        result
+    }
+
+    async fn refill_with(&mut self, chunk: &mut [u8]) -> Result<()> {
         loop {
             if self.stream_end {
                 return Err(Error::Interrupted);
@@ -81,7 +91,7 @@ impl Wire {
             if let Some(dec) = &mut self.decoder {
                 let before = (dec.total_in(), dec.total_out());
                 let status = dec
-                    .decompress(&self.raw[self.raw_pos..], &mut chunk, FlushDecompress::None)
+                    .decompress(&self.raw[self.raw_pos..], chunk, FlushDecompress::None)
                     .map_err(|_| Error::Protocol)?;
                 self.raw_pos += (dec.total_in() - before.0) as usize;
                 let produced = (dec.total_out() - before.1) as usize;
@@ -100,7 +110,7 @@ impl Wire {
                     continue;
                 }
             }
-            let n = self.tls.read(&mut chunk).await?;
+            let n = self.tls.read(chunk).await?;
             if n == 0 {
                 return Err(Error::Interrupted);
             }
@@ -129,6 +139,36 @@ impl Wire {
             .map_err(|_| Error::Interrupted)?
     }
 
+    /// Reads a multiline block through its terminating `.` line and returns it
+    /// still dot-stuffed, without the terminator. The caller is positioned right
+    /// after the status line, which counts as a line start.
+    pub(super) async fn body(&mut self, max: usize) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            if self.pos == self.plain.len() {
+                self.settle().await;
+                timeout(IO_TIMEOUT, self.refill())
+                    .await
+                    .map_err(|_| Error::Interrupted)??;
+            }
+            let from = body.len();
+            body.extend_from_slice(&self.plain[self.pos..]);
+            if let Some(end) = terminator(&body, from) {
+                self.pos = self.plain.len() - (body.len() - end - 3);
+                body.truncate(end);
+                return if body.len() > max {
+                    Err(Error::Limit)
+                } else {
+                    Ok(body)
+                };
+            }
+            self.pos = self.plain.len();
+            if body.len() > max.saturating_add(3) {
+                return Err(Error::Limit);
+            }
+        }
+    }
+
     async fn read_line(&mut self) -> Result<Vec<u8>> {
         let mut line = Vec::new();
         loop {
@@ -151,5 +191,42 @@ impl Wire {
                 return Ok(line);
             }
         }
+    }
+}
+
+/// Offset of the terminating `.\r\n` line, given that `body[..from]` holds none
+/// apart from a possible prefix of one in its last bytes.
+fn terminator(body: &[u8], from: usize) -> Option<usize> {
+    if body.starts_with(b".\r\n") {
+        return Some(0);
+    }
+    let mut at = from.saturating_sub(4);
+    // A yEnc line never contains LF, so this visits about one byte per line.
+    while let Some(i) = memchr::memchr(b'\n', &body[at..]) {
+        let lf = at + i;
+        if lf > 0 && body[lf - 1] == b'\r' && body[lf + 1..].starts_with(b".\r\n") {
+            return Some(lf + 1);
+        }
+        at = lf + 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::terminator;
+
+    #[test]
+    fn terminator_is_found_at_any_split_and_not_inside_stuffed_lines() {
+        let body = b"a\r\n..b\r\n.. \r\nc.\r\n.\r\n222 next";
+        let end = 17;
+        assert_eq!(&body[end..end + 3], b".\r\n");
+        for split in 0..body.len() {
+            let first = terminator(&body[..split], 0);
+            let found = first.or_else(|| terminator(body, split));
+            assert_eq!(found, Some(end), "split at {split}");
+        }
+        assert_eq!(terminator(b".\r\n", 0), Some(0));
+        assert_eq!(terminator(b"..\r\n", 0), None);
     }
 }

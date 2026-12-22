@@ -15,6 +15,7 @@ pub mod policies;
 pub mod presets;
 pub mod query;
 pub mod reconstruction;
+pub mod repair;
 pub mod retrieval;
 mod settings;
 pub mod storage;

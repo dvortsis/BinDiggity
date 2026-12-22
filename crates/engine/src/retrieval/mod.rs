@@ -1,12 +1,30 @@
-//! Verified multi-provider article retrieval with primary -> fill fallback and ExtentMap reconstruction.
+//! Verified multi-provider article retrieval with primary -> fill fallback.
+//!
+//! [`retrieve_to_stage`] assembles a file of any size on disk. [`retrieve_verified_file`]
+//! assembles a small one in memory for previews. [`reader`] serves byte ranges of large
+//! files without fetching the rest.
+
+mod assemble;
+mod fetch;
+pub mod reader;
+
+pub use assemble::DownloadProgress;
+pub(crate) use assemble::FREE_RESERVE;
+pub use fetch::MAX_ARTICLE_BYTES;
 
 use crate::catalog::SqliteCatalog;
-use crate::nntp::{Error as NntpError, Pool, Selector, YencBlockError};
-use crate::reconstruction::{ExtentMap, Part, VariantId, YencDecoder};
+use crate::nntp::Pool;
+use crate::reconstruction::{DecodeError, ExtentMap, Part, VariantId};
+use crate::storage::{PrivateRootManager, StageDigest, StagedFile};
 use bindiggity_contracts::{ContractError, FailureClass, FileId};
+use fetch::{Decoded, SegmentError, fetch_mime, fetch_segment};
+use std::sync::atomic::AtomicBool;
 
-/// Maximum single-file in-memory reconstruction size allowed by [`retrieve_verified_file`] (128 MiB).
+/// Largest file [`retrieve_verified_file`] assembles in memory (128 MiB). Downloads
+/// and ranged reads have no such limit.
 pub const MAX_IN_MEMORY_RETRIEVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Articles fetched at once for one in-memory file.
+const MEMORY_LANES: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct VerifiedPayload {
@@ -16,93 +34,43 @@ pub struct VerifiedPayload {
     pub variant_id: VariantId,
 }
 
-fn nntp_fail(err: NntpError) -> ContractError {
-    ContractError::Persistence(format!(
-        "NNTP retrieval error ({:?}): {err}",
-        err.failure_class()
-    ))
-}
-
-fn block_fail(err: YencBlockError) -> ContractError {
-    ContractError::Persistence(format!(
-        "segment decode failed ({:?}): {err}",
-        err.failure_class()
-    ))
-}
-
-/// Attempts per pool for one segment. A pooled session can be closed by the
-/// provider while idle, so one transient failure is retried on a new session.
-const SEGMENT_ATTEMPTS_PER_POOL: usize = 2;
-
-async fn fetch_segment(
+/// Fetches every missing part of `file_id` into `stage`, in parallel, trying the
+/// pools in order for each article. Parts already in the stage are kept. On success
+/// the stage is complete and the digest describes the bytes on disk. On failure the
+/// verified parts stay recorded for the next attempt.
+pub async fn retrieve_to_stage(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
     pools: &[&Pool],
-    message_id: &str,
-) -> Result<(Part, Vec<u8>), ContractError> {
-    let mut last_err: Option<ContractError> = None;
-
-    for pool in pools {
-        for attempt in 0..SEGMENT_ATTEMPTS_PER_POOL {
-            let retry_transient = attempt + 1 < SEGMENT_ATTEMPTS_PER_POOL;
-            let mut client = match pool.acquire().await {
-                Ok(c) => c,
-                Err(e)
-                    if matches!(
-                        e.failure_class(),
-                        FailureClass::SourceAbsent | FailureClass::TransientRemote
-                    ) =>
-                {
-                    last_err = Some(nntp_fail(e));
-                    break;
-                }
-                // Another provider that the user configured may still have allowance.
-                Err(e @ NntpError::AllowanceExhausted) => {
-                    last_err = Some(nntp_fail(e));
-                    break;
-                }
-                Err(e) => return Err(nntp_fail(e)),
-            };
-            // The session returns to the pool when `client` drops, unless a
-            // partial response retired it. It is never closed per segment.
-            let block = match client.body(Selector::MessageId(message_id)).await {
-                Ok(b) => b,
-                Err(e) if e.failure_class() == FailureClass::TransientRemote => {
-                    last_err = Some(nntp_fail(e));
-                    if retry_transient {
-                        continue;
-                    }
-                    break;
-                }
-                Err(e)
-                    if e.failure_class() == FailureClass::SourceAbsent
-                        || matches!(e, NntpError::AllowanceExhausted) =>
-                {
-                    last_err = Some(nntp_fail(e));
-                    break;
-                }
-                Err(e) => return Err(nntp_fail(e)),
-            };
-            let decoder =
-                YencDecoder::new(Vec::new()).with_max_part_bytes(MAX_IN_MEMORY_RETRIEVE_BYTES);
-            match block.decode_yenc(decoder).await {
-                Ok(res) => return Ok(res),
-                Err(e)
-                    if matches!(
-                        e.failure_class(),
-                        FailureClass::SourceAbsent
-                            | FailureClass::TransientRemote
-                            | FailureClass::IntegrityOrSecurity
-                    ) =>
-                {
-                    last_err = Some(block_fail(e));
-                    break;
-                }
-                Err(e) => return Err(block_fail(e)),
-            }
-        }
+    file_id: FileId,
+    stage: &mut StagedFile,
+    cancel: &AtomicBool,
+    report: &mut (dyn FnMut(DownloadProgress) + Send),
+) -> Result<StageDigest, ContractError> {
+    require_pools(pools)?;
+    assemble::Assembly {
+        root,
+        catalog,
+        pools: pools.iter().map(|p| (*p).clone()).collect(),
+        cancel,
     }
+    .run(file_id, stage, report)
+    .await
+}
 
-    Err(last_err
-        .unwrap_or_else(|| ContractError::Persistence(format!("segment {message_id} unavailable"))))
+fn require_pools(pools: &[&Pool]) -> Result<(), ContractError> {
+    if pools.is_empty() {
+        return Err(ContractError::Persistence(
+            "no NNTP provider pools configured for retrieval".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn too_large(size: u64) -> ContractError {
+    ContractError::Persistence(format!(
+        "yEnc declared file_size {size} exceeds MAX_IN_MEMORY_RETRIEVE_BYTES ({MAX_IN_MEMORY_RETRIEVE_BYTES})"
+    ))
 }
 
 /// Fetches every segment for `file_id` across `pools` (primary -> fill fallback on `SourceAbsent`,
@@ -113,11 +81,7 @@ pub async fn retrieve_verified_file(
     pools: &[&Pool],
     file_id: FileId,
 ) -> Result<VerifiedPayload, ContractError> {
-    if pools.is_empty() {
-        return Err(ContractError::Persistence(
-            "no NNTP provider pools configured for retrieval".into(),
-        ));
-    }
+    require_pools(pools)?;
     let segments = catalog.get_file_segments(file_id)?;
     if segments.is_empty() {
         return Err(ContractError::InvalidQuery(format!(
@@ -125,44 +89,53 @@ pub async fn retrieve_verified_file(
             file_id.get()
         )));
     }
-
-    let mut map: Option<(ExtentMap, VariantId)> = None;
-    for seg in &segments {
-        let (part, data) = fetch_segment(pools, &seg.message_id).await?;
-        match &mut map {
-            None => {
-                if part.file_size > MAX_IN_MEMORY_RETRIEVE_BYTES {
-                    return Err(ContractError::Persistence(format!(
-                        "yEnc declared file_size {} exceeds MAX_IN_MEMORY_RETRIEVE_BYTES ({MAX_IN_MEMORY_RETRIEVE_BYTES})",
-                        part.file_size
-                    )));
-                }
-                let mut em = ExtentMap::new(part.file_size);
-                let vid = em.insert(0, &seg.message_id, &part, &data).map_err(|e| {
-                    ContractError::Persistence(format!("extent insert failed: {e}"))
-                })?;
-                map = Some((em, vid));
-            }
-            Some((em, vid)) => {
-                let new_vid = em
-                    .insert(*vid, &seg.message_id, &part, &data)
-                    .map_err(|e| {
-                        ContractError::Persistence(format!("extent insert failed: {e}"))
-                    })?;
-                *vid = new_vid;
+    let pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
+    let ids: Vec<String> = segments.into_iter().map(|s| s.message_id).collect();
+    let first = match fetch_segment(&pools, &ids[0]).await {
+        Err(err) if err.class == FailureClass::IntegrityOrSecurity && ids.len() == 1 => {
+            match fetch_mime(&pools, &ids[0]).await {
+                Ok(data) => Ok(Decoded::Yenc(whole_part(data.len()), data)),
+                Err(_) => Err(err),
             }
         }
+        other => other,
+    };
+    if let Ok(Decoded::Yenc(part, _)) = &first
+        && part.file_size > MAX_IN_MEMORY_RETRIEVE_BYTES
+    {
+        return Err(too_large(part.file_size));
+    }
+    let parts = fetch_all(&pools, &ids, first).await?;
+
+    let mut map: Option<(ExtentMap, VariantId)> = None;
+    let mut failure = None;
+    for (id, part) in ids.iter().zip(assemble_legacy(parts)?) {
+        let (part, data) = match part {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                failure.get_or_insert(err.error);
+                continue;
+            }
+        };
+        if part.file_size > MAX_IN_MEMORY_RETRIEVE_BYTES {
+            return Err(too_large(part.file_size));
+        }
+        let (em, vid) = map.get_or_insert_with(|| (ExtentMap::new(part.file_size), 0));
+        *vid = em
+            .insert(*vid, id, &part, &data)
+            .map_err(|e| ContractError::Persistence(format!("extent insert failed: {e}")))?;
     }
 
     let Some((em, vid)) = map else {
-        return Err(ContractError::Persistence(
-            "no segments reconstructed".into(),
-        ));
+        return Err(failure
+            .unwrap_or_else(|| ContractError::Persistence("no segments reconstructed".into())));
     };
     if !em.is_structurally_complete() || !em.is_variant_complete(vid) {
-        return Err(ContractError::Persistence(
-            "reconstructed extent map is incomplete or ambiguous across variants".into(),
-        ));
+        return Err(failure.unwrap_or_else(|| {
+            ContractError::Persistence(
+                "reconstructed extent map is incomplete or ambiguous across variants".into(),
+            )
+        }));
     }
 
     let mut bytes = Vec::new();
@@ -185,6 +158,108 @@ pub async fn retrieve_verified_file(
     })
 }
 
+type Fetched = Result<Decoded, SegmentError>;
+type DecodedPart = Result<(Part, Vec<u8>), SegmentError>;
+
+/// Fetches the articles after the first in parallel and returns all in order.
+async fn fetch_all(
+    pools: &[Pool],
+    ids: &[String],
+    first: Fetched,
+) -> Result<Vec<Fetched>, ContractError> {
+    let mut out: Vec<Option<Fetched>> = ids.iter().map(|_| None).collect();
+    if let Err(err) = &first
+        && !err.is_local()
+    {
+        return first.map(|_| Vec::new()).map_err(|e| e.error);
+    }
+    out[0] = Some(first);
+    let lanes = pools[0].connection_limit().clamp(1, MEMORY_LANES);
+    let mut rest = (1..ids.len()).collect::<std::collections::VecDeque<_>>();
+    let mut running = tokio::task::JoinSet::new();
+    let mut buffered = 0u64;
+    loop {
+        while running.len() < lanes && !rest.is_empty() {
+            let depth = (rest.len() / lanes).clamp(1, fetch::PIPELINE_DEPTH);
+            let batch: Vec<usize> = rest.drain(..depth.min(rest.len())).collect();
+            let wanted: Vec<String> = batch.iter().map(|&i| ids[i].clone()).collect();
+            let pools = pools.to_vec();
+            running.spawn(async move {
+                let results = fetch::fetch_batch(&pools, &wanted, |_, d| Ok(d)).await;
+                batch.into_iter().zip(results).collect::<Vec<_>>()
+            });
+        }
+        let Some(done) = running.join_next().await else {
+            break;
+        };
+        for (i, result) in done.map_err(|e| ContractError::Persistence(e.to_string()))? {
+            match result {
+                Err(err) if !err.is_local() => return Err(err.error),
+                Ok(decoded) => {
+                    buffered += match &decoded {
+                        Decoded::Yenc(_, data) => data.len(),
+                        Decoded::Uu(fragment) => fragment.data.len(),
+                    } as u64;
+                    // Overlapping variants may exceed the file size, but not without bound.
+                    if buffered > 2 * MAX_IN_MEMORY_RETRIEVE_BYTES {
+                        return Err(too_large(buffered));
+                    }
+                    out[i] = Some(Ok(decoded));
+                }
+                err => out[i] = Some(err),
+            }
+        }
+    }
+    Ok(out.into_iter().flatten().collect())
+}
+
+fn whole_part(size: usize) -> Part {
+    Part {
+        file_size: size as u64,
+        range: 0..size as u64,
+        name: b"attachment".to_vec(),
+        part_crc32: None,
+        file_crc32: None,
+    }
+}
+
+/// Gives uuencoded parts, which carry no offsets, their place in the file. Requires
+/// `begin` in the first part, `end` in the last and every part in between.
+fn assemble_legacy(parts: Vec<Fetched>) -> Result<Vec<DecodedPart>, ContractError> {
+    if !matches!(parts.first(), Some(Ok(Decoded::Uu(_)))) {
+        return Ok(parts
+            .into_iter()
+            .map(|p| p.and_then(Decoded::yenc))
+            .collect());
+    }
+    let last = parts.len() - 1;
+    let mut fragments = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        match part.map_err(|e| e.error)? {
+            Decoded::Uu(f) if f.name.is_some() == (i == 0) && f.ended == (i == last) => {
+                fragments.push(f.data);
+            }
+            _ => return Err(SegmentError::from(DecodeError::Format).error),
+        }
+    }
+    let size: usize = fragments.iter().map(Vec::len).sum();
+    let mut at = 0;
+    Ok(fragments
+        .into_iter()
+        .map(|data| {
+            let range = at..at + data.len() as u64;
+            at = range.end;
+            Ok((
+                Part {
+                    range,
+                    ..whole_part(size)
+                },
+                data,
+            ))
+        })
+        .collect())
+}
+
 pub async fn retrieve_verified_range(
     catalog: &SqliteCatalog,
     pools: &[&Pool],
@@ -194,6 +269,11 @@ pub async fn retrieve_verified_range(
 ) -> Result<(Vec<u8>, u64), ContractError> {
     if start > end_inclusive {
         return Err(ContractError::InvalidQuery("reversed byte range".into()));
+    }
+    if end_inclusive - start >= MAX_IN_MEMORY_RETRIEVE_BYTES {
+        return Err(ContractError::InvalidQuery(
+            "byte range exceeds the in-memory limit".into(),
+        ));
     }
     let mut segments = catalog.get_file_segments(file_id)?;
     if segments.is_empty() {
@@ -225,18 +305,17 @@ pub async fn retrieve_verified_range(
         ));
     }
 
+    let pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
     let mut bytes = Vec::new();
     let mut size = None;
     for seg in segments
         .iter()
         .filter(|s| s.range_end > start && s.range_start <= end_inclusive)
     {
-        let (part, data) = fetch_segment(pools, &seg.message_id).await?;
-        if part.file_size > MAX_IN_MEMORY_RETRIEVE_BYTES {
-            return Err(ContractError::Persistence(
-                "declared file size exceeds retrieval limit".into(),
-            ));
-        }
+        let (part, data) = fetch_segment(&pools, &seg.message_id)
+            .await
+            .and_then(Decoded::yenc)
+            .map_err(|e| e.error)?;
         if end_inclusive >= part.file_size {
             return Err(outside());
         }

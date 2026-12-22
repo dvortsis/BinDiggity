@@ -561,7 +561,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 10] = [
+        let migrations: [(i64, &str, &str); 11] = [
             (
                 1,
                 "0001_init",
@@ -606,6 +606,11 @@ impl SqliteCatalog {
                 9,
                 "0009_hybrid_cold_store",
                 include_str!("../../../../migrations/0009_hybrid_cold_store.sql"),
+            ),
+            (
+                12,
+                "0012_downloads",
+                include_str!("../../../../migrations/0012_downloads.sql"),
             ),
             (
                 13,
@@ -1832,6 +1837,18 @@ impl SqliteCatalog {
              FROM local_copies ORDER BY local_copy_id DESC"
         ).map_err(persistence)?;
         stmt.query_map([], LocalCopyRow::from_row)
+            .map_err(persistence)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(persistence)
+    }
+
+    pub fn local_copies_of(&self, file_id: FileId) -> Result<Vec<LocalCopyRow>, ContractError> {
+        let handle = self.lock()?;
+        let mut stmt = handle.conn.prepare_cached(
+            "SELECT local_copy_id, file_id, managed_rel_path, blake3_hex, byte_size, state, verified_at_utc
+             FROM local_copies WHERE file_id=? ORDER BY local_copy_id DESC"
+        ).map_err(persistence)?;
+        stmt.query_map([file_id.get()], LocalCopyRow::from_row)
             .map_err(persistence)?
             .collect::<rusqlite::Result<_>>()
             .map_err(persistence)

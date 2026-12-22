@@ -4,7 +4,9 @@ pub mod probe;
 
 use crate::catalog::SqliteCatalog;
 use crate::nntp::{NetworkGovernor, Pool};
-use crate::retrieval::retrieve_verified_file;
+use crate::retrieval::reader::ArticleCache;
+pub use crate::retrieval::reader::MediaReader;
+use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, retrieve_verified_file};
 use crate::storage::PrivateRootManager;
 use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use serde::{Deserialize, Serialize};
@@ -193,6 +195,7 @@ pub struct MediaCoordinator {
     sources: Mutex<Sources>,
     payloads: Mutex<Cache<FileId>>,
     thumbnails: Mutex<Cache<(FileId, u32)>>,
+    articles: Arc<ArticleCache>,
 }
 
 impl MediaCoordinator {
@@ -207,6 +210,7 @@ impl MediaCoordinator {
             sources: Mutex::default(),
             payloads: Mutex::new(Cache::new(payload_budget_bytes)),
             thumbnails: Mutex::new(Cache::new(thumbnail_budget_bytes)),
+            articles: ArticleCache::new(payload_budget_bytes),
         })
     }
 
@@ -263,6 +267,7 @@ impl MediaCoordinator {
     pub fn purge_files(&self, file_ids: &[FileId]) {
         let ids: std::collections::HashSet<_> = file_ids.iter().copied().collect();
         self.payloads.lock().unwrap().purge(|id| ids.contains(&id));
+        self.articles.purge(|id| ids.contains(&id));
         self.thumbnails
             .lock()
             .unwrap()
@@ -400,6 +405,70 @@ impl MediaCoordinator {
         Ok(())
     }
 
+    /// Opens a file of any size for random access. A small file is retrieved whole and
+    /// verified as before. A large one is read from its finished local copy, or else
+    /// article by article as bytes are asked for, so opening it costs one article.
+    pub async fn open_reader(&self, file_id: FileId) -> Result<MediaReader, ContractError> {
+        self.check_access(file_id)?;
+        let (root, pools, budget) = {
+            let sources = self.sources.lock().unwrap();
+            let budget = self.payloads.lock().unwrap().budget;
+            (sources.root.clone(), sources.pools.clone(), budget)
+        };
+        let whole = budget.min(MAX_IN_MEMORY_RETRIEVE_BYTES);
+        let catalog = self.catalog.clone();
+        let (local, declared) = tokio::task::spawn_blocking(move || {
+            let local = match root {
+                Some(root) => open_local(&catalog, &root, file_id, whole)?,
+                None => None,
+            };
+            let declared: u64 = catalog
+                .get_file_segments(file_id)?
+                .iter()
+                .filter_map(|s| s.declared_bytes)
+                .fold(0, u64::saturating_add);
+            Ok::<_, ContractError>((local, declared))
+        })
+        .await
+        .map_err(|e| ContractError::Persistence(e.to_string()))??;
+        if let Some((file, size)) = local {
+            return Ok(MediaReader::from_file(file, size));
+        }
+        if declared > whole && !pools.is_empty() {
+            let pools = pools.iter().map(|p| p.as_ref().clone()).collect();
+            return MediaReader::open_remote(
+                self.catalog.clone(),
+                pools,
+                self.articles.clone(),
+                file_id,
+            )
+            .await;
+        }
+        self.get_or_retrieve(file_id)
+            .await
+            .map(MediaReader::from_bytes)
+    }
+
+    /// Opens a file for article-by-article reading even when it is small, so that one
+    /// missing article costs only the bytes it held.
+    pub(crate) async fn open_articles(
+        &self,
+        file_id: FileId,
+    ) -> Result<MediaReader, ContractError> {
+        self.check_access(file_id)?;
+        if let Some(root) = self.storage_root()
+            && let Some((file, size)) = open_local(&self.catalog, &root, file_id, 0)?
+        {
+            return Ok(MediaReader::from_file(file, size));
+        }
+        let pools = self.pools().iter().map(|p| p.as_ref().clone()).collect();
+        MediaReader::open_remote(self.catalog.clone(), pools, self.articles.clone(), file_id).await
+    }
+
+    pub(crate) fn catalog(&self) -> &Arc<SqliteCatalog> {
+        &self.catalog
+    }
+
     pub async fn get_or_create_thumbnail(&self, file_id: FileId, edge: u32) -> Reply {
         if !(16..=512).contains(&edge) {
             return Err(ContractError::InvalidQuery("invalid thumbnail edge".into()));
@@ -433,6 +502,7 @@ impl MediaCoordinator {
 
     pub fn purge_file(&self, file_id: FileId) {
         self.payloads.lock().unwrap().purge(|id| id == file_id);
+        self.articles.purge(|id| id == file_id);
         self.thumbnails
             .lock()
             .unwrap()
@@ -441,6 +511,7 @@ impl MediaCoordinator {
 
     pub fn purge_all(&self) {
         self.payloads.lock().unwrap().purge(|_| true);
+        self.articles.purge(|_| true);
         self.thumbnails.lock().unwrap().purge(|_| true);
     }
 
@@ -458,16 +529,17 @@ impl MediaCoordinator {
     }
 }
 
-fn read_local(
+/// Finalized local copies of `file_id` that still have their recorded size.
+pub(crate) fn local_files(
     catalog: &SqliteCatalog,
     root: &PrivateRootManager,
     file_id: FileId,
-) -> Result<Option<Vec<u8>>, ContractError> {
-    use std::io::Read;
+) -> Result<Vec<(std::fs::File, crate::catalog::LocalCopyRow)>, ContractError> {
+    let mut files = Vec::new();
     for row in catalog
-        .list_local_copies()?
+        .local_copies_of(file_id)?
         .into_iter()
-        .filter(|row| row.file_id == file_id && row.state == "finalized")
+        .filter(|row| row.state == "finalized")
     {
         let Some((parent, leaf)) = row.managed_rel_path.rsplit_once('/') else {
             continue;
@@ -481,11 +553,50 @@ fn read_local(
         let Ok(file) = open_managed(root, parent, leaf) else {
             continue;
         };
-        if !file
+        if file
             .metadata()
             .is_ok_and(|m| m.is_file() && m.len() == row.byte_size)
         {
-            continue;
+            files.push((file, row));
+        }
+    }
+    Ok(files)
+}
+
+/// A local copy larger than `larger_than`. Hashing it on every open would take
+/// minutes, so it is trusted while it has not been written since it was verified.
+fn open_local(
+    catalog: &SqliteCatalog,
+    root: &PrivateRootManager,
+    file_id: FileId,
+    larger_than: u64,
+) -> Result<Option<(std::fs::File, u64)>, ContractError> {
+    for (file, row) in local_files(catalog, root, file_id)? {
+        let modified = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|t| i64::try_from(t.as_secs()).ok());
+        if row.byte_size > larger_than && modified.is_some_and(|t| t <= row.verified_at_utc) {
+            return Ok(Some((file, row.byte_size)));
+        }
+    }
+    Ok(None)
+}
+
+fn read_local(
+    catalog: &SqliteCatalog,
+    root: &PrivateRootManager,
+    file_id: FileId,
+) -> Result<Option<Vec<u8>>, ContractError> {
+    use std::io::Read;
+    for (file, row) in local_files(catalog, root, file_id)? {
+        if row.byte_size > MAX_IN_MEMORY_RETRIEVE_BYTES {
+            return Err(ContractError::Persistence(format!(
+                "local copy of {} bytes is too large to hold in memory",
+                row.byte_size
+            )));
         }
         let mut bytes = Vec::new();
         if file

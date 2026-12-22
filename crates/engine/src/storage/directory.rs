@@ -21,6 +21,8 @@ pub(crate) enum OpenMode {
     Read,
     Remove,
     New,
+    /// Read and write an existing file.
+    Update,
     Lock,
 }
 
@@ -120,6 +122,9 @@ impl Directory {
                 OpenMode::New => {
                     opts.write(true).create_new(true);
                 }
+                OpenMode::Update => {
+                    opts.write(true);
+                }
                 OpenMode::Lock => {
                     opts.write(true).create(true);
                 }
@@ -133,6 +138,7 @@ impl Directory {
             let flags = match mode {
                 OpenMode::Read | OpenMode::Remove => libc::O_RDONLY,
                 OpenMode::New => libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                OpenMode::Update => libc::O_RDWR,
                 OpenMode::Lock => libc::O_RDWR | libc::O_CREAT,
             };
             let fd = unsafe {
@@ -155,7 +161,7 @@ impl Directory {
                 Ok(Some(file))
             }
             Err(err)
-                if matches!(mode, OpenMode::Read | OpenMode::Remove)
+                if matches!(mode, OpenMode::Read | OpenMode::Remove | OpenMode::Update)
                     && err.kind() == io::ErrorKind::NotFound =>
             {
                 Ok(None)

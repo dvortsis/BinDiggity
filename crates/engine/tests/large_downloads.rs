@@ -1,0 +1,610 @@
+//! Streamed, resumable downloads and ranged reads (F-001, MRC-005 to MRC-009).
+
+mod support;
+
+use bindiggity_contracts::{ContractError, ProviderEndpointId};
+use bindiggity_engine::accounts::{ProviderAccounts, UsagePolicyInput};
+use bindiggity_engine::catalog::{ProviderEndpointInput, SqliteCatalog};
+use bindiggity_engine::downloads::{
+    DownloadControl, download_and_publish, download_and_publish_cancellable,
+};
+use bindiggity_engine::media::MediaCoordinator;
+use bindiggity_engine::nntp::NetworkGovernor;
+use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use support::{Server, Synthetic, register, register_synthetic, temp_root};
+
+const PART: usize = 64 * 1024;
+
+struct Fixture {
+    root: Arc<PrivateRootManager>,
+    catalog: Arc<SqliteCatalog>,
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let dir = temp_root(label);
+        let root = PrivateRootManager::open(&dir).unwrap();
+        let catalog = SqliteCatalog::open(&dir.join("catalog")).unwrap();
+        Self {
+            root: Arc::new(root),
+            catalog: Arc::new(catalog),
+            dir,
+        }
+    }
+    fn inflight(&self) -> usize {
+        std::fs::read_dir(self.dir.join("downloads/.inflight")).map_or(0, Iterator::count)
+    }
+    fn count(&self, sql: &str) -> i64 {
+        support::open_db(&self.dir)
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn serve(file: &Arc<Synthetic>, absent: impl IntoIterator<Item = usize>) -> Arc<support::BodyFn> {
+    let (file, absent) = (file.clone(), absent.into_iter().collect::<HashSet<_>>());
+    Arc::new(move |id| {
+        let i = file.index(id).filter(|i| !absent.contains(i))?;
+        Some(file.body(i))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_download_falls_back_per_article_and_leaves_no_staging() {
+    let fx = Fixture::new("dl_parallel");
+    let file = Synthetic::new("movie.bin", 200 * PART as u64 + 777, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    // The first provider lacks every seventh part and has a damaged copy of part 5.
+    let broken = {
+        let (file, base) = (file.clone(), serve(&file, (0..201).step_by(7)));
+        Arc::new(move |id: &str| {
+            let mut body = base(id)?;
+            if file.index(id) == Some(5) {
+                let at = body.len() / 2;
+                body[at] = if body[at] == b'a' { b'b' } else { b'a' };
+            }
+            Some(body)
+        })
+    };
+    let primary = Server::start(Duration::from_millis(1), broken).await;
+    let fill = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let (a, b) = (primary.pool(1, 8), fill.pool(2, 2));
+    let out = download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&a, &b],
+        id,
+        DestinationRoot::Downloads,
+        "movie.bin",
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.byte_size, file.size);
+    let path = fx.dir.join("downloads/movie.bin");
+    file.assert_file(&path);
+    assert_eq!(
+        blake3::hash(&std::fs::read(&path).unwrap())
+            .to_hex()
+            .to_string(),
+        out.blake3_hex
+    );
+    assert_eq!(fx.inflight(), 0);
+    assert_eq!(fx.count("SELECT count(*) FROM download_partials"), 0);
+    assert!(primary.stats.connections.load(Ordering::SeqCst) > 1);
+    let expected: HashSet<String> = (0..201).step_by(7).chain([5]).map(|i| file.id(i)).collect();
+    assert_eq!(
+        fill.requested(),
+        expected,
+        "fill serves only what is needed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_parts_are_kept_and_only_they_are_fetched_after_a_restart() {
+    let mut fx = Fixture::new("dl_resume");
+    let file = Synthetic::new("set.rar", 60 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let first = Server::start(Duration::ZERO, serve(&file, [3, 40])).await;
+    let err = download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&first.pool(1, 4)],
+        id,
+        DestinationRoot::Downloads,
+        "set.rar",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("SourceAbsent") && err.contains("2 missing"),
+        "{err}"
+    );
+    assert!(!fx.dir.join("downloads/set.rar").exists());
+    assert_eq!(fx.inflight(), 1);
+
+    // Restart: reopen the root and catalog, and run startup reconciliation.
+    let dir = std::mem::take(&mut fx.dir);
+    drop(fx);
+    let fx = Fixture {
+        root: Arc::new(PrivateRootManager::open(&dir).unwrap()),
+        catalog: Arc::new(SqliteCatalog::open(&dir.join("catalog")).unwrap()),
+        dir,
+    };
+    let intents = FilesystemIntentManager::new(&fx.root, &fx.catalog);
+    assert_eq!(intents.reconcile_intents().unwrap().abandoned, 0);
+    assert_eq!(fx.inflight(), 1);
+
+    let second = Server::start(Duration::ZERO, serve(&file, [])).await;
+    download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&second.pool(1, 4)],
+        id,
+        DestinationRoot::Downloads,
+        "renamed/../set.rar".rsplit('/').next().unwrap(),
+    )
+    .await
+    .unwrap();
+    file.assert_file(&fx.dir.join("downloads/set.rar"));
+    assert_eq!(second.requested(), [file.id(3), file.id(40)].into());
+    assert_eq!(fx.inflight(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_damaged_on_disk_between_attempts_are_fetched_again() {
+    let fx = Fixture::new("dl_damage");
+    let file = Synthetic::new("a.bin", 20 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let partial = Server::start(Duration::ZERO, serve(&file, [19])).await;
+    download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&partial.pool(1, 2)],
+        id,
+        DestinationRoot::Downloads,
+        "a.bin",
+    )
+    .await
+    .unwrap_err();
+    let staged = std::fs::read_dir(fx.dir.join("downloads/.inflight"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged)
+            .unwrap();
+        f.seek(SeekFrom::Start(7 * PART as u64 + 100)).unwrap();
+        f.write_all(b"bit rot").unwrap();
+    }
+    let full = Server::start(Duration::ZERO, serve(&file, [])).await;
+    download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&full.pool(1, 2)],
+        id,
+        DestinationRoot::Downloads,
+        "a.bin",
+    )
+    .await
+    .unwrap();
+    file.assert_file(&fx.dir.join("downloads/a.bin"));
+    assert_eq!(full.requested(), [file.id(7), file.id(19)].into());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_download_keeps_its_parts_and_reports_bytes() {
+    let fx = Fixture::new("dl_cancel");
+    let file = Synthetic::new("b.bin", 300 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let server = Server::start(Duration::from_millis(3), serve(&file, [])).await;
+    let pool = server.pool(1, 4);
+    let cancel = AtomicBool::new(false);
+    let seen = Mutex::new(Vec::new());
+    let err = download_and_publish_cancellable(
+        &fx.root,
+        &fx.catalog,
+        &[&pool],
+        id,
+        DestinationRoot::Downloads,
+        "b.bin",
+        DownloadControl {
+            cancel: &cancel,
+            report: &mut |p| {
+                seen.lock().unwrap().push(p);
+                if p.bytes_done > 40 * PART as u64 {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(&err, ContractError::Persistence(m) if m.contains("cancelled")));
+    let seen = seen.into_inner().unwrap();
+    assert!(seen.windows(2).all(|w| w[0].bytes_done <= w[1].bytes_done));
+    assert_eq!(seen.last().unwrap().bytes_total, Some(file.size));
+    let kept = fx.count("SELECT count(*) FROM download_partial_extents");
+    assert!(kept >= 40, "{kept} parts kept");
+
+    server.stats.requests.lock().unwrap().clear();
+    download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&pool],
+        id,
+        DestinationRoot::Downloads,
+        "b.bin",
+    )
+    .await
+    .unwrap();
+    file.assert_file(&fx.dir.join("downloads/b.bin"));
+    assert_eq!(server.requested().len() as i64, 300 - kept);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outage_stops_early_as_transient_and_discard_frees_the_space() {
+    let fx = Fixture::new("dl_outage");
+    let file = Synthetic::new("c.bin", 400 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let server = Server::start(Duration::ZERO, serve(&file, [])).await;
+    server.stats.drop_after.store(50, Ordering::SeqCst);
+    let err = download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&server.pool(1, 4)],
+        id,
+        DestinationRoot::Downloads,
+        "c.bin",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("TransientRemote"), "{err}");
+    assert!(
+        server.requested().len() < 200,
+        "stops instead of asking for all"
+    );
+    assert_eq!(fx.inflight(), 1);
+    let intents = FilesystemIntentManager::new(&fx.root, &fx.catalog);
+    assert_eq!(intents.discard_partials(id).unwrap(), 1);
+    assert_eq!(fx.inflight(), 0);
+
+    // Kept parts do not stop the user from deleting the file, and are swept after it.
+    server.stats.drop_after.store(80, Ordering::SeqCst);
+    let pool = server.pool(1, 4);
+    let retry = download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&pool],
+        id,
+        DestinationRoot::Downloads,
+        "c.bin",
+    )
+    .await;
+    assert!(retry.is_err());
+    assert_eq!(fx.inflight(), 1);
+    support::open_db(&fx.dir)
+        .execute("DELETE FROM filesystem_operations", [])
+        .unwrap();
+    assert_eq!(fx.count("SELECT count(*) FROM download_partials"), 0);
+    assert_eq!(intents.sweep_orphaned_stages().unwrap(), 1);
+    assert_eq!(fx.inflight(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contradicting_overlap_and_wrong_size_never_publish() {
+    let yenc = |begin: usize, data: &[u8], size: usize| {
+        let mut b = format!(
+            "=ybegin part=1 total=2 line=128 size={size} name=x\r\n=ypart begin={} end={}\r\n",
+            begin + 1,
+            begin + data.len()
+        )
+        .into_bytes();
+        b.extend(data.iter().map(|c| c.wrapping_add(42)));
+        b.extend_from_slice(
+            format!(
+                "\r\n=yend size={} part=1 pcrc32={:08x}\r\n",
+                data.len(),
+                crc32fast::hash(data)
+            )
+            .as_bytes(),
+        );
+        b
+    };
+    for (label, second, wanted) in [
+        ("agree", yenc(4, b"efghij", 10), None),
+        ("contradict", yenc(4, b"eXghij", 10), Some("contradict")),
+        ("size", yenc(6, b"ghij", 11), Some("1 damaged")),
+    ] {
+        let fx = Fixture::new(label);
+        let id = register(&fx.dir, 1, "x", &[("<1@x>".into(), 6), ("<2@x>".into(), 6)]);
+        let first = yenc(0, b"abcdef", 10);
+        let server = Server::start(
+            Duration::ZERO,
+            Arc::new(move |id| {
+                Some(if id == "<1@x>" {
+                    first.clone()
+                } else {
+                    second.clone()
+                })
+            }),
+        )
+        .await;
+        let result = download_and_publish(
+            &fx.root,
+            &fx.catalog,
+            &[&server.pool(1, 2)],
+            id,
+            DestinationRoot::Downloads,
+            "x",
+        )
+        .await;
+        let path = fx.dir.join("downloads/x");
+        match wanted {
+            None => {
+                result.unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), b"abcdefghij");
+            }
+            Some(text) => {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains(text), "{label}: {err}");
+                assert!(!path.exists());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_uuencode_and_mime_posts_download() {
+    let fx = Fixture::new("dl_legacy");
+    let line = |data: &[u8]| {
+        let mut out = vec![32 + data.len() as u8];
+        for g in data.chunks(3) {
+            let b = [g[0], *g.get(1).unwrap_or(&0), *g.get(2).unwrap_or(&0)];
+            for v in [
+                b[0] >> 2,
+                (b[0] & 3) << 4 | b[1] >> 4,
+                (b[1] & 15) << 2 | b[2] >> 6,
+                b[2] & 63,
+            ] {
+                out.push(if v == 0 { b'`' } else { 32 + v });
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+        out
+    };
+    let data: Vec<u8> = (0..45 * 40 + 7u32).map(|i| (i * 31 % 251) as u8).collect();
+    let lines: Vec<Vec<u8>> = data.chunks(45).map(line).collect();
+    let mut parts = [b"begin 644 old.jpg\r\n".to_vec(), Vec::new(), Vec::new()];
+    for (i, l) in lines.iter().enumerate() {
+        let part = &mut parts[(i / 15).min(2)];
+        if l[0] == b'.' {
+            part.push(b'.');
+        }
+        part.extend_from_slice(l);
+    }
+    parts[2].extend_from_slice(b"`\r\nend\r\n");
+    let missing_end = AtomicBool::new(true);
+    let flag = Arc::new(missing_end);
+    let server = {
+        let flag = flag.clone();
+        Server::start(
+            Duration::ZERO,
+            Arc::new(move |id| match id {
+                "<u1@x>" => Some(parts[0].clone()),
+                "<u2@x>" => Some(parts[1].clone()),
+                "<u3@x>" if !flag.load(Ordering::SeqCst) => Some(parts[2].clone()),
+                "<m@x>" => Some(
+                    b"From: a@b.test\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: application/octet-stream; name=\"data.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\nAQIDBA==\r\n"
+                        .to_vec(),
+                ),
+                _ => None,
+            }),
+        )
+        .await
+    };
+    let pool = server.pool(1, 4);
+    let uu = register(
+        &fx.dir,
+        1,
+        "old.jpg",
+        &[
+            ("<u1@x>".into(), 900),
+            ("<u2@x>".into(), 900),
+            ("<u3@x>".into(), 900),
+        ],
+    );
+    let get = async |id, name| {
+        download_and_publish(
+            &fx.root,
+            &fx.catalog,
+            &[&pool],
+            id,
+            DestinationRoot::Downloads,
+            name,
+        )
+        .await
+    };
+    // Without its last part the file must not be mistaken for a shorter complete one.
+    assert!(get(uu, "old.jpg").await.is_err());
+    assert!(get(uu, "old.jpg").await.is_err());
+    flag.store(false, Ordering::SeqCst);
+    get(uu, "old.jpg").await.unwrap();
+    assert_eq!(
+        std::fs::read(fx.dir.join("downloads/old.jpg")).unwrap(),
+        data
+    );
+
+    let mime = register(&fx.dir, 2, "data.bin", &[("<m@x>".into(), 200)]);
+    get(mime, "data.bin").await.unwrap();
+    assert_eq!(
+        std::fs::read(fx.dir.join("downloads/data.bin")).unwrap(),
+        [1, 2, 3, 4]
+    );
+
+    // A root without the finished copies, so that this reads from the provider.
+    let empty = Fixture::new("dl_legacy_empty");
+    let media = MediaCoordinator::new(fx.catalog.clone(), 1 << 20, 1 << 20);
+    media.attach_storage_and_pools(empty.root.clone(), vec![Arc::new(pool.clone())]);
+    assert_eq!(*media.get_or_retrieve(uu).await.unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ranged_reads_of_a_huge_file_fetch_only_the_articles_they_touch() {
+    let fx = Fixture::new("dl_reader");
+    // 8 GiB, which could neither be held nor downloaded within this test.
+    let part = 1024 * 1024;
+    let file = Synthetic::new("huge.mkv", 8 * 1024 * 1024 * 1024 + 5, part);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let server = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let media = MediaCoordinator::new(fx.catalog.clone(), 16 * 1024 * 1024, 1 << 20);
+    media.attach_storage_and_pools(fx.root.clone(), vec![Arc::new(server.pool(1, 4))]);
+    let reader = media.open_reader(id).await.unwrap();
+    assert!(reader.is_remote());
+    assert_eq!(reader.len(), file.size);
+    let at = 5000 * part as u64 + (part as u64 - 10);
+    let tail = reader.read_at(at, 100).await.unwrap();
+    assert_eq!(tail[..], file.data(5000)[part - 10..]);
+    let next = reader.read_at(at + 10, 16).await.unwrap();
+    assert_eq!(&next[..], b"0000000000005001");
+    let end = reader.read_at(file.size - 5, 100).await.unwrap();
+    assert_eq!(end[..], b"0000000000008192"[..5]);
+    assert!(reader.read_at(file.size, 10).await.unwrap().is_empty());
+    assert!(server.requested().len() < 20);
+
+    fx.catalog.record_personal_block(id).unwrap();
+    assert!(matches!(
+        reader.read_at(100 * part as u64, 10).await,
+        Err(ContractError::Unauthorized(_))
+    ));
+    assert!(media.open_reader(id).await.is_err());
+}
+
+/// Two configured accounts, of which the first may transfer `allowance` bytes.
+fn accounts(fx: &Fixture, governor: &NetworkGovernor, allowance: u64) -> [ProviderEndpointId; 2] {
+    let ids = ["primary", "fill"].map(|role| {
+        let input = ProviderEndpointInput {
+            name: role.into(),
+            host: format!("{role}.example"),
+            port: 563,
+            tls_mode: "implicit_tls".into(),
+            role: role.into(),
+            max_connections: 8,
+        };
+        let saved = fx.catalog.upsert_provider_endpoint(None, &input).unwrap();
+        saved.endpoint_id
+    });
+    set_allowance(fx, governor, ids[0], Some(allowance));
+    ids
+}
+
+fn set_allowance(
+    fx: &Fixture,
+    governor: &NetworkGovernor,
+    id: ProviderEndpointId,
+    allowance_bytes: Option<u64>,
+) {
+    let accounts = ProviderAccounts {
+        catalog: &fx.catalog,
+        governor,
+    };
+    accounts.save().unwrap();
+    let policy = UsagePolicyInput {
+        allowance_bytes,
+        reset_at_utc: None,
+        reset_timezone: None,
+        allow_optional: false,
+        reported_remaining_bytes: None,
+    };
+    accounts.set_policy(id, &policy, 1).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_parts_stop_at_the_allowance_and_continue_elsewhere_or_later() {
+    const ALLOWANCE: u64 = 6 * 1024 * 1024;
+    let fx = Fixture::new("dl_allowance");
+    let file = Synthetic::new("a.bin", 200 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let governor = Arc::new(NetworkGovernor::default());
+    let [first, second] = accounts(&fx, &governor, ALLOWANCE);
+    let server = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let pool = server.pool(first.get(), 4);
+    pool.attach_governor(governor.clone());
+    let get = |pools: Vec<bindiggity_engine::nntp::Pool>, name: &'static str| {
+        let fx = &fx;
+        async move {
+            let refs: Vec<_> = pools.iter().collect();
+            let to = DestinationRoot::Downloads;
+            download_and_publish(&fx.root, &fx.catalog, &refs, id, to, name).await
+        }
+    };
+
+    let err = get(vec![pool.clone()], "a.bin").await.unwrap_err();
+    let err = err.to_string();
+    assert!(
+        err.contains("allowance") && err.contains("UserOrConfigAction"),
+        "{err}"
+    );
+    let used = pool.meter().observed();
+    assert!(used > 0 && used <= ALLOWANCE, "{used}");
+    assert_eq!(pool.meter().reserved(), 0);
+    let kept = server.requested();
+    assert!(!kept.is_empty() && kept.len() < 100, "{}", kept.len());
+    assert_eq!(fx.inflight(), 1, "the finished parts stay");
+
+    let other = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let fill = other.pool(second.get(), 4);
+    fill.attach_governor(governor.clone());
+    get(vec![pool.clone(), fill], "a.bin").await.unwrap();
+    file.assert_file(&fx.dir.join("downloads/a.bin"));
+    assert!(pool.meter().observed() <= ALLOWANCE);
+    assert!(
+        other.requested().is_disjoint(&kept),
+        "nothing is paid twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_parts_obey_the_bandwidth_cap() {
+    let fx = Fixture::new("dl_bandwidth");
+    let file = Synthetic::new("a.bin", 48 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let governor = Arc::new(NetworkGovernor::default());
+    governor.set_bandwidth(Some(2 * 1024 * 1024));
+    let server = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let pool = server.pool(1, 4);
+    pool.attach_governor(governor);
+    let started = std::time::Instant::now();
+    download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&pool],
+        id,
+        DestinationRoot::Downloads,
+        "a.bin",
+    )
+    .await
+    .unwrap();
+    // 3 MiB at 2 MiB/s. The last reads of each connection are charged to later ones.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(1200), "{took:?}");
+    file.assert_file(&fx.dir.join("downloads/a.bin"));
+}

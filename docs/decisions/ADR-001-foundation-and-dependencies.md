@@ -48,6 +48,7 @@ The table above is the Phase 0 evaluation. The code has since diverged; these en
 | Catalog | `rusqlite 0.44.0` with `bundled`, `backup`, `vtab`, `functions` | FTS5 and `dbstat` are asserted from `PRAGMA compile_options` at startup. |
 | Cold tier | `rocksdb =0.25.0` / `librocksdb-sys =0.19.0` (RocksDB 11.8.1, static, LZ4 + zstd; `Apache-2.0`) plus a C++ `FileSystemWrapper` shim | Added for the unlimited-articles work. Linked but not opened by the shipped runtime; its adoption is an open owner decision (plan amendments §2). |
 | Logging | `tracing 0.1` + `tracing-subscriber 0.3` (`MIT`), `fmt` + `env-filter` to stderr | Added by the audit; before it no subscriber was installed and all events were dropped. Level via `BINDIGGITY_LOG` (default `info`). |
+| PAR2 repair | `rust-par2 0.2` (`MIT OR Apache-2.0`), `md-5 0.11` (`MIT OR Apache-2.0`) | Supplies the GF(2^16) arithmetic. Packet parsing, volume selection and the bounded-memory solver are in `crates/engine/src/repair`. Results were compared with the reference `par2` tool. |
 | Desktop bootstrap | Win32 folder picker and loopback bootstrap in `crates/desktop` | `tauri` is not a dependency; the WebView2 shell is planned. |
 | Frontend | React 19, TypeScript, Vite 6, Vitest 5, jsdom 31 | Radix, TanStack, Lucide, Playwright and axe-core are not dependencies. |
 | TLS crypto provider | `aws-lc-rs` only, for TLS and the Linux credential vault | `rustls` deprecates its `ring` provider for lacking post-quantum key exchange. `ring` is built only for the test simulator. |
