@@ -1723,6 +1723,9 @@ async fn crawl_estimate_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
+    if let Err(err) = crate::automation::require_network(&state) {
+        return err.into_response();
+    }
     let estimate = state.jobs_runner.estimate_crawl(payload);
     match tokio::time::timeout(std::time::Duration::from_secs(20), estimate).await {
         Ok(Ok(estimate)) => Json(estimate).into_response(),
