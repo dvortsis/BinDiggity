@@ -579,13 +579,23 @@ impl FilesystemIntentManager<'_> {
             .intents
             .lock()
             .map_err(|_| persist("intent lock poisoned"))?;
-        let mut op = stage.op.clone();
+        let StagedFile {
+            mut op,
+            file,
+            _live,
+            ..
+        } = stage;
         op.size = i64::try_from(digest.size).map_err(persist)?;
         op.digest = digest.blake3_hex.clone();
         let result = (|| {
             let (root, staging) = self.root_dirs(&op)?;
             let (parent, name) = destination(&root, &op.dest)?;
-            stage.file.sync_all().map_err(persist)?;
+            // Windows cannot remove the staging name while any handle to it is open, so
+            // the caller must have let go of every clone of this one.
+            let file =
+                Arc::into_inner(file).ok_or_else(|| persist("staged file is still in use"))?;
+            file.sync_all().map_err(persist)?;
+            drop(file);
             staging.sync()?;
             self.mark_publishing(&op)?;
             if link(&staging, &op.id, &parent, name)? != op.identity {
@@ -593,7 +603,11 @@ impl FilesystemIntentManager<'_> {
             }
             // The digest was just computed from this same file object.
             self.finish(&op, &root, &staging, &parent, Content::JustHashed)?;
-            self.cleanup(&op, &staging)?;
+            // The copy is published and recorded. A leftover staging name, for example one
+            // that a virus scanner holds open, is removed at the next start.
+            if let Err(err) = self.cleanup(&op, &staging) {
+                tracing::warn!(error = %err, "unable to remove a published staging file");
+            }
             Ok(())
         })();
         if let Err(err) = &result {

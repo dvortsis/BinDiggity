@@ -469,6 +469,8 @@ pub async fn repair_and_publish(
     let target_intact = blocks_of(&set.files[set.target], &good).all(|ok| ok);
     if target_intact && has_finished_copy(&sources, &outputs, set.target) {
         let position = outputs.iter().position(|o| o.index == set.target);
+        // Windows cannot delete a stage while `sources` still holds it open.
+        drop(sources);
         if let Some(position) = position {
             intents.discard_stage(outputs.swap_remove(position).stage)?;
         }
@@ -486,6 +488,9 @@ pub async fn repair_and_publish(
     } else {
         outputs.retain(|o| o.index == set.target);
     }
+
+    // `sources` holds stages open, and an open file cannot be published.
+    drop(sources);
 
     // The requested file first: a problem with another one must not hold it back.
     outputs.sort_by_key(|o| o.index != set.target);

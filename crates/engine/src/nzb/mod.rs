@@ -1321,6 +1321,74 @@ mod tests {
     }
 
     #[test]
+    fn imported_files_browse_under_the_groups_their_nzb_names() {
+        use crate::query::{QueryInputs, compile_browse, predicate_match_count};
+        use bindiggity_contracts::{
+            AttributeKey, FieldPredicate, MemberExpr, Projection, QueryAst, QueryScope,
+        };
+        let (db, dir) = catalog("nzb_browse");
+        let doc = nzb(&[("\"d.jpg\" yEnc (1/1)", &[(1, "d1@test.invalid")])]);
+        import_nzb_into_catalog(&db, doc.as_bytes()).unwrap();
+        let shown = |scope: QueryScope| {
+            let ast = QueryAst {
+                semantic_version: 1,
+                content_type: ContentType::Photos,
+                projection: Projection::Files,
+                scope,
+                set_gate: None,
+                member_selector: None,
+                hierarchy_keys: vec![],
+                sort_keys: vec![],
+                include_singletons_in_sets: true,
+                hide_known_incomplete: false,
+                evaluated_at_utc_secs: 0,
+                timezone_offset_secs: 0,
+                page_size: 50,
+            };
+            let inputs = QueryInputs {
+                inline_predicate_rules: Some(vec![]),
+                ..Default::default()
+            };
+            let request = compile_browse(&ast, &inputs).unwrap();
+            db.execute_file_query_page(&request, 0).unwrap().items.len()
+        };
+        assert_eq!(shown(QueryScope::FollowedGroups), 0);
+        let (_, group, _) = db
+            .ensure_provider_group_epoch("primary", "news.example", 563, "alt.binaries.test")
+            .unwrap();
+        db.set_group_followed(group, true).unwrap();
+        assert_eq!(shown(QueryScope::FollowedGroups), 1);
+        assert_eq!(shown(QueryScope::Group(group)), 1);
+        assert_eq!(shown(QueryScope::VirtualGroups(vec![group])), 1);
+        let rule = MemberExpr::Leaf(FieldPredicate::Eq {
+            field: AttributeKey::GroupName,
+            value: "alt.binaries.test".into(),
+        });
+        let matches = || predicate_match_count(&db.lock().unwrap().conn, &rule).unwrap();
+        assert_eq!(matches(), 1);
+        db.set_group_followed(group, false).unwrap();
+        assert_eq!(shown(QueryScope::FollowedGroups), 0);
+
+        // Once a crawl has seen the article, its real locations decide the groups.
+        let (_, other, epoch) = db
+            .ensure_provider_group_epoch("primary", "news.example", 563, "alt.other")
+            .unwrap();
+        db.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "INSERT INTO article_locations(epoch_id,article_number,article_id,observed_at_utc)
+                 SELECT ?1,1,article_id,0 FROM articles",
+                [epoch.get()],
+            )
+            .unwrap();
+        assert_eq!(shown(QueryScope::Group(group)), 0);
+        assert_eq!(shown(QueryScope::Group(other)), 1);
+        assert_eq!(matches(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn import_export_round_trip_and_duplicate_skip() {
         let (catalog, dir) = catalog("nzb_round_trip");
         let doc = nzb(&[
