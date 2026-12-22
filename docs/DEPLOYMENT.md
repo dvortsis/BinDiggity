@@ -24,6 +24,14 @@ On Unraid, choose a direct SSD pool path outside Mover such as `/mnt/cache/appda
 
 The catalog is one SQLite database in `<data root>/catalog`, on a local NVMe or SSD. Next to it, `message-index` holds a RocksDB index of Message-IDs. It is derived data: with the application stopped you can delete it, and the next crawl or import rebuilds it. Allow about 400 bytes per article, measured from 1 to 100 million synthetic articles.
 
+**Upgrading a large catalog.** The first start after an update can rewrite part of the catalog. For 10 million articles (4.8 GB) this took 45 to 80 seconds and up to 3.3 GB of extra disk space, and both grow with the catalog.
+- Startup needs as much free space as the catalog uses, plus 64 MB. With less, it stops with a message and changes nothing.
+- The log says when the upgrade starts and ends. After 10 seconds, the browser shows a page that waits for it.
+- Stopping it, a crash or a full disk loses nothing. The next start begins the upgrade again.
+- The Docker health check fails until it is finished. Don't let anything restart the container for that reason.
+- An older version cannot open an upgraded catalog. Make a backup first if you may want to go back.
+- Temporary files took up to 0.6 GB for 10 million articles. The Docker image keeps them on the data volume. Elsewhere they go to the system's temporary directory, or to `SQLITE_TMPDIR` on Linux.
+
 `BINDIGGITY_COLD_ROOT` has no effect on the running application, because the hybrid store is not connected to it. If it is set, startup still refuses an unsafe path. [ADR-003](decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md)
 
 ### Video playback

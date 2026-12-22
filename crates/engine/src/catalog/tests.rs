@@ -409,6 +409,68 @@ fn schema_five_upgrades_existing_searches_in_place() {
 }
 
 #[test]
+fn an_upgrade_that_cannot_finish_changes_nothing() {
+    let base = unique_temp_dir("upgrade_interrupted");
+    let path = base.join("catalog");
+    let mut handle = super::test_support::open_v4_catalog(&path);
+    handle
+        .conn
+        .execute_batch(
+            "INSERT INTO newsgroups(group_id,group_name,followed) VALUES(1,'alt.binaries.test',1);
+             INSERT INTO articles(article_id,message_id,raw_subject)
+             WITH n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
+             SELECT i, '<'||i||'@t>', 'subject '||i FROM n;",
+        )
+        .unwrap();
+    let state = |db: &rusqlite::Connection| -> (i64, i64, String) {
+        db.query_row(
+            "SELECT (SELECT max(version) FROM schema_migrations),
+                    (SELECT count(*) FROM sqlite_schema),
+                    (SELECT group_concat(article_id||message_id||raw_subject) FROM articles)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let old = state(&handle.conn);
+    assert_eq!(old.0, 4);
+
+    let err = SqliteCatalog::upgrade(&mut handle.conn, || Ok(1 << 20)).unwrap_err();
+    assert!(err.to_string().contains("free disk space"), "{err}");
+    assert_eq!(state(&handle.conn), old);
+
+    // A limit on the database's size fails the same way as a full disk, each time later.
+    let pages: i64 = handle
+        .conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap();
+    let mut failures = 0;
+    for limit in (pages..).step_by(7) {
+        handle
+            .conn
+            .query_row(&format!("PRAGMA max_page_count={limit}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        let Err(err) = SqliteCatalog::upgrade(&mut handle.conn, || Ok(u64::MAX)) else {
+            break;
+        };
+        assert!(err.to_string().contains("full"), "{limit}: {err}");
+        assert_eq!(state(&handle.conn), old);
+        failures += 1;
+    }
+    assert!(failures > 5, "{failures}");
+    drop(handle);
+
+    let catalog = SqliteCatalog::open(&path).unwrap();
+    assert!(count(&catalog, "PRAGMA foreign_keys") == 1);
+    let new = state(&catalog.lock().unwrap().conn);
+    assert_eq!((new.0, &new.2), (14, &old.2));
+    drop(catalog);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn removal_protects_predicates_locked_members_manifests_and_pending_writes() {
     use bindiggity_contracts::GroupId;
     let fx = Fixture::new("protected_removal");

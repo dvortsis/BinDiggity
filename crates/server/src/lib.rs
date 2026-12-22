@@ -11,6 +11,7 @@ pub mod range;
 mod schedule_api;
 pub mod scheduler;
 pub mod sse;
+mod startup;
 pub mod static_ui;
 pub mod worker;
 
@@ -120,14 +121,23 @@ pub async fn serve_application(
     static_dir: Option<std::path::PathBuf>,
     initialize: impl FnOnce(
         std::net::SocketAddr,
-    ) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error>>,
+    ) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error>>
+    + Send
+    + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    let state = initialize(listener.local_addr()?)?;
+    // Off the async threads, because upgrading a large catalog takes minutes.
+    let addr = listener.local_addr()?;
+    let starting =
+        tokio::task::spawn_blocking(move || initialize(addr).map_err(|err| err.to_string()));
+    let state = tokio::select! {
+        state = starting => state??,
+        () = startup::answer_while_starting(&listener) => unreachable!("it never ends"),
+    };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         address = %listener.local_addr()?,
