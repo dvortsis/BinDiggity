@@ -46,8 +46,9 @@ CREATE INDEX idx_files_match_subject ON files(normalized_subject, normalized_sen
 --
 -- One row per (newsgroup, logical file). Browsing a newsgroup previously had to
 -- walk file_segments -> article_locations -> numbering_epochs for every file.
--- The table is derived: triggers below keep it equal to that join, and it can be
--- rebuilt from those tables at any time.
+-- A file without any article location, known only from an NZB, is in the newsgroups
+-- that the NZB names (nzb_file_groups). The table is derived: triggers below keep it
+-- equal to those joins, and it can be rebuilt from those tables at any time.
 -- `kind` encodes files.content_type: 0 photos, 1 videos, 2 archives, 3 unidentified.
 CREATE TABLE file_groups (
     group_id INTEGER NOT NULL,
@@ -73,6 +74,18 @@ FROM file_segments s
 JOIN files f ON f.file_id = s.file_id
 JOIN article_locations l ON l.article_id = s.article_id
 JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id;
+
+CREATE INDEX idx_nzb_file_groups_name ON nzb_file_groups(group_name);
+INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+SELECT ng.group_id, CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END, f.file_id, f.post_date_utc
+FROM nzb_file_groups n
+CROSS JOIN newsgroups ng ON ng.group_name = n.group_name
+CROSS JOIN files f ON f.file_id = n.file_id
+WHERE 1
+  AND NOT EXISTS (
+    SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+    WHERE s.file_id = n.file_id)
+  AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
 
 INSERT INTO group_file_counts(group_id, kind, file_count)
 SELECT group_id, kind, count(*) FROM file_groups GROUP BY group_id, kind;
@@ -123,6 +136,13 @@ CREATE TRIGGER file_groups_segment_insert AFTER INSERT ON file_segments BEGIN
     CROSS JOIN files f ON f.file_id = NEW.file_id
     WHERE l.article_id = NEW.article_id AND NOT EXISTS (
         SELECT 1 FROM file_groups g WHERE g.file_id = NEW.file_id AND g.group_id = ep.group_id);
+    -- The first location of an NZB file replaces the newsgroups that the NZB named.
+    DELETE FROM file_groups WHERE file_id IN (SELECT n.file_id FROM nzb_file_groups n WHERE n.file_id = NEW.file_id
+        AND EXISTS (SELECT 1 FROM article_locations l WHERE l.article_id = NEW.article_id)) AND NOT EXISTS (
+        SELECT 1 FROM file_segments s
+        CROSS JOIN article_locations l ON l.article_id = s.article_id
+        CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
+        WHERE s.file_id = file_groups.file_id AND ep.group_id = file_groups.group_id);
 END;
 CREATE TRIGGER file_groups_location_insert AFTER INSERT ON article_locations BEGIN
     INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
@@ -134,6 +154,13 @@ CREATE TRIGGER file_groups_location_insert AFTER INSERT ON article_locations BEG
     CROSS JOIN numbering_epochs ep ON ep.epoch_id = NEW.epoch_id
     WHERE s.article_id = NEW.article_id AND NOT EXISTS (
         SELECT 1 FROM file_groups g WHERE g.file_id = f.file_id AND g.group_id = ep.group_id);
+    -- The first location of an NZB file replaces the newsgroups that the NZB named.
+    DELETE FROM file_groups WHERE file_id IN (SELECT s.file_id FROM file_segments s CROSS JOIN nzb_file_groups n ON n.file_id = s.file_id
+        WHERE s.article_id = NEW.article_id) AND NOT EXISTS (
+        SELECT 1 FROM file_segments s
+        CROSS JOIN article_locations l ON l.article_id = s.article_id
+        CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
+        WHERE s.file_id = file_groups.file_id AND ep.group_id = file_groups.group_id);
 END;
 
 CREATE TRIGGER file_groups_segment_delete AFTER DELETE ON file_segments BEGIN
@@ -142,6 +169,16 @@ CREATE TRIGGER file_groups_segment_delete AFTER DELETE ON file_segments BEGIN
         CROSS JOIN article_locations l ON l.article_id = s.article_id
         CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
         WHERE s.file_id = OLD.file_id AND ep.group_id = file_groups.group_id);
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT ng.group_id, CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END, f.file_id, f.post_date_utc
+    FROM nzb_file_groups n
+    CROSS JOIN newsgroups ng ON ng.group_name = n.group_name
+    CROSS JOIN files f ON f.file_id = n.file_id
+    WHERE n.file_id = OLD.file_id
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+        WHERE s.file_id = n.file_id)
+      AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
 END;
 CREATE TRIGGER file_groups_location_delete AFTER DELETE ON article_locations BEGIN
     DELETE FROM file_groups
@@ -152,6 +189,16 @@ CREATE TRIGGER file_groups_location_delete AFTER DELETE ON article_locations BEG
         CROSS JOIN article_locations l ON l.article_id = s.article_id
         CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
         WHERE s.file_id = file_groups.file_id AND ep.group_id = file_groups.group_id);
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT ng.group_id, CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END, f.file_id, f.post_date_utc
+    FROM nzb_file_groups n
+    CROSS JOIN newsgroups ng ON ng.group_name = n.group_name
+    CROSS JOIN files f ON f.file_id = n.file_id
+    WHERE n.file_id IN (SELECT s.file_id FROM file_segments s WHERE s.article_id = OLD.article_id)
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+        WHERE s.file_id = n.file_id)
+      AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
 END;
 CREATE TRIGGER file_groups_file_delete AFTER DELETE ON files BEGIN
     DELETE FROM file_groups WHERE file_id = OLD.file_id;
@@ -168,6 +215,16 @@ WHEN NEW.content_type IS NOT OLD.content_type OR NEW.post_date_utc IS NOT OLD.po
     CROSS JOIN article_locations l ON l.article_id = s.article_id
     CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
     WHERE s.file_id = NEW.file_id;
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT ng.group_id, CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END, f.file_id, f.post_date_utc
+    FROM nzb_file_groups n
+    CROSS JOIN newsgroups ng ON ng.group_name = n.group_name
+    CROSS JOIN files f ON f.file_id = n.file_id
+    WHERE n.file_id = NEW.file_id
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+        WHERE s.file_id = n.file_id)
+      AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
 END;
 
 CREATE TRIGGER file_groups_segment_update AFTER UPDATE OF file_id, article_id ON file_segments
@@ -182,6 +239,16 @@ WHEN NEW.file_id <> OLD.file_id OR NEW.article_id <> OLD.article_id BEGIN
     CROSS JOIN article_locations l ON l.article_id = s.article_id
     CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
     WHERE f.file_id IN (OLD.file_id, NEW.file_id);
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT ng.group_id, CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END, f.file_id, f.post_date_utc
+    FROM nzb_file_groups n
+    CROSS JOIN newsgroups ng ON ng.group_name = n.group_name
+    CROSS JOIN files f ON f.file_id = n.file_id
+    WHERE n.file_id IN (OLD.file_id, NEW.file_id)
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+        WHERE s.file_id = n.file_id)
+      AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
 END;
 CREATE TRIGGER file_groups_location_update AFTER UPDATE OF article_id, epoch_id ON article_locations
 WHEN NEW.article_id <> OLD.article_id OR NEW.epoch_id <> OLD.epoch_id BEGIN
@@ -197,6 +264,48 @@ WHEN NEW.article_id <> OLD.article_id OR NEW.epoch_id <> OLD.epoch_id BEGIN
     CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
     WHERE f.file_id IN (
         SELECT s2.file_id FROM file_segments s2 WHERE s2.article_id IN (OLD.article_id, NEW.article_id));
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT ng.group_id, CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END, f.file_id, f.post_date_utc
+    FROM nzb_file_groups n
+    CROSS JOIN newsgroups ng ON ng.group_name = n.group_name
+    CROSS JOIN files f ON f.file_id = n.file_id
+    WHERE n.file_id IN (SELECT s.file_id FROM file_segments s WHERE s.article_id IN (OLD.article_id, NEW.article_id))
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+        WHERE s.file_id = n.file_id)
+      AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
+END;
+
+CREATE TRIGGER file_groups_nzb_insert AFTER INSERT ON nzb_file_groups BEGIN
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT ng.group_id, CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END, f.file_id, f.post_date_utc
+    FROM nzb_file_groups n
+    CROSS JOIN newsgroups ng ON ng.group_name = n.group_name
+    CROSS JOIN files f ON f.file_id = n.file_id
+    WHERE n.file_id = NEW.file_id AND n.group_name = NEW.group_name
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+        WHERE s.file_id = n.file_id)
+      AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
+END;
+CREATE TRIGGER file_groups_nzb_delete AFTER DELETE ON nzb_file_groups BEGIN
+    DELETE FROM file_groups WHERE file_id = OLD.file_id
+      AND group_id = (SELECT group_id FROM newsgroups WHERE group_name = OLD.group_name)
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+        WHERE s.file_id = OLD.file_id);
+END;
+CREATE TRIGGER file_groups_newsgroup_insert AFTER INSERT ON newsgroups BEGIN
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT ng.group_id, CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END, f.file_id, f.post_date_utc
+    FROM nzb_file_groups n
+    CROSS JOIN newsgroups ng ON ng.group_name = n.group_name
+    CROSS JOIN files f ON f.file_id = n.file_id
+    WHERE n.group_name = NEW.group_name
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
+        WHERE s.file_id = n.file_id)
+      AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
 END;
 
 -- A file that reaches another newsgroup can match a watch that has already passed it.

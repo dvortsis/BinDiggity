@@ -62,6 +62,15 @@ const GROUPS_OF_LOCATION: &str = "INSERT INTO file_groups(group_id,kind,file_id,
         SELECT 1 FROM file_groups g WHERE g.file_id=f.file_id AND g.group_id=?2)
     RETURNING group_id,kind,file_id";
 
+/// Newsgroups that only an NZB named for a file which now has a location.
+const LEAVE_NZB_GROUPS: &str = "DELETE FROM file_groups WHERE file_id IN (
+        SELECT s.file_id FROM file_segments s CROSS JOIN nzb_file_groups n ON n.file_id=s.file_id
+        WHERE s.article_id=?1) AND NOT EXISTS (
+        SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id=s.article_id
+        CROSS JOIN numbering_epochs ep ON ep.epoch_id=l.epoch_id
+        WHERE s.file_id=file_groups.file_id AND ep.group_id=file_groups.group_id)
+    RETURNING group_id,kind";
+
 /// Files that share a name and sender, newest first, loaded as far as needed.
 struct Family {
     files: Vec<(i64, HashSet<i64>)>,
@@ -97,6 +106,7 @@ struct Batch<'a> {
     insert_group: Statement<'a>,
     groups_of_segment: Statement<'a>,
     groups_of_location: Statement<'a>,
+    leave_nzb_groups: Statement<'a>,
 }
 
 impl<'a> Batch<'a> {
@@ -154,6 +164,7 @@ impl<'a> Batch<'a> {
             )?,
             groups_of_segment: db.prepare(GROUPS_OF_SEGMENT)?,
             groups_of_location: db.prepare(GROUPS_OF_LOCATION)?,
+            leave_nzb_groups: db.prepare(LEAVE_NZB_GROUPS)?,
         })
     }
 
@@ -340,6 +351,14 @@ impl<'a> Batch<'a> {
                     .and_then(Iterator::collect)
                     .map_err(persistence)?;
                 self.add_groups(added);
+                let left: Vec<(i64, i64)> = self
+                    .leave_nzb_groups
+                    .query_map([article], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .and_then(Iterator::collect)
+                    .map_err(persistence)?;
+                for key in left {
+                    *self.group_counts.entry(key).or_default() -= 1;
+                }
             }
             // A repeated article belongs to a file already, and so does a cross-post
             // of the same file. The stored byte range stays, because NNTP OVER byte
@@ -431,8 +450,8 @@ impl<'a> Batch<'a> {
 
     fn finish(self, db: &Connection) -> rusqlite::Result<()> {
         let mut add = db.prepare(
-            "INSERT INTO group_file_counts(group_id,kind,file_count) VALUES(?,?,?)
-             ON CONFLICT(group_id,kind) DO UPDATE SET file_count=file_count+excluded.file_count",
+            "INSERT INTO group_file_counts(group_id,kind,file_count) VALUES(?1,?2,max(?3,0))
+             ON CONFLICT(group_id,kind) DO UPDATE SET file_count=file_count+?3",
         )?;
         for ((group, kind), count) in &self.group_counts {
             add.execute(params![group, kind, count])?;

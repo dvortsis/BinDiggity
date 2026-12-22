@@ -337,11 +337,16 @@ fn a_policy_change_or_foreign_cursor_is_refused() {
 
 /// `file_groups` and its counters must equal the join they replace.
 fn assert_projection(cat: &SqliteCatalog, step: &str) {
-    let source = "SELECT DISTINCT ep.group_id,
+    let source = "SELECT * FROM (SELECT DISTINCT ep.group_id,
             CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END AS kind,
             f.file_id,f.post_date_utc
         FROM file_segments s JOIN files f USING(file_id) JOIN article_locations l USING(article_id)
-        JOIN numbering_epochs ep USING(epoch_id)";
+        JOIN numbering_epochs ep USING(epoch_id)
+        UNION SELECT ng.group_id,
+            CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+            f.file_id,f.post_date_utc
+        FROM nzb_file_groups n JOIN files f USING(file_id) JOIN newsgroups ng USING(group_name)
+        WHERE NOT EXISTS(SELECT 1 FROM file_segments s JOIN article_locations l USING(article_id) WHERE s.file_id=f.file_id))";
     let derived = "SELECT group_id,kind,file_id,post_date_utc FROM file_groups";
     for (a, b) in [(source, derived), (derived, source)] {
         assert_eq!(
@@ -388,6 +393,33 @@ fn the_newsgroup_projection_follows_every_change() {
             "UPDATE files SET post_date_utc=5 WHERE file_id%5=0",
         ),
         (
+            "name NZB newsgroups",
+            "INSERT INTO nzb_file_groups SELECT file_id,'alt.test.two' FROM files WHERE file_id%4=0
+             UNION ALL SELECT file_id,'alt.test.nzb' FROM files WHERE file_id%4<2;",
+        ),
+        (
+            "leave only the NZB newsgroups",
+            "DELETE FROM article_locations WHERE article_id IN
+                (SELECT article_id FROM file_segments WHERE file_id%8=0)",
+        ),
+        (
+            "create an NZB newsgroup",
+            "INSERT INTO newsgroups(group_id,group_name,followed) VALUES(50,'alt.test.nzb',1)",
+        ),
+        (
+            "retype NZB files",
+            "UPDATE files SET content_type='archives' WHERE file_id%16=0",
+        ),
+        (
+            "drop some NZB newsgroups",
+            "DELETE FROM nzb_file_groups WHERE file_id%24=0",
+        ),
+        (
+            "locate an NZB file again",
+            "INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc)
+                SELECT article_id,1,500000+article_id,0 FROM file_segments WHERE file_id%40=0",
+        ),
+        (
             "unlink segments",
             "DELETE FROM file_segments WHERE file_id%7=0",
         ),
@@ -410,6 +442,14 @@ fn the_newsgroup_projection_follows_every_change() {
     }
     cat.execute_group_removal(groups[1], true, false).unwrap();
     assert_projection(cat, "remove newsgroup");
+    sql(
+        cat,
+        "INSERT OR IGNORE INTO nzb_file_groups SELECT file_id,'alt.test.nzb' FROM files;
+         INSERT INTO bookmarks(target_kind,target_id,label,created_at_utc)
+            SELECT 'file',file_id,'keep',0 FROM files WHERE file_id%2=0;",
+    );
+    cat.execute_group_removal(groups[0], false, false).unwrap();
+    assert_projection(cat, "remove the newsgroup of files an NZB names");
     sql(
         cat,
         "INSERT INTO files_fts(files_fts,rank) VALUES('integrity-check',1)",
@@ -815,4 +855,42 @@ fn removing_a_group_in_steps_ends_like_removing_it_at_once() {
             assert_eq!(end, &ends[0], "force {force}");
         }
     }
+}
+
+#[test]
+fn a_crawl_that_finds_an_nzb_file_moves_it_to_the_crawled_newsgroup() {
+    let nzb = r#"<nzb><file subject="&quot;found.jpg&quot; yEnc (1/1)" poster="p@x" date="1700000000">
+        <groups><group>alt.test.one</group><group>alt.test.two</group></groups>
+        <segments><segment number="1" bytes="10">found@nzb</segment></segments></file></nzb>"#;
+    let (fx, groups, epochs) = catalog(5);
+    let cat = &fx.catalog;
+    let file = crate::nzb::import_nzb_into_catalog(cat, nzb.as_bytes())
+        .unwrap()
+        .file_ids[0];
+    assert_projection(cat, "import");
+    for group in &groups[..2] {
+        assert!(cat.file_is_in_group(file, *group).unwrap());
+    }
+    let row = CrawlCandidate {
+        message_id: Some("<found@nzb>".into()),
+        raw_subject: "\"found.jpg\" yEnc (1/1)".into(),
+        base_subject: "found.jpg".into(),
+        sender: Some("p@x".into()),
+        post_date_utc: Some(1_700_000_000),
+        declared_bytes: Some(10),
+        article_number: 900_000,
+        observed_at_utc: 0,
+        filename: Some("found.jpg".into()),
+        content_type: ContentType::Photos,
+        part_number: 1,
+        total_parts: 1,
+        range_start: 0,
+        range_end: 9,
+    };
+    cat.ingest_crawl_subranges(epochs[0], &[(900_000, 900_000, "processed")], &[row])
+        .unwrap();
+    assert_projection(cat, "crawl");
+    assert!(cat.file_is_in_group(file, groups[0]).unwrap());
+    assert!(!cat.file_is_in_group(file, groups[1]).unwrap());
+    fx.cleanup();
 }

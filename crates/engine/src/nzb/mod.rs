@@ -13,11 +13,13 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-pub const MAX_NZB_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_NZB_FILES: usize = 10_000;
-pub const MAX_NZB_SEGMENTS: usize = 200_000;
+/// A 1 TiB post is about 1.4 million articles and a little over 100 MB of NZB.
+pub const MAX_NZB_BYTES: usize = 192 * 1024 * 1024;
+pub const MAX_NZB_FILES: usize = 100_000;
+pub const MAX_NZB_SEGMENTS: usize = 2_000_000;
 const MAX_FIELD_BYTES: usize = 4096;
 const MAX_MESSAGE_ID_BYTES: usize = 998;
 const MAX_GROUPS_PER_FILE: usize = 256;
@@ -39,6 +41,8 @@ pub struct ParsedNzbFile {
     pub post_date_utc: Option<i64>,
     pub groups: Vec<String>,
     pub segments: Vec<NzbSegmentDto>,
+    /// Segments dropped because another one in the file has the same number or Message-ID.
+    pub duplicate_segments: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +56,11 @@ pub struct NzbFilePreviewDto {
     pub declared_bytes: Option<u64>,
     pub segment_count: usize,
     pub missing_segment_count: usize,
+    pub duplicate_segment_count: usize,
+    /// The catalogued file that already owns an article of this one.
+    pub existing_file_id: Option<FileId>,
+    /// A queued, running or paused download already targets `existing_file_id`.
+    pub download_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +70,8 @@ pub struct NzbPreview {
     pub total_declared_bytes: u64,
     pub unknown_size_files: usize,
     pub existing_article_overlaps: usize,
+    /// Files the import would skip. When this equals `file_count`, the NZB adds nothing new.
+    pub existing_files: usize,
     pub files: Vec<NzbFilePreviewDto>,
 }
 
@@ -73,63 +84,143 @@ pub struct NzbImportOutcome {
     pub meta: QueryPublicationMeta,
 }
 
+/// Why an NZB file is thought to describe the same binary as a catalogued file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupplementalEvidence {
+    /// They have at least one article in common.
+    SharedArticles,
+    /// Only the filename and poster agree, which does not prove the content is the same.
+    NameAndPoster,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupplementalMatch {
+    pub subject: String,
+    pub evidence: SupplementalEvidence,
+    pub shared_articles: usize,
+    /// Parts the catalogued file has no article for.
+    pub new_parts: Vec<i64>,
+    /// Parts that already have a different article. The new one becomes an alternative that is
+    /// tried only when the existing article cannot be fetched.
+    pub alternative_parts: Vec<i64>,
+    pub new_declared_bytes: u64,
+}
+
+/// What attaching a supplemental NZB to one catalogued file would change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupplementalProposal {
+    pub file_id: FileId,
+    pub expected_parts: i64,
+    pub missing_parts_before: i64,
+    pub missing_parts_after: i64,
+    pub matches: Vec<SupplementalMatch>,
+    pub unmatched_files: usize,
+    /// True when a match rests on the name alone and needs the user's agreement.
+    pub needs_confirmation: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupplementalNzbOutcome {
-    pub matched_files: usize,
     pub added_segments: usize,
-    pub skipped_existing: usize,
+    pub added_alternatives: usize,
+    pub proposal: SupplementalProposal,
     pub meta: QueryPublicationMeta,
+}
+
+/// Facts to show before an export, because the reader of the NZB cannot see them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NzbExportReport {
+    pub file_count: usize,
+    pub total_segments: usize,
+    pub missing_parts: u64,
+    pub incomplete_files: Vec<FileId>,
+    /// Files without any article, which are left out of the export.
+    pub empty_files: Vec<FileId>,
+    pub unnamed_files: usize,
+    pub without_groups: usize,
+    /// Files whose articles were not confirmed to be on a server.
+    pub unconfirmed_availability: usize,
+    pub unavailable_files: usize,
+}
+
+impl NzbExportReport {
+    /// An export with missing parts is made only when the user asks for it explicitly.
+    pub fn is_incomplete(&self) -> bool {
+        !self.incomplete_files.is_empty() || !self.empty_files.is_empty()
+    }
 }
 
 fn malformed(detail: impl std::fmt::Display) -> ContractError {
     ContractError::InvalidQuery(format!("malformed NZB: {detail}"))
 }
 
-/// Decodes the five predefined XML entities and numeric character references only.
+/// Resolves one of the five predefined XML entities or a numeric character reference.
+fn resolve_entity(name: &str) -> Result<char, ContractError> {
+    let code = match name {
+        "amp" => return Ok('&'),
+        "lt" => return Ok('<'),
+        "gt" => return Ok('>'),
+        "quot" => return Ok('"'),
+        "apos" => return Ok('\''),
+        _ => name.strip_prefix('#').and_then(|n| {
+            n.strip_prefix(['x', 'X']).map_or_else(
+                || n.parse::<u32>().ok(),
+                |hex| u32::from_str_radix(hex, 16).ok(),
+            )
+        }),
+    };
+    code.and_then(char::from_u32)
+        .filter(|c| *c != '\0')
+        .ok_or_else(|| malformed(format!("unsupported entity &{name};")))
+}
+
+/// Decodes entity references. An ampersand that does not start one is kept as written,
+/// because many indexers never escaped it.
 fn unescape_xml(raw: &str) -> Result<String, ContractError> {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp + 1..];
-        let semi = tail
-            .find(';')
-            .filter(|&i| i <= 10)
-            .ok_or_else(|| malformed("unterminated entity reference"))?;
-        let name = &tail[..semi];
-        let ch = match name {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "quot" => '"',
-            "apos" => '\'',
-            _ => {
-                let code = if let Some(hex) = name.strip_prefix("#x") {
-                    u32::from_str_radix(hex, 16).ok()
-                } else if let Some(dec) = name.strip_prefix('#') {
-                    dec.parse::<u32>().ok()
-                } else {
-                    None
-                };
-                code.and_then(char::from_u32)
-                    .filter(|c| *c != '\0')
-                    .ok_or_else(|| malformed(format!("unsupported entity &{name};")))?
-            }
-        };
-        out.push(ch);
-        rest = &tail[semi + 1..];
+        let name = tail.find(';').map(|semi| &tail[..semi]).filter(|name| {
+            !name.is_empty()
+                && name.len() <= 10
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
+        });
+        if let Some(name) = name {
+            out.push(resolve_entity(name)?);
+            rest = &tail[name.len() + 1..];
+        } else {
+            out.push('&');
+            rest = tail;
+        }
     }
     out.push_str(rest);
     Ok(out)
 }
 
-fn bounded_text(raw: &[u8], what: &str) -> Result<String, ContractError> {
-    let text = std::str::from_utf8(raw).map_err(|_| malformed(format!("{what} is not UTF-8")))?;
-    let text = unescape_xml(text)?;
+fn bounded_text(raw: &str, what: &str) -> Result<String, ContractError> {
+    let text = unescape_xml(raw)?;
     if text.len() > MAX_FIELD_BYTES {
         return Err(malformed(format!("{what} exceeds {MAX_FIELD_BYTES} bytes")));
     }
     Ok(text)
+}
+
+/// Older indexers wrote Latin-1, with or without declaring it, and others declare Latin-1 but
+/// write UTF-8. So the bytes decide: whatever is not valid UTF-8 is read as Windows-1252,
+/// which extends Latin-1.
+fn decode_document(bytes: &[u8]) -> Cow<'_, str> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    std::str::from_utf8(bytes).map_or_else(
+        |_| {
+            encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(bytes)
+                .0
+        },
+        Cow::Borrowed,
+    )
 }
 
 fn attributes(e: &BytesStart<'_>) -> Result<Vec<(Vec<u8>, String)>, ContractError> {
@@ -138,7 +229,7 @@ fn attributes(e: &BytesStart<'_>) -> Result<Vec<(Vec<u8>, String)>, ContractErro
         let item = item.map_err(malformed)?;
         let key = item.key.local_name().as_ref().as_bytes().to_vec();
         let what = String::from_utf8_lossy(&key).into_owned();
-        out.push((key, bounded_text(item.value.as_ref().as_bytes(), &what)?));
+        out.push((key, bounded_text(item.value.as_ref(), &what)?));
     }
     Ok(out)
 }
@@ -206,6 +297,7 @@ fn open_file(attrs: &[(Vec<u8>, String)]) -> Result<ParsedNzbFile, ContractError
         post_date_utc,
         groups: Vec::new(),
         segments: Vec::new(),
+        duplicate_segments: 0,
     })
 }
 
@@ -234,8 +326,18 @@ fn close_file(mut file: ParsedNzbFile) -> Result<ParsedNzbFile, ContractError> {
     if file.segments.is_empty() {
         return Err(malformed("file without segments"));
     }
+    let listed = file.segments.len();
+    let mut seen = HashSet::with_capacity(listed);
+    let unique: Vec<bool> = file
+        .segments
+        .iter()
+        .map(|s| seen.insert(s.message_id.as_str()))
+        .collect();
+    let mut unique = unique.into_iter();
+    file.segments.retain(|_| unique.next().unwrap_or(false));
     file.segments.sort_by_key(|s| s.number);
     file.segments.dedup_by_key(|s| s.number);
+    file.duplicate_segments = listed - file.segments.len();
     file.groups.sort();
     file.groups.dedup();
     Ok(file)
@@ -243,10 +345,16 @@ fn close_file(mut file: ParsedNzbFile) -> Result<ParsedNzbFile, ContractError> {
 
 /// Parses and validates an NZB document within the documented bounds.
 pub fn parse_nzb(bytes: &[u8]) -> Result<Vec<ParsedNzbFile>, ContractError> {
+    parse_within(bytes, MAX_NZB_SEGMENTS)
+}
+
+fn parse_within(bytes: &[u8], max_segments: usize) -> Result<Vec<ParsedNzbFile>, ContractError> {
     if bytes.len() > MAX_NZB_BYTES {
         return Err(malformed(format!("document exceeds {MAX_NZB_BYTES} bytes")));
     }
-    let mut reader = Reader::from_reader(bytes);
+    let document = decode_document(bytes);
+    let mut reader = Reader::from_str(&document);
+    reader.config_mut().allow_dangling_amp = true;
     let mut files = Vec::new();
     let mut total_segments = 0usize;
     let mut root_open = false;
@@ -293,8 +401,8 @@ pub fn parse_nzb(bytes: &[u8]) -> Result<Vec<ParsedNzbFile>, ContractError> {
                 }
                 "segment" if current.is_some() => {
                     total_segments += 1;
-                    if total_segments > MAX_NZB_SEGMENTS {
-                        return Err(malformed(format!("more than {MAX_NZB_SEGMENTS} segments")));
+                    if total_segments > max_segments {
+                        return Err(malformed(format!("more than {max_segments} segments")));
                     }
                     if empty {
                         return Err(malformed("segment without message-id"));
@@ -365,8 +473,8 @@ pub fn parse_nzb(bytes: &[u8]) -> Result<Vec<ParsedNzbFile>, ContractError> {
                 _ => {}
             },
             Event::Eof => break,
-            // Declarations, comments, processing instructions and DOCTYPE are inert, but any
-            // other event inside captured text is refused.
+            // Declarations, comments, processing instructions and DOCTYPE are inert, but are
+            // refused inside captured text.
             _ => {
                 if capture.is_some() {
                     return Err(malformed("unsupported content inside group or segment"));
@@ -407,42 +515,73 @@ fn preview_file(file: &ParsedNzbFile) -> NzbFilePreviewDto {
         missing_segment_count: usize::try_from(expected)
             .unwrap_or(0)
             .saturating_sub(file.segments.len()),
+        duplicate_segment_count: file.duplicate_segments,
+        existing_file_id: None,
+        download_active: false,
     }
 }
 
-/// Previews an NZB and counts segments whose Message-ID is already catalogued.
+fn active_download_targets(conn: &Connection) -> Result<HashSet<i64>, ContractError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT CAST(json_extract(payload_json,'$.file_id') AS INTEGER) FROM durable_jobs
+             WHERE kind='file_download' AND state IN ('queued','running','paused')
+               AND json_extract(payload_json,'$.file_id') IS NOT NULL",
+        )
+        .map_err(persistence)?;
+    stmt.query_map([], |r| r.get(0))
+        .map_err(persistence)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(persistence)
+}
+
+/// Previews an NZB: what it holds, and what the catalog already has of it.
 pub fn parse_nzb_preview(
     catalog: &SqliteCatalog,
     bytes: &[u8],
 ) -> Result<NzbPreview, ContractError> {
     let files = parse_nzb(bytes)?;
-    let handle = catalog.lock()?;
-    let messages: Vec<_> = files
-        .iter()
-        .flat_map(|f| &f.segments)
-        .map(|s| catalog_message_id(&s.message_id))
-        .collect();
-    let messages: Vec<&str> = messages.iter().map(|m| &**m).collect();
-    catalog.messages.begin(&handle.conn)?;
-    let known = catalog.messages.find(&handle.conn, &messages)?;
-    let overlaps = messages.iter().filter(|m| known.contains_key(**m)).count();
-    drop(handle);
-    let previews: Vec<_> = files.iter().map(preview_file).collect();
+    let active = active_download_targets(&catalog.lock()?.conn)?;
+    let mut overlaps = 0;
+    let mut previews = Vec::with_capacity(files.len());
+    for file in &files {
+        let mut preview = preview_file(file);
+        // Locked per file, so a huge NZB does not hold up everything else.
+        let handle = catalog.lock()?;
+        catalog.messages.begin(&handle.conn)?;
+        let (articles, owners) = segment_owners(&handle.conn, &catalog.messages, file)?;
+        overlaps += articles;
+        preview.existing_file_id = owners.first().copied().and_then(FileId::new);
+        preview.download_active = preview
+            .existing_file_id
+            .is_some_and(|id| active.contains(&id.get()));
+        previews.push(preview);
+    }
     Ok(NzbPreview {
         file_count: previews.len(),
         total_segments: previews.iter().map(|f| f.segment_count).sum(),
         total_declared_bytes: files
             .iter()
-            .flat_map(|f| &f.segments)
-            .filter_map(|s| s.bytes)
-            .fold(0u64, u64::saturating_add),
+            .map(known_declared_bytes)
+            .fold(0, u64::saturating_add),
         unknown_size_files: previews
             .iter()
             .filter(|f| f.declared_bytes.is_none())
             .count(),
         existing_article_overlaps: overlaps,
+        existing_files: previews
+            .iter()
+            .filter(|f| f.existing_file_id.is_some())
+            .count(),
         files: previews,
     })
+}
+
+fn known_declared_bytes(file: &ParsedNzbFile) -> u64 {
+    file.segments
+        .iter()
+        .filter_map(|s| s.bytes)
+        .fold(0, u64::saturating_add)
 }
 
 /// Returns the article for `segment`, inserting an unlocated article when it is new.
@@ -486,40 +625,60 @@ fn insert_segment(
     file_id: i64,
     article_id: i64,
     part: i64,
+    variant: i64,
 ) -> Result<(), ContractError> {
     conn.prepare_cached(
-        "INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
-         VALUES(?1,?2,?3,0,0)",
+        "INSERT INTO file_segments(file_id,article_id,part_number,variant_id,range_start,range_end)
+         VALUES(?1,?2,?3,?4,0,0)",
     )
-    .and_then(|mut q| q.execute(params![file_id, article_id, part]))
+    .and_then(|mut q| q.execute(params![file_id, article_id, part, variant]))
     .map(drop)
     .map_err(persistence)
 }
 
-fn segment_owner_ids(
+/// How many of the segments are catalogued, and the files that hold them in segment order.
+fn segment_owners(
     conn: &Connection,
     messages: &Messages,
     file: &ParsedNzbFile,
-) -> Result<BTreeSet<i64>, ContractError> {
+) -> Result<(usize, Vec<i64>), ContractError> {
     let ids: Vec<_> = file
         .segments
         .iter()
         .map(|s| catalog_message_id(&s.message_id))
         .collect();
     let ids: Vec<&str> = ids.iter().map(|m| &**m).collect();
-    let mut owners = BTreeSet::new();
+    let known = messages.find(conn, &ids)?;
     let mut stmt = conn
-        .prepare_cached("SELECT DISTINCT file_id FROM file_segments WHERE article_id=?1")
+        .prepare_cached("SELECT file_id FROM file_segments WHERE article_id=?1 ORDER BY rowid")
         .map_err(persistence)?;
-    for article in messages.find(conn, &ids)?.into_values() {
+    let mut articles = 0;
+    let mut owners = Vec::new();
+    for article in ids.iter().filter_map(|id| known.get(*id)) {
+        articles += 1;
         for id in stmt
             .query_map([article], |r| r.get::<_, i64>(0))
             .map_err(persistence)?
         {
-            owners.insert(id.map_err(persistence)?);
+            let id = id.map_err(persistence)?;
+            if !owners.contains(&id) {
+                owners.push(id);
+            }
         }
     }
-    Ok(owners)
+    Ok((articles, owners))
+}
+
+fn add_groups(conn: &Connection, file_id: i64, groups: &[String]) -> Result<(), ContractError> {
+    let mut insert = conn
+        .prepare_cached("INSERT OR IGNORE INTO nzb_file_groups(file_id,group_name) VALUES(?1,?2)")
+        .map_err(persistence)?;
+    for group in groups {
+        insert
+            .execute(params![file_id, group])
+            .map_err(persistence)?;
+    }
+    Ok(())
 }
 
 /// Imports NZB files as new logical files. A file whose segments already belong to a catalogued
@@ -544,7 +703,7 @@ pub fn import_nzb_into_catalog(
     let mut skipped_duplicates = 0;
     let mut file_ids = Vec::new();
     for file in &files {
-        if !segment_owner_ids(&tx, &catalog.messages, file)?.is_empty() {
+        if !segment_owners(&tx, &catalog.messages, file)?.1.is_empty() {
             skipped_duplicates += 1;
             continue;
         }
@@ -587,9 +746,10 @@ pub fn import_nzb_into_catalog(
         .map_err(persistence)?;
         for segment in &file.segments {
             let article_id = upsert_article(&tx, &catalog.messages, file, segment)?;
-            insert_segment(&tx, file_id, article_id, segment.number)?;
+            insert_segment(&tx, file_id, article_id, segment.number, 1)?;
             imported_segments += 1;
         }
+        add_groups(&tx, file_id, &file.groups)?;
         file_ids.push(FileId::new(file_id).ok_or_else(|| persistence("invalid file_id"))?);
     }
     if !file_ids.is_empty() {
@@ -611,12 +771,148 @@ pub fn import_nzb_into_catalog(
     })
 }
 
-/// Adds missing parts from a supplemental NZB to already-catalogued logical files. A file matches
-/// by a shared segment Message-ID, else by a unique `(display_filename, sender)` pair; ambiguous
-/// or unmatched NZB files are ignored.
+struct KnownFile {
+    name: Option<String>,
+    sender: Option<String>,
+    subject: Option<String>,
+    /// Message-IDs without angle brackets, by part.
+    parts: BTreeMap<i64, Vec<String>>,
+}
+
+fn known_file(conn: &Connection, file_id: FileId) -> Result<KnownFile, ContractError> {
+    let mut known = conn
+        .query_row(
+            "SELECT display_filename,normalized_sender FROM files WHERE file_id=?1",
+            [file_id.get()],
+            |r| {
+                Ok(KnownFile {
+                    name: r.get(0)?,
+                    sender: r.get(1)?,
+                    subject: None,
+                    parts: BTreeMap::new(),
+                })
+            },
+        )
+        .optional()
+        .map_err(persistence)?
+        .ok_or_else(|| ContractError::InvalidQuery(format!("unknown file_id {file_id}")))?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT s.part_number,a.message_id,a.raw_subject FROM file_segments s
+             JOIN articles a ON a.article_id=s.article_id
+             WHERE s.file_id=?1 AND a.message_id IS NOT NULL",
+        )
+        .map_err(persistence)?;
+    let mut rows = stmt.query([file_id.get()]).map_err(persistence)?;
+    while let Some(row) = rows.next().map_err(persistence)? {
+        let id: String = row.get(1).map_err(persistence)?;
+        known
+            .parts
+            .entry(row.get(0).map_err(persistence)?)
+            .or_default()
+            .push(id.trim_matches(['<', '>']).to_owned());
+        if known.subject.is_none() {
+            known.subject = row.get(2).map_err(persistence)?;
+        }
+    }
+    Ok(known)
+}
+
+/// Compares the NZB with one catalogued file. Returns the proposal and, for each match, the
+/// index of its NZB file.
+fn propose(
+    file_id: FileId,
+    known: &KnownFile,
+    files: &[ParsedNzbFile],
+) -> (SupplementalProposal, Vec<usize>) {
+    let ids: HashSet<&str> = known.parts.values().flatten().map(String::as_str).collect();
+    let mut matches = Vec::new();
+    let mut indexes = Vec::new();
+    let mut covered: BTreeSet<i64> = known.parts.keys().copied().collect();
+    let mut expected = expected_parts(
+        known.subject.as_deref().unwrap_or_default(),
+        covered.last().copied().unwrap_or(0),
+    );
+    for (index, file) in files.iter().enumerate() {
+        let shared = file
+            .segments
+            .iter()
+            .filter(|s| ids.contains(s.message_id.as_str()))
+            .count();
+        let same_name = || {
+            known.name.is_some()
+                && parse_binary_subject(&file.subject).filename == known.name
+                && file.poster.as_deref().map(str::to_lowercase) == known.sender
+        };
+        let evidence = if shared > 0 {
+            SupplementalEvidence::SharedArticles
+        } else if same_name() {
+            SupplementalEvidence::NameAndPoster
+        } else {
+            continue;
+        };
+        let mut found = SupplementalMatch {
+            subject: file.subject.clone(),
+            evidence,
+            shared_articles: shared,
+            new_parts: Vec::new(),
+            alternative_parts: Vec::new(),
+            new_declared_bytes: 0,
+        };
+        for segment in &file.segments {
+            if ids.contains(segment.message_id.as_str()) {
+                continue;
+            }
+            if covered.insert(segment.number) {
+                found.new_parts.push(segment.number);
+                found.new_declared_bytes = found
+                    .new_declared_bytes
+                    .saturating_add(segment.bytes.unwrap_or(0));
+            } else {
+                found.alternative_parts.push(segment.number);
+            }
+        }
+        expected = expected.max(expected_parts(
+            &file.subject,
+            file.segments.last().map_or(0, |s| s.number),
+        ));
+        matches.push(found);
+        indexes.push(index);
+    }
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let proposal = SupplementalProposal {
+        file_id,
+        expected_parts: expected,
+        missing_parts_before: expected.saturating_sub(count(known.parts.len())),
+        missing_parts_after: expected.saturating_sub(count(covered.len())),
+        unmatched_files: files.len() - matches.len(),
+        needs_confirmation: matches
+            .iter()
+            .any(|m| m.evidence == SupplementalEvidence::NameAndPoster),
+        matches,
+    };
+    (proposal, indexes)
+}
+
+/// Shows what a supplemental NZB would add to one catalogued file, without changing anything.
+pub fn propose_supplemental_nzb(
+    catalog: &SqliteCatalog,
+    file_id: FileId,
+    bytes: &[u8],
+) -> Result<SupplementalProposal, ContractError> {
+    let files = parse_nzb(bytes)?;
+    let known = known_file(&catalog.lock()?.conn, file_id)?;
+    Ok(propose(file_id, &known, &files).0)
+}
+
+/// Adds the missing parts of one catalogued file from a supplemental NZB. A different article
+/// for a part that is already known becomes an alternative and never replaces it. A match by
+/// name alone is refused unless `accept_name_match` is set.
 pub fn reconcile_supplemental_nzb(
     catalog: &SqliteCatalog,
+    file_id: FileId,
     bytes: &[u8],
+    accept_name_match: bool,
 ) -> Result<SupplementalNzbOutcome, ContractError> {
     let files = parse_nzb(bytes)?;
     let mut handle = catalog.lock()?;
@@ -625,77 +921,128 @@ pub fn reconcile_supplemental_nzb(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(persistence)?;
     catalog.messages.begin(&tx)?;
-    let mut matched_files = 0;
+    let known = known_file(&tx, file_id)?;
+    let (proposal, indexes) = propose(file_id, &known, &files);
+    if proposal.matches.is_empty() {
+        return Err(ContractError::InvalidQuery(
+            "no file in this NZB belongs to the download".into(),
+        ));
+    }
+    if proposal.needs_confirmation && !accept_name_match {
+        return Err(ContractError::InvalidQuery(
+            "a file in this NZB matches by name only and needs confirmation".into(),
+        ));
+    }
+    let id = file_id.get();
+    let mut linked: HashSet<&str> = known.parts.values().flatten().map(String::as_str).collect();
     let mut added_segments = 0;
-    let mut skipped_existing = 0;
-    for file in &files {
-        let mut owners = segment_owner_ids(&tx, &catalog.messages, file)?;
-        if owners.is_empty()
-            && let Some(name) = parse_binary_subject(&file.subject).filename
-        {
-            let sender = file.poster.as_deref().map(str::to_lowercase);
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT file_id FROM files WHERE display_filename=?1 AND normalized_sender IS ?2
-                     ORDER BY file_id LIMIT 2",
-                )
-                .map_err(persistence)?;
-            for id in stmt
-                .query_map(params![name, sender], |r| r.get::<_, i64>(0))
-                .map_err(persistence)?
-            {
-                owners.insert(id.map_err(persistence)?);
-            }
-        }
-        let mut owners = owners.into_iter();
-        let (Some(file_id), None) = (owners.next(), owners.next()) else {
-            continue;
-        };
-        matched_files += 1;
+    let mut added_alternatives = 0;
+    for file in indexes.into_iter().map(|i| &files[i]) {
         for segment in &file.segments {
-            let present: bool = tx
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM file_segments
-                     WHERE file_id=?1 AND variant_id=1 AND part_number=?2)",
-                )
-                .and_then(|mut q| q.query_row(params![file_id, segment.number], |r| r.get(0)))
-                .map_err(persistence)?;
-            if present {
-                skipped_existing += 1;
+            if !linked.insert(&segment.message_id) {
                 continue;
             }
             let article_id = upsert_article(&tx, &catalog.messages, file, segment)?;
-            insert_segment(&tx, file_id, article_id, segment.number)?;
-            added_segments += 1;
+            let variant: i64 = tx
+                .prepare_cached(
+                    "SELECT COALESCE(MAX(variant_id),0)+1 FROM file_segments
+                     WHERE file_id=?1 AND part_number=?2",
+                )
+                .and_then(|mut q| q.query_row([id, segment.number], |r| r.get(0)))
+                .map_err(persistence)?;
+            insert_segment(&tx, id, article_id, segment.number, variant)?;
+            if variant == 1 {
+                added_segments += 1;
+            } else {
+                added_alternatives += 1;
+            }
         }
-        let (present, highest): (i64, i64) = tx
-            .query_row(
-                "SELECT count(DISTINCT part_number),COALESCE(MAX(part_number),0)
-                 FROM file_segments WHERE file_id=?1 AND variant_id=1",
-                [file_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(persistence)?;
-        if present >= expected_parts(&file.subject, highest) {
-            tx.execute(
-                "UPDATE files SET completeness='unknown'
-                 WHERE file_id=?1 AND completeness='known_incomplete'",
-                [file_id],
-            )
-            .map_err(persistence)?;
-        }
+        add_groups(&tx, id, &file.groups)?;
     }
-    if added_segments > 0 {
+    if proposal.missing_parts_after == 0 {
+        tx.execute(
+            "UPDATE files SET completeness='unknown'
+             WHERE file_id=?1 AND completeness='known_incomplete'",
+            [id],
+        )
+        .map_err(persistence)?;
+    }
+    if added_segments + added_alternatives > 0 {
         crate::policies::bump_catalog_revision(&tx)?;
     }
     let meta = publication_meta(&tx)?;
     tx.commit().map_err(persistence)?;
     Ok(SupplementalNzbOutcome {
-        matched_files,
         added_segments,
-        skipped_existing,
+        added_alternatives,
+        proposal,
         meta,
     })
+}
+
+/// Checks a selection before it is exported.
+pub fn nzb_export_report(
+    catalog: &SqliteCatalog,
+    file_ids: &[FileId],
+) -> Result<NzbExportReport, ContractError> {
+    let ids: BTreeSet<FileId> = file_ids.iter().copied().collect();
+    let mut report = NzbExportReport {
+        file_count: ids.len(),
+        ..NzbExportReport::default()
+    };
+    for id in ids {
+        let handle = catalog.lock()?;
+        let (name, availability, segments, parts, highest, subject, grouped) = handle
+            .conn
+            .prepare_cached(
+                "SELECT f.display_filename,f.availability,count(s.segment_id),
+                        count(DISTINCT s.part_number),COALESCE(max(s.part_number),0),
+                        COALESCE(min(a.raw_subject),''),
+                        EXISTS(SELECT 1 FROM nzb_file_groups g WHERE g.file_id=f.file_id)
+                          OR EXISTS(SELECT 1 FROM file_segments fs
+                                    JOIN article_locations l ON l.article_id=fs.article_id
+                                    WHERE fs.file_id=f.file_id)
+                 FROM files f
+                 LEFT JOIN file_segments s ON s.file_id=f.file_id
+                 LEFT JOIN articles a ON a.article_id=s.article_id
+                 WHERE f.file_id=?1 GROUP BY f.file_id",
+            )
+            .and_then(|mut q| {
+                q.query_row([id.get()], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, bool>(6)?,
+                    ))
+                })
+                .optional()
+            })
+            .map_err(persistence)?
+            .ok_or_else(|| ContractError::InvalidQuery(format!("unknown file_id {id}")))?;
+        drop(handle);
+        if segments == 0 {
+            report.empty_files.push(id);
+            continue;
+        }
+        report.total_segments += usize::try_from(parts).unwrap_or(0);
+        let missing = expected_parts(&subject, highest).saturating_sub(parts);
+        if missing > 0 {
+            report.missing_parts += missing.unsigned_abs();
+            report.incomplete_files.push(id);
+        }
+        report.unnamed_files += usize::from(name.is_none());
+        report.without_groups += usize::from(!grouped);
+        match availability.as_str() {
+            "unavailable" => report.unavailable_files += 1,
+            "available" => {}
+            _ => report.unconfirmed_availability += 1,
+        }
+    }
+    Ok(report)
 }
 
 fn push_attr(xml: &mut String, name: &str, value: &str) {
@@ -707,7 +1054,7 @@ fn push_attr(xml: &mut String, name: &str, value: &str) {
 }
 
 /// Canonical, deterministic NZB 1.1 export (files ascending by ID, segments by part number).
-/// Groups come from crawled source observations; NZB-only imports carry none.
+/// Groups come from crawled source observations and from imported NZBs.
 pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String, ContractError> {
     let ids: BTreeSet<i64> = file_ids.iter().map(|id| id.get()).collect();
     if ids.len() > MAX_NZB_FILES {
@@ -715,14 +1062,14 @@ pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String
             "export exceeds {MAX_NZB_FILES} files"
         )));
     }
-    let handle = catalog.lock()?;
-    let conn = &handle.conn;
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\">\n\
          <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
     );
     for id in ids {
+        let handle = catalog.lock()?;
+        let conn = &handle.conn;
         let file: Option<(Option<String>, Option<String>, Option<i64>)> = conn
             .query_row(
                 "SELECT normalized_subject,normalized_sender,post_date_utc FROM files WHERE file_id=?1",
@@ -788,7 +1135,9 @@ pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String
                  JOIN article_locations loc ON loc.article_id=seg.article_id
                  JOIN numbering_epochs ep ON ep.epoch_id=loc.epoch_id
                  JOIN newsgroups ng ON ng.group_id=ep.group_id
-                 WHERE seg.file_id=?1 ORDER BY ng.group_name",
+                 WHERE seg.file_id=?1
+                 UNION SELECT group_name FROM nzb_file_groups WHERE file_id=?1
+                 ORDER BY 1",
             )
             .map_err(persistence)?;
         for group in groups
@@ -969,6 +1318,74 @@ mod tests {
     }
 
     #[test]
+    fn imported_files_browse_under_the_groups_their_nzb_names() {
+        use crate::query::{QueryInputs, compile_browse, predicate_match_count};
+        use bindiggity_contracts::{
+            AttributeKey, FieldPredicate, MemberExpr, Projection, QueryAst, QueryScope,
+        };
+        let (db, dir) = catalog("nzb_browse");
+        let doc = nzb(&[("\"d.jpg\" yEnc (1/1)", &[(1, "d1@test.invalid")])]);
+        import_nzb_into_catalog(&db, doc.as_bytes()).unwrap();
+        let shown = |scope: QueryScope| {
+            let ast = QueryAst {
+                semantic_version: 1,
+                content_type: ContentType::Photos,
+                projection: Projection::Files,
+                scope,
+                set_gate: None,
+                member_selector: None,
+                hierarchy_keys: vec![],
+                sort_keys: vec![],
+                include_singletons_in_sets: true,
+                hide_known_incomplete: false,
+                evaluated_at_utc_secs: 0,
+                timezone_offset_secs: 0,
+                page_size: 50,
+            };
+            let inputs = QueryInputs {
+                inline_predicate_rules: Some(vec![]),
+                ..Default::default()
+            };
+            let request = compile_browse(&ast, &inputs).unwrap();
+            db.execute_file_query_page(&request, 0).unwrap().items.len()
+        };
+        assert_eq!(shown(QueryScope::FollowedGroups), 0);
+        let (_, group, _) = db
+            .ensure_provider_group_epoch("primary", "news.example", 563, "alt.binaries.test")
+            .unwrap();
+        db.set_group_followed(group, true).unwrap();
+        assert_eq!(shown(QueryScope::FollowedGroups), 1);
+        assert_eq!(shown(QueryScope::Group(group)), 1);
+        assert_eq!(shown(QueryScope::VirtualGroups(vec![group])), 1);
+        let rule = MemberExpr::Leaf(FieldPredicate::Eq {
+            field: AttributeKey::GroupName,
+            value: "alt.binaries.test".into(),
+        });
+        let matches = || predicate_match_count(&db.lock().unwrap().conn, &rule).unwrap();
+        assert_eq!(matches(), 1);
+        db.set_group_followed(group, false).unwrap();
+        assert_eq!(shown(QueryScope::FollowedGroups), 0);
+
+        // Once a crawl has seen the article, its real locations decide the groups.
+        let (_, other, epoch) = db
+            .ensure_provider_group_epoch("primary", "news.example", 563, "alt.other")
+            .unwrap();
+        db.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "INSERT INTO article_locations(epoch_id,article_number,article_id,observed_at_utc)
+                 SELECT ?1,1,article_id,0 FROM articles",
+                [epoch.get()],
+            )
+            .unwrap();
+        assert_eq!(shown(QueryScope::Group(group)), 0);
+        assert_eq!(shown(QueryScope::Group(other)), 1);
+        assert_eq!(matches(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn import_export_round_trip_and_duplicate_skip() {
         let (catalog, dir) = catalog("nzb_round_trip");
         let doc = nzb(&[
@@ -1002,9 +1419,12 @@ mod tests {
             assert_eq!(a.poster, b.poster);
             assert_eq!(a.post_date_utc, b.post_date_utc);
             assert_eq!(a.segments, b.segments);
+            assert_eq!(a.groups, b.groups);
         }
         let preview = parse_nzb_preview(&catalog, exported.as_bytes()).unwrap();
         assert_eq!(preview.existing_article_overlaps, 3);
+        assert_eq!(preview.existing_files, 2);
+        assert_eq!(preview.files[0].existing_file_id, Some(FileId(1)));
 
         let again = import_nzb_into_catalog(&catalog, exported.as_bytes()).unwrap();
         assert_eq!(again.imported_files, 0);
@@ -1036,10 +1456,17 @@ mod tests {
                 (3, "e3@test.invalid"),
             ],
         )]);
-        let outcome = reconcile_supplemental_nzb(&catalog, full.as_bytes()).unwrap();
-        assert_eq!(outcome.matched_files, 1);
+        let file = imported.file_ids[0];
+        let proposal = propose_supplemental_nzb(&catalog, file, full.as_bytes()).unwrap();
+        assert_eq!(
+            (proposal.missing_parts_before, proposal.missing_parts_after),
+            (1, 0)
+        );
+        assert_eq!(proposal.matches[0].new_parts, [2]);
+        assert_eq!(count(&catalog, "SELECT count(*) FROM file_segments"), 2);
+        let outcome = reconcile_supplemental_nzb(&catalog, file, full.as_bytes(), false).unwrap();
+        assert_eq!(outcome.proposal, proposal);
         assert_eq!(outcome.added_segments, 1);
-        assert_eq!(outcome.skipped_existing, 2);
         assert!(outcome.meta.catalog_revision > imported.meta.catalog_revision);
         assert_eq!(count(&catalog, "SELECT count(*) FROM file_segments"), 3);
         assert_eq!(
@@ -1049,11 +1476,68 @@ mod tests {
             ),
             0
         );
-        // Matching by filename + poster when no Message-ID overlaps.
-        let only_new = nzb(&[("\"e.rar\" yEnc (1/4)", &[(4, "e4@test.invalid")])]);
-        let outcome = reconcile_supplemental_nzb(&catalog, only_new.as_bytes()).unwrap();
-        assert_eq!((outcome.matched_files, outcome.added_segments), (1, 1));
+
+        // A repost shares no article, so it needs confirmation and only adds alternatives.
+        let repost = nzb(&[
+            (
+                "\"e.rar\" yEnc (1/3)",
+                &[(1, "r1@test.invalid"), (2, "r2@test.invalid")],
+            ),
+            ("\"other.rar\" yEnc (1/1)", &[(1, "o1@test.invalid")]),
+        ]);
+        assert!(matches!(
+            reconcile_supplemental_nzb(&catalog, file, repost.as_bytes(), false),
+            Err(ContractError::InvalidQuery(_))
+        ));
+        let outcome = reconcile_supplemental_nzb(&catalog, file, repost.as_bytes(), true).unwrap();
+        assert_eq!((outcome.added_segments, outcome.added_alternatives), (0, 2));
+        assert_eq!(outcome.proposal.unmatched_files, 1);
+        let segments = catalog.get_file_segments(file).unwrap();
+        assert_eq!(segments[0].message_id, "<e1@test.invalid>");
+        assert_eq!(segments[3].variant_id, 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_report_finds_what_is_missing() {
+        let (catalog, dir) = catalog("nzb_export_report");
+        let doc = nzb(&[
+            (
+                "\"f.rar\" yEnc (1/4)",
+                &[(1, "f1@test.invalid"), (3, "f3@test.invalid")],
+            ),
+            ("\"g.rar\" yEnc (1/1)", &[(1, "g1@test.invalid")]),
+        ]);
+        let ids = import_nzb_into_catalog(&catalog, doc.as_bytes())
+            .unwrap()
+            .file_ids;
+        let report = nzb_export_report(&catalog, &ids).unwrap();
+        assert!(report.is_incomplete());
+        assert_eq!(report.incomplete_files, [ids[0]]);
+        assert_eq!((report.missing_parts, report.total_segments), (2, 3));
+        assert_eq!(
+            (report.without_groups, report.unconfirmed_availability),
+            (0, 2)
+        );
+        assert!(
+            !nzb_export_report(&catalog, &ids[1..])
+                .unwrap()
+                .is_incomplete()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_documents_real_indexers_wrote() {
+        // Latin-1 bytes, a bare ampersand, an escaped one, a repeated part and a repeated id.
+        let mut doc = b"<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><nzb><file poster=\"Ren\xe9 & co\" subject=\"a &amp; b\"><groups><group>alt.b</group></groups><segments>".to_vec();
+        doc.extend_from_slice(b"<segment number=\"1\">a&amp;b$1@x</segment><segment number=\"2\">c&d@x</segment><segment number=\"2\">e@x</segment><segment number=\"3\">c&d@x</segment></segments></file></nzb>");
+        let files = parse_nzb(&doc).unwrap();
+        assert_eq!(files[0].poster.as_deref(), Some("Ren\u{e9} & co"));
+        assert_eq!(files[0].subject, "a & b");
+        let ids: Vec<_> = files[0].segments.iter().map(|s| &s.message_id).collect();
+        assert_eq!(ids, ["a&b$1@x", "c&d@x"]);
+        assert_eq!(files[0].duplicate_segments, 2);
     }
 
     #[test]
@@ -1084,12 +1568,12 @@ mod tests {
             Err(ContractError::InvalidQuery(_))
         ));
         let mut many = String::from("<nzb><file subject=\"s\"><segments>");
-        for n in 1..=MAX_NZB_SEGMENTS + 1 {
+        for n in 1..=6 {
             many.push_str(&format!("<segment number=\"1\">{n}@x</segment>"));
         }
         many.push_str("</segments></file></nzb>");
         assert!(matches!(
-            parse_nzb(many.as_bytes()),
+            parse_within(many.as_bytes(), 5),
             Err(ContractError::InvalidQuery(_))
         ));
     }

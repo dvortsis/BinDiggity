@@ -7,14 +7,18 @@ publish = false
 
 [dependencies]
 blake3.workspace = true
+bytes.workspace = true
 crc32fast.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 jiff.workspace = true
 libc.workspace = true
 mail-parser.workspace = true
+md-5.workspace = true
+memchr.workspace = true
 quick-xml.workspace = true
 rusqlite = { workspace = true, features = ["functions"] }
+rust-par2.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 webpki-roots.workspace = true

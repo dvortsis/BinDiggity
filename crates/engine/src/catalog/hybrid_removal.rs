@@ -200,7 +200,7 @@ fn retained_owners(view: &PairedReadView<'_>, owners: &BTreeSet<i64>) -> Result<
           (target_kind='set' AND target_id IN (SELECT set_id FROM set_members WHERE file_id=id)))
         OR EXISTS(SELECT 1 FROM local_copies WHERE file_id=id)
         OR EXISTS(SELECT 1 FROM selection_manifest_items WHERE file_id=id)
-        OR EXISTS(SELECT 1 FROM filesystem_operations WHERE file_id=id AND state IN ('staging','publishing'))
+        OR EXISTS(SELECT 1 FROM filesystem_operations WHERE file_id=id AND (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials))))
         OR EXISTS(SELECT 1 FROM set_members m JOIN sets s USING(set_id) WHERE file_id=id AND
             (m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked))
         OR EXISTS(SELECT 1 FROM file_segments s WHERE s.file_id=id AND NOT EXISTS

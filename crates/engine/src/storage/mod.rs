@@ -3,7 +3,11 @@ mod directory;
 pub mod hybrid_backup;
 mod intents;
 pub mod lifecycle;
-pub use intents::{DestinationRoot, FilesystemIntentManager, ReconcileCounts};
+pub mod pio;
+pub use intents::{
+    DestinationRoot, FilesystemIntentManager, PARTIAL_RETENTION_SECS, ReconcileCounts, StageDigest,
+    StagedExtent, StagedFile, digest_stage,
+};
 pub mod ntfs_hardlink;
 mod private_root;
 #[cfg(test)]

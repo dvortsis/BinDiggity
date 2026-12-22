@@ -12,6 +12,7 @@ use bindiggity_engine::jobs::adaptive::{
     ConnectionEnvelope, EnvelopeSample, SAMPLE_INTERVAL, ScanCadence, ScanOutcome,
 };
 use bindiggity_engine::jobs::coordinator::Coordinator;
+use bindiggity_engine::jobs::crawl::DEFAULT_INITIAL_CRAWL_WINDOW;
 use bindiggity_engine::jobs::schedule::{FollowedGroup, HoldReason, ScheduleStore, WorkSchedule};
 use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
 use bindiggity_engine::nntp::PoolLoad;
@@ -29,6 +30,9 @@ const SCANS_PER_PROVIDER: usize = 2;
 /// Files wait to be grouped faster than they are grouped: stop adding headers.
 const MAX_WAITING_GROUPING: u64 = 4;
 const SCAN_ATTEMPTS: i64 = 3;
+/// The most articles one automatic scan reads. Nobody is watching it, and a group can hold
+/// billions, so a scan that is far behind leaves the rest to the next ones.
+const MAX_SCAN_ARTICLES: u64 = 500_000;
 
 /// Why automatic scans are not starting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -405,15 +409,22 @@ impl Scheduler {
                     .catalog
                     .ensure_followed_newsgroup(endpoint, &group.group_name, true)?;
             let next_article = state.catalog.next_new_crawl_start(epoch_id)?;
+            let mut request = json!({
+                "group_id": group_id,
+                "epoch_id": epoch_id,
+                "group_name": group.group_name,
+                "direction": "forward",
+            });
+            match next_article {
+                Some(next) => {
+                    request["range_start"] = json!(next);
+                    request["range_end"] = json!(next.saturating_add(MAX_SCAN_ARTICLES - 1));
+                }
+                None => request["initial_window"] = json!(DEFAULT_INITIAL_CRAWL_WINDOW),
+            }
             let job_id = JobStore(&state.catalog).enqueue(
                 JobKind::HeaderCrawl,
-                &json!({
-                    "group_id": group_id,
-                    "epoch_id": epoch_id,
-                    "group_name": group.group_name,
-                    "direction": "forward",
-                })
-                .to_string(),
+                &request.to_string(),
                 Some(&ScheduleStore::auto_scan_key(group_id)),
                 SCAN_ATTEMPTS,
             )?;
@@ -627,6 +638,33 @@ mod tests {
         f.pass(20 + CADENCE_START_SECS as u64);
         let cadence = f.store().load_cadence().unwrap()[&f.group].clone();
         assert_eq!(cadence.last_new_articles, Some(40));
+    }
+
+    #[test]
+    fn every_automatic_scan_is_bounded() {
+        let f = fixture();
+        let request = |job: &bindiggity_engine::jobs::DurableJob| {
+            serde_json::from_str::<serde_json::Value>(&job.payload_json).unwrap()
+        };
+        f.pass(0);
+        let first = request(&f.scans()[0]);
+        assert_eq!(first["initial_window"], json!(50_000));
+        assert!(first.get("range_end").is_none());
+        f.finish(100);
+        f.pass(10);
+        f.pass(10 + CADENCE_START_SECS as u64);
+        let scans = f.scans();
+        let next = scans
+            .iter()
+            .map(request)
+            .find(|r| *r != first)
+            .expect("a second scan");
+        // Only what follows the newest scanned article, never older gaps.
+        assert_eq!(next["range_start"], json!(101));
+        assert_eq!(next["range_end"], json!(100 + MAX_SCAN_ARTICLES));
+        for request in [first, next] {
+            assert!(request.get("backfill").is_none());
+        }
     }
 
     #[test]

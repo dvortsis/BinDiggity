@@ -100,7 +100,7 @@ fn mark_protected(db: &Connection) -> Result<(), ContractError> {
             OR (b.target_kind='set' AND b.target_id IN (SELECT set_id FROM set_members WHERE file_id=c.file_id))) WHERE NOT shared;
         UPDATE removal_files AS c SET protected=bookmarked OR EXISTS(SELECT 1 FROM local_copies WHERE file_id=c.file_id)
             OR EXISTS(SELECT 1 FROM selection_manifest_items WHERE file_id=c.file_id)
-            OR EXISTS(SELECT 1 FROM filesystem_operations WHERE file_id=c.file_id AND state IN ('staging','publishing'))
+            OR EXISTS(SELECT 1 FROM filesystem_operations WHERE file_id=c.file_id AND (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials))))
             OR EXISTS(SELECT 1 FROM set_members m JOIN sets s USING(set_id) WHERE m.file_id=c.file_id AND
             (m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked)) WHERE NOT shared;
         INSERT INTO removal_sets SELECT DISTINCT set_id FROM set_members m JOIN removal_files c USING(file_id) WHERE NOT c.shared;").map_err(persistence)?;
@@ -283,6 +283,33 @@ fn delete_projection(tx: &Connection, group: Option<GroupId>) -> rusqlite::Resul
     Ok(())
 }
 
+/// Files that stay but lost their last location are in the newsgroups that an NZB named again.
+fn restore_nzb_groups(tx: &Connection) -> rusqlite::Result<()> {
+    let added: Vec<(i64, i64)> = tx
+        .prepare(
+            "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
+             SELECT ng.group_id,
+                    CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+                    f.file_id,f.post_date_utc
+             FROM nzb_file_groups n CROSS JOIN newsgroups ng ON ng.group_name=n.group_name
+             CROSS JOIN files f ON f.file_id=n.file_id
+             WHERE NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id=n.file_id AND g.group_id=ng.group_id)
+               AND NOT EXISTS (SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id=s.article_id
+                    WHERE s.file_id=n.file_id)
+             RETURNING group_id,kind",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for key in added {
+        tx.execute(
+            "INSERT INTO group_file_counts(group_id,kind,file_count) VALUES(?,?,1)
+             ON CONFLICT(group_id,kind) DO UPDATE SET file_count=file_count+1",
+            key,
+        )?;
+    }
+    Ok(())
+}
+
 /// `locations` also takes the staged article locations; a group always does.
 fn apply_removal(
     tx: &Connection,
@@ -306,6 +333,9 @@ fn apply_removal(
             .map_err(persistence)?;
     }
     let (files, sets, articles, policies) = delete_removal_rows(tx)?;
+    if group.is_some() {
+        restore_nzb_groups(tx).map_err(persistence)?;
+    }
     Ok(AppliedRemoval {
         files,
         sets,
@@ -788,7 +818,7 @@ fn stage_categories(
             UNION ALL SELECT m.file_id FROM set_members m JOIN sets s USING(set_id)
                 WHERE m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked
                 OR EXISTS(SELECT 1 FROM bookmarks b WHERE b.target_kind='set' AND b.target_id=s.set_id)
-            UNION ALL SELECT file_id FROM filesystem_operations WHERE state IN ('staging','publishing')
+            UNION ALL SELECT file_id FROM filesystem_operations WHERE (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials)))
             UNION ALL SELECT i.file_id FROM selection_manifest_items i JOIN selection_manifests m USING(manifest_id)
                 JOIN catalog_meta c ON c.id=1 AND c.catalog_revision=m.catalog_revision AND c.policy_generation=m.policy_generation
         )").map_err(persistence)?;

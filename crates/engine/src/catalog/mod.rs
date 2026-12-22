@@ -45,7 +45,7 @@ pub use interface::*;
 pub(crate) use read::content_type_name;
 pub use read::{BrowseSetItem, FilePageWithHierarchy, HierarchyBucket};
 pub use repository::{
-    CheckpointMetrics, CrawlCandidate, LocalCopyRow, NewsgroupRow, PooledReader,
+    CheckpointMetrics, CrawlCandidate, FileSegmentRef, LocalCopyRow, NewsgroupRow, PooledReader,
     ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SelectionStats,
     SqliteCatalog,
 };

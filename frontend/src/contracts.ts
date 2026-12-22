@@ -498,12 +498,80 @@ export interface PolicyExceptionDto {
   created_at_utc: number;
 }
 
+/** An NZB as text, or the file itself when it is large or not UTF-8. */
+export type NzbDocument = string | Blob;
+
+export interface NzbExportReportDto {
+  file_count: number;
+  total_segments: number;
+  missing_parts: number;
+  incomplete_files: DecimalId[];
+  empty_files: DecimalId[];
+  unnamed_files: number;
+  without_groups: number;
+  unconfirmed_availability: number;
+  unavailable_files: number;
+}
+
+/** `xml` is null when parts are missing and an incomplete export was not allowed. */
+export interface NzbExportDto {
+  xml: string | null;
+  file_count: number;
+  report?: NzbExportReportDto;
+}
+
+export interface SupplementalProposalDto {
+  file_id: DecimalId;
+  expected_parts: number;
+  missing_parts_before: number;
+  missing_parts_after: number;
+  matches: {
+    subject: string;
+    evidence: "shared_articles" | "name_and_poster";
+    shared_articles: number;
+    new_parts: number[];
+    alternative_parts: number[];
+    new_declared_bytes: number;
+  }[];
+  unmatched_files: number;
+  needs_confirmation: boolean;
+}
+
+/** An interrupted download whose finished parts are kept on disk. */
+export interface PartialDownloadDto {
+  file_id: DecimalId;
+  dest_rel_path: string;
+  bytes_done: number;
+  byte_size: number | null;
+  updated_at_utc: number;
+}
+
+export interface RepairPlanDto {
+  file_id: DecimalId;
+  verdict: "nothing_missing" | "possible" | "needs_downloads" | "not_enough_recovery_blocks" | "unknown" | "no_recovery_files";
+  block_size: number;
+  total_blocks: number;
+  missing_blocks: number;
+  recovery_blocks: number;
+  recovery_files: number;
+  fetch_bytes: number;
+  files: {
+    filename: string;
+    file_id: DecimalId | null;
+    byte_size: number;
+    blocks: number;
+    missing_blocks: number;
+    state: "downloaded" | "partly_downloaded" | "not_downloaded" | "not_in_catalog";
+  }[];
+}
+
 export interface NzbPreviewDto {
   file_count: number;
   total_segments: number;
   total_declared_bytes: number;
   unknown_size_files: number;
   existing_article_overlaps: number;
+  existing_files?: number;
   files: {
     subject: string;
     filename: string | null;
@@ -511,6 +579,10 @@ export interface NzbPreviewDto {
     groups: string[];
     declared_bytes: number | null;
     segment_count: number;
+    missing_segment_count?: number;
+    duplicate_segment_count?: number;
+    existing_file_id?: DecimalId | null;
+    download_active?: boolean;
   }[];
 }
 

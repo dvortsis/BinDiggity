@@ -212,12 +212,13 @@ struct FileInfo {
 fn file_info(db: &Connection, id: FileId) -> Result<FileInfo, ContractError> {
     db.prepare_cached(
         "SELECT f.display_filename,f.content_type,f.post_date_utc,f.normalized_sender,
-            (SELECT min(ng.group_name) FROM file_segments s
+            coalesce((SELECT min(ng.group_name) FROM file_segments s
              JOIN article_locations l ON l.article_id=s.article_id
              JOIN numbering_epochs e ON e.epoch_id=l.epoch_id
              JOIN newsgroups ng ON ng.group_id=e.group_id
              WHERE s.file_id=f.file_id AND s.part_number=
                 (SELECT min(part_number) FROM file_segments WHERE file_id=f.file_id)),
+             (SELECT min(group_name) FROM nzb_file_groups WHERE file_id=f.file_id)),
             (SELECT coalesce(s.title,'Set '||s.set_id) FROM set_members m JOIN sets s USING(set_id)
              WHERE m.file_id=f.file_id ORDER BY m.set_id LIMIT 1)
          FROM files f WHERE f.file_id=?",
@@ -557,16 +558,17 @@ mod tests {
         let root = unique_temp_dir("preset_plan_root");
         let folder = root.join("downloads/alt.binaries.test/2023-11-14");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("One.jpg"), b"mine").unwrap();
+        std::fs::write(folder.join("disk.jpg"), b"mine").unwrap();
         for (id, name) in [
             (1, "one.jpg"),
             (2, "two.jpg"),
             (3, "TWO.jpg"),
             (4, "One.jpg"),
+            (5, "disk.jpg"),
         ] {
             add_file(&c, id, "photos", name);
         }
-        let ids: Vec<_> = (1..=4).map(FileId).collect();
+        let ids: Vec<_> = (1..=5).map(FileId).collect();
         let template = "{group}/{date}";
         let plan = |collision| {
             Presets(&c)
@@ -578,14 +580,17 @@ mod tests {
             strict[1].dest_rel_path,
             "alt.binaries.test/2023-11-14/two.jpg"
         );
+        assert_eq!(strict[0].state, PlanState::Ready);
         assert_eq!(strict[1].state, PlanState::Ready);
-        assert_eq!(strict[2].state, PlanState::Conflict);
-        assert_eq!(strict[3].state, PlanState::Conflict);
+        for taken in &strict[2..] {
+            assert_eq!(taken.state, PlanState::Conflict, "{}", taken.dest_rel_path);
+        }
 
         let renamed = plan(Collision::Rename);
         assert_eq!(renamed[2].state, PlanState::Renamed);
         assert!(renamed[2].dest_rel_path.ends_with("/TWO (2).jpg"));
         assert!(renamed[3].dest_rel_path.ends_with("/One (2).jpg"));
+        assert!(renamed[4].dest_rel_path.ends_with("/disk (2).jpg"));
         // The same plan comes back when the user confirms.
         assert_eq!(plan(Collision::Rename), renamed);
     }
@@ -599,6 +604,14 @@ mod tests {
         let input = preset("{set}/{year}", Collision::Reject);
         let plan = Presets(&c).plan(None, &input, &[FileId(1)]).unwrap();
         assert_eq!(plan[0].dest_rel_path, "no set/no year/one.jpg");
+
+        // A file known only from an NZB has the groups the NZB names.
+        let sql = "DELETE FROM article_locations;
+            INSERT INTO nzb_file_groups(file_id,group_name) VALUES(1,'alt.binaries.nzb')";
+        c.lock().unwrap().conn.execute_batch(sql).unwrap();
+        let input = preset("{group}", Collision::Reject);
+        let plan = Presets(&c).plan(None, &input, &[FileId(1)]).unwrap();
+        assert_eq!(plan[0].dest_rel_path, "alt.binaries.nzb/one.jpg");
     }
 
     #[test]

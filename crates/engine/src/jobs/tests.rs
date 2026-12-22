@@ -788,6 +788,178 @@ async fn concurrent_crawl_repairs_gaps_releases_leases_and_aggregates_reasons() 
 }
 
 #[tokio::test]
+async fn restart_drops_the_leases_of_a_killed_crawl() {
+    use crate::catalog::test_support::count;
+    let (_sim, pool) = crawl_sim(24, 4, &[], None).await;
+    let dir = unique_temp_dir("killed_crawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    // Killed with the newest chunk in flight.
+    assert!(db.claim_crawl_lease(epoch, 21, 24, "dead", 600).unwrap());
+    JobStore(&db).reconcile_interrupted_jobs().unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
+    let summary = crawl_options(&db, &pool, Default::default()).await.unwrap();
+    assert_eq!((summary.inserted, summary.high_water), (24, Some(24)));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Copy the database and its log as a kill would leave them at this instant.
+fn snapshot_catalog(db: &SqliteCatalog, live: &std::path::Path, dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    // The writer lock keeps the two files consistent with each other.
+    let _writer = db.lock().unwrap();
+    for name in ["catalog.db", "catalog.db-wal"] {
+        std::fs::copy(live.join(name), dir.join(name)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crawl_killed_at_any_moment_restarts_without_losing_a_range() {
+    use super::crawl::{CrawlDirection, CrawlOptions, run_header_crawl_with_progress};
+    use crate::catalog::test_support::count;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    const LAST: u64 = 120;
+    let epoch = bindiggity_contracts::EpochId(1);
+    let backward = CrawlOptions {
+        direction: CrawlDirection::Backward,
+        backfill_count: Some(LAST),
+        ..Default::default()
+    };
+    for options in [CrawlOptions::default(), backward] {
+        let (_sim, pool) = crawl_sim(LAST, 4, &[], None).await;
+        let dir = unique_temp_dir("kill_points");
+        let db = Arc::new(SqliteCatalog::open(&dir.join("live")).unwrap());
+        crate::catalog::test_support::seed_epoch(&db);
+        JobStore(&db)
+            .enqueue(JobKind::HeaderCrawl, "{}", None, 3)
+            .unwrap();
+        JobStore(&db).claim_next().unwrap().unwrap();
+
+        // One kill after planning and after every commit, plus as many as fit in
+        // between, where leases are claimed and released.
+        let kills = Arc::new(AtomicUsize::new(0));
+        let snapshot = {
+            let (db, dir, kills) = (db.clone(), dir.clone(), kills.clone());
+            move || {
+                let n = kills.fetch_add(1, Ordering::AcqRel);
+                snapshot_catalog(&db, &dir.join("live"), &dir.join(n.to_string()));
+            }
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let between = std::thread::spawn({
+            let (done, snapshot) = (done.clone(), snapshot.clone());
+            move || {
+                while !done.load(Ordering::Acquire) {
+                    snapshot();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        });
+        let crawl = run_header_crawl_with_progress(
+            &db,
+            &pool,
+            "alt.binaries.test",
+            bindiggity_contracts::GroupId(1),
+            epoch,
+            4,
+            None,
+            options,
+            |_| snapshot(),
+        )
+        .await;
+        done.store(true, Ordering::Release);
+        between.join().unwrap();
+        crawl.unwrap();
+
+        let (mut leased, mut partial) = (0, 0);
+        for n in 0..kills.load(Ordering::Acquire) {
+            let db = Arc::new(SqliteCatalog::open(&dir.join(n.to_string())).unwrap());
+            leased += usize::from(count(&db, "SELECT count(*) FROM crawl_range_leases") > 0);
+            let before = db.covered_ranges(epoch, 1, LAST).unwrap();
+            partial += usize::from(!before.is_empty() && before != [(1, LAST)]);
+            assert_eq!(JobStore(&db).reconcile_interrupted_jobs().unwrap(), 1);
+            let restarted = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                crawl_options(&db, &pool, options),
+            )
+            .await;
+            restarted.expect("restart waits for a dead crawl").unwrap();
+            assert_eq!(
+                db.covered_ranges(epoch, 1, LAST).unwrap(),
+                [(1, LAST)],
+                "kill {n}: had {before:?}"
+            );
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM article_locations"),
+                LAST as i64,
+                "kill {n}: had {before:?}"
+            );
+        }
+        assert!(
+            leased > 0 && partial > 0,
+            "{leased} leased, {partial} partial"
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn crawl_does_not_succeed_while_part_of_its_range_is_leased_elsewhere() {
+    use super::crawl::{CrawlDirection, CrawlOptions};
+    use std::time::Duration;
+    let backward = CrawlOptions {
+        direction: CrawlDirection::Backward,
+        backfill_count: Some(24),
+        ..Default::default()
+    };
+    for options in [CrawlOptions::default(), backward] {
+        // One connection: the waiting crawl must hand it to the one it waits for.
+        let (_sim, pool) = crawl_sim(24, 1, &[], None).await;
+        let dir = unique_temp_dir("leased_elsewhere");
+        let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+        crate::catalog::test_support::seed_epoch(&db);
+        let epoch = bindiggity_contracts::EpochId(1);
+        for (lo, hi) in [(9, 12), (21, 24)] {
+            assert!(db.claim_crawl_lease(epoch, lo, hi, "other", 600).unwrap());
+        }
+        let crawl = tokio::spawn({
+            let (db, pool) = (db.clone(), pool.clone());
+            async move { crawl_options(&db, &pool, options).await }
+        });
+        let others = [(1, 8), (13, 20)];
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while db.covered_ranges(epoch, 1, 24).unwrap() != others || pool.spare() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!crawl.is_finished());
+        // The other crawl records one range and gives up on the other.
+        db.ingest_crawl_batch(epoch, 9, 12, "processed", &[])
+            .unwrap();
+        for (lo, hi) in [(9, 12), (21, 24)] {
+            assert!(db.release_crawl_lease(epoch, lo, hi, "other").unwrap());
+        }
+        let summary = tokio::time::timeout(Duration::from_secs(20), crawl)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.inserted, 20);
+        assert_eq!(db.covered_ranges(epoch, 1, 24).unwrap(), [(1, 24)]);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release_leases() {
     use crate::catalog::test_support::count;
     use crate::nntp::OverviewUnresolvedReason::InvalidArticleNumber;

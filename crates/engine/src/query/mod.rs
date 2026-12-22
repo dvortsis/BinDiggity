@@ -106,28 +106,39 @@ fn exempt(honor: bool, kind: &str, target: &str) -> String {
     }
 }
 
+/// Matches files known only from an NZB, whose groups are the ones the NZB names. A crawled
+/// file has locations, and only those decide its groups, so hiding them keeps it hidden.
+const NZB_GROUPS: &str = "FROM nzb_file_groups ng WHERE ng.file_id=raw.file_id AND NOT EXISTS
+    (SELECT 1 FROM file_segments seg JOIN article_locations loc ON loc.article_id=seg.article_id
+     WHERE seg.file_id=raw.file_id)";
+
 /// Logical files matching a personal predicate rule across the whole catalog, independent of
-/// content type, follow state, or query scope (imported NZB files have no group sources).
+/// content type, follow state, or query scope (a file known only from an NZB has the groups the NZB names).
 /// Release-set tags come from visible memberships. Non-persisted conflict and applicability facts remain unknown.
-const PREDICATE_CANDIDATES: &str = "SELECT raw.*,(SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT s.set_tag) END
+fn predicate_candidates() -> String {
+    format!(
+        "SELECT raw.*,(SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT s.set_tag) END
                 FROM set_members m JOIN sets s USING(set_id) WHERE m.file_id=raw.file_id AND s.set_tag IS NOT NULL
                 AND NOT EXISTS(SELECT 1 FROM policy_rules d WHERE d.enabled AND d.axis IN ('hide','block')
                   AND ((d.target_kind='membership' AND d.target_id=m.membership_id) OR (d.target_kind='real_set' AND d.target_id=s.set_id))
                   AND NOT EXISTS(SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=d.rule_id AND ex.target_kind=d.target_kind AND ex.target_id=d.target_id))) AS tags_json,0 AS na,0 AS conflict,
-            (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END
+            coalesce((SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END
              FROM file_segments seg
              JOIN article_locations loc ON loc.article_id=seg.article_id
              JOIN numbering_epochs ep ON ep.epoch_id=loc.epoch_id
              JOIN newsgroups ng ON ng.group_id=ep.group_id
-             WHERE seg.file_id=raw.file_id) AS groups_json
-          FROM files raw";
+             WHERE seg.file_id=raw.file_id),
+             (SELECT CASE WHEN count(*)>0 THEN json_group_array(ng.group_name) END {NZB_GROUPS})) AS groups_json
+          FROM files raw"
+    )
+}
 
-/// `PREDICATE_CANDIDATES` for the one file named by an enclosing `raw` row.
+/// `predicate_candidates` for the one file named by an enclosing `raw` row.
 /// Its columns are only computed when a rule reads them.
 fn correlated_candidate() -> String {
     format!(
         "{} WHERE cand.file_id=raw.file_id",
-        PREDICATE_CANDIDATES
+        predicate_candidates()
             .replace("raw.", "cand.")
             .replace("files raw", "files cand")
     )
@@ -139,7 +150,8 @@ fn predicate_selection(c: &mut Compiler, expr: &MemberExpr, only: Option<FileId>
         .map(|id| format!("WHERE raw.file_id={}", c.integer(id.get())))
         .unwrap_or_default();
     format!(
-        "WITH candidates AS ({PREDICATE_CANDIDATES} {restrict}) SELECT f.file_id FROM candidates f WHERE ({selector}) IS TRUE"
+        "WITH candidates AS ({} {restrict}) SELECT f.file_id FROM candidates f WHERE ({selector}) IS TRUE",
+        predicate_candidates()
     )
 }
 
@@ -248,16 +260,6 @@ fn scoped_ctes(
         .unwrap_or_else(|| "1".into());
     let honor =
         inputs.resolved_predicate_denials.is_some() || inputs.inline_predicate_rules.is_some();
-    // Schema 0014 keeps `file_groups`; the fixtures without exceptions predate it.
-    let by_group = |cond: &str| {
-        format!(
-            "CASE WHEN EXISTS (SELECT 1 FROM denied WHERE target_kind='source_observation')
-              THEN EXISTS (SELECT 1 {GROUP_SOURCES}{}) AND {cond})
-              ELSE EXISTS (SELECT 1 FROM file_groups fg JOIN newsgroups ng ON ng.group_id=fg.group_id
-                WHERE fg.file_id=raw.file_id AND {cond}) END",
-            exempt(honor, "source_observation", "loc.location_id")
-        )
-    };
     let group_sources = format!(
         "{GROUP_SOURCES}{})",
         exempt(honor, "source_observation", "loc.location_id")
@@ -282,6 +284,21 @@ fn scoped_ctes(
         }
         _ => String::new(),
     };
+    // `file_groups` holds the newsgroups of crawled and NZB files alike, except that it knows
+    // nothing of hidden observations. Oracle fixtures use schema 0001, which has neither table.
+    let by_group = |filter: &str| {
+        let crawled = format!("EXISTS (SELECT 1 {group_sources} AND {filter})");
+        if !honor {
+            return crawled;
+        }
+        format!(
+            "CASE WHEN EXISTS (SELECT 1 FROM denied WHERE target_kind='source_observation')
+              THEN {crawled} OR EXISTS (SELECT 1 {NZB_GROUPS} AND ng.group_name IN
+                (SELECT ng.group_name FROM newsgroups ng WHERE {filter}))
+              ELSE EXISTS (SELECT 1 FROM file_groups fg JOIN newsgroups ng ON ng.group_id=fg.group_id
+                WHERE fg.file_id=raw.file_id AND {filter}) END"
+        )
+    };
     let scope = match scope {
         QueryScope::Set(id) => {
             let id = c.integer(id.get());
@@ -289,26 +306,15 @@ fn scoped_ctes(
                 "EXISTS (SELECT 1 FROM visible_members m WHERE m.file_id=raw.file_id AND m.set_id={id} AND m.content_type=raw.content_type)"
             )
         }
-        QueryScope::FollowedGroups if honor => by_group("ng.followed=1"),
-        QueryScope::FollowedGroups => {
-            format!("EXISTS (SELECT 1 {group_sources} AND ng.followed=1)")
-        }
-        QueryScope::Group(id) if honor => by_group(&format!("ng.group_id={}", c.integer(id.get()))),
-        QueryScope::Group(id) => format!(
-            "EXISTS (SELECT 1 {group_sources} AND ng.group_id={})",
-            c.integer(id.get())
-        ),
+        QueryScope::FollowedGroups => by_group("ng.followed=1"),
+        QueryScope::Group(id) => by_group(&format!("ng.group_id={}", c.integer(id.get()))),
         QueryScope::VirtualGroups(ids) => {
             let ids = ids
                 .iter()
                 .map(|id| c.integer(id.get()))
                 .collect::<Vec<_>>()
                 .join(",");
-            if honor {
-                by_group(&format!("ng.group_id IN ({ids})"))
-            } else {
-                format!("EXISTS (SELECT 1 {group_sources} AND ng.group_id IN ({ids}))")
-            }
+            by_group(&format!("ng.group_id IN ({ids})"))
         }
     };
     let file_denial = if mode == PopulationMode::CategoryDelete {
@@ -409,9 +415,11 @@ fn scoped_ctes(
     let groups = if honor {
         format!(
             "CASE WHEN EXISTS (SELECT 1 FROM denied WHERE target_kind='source_observation')
-              THEN (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources})
-              ELSE (SELECT CASE WHEN count(*)>0 THEN json_group_array(ng.group_name) END
-                FROM file_groups fg JOIN newsgroups ng ON ng.group_id=fg.group_id WHERE fg.file_id=raw.file_id) END"
+              THEN coalesce((SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources}),
+                (SELECT CASE WHEN count(*)>0 THEN json_group_array(ng.group_name) END {NZB_GROUPS}))
+              ELSE coalesce((SELECT CASE WHEN count(*)>0 THEN json_group_array(ng.group_name) END
+                FROM file_groups fg JOIN newsgroups ng ON ng.group_id=fg.group_id WHERE fg.file_id=raw.file_id),
+                (SELECT CASE WHEN count(*)>0 THEN json_group_array(ng.group_name) END {NZB_GROUPS})) END"
         )
     } else {
         format!(
