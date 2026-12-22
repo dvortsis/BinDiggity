@@ -614,11 +614,19 @@ async fn block_file_handler(
             );
         }
     };
+    // Stop running streams first: saving the block waits for the disk, and a
+    // slow one would let the file play on past the revocation limit.
+    let already_blocked = state.auth.is_file_blocked(file_id);
+    state.auth.block_file(file_id);
     let meta = match state.catalog.record_personal_block(file_id) {
         Ok(m) => m,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, "block_failed", err.to_string()),
+        Err(err) => {
+            if !already_blocked {
+                state.auth.apply_blocked_file_delta(&[], &[file_id]);
+            }
+            return json_error(StatusCode::BAD_REQUEST, "block_failed", err.to_string());
+        }
     };
-    state.auth.block_file(file_id);
     state.media.evict(file_id);
     state.media_coordinator.purge_file(file_id);
     if let Err(err) = sync_policy_locked(&state, &mut guard) {
