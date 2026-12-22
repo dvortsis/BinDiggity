@@ -270,6 +270,10 @@ impl<'a> JobStore<'a> {
     }
 
     /// Recovers crashed `running` jobs on startup (`requeue` if attempts remain, else `failed`).
+    ///
+    /// Also drops every crawl lease: the instance lock leaves no other process
+    /// that could hold one, and a restarted crawl must not pass over the ranges
+    /// its predecessor was fetching. Call this before any crawl starts.
     pub fn reconcile_interrupted_jobs(&self) -> Result<usize, ContractError> {
         let mut handle = self.0.lock()?;
         let tx = handle
@@ -293,6 +297,8 @@ impl<'a> JobStore<'a> {
                  WHERE state='running' AND attempts >= max_attempts",
                 [],
             )
+            .map_err(persistence)?;
+        tx.execute("DELETE FROM crawl_range_leases", [])
             .map_err(persistence)?;
         tx.commit().map_err(persistence)?;
         Ok(requeued + exhausted)
