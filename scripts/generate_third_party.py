@@ -100,12 +100,30 @@ def npm_packages():
         }
 
 
+def extra_packages(path):
+    """Software added to an image outside Cargo and npm, such as Debian builds.
+
+    The file is a JSON list of objects with `name`, `version`, `license` and
+    `purl`, and `texts`: licence files relative to that JSON file.
+    """
+    for entry in json.loads(path.read_text("utf-8")):
+        if not entry["texts"]:
+            sys.exit(f"{path}: {entry['name']} lists no licence text")
+        texts = [(n, (path.parent / n).read_text("utf-8", "replace").strip()) for n in entry["texts"]]
+        yield {**{k: entry[k] for k in ("name", "version", "license", "purl")}, "sha256": None, "texts": texts}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--target", default="x86_64-unknown-linux-gnu")
     parser.add_argument("--out", type=pathlib.Path, required=True)
+    parser.add_argument(
+        "--extra", type=pathlib.Path, action="append", default=[], help="JSON list of other shipped software"
+    )
     args = parser.parse_args()
     packages = [*cargo_packages(args.target), *npm_packages()]
+    for path in args.extra:
+        packages.extend(extra_packages(path))
     packages.sort(key=lambda p: (p["name"], p["version"]))
     args.out.mkdir(parents=True, exist_ok=True)
 
