@@ -167,6 +167,22 @@ fn is_known_binary_ext(token: &str) -> bool {
         })
 }
 
+/// The last quoted text before `yEnc`, which by convention is the filename, whatever its type.
+fn quoted_before_yenc(subject: &str) -> Option<(String, usize)> {
+    let before = &subject[..find_yenc(subject)?.start];
+    let close = before.rfind('"')?;
+    let name = before[before[..close].rfind('"')? + 1..close].trim();
+    let (stem, ext) = name.rsplit_once('.')?;
+    let plausible = !stem.is_empty()
+        && (1..=10).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    // `"Some.Title" photo.jpg yEnc` quotes the title instead.
+    let named_later = before[close + 1..]
+        .split_whitespace()
+        .any(is_known_binary_ext);
+    (plausible && !named_later).then(|| (name.to_owned(), close + 1))
+}
+
 fn parse_counter(token: &str, open: char, close: char) -> Option<(u32, u32)> {
     let inner = token.strip_prefix(open)?.strip_suffix(close)?;
     let (p, n) = inner.split_once('/')?;
@@ -233,6 +249,12 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
             filename = Some(quoted.to_string());
             name_end = first_q + rel_end + 2;
         }
+    }
+    if filename.is_none()
+        && let Some((name, end)) = quoted_before_yenc(subject)
+    {
+        filename = Some(name);
+        name_end = end;
     }
 
     // With a yEnc keyword, an earlier (n/m) is a file index even without quotes.

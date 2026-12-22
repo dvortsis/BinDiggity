@@ -762,7 +762,10 @@ impl JobRunner {
 
     /// Starts the follow-up work of a download or repair and describes its result.
     fn finished_download(&self, file_id: FileId, outcome: DownloadOutcome) -> serde_json::Value {
-        if let Some(state) = self.state.upgrade() {
+        // A file that was there already had its follow-up work when it was downloaded.
+        if outcome.op_id.is_some()
+            && let Some(state) = self.state.upgrade()
+        {
             let (hash, size) = (outcome.blake3_hex.clone(), outcome.byte_size);
             // This future is polled under the download lock, so the disk work runs elsewhere.
             tokio::task::spawn_blocking(move || {

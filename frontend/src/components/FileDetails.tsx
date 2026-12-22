@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { type ApiClient, errorText } from "../api";
-import type { ArchiveEntryDto, DecimalId, FileRowDto } from "../contracts";
+import type { ArchiveEntryDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes } from "./StorageBackupPanel";
@@ -10,6 +10,13 @@ import type { UndoNotice } from "./UndoToast";
 
 export function fileName(file: FileRowDto) {
   return file.display_filename ?? file.normalized_subject ?? file.file_id;
+}
+
+/** What to report after asking for downloads. `queued` is the text for the jobs that were made. */
+export function downloadStatus({ jobs, already_downloaded: already = [] }: DownloadReceiptDto, queued: string): string {
+  if (!already.length) return queued;
+  if (jobs.length) return `${queued} ${already.length === 1 ? "1 file was" : `${already.length.toLocaleString()} files were`} already downloaded.`;
+  return already.length === 1 ? `Already downloaded: ${already[0].managed_rel_path}` : `All ${already.length.toLocaleString()} files are already downloaded.`;
 }
 
 export function FileTypeIcon({ file, showIcons }: { file: FileRowDto; showIcons: boolean }) {
@@ -123,6 +130,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
   const options = useRef<HTMLDetailsElement>(null);
   const [invalidPath, setInvalidPath] = useState(false);
   const [queuedJob, setQueuedJob] = useState<DecimalId | null>(null);
+  const [finishedCopy, setFinishedCopy] = useState<string | null>(null);
   const [presetOpen, setPresetOpen] = useState(false);
   const removed = () => { onUnavailable(id); onRefresh(); };
   return <div className="file-actions" aria-busy={busy}>
@@ -136,9 +144,14 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
       }
       const result = await client.enqueueDownload(id, path || undefined);
       setQueuedJob(result.jobs[0]?.job_id ?? null);
-      onStatus(`Queued ${result.jobs.length} download job(s) for ${name}.`); onRefresh();
+      onStatus(downloadStatus(result, `Queued ${result.jobs.length} download job(s) for ${name}.`));
+      // Nothing changed for a finished file, and a refresh would replace the status.
+      const finished = result.already_downloaded?.[0]?.managed_rel_path ?? null;
+      setFinishedCopy(finished);
+      if (!finished) onRefresh();
     })}><DownloadIcon size={16} />{viewer ? "Download current media" : "Download"}</button>
-    {queuedJob && <button type="button" onClick={() => onViewJob(queuedJob)}>View job {queuedJob} in Queue</button>}</div>
+    {queuedJob && <button type="button" onClick={() => onViewJob(queuedJob)}>View job {queuedJob} in Queue</button>}
+      {finishedCopy && <p className="muted">Already downloaded: {finishedCopy}</p>}</div>
     <details ref={options} className="download-options"><summary>Download options</summary><label>Destination relative path
       <input ref={destinationInput} value={destination} aria-invalid={invalidPath || undefined}
         aria-describedby={invalidPath ? pathErrorId : undefined}
