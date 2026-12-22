@@ -22,7 +22,7 @@ On Unraid, choose a direct SSD pool path outside Mover such as `/mnt/cache/appda
 
 ### Catalog storage
 
-The catalog is one SQLite database in `<data root>/catalog`, on a local NVMe or SSD. Next to it, `message-index` holds a RocksDB index of Message-IDs. It is derived data: with the application stopped you can delete it, and the next crawl or import rebuilds it. Allow about 450 bytes per article, measured at 10 million synthetic articles.
+The catalog is one SQLite database in `<data root>/catalog`, on a local NVMe or SSD. Next to it, `message-index` holds a RocksDB index of Message-IDs. It is derived data: with the application stopped you can delete it, and the next crawl or import rebuilds it. Allow about 400 bytes per article, measured from 1 to 100 million synthetic articles.
 
 `BINDIGGITY_COLD_ROOT` has no effect on the running application, because the hybrid store is not connected to it. If it is set, startup still refuses an unsafe path. [ADR-003](decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md)
 
