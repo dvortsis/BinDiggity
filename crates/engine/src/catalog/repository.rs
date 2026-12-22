@@ -777,6 +777,45 @@ impl SqliteCatalog {
         Ok(())
     }
 
+    /// Bytes the catalog holds now, without pages waiting to be reused.
+    pub fn catalog_bytes(&self) -> Result<u64, ContractError> {
+        self.lock()?
+            .conn
+            .query_row(
+                "SELECT (page_count - freelist_count) * page_size
+                 FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|bytes| bytes.max(0) as u64)
+            .map_err(persistence)
+    }
+
+    /// Free bytes on the volume that holds the catalog.
+    pub fn volume_free_bytes(&self) -> Result<u64, ContractError> {
+        Ok(crate::storage::lifecycle::volume_space(&self.catalog_dir)?.1)
+    }
+
+    /// The numbering epoch in use for a group at one provider, if it was ever followed.
+    pub fn active_epoch(
+        &self,
+        endpoint_id: ProviderEndpointId,
+        group_name: &str,
+    ) -> Result<Option<EpochId>, ContractError> {
+        self.with_reader(|db| {
+            db.query_row(
+                "SELECT e.epoch_id FROM numbering_epochs e JOIN newsgroups g USING(group_id)
+                 WHERE e.endpoint_id=? AND g.group_name=? AND e.status='active'
+                 ORDER BY e.epoch_seq DESC LIMIT 1",
+                params![endpoint_id.get(), group_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)
+        })
+        .map(|id| id.and_then(EpochId::new))
+    }
+
     /// Actual allocated B-tree bytes, including indexes and FTS shadow tables.
     pub fn dbstat_bytes(&self) -> Result<Vec<(String, u64)>, ContractError> {
         let handle = self.lock()?;
