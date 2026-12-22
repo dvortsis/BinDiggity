@@ -28,12 +28,17 @@ pub(crate) fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// A switch that only acts while `optional_automation` is on too, and neither a pause of automatic
-/// work nor quiet hours hold it.
+/// A switch that only acts while `optional_automation` is on too.
 fn optional_switch(state: &AppState, key: &str) -> Result<bool, ContractError> {
     let coordinator = Coordinator(&state.catalog);
     Ok(coordinator.is_switch_enabled("optional_automation")?
-        && coordinator.is_switch_enabled(key)?
+        && coordinator.is_switch_enabled(key)?)
+}
+
+/// The same for daily work, which waits while automatic work is paused or during quiet hours.
+/// Work that follows one user action does not wait, because nothing would start it again later.
+fn daily_switch(state: &AppState, key: &str) -> Result<bool, ContractError> {
+    Ok(optional_switch(state, key)?
         && ScheduleStore(&state.catalog)
             .load()?
             .optional_hold(now())
@@ -121,7 +126,7 @@ fn back_up(state: &AppState, now: i64) -> Result<(), ContractError> {
     let Some(root) = state.media_coordinator.storage_root() else {
         return Ok(());
     };
-    if !optional_switch(state, "auto_backup")? {
+    if !daily_switch(state, "auto_backup")? {
         return Ok(());
     }
     let recent = lifecycle::list_backup_receipts(&state.catalog)?
@@ -140,7 +145,7 @@ fn back_up(state: &AppState, now: i64) -> Result<(), ContractError> {
 fn maintain(state: &AppState, now: i64, last: &mut Option<i64>) -> Result<(), ContractError> {
     // The first day counts from startup, so that a restart does not always mean maintenance.
     let last_time = *last.get_or_insert(now);
-    if now - last_time < DAY || !optional_switch(state, "auto_maintenance")? {
+    if now - last_time < DAY || !daily_switch(state, "auto_maintenance")? {
         return Ok(());
     }
     let busy = state.catalog.with_reader(|db| {

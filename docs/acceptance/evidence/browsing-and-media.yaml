@@ -101,5 +101,6 @@ entries:
   - crates/server/src/scheduler.rs::quiet_hours_follow_the_wall_clock
   - crates/server/src/scheduler.rs::a_timed_pause_ends_by_itself_and_resumes_what_it_paused
   - crates/server/tests/playback_and_schedule_gate.rs::pauses_and_quiet_hours_hold_automatic_scans
+  - crates/server/tests/playback_and_schedule_gate.rs::a_pause_does_not_lose_the_cleanup_of_a_blocked_file
   - "frontend/src/components/SchedulePanel.test.tsx::pauses one group for the chosen time and resumes it (AID-018)"
   gap: What happens to background work when the native window closes is not configurable.

@@ -336,3 +336,38 @@ async fn pauses_and_quiet_hours_hold_automatic_scans() {
         .await;
     assert_eq!(too_long.status, 400);
 }
+
+#[tokio::test]
+async fn a_pause_does_not_lose_the_cleanup_of_a_blocked_file() {
+    let f = fixture().await;
+    let c = &f.client;
+    FilesystemIntentManager::new(&f.root, &f.state.catalog)
+        .publish(
+            FileId(1),
+            DestinationRoot::Downloads,
+            "copy.mkv",
+            &b"a video"[..],
+        )
+        .unwrap();
+    let copy = f.root.path().join("downloads/copy.mkv");
+    assert!(copy.is_file());
+    let switched = c
+        .post(
+            "/api/v1/automation/switches/auto_delete_on_block",
+            json!({"enabled":true}),
+        )
+        .await;
+    assert_eq!(switched.status, 200);
+    let paused = c
+        .post("/api/v1/automation/pause", json!({"scope":"optional"}))
+        .await;
+    assert_eq!(paused.status, 200);
+    assert_eq!(c.post("/api/v1/files/1/block", json!({})).await.status, 200);
+    for _ in 0..100 {
+        if !copy.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the downloaded copy was kept");
+}
