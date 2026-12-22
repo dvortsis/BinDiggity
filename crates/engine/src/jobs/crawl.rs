@@ -86,6 +86,28 @@ pub struct ParsedSubject {
     pub total_parts: u32,
     pub base_subject: String,
     pub content_type: ContentType,
+    /// Numbered `(0/n)`: the text that introduces a posting, not a part of it.
+    pub part_zero: bool,
+}
+
+/// Overview size, headers included, under which a post may be just text.
+const TEXT_POST_BYTES: u64 = 8 * 1024;
+
+/// Whether this is most likely a reply or an introduction that only mentions a
+/// file. Replies copy the subject, filename and counter of the post they answer.
+/// Real files are posted under `Re:` subjects too, so size decides, and the last
+/// part of a multipart file may be small.
+fn is_text_post(subject: &str, parsed: &ParsedSubject, bytes: Option<u64>) -> bool {
+    let reply = subject
+        .trim_start()
+        .split_once(':')
+        .is_some_and(|(tag, _)| {
+            ["re", "aw", "sv", "antw"]
+                .iter()
+                .any(|known| tag.trim_end().eq_ignore_ascii_case(known))
+        });
+    let last_of_many = parsed.total_parts > 1 && parsed.part_number == parsed.total_parts;
+    bytes.is_some_and(|n| n < TEXT_POST_BYTES) && (parsed.part_zero || reply && !last_of_many)
 }
 
 fn classify_extension(filename: Option<&str>) -> ContentType {
@@ -188,6 +210,14 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
     // With a yEnc keyword, an earlier (n/m) is a file index even without quotes.
     let after = find_yenc(subject).map_or(name_end, |y| y.end.max(name_end));
     let marker = find_part_marker(subject, after);
+    let part_zero = marker.is_none()
+        && subject[after..].rsplit('(').any(|rest| {
+            rest.split_once(')')
+                .and_then(|(counter, _)| counter.split_once('/'))
+                .is_some_and(|(part, total)| {
+                    part.parse() == Ok(0u32) && total.parse::<u32>().is_ok()
+                })
+        });
     let (part_number, total_parts) = marker.as_ref().map_or((1, 1), |(_, counts)| *counts);
     let without_marker = match &marker {
         Some((range, _)) => format!("{} {}", &subject[..range.start], &subject[range.end..]),
@@ -209,6 +239,7 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
     let base_subject = kept_tokens.join(" ");
     let content_type = classify_extension(filename.as_deref());
     ParsedSubject {
+        part_zero,
         filename,
         part_number,
         total_parts,
@@ -356,7 +387,10 @@ const HELD_RANGE_POLL: Duration = Duration::from_millis(500);
 
 fn parse_candidate(row: OverviewRow, now_utc: i64) -> Result<CrawlCandidate, ContractError> {
     let subject = decode_header_text(&row.subject);
-    let parsed = parse_binary_subject(&subject);
+    let mut parsed = parse_binary_subject(&subject);
+    if is_text_post(&subject, &parsed, row.bytes) {
+        parsed.content_type = ContentType::Unidentified;
+    }
     let date_str = String::from_utf8_lossy(&row.date);
     let post_date_utc = parse_rfc5322_date_utc(&date_str);
 
