@@ -23,7 +23,8 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-# The workspace itself is unpublished and its licence is an open owner decision (DEC-001).
+# The workspace itself is GPL-3.0-or-later (DEC-001) and unpublished; audit_lockfiles.py checks it.
+# Every licence above may be combined into a GPL-3.0-or-later program.
 private = { ignore = true }
 
 [bans]
