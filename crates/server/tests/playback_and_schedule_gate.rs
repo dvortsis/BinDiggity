@@ -1,0 +1,338 @@
+//! Playback plans and generated streams (`MRC-020` to `MRC-022`), with a scripted engine, and the
+//! schedule and prefetch endpoints (`AID-013` to `AID-015`, `AID-018`).
+use bindiggity_contracts::{ContractError, FileId};
+use bindiggity_engine::media::playback::{
+    MediaInfo, MediaInput, PlaybackEngine, RunningStream, StreamRecipe, VideoInfo,
+};
+use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[path = "support/phase6_http.rs"]
+mod http;
+#[path = "support/signed_in.rs"]
+mod signed_in;
+use signed_in::{Fixture, fixture};
+
+const MKV: &str = "codecs=h264,aac,vp9,opus";
+const OLD_BROWSER: &str = "codecs=vp9,opus";
+
+#[derive(Default)]
+struct Engine {
+    running: Arc<AtomicUsize>,
+    streams: Mutex<Vec<(StreamRecipe, u64)>>,
+    no_duration: AtomicBool,
+}
+
+/// Produces bytes until it is stopped, like a long video.
+struct Endless(Arc<AtomicBool>);
+impl Read for Endless {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        buffer.fill(7);
+        Ok(buffer.len())
+    }
+}
+struct Stop(Arc<AtomicBool>, Arc<AtomicUsize>);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        self.1.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl PlaybackEngine for Engine {
+    fn describe(&self) -> &str {
+        "Scripted engine"
+    }
+    fn inspect(&self, input: &MediaInput, _: Duration) -> Result<MediaInfo, ContractError> {
+        let mut bytes = Vec::new();
+        match input {
+            MediaInput::Memory(memory) => bytes.extend_from_slice(memory),
+            MediaInput::File(file) => {
+                file.try_clone().unwrap().read_to_end(&mut bytes).unwrap();
+            }
+        }
+        assert_eq!(bytes, b"a video");
+        Ok(MediaInfo {
+            container: "matroska,webm".into(),
+            duration_ms: (!self.no_duration.load(Ordering::SeqCst)).then_some(60_000),
+            start_ms: 0,
+            video: Some(VideoInfo {
+                codec: "h264".into(),
+                width: 640,
+                height: 480,
+                pixel_format: "yuv420p".into(),
+            }),
+            audio_codec: Some("aac".into()),
+        })
+    }
+    fn keyframe_before(
+        &self,
+        _: &MediaInput,
+        _: &MediaInfo,
+        at_ms: u64,
+        _: Duration,
+    ) -> Result<u64, ContractError> {
+        Ok(at_ms / 2_000 * 2_000)
+    }
+    fn stream(
+        &self,
+        _: &MediaInput,
+        recipe: StreamRecipe,
+        start_ms: u64,
+    ) -> Result<RunningStream, ContractError> {
+        self.streams.lock().unwrap().push((recipe, start_ms));
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let stopped = Arc::new(AtomicBool::new(false));
+        Ok(RunningStream {
+            output: Box::new(Endless(stopped.clone())),
+            stop: Box::new(Stop(stopped, self.running.clone())),
+        })
+    }
+}
+
+async fn with_engine() -> (Fixture, Arc<Engine>) {
+    let f = fixture().await;
+    for id in 1..=3 {
+        FilesystemIntentManager::new(&f.root, &f.state.catalog)
+            .publish(
+                FileId(id),
+                DestinationRoot::Cache,
+                &format!("video-{id}.mkv"),
+                &b"a video"[..],
+            )
+            .unwrap();
+    }
+    let engine = Arc::new(Engine::default());
+    f.state
+        .media_coordinator
+        .attach_playback_engine(engine.clone());
+    (f, engine)
+}
+
+/// Opens a stream and reads the first bytes of its body.
+async fn open_stream(f: &Fixture, file: u32, query: &str) -> TcpStream {
+    let mut socket = TcpStream::connect(f.client.addr).await.unwrap();
+    let request = format!(
+        "GET /api/v1/playback/{file}/stream?{query} HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nConnection: close\r\n\r\n",
+        f.client.addr, f.client.cookie
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap().to_lowercase();
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert!(head.contains("content-type: video/mp4"), "{head}");
+    assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+    let mut first = [0; 64];
+    socket.read_exact(&mut first).await.unwrap();
+    socket
+}
+
+async fn ends(mut socket: TcpStream) {
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut rest))
+        .await
+        .expect("the stream went on");
+}
+
+async fn until_running(engine: &Engine, count: usize) {
+    for _ in 0..100 {
+        if engine.running.load(Ordering::SeqCst) == count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "{} workers are running, not {count}",
+        engine.running.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn plans_follow_the_browser_the_policy_and_blocks() {
+    let (f, _) = with_engine().await;
+    let c = &f.client;
+    let settings = c.get("/api/v1/settings/playback").await.json();
+    assert_eq!(settings["engine_available"], true);
+    assert_eq!(settings["policy"], json!({"remux":true,"transcode":false}));
+
+    let plan = c.get(&format!("/api/v1/playback/1?{MKV}")).await.json();
+    assert_eq!(
+        (&plan["status"], &plan["mode"]),
+        (&json!("ready"), &json!("remux"))
+    );
+    assert_eq!(plan["duration_ms"], 60_000);
+    let plan = c
+        .get(&format!("/api/v1/playback/1?{OLD_BROWSER}"))
+        .await
+        .json();
+    assert_eq!(
+        (&plan["status"], &plan["mode"], &plan["transcode_available"]),
+        (&json!("unsupported"), &json!("transcode"), &json!(true))
+    );
+    let refused = c
+        .get(&format!("/api/v1/playback/1/stream?{OLD_BROWSER}"))
+        .await;
+    assert_eq!(refused.status, 503);
+
+    let saved = c
+        .post(
+            "/api/v1/settings/playback",
+            json!({"remux":true,"transcode":true}),
+        )
+        .await;
+    assert_eq!(saved.status, 200);
+    let plan = c
+        .get(&format!("/api/v1/playback/1?{OLD_BROWSER}"))
+        .await
+        .json();
+    assert_eq!(plan["status"], "ready");
+
+    assert_eq!(c.post("/api/v1/files/1/block", json!({})).await.status, 200);
+    let plan = c.get(&format!("/api/v1/playback/1?{MKV}")).await.json();
+    assert_eq!(plan["status"], "blocked");
+    let refused = c.get(&format!("/api/v1/playback/1/stream?{MKV}")).await;
+    assert_eq!(refused.status, 403);
+}
+
+#[tokio::test]
+async fn seeks_report_the_position_that_can_be_shown() {
+    let (f, engine) = with_engine().await;
+    let c = &f.client;
+    let seek = |query: &'static str, at: u64| async move {
+        c.get(&format!("/api/v1/playback/1/seek?{query}&t_ms={at}"))
+            .await
+    };
+    assert_eq!(
+        seek(MKV, 9_500).await.json(),
+        json!({"requested_ms":9_500,"actual_ms":8_000})
+    );
+    assert_eq!(seek(MKV, 70_000).await.json()["actual_ms"], 58_000);
+    c.post(
+        "/api/v1/settings/playback",
+        json!({"remux":true,"transcode":true}),
+    )
+    .await;
+    assert_eq!(seek(OLD_BROWSER, 9_500).await.json()["actual_ms"], 9_500);
+
+    // Another file, because what is known about the first is kept.
+    engine.no_duration.store(true, Ordering::SeqCst);
+    let refused = c
+        .get(&format!("/api/v1/playback/2/seek?{MKV}&t_ms=5000"))
+        .await;
+    assert_eq!(refused.status, 400);
+}
+
+#[tokio::test]
+async fn a_generated_stream_ends_when_replaced_left_or_revoked() {
+    let (f, engine) = with_engine().await;
+    let first = open_stream(&f, 1, MKV).await;
+    until_running(&engine, 1).await;
+    let second = open_stream(&f, 1, &format!("{MKV}&start_ms=8000")).await;
+    ends(first).await;
+    until_running(&engine, 1).await;
+    assert_eq!(engine.streams.lock().unwrap()[1].1, 8_000);
+
+    drop(second);
+    until_running(&engine, 0).await;
+
+    let blocked = open_stream(&f, 1, MKV).await;
+    let signed_out = open_stream(&f, 2, MKV).await;
+    until_running(&engine, 2).await;
+    let status = f
+        .client
+        .post("/api/v1/files/1/block", json!({}))
+        .await
+        .status;
+    assert_eq!(status, 200);
+    ends(blocked).await;
+    until_running(&engine, 1).await;
+    let status = f.client.post("/api/v1/auth/logout", json!({})).await.status;
+    assert_eq!(status, 200);
+    ends(signed_out).await;
+    until_running(&engine, 0).await;
+}
+
+#[tokio::test]
+async fn only_two_videos_are_generated_at_once() {
+    let (f, engine) = with_engine().await;
+    let _first = open_stream(&f, 1, MKV).await;
+    let second = open_stream(&f, 2, MKV).await;
+    let refused = f
+        .client
+        .get(&format!("/api/v1/playback/3/stream?{MKV}"))
+        .await;
+    assert_eq!(refused.status, 503);
+    until_running(&engine, 2).await;
+    drop(second);
+    until_running(&engine, 1).await;
+    let _third = open_stream(&f, 3, MKV).await;
+    until_running(&engine, 2).await;
+}
+
+#[tokio::test]
+async fn without_an_engine_only_direct_playback_is_offered() {
+    let f = fixture().await;
+    let c = &f.client;
+    let settings = c.get("/api/v1/settings/playback").await.json();
+    assert_eq!(settings["engine_available"], false);
+    let plan = c.get(&format!("/api/v1/playback/1?{MKV}")).await.json();
+    assert_eq!(
+        (&plan["status"], &plan["mode"]),
+        (&json!("ready"), &json!("direct"))
+    );
+    let plan = c
+        .get(&format!("/api/v1/playback/1?{MKV}&direct_failed=true"))
+        .await
+        .json();
+    assert_eq!(plan["status"], "unsupported");
+}
+
+#[tokio::test]
+async fn pauses_and_quiet_hours_hold_automatic_scans() {
+    let f = fixture().await;
+    let c = &f.client;
+    let before = c.get("/api/v1/automation/schedule").await;
+    assert_eq!(before.status, 200);
+    let before = before.json();
+    assert_eq!(before["groups"][0]["group_name"], "alt.test");
+
+    let paused = c
+        .post(
+            "/api/v1/automation/pause",
+            json!({"scope":"optional","minutes":30}),
+        )
+        .await;
+    assert_eq!(
+        paused.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&paused.body)
+    );
+    assert_ne!(paused.json()["scan_hold"], Value::Null);
+    let resumed = c
+        .post("/api/v1/automation/resume", json!({"scope":"optional"}))
+        .await;
+    assert_eq!(resumed.status, 200);
+    assert_eq!(resumed.json()["scan_hold"], before["scan_hold"]);
+
+    let too_long = c
+        .post(
+            "/api/v1/automation/pause",
+            json!({"scope":"optional","minutes":100_000_000}),
+        )
+        .await;
+    assert_eq!(too_long.status, 400);
+}
