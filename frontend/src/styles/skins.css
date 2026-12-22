@@ -118,7 +118,7 @@
   box-shadow: 0 0 18px rgb(34 228 255 / 35%), inset 0 0 26px rgb(155 92 255 / 18%);
 }
 :root[data-skin="retro-90s"] .rail-mascot { display: none; }
-:root[data-skin="retro-90s"] .nav-rail button { font-weight: 750; font-size: 1.02rem; }
+:root[data-skin="retro-90s"] .nav-rail button { font-weight: 750; font-size: 1rem; gap: 10px; }
 :root[data-skin="retro-90s"] .nav-rail button[aria-current="page"] { font-style: italic; font-weight: 900; }
 :root[data-skin="retro-90s"] .rail-count { background: var(--neon-pink); color: #12002A; box-shadow: 0 0 10px rgb(255 43 214 / 60%); }
 :root[data-skin="retro-90s"] [aria-current="page"] > .rail-count { background: #120C3C; color: #FFFFFF; box-shadow: none; }

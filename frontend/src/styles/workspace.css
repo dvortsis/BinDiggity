@@ -464,13 +464,17 @@
 @media (width < 900px) {
   .job-columns { display: none; }
   .job-row, .copy-row { grid-template-columns: 40px minmax(0, 1fr) auto; }
-  .job-progress, .job-actions, .copy-size { grid-column: 2 / -1; justify-content: flex-start; }
+  .job-actions { justify-content: flex-start; }
+}
+@media (480px <= width < 900px) {
+  .job-progress, .job-actions, .copy-size { grid-column: 2 / -1; }
 }
 @media (width < 480px) {
   .job-row, .copy-row { grid-template-columns: minmax(0, 1fr); padding-inline: 0; }
   .job-row > .job-kind-icon, .copy-row > .job-kind-icon { display: none; }
   .job-row > *, .copy-row > * { grid-column: 1 / -1; justify-self: start; max-width: 100%; }
   .job-row > .job-progress { justify-self: stretch; }
+  .stat-tiles > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .job-identity strong { white-space: normal; overflow-wrap: anywhere; }
 }
 

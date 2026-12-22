@@ -106,7 +106,7 @@
 .group-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2) var(--space-6); }
 .group-row > .row-actions > .danger-btn { margin-inline-start: auto; }
 /* The directory is a long list to scan: one line of text, its size, and its actions. */
-.group-row-compact { grid-template-columns: minmax(0, 1fr) 7.5rem 14rem; align-items: center; }
+.group-row-compact { grid-template-columns: minmax(0, 1fr) 7.5rem 20.5rem; align-items: center; }
 .group-row-compact > :is(.row-actions, .group-facts) { justify-content: flex-end; }
 .group-row-compact > :not(.group-identity, .group-facts, .row-actions) { grid-column: 1 / -1; }
 .member-list > .group-row-compact { padding-block: var(--space-2); }

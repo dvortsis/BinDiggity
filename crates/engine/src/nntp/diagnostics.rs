@@ -150,7 +150,12 @@ impl Pool {
                     }
                     Ok(count)
                 },
-                |count| format!("Found {count} {}.", if *count == 1 { "address" } else { "addresses" }),
+                |count| {
+                    format!(
+                        "Found {count} {}.",
+                        if *count == 1 { "address" } else { "addresses" }
+                    )
+                },
             )
             .await;
         if resolved.is_none() {
