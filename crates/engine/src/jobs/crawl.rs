@@ -333,6 +333,7 @@ fn nntp_err(e: NntpError) -> ContractError {
 }
 
 const MAX_UNRESOLVED_RETRIES_PER_RUN: usize = 8;
+const HELD_RANGE_POLL: Duration = Duration::from_millis(500);
 
 fn parse_candidate(row: OverviewRow, now_utc: i64) -> Result<CrawlCandidate, ContractError> {
     let subject = decode_header_text(&row.subject);
@@ -695,6 +696,25 @@ impl<'a> Writer<'a> {
         Ok(claimed)
     }
 
+    /// The span of `lo..=hi` that is neither recorded nor leased by this crawl.
+    fn unaccounted(&self, lo: u64, hi: u64) -> Result<Option<Range>, ContractError> {
+        if lo > hi {
+            return Ok(None);
+        }
+        let mut known = self.db.covered_ranges(self.epoch, lo, hi)?;
+        known.extend(self.leased.iter().filter(|r| r.1 >= lo && r.0 <= hi));
+        known.sort_unstable();
+        let mut gap: Option<Range> = None;
+        let mut cursor = lo;
+        for (start, end) in known.into_iter().chain([(hi + 1, hi + 1)]) {
+            if cursor < start {
+                gap = Some((gap.map_or(cursor, |g| g.0), start - 1));
+            }
+            cursor = cursor.max(end + 1);
+        }
+        Ok(gap)
+    }
+
     fn release(&mut self, range: Range) -> Result<(), ContractError> {
         self.db
             .release_crawl_lease(self.epoch, range.0, range.1, &self.owner)?;
@@ -845,6 +865,16 @@ struct CrawlPlan {
     backward: Option<u64>,
     batch: u64,
     total: u64,
+    /// What this crawl answers for. A backward crawl lowers the start as it goes.
+    extent: Range,
+}
+
+enum Page {
+    Ready(VecDeque<Range>),
+    /// Another crawl holds the rest of the plan.
+    Held,
+    /// Everything in the plan is recorded or leased by this crawl.
+    End,
 }
 
 impl CrawlPlan {
@@ -865,6 +895,7 @@ impl CrawlPlan {
             backward: None,
             batch,
             total: 0,
+            extent: (start, end),
         };
         if start > end {
             return Ok(plan);
@@ -874,6 +905,9 @@ impl CrawlPlan {
             let count = opt.backfill_count.unwrap_or(DEFAULT_INITIAL_CRAWL_WINDOW);
             plan.backward = Some(count);
             plan.total = count.min(covered.first().map_or(end - start + 1, |r| r.0 - start));
+            // Backfill continues below the oldest range on record.
+            let recorded = w.db.covered_ranges(w.epoch, 1, end)?;
+            plan.extent.1 = recorded.first().map_or(end, |r| r.0 - 1);
             return Ok(plan);
         }
         for (lo, hi) in
@@ -892,6 +926,7 @@ impl CrawlPlan {
             start = covered.first().map_or(floor, |r| floor.min(r.0));
         }
         plan.low = start;
+        plan.extent.0 = start;
         let occupied: u64 = covered
             .iter()
             .filter(|r| r.1 >= start)
@@ -962,6 +997,31 @@ impl CrawlPlan {
             return Box::pin(self.page(writer)).await;
         }
         Ok(claimed.into())
+    }
+
+    /// The next page, or why there is none. Planning passes over ranges that
+    /// another crawl has leased, and that crawl may fail or die before it records
+    /// them, so the plan ends only once its whole extent is accounted for.
+    async fn advance(&mut self, writer: &CatalogWriter) -> Result<Page, ContractError> {
+        let page = self.page(writer).await?;
+        if !page.is_empty() {
+            return Ok(Page::Ready(page));
+        }
+        if let Some(left) = self.backward.take() {
+            // With some of the count left, planning reached the low end.
+            self.extent.0 = if left > 0 { self.low } else { self.high + 1 };
+        }
+        let (lo, hi) = self.extent;
+        let Some(gap) = writer.call(move |w| w.unaccounted(lo, hi)).await? else {
+            return Ok(Page::End);
+        };
+        (self.low, self.high) = gap;
+        let page = self.page(writer).await?;
+        Ok(if page.is_empty() {
+            Page::Held
+        } else {
+            Page::Ready(page)
+        })
     }
 }
 
@@ -1076,14 +1136,17 @@ impl CrawlSession<'_> {
         // held in memory, so a slow disk throttles the network.
         let workers = options.max_fetch_workers.unwrap_or(4).clamp(1, 16);
         let window = workers * 2 + 2;
-        let next_page = |mut plan: CrawlPlan| -> Step<'_, (CrawlPlan, VecDeque<Range>)> {
+        let next_page = |mut plan: CrawlPlan, delay: Duration| -> Step<'_, (CrawlPlan, Page)> {
             let writer = &writer;
             Box::pin(async move {
-                let page = plan.page(writer).await?;
+                tokio::time::sleep(delay).await;
+                let page = plan.advance(writer).await?;
                 Ok((plan, page))
             })
         };
-        let mut planning = Some(next_page(plan));
+        let mut planning = Some(next_page(plan, Duration::ZERO));
+        // Set while the rest of the plan is leased to another crawl.
+        let mut held = false;
         let mut committing: Option<Step<'_, (u64, CrawlSummary)>> = None;
         // The plan rests here between pages.
         let mut spare_plan: Option<CrawlPlan> = None;
@@ -1098,14 +1161,15 @@ impl CrawlSession<'_> {
         let mut failure: Option<ContractError> = None;
         loop {
             self.check_cancel()?;
-            if self.pool.contended() {
+            // The crawl we wait for may need our connection to finish.
+            if held || self.pool.contended() {
                 clients.clear();
             }
             if failure.is_none()
                 && page.len() <= window
                 && let Some(plan) = spare_plan.take()
             {
-                planning = Some(next_page(plan));
+                planning = Some(next_page(plan, Duration::ZERO));
             }
             while failure.is_none()
                 && fetches.len() < workers
@@ -1183,10 +1247,20 @@ impl CrawlSession<'_> {
                 }
                 result = step(&mut planning) => {
                     let (plan, more) = result?;
-                    // An empty page ends the plan. Otherwise prepare the next one early.
-                    if !more.is_empty() {
-                        page.extend(more);
-                        spare_plan = Some(plan);
+                    let waiting = std::mem::replace(&mut held, matches!(more, Page::Held));
+                    match more {
+                        // Prepare the next page early.
+                        Page::Ready(more) => {
+                            page.extend(more);
+                            spare_plan = Some(plan);
+                        }
+                        Page::Held if failure.is_none() => {
+                            if !waiting {
+                                tracing::info!("waiting for ranges leased to another crawl");
+                            }
+                            planning = Some(next_page(plan, HELD_RANGE_POLL));
+                        }
+                        Page::Held | Page::End => {}
                     }
                 }
             }
