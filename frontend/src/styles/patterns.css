@@ -30,7 +30,7 @@
 .check-row > input { flex: none; margin: 0; }
 .field-row > .check-row { min-height: 36px; }
 .field-row > small { flex-basis: 100%; color: var(--muted); }
-.panel > form + *, .panel > .field-row + *, .panel > details + .member-list { margin-block-start: var(--space-3); }
+.panel > form + *, .panel > .field-row + *, .panel > details + .member-list, .panel > .member-list + form { margin-block-start: var(--space-3); }
 
 .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 

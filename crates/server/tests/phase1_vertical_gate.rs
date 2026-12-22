@@ -759,7 +759,9 @@ async fn phase1_vertical_slice_end_to_end_gate() {
     let thumb = broker
         .thumbnail(&png_bytes, 16, Duration::from_secs(10))
         .unwrap();
-    assert!(thumb.starts_with(b"\x89PNG\r\n\x1a\n"));
+    // Opaque pictures become JPEG, which is a fraction of the size.
+    let decoded = image::load_from_memory_with_format(&thumb, ImageFormat::Jpeg).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (16, 8));
 
     // 5. Authenticated GET allows absent Origin, rejects foreign Origin.
     let foreign_get = send_raw_http(

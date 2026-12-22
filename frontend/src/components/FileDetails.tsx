@@ -46,11 +46,22 @@ export function CompletenessBadge({ file }: { file: Pick<FileRowDto, "completene
   return <span className={"badge status-badge tone-" + entry.tone} title="Structural completeness"><Icon size={16} />{entry.label}</span>;
 }
 
-export function PhotoThumbnail({ client, file }: { client: ApiClient; file: FileRowDto }) {
+/** The smaller of the two stored sizes that is sharp at `width` CSS pixels on this screen. */
+export function thumbnailEdge(width: number, pixelRatio = window.devicePixelRatio || 1): 256 | 512 {
+  return width * pixelRatio > 256 ? 512 : 256;
+}
+
+/** `width` is about how wide the picture is shown, in CSS pixels. */
+export function PhotoThumbnail({ client, file, width }: { client: ApiClient; file: FileRowDto; width: number }) {
   const [failedUrl, setFailedUrl] = useState("");
-  const url = client.thumbnailUrl(file.file_id);
+  const [loadedId, setLoadedId] = useState<DecimalId | null>(null);
+  const url = client.thumbnailUrl(file.file_id, thumbnailEdge(width));
   if (failedUrl === url) return <span className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span>;
-  return <img loading="lazy" className="photo-thumbnail" src={url} alt={fileName(file)} onError={() => setFailedUrl(url)} />;
+  return <span className="media-tile">
+    <img loading="lazy" className="photo-thumbnail" src={url} alt={fileName(file)} data-loaded={loadedId === file.file_id || undefined}
+      onLoad={() => setLoadedId(file.file_id)} onError={() => setFailedUrl(url)} />
+    {file.extension?.replace(/^\./, "").toLowerCase() === "gif" && <span className="badge tile-badge" aria-hidden="true">GIF</span>}
+  </span>;
 }
 
 export function FileMetadata({ client, file }: { client: ApiClient; file: FileRowDto }) {

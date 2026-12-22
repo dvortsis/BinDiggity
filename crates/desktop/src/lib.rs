@@ -1,15 +1,21 @@
-//! Host services used before opening the desktop WebView.
+//! Everything the applications share: start-up, host services and the self-check.
+pub mod app;
 #[cfg(windows)]
 pub mod bootstrap;
 #[cfg(target_os = "linux")]
 pub mod container_fs;
+pub mod logging;
+pub mod self_check;
+#[cfg(windows)]
+pub mod shell;
+pub mod shell_state;
 #[cfg(any(target_os = "linux", windows))]
 pub mod video_tools;
 #[cfg(any(target_os = "linux", windows))]
 pub mod worker_broker;
 
-/// Match the serialized authority of a WebView2 request to the broker's loopback origin.
-/// WebView2 supplies absolute, canonical request URIs. Reject ambiguous authorities.
+/// Whether the app window may open `uri`: only the application's own address.
+/// WebView2 supplies absolute, canonical URIs. Ambiguous authorities are rejected.
 pub fn allows_webview_request(uri: &str, port: u16) -> bool {
     let Some(rest) = uri.strip_prefix("http://") else {
         return false;
@@ -20,9 +26,6 @@ pub fn allows_webview_request(uri: &str, port: u16) -> bool {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     authority == format!("127.0.0.1:{port}")
 }
-
-/// Source-kind mask for AddWebResourceRequestedFilterWithRequestSourceKinds("*", ALL, mask).
-pub const COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL: u32 = u32::MAX;
 
 #[cfg(test)]
 mod tests {

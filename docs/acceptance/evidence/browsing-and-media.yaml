@@ -22,6 +22,36 @@ entries:
   - crates/engine/src/media/prefetch.rs::it_rests_when_the_results_are_rarely_opened
   - crates/engine/src/media/prefetch.rs::blocked_files_are_never_fetched_and_failures_cause_a_rest
   gap: Only whole files that fit the prefetch budget are loaded ahead, and a metered connection is not detected.
+- id: MRC-012
+  status: partial
+  tests:
+  - crates/media-worker/src/thumbnail.rs::photos_are_upright_for_every_exif_orientation
+  - crates/media-worker/src/thumbnail.rs::animations_give_their_first_frame
+  - crates/media-worker/src/thumbnail.rs::metadata_is_not_copied_and_damaged_metadata_is_ignored
+  - crates/media-worker/src/thumbnail.rs::thumbnails_preserve_aspect_and_reject_invalid_images
+  - crates/desktop/src/worker_tests.rs::broker_decodes_pictures_in_confined_process
+  gap: Colour profiles are ignored, HEIF, AVIF and TIFF are not decoded, and the whole photo is fetched for its thumbnail.
+- id: MRC-013
+  status: partial
+  tests:
+  - crates/engine/src/media/thumb_store.rs::outdated_and_damaged_thumbnails_are_removed
+  - crates/engine/src/media/thumb_store.rs::thumbnails_survive_a_restart_and_leave_with_their_file
+  - crates/engine/src/media/mod.rs::thumbnails_on_disk_need_neither_the_file_nor_the_decoder_again
+  gap: The key names the file and its articles, not the verified content, so the same photo posted twice is stored twice.
+- id: MRC-014
+  status: partial
+  tests:
+  - crates/media-worker/src/thumbnail.rs::only_transparent_pictures_are_stored_as_png
+  - "frontend/src/components/PhotoThumbnail.test.tsx::asks for the larger size only when the screen shows more pixels than the smaller one has"
+  gap: The viewer has no 1024 or 2048 pixel preview, colour profiles are ignored, and WebP output was not compared.
+- id: MRC-015
+  status: partial
+  tests:
+  - crates/engine/src/media/mod.rs::a_failed_thumbnail_is_not_tried_again_for_an_hour
+  - crates/engine/src/media/mod.rs::only_failures_of_the_post_itself_are_lasting
+  - crates/engine/src/media/mod.rs::local_payload_and_thumbnail_eviction_promotion_and_purge
+  - "frontend/src/components/PhotoThumbnail.test.tsx::shows a placeholder for a picture that cannot be made"
+  gap: A tile that failed has no retry button, and result lists are paged rather than virtualized.
 - id: MRC-020
   status: partial
   tests:

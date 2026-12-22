@@ -25,6 +25,10 @@ BANNED_CARGO_CRATES = {
     "rapidyenc-rs",
 }
 
+# The lock file also names crates that only other systems would use, such as GTK for the
+# window library. They are never downloaded into a build, so their licences do not apply.
+SHIPPED_TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc")
+
 BANNED_NPM_SUBSTRINGS = (
     "openai",
     "@anthropic-ai",
@@ -93,13 +97,21 @@ def license_allowed(expression: str, allowed: set[str], *, cargo: bool = False) 
         return False
 
 
+def cargo_metadata(*arguments):
+    run = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", "Cargo.toml", *arguments],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True,
+    )
+    return json.loads(run.stdout)
+
+
 def cargo_license_errors(packages, allowed):
     try:
-        run = subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", "Cargo.toml"],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True,
-        )
-        metadata = json.loads(run.stdout)
+        metadata = cargo_metadata()
+        shipped = set()
+        for target in SHIPPED_TARGETS:
+            nodes = cargo_metadata("--filter-platform", target)["resolve"]["nodes"]
+            shipped.update(node["id"] for node in nodes)
     except subprocess.CalledProcessError as error:
         return [f"cargo metadata failed: {error.stderr.strip()}"]
     except (OSError, ValueError) as error:
@@ -113,8 +125,10 @@ def cargo_license_errors(packages, allowed):
         (p["name"], p["version"]) for p in packages
     }:
         return ["Cargo metadata does not cover every locked package"]
+    if not workspace <= shipped or not shipped - workspace or not shipped <= resolved:
+        return ["incomplete Cargo dependency metadata for the shipped systems"]
     errors = []
-    for pkg in by_id.values():
+    for pkg in (by_id[package] for package in shipped):
         license_id = pkg["license"]
         exceptions = set()
         if pkg["id"] in workspace:

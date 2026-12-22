@@ -44,9 +44,14 @@ rusqlite = { version = "0.44.0", features = ["hooks", "bundled", "backup", "vtab
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 webpki-roots = "1"
+webview2-com = "0.39"
+winresource = { version = "0.1", default-features = false }
+wry = { version = "0.58", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
 simd-yenc = "0.2.0"
+# The app window for Windows (ADR-001). Its three crates share one version of WebView2.
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
 thiserror = "2"
 tokio = { version = "1.54.2", features = ["full"] }
 # aws-lc-rs is the only crypto backend that ships; the NNTP simulator adds ring for tests.
@@ -56,6 +61,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 uuid = { version = "1.29.3", features = ["v4"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -64,6 +70,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

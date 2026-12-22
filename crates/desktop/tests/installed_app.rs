@@ -1,0 +1,141 @@
+//! The built programs, started the way an installed copy is.
+//! Needs `cargo build --workspace --bins` for the media worker.
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const APP: &str = env!("CARGO_BIN_EXE_bindiggity-app");
+
+struct TestDir(PathBuf);
+impl TestDir {
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("bindiggity-installed-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn child(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+}
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The FFmpeg build that ships for Windows, which CI makes before the tests.
+fn shipped_ffmpeg() -> Option<std::ffi::OsString> {
+    std::env::var_os("BINDIGGITY_TEST_SHIPPED_FFMPEG")
+}
+
+fn self_check(ui: &Path, temporary: &Path) -> Output {
+    let mut command = Command::new(APP);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("BINDIGGITY_") {
+            command.env_remove(name);
+        }
+    }
+    if let Some(ffmpeg) = shipped_ffmpeg() {
+        command.env("BINDIGGITY_FFMPEG", ffmpeg);
+    }
+    command
+        .arg("--self-check")
+        .env("BINDIGGITY_STATIC_DIR", ui)
+        .env("TMPDIR", temporary)
+        .env("TMP", temporary)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn self_check_reports_each_part_and_leaves_nothing_behind() {
+    let dir = TestDir::new();
+    let (ui, temporary) = (dir.child("ui"), dir.child("temporary"));
+    fs::create_dir(ui.join("assets")).unwrap();
+    fs::write(ui.join("assets/app-1.js"), "1").unwrap();
+    fs::write(
+        ui.join("index.html"),
+        r#"<script src="/assets/app-1.js"></script>"#,
+    )
+    .unwrap();
+    let done = self_check(&ui, &temporary);
+    let text = String::from_utf8_lossy(&done.stdout);
+    let errors = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{text}\n{errors}");
+    for line in [
+        "ok: catalog and server",
+        "ok: interface and sign-in",
+        "ok: sandboxed picture decoder",
+        "Self-check passed.",
+    ] {
+        assert!(text.contains(line), "{text}\n{errors}");
+    }
+    if shipped_ffmpeg().is_some() {
+        assert!(text.contains("ok: sandboxed FFmpeg "), "{text}\n{errors}");
+    }
+    assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
+
+    // An interface with a missing file is an incomplete installation.
+    fs::remove_file(ui.join("assets/app-1.js")).unwrap();
+    let broken = self_check(&ui, &temporary);
+    assert!(!broken.status.success());
+    let errors = String::from_utf8_lossy(&broken.stderr);
+    assert!(errors.contains("/assets/app-1.js answered 404"), "{errors}");
+    assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
+}
+
+/// The real window on the real interface, whose build CI puts into `BINDIGGITY_TEST_UI`.
+#[cfg(windows)]
+#[test]
+fn the_app_window_signs_in_opens_a_viewer_and_quits() {
+    let Some(ui) = std::env::var_os("BINDIGGITY_TEST_UI") else {
+        eprintln!("skipped: BINDIGGITY_TEST_UI is not set");
+        return;
+    };
+    let dir = TestDir::new();
+    let root = dir.0.join("root");
+    let done = Command::new(env!("CARGO_BIN_EXE_BinDiggity"))
+        .arg("--window-check")
+        .env("BINDIGGITY_STATIC_DIR", ui)
+        .env("BINDIGGITY_DATA_ROOT", &root)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&done.stdout);
+    let errors = String::from_utf8_lossy(&done.stderr);
+    let log = fs::read_to_string(root.join("logs/bindiggity.log")).unwrap_or_default();
+    assert!(done.status.success(), "{text}\n{errors}\n{log}");
+    for line in ["ok: it closes", "ok: the maximised window"] {
+        assert!(text.contains(line), "{text}\n{errors}\n{log}");
+    }
+    assert!(log.contains("shutdown complete"), "{log}");
+    // The next start opens the same port and place, and the browser's data stayed private.
+    let state = fs::read_to_string(root.join("config/shell.json")).unwrap();
+    assert!(state.contains("\"port\":1"), "{state}");
+    assert!(root.join("runtime/webview2").is_dir());
+}
+
+/// See `.cargo/config.toml`. A DLL name stands in the import table as plain text.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn programs_contain_the_c_runtime() {
+    let app = Path::new(APP);
+    for program in [
+        app.to_owned(),
+        env!("CARGO_BIN_EXE_BinDiggity").into(),
+        app.with_file_name("bindiggity-media-worker.exe"),
+    ] {
+        let bytes = fs::read(&program).unwrap().to_ascii_lowercase();
+        for dll in ["vcruntime140", "msvcp140", "api-ms-win-crt-"] {
+            let imported = bytes
+                .windows(dll.len())
+                .any(|found| found == dll.as_bytes());
+            assert!(!imported, "{} needs {dll}", program.display());
+        }
+    }
+}
