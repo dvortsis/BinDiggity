@@ -880,6 +880,9 @@ mod tests {
         port
     }
 
+    /// The provider is slow enough that neither the disk nor the processor of a busy test machine
+    /// becomes the limit.
+    ///
     /// Runs a real header crawl under the tuner and returns every limit it chose.
     async fn limits_during_a_crawl(shared: bool, samples: u64) -> Vec<usize> {
         use bindiggity_engine::jobs::crawl::{CrawlOptions, run_header_crawl_with_progress};
@@ -916,7 +919,7 @@ mod tests {
             Endpoint {
                 id: f.endpoint,
                 host: "127.0.0.1".into(),
-                port: slow_proxy(sim.addr, Duration::from_millis(40), shared).await,
+                port: slow_proxy(sim.addr, Duration::from_millis(200), shared).await,
                 server_name: "localhost".into(),
                 roots,
                 credentials: None,
@@ -955,11 +958,11 @@ mod tests {
             }
         });
         let mut limits = Vec::new();
-        // The tuner's clock runs ahead of the real one, so three samples take 1.5 seconds.
+        // The tuner's clock runs ahead of the real one, so three samples take 2.1 seconds.
         for sample in 0..=samples {
             f.pass(sample * 30);
             limits.push(f.state().media_coordinator.pools()[0].load().active_limit);
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
         }
         assert!(!crawl.is_finished(), "the crawl ended before the tuner did");
         stop.store(true, Ordering::Release);
