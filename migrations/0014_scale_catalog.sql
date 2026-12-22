@@ -180,10 +180,13 @@ CREATE TRIGGER file_groups_segment_delete AFTER DELETE ON file_segments BEGIN
         WHERE s.file_id = n.file_id)
       AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
 END;
-CREATE TRIGGER file_groups_location_delete AFTER DELETE ON article_locations BEGIN
+-- A prune deletes the segments first, so for its locations there is nothing left to do.
+CREATE TRIGGER file_groups_location_delete AFTER DELETE ON article_locations
+WHEN EXISTS (SELECT 1 FROM file_segments WHERE article_id = OLD.article_id) BEGIN
+    -- `+` keeps SQLite from reading the whole newsgroup for every deleted location.
     DELETE FROM file_groups
     WHERE file_id IN (SELECT s.file_id FROM file_segments s WHERE s.article_id = OLD.article_id)
-      AND group_id = (SELECT group_id FROM numbering_epochs WHERE epoch_id = OLD.epoch_id)
+      AND +group_id = (SELECT group_id FROM numbering_epochs WHERE epoch_id = OLD.epoch_id)
       AND NOT EXISTS (
         SELECT 1 FROM file_segments s
         CROSS JOIN article_locations l ON l.article_id = s.article_id
@@ -289,8 +292,9 @@ CREATE TRIGGER file_groups_nzb_insert AFTER INSERT ON nzb_file_groups BEGIN
       AND NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id = n.file_id AND g.group_id = ng.group_id);
 END;
 CREATE TRIGGER file_groups_nzb_delete AFTER DELETE ON nzb_file_groups BEGIN
+    -- `+` as in file_groups_location_delete.
     DELETE FROM file_groups WHERE file_id = OLD.file_id
-      AND group_id = (SELECT group_id FROM newsgroups WHERE group_name = OLD.group_name)
+      AND +group_id = (SELECT group_id FROM newsgroups WHERE group_name = OLD.group_name)
       AND NOT EXISTS (
         SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id = s.article_id
         WHERE s.file_id = OLD.file_id);

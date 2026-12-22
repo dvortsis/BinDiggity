@@ -78,7 +78,17 @@ The largest groups at a real provider hold 59 to 174 billion articles. Extrapola
 
 One billion articles would need about 400 GB, 2.5 days of crawling at 4,612/s, and about 10 hours of storing. The page times suggest that SQLite can carry that, but nothing above 100 million was measured.
 
-A store with one row per file and a packed list of article numbers might need a few bytes per article. It would no longer hold rows for posts that cannot be joined into files, nor every Message-ID. It is not decided. A sample of real headers has to show first how many posts can be joined.
+### No file-level store
+
+A store with one row per file and a packed list of article numbers was considered and will not be built. The owner decided this on 2026-12-22, because posts are not kept for longer than a few weeks.
+
+A sample of 3 million real headers from the five largest groups, at four dates, supports that:
+
+- In posts from 2016 to 2017, 96 to 100% of the headers join into files, so such a store would need less than a tenth of the disk space.
+- In recent posts only 1 to 66% do. It would save little there, unless the other posts could no longer be browsed or searched.
+- It would not make a crawl faster.
+
+A few weeks of the very largest groups are still too much to store. alt.binaries.boneless received about 282 million posts in one day in December 2026, which is about 110 GB of catalog and 17 hours of crawling at 4,612 headers/s. For such groups the crawl window has to be days or less.
 
 ## 4. When to reopen this
 
