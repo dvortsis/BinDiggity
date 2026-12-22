@@ -505,6 +505,18 @@ async fn provider_crawl_thumbnail_download_and_revocation() {
     );
     assert!(estimate["headers"].as_u64().unwrap() > 0);
     assert_eq!(estimate["confirmation_required"], false);
+    assert!(estimate["catalog_total_bytes"].as_u64().unwrap() > 0);
+    assert!(estimate["volume_free_bytes"].as_u64().unwrap() > 0);
+    // A group can be sized before it has any IDs.
+    let unfollowed = success_json(
+        &client
+            .post(
+                "/api/v1/crawls/estimate",
+                json!({"group_name":"alt.test","since_utc":0}),
+            )
+            .await,
+    );
+    assert_eq!(unfollowed["headers"], estimate["headers"]);
     let crawl = success_json(
         &client
             .post(

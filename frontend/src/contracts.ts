@@ -14,7 +14,10 @@ export interface HeaderCrawlPayload {
   direction?: CrawlDirection;
   range_start?: number;
   range_end?: number;
+  since_utc?: number;
+  until_utc?: number;
   backfill_count?: number;
+  stop_at_catalog_bytes?: number;
   confirmed_headers?: number;
 }
 
@@ -22,6 +25,10 @@ export interface CrawlEstimateDto {
   headers: number;
   seconds: number;
   catalog_bytes: number;
+  first_article: number | null;
+  last_article: number | null;
+  catalog_total_bytes: number;
+  volume_free_bytes: number;
   confirmation_required: boolean;
 }
 
