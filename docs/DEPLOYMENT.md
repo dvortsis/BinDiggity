@@ -93,7 +93,7 @@ The environment variables below contain **container paths**. Mount the correspon
 
 Credential lookup checks the private vault by ID, then mounted `entries` by ID, then mounted `name_entries` by name. The first entry found must match the provider's host (case-insensitive), port, and TLS mode. A mismatch leaves the connection unauthenticated. A mounted file with missing pin fields reports `credentials_locked` and supplies no credentials.
 
-To add a provider, open **Settings → Providers**, enter the endpoint's TLS configuration and credentials, and save. Changes reload the running provider pools. Then open **Groups**, select **Add & Follow Group**, and use **Crawl Now** to queue a header crawl. Restart the service after replacing a mounted secret or CA file to load its new contents.
+To add a provider, open **Settings → Providers**, enter the endpoint's TLS configuration and credentials, and save. Changes reload the running provider pools. Then open **Groups**, select **Add & Follow Group**, and use **Crawl Now** to queue a header crawl. The first crawl of a group reads its newest 50,000 headers, and later ones continue from the newest header already crawled. A crawl of more than 10 million headers asks for confirmation with its size and estimated time; the server refuses one that was not confirmed. Restart the service after replacing a mounted secret or CA file to load its new contents.
 
 ## Windows standalone and portable
 
@@ -156,7 +156,7 @@ In **Storage & Backups**, create the appropriate backup and record the receipt's
 - **Sessions.** In Docker mode a session ends after 7 days without a request or 30 days in total, and at most 32 sessions are kept. Sign in again when that happens.
 - **Login throttling.** After 10 failed password attempts within one minute, further attempts from any client receive `429` until the minute passes.
 - **File size.** Files larger than 128 MiB cannot yet be previewed or downloaded.
-- **Jobs.** One job runs at a time. A job that fails for a transient provider reason is retried after a pause that doubles from 1 second up to 60 seconds. On shutdown the running download or crawl is returned to the queue.
+- **Jobs.** Two crawls, several downloads (set by the resource profile) and one grouping refresh can run at the same time. A job that fails for a transient provider reason is retried after a pause that doubles from 1 second up to 60 seconds. On shutdown the running download or crawl is returned to the queue.
 - **Interrupted downloads.** At startup the application finishes or abandons any download that was being published when the process stopped and removes its leftover `.inflight` file.
 - **Other variables.** `BINDIGGITY_ADMIN_PASSWORD_HASH` (hash as a plain variable; prefer the `_FILE` form), `BINDIGGITY_ADMIN_PASSWORD_FILE` (plaintext password file, hashed at startup). An empty `BINDIGGITY_PUBLIC_PORT` means unset. `BINDIGGITY_HOSTNAME_IS_DEDICATED` accepts `true`/`false`/`1`/`0`/`yes`/`no`; anything else stops startup.
 

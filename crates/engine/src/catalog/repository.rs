@@ -1406,14 +1406,15 @@ impl SqliteCatalog {
         }
         let reader = self.checkout_reader()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
-        let first: Option<i64> = tx
+        // Older gaps count as history too, so start below the newest record.
+        let newest: Option<i64> = tx
             .query_row(
-                "SELECT min(range_start) FROM crawl_ranges WHERE epoch_id=?",
+                "SELECT max(range_end) FROM crawl_ranges WHERE epoch_id=?",
                 [epoch_id.get()],
                 |r| r.get(0),
             )
             .map_err(persistence)?;
-        let mut cursor = high.min(first.map_or(high, |n| n as u64 - 1));
+        let mut cursor = high.min(newest.map_or(high, |n| n as u64));
         let mut chunks = Vec::new();
         if cursor >= low && count > 0 {
             let occupied = coverage(&tx, epoch_id, low, cursor, true)?;
