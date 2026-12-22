@@ -1192,7 +1192,8 @@ async fn text_replies_and_introductions_are_not_listed_as_photos() {
             .unwrap();
         assert_eq!(kind == "photos", *photo, "{subject}: {kind}");
         // Still listed under its name, so nothing disappears.
-        assert!(name.ends_with(".jpg"), "{subject}: {name}");
+        let named = subject.split([' ', '"']).any(|word| word == name);
+        assert!(named && name.contains('.'), "{subject}: {name}");
     }
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
