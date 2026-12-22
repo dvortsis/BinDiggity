@@ -9,6 +9,7 @@ blake3.workspace = true
 crc32fast.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
+jiff.workspace = true
 libc.workspace = true
 mail-parser.workspace = true
 quick-xml.workspace = true
