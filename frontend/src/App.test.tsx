@@ -1251,24 +1251,26 @@ describe("Phase 5 complete-product workspace", () => {
     act(() => root.querySelector<HTMLInputElement>('input[aria-label="Select file p1.jpg"]')!.click());
 
     const view = await openSection(root, "Downloads", "NZB");
-    const fileInput = byLabel<HTMLInputElement>(view, "NZB file");
+    const fileInput = view.querySelector<HTMLInputElement>('.nzb-picker input[type="file"]')!;
     expect(fileInput.getAttribute("accept")).toBe(".nzb");
+    expect(fileInput.multiple).toBe(true);
     const nzbXml = "<nzb><file subject=\"set [1/2]\"/></nzb>";
     Object.defineProperty(fileInput, "files", { value: [new File([nzbXml], "set.nzb")], configurable: true });
     act(() => fileInput.dispatchEvent(new Event("change", { bubbles: true })));
     await flushAsync();
     await flushAsync();
-    expect(byLabel<HTMLTextAreaElement>(view, "NZB XML").value).toBe(nzbXml);
-
-    await clickAndFlush(button(view, "Preview NZB"));
     expect(lastCall(calls, "POST", "/api/v1/nzb/preview")).toMatchObject({ csrf: "csrf-p5", body: { xml: nzbXml } });
+    expect(view.textContent).toContain("2 files, at least 3 MB");
+    expect(calls.some(c => c.url === "/api/v1/nzb/import")).toBe(false);
+    const contents = view.querySelector<HTMLDetailsElement>(".nzb-details")!;
+    await act(async () => { contents.open = true; contents.dispatchEvent(new Event("toggle")); });
     expect(view.textContent).toContain("nzb_photo.jpg");
     expect(view.textContent).toContain("Segments42");
 
-    setFieldValue(byLabel<HTMLInputElement>(view, "Target group (optional)"), "alt.binaries.test");
+    setFieldValue(view.querySelector<HTMLInputElement>('input[aria-describedby="nzb-group-help"]')!, "alt.binaries.test");
     await clickAndFlush(button(view, "Import NZB"));
     expect(lastCall(calls, "POST", "/api/v1/nzb/import").body).toEqual({ xml: nzbXml, group_name: "alt.binaries.test" });
-    expect(view.textContent).toContain("Imported 2 file(s)");
+    expect(view.textContent).toContain("Imported 2 files, 42 articles.");
 
     await clickAndFlush(button(view, "Export Selected NZB"));
     expect(lastCall(calls, "POST", "/api/v1/nzb/export").body).toEqual({ file_ids: ["301"] });

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NzbDocument } from "../contracts";
 import { readNzbFile, SupplementalNzb } from "./NzbExchange";
+import type { NzbIntake } from "./NzbIntake";
 import { RepairPanel } from "./RepairPanel";
 import { NzbArchivesView } from "./WorkflowViews";
 import { SectionTabs, ReadStatus, useResource } from "./WorkspacePanels";
@@ -159,9 +160,9 @@ function oldestFirst(a: DurableJobDto, b: DurableJobDto) {
     (a.job_id < b.job_id ? -1 : a.job_id > b.job_id ? 1 : 0);
 }
 
-export function TransfersView({ client, mode, tab, setTab, inventory, downloadFilter, setDownloadFilter, selectedFileIds, onCatalogChanged, onStatus, focusJob }: {
+export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake, downloadFilter, setDownloadFilter, selectedFileIds, onCatalogChanged, onStatus, focusJob }: {
   focusJob: DecimalId | null; mode: "queue" | "downloads";
-  client: ApiClient; tab: TransferTab; setTab: (v: TransferTab) => void; inventory: TransfersInventory;
+  client: ApiClient; tab: TransferTab; setTab: (v: TransferTab) => void; inventory: TransfersInventory; nzbIntake: NzbIntake;
   downloadFilter: boolean; setDownloadFilter: (value: boolean) => void; selectedFileIds: DecimalId[]; onCatalogChanged: () => void; onStatus: (value: string) => void;
 }) {
   const { jobs, downloads, jobsError, downloadsError, jobsStale, downloadsStale, refresh, busy } = inventory;
@@ -265,7 +266,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
             onConfirm={async () => { await client.purgeFileMetadata(copy.file_id); onStatus(`Purged metadata for ${copy.managed_rel_path}.`); refresh(); onCatalogChanged(); }} /></div>
         <details className="job-details"><summary>BLAKE3 digest</summary><code>{copy.blake3_hex}</code></details>
       </li>)}</ul></section>}
-    {tab === "NZB" && <NzbArchivesView client={client} selectedFileIds={selectedFileIds} onCatalogChanged={onCatalogChanged} onTransfersChanged={refresh} />}
+    {tab === "NZB" && <NzbArchivesView client={client} intake={nzbIntake} selectedFileIds={selectedFileIds} onTransfersChanged={refresh} />}
     {tab === "Cache" && <Cache client={client} refresh={refresh} />}
     {tab === "Presets" && <PresetsPanel client={client} />}
     {tab === "History" && <HistoryPanel client={client} />}
