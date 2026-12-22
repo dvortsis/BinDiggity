@@ -6,6 +6,7 @@
 use crate::catalog::SqliteCatalog;
 use crate::jobs::coordinator::record_evidence;
 use crate::nntp::{MIN_BANDWIDTH, NetworkGovernor};
+use crate::settings;
 use bindiggity_contracts::{ContractError, ProviderEndpointId};
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -358,17 +359,8 @@ impl BandwidthPolicy {
 }
 
 pub fn bandwidth_policy(catalog: &SqliteCatalog) -> Result<BandwidthPolicy, ContractError> {
-    let saved: Option<String> = catalog.with_reader(|db| {
-        db.query_row(
-            "SELECT effective_value_json FROM settings WHERE key=?",
-            [BANDWIDTH_KEY],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(persistence)
-    })?;
-    Ok(saved
-        .and_then(|json| serde_json::from_str(&json).ok())
+    Ok(catalog
+        .with_reader(|db| settings::read(db, BANDWIDTH_KEY))?
         .unwrap_or_default())
 }
 
@@ -399,14 +391,7 @@ pub fn set_bandwidth_policy(
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(persistence)?;
-    tx.execute(
-        "INSERT INTO settings(key,user_value_json,effective_value_json,updated_at_utc)
-         VALUES(?1,?2,?2,unixepoch()) ON CONFLICT(key) DO UPDATE SET
-            user_value_json=excluded.user_value_json,
-            effective_value_json=excluded.effective_value_json,updated_at_utc=excluded.updated_at_utc",
-        params![BANDWIDTH_KEY, json],
-    )
-    .map_err(persistence)?;
+    settings::write(&tx, BANDWIDTH_KEY, &json)?;
     record_evidence(
         &tx,
         "set_bandwidth",

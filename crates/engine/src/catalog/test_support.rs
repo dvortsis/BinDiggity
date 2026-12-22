@@ -81,7 +81,9 @@ pub(crate) fn add_file(catalog: &SqliteCatalog, id: i64, content_type: &str, nam
              VALUES({id},'{content_type}','{name}','bin','poster','{name}',1700000000+{id},1000,
                  'structurally_complete','unknown',1);
              INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
-             VALUES({id},{id},1,0,1000);"
+             VALUES({id},{id},1,0,1000);
+             INSERT INTO files_fts(rowid,display_filename,normalized_subject,normalized_sender)
+             VALUES({id},'{name}','{name}','poster');"
         ))
         .unwrap();
 }

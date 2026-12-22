@@ -706,3 +706,21 @@ async fn unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_higher_priority_job_starts_first_and_equal_jobs_keep_their_order() {
+    let catalog = SqliteCatalog::open(&unique_temp_dir("job_priority")).unwrap();
+    let store = JobStore(&catalog);
+    let add = |priority| {
+        store
+            .enqueue_with_priority(JobKind::GroupingRefresh, "{}", None, 1, priority)
+            .unwrap()
+    };
+    let (low, first, second, high) = (add(-1), add(0), add(0), add(1));
+    assert!(store.set_priority(second, 1).unwrap());
+    let order: Vec<_> = std::iter::from_fn(|| store.claim_next().unwrap())
+        .map(|job| job.job_id)
+        .collect();
+    assert_eq!(order, [second, high, first, low]);
+    assert!(!store.set_priority(high, 0).unwrap());
+}
