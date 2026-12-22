@@ -1,4 +1,9 @@
+mod aggregate;
+mod browse;
+#[cfg(test)]
+mod browse_tests;
 pub mod containment;
+mod crawl_ingest;
 pub mod directory;
 pub mod facets;
 mod grouped;
@@ -6,8 +11,8 @@ pub mod threaded;
 pub use directory::*;
 mod group_removal;
 pub use group_removal::{
-    CategoryDeleteOutcome, CategoryDeletePlan, CategoryDeleteRequest, GroupRemovalDbOutcome,
-    GroupRemovalPlan,
+    CategoryDeleteOutcome, CategoryDeletePlan, CategoryDeleteRequest, GroupRemovalCursor,
+    GroupRemovalDbOutcome, GroupRemovalPlan, GroupRemovalStep,
 };
 mod grouping_ops;
 pub mod hybrid_coordinator;
@@ -20,6 +25,7 @@ pub mod lookup_tickets;
 pub mod maintenance;
 #[cfg(test)]
 mod media_fields_tests;
+pub(crate) mod message_index;
 pub mod published_cut;
 mod read;
 mod repository;
@@ -28,6 +34,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub use browse::{AggregateWait, FileBrowsePage, FileBrowseRequest, PopulationSummary};
 pub use containment::{
     CatalogRuntimeConfig, ContainedCatalogHandle, DEFAULT_MIN_FREE_BYTES, SqliteRuntimeInfo,
     open_contained_catalog, open_contained_read_connection, verify_sqlite_runtime,

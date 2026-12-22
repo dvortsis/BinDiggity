@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
-import type { ActionKind, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
+import type { ActionKind, CountState, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
 import { CURRENT_SEMANTIC_VERSION } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
 
@@ -48,12 +48,18 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     async function load() {
       try {
         if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
-        const result = await firstPageRetries(() => request(cursor), cursor === null, () => active);
+        let result = await firstPageRetries(() => request(cursor), cursor === null, () => active);
+        // A selective filter over a huge newsgroup can examine many files before the first match.
+        while (active && !result.items.length && result.next_cursor) {
+          latest.current.onStatus("Still searching…");
+          result = await request(result.next_cursor);
+        }
         if (!active) return;
         setRead({ identity, result, loading: false, error: null });
         latest.current.onStatus(recovery.current === identity ? "Catalog updated. Reloaded page 1." :
-          `Showing ${result.items.length.toLocaleString()} of ${result.total_distinct.toLocaleString()} results.`);
+          `Showing ${result.items.length.toLocaleString()} of ${countLabel(result)} results.`);
         recovery.current = null;
+        await count(result);
       } catch (err) {
         if (!active) return;
         if (cursor !== null && err instanceof ApiError && err.status === 409) {
@@ -65,6 +71,17 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
           recovery.current = null;
           setRead(prev => ({ ...prev, loading: false, error: errorText(err, "Catalog query failed.") }));
         }
+      }
+    }
+    async function count(result: QueryResponse) {
+      let current: QueryResponse = result;
+      while (active && current.pending) {
+        try {
+          const { total_distinct, total_is_exact, pending, hierarchy } =
+            await client.queryCatalogSummary({ ast, search_phrase: phrase, branch });
+          current = { ...result, total_distinct, total_is_exact, pending, hierarchy };
+        } catch { return; } // The page stays usable with its approximate count.
+        if (active && !current.pending) setRead(prev => prev.identity === identity ? { ...prev, result: current } : prev);
       }
     }
     void load();
@@ -79,40 +96,45 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     } : null };
 }
 
+/** The total as far as it is known: "1,234", "about 1,234" or "up to 1,234". */
+export function countLabel(result: { total_distinct: number } & CountState): string {
+  const total = result.total_distinct.toLocaleString();
+  return result.total_is_exact !== false ? total : (result.pending ? "up to " : "about ") + total;
+}
+
 export function publicationKey(meta: QueryPublicationMeta | undefined) {
   return meta && [meta.semantic_version, meta.catalog_revision, meta.policy_generation].join("/");
 }
 
+const MATCH_BATCH = 1000;
+
 export async function resolveSelectionFiles(client: ApiClient, query: BrowseQuery, meta: QueryPublicationMeta,
   selected: readonly DecimalId[], action: ActionKind, stillCurrent: () => boolean): Promise<DecimalId[]> {
   if (query.ast.projection === "files") return [...selected];
-  const eligible = new Set<DecimalId>();
-  const verify = (page: QueryResponse) => {
-    if (!stillCurrent() || publicationKey(page.meta) !== publicationKey(meta))
-      throw new Error("Catalog changed. Review the selection again.");
+  // A crawl only adds posts, so just a change of rules can make the selection wrong.
+  const verify = (now: QueryPublicationMeta) => {
+    if (!stillCurrent() || now.semantic_version !== meta.semantic_version || now.policy_generation !== meta.policy_generation)
+      throw new Error("Hide or block rules changed. Review the selection again.");
   };
+  const eligible = new Set<DecimalId>();
   for (const id of selected) {
     if (!stillCurrent()) throw new Error("Selection changed.");
     const { members } = await client.listSetMembers(id, query.ast.content_type);
     for (const member of members) eligible.add(member.file_id);
   }
   if (action === "download_entire_set") {
-    verify(await client.queryCatalog({ ast: query.ast, branch: query.branch, search_phrase: query.phrase }));
+    verify((await client.queryCatalog({ ast: query.ast, branch: query.branch, search_phrase: query.phrase })).meta);
     return [...eligible];
   }
   // A set gate cannot be evaluated in Files projection. Ask for an explicit file selection.
   if (query.ast.set_gate) throw new Error("Use Browse Set Files and select explicit files for this set filter.");
-  const matches = new Set<DecimalId>();
-  const seen = new Set<string>();
-  let cursor: string | null = null;
-  do {
-    const page: QueryResponse = await client.queryCatalog({ ast: { ...query.ast, projection: "files" },
-      branch: query.branch, search_phrase: query.phrase, cursor });
-    verify(page);
-    for (const row of page.items) if ("file_id" in row && eligible.has(row.file_id)) matches.add(row.file_id);
-    cursor = page.next_cursor;
-    if (cursor && seen.has(cursor)) throw new Error("Catalog returned a repeated cursor. Retry the selection.");
-    if (cursor) seen.add(cursor);
-  } while (cursor);
-  return [...matches];
+  const files = [...eligible];
+  const matches: DecimalId[] = [];
+  for (let start = 0; start < files.length; start += MATCH_BATCH) {
+    const found = await client.matchFiles({ ast: { ...query.ast, projection: "files" }, branch: query.branch, search_phrase: query.phrase },
+      files.slice(start, start + MATCH_BATCH));
+    verify(found.meta);
+    matches.push(...found.file_ids);
+  }
+  return matches;
 }

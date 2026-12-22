@@ -22,9 +22,6 @@ services:
       BINDIGGITY_PUBLIC_PORT:
       SCHMOOZE_PUBLIC_PORT:
       BINDIGGITY_ADMIN_PASSWORD_HASH_FILE: /run/secrets/bindiggity_admin_hash
-      # Optional separate RocksDB cold root. Leave unset or empty to use UsenetData/cold.
-      # To use it, set this to /var/lib/bindiggity/UsenetCold and enable the cold bind mount below.
-      BINDIGGITY_COLD_ROOT:
       # Encrypts provider credentials saved in the app. Uncomment with the secret below.
       # BINDIGGITY_VAULT_KEY_FILE: /run/secrets/bindiggity_vault_key
     secrets:
@@ -36,12 +33,6 @@ services:
         target: /var/lib/bindiggity/UsenetData
         bind:
           create_host_path: false
-      # Optional cold root on a separate (spanned) pool, precreated with UID/GID 10001 and mode 0700.
-      # - type: bind
-      #   source: ${BINDIGGITY_COLD_PATH:?Set the cold root host directory}
-      #   target: /var/lib/bindiggity/UsenetCold
-      #   bind:
-      #     create_host_path: false
 
 secrets:
   bindiggity_admin_hash:

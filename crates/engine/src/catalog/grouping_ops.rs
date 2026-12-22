@@ -1031,9 +1031,8 @@ impl SqliteCatalog {
 
     /// Lists non-blocked files currently matching an enabled personal `hide` policy.
     pub fn list_hidden_files(&self) -> Result<Vec<CatalogFileRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT f.*, 1 AS is_personally_hidden, 0 AS is_personally_blocked
                  FROM files f

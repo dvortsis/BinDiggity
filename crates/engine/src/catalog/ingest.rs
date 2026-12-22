@@ -1,3 +1,4 @@
+use super::message_index::Messages;
 use super::repository::{persistence, publication};
 use super::{SqliteCatalog, content_type_name};
 use bindiggity_contracts::{ContentType, ContractError, EpochId, FileId};
@@ -92,6 +93,7 @@ impl SqliteCatalog {
             .catalog_revision
             .checked_add(1)
             .ok_or_else(|| persistence("catalog revision overflow"))?;
+        self.messages.begin(&tx)?;
         let floor = super::file_id_floor(&tx)?;
         let mut counts = IngestCounts::default();
         let mut cache = BatchCache::default();
@@ -112,7 +114,7 @@ impl SqliteCatalog {
                 ));
             }
             let before = tx.total_changes();
-            cache.ingest_one(&tx, record, revision, None)?;
+            cache.ingest_one(&tx, &self.messages, record, revision)?;
             if tx.total_changes() == before {
                 counts.ignored += 1;
             } else {
@@ -151,7 +153,12 @@ impl BatchCache {
         Ok(id)
     }
 
-    fn article_id(&mut self, tx: &Transaction<'_>, r: &IngestRecord) -> Result<i64, ContractError> {
+    fn article_id(
+        &mut self,
+        tx: &Transaction<'_>,
+        messages: &Messages,
+        r: &IngestRecord,
+    ) -> Result<i64, ContractError> {
         let location = (r.epoch_id.get(), r.article_number);
         let stored = match self.locations.get(&location) {
             Some((id, message)) => Some((*id, message.clone())),
@@ -170,10 +177,7 @@ impl BatchCache {
                 None => None,
                 Some(message) => match self.messages.get(message) {
                     Some(id) => Some(*id),
-                    None => tx
-                        .prepare_cached("SELECT article_id FROM articles WHERE message_id=?")
-                        .and_then(|mut q| q.query_row([message], |row| row.get(0)).optional())
-                        .map_err(persistence)?,
+                    None => messages.find(tx, &[message])?.remove(message.as_str()),
                 },
             };
             let id = if let Some(id) = known {
@@ -203,11 +207,11 @@ impl BatchCache {
     pub(super) fn ingest_one(
         &mut self,
         tx: &Transaction<'_>,
+        messages: &Messages,
         r: &IngestRecord,
         revision: i64,
-        normalized_subject_override: Option<&str>,
     ) -> Result<(), ContractError> {
-        let article = self.article_id(tx, r)?;
+        let article = self.article_id(tx, messages, r)?;
         let file = r.file_id.get();
         if file <= 0 {
             return Err(persistence("invalid file ID"));
@@ -215,9 +219,7 @@ impl BatchCache {
         // A logical file can have multiple source observations. Its first observation
         // initializes the file metadata; subsequent parts only establish relationships.
         if self.files.insert(file) {
-            let norm_subject = normalized_subject_override
-                .map(str::to_owned)
-                .unwrap_or_else(|| r.subject.to_lowercase());
+            let norm_subject = r.subject.to_lowercase();
             let inserted = tx.prepare_cached(
         "INSERT INTO files(file_id,content_type,display_filename,extension,normalized_subject,normalized_sender,
                            post_date_utc,known_bytes,completeness,availability,created_revision)

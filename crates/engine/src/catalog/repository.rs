@@ -1,6 +1,4 @@
-use super::ingest::{
-    BatchCache, IngestCounts, IngestRecord, MAX_INGEST_BATCH, estimated_header_bytes,
-};
+use super::ingest::IngestCounts;
 use super::{
     CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, content_type_name,
     open_contained_read_connection,
@@ -13,50 +11,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
-
-pub(super) const MATCH_MULTIPART_FILENAME: &str = "SELECT f.file_id
-FROM files f
-WHERE f.display_filename IS NOT NULL
-  AND f.display_filename = ?2
-  AND f.normalized_sender IS ?3
-  AND f.completeness != 'structurally_complete'
-  AND EXISTS (
-      SELECT 1
-      FROM file_segments s
-      CROSS JOIN article_locations l ON l.article_id = s.article_id
-      WHERE s.file_id = f.file_id
-        AND l.epoch_id = ?1
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM file_segments s2
-      WHERE s2.file_id = f.file_id
-        AND s2.variant_id = 1
-        AND s2.part_number = ?4
-  )
-ORDER BY f.file_id DESC
-LIMIT 1";
-
-pub(super) const MATCH_MULTIPART_SUBJECT: &str = "SELECT f.file_id
-FROM files f
-WHERE f.display_filename IS NULL
-  AND f.normalized_subject = ?2
-  AND f.normalized_sender IS ?3
-  AND f.completeness != 'structurally_complete'
-  AND EXISTS (
-      SELECT 1
-      FROM file_segments s
-      CROSS JOIN article_locations l ON l.article_id = s.article_id
-      WHERE s.file_id = f.file_id
-        AND l.epoch_id = ?1
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM file_segments s2
-      WHERE s2.file_id = f.file_id
-        AND s2.variant_id = 1
-        AND s2.part_number = ?4
-  )
-ORDER BY f.file_id DESC
-LIMIT 1";
 
 pub(crate) fn persistence(error: impl std::fmt::Display) -> ContractError {
     ContractError::Persistence(error.to_string())
@@ -106,6 +60,9 @@ pub struct SqliteCatalog {
     pub(super) config: CatalogRuntimeConfig,
     reader_slots: Mutex<Vec<Option<Connection>>>,
     reader_available: Condvar,
+    pub(super) aggregates: super::aggregate::Aggregates,
+    /// Only used while holding the writer.
+    pub(crate) messages: super::message_index::Messages,
 }
 
 struct ThreadRevisionState {
@@ -156,6 +113,30 @@ impl Drop for CatalogWriter<'_> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = state;
         }
+    }
+}
+
+/// Triggers stay off for the lifetime of this value, on this connection only.
+/// For bulk writes, which then have to maintain `file_groups` themselves.
+pub(super) struct WithoutTriggers<'a>(&'a Connection);
+
+impl<'a> WithoutTriggers<'a> {
+    pub fn new(db: &'a Connection) -> rusqlite::Result<Self> {
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+            false,
+        )?;
+        Ok(Self(db))
+    }
+}
+
+impl Drop for WithoutTriggers<'_> {
+    fn drop(&mut self) {
+        // Only an invalid option can fail, and `new` has just used the same one.
+        let _ = self.0.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+            true,
+        );
     }
 }
 
@@ -445,7 +426,7 @@ fn checkpoint_passive(conn: &Connection) -> Result<CheckpointMetrics, ContractEr
     .map_err(persistence)
 }
 
-fn validate_bounds(lo: u64, hi: u64) -> Result<(), ContractError> {
+pub(super) fn validate_bounds(lo: u64, hi: u64) -> Result<(), ContractError> {
     if lo == 0 || lo > hi || hi > i64::MAX as u64 {
         return Err(persistence("invalid crawl range bounds"));
     }
@@ -542,6 +523,22 @@ impl SqliteCatalog {
         config: CatalogRuntimeConfig,
     ) -> Result<Self, ContractError> {
         let mut handle = super::containment::open_configured_catalog(catalog_dir, &config)?;
+        // Migration 14 replaces a table that others refer to. Both settings are
+        // fixed inside a transaction, so they are chosen before it.
+        let replaces_tables = handle
+            .conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='message_index_owner')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(persistence)?;
+        if replaces_tables {
+            handle
+                .conn
+                .execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
+                .map_err(persistence)?;
+        }
         let tx = handle
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -561,7 +558,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 11] = [
+        let migrations: [(i64, &str, &str); 12] = [
             (
                 1,
                 "0001_init",
@@ -617,8 +614,13 @@ impl SqliteCatalog {
                 "0013_accounts_watches_presets",
                 include_str!("../../../../migrations/0013_accounts_watches_presets.sql"),
             ),
+            (
+                14,
+                "0014_scale_catalog",
+                include_str!("../../../../migrations/0014_scale_catalog.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 13;
+        const MAX_SCHEMA_VERSION: i64 = 14;
         if current_version > MAX_SCHEMA_VERSION {
             return Err(persistence(format!(
                 "database schema version {current_version} is newer than supported version {MAX_SCHEMA_VERSION}"
@@ -674,14 +676,25 @@ impl SqliteCatalog {
         super::threaded::initialize_thread_revisions(&tx).map_err(persistence)?;
         let thread_revisions = ThreadRevisionState::read(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
+        handle
+            .conn
+            .execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
+            .map_err(persistence)?;
         Ok(Self {
             handle: Mutex::new(handle),
+            messages: super::message_index::Messages::new(catalog_dir),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
             reader_slots: Mutex::new((0..config.read_pool_size).map(|_| None).collect()),
             reader_available: Condvar::new(),
+            aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
             config,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_dir(&self) -> &Path {
+        &self.catalog_dir
     }
 
     pub fn open_dedicated_read_connection(&self) -> Result<Connection, ContractError> {
@@ -787,18 +800,18 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// Bytes the catalog holds now, without pages waiting to be reused.
+    /// Bytes in use by the catalog: database pages that are not free, plus the Message-ID index.
     pub fn catalog_bytes(&self) -> Result<u64, ContractError> {
-        self.lock()?
-            .conn
-            .query_row(
-                "SELECT (page_count - freelist_count) * page_size
+        let pages = self.with_reader(|db| {
+            db.query_row(
+                "SELECT (page_count-freelist_count)*page_size
                  FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .map(|bytes| bytes.max(0) as u64)
             .map_err(persistence)
+        })?;
+        Ok(pages.unsigned_abs() + self.messages.disk_bytes())
     }
 
     /// Free bytes on the volume that holds the catalog.
@@ -1012,8 +1025,7 @@ impl SqliteCatalog {
     }
 
     pub fn selection_action(&self, id: i64) -> Result<Option<String>, ContractError> {
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT action_kind FROM selection_manifests WHERE manifest_id=?",
                 [id],
@@ -1027,9 +1039,8 @@ impl SqliteCatalog {
         &self,
         manifest_id: i64,
     ) -> Result<Vec<FileId>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT file_id FROM selection_manifest_items WHERE manifest_id=?1 ORDER BY file_id",
             )
@@ -1112,8 +1123,7 @@ impl SqliteCatalog {
     }
 
     pub fn count_local_copies_matching(&self, like_pattern: &str) -> Result<i64, ContractError> {
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT COUNT(*) FROM local_copies WHERE managed_rel_path LIKE ?1",
                 [like_pattern],
@@ -1274,9 +1284,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_provider_endpoints(&self) -> Result<Vec<ProviderEndpointRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT endpoint_id,name,host,port,tls_mode,role,max_connections
                  FROM provider_endpoints ORDER BY endpoint_id",
@@ -1313,9 +1322,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_newsgroups(&self) -> Result<Vec<NewsgroupRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare("SELECT group_id,group_name,followed FROM newsgroups ORDER BY group_id")
             .map_err(persistence)?;
         let rows = stmt
@@ -1345,9 +1353,8 @@ impl SqliteCatalog {
         limit: usize,
     ) -> Result<Vec<(u64, u64)>, ContractError> {
         let limit_i64 = i64::try_from(limit).map_err(persistence)?;
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT range_start, range_end
                  FROM crawl_ranges
@@ -1581,194 +1588,10 @@ impl SqliteCatalog {
         )
     }
 
-    pub fn ingest_crawl_subranges(
-        &self,
-        epoch_id: EpochId,
-        subranges: &[(u64, u64, &str)],
-        candidates: &[CrawlCandidate],
-    ) -> Result<IngestCounts, ContractError> {
-        if candidates.len() > MAX_INGEST_BATCH {
-            return Err(persistence(format!(
-                "ingest batch exceeds {MAX_INGEST_BATCH} observations"
-            )));
-        }
-        let mut ranges = subranges.to_vec();
-        ranges.sort_unstable_by_key(|r| r.0);
-        let mut previous_end = 0;
-        for &(lo, hi, state) in &ranges {
-            validate_bounds(lo, hi)?;
-            if lo <= previous_end
-                || !matches!(
-                    state,
-                    "unscanned" | "partial" | "processed" | "unresolved" | "pruned"
-                )
-            {
-                return Err(persistence(
-                    "overlapping subranges or unknown crawl range state",
-                ));
-            }
-            previous_end = hi;
-        }
-        for candidate in candidates {
-            let n = u64::try_from(candidate.article_number).map_err(persistence)?;
-            if !ranges
-                .get(ranges.partition_point(|r| r.1 < n))
-                .is_some_and(|r| r.0 <= n)
-            {
-                return Err(persistence("article outside recorded crawl subranges"));
-            }
-        }
-        let mut handle = self.lock()?;
-        let header_bytes: u64 = candidates
-            .iter()
-            .map(|r| {
-                estimated_header_bytes(
-                    &r.raw_subject,
-                    r.message_id.as_deref(),
-                    r.sender.as_deref(),
-                    r.filename.as_deref(),
-                ) + r.base_subject.len() as u64
-            })
-            .sum();
-        self.check_ingest_disk_reserve(
-            self.config.min_free_bytes,
-            header_bytes.saturating_add(128 * ranges.len() as u64),
-        )?;
-        let tx = handle
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(persistence)?;
-        let revision = publication(&tx)
-            .map_err(persistence)?
-            .catalog_revision
-            .checked_add(1)
-            .ok_or_else(|| persistence("catalog revision overflow"))?;
-        let mut next_file_id = file_id_floor(&tx)?;
-        let mut counts = IngestCounts::default();
-        let mut cache = BatchCache::default();
-        let mut replays = std::collections::HashMap::new();
-        for cand in candidates {
-            let norm_subject = cand.base_subject.to_lowercase();
-            let norm_sender = cand.sender.as_deref().map(str::to_lowercase);
-
-            // Replay the stored byte range because NNTP OVER byte counts are advisory
-            // (RFC 3977 section 8.3.2).
-            let replay_key = (cand.article_number, cand.part_number);
-            let existing_replay = match replays.get(&replay_key) {
-                Some(stored) => Some(*stored),
-                None => tx
-                    .prepare_cached(
-                        "SELECT fs.file_id, fs.range_start, fs.range_end
-                     FROM article_locations al
-                     JOIN file_segments fs ON fs.article_id = al.article_id
-                     WHERE al.epoch_id = ?1
-                       AND al.article_number = ?2
-                       AND fs.variant_id = 1
-                       AND fs.part_number = ?3
-                     ORDER BY fs.segment_id
-                     LIMIT 1",
-                    )
-                    .and_then(|mut q| {
-                        q.query_row(
-                            params![epoch_id.get(), cand.article_number, cand.part_number],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .optional()
-                    })
-                    .map_err(persistence)?,
-            };
-
-            let (file_id, range_start_val, range_end_val) =
-                if let Some((fid, rs, re)) = existing_replay {
-                    (
-                        FileId::new(fid).ok_or_else(|| persistence("invalid file_id"))?,
-                        rs,
-                        re,
-                    )
-                } else if cand.total_parts > 1 {
-                    let (query, key) = match cand.filename.as_deref() {
-                        Some(filename) => (MATCH_MULTIPART_FILENAME, filename),
-                        None => (MATCH_MULTIPART_SUBJECT, norm_subject.as_str()),
-                    };
-                    let matched: Option<i64> = tx
-                        .prepare_cached(query)
-                        .and_then(|mut q| {
-                            q.query_row(
-                                params![
-                                    epoch_id.get(),
-                                    key,
-                                    norm_sender.as_deref(),
-                                    cand.part_number
-                                ],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                        })
-                        .map_err(persistence)?;
-                    let file_id = if let Some(fid) = matched {
-                        FileId::new(fid).ok_or_else(|| persistence("invalid file_id"))?
-                    } else {
-                        allocate_file_id(&mut next_file_id)?
-                    };
-                    (file_id, cand.range_start, cand.range_end)
-                } else {
-                    (
-                        allocate_file_id(&mut next_file_id)?,
-                        cand.range_start,
-                        cand.range_end,
-                    )
-                };
-
-            let record = IngestRecord {
-                message_id: cand.message_id.clone(),
-                subject: cand.raw_subject.clone(),
-                sender: cand.sender.clone(),
-                post_date_utc: cand.post_date_utc,
-                declared_bytes: cand.declared_bytes,
-                epoch_id,
-                article_number: cand.article_number,
-                observed_at_utc: cand.observed_at_utc,
-                file_id,
-                filename: cand.filename.clone(),
-                content_type: cand.content_type,
-                known_bytes: (cand.total_parts == 1)
-                    .then_some(cand.declared_bytes)
-                    .flatten(),
-                part_number: cand.part_number,
-                range_start: range_start_val,
-                range_end: range_end_val,
-            };
-            let before = tx.total_changes();
-            cache.ingest_one(&tx, &record, revision, Some(&norm_subject))?;
-            replays.insert(replay_key, (file_id.get(), range_start_val, range_end_val));
-            if tx.total_changes() == before {
-                counts.ignored += 1;
-            } else {
-                counts.inserted += 1;
-            }
-        }
-
-        if counts.inserted > 0 {
-            preserve_file_id_floor(&tx)?;
-            tx.execute(
-                "UPDATE catalog_meta SET catalog_revision=? WHERE id=1",
-                [revision],
-            )
-            .map_err(persistence)?;
-        }
-
-        for (start, end, state) in ranges {
-            record_range(&tx, epoch_id, start as i64, end as i64, state)?;
-        }
-        tx.commit().map_err(persistence)?;
-        Ok(counts)
-    }
-
     /// The subject of the file's first article, exactly as it was posted.
     pub fn original_subject(&self, file_id: FileId) -> Result<Option<String>, ContractError> {
         use rusqlite::OptionalExtension;
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT a.raw_subject FROM file_segments s JOIN articles a USING(article_id)
                  WHERE s.file_id=?1 ORDER BY s.variant_id, s.part_number LIMIT 1",
@@ -1780,9 +1603,8 @@ impl SqliteCatalog {
     }
 
     pub fn get_file_segments(&self, file_id: FileId) -> Result<Vec<FileSegmentRef>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT s.segment_id,a.message_id,s.part_number,s.range_start,s.range_end,s.variant_id,a.declared_bytes
                  FROM file_segments s
@@ -1886,8 +1708,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_local_copies(&self) -> Result<Vec<LocalCopyRow>, ContractError> {
-        let handle = self.lock()?;
-        let mut stmt = handle.conn.prepare(
+        let handle = self.checkout_reader()?;
+        let mut stmt = handle.prepare(
             "SELECT local_copy_id, file_id, managed_rel_path, blake3_hex, byte_size, state, verified_at_utc
              FROM local_copies ORDER BY local_copy_id DESC"
         ).map_err(persistence)?;
@@ -1913,8 +1735,7 @@ impl SqliteCatalog {
         &self,
         file_id: FileId,
     ) -> Result<Option<String>, ContractError> {
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT display_filename FROM files WHERE file_id=?1",
                 [file_id.get()],
@@ -1930,8 +1751,7 @@ impl SqliteCatalog {
         file_id: FileId,
         managed_rel_path: &str,
     ) -> Result<Option<String>, ContractError> {
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT managed_rel_path FROM local_copies
                  WHERE file_id=?1 AND managed_rel_path=?2 AND state='finalized'

@@ -20,32 +20,11 @@ Open the dedicated HTTPS URL to sign in. The image health check runs `/app/bindi
 
 On Unraid, choose a direct SSD pool path outside Mover such as `/mnt/cache/appdata/bindiggity/UsenetData`. An ext4, XFS, Btrfs or ZFS pool can host the catalog. The catalog rejects FUSE/shfs paths under `/mnt/user`, network shares and overlay filesystems. To use the packaging Compose file, set `BINDIGGITY_DATA_PATH` to the prepared directory and run `docker compose -f packaging/docker/compose.yml up --build -d`. For the Unraid template, configure the same dedicated hostname, private root and read-only admin hash mount. [Unraid template](../packaging/unraid/bindiggity.xml) · [Packaging Compose configuration](../packaging/docker/compose.yml)
 
-### Hot and optional cold storage
+### Catalog storage
 
-The catalog has a hot SQLite root and a cold RocksDB store. By default the cold store lives in `<data root>/cold`, so a single-volume deployment needs no extra configuration.
+The catalog is one SQLite database in `<data root>/catalog`, on a local NVMe or SSD. Next to it, `message-index` holds a RocksDB index of Message-IDs. It is derived data: with the application stopped you can delete it, and the next crawl or import rebuilds it. Allow about 450 bytes per article, measured at 10 million synthetic articles.
 
-| Root | Contents | Recommended storage |
-| --- | --- | --- |
-| Hot (`BINDIGGITY_DATA_ROOT`) | SQLite catalog and WAL, credentials, cache, staging, downloads, runtime, backups | Local NVMe or SSD |
-| Cold (`BINDIGGITY_COLD_ROOT`, optional) | RocksDB article, location and segment column families | Local NVMe or SSD. Use a spanned pool when one device is too small. |
-
-To span the cold store across devices, use an OS-level pool and point one cold root at it. Suitable pools are an Unraid Btrfs or ZFS pool, or a Windows Storage Spaces virtual disk formatted NTFS. RocksDB then stays one directory, so matched backups can take an online `Checkpoint`. The engine can describe extra RocksDB `db_paths` slots (`DualRootConfig.path_slot_mapping`) as a fallback. Such a multi-directory layout can only be backed up or restored while the engine is stopped and the store is closed, copying every slot. The store currently opens slot 0 only.
-
-To place the cold store on another volume:
-1. Prepare a directory that does not overlap the data root. Make it owner-only, with UID/GID 10001 and mode 0700 in Docker, or created by the running user on Windows.
-2. Mount it, for example at `/var/lib/bindiggity/UsenetCold`.
-3. Set `BINDIGGITY_COLD_ROOT` to the container path. Both Compose files and the Unraid template include the variable and a commented or optional mount.
-
-An empty or unset `BINDIGGITY_COLD_ROOT` selects the default. When the variable is set, startup rejects a cold root that is not owner-only, that equals the data root or nests with it, or whose path or existing tree contains a symlink, junction or reparse point. The runtime does not yet open the cold store from this setting. [Dual root configuration](../crates/engine/src/storage/private_root.rs)
-
-RocksDB memory budgets ([cold-store configuration](../crates/cold-store/src/config.rs)):
-
-| Host RAM | Budget | Block cache | Memtables (write buffer manager) |
-| --- | --- | --- | --- |
-| 8 GiB | `Budget8GiB` (default) | 3.25 GiB | 512 MiB |
-| 16 GiB | `Budget16GiB` | 7 GiB | 768 MiB |
-
-Each column family's write buffer is the smaller of one-eighth of the memtable budget and 64 MiB. Leave headroom for SQLite's page cache, the media worker and the OS page cache. Keep free space on the cold volume for compaction and a full checkpoint. Matched backups first create the checkpoint under `<cold root>/checkpoints/`.
+`BINDIGGITY_COLD_ROOT` has no effect on the running application, because the hybrid store is not connected to it. If it is set, startup still refuses an unsafe path. [ADR-003](decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md)
 
 ### Video playback
 

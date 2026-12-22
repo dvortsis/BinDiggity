@@ -16,9 +16,10 @@ use bindiggity_contracts::{
     ProviderEndpointId, QueryAst, QueryPublicationMeta, SetId,
 };
 use bindiggity_engine::catalog::{
-    CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest, DirectorySearchQuery,
-    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
-    facets::FacetQueryRequest, threaded::ThreadNodesRequest,
+    AggregateWait, CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest,
+    DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
+    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, facets::FacetQueryRequest,
+    threaded::ThreadNodesRequest,
 };
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use bindiggity_engine::jobs::{JobKind, JobStore};
@@ -263,7 +264,40 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     authenticate_request,
                 )),
         )
+        .layer(axum::middleware::from_fn(off_runtime))
         .with_state(state)
+}
+
+/// Requests handled at once. Below Tokio's limit of 512 blocking threads, because
+/// a handler can itself wait for blocking work.
+static HANDLERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+
+/// Handlers read and write the catalog directly, and a write waits for the crawl
+/// commit in progress. Run them on the blocking pool, so that none of that stalls
+/// the network connections, streams and timers on the async runtime.
+async fn off_runtime(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let _permit = HANDLERS.acquire().await.expect("never closed");
+    let runtime = tokio::runtime::Handle::current();
+    // Dropped with this future when the client disconnects.
+    let (_connected, disconnected) = tokio::sync::oneshot::channel::<()>();
+    let handled = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async move {
+            tokio::select! {
+                response = next.run(request) => Some(response),
+                _ = disconnected => None,
+            }
+        })
+    })
+    .await;
+    match handled {
+        Ok(Some(response)) => response,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        _ => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "the server is shutting down",
+        ),
+    }
 }
 
 fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -276,6 +310,8 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/providers/{id}",
             axum::routing::put(update_provider).delete(delete_provider),
         )
+        .route("/api/v1/query/summary", post(query_summary))
+        .route("/api/v1/query/matches", post(query_matches))
         .route("/api/v1/query/facets", post(query_facets))
         .route("/api/v1/query/thread-nodes", post(thread_nodes))
         .route("/api/v1/categories/policy", post(category_policy))
@@ -676,6 +712,101 @@ enum QueryPayload {
     Plain(QueryAst),
 }
 
+impl QueryPayload {
+    fn into_parts(self) -> (QueryAst, Option<String>, Option<MemberExpr>, Option<String>) {
+        match self {
+            Self::WithInputs {
+                ast,
+                search_phrase,
+                branch,
+                cursor,
+            } => (ast, search_phrase, branch, cursor),
+            Self::Plain(ast) => (ast, None, None, None),
+        }
+    }
+}
+
+fn summary_fields(summary: PopulationSummary) -> Value {
+    let hierarchy: Vec<Value> = summary
+        .hierarchy
+        .into_iter()
+        .map(|(key, buckets)| json!({ "key": key, "buckets": buckets }))
+        .collect();
+    json!({
+        "total_distinct": summary.total,
+        "total_is_exact": summary.total_is_exact,
+        "pending": summary.pending,
+        "hierarchy": hierarchy,
+    })
+}
+
+fn browse_page(state: &AppState, req: FileBrowseRequest<'_>) -> Response {
+    match state.catalog.browse_files(req, AggregateWait::default()) {
+        Ok(page) => {
+            let mut body = summary_fields(page.summary);
+            body["meta"] = json!(page.meta);
+            body["next_cursor"] = json!(page.next_cursor);
+            body["items"] = page.items.iter().map(serialize_file_row).collect();
+            json_ok(body)
+        }
+        Err(err) => contract_err_response(err),
+    }
+}
+
+/// How long a request for pending counts waits for them.
+const SUMMARY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The counts of a file query whose page was returned before they were ready.
+async fn query_summary(
+    State(s): State<Arc<AppState>>,
+    Json(payload): Json<QueryPayload>,
+) -> ApiResult {
+    let (ast, search_phrase, branch, _) = payload.into_parts();
+    if !SqliteCatalog::browses_by_position(&ast) {
+        return Err(invalid("this query always returns its counts with the page").into());
+    }
+    let (meta, summary) = s.catalog.browse_summary(
+        FileBrowseRequest {
+            ast: &ast,
+            search_phrase: search_phrase.as_deref(),
+            branch: branch.as_ref(),
+            cursor: None,
+        },
+        AggregateWait {
+            small: SUMMARY_WAIT,
+            large: SUMMARY_WAIT,
+        },
+    )?;
+    let mut body = summary_fields(summary);
+    body["meta"] = json!(meta);
+    Ok(json_ok(body))
+}
+
+#[derive(Deserialize)]
+struct MatchRequest {
+    query: QueryPayload,
+    file_ids: Vec<FileId>,
+}
+
+/// Which of the named files a query matches.
+async fn query_matches(
+    State(s): State<Arc<AppState>>,
+    Json(MatchRequest { query, file_ids }): Json<MatchRequest>,
+) -> ApiResult {
+    let (ast, search_phrase, branch, _) = query.into_parts();
+    if !SqliteCatalog::browses_by_position(&ast) {
+        return Err(invalid("only a file query can be matched against files").into());
+    }
+    let request = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: search_phrase.as_deref(),
+        branch: branch.as_ref(),
+        cursor: None,
+    };
+    let (meta, file_ids) = s.catalog.matching_files(request, &file_ids)?;
+    Ok(json_ok(json!({ "meta": meta, "file_ids": file_ids })))
+}
+
 async fn query_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -684,15 +815,18 @@ async fn query_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
-    let (ast, search_phrase, branch, cursor) = match payload {
-        QueryPayload::WithInputs {
-            ast,
-            search_phrase,
-            branch,
-            cursor,
-        } => (ast, search_phrase, branch, cursor),
-        QueryPayload::Plain(ast) => (ast, None, None, None),
-    };
+    let (ast, search_phrase, branch, cursor) = payload.into_parts();
+    if SqliteCatalog::browses_by_position(&ast) {
+        return browse_page(
+            &state,
+            FileBrowseRequest {
+                ast: &ast,
+                search_phrase: search_phrase.as_deref(),
+                branch: branch.as_ref(),
+                cursor: cursor.as_deref(),
+            },
+        );
+    }
     let (offset, expected_snapshot) = match parse_cursor(cursor.as_deref()) {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
@@ -946,7 +1080,7 @@ pub(crate) fn media_error(err: ContractError, thumbnail: bool) -> Response {
         ContractError::InvalidQuery(_) => (StatusCode::NOT_FOUND, "media_not_found"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "media_unavailable"),
     };
-    let mut response = json_error(status, code, err.to_string());
+    let mut response = json_error(status, code, crate::failure_text::response(&err));
     crate::range::apply_base_security_headers(response.headers_mut());
     response
 }
@@ -1586,11 +1720,11 @@ async fn update_group(
 }
 async fn plan_group(State(s): State<Arc<AppState>>, Path(id): Path<GroupId>) -> ApiResult {
     tokio::task::spawn_blocking(move || -> ApiResult {
-        let (name, epochs, files) = s.catalog.group_removal_scope(id)?;
+        let (name, epochs) = s.catalog.group_epochs(id)?;
         let mut plan = json!(s.catalog.plan_group_removal(id)?);
         plan["active_jobs"] = json!(
             s.jobs_runner
-                .count_active_jobs_for_group(id, &name, &epochs, &files)?
+                .count_active_jobs_for_group(id, &name, &epochs)?
         );
         Ok(json_ok(plan))
     })
@@ -1613,22 +1747,29 @@ async fn remove_group(
         return Err(invalid("confirmation required").into());
     }
     tokio::task::spawn_blocking(move || -> ApiResult {
+        let evict = |ids: &[FileId]| {
+            for id in ids {
+                s.media.evict(*id);
+            }
+            s.media_coordinator.purge_files(ids);
+        };
+        let (files, articles, sets) = s.jobs_runner.remove_group_in_steps(id, evict)?;
         let _claims = s.jobs_runner.lock_claims();
         let storage = if req.delete_local_copies {
             Some(root(&s)?)
         } else {
             None
         };
-        let outcome = s.jobs_runner.remove_group(
+        let mut outcome = s.jobs_runner.remove_group(
             id,
             req.override_protections,
             req.override_protections || req.delete_local_copies,
             storage.as_deref(),
         )?;
-        for id in &outcome.deleted_file_ids {
-            s.media.evict(*id);
-        }
-        s.media_coordinator.purge_files(&outcome.deleted_file_ids);
+        evict(&outcome.deleted_file_ids);
+        outcome.deleted_files += files;
+        outcome.deleted_articles += articles;
+        outcome.deleted_sets += sets;
         sync_policy(&s)?;
         s.events.publish("catalog_updated", json!(&outcome.meta));
         s.events.publish("groups_updated", json!({"group_id":id}));
@@ -1788,7 +1929,7 @@ fn contract_err_response(err: ContractError) -> Response {
         ContractError::Unauthorized(_) => (StatusCode::FORBIDDEN, "forbidden"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
-    json_error(status, code, err.to_string())
+    json_error(status, code, crate::failure_text::response(&err))
 }
 
 #[derive(Deserialize)]
@@ -1809,6 +1950,9 @@ async fn crawl_estimate_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
+    if let Err(err) = crate::automation::require_network(&state) {
+        return err.into_response();
+    }
     let estimate = state.jobs_runner.estimate_crawl(payload);
     match tokio::time::timeout(std::time::Duration::from_secs(20), estimate).await {
         Ok(Ok(estimate)) => Json(estimate).into_response(),
@@ -1816,7 +1960,7 @@ async fn crawl_estimate_handler(
         Ok(Err(err)) => json_error(
             StatusCode::BAD_GATEWAY,
             "provider_unavailable",
-            err.to_string(),
+            crate::failure_text::response(&err),
         ),
         Err(_) => json_error(
             StatusCode::GATEWAY_TIMEOUT,
@@ -2388,23 +2532,16 @@ async fn query_facets(
     State(s): State<Arc<AppState>>,
     Json(req): Json<FacetQueryRequest>,
 ) -> ApiResult {
-    let (snapshot, rules) = PolicyEngine(&s.catalog).query_predicate_rules()?;
-    let result = s.catalog.compute_facets(&req, &rules)?;
-    if snapshot != result.meta {
-        return Err(ContractError::StaleRevision.into());
-    }
-    Ok(json_ok(json!(result)))
+    Ok(json_ok(json!(s.catalog.browse_facets(&req, SUMMARY_WAIT)?)))
 }
 async fn thread_nodes(
     State(s): State<Arc<AppState>>,
     Json(req): Json<ThreadNodesRequest>,
 ) -> ApiResult {
-    let (snapshot, rules) = PolicyEngine(&s.catalog).query_predicate_rules()?;
-    let result = s.catalog.query_thread_nodes(&req, &rules)?;
-    if snapshot != result.meta {
-        return Err(ContractError::StaleRevision.into());
-    }
-    Ok(json_ok(json!(result)))
+    Ok(json_ok(json!(
+        s.catalog
+            .browse_thread_nodes(&req, AggregateWait::default())?
+    )))
 }
 
 async fn category_policy(
@@ -2968,18 +3105,22 @@ async fn execute_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequ
 }
 
 async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
-    let root = root(&s)?;
-    let catalog = &s.catalog;
-    let disk_bytes = || -> Result<u64, ContractError> {
-        let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
-        Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
-    };
-    let before = disk_bytes()?;
-    catalog.run_maintenance()?;
-    catalog.quick_check()?;
-    Ok(json_ok(
-        json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
-    ))
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        let root = root(&s)?;
+        let catalog = &s.catalog;
+        let disk_bytes = || -> Result<u64, ContractError> {
+            let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
+            Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
+        };
+        let before = disk_bytes()?;
+        catalog.run_maintenance()?;
+        catalog.quick_check()?;
+        Ok(json_ok(
+            json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
+        ))
+    })
+    .await
+    .map_err(|err| ContractError::Persistence(format!("maintenance task failed: {err}")))?
 }
 
 async fn backups(State(s): State<Arc<AppState>>) -> ApiResult {
@@ -3211,4 +3352,45 @@ fn read_archive_header(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// On one runtime thread, a handler that ran there would stop every timer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocked_handler_leaves_the_runtime_running() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let app = Router::<()>::new()
+            .route(
+                "/",
+                get(move || async move {
+                    wait.lock().unwrap().recv().unwrap();
+                    "done"
+                }),
+            )
+            .layer(axum::middleware::from_fn(off_runtime));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let handled = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        });
+        for _ in 0..5 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!handled.is_finished());
+        release.send(()).unwrap();
+        assert!(handled.await.unwrap().ends_with("done"));
+    }
 }

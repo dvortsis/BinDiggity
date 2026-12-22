@@ -3,13 +3,15 @@
 //! counts describe the initial corpus before the concurrency and removal probes.
 //! Peak is the largest observed sum of catalog.db, -wal and -shm (and, for hybrid,
 //! the cold-store directory) after commits and maintenance operations.
+#![recursion_limit = "256"]
 use bindiggity_contracts::{
-    AttributeKey, ContentType, EpochId, FieldPredicate, FileId, GroupId, MemberExpr, Projection,
-    QueryAst, QueryScope, SortDirection,
+    AttributeKey, ContentType, EpochId, FieldPredicate, GroupId, MemberExpr, NullOrdering,
+    Projection, QueryAst, QueryScope, SortDirection, SortKey,
 };
 use bindiggity_engine::{
     catalog::{
-        CatalogRuntimeConfig, CrawlCandidate, IngestRecord, MAX_INGEST_BATCH, SqliteCatalog,
+        AggregateWait, CatalogRuntimeConfig, CrawlCandidate, FileBrowseRequest, MAX_INGEST_BATCH,
+        SqliteCatalog,
         threaded::{
             ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadPathSegment, ThreadSortBy,
         },
@@ -17,7 +19,6 @@ use bindiggity_engine::{
     jobs::crawl::isolate_unresolved_subranges,
     nzb::import_nzb_into_catalog,
     policies::PolicyEngine,
-    query::{QueryInputs, compile_browse},
 };
 use serde_json::{Value, json};
 use std::{
@@ -47,6 +48,9 @@ struct Options {
     workers: usize,
     dir: PathBuf,
     keep_dir: bool,
+    /// Print read and disk figures each time the catalog reaches 1, 2 or 5 times a power of ten.
+    growth: bool,
+    skip_removal: bool,
 }
 
 impl Options {
@@ -61,11 +65,21 @@ impl Options {
             workers: 1,
             dir: env::temp_dir(),
             keep_dir: false,
+            growth: false,
+            skip_removal: false,
         };
         let mut args = env::args().skip(1);
         while let Some(flag) = args.next() {
             if flag == "--keep-dir" {
                 options.keep_dir = true;
+                continue;
+            }
+            if flag == "--growth" {
+                options.growth = true;
+                continue;
+            }
+            if flag == "--skip-removal" {
+                options.skip_removal = true;
                 continue;
             }
             let value = args
@@ -257,56 +271,14 @@ impl Batch {
         }
         cat.ingest_crawl_subranges(primary, &self.ranges, &self.rows)?;
         stats.malformed += self.malformed;
-        let mut copies = Vec::new();
-        {
-            // Reobserve the logical segment selected by the crawl in the other epoch.
-            let reader = cat.checkout_reader()?;
-            let mut owner = reader.prepare_cached(
-                "SELECT s.file_id FROM article_locations l JOIN file_segments s USING(article_id)
-                 WHERE l.epoch_id=? AND l.article_number=? AND s.part_number=?
-                 ORDER BY s.segment_id DESC LIMIT 1",
-            )?;
-            for (offset, r) in self.rows.iter().enumerate() {
-                let i = start + offset as u64;
-                let cross = random(i ^ 303) % 100 < 3;
-                let duplicate = random(i ^ 202) % 100 < 2;
-                if !cross && !duplicate {
-                    continue;
-                }
-                let file_id = owner
-                    .query_row((primary.get(), r.article_number, r.part_number), |row| {
-                        row.get(0)
-                    })?;
-                let record = IngestRecord {
-                    message_id: r.message_id.clone(),
-                    subject: r.raw_subject.clone(),
-                    sender: r.sender.clone(),
-                    post_date_utc: r.post_date_utc,
-                    declared_bytes: r.declared_bytes,
-                    epoch_id: primary,
-                    article_number: r.article_number,
-                    observed_at_utc: r.observed_at_utc,
-                    file_id: FileId(file_id),
-                    filename: r.filename.clone(),
-                    content_type: r.content_type,
-                    known_bytes: r.declared_bytes,
-                    part_number: r.part_number,
-                    range_start: r.range_start,
-                    range_end: r.range_end,
-                };
-                if duplicate {
-                    copies.push(record.clone());
-                }
-                if cross {
-                    copies.push(IngestRecord {
-                        epoch_id: second,
-                        ..record
-                    });
-                }
-            }
-        }
-        for chunk in copies.chunks(self.rows.len()) {
-            let counts = cat.ingest_batch(chunk)?;
+        // The crawl meets some articles again, and others in a second newsgroup.
+        for (epoch, salt, percent) in [(primary, 202, 2), (second, 303, 3)] {
+            let again: Vec<_> = (start..)
+                .zip(&self.rows)
+                .filter(|(i, _)| random(i ^ salt) % 100 < percent)
+                .map(|(_, row)| row.clone())
+                .collect();
+            let counts = cat.ingest_crawl_subranges(epoch, &self.ranges, &again)?;
             stats.duplicates += counts.ignored;
             stats.crossposts += counts.inserted;
         }
@@ -363,6 +335,9 @@ fn cancel_ack(cat: &SqliteCatalog) -> Result<Duration> {
 
 struct ReadMetrics {
     browse: Vec<Duration>,
+    next_page: Vec<Duration>,
+    /// One evaluation of the whole newsgroup, which requests do not wait for.
+    count: Duration,
     expand: Vec<Duration>,
     commits: u64,
     peak: u64,
@@ -395,16 +370,16 @@ fn read_under_ingest(
         timezone_offset_secs: 0,
         page_size: 50,
     };
-    let compiled = compile_browse(
-        &ast,
-        &QueryInputs {
-            inline_predicate_rules: Some(rules.clone()),
-            unbounded: true,
-            ..Default::default()
-        },
-    )?;
+    let request = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: None,
+        branch: None,
+        cursor: None,
+    };
+    // What the HTTP handlers use.
+    let wait = AggregateWait::default();
     let mut tree = ThreadNodesRequest {
-        scope: ast.scope,
+        scope: ast.scope.clone(),
         content_type: Some(ast.content_type),
         member_selector: None,
         search_phrase: None,
@@ -421,7 +396,9 @@ fn read_under_ingest(
         cursor: None,
         page_size: Some(50),
     };
+    let counting = Instant::now();
     let root = cat.query_thread_nodes(&tree, &rules)?;
+    let count = counting.elapsed();
     let branch = root
         .branches
         .first()
@@ -431,8 +408,8 @@ fn read_under_ingest(
         value: branch.value.clone(),
         set_id: branch.set_id,
     });
-    if cat.execute_file_query_page(&compiled, 0)?.items.is_empty()
-        || cat.query_thread_nodes(&tree, &rules)?.files.is_empty()
+    if cat.browse_files(request, wait)?.items.is_empty()
+        || cat.browse_thread_nodes(&tree, wait)?.files.is_empty()
     {
         return Err("cannot warm browse or thread expansion on an empty result".into());
     }
@@ -465,35 +442,165 @@ fn read_under_ingest(
         let probes = (|| -> Result<_> {
             started.recv()?;
             let mut browse = Vec::with_capacity(SAMPLES);
+            let mut next_page = Vec::with_capacity(SAMPLES);
             let mut expand = Vec::with_capacity(SAMPLES);
             let first_commit = commits.load(Ordering::SeqCst);
             for _ in 0..SAMPLES {
                 let start = Instant::now();
-                cat.execute_file_query_page(&compiled, 0)?;
+                let page = cat.browse_files(request, wait)?;
                 browse.push(start.elapsed());
                 let start = Instant::now();
-                cat.query_thread_nodes(&tree, &rules)?;
+                cat.browse_files(
+                    FileBrowseRequest {
+                        cursor: page.next_cursor.as_deref(),
+                        ..request
+                    },
+                    wait,
+                )?;
+                next_page.push(start.elapsed());
+                let start = Instant::now();
+                cat.browse_thread_nodes(&tree, wait)?;
                 expand.push(start.elapsed());
             }
             Ok((
                 browse,
+                next_page,
                 expand,
                 commits.load(Ordering::SeqCst) - first_commit,
             ))
         })();
         drop(stop);
         let peak = writer.join().expect("writer panicked")?;
-        let (browse, expand, commits) = probes?;
+        let (browse, next_page, expand, commits) = probes?;
         if commits == 0 {
             return Err("reader probe did not overlap additional writer commits".into());
         }
         Ok(ReadMetrics {
             browse,
+            next_page,
+            count,
             expand,
             commits,
             peak,
         })
     })
+}
+
+fn is_growth_step(articles: u64) -> bool {
+    let mut step = 1_000_000;
+    while step < articles {
+        step *= 10;
+    }
+    [1, 2, 5].iter().any(|n| articles == step / 10 * n) || articles == step
+}
+
+fn directory_bytes(dir: &Path) -> io::Result<u64> {
+    fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.metadata()?.len()))
+        .sum()
+}
+
+/// Page times for the ways a person reads a newsgroup, with no crawl running.
+fn growth_reads(cat: &SqliteCatalog, group: GroupId) -> Result<Value> {
+    let base = |content_type, sort: Option<AttributeKey>| QueryAst {
+        semantic_version: 1,
+        content_type,
+        projection: Projection::Files,
+        scope: QueryScope::Group(group),
+        set_gate: None,
+        member_selector: None,
+        hierarchy_keys: vec![],
+        sort_keys: sort
+            .map(|field| SortKey {
+                field,
+                direction: SortDirection::Desc,
+                null_ordering: NullOrdering::UnknownLast,
+            })
+            .into_iter()
+            .collect(),
+        include_singletons_in_sets: false,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 1_700_000_000,
+        timezone_offset_secs: 0,
+        page_size: 50,
+    };
+    let newest = Some(AttributeKey::PostDateUtc);
+    let mut one_sender = base(ContentType::Photos, newest);
+    one_sender.member_selector = Some(MemberExpr::Leaf(FieldPredicate::Eq {
+        field: AttributeKey::Sender,
+        value: "poster-50@bench.invalid".into(),
+    }));
+    let cases = [
+        ("photos_newest", base(ContentType::Photos, newest), None),
+        (
+            "photos_largest",
+            base(ContentType::Photos, Some(AttributeKey::SizeBytes)),
+            None,
+        ),
+        (
+            "unidentified_newest",
+            base(ContentType::Unidentified, newest),
+            None,
+        ),
+        ("one_sender", one_sender, None),
+        (
+            "search_common_word",
+            base(ContentType::Photos, newest),
+            Some("survey"),
+        ),
+        (
+            "search_one_file",
+            base(ContentType::Photos, newest),
+            Some("000100000"),
+        ),
+    ];
+    let mut out = json!({});
+    for (name, ast, search_phrase) in &cases {
+        let mut pages = Vec::with_capacity(SAMPLES);
+        let mut cursor = None;
+        let mut empty = 0;
+        let request = FileBrowseRequest {
+            ast,
+            search_phrase: *search_phrase,
+            branch: None,
+            cursor: None,
+        };
+        // From the first request to its exact count, which the page does not wait for.
+        let counting = Instant::now();
+        cat.browse_files(request, AggregateWait::default())?;
+        out[format!("{name}_first_ms")] = json!(ms(counting.elapsed()));
+        let long = Duration::from_secs(3600);
+        cat.browse_summary(
+            request,
+            AggregateWait {
+                small: long,
+                large: long,
+            },
+        )?;
+        out[format!("{name}_count_ms")] = json!(ms(counting.elapsed()));
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            // A page can come back empty with a cursor. The interface then asks again.
+            loop {
+                let page = cat.browse_files(
+                    FileBrowseRequest {
+                        cursor: cursor.as_deref(),
+                        ..request
+                    },
+                    AggregateWait::default(),
+                )?;
+                empty += usize::from(page.items.is_empty());
+                cursor = page.next_cursor;
+                if !page.items.is_empty() || cursor.is_none() {
+                    break;
+                }
+            }
+            pages.push(started.elapsed());
+        }
+        out[format!("{name}_p95_ms")] = json!(percentile(&pages, 95));
+        out[format!("{name}_empty_replies")] = json!(empty);
+    }
+    Ok(out)
 }
 
 fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
@@ -521,13 +628,35 @@ fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
         )?;
     }
     let mut stats = CorpusStats::default();
-    let start = Instant::now();
+    let mut start = Instant::now();
+    let mut generating = Duration::ZERO;
+    let mut last_growth = (0, Duration::ZERO);
     let mut offset = 0;
     let last = loop {
         let end = (offset + options.batch_size as u64).min(options.scale);
+        let generate = Instant::now();
         let batch = Batch::new(&options.profile, offset, end);
+        generating += generate.elapsed();
         batch.ingest(&cat, primary, second, offset, &mut stats)?;
         stats.peak = stats.peak.max(Footprint::measure(dir)?.total());
+        if end / 1_000_000 != offset / 1_000_000 {
+            eprintln!("{end} articles after {:.0?}", start.elapsed());
+        }
+        if options.growth && end >= 1_000_000 && is_growth_step(end) {
+            let probing = Instant::now();
+            let stored = start.elapsed() - generating;
+            let rate = (end - last_growth.0) as f64 / (stored - last_growth.1).as_secs_f64();
+            last_growth = (end, stored);
+            let mut row = growth_reads(&cat, group)?;
+            row["articles"] = json!(end);
+            row["store_rate_since_last"] = json!(rate.round());
+            row["bytes_per_article"] = json!(Footprint::measure(dir)?.total() as f64 / end as f64);
+            row["message_index_bytes_per_article"] =
+                json!(directory_bytes(&dir.join("message-index"))? as f64 / end as f64);
+            println!("BENCH_GROWTH_JSON:{row}");
+            // The clock covers storing, not these reads.
+            start += probing.elapsed();
+        }
         if end == options.scale {
             break batch;
         }
@@ -562,6 +691,16 @@ fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
         cancel.push(cancel_ack(&cat)?);
     }
 
+    if options.skip_removal {
+        return Ok(
+            json!({"scale": options.scale, "ingest_elapsed_ms": ms(ingest_elapsed),
+            "generate_ms": ms(generating), "peak_bytes": stats.peak,
+            "warm_browse_p95_ms": percentile(&reads.browse, 95),
+            "next_page_p95_ms": percentile(&reads.next_page, 95),
+            "thread_expand_p95_ms": percentile(&reads.expand, 95),
+            "background_count_ms": ms(reads.count)}),
+        );
+    }
     // Remove the fixed primary corpus. Cross-posts must survive in the other group.
     let start = Instant::now();
     let removal = cat.execute_group_removal(group, false, false)?;
@@ -580,13 +719,15 @@ fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
         "net_new_articles":article_count, "duplicate_observations":stats.duplicates,
         "crosspost_observations":stats.crossposts, "nzb_first_arrivals":stats.nzb_first,
         "malformed_overview_rows":stats.malformed, "article_holes":article_number(options.scale-1)-options.scale-stats.malformed as u64,
-        "ingest_elapsed_ms":ms(ingest_elapsed), "sustained_articles_per_sec":article_count as f64 / ingest_elapsed.as_secs_f64(),
+        "ingest_elapsed_ms":ms(ingest_elapsed), "generate_ms":ms(generating), "sustained_articles_per_sec":article_count as f64 / ingest_elapsed.as_secs_f64(),
         "db_bytes":sizes.db, "wal_bytes":sizes.wal, "shm_bytes":sizes.shm, "total_bytes":sizes.total(),
         "bytes_per_article":sizes.total() as f64 / article_count as f64, "peak_bytes":stats.peak,
         "file_count":file_count, "article_count":article_count, "dbstat_allocated_bytes":dbstat_bytes,
         "duplicate_replay_ms":duplicate_replay_ms, "duplicate_replay_count":replay.ignored,
         "duplicate_wal_growth_bytes":after.wal.saturating_sub(sizes.wal),
         "warm_browse_p50_ms":percentile(&reads.browse,50), "warm_browse_p95_ms":percentile(&reads.browse,95),
+        "next_page_p50_ms":percentile(&reads.next_page,50), "next_page_p95_ms":percentile(&reads.next_page,95),
+        "background_count_ms":ms(reads.count),
         "thread_expand_p50_ms":percentile(&reads.expand,50), "thread_expand_p95_ms":percentile(&reads.expand,95),
         "background_commits":reads.commits, "cancel_ack_p95_ms":percentile(&cancel,95),
         "group_removal_ms":group_removal_ms, "group_removal_deleted_files":removal.deleted_files,

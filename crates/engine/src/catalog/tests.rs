@@ -13,20 +13,20 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-struct Fixture {
-    base: PathBuf,
-    catalog: SqliteCatalog,
+pub(super) struct Fixture {
+    pub(super) base: PathBuf,
+    pub(super) catalog: SqliteCatalog,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let base = unique_temp_dir(label);
         let catalog = SqliteCatalog::open(&base.join("catalog")).unwrap();
         seed_epoch(&catalog);
         Self { base, catalog }
     }
 
-    fn revision(&self) -> i64 {
+    pub(super) fn revision(&self) -> i64 {
         self.catalog
             .current_publication_meta()
             .unwrap()
@@ -42,7 +42,7 @@ impl Fixture {
         ]
     }
 
-    fn cleanup(self) {
+    pub(super) fn cleanup(self) {
         let Self { base, catalog } = self;
         drop(catalog);
         let _ = std::fs::remove_dir_all(base);
@@ -402,7 +402,7 @@ fn schema_five_upgrades_existing_searches_in_place() {
     );
     assert_eq!(
         count(&catalog, "SELECT max(version) FROM schema_migrations"),
-        13
+        14
     );
     drop(catalog);
     std::fs::remove_dir_all(base).unwrap();
@@ -576,7 +576,7 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     // Ordered migrations are applied exactly once and the initial publication is revision 1.
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM schema_migrations"),
-        11
+        12
     );
     for table in [
         "newsgroup_directory",
@@ -649,7 +649,7 @@ fn sqlite_catalog_reopen_preserves_schema_and_revision() {
     let reopened = SqliteCatalog::open(&base.join("catalog")).unwrap();
     assert_eq!(
         count(&reopened, "SELECT count(*) FROM schema_migrations"),
-        11
+        12
     );
     assert_eq!(
         reopened
@@ -1161,7 +1161,7 @@ fn ingest_crawl_batch_replay_ignores_advisory_byte_drift_and_rejects_message_id_
 
 #[test]
 fn crawl_multipart_lookup_uses_partial_indexes_without_epoch_scan() {
-    use super::repository::{MATCH_MULTIPART_FILENAME, MATCH_MULTIPART_SUBJECT};
+    use super::crawl_ingest::{MATCH_MULTIPART_FILENAME, MATCH_MULTIPART_SUBJECT};
     let fx = Fixture::new("crawl_match_plan");
     let handle = fx.catalog.lock().unwrap();
     for (query, key, sender, index) in [
@@ -1397,7 +1397,14 @@ fn browse_threads_and_facets_see_committed_data_while_writer_is_active() {
 fn independent_readers_bound_checkout_and_interrupt_one_query() {
     use std::sync::{Arc, Barrier, mpsc};
     use std::time::Duration;
-    let fx = Fixture::new("reader_pool");
+    let base = unique_temp_dir("reader_pool");
+    let config = super::CatalogRuntimeConfig {
+        read_pool_size: 2,
+        ..Default::default()
+    };
+    let catalog = SqliteCatalog::open_with_config(&base.join("catalog"), config).unwrap();
+    seed_epoch(&catalog);
+    let fx = Fixture { base, catalog };
     let cat = &fx.catalog;
     let writer = cat.lock().unwrap();
     let reader = cat.checkout_reader().unwrap();

@@ -56,6 +56,7 @@ import type {
   QueryAst,
   QueryPublicationMeta,
   QueryResponse,
+  QuerySummary,
   QueryScope,
   ResourceProfile,
   SavedSearchDto,
@@ -211,6 +212,22 @@ export class ApiClient {
       branch: payload.branch ?? null,
       cursor: payload.cursor ?? null,
     });
+  }
+
+  /** Counts for a page that came back with `pending` set. Waits on the server for up to ten seconds. */
+  queryCatalogSummary(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }): Promise<QuerySummary> {
+    return this.request("POST", "/api/v1/query/summary", {
+      ast: payload.ast,
+      search_phrase: payload.search_phrase || null,
+      branch: payload.branch ?? null,
+    });
+  }
+
+  /** Which of up to 1,000 files the query matches. */
+  matchFiles(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }, file_ids: readonly DecimalId[]):
+    Promise<{ meta: QueryPublicationMeta; file_ids: DecimalId[] }> {
+    return this.request("POST", "/api/v1/query/matches", {
+      query: { ast: payload.ast, search_phrase: payload.search_phrase || null, branch: payload.branch ?? null }, file_ids });
   }
 
   createSelection(action_kind: ActionKind, file_ids: DecimalId[]): Promise<SelectionResponse> {

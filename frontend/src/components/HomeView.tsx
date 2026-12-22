@@ -2,7 +2,7 @@ import type { ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NewsgroupDto, ProviderDto } from "../contracts";
 import type { WorkspaceSection } from "./AppShell";
 import { relativeAge } from "./FileDetails";
-import { jobLabel } from "./TransfersView";
+import { jobFailureText, jobLabel } from "./TransfersView";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, ChevronRightIcon, CompassIcon, DownloadIcon, GroupsIcon,
   ImageIcon, LayersIcon, QueueIcon, SavedViewsIcon, SettingsIcon, UploadIcon, VideoIcon, ZapIcon } from "./Icons";
@@ -94,7 +94,7 @@ export function HomeView(props: HomeViewProps) {
           <button type="button" onClick={() => props.onViewJob(job.job_id)} aria-label={`${jobLabel(job)} #${job.job_id}, ${job.state}. View in queue`}>
             <span className="job-kind-icon" aria-hidden="true">{job.kind === "header_crawl" ? <GroupsIcon /> : job.kind === "grouping_refresh" ? <LayersIcon /> : <DownloadIcon />}</span>
             <span className="activity-text"><strong>{jobLabel(job)} · #{job.job_id}</strong>
-              <small>{relativeAge(job.updated_at_utc)}{job.last_error ? " · " + job.last_error : ""}</small></span>
+              <small>{relativeAge(job.updated_at_utc)}{job.last_error ? " · " + jobFailureText(job) : ""}</small></span>
             <span className="state-pill" data-state={job.state}>{job.state}</span></button></li>)}</ul>
       </section>
       <section className="panel">

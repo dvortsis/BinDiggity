@@ -606,6 +606,9 @@ fn ensure_contained_vfs_registered() -> Result<(), ContractError> {
     res.clone().map_err(ContractError::Persistence)
 }
 
+/// Log size at which a commit copies the log back into the database.
+const WAL_CHECKPOINT_BYTES: u32 = 64 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct CatalogRuntimeConfig {
     pub page_size: u32,
@@ -623,7 +626,7 @@ impl Default for CatalogRuntimeConfig {
             page_size: 4096,
             reader_cache_kib: 32768,
             writer_cache_kib: 65536,
-            read_pool_size: 2,
+            read_pool_size: 4,
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
         }
     }
@@ -686,6 +689,14 @@ pub(super) fn open_configured_catalog(
     }
     conn.pragma_update(None, "cache_size", -i64::from(config.writer_cache_kib))
         .map_err(super::repository::persistence)?;
+    // Copying the log back after every crawl batch writes the same index pages again and again.
+    // Commits stay durable either way, because each one syncs the log.
+    conn.pragma_update(
+        None,
+        "wal_autocheckpoint",
+        WAL_CHECKPOINT_BYTES / config.page_size,
+    )
+    .map_err(super::repository::persistence)?;
     let runtime = verify_sqlite_runtime(&conn)?;
     super::grouped::register_functions(&conn).map_err(super::repository::persistence)?;
 

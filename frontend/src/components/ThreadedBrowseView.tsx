@@ -127,9 +127,16 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     inFlight.current.add(key);
     setPages(p => ({ ...p, [key]: { ...p[key], error: undefined, loading: true } }));
     try {
-      const next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null });
+      let next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null });
+      // Counting a huge newsgroup takes longer than the request waits.
+      for (let delay = 250; next.pending && next.kind === "branches"; delay = Math.min(delay * 2, 4000)) {
+        await new Promise(done => setTimeout(done, delay));
+        if (active !== generation.current) return;
+        next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null });
+      }
       if (active !== generation.current) return;
-      const stamp = next.meta.catalog_revision + ":" + next.meta.policy_generation;
+      // Pages stay valid while a crawl adds files. A policy change can hide what is already shown.
+      const stamp = String(next.meta.policy_generation);
       if (snapshot.current && snapshot.current !== stamp) { props.reload(); return; }
       snapshot.current = stamp;
       setPages(p => {
@@ -246,7 +253,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       {page?.error ? <div role="alert">{page.error} <button onClick={() => load(path, data?.next_cursor)}>Retry</button></div>
         : page?.loading ? <span role="status">Loading thread…</span>
         : data?.next_cursor ? <button onClick={() => load(path, data.next_cursor)}>Load more…</button>
-        : data && !data.total_distinct && <span>No matching files.</span>}
+        : data && !data.branches.length && !data.files.length && <span>No matching files.</span>}
     </>;
   }
   return <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true">{renderPage([], [])}</div>;

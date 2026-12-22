@@ -25,8 +25,9 @@ pub const DEFAULT_INITIAL_CRAWL_WINDOW: u64 = 50_000;
 /// quarter of an hour and a few gigabytes of catalog.
 pub const UNCONFIRMED_CRAWL_LIMIT: u64 = 10_000_000;
 /// Rough speed and catalog growth, for estimates shown before a crawl starts.
-/// Measured with `bench_crawl`; a slow provider or disk takes longer.
-const HEADERS_PER_SECOND: u64 = 10_000;
+/// Measured by storing 50 million headers with `bench_unlimited`; a slow provider or disk
+/// takes longer.
+const HEADERS_PER_SECOND: u64 = 28_000;
 const CATALOG_BYTES_PER_HEADER: u64 = 400;
 const LEASE_TTL_SECS: i64 = 600;
 

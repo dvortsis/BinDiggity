@@ -784,6 +784,51 @@ mod tests {
     }
 
     #[test]
+    fn a_file_cross_posted_into_a_watched_newsgroup_is_reported_once() {
+        let c = catalog("watch_cross_post");
+        let run = |sql: &str| c.lock().unwrap().conn.execute_batch(sql).unwrap();
+        run(
+            "INSERT INTO newsgroups(group_id,group_name) VALUES(2,'alt.binaries.second');
+             INSERT INTO numbering_epochs(epoch_id,endpoint_id,group_id,epoch_seq,status,created_at_utc)
+                VALUES(2,1,2,1,'active',1700000000);",
+        );
+        let watches = Watches(&c);
+        let mut input = sample("Second");
+        input.query_ast.scope = QueryScope::Group(GroupId::new(2).unwrap());
+        watches.save(None, &input).unwrap();
+        let post = |epoch: i64, number: i64| {
+            let candidate = crate::catalog::CrawlCandidate {
+                message_id: Some("<sunset@example.invalid>".into()),
+                raw_subject: "sunset.jpg".into(),
+                sender: Some("poster@example.invalid".into()),
+                post_date_utc: Some(1),
+                declared_bytes: Some(100),
+                article_number: number,
+                observed_at_utc: 1,
+                filename: Some("sunset.jpg".into()),
+                base_subject: "sunset.jpg".into(),
+                content_type: ContentType::Photos,
+                part_number: 1,
+                total_parts: 1,
+                range_start: 0,
+                range_end: 100,
+            };
+            let range = [(number as u64, number as u64, "processed")];
+            c.ingest_crawl_subranges(EpochId::new(epoch).unwrap(), &range, &[candidate])
+                .unwrap();
+        };
+        post(1, 1);
+        assert!(watches.evaluate(BUDGET).unwrap().is_empty());
+        post(2, 7);
+        assert_eq!(watches.evaluate(BUDGET).unwrap().len(), 1);
+        post(2, 7);
+        post(2, 8);
+        assert!(watches.evaluate(BUDGET).unwrap().is_empty());
+        assert_eq!(count(&c, "SELECT count(*) FROM files"), 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM review_items"), 1);
+    }
+
+    #[test]
     fn later_evidence_on_an_old_file_is_reported_as_new_evidence() {
         let c = catalog("watch_evidence");
         let watches = Watches(&c);

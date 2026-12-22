@@ -333,6 +333,12 @@ async fn provider_tests_are_explicit_bounded_and_respect_offline_mode() {
     f.switch("offline_mode", true).await;
     f.api("POST", &speed, Some(request), 503).await;
     f.api("POST", &test, Some(json!({})), 503).await;
+    // Estimating a crawl asks the provider too.
+    let crawl = json!({"group_name":GROUP,"group_id":f.group_id,"epoch_id":f.epoch_id});
+    f.api("POST", "crawls/estimate", Some(crawl.clone()), 503)
+        .await;
+    f.switch("offline_mode", false).await;
+    f.api("POST", "crawls/estimate", Some(crawl), 200).await;
 }
 
 #[tokio::test]

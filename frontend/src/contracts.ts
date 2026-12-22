@@ -168,7 +168,21 @@ export interface HierarchyGroup {
   buckets: HierarchyBucket[];
 }
 
-export interface QueryResponse {
+/** Counts can lag behind the page they came with. An absent field means exact and complete. */
+export interface CountState {
+  /** False while the count is an upper bound or belongs to an earlier catalog revision. */
+  total_is_exact?: boolean;
+  /** The server is still counting. */
+  pending?: boolean;
+}
+
+export interface QuerySummary extends CountState {
+  meta: QueryPublicationMeta;
+  total_distinct: number;
+  hierarchy: HierarchyGroup[];
+}
+
+export interface QueryResponse extends CountState {
   meta: QueryPublicationMeta;
   total_distinct: number;
   next_cursor: string | null;
@@ -305,6 +319,7 @@ export interface FacetQueryResponse {
   meta: QueryPublicationMeta;
   total_matching: number;
   facets: FacetGroupDto[];
+  pending?: boolean;
 }
 
 export interface CategoryPolicyResponse {
@@ -380,7 +395,7 @@ export interface ThreadNodesRequest extends GroupedQueryFilter {
   page_size?: number | null;
 }
 
-export interface ThreadNodesResponse {
+export interface ThreadNodesResponse extends CountState {
   meta: QueryPublicationMeta;
   total_distinct: number;
   next_cursor: string | null;

@@ -2,11 +2,13 @@ pub mod cf;
 pub mod codec;
 pub mod config;
 mod containment;
+mod message_index;
 mod path_checks;
 mod store;
 
 pub use config::{ColdStoreBudget, ColdStoreConfig};
 pub use containment::verify_no_reparse_tree;
+pub use message_index::MessageIndex;
 pub use rocksdb::{IteratorMode, WriteBatch};
 pub use store::{BlockCacheStats, CacheCounters, CheckpointTiming, ColdStore};
 
