@@ -15,7 +15,7 @@ v21's header says "not yet implemented or qualified". That is out of date in one
 
 ## 2. Hybrid cold store: decided by measurement (ADR-003)
 
-SQLite stays the only authoritative catalog, and RocksDB holds a derived Message-ID index. At 10 million synthetic articles browse p95 is 117 ms and thread expansion 45 ms, against budgets of 250 ms and 300 ms (ADR-002). The hybrid store is not connected to the application. Its remaining advantage is disk space, about a third of SQLite's. Figures, limits and the conditions for reopening the decision are in [ADR-003](../decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md).
+SQLite stays the only authoritative catalog, and RocksDB holds a derived Message-ID index. At 10 million synthetic articles browse p95 is 117 ms and thread expansion 45 ms, against budgets of 250 ms and 300 ms (ADR-002). From 1 to 100 million, page p95 stays under 75 ms and disk use near 400 bytes per article. The largest groups hold 59 to 174 billion articles, which no store here can keep as article rows, so a crawl covers a chosen window. The hybrid store is not connected to the application. Its remaining advantage is disk space, about a third of SQLite's. Figures, limits and the conditions for reopening the decision are in [ADR-003](../decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md).
 
 ## 3. Corrections to the plan text
 
