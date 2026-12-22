@@ -1815,7 +1815,7 @@ describe("provider and newsgroup configuration", () => {
     expect(view.textContent).toContain("View job 88 in Queue");
     const posts = requests.mock.calls.filter(([, init]) => init.method === "POST");
     expect(posts.filter(([url]) => url.endsWith("/groups"))).toHaveLength(1);
-    const payload = { group_id: "7", group_name: "alt.test.photos", epoch_id: "91", initial_window: 50000 };
+    const payload = { group_id: "7", group_name: "alt.test.photos", epoch_id: "91" };
     expect(posts.filter(([url]) => url.endsWith("/jobs")).map(([, init]) => JSON.parse(String(init.body)).payload))
       .toEqual([payload, payload]);
   });

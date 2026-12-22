@@ -9,8 +9,8 @@ use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
 use bindiggity_engine::downloads::{DownloadControl, download_and_publish_cancellable};
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::{
-    CrawlDirection, CrawlOptions, CrawlProgress, DEFAULT_INITIAL_CRAWL_WINDOW,
-    run_header_crawl_with_progress,
+    CrawlDirection, CrawlEstimate, CrawlOptions, CrawlProgress, DEFAULT_INITIAL_CRAWL_WINDOW,
+    UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl, run_header_crawl_with_progress,
 };
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use bindiggity_engine::media::MediaCoordinator;
@@ -164,6 +164,52 @@ struct CrawlRequest {
     range_end: Option<u64>,
     #[serde(default)]
     backfill_count: Option<u64>,
+    /// Catch up by at most this many articles. Automatic scans send it.
+    #[serde(default)]
+    max_articles: Option<u64>,
+    /// The size the user saw and accepted for a crawl over the limit.
+    #[serde(default)]
+    confirmed_headers: Option<u64>,
+}
+
+impl CrawlRequest {
+    fn target(&self) -> Result<(GroupId, EpochId), ContractError> {
+        let (Some(group_id), Some(epoch_id)) = (self.group_id, self.epoch_id) else {
+            return Err(ContractError::InvalidQuery(
+                "group_id and epoch_id required for crawl".into(),
+            ));
+        };
+        if self.group_name.is_empty()
+            || self
+                .group_name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ContractError::InvalidQuery("invalid newsgroup name".into()));
+        }
+        Ok((group_id, epoch_id))
+    }
+
+    fn options(&self) -> CrawlOptions {
+        let full = self.backfill || self.initial_window == Some(0);
+        CrawlOptions {
+            initial_window: (!full)
+                .then(|| self.initial_window.unwrap_or(DEFAULT_INITIAL_CRAWL_WINDOW)),
+            catch_up: !full && (self.initial_window.is_none() || self.max_articles.is_some()),
+            max_articles: self.max_articles.filter(|_| !full),
+            // New posts keep arriving after the user confirmed a size.
+            refuse_above: Some(
+                self.confirmed_headers
+                    .unwrap_or(0)
+                    .saturating_add(UNCONFIRMED_CRAWL_LIMIT),
+            ),
+            direction: self.direction,
+            range_start: self.range_start,
+            range_end: self.range_end,
+            backfill_count: self.backfill_count,
+            max_fetch_workers: None,
+        }
+    }
 }
 
 type CancelSignal = AtomicBool;
@@ -715,6 +761,29 @@ impl JobRunner {
         );
     }
 
+    /// Size of the crawl that this job payload would start now.
+    pub(crate) async fn estimate_crawl(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<CrawlEstimate, ContractError> {
+        let req: CrawlRequest = serde_json::from_value(payload)
+            .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
+        let (group_id, epoch_id) = req.target()?;
+        let pools = self.media_coordinator.pools();
+        let pool = pools
+            .first()
+            .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
+        estimate_header_crawl(
+            &self.catalog,
+            pool,
+            &req.group_name,
+            group_id,
+            epoch_id,
+            req.options(),
+        )
+        .await
+    }
+
     async fn execute_header_crawl(
         &self,
         job_id: JobId,
@@ -723,28 +792,11 @@ impl JobRunner {
     ) -> Result<serde_json::Value, ContractError> {
         let req: CrawlRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
-        let (Some(group_id), Some(epoch_id)) = (req.group_id, req.epoch_id) else {
-            return Err(ContractError::InvalidQuery(
-                "group_id and epoch_id required for crawl".into(),
-            ));
-        };
-        if req.group_name.is_empty()
-            || req
-                .group_name
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(ContractError::InvalidQuery("invalid newsgroup name".into()));
-        }
+        let (group_id, epoch_id) = req.target()?;
         let pools = self.media_coordinator.pools();
         let pool = pools
             .first()
             .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
-        let initial_window = if req.backfill || req.initial_window == Some(0) {
-            None
-        } else {
-            Some(req.initial_window.unwrap_or(DEFAULT_INITIAL_CRAWL_WINDOW))
-        };
         let limits = Coordinator(&self.catalog).get_profile()?.1;
         // Progress writes wait for the catalog writer, which a crawl keeps busy.
         // Do them off the async runtime and only ever write the latest value.
@@ -819,12 +871,8 @@ impl JobRunner {
                 .map_or(u64::from(limits.batch_size), |n| n as u64),
             Some(signal),
             CrawlOptions {
-                initial_window,
-                direction: req.direction,
-                range_start: req.range_start,
-                range_end: req.range_end,
-                backfill_count: req.backfill_count,
                 max_fetch_workers: Some(limits.max_connections_per_provider as usize),
+                ..req.options()
             },
             |progress| {
                 report.send_replace(progress);
@@ -1091,6 +1139,35 @@ mod runner_tests {
             "job {id} is {:?}, expected {state:?}",
             JobStore(db).get(id).unwrap()
         );
+    }
+
+    #[test]
+    fn crawl_payloads_choose_the_window_and_always_carry_a_size_limit() {
+        let options = |fields: serde_json::Value| {
+            let mut payload = json!({"group_id": "1", "epoch_id": "1", "group_name": "a.b"});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            serde_json::from_value::<CrawlRequest>(payload)
+                .unwrap()
+                .options()
+        };
+        let shape = |o: &CrawlOptions| (o.initial_window, o.catch_up, o.max_articles);
+        let limit = Some(UNCONFIRMED_CRAWL_LIMIT);
+
+        let plain = options(json!({}));
+        assert_eq!(shape(&plain), (Some(50_000), true, None));
+        assert_eq!(plain.refuse_above, limit);
+        let newest = options(json!({"initial_window": 250_000}));
+        assert_eq!(shape(&newest), (Some(250_000), false, None));
+        let scan = options(json!({"initial_window": 50_000, "max_articles": 500_000}));
+        assert_eq!(shape(&scan), (Some(50_000), true, Some(500_000)));
+        let full = options(json!({"backfill": true, "initial_window": 0}));
+        assert_eq!(shape(&full), (None, false, None));
+        assert_eq!(full.refuse_above, limit);
+        let confirmed = options(json!({"backfill": true, "confirmed_headers": 174_200_000_000u64}));
+        assert_eq!(confirmed.refuse_above, Some(174_210_000_000));
     }
 
     #[tokio::test(flavor = "multi_thread")]

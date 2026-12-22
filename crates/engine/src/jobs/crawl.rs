@@ -21,6 +21,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 pub const DEFAULT_INITIAL_CRAWL_WINDOW: u64 = 50_000;
+/// Largest crawl that starts without the user confirming its size: about a
+/// quarter of an hour and a few gigabytes of catalog.
+pub const UNCONFIRMED_CRAWL_LIMIT: u64 = 10_000_000;
+/// Rough speed and catalog growth, for estimates shown before a crawl starts.
+/// Measured with `bench_crawl`; a slow provider or disk takes longer.
+const HEADERS_PER_SECOND: u64 = 10_000;
+const CATALOG_BYTES_PER_HEADER: u64 = 400;
 const LEASE_TTL_SECS: i64 = 600;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +40,19 @@ pub enum CrawlDirection {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CrawlOptions {
+    /// Read only the newest N articles. Without it, and without `catch_up`, a
+    /// forward crawl covers the whole group.
     pub initial_window: Option<u64>,
+    /// Start just after the newest article on record, leaving older gaps to
+    /// backward and explicit crawls. `initial_window` then applies only to a
+    /// group with nothing on record.
+    pub catch_up: bool,
+    /// Read at most this many articles while catching up, oldest first. The next
+    /// crawl continues from there. A backlog over [`UNCONFIRMED_CRAWL_LIMIT`]
+    /// would never reach new posts that way, so it falls back to `initial_window`.
+    pub max_articles: Option<u64>,
+    /// Refuse to start when the plan holds more articles than this.
+    pub refuse_above: Option<u64>,
     pub direction: CrawlDirection,
     pub range_start: Option<u64>,
     pub range_end: Option<u64>,
@@ -900,14 +919,15 @@ impl CrawlPlan {
         if start > end {
             return Ok(plan);
         }
-        let covered = w.db.covered_ranges(w.epoch, start, end)?;
+        let mut covered = w.db.covered_ranges(w.epoch, start, end)?;
         if !explicit && opt.direction == CrawlDirection::Backward {
             let count = opt.backfill_count.unwrap_or(DEFAULT_INITIAL_CRAWL_WINDOW);
             plan.backward = Some(count);
-            plan.total = count.min(covered.first().map_or(end - start + 1, |r| r.0 - start));
-            // Backfill continues below the oldest range on record.
+            // Backfill works down from the newest range on record, gaps first.
             let recorded = w.db.covered_ranges(w.epoch, 1, end)?;
-            plan.extent.1 = recorded.first().map_or(end, |r| r.0 - 1);
+            plan.extent.1 = recorded.last().map_or(end, |r| r.1);
+            let occupied: u64 = covered.iter().map(|r| r.1 - r.0 + 1).sum();
+            plan.total = count.min((plan.extent.1 + 1).saturating_sub(start + occupied));
             return Ok(plan);
         }
         for (lo, hi) in
@@ -921,12 +941,32 @@ impl CrawlPlan {
                 plan.retries.push_back(range);
             }
         }
-        if !explicit && let Some(window) = opt.initial_window.filter(|&n| n > 0) {
-            let floor = end.saturating_sub(window - 1).max(start);
-            start = covered.first().map_or(floor, |r| floor.min(r.0));
+        if !explicit {
+            let floor = opt
+                .initial_window
+                .filter(|&n| n > 0)
+                .map_or(start, |n| end.saturating_sub(n - 1).max(start));
+            let newest = covered.last().filter(|_| opt.catch_up).map(|r| r.1);
+            start = match newest {
+                Some(newest) if opt.max_articles.is_none() => newest + 1,
+                Some(newest) if end - newest <= UNCONFIRMED_CRAWL_LIMIT => newest + 1,
+                _ => floor,
+            };
+            if let Some(max) = opt.max_articles {
+                let new = max.saturating_sub(plan.total);
+                plan.high = end.min(start.saturating_add(new) - 1);
+            }
         }
+        let end = plan.high;
         plan.low = start;
-        plan.extent.0 = start;
+        plan.extent = (start, end);
+        if start > end {
+            return Ok(plan);
+        }
+        covered.retain(|r| r.0 <= end);
+        if let Some(last) = covered.last_mut() {
+            last.1 = last.1.min(end);
+        }
         let occupied: u64 = covered
             .iter()
             .filter(|r| r.1 >= start)
@@ -1025,6 +1065,61 @@ impl CrawlPlan {
     }
 }
 
+/// Size of a crawl before it starts. The time and disk figures are rough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CrawlEstimate {
+    pub headers: u64,
+    pub seconds: u64,
+    pub catalog_bytes: u64,
+    pub confirmation_required: bool,
+}
+
+impl CrawlEstimate {
+    fn new(headers: u64) -> Self {
+        Self {
+            headers,
+            seconds: headers.div_ceil(HEADERS_PER_SECOND),
+            catalog_bytes: headers.saturating_mul(CATALOG_BYTES_PER_HEADER),
+            confirmation_required: headers > UNCONFIRMED_CRAWL_LIMIT,
+        }
+    }
+
+    fn refusal(&self) -> String {
+        format!(
+            "this crawl covers {} headers, about {} hours of work; confirm it in Newsgroups, or choose a smaller range",
+            self.headers,
+            self.seconds.div_ceil(3600)
+        )
+    }
+}
+
+/// Ask the provider for the group's bounds and plan the crawl without running it.
+pub async fn estimate_header_crawl(
+    catalog: &Arc<SqliteCatalog>,
+    pool: &Pool,
+    group_name: &str,
+    group_id: GroupId,
+    epoch_id: EpochId,
+    options: CrawlOptions,
+) -> Result<CrawlEstimate, ContractError> {
+    let info = {
+        let mut client = pool.acquire().await.map_err(nntp_err)?;
+        client
+            .group(group_name, group_id, epoch_id)
+            .await
+            .map_err(nntp_err)?
+    };
+    let (low, high) = (info.low.article_number, info.high.article_number);
+    if info.count == 0 || high == 0 || low > high {
+        return Ok(CrawlEstimate::new(0));
+    }
+    let db = catalog.clone();
+    let plan = tokio::task::spawn_blocking(move || {
+        CrawlPlan::new(&Writer::new(&db, epoch_id), low, high, 1, options)
+    });
+    Ok(CrawlEstimate::new(plan.await.map_err(worker_error)??.total))
+}
+
 pub enum CrawlCatalog<'a> {
     Shared(Arc<SqliteCatalog>),
     Borrowed(&'a SqliteCatalog),
@@ -1109,6 +1204,11 @@ impl CrawlSession<'_> {
             .call(move |w| CrawlPlan::new(w, low, high, batch, options))
             .await?;
         let total = plan.total;
+        if options.refuse_above.is_some_and(|most| total > most) {
+            return Err(ContractError::InvalidQuery(
+                CrawlEstimate::new(total).refusal(),
+            ));
+        }
         progress(CrawlProgress {
             total,
             ..Default::default()

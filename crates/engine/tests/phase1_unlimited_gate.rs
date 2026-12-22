@@ -191,7 +191,7 @@ fn out_of_order_coverage_backward_steps_and_one_bad_line() {
     );
     assert_eq!(
         cat.plan_backward_ranges(epoch, 1, 90, 15, 10).unwrap(),
-        [(21, 30), (16, 20)]
+        [(61, 70), (46, 50)]
     );
     let isolated = isolate_unresolved_subranges(21, 30, &[24]);
     assert_eq!(
@@ -205,8 +205,8 @@ fn out_of_order_coverage_backward_steps_and_one_bad_line() {
     cat.ingest_crawl_subranges(epoch, &isolated, &[]).unwrap();
     assert_eq!(cat.list_unresolved_ranges(epoch, 10).unwrap(), [(24, 24)]);
     assert_eq!(
-        cat.plan_backward_ranges(epoch, 1, 90, 15, 10).unwrap(),
-        [(11, 20), (6, 10)]
+        cat.plan_backward_ranges(epoch, 1, 90, 35, 10).unwrap(),
+        [(61, 70), (41, 50), (11, 20), (6, 10)]
     );
 }
 
