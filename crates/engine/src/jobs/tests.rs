@@ -447,9 +447,7 @@ async fn crawl_sim_of(
     invalid_ids: &[u64],
     fault: Option<bindiggity_nntp_sim::SimFault>,
 ) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
-    use crate::nntp::{Endpoint, Pool};
-    use bindiggity_contracts::ProviderEndpointId;
-    use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+    use bindiggity_nntp_sim::{SimArticle, SimGroup};
     let name = "alt.binaries.test";
     let group = SimGroup {
         name: name.into(),
@@ -473,8 +471,19 @@ async fn crawl_sim_of(
             })
             .collect(),
     };
+    serve_sim(group, connections, fault).await
+}
+
+async fn serve_sim(
+    group: bindiggity_nntp_sim::SimGroup,
+    connections: usize,
+    fault: Option<bindiggity_nntp_sim::SimFault>,
+) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
+    use crate::nntp::{Endpoint, Pool};
+    use bindiggity_contracts::ProviderEndpointId;
+    use bindiggity_nntp_sim::{SimConfig, SimServer};
     let sim = SimServer::start(SimConfig {
-        groups: [(name.into(), group)].into(),
+        groups: [(group.name.clone(), group)].into(),
         fault,
         ..Default::default()
     })
@@ -914,6 +923,8 @@ async fn crawl_killed_at_any_moment_restarts_without_losing_a_range() {
             leased > 0 && partial > 0,
             "{leased} leased, {partial} partial"
         );
+        // Windows cannot delete a file that this closure's catalog keeps open.
+        drop(snapshot);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1088,6 +1099,72 @@ async fn oversized_crawls_are_refused_before_reading_and_scans_skip_a_huge_backl
         db.covered_ranges(epoch, 1, last).unwrap(),
         [(1, 4), (last - 7, last)]
     );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_replies_and_introductions_are_not_listed_as_photos() {
+    use bindiggity_nntp_sim::{SimArticle, SimGroup};
+    let posts = [
+        // (subject, bytes, listed as a photo)
+        (r#"Re: Trains - "engine.jpg" yEnc (1/1)"#, 2_100, false),
+        ("RE: Trains engine.jpg", 1_400, false),
+        ("AW: Trains engine.jpg (1/3)", 3_000, false),
+        ("Trains engine.jpg (0/1)", 900, false),
+        (r#"Trains "engine.jpg" yEnc (00/12)"#, 5_000, false),
+        // Real files, whatever their subject starts with.
+        (r#"Re: Trains - "request1.jpg" yEnc (1/1)"#, 240_000, true),
+        ("Re: Trains request2.jpg (1/2)", 390_000, true),
+        ("Re: Trains request2.jpg (2/2)", 2_000, true),
+        ("Trains thumbnail.jpg (1/1)", 3_000, true),
+        ("Trains whole.jpg (0/1)", 180_000, true),
+        // A file index of zero is not a part.
+        (r#"Trains (0/4) "index.jpg" yEnc (1/1)"#, 4_000, true),
+        ("Regatta: boats.jpg (1/1)", 4_000, true),
+    ];
+    let articles = posts
+        .iter()
+        .zip(1..)
+        .map(|(&(subject, bytes, _), n)| {
+            let article = SimArticle {
+                article_number: n,
+                message_id: format!("<{n}@example.org>"),
+                subject: subject.into(),
+                from: format!("poster{n}"),
+                date: "Sun, 13 Dec 2026 12:00:00 +0000".into(),
+                declared_bytes: bytes,
+                raw_body_lines: Vec::new(),
+            };
+            (n, article)
+        })
+        .collect();
+    let group = SimGroup {
+        name: "alt.binaries.test".into(),
+        articles,
+    };
+    let (_sim, pool) = serve_sim(group, 2, None).await;
+    let dir = unique_temp_dir("text_posts");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    crawl_options(&db, &pool, Default::default()).await.unwrap();
+    for ((subject, _, photo), n) in posts.iter().zip(1..) {
+        let (kind, name): (String, String) = db
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT f.content_type,f.display_filename FROM files f
+                 JOIN file_segments s USING(file_id) JOIN article_locations l USING(article_id)
+                 WHERE l.article_number=?",
+                [n],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind == "photos", *photo, "{subject}: {kind}");
+        // Still listed under its name, so nothing disappears.
+        assert!(name.ends_with(".jpg"), "{subject}: {name}");
+    }
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
