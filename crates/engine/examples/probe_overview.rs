@@ -1,17 +1,28 @@
 //! What limits header crawling at a real provider: waiting for the first line,
 //! the size of requests, compression or the number of connections. Stores nothing.
 //!
-//! `NNTP_USER=… NNTP_PASS=… cargo run --release -p bindiggity-engine --example probe_overview -- <host> <port> <group> [connections]`
+//! `cargo run --release -p bindiggity-engine --example probe_overview -- <data folder> <provider id> <group> [connections]`
 //!
-//! Reads about 22,000 headers (some 6 MB) per connection, twice with compression. Pipelining can save at
-//! most the "first line" share of a request.
+//! Signs in to a provider saved in BinDiggity, with its saved login and only at
+//! the address it was saved for. The login is never printed or written, and the
+//! catalog is not opened. BinDiggity must be closed, because the data folder
+//! belongs to one program at a time.
+//!
+//! Reads about 22,000 headers (some 6 MB) per connection, and the same again if
+//! the provider offers compression. Pipelining can save at most the "first line"
+//! share of a request.
 
 use bindiggity_contracts::{EpochId, GroupId, ProviderEndpointId, ScopedArticleNumber};
 use bindiggity_engine::nntp::{Endpoint, Pool, default_root_cert_store};
+use bindiggity_engine::storage::{PrivateRootManager, load_credentials};
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Whatever the account allows, a probe does not need more.
+const MAX_CONNECTIONS: usize = 4;
 
 /// Requests per connection and headers per request.
 const SHAPES: [(u64, u64); 3] = [(4, 500), (2, 5_000), (1, 10_000)];
@@ -54,29 +65,53 @@ async fn read(
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [host, port, group, rest @ ..] = args.as_slice() else {
-        return Err("usage: probe_overview <host> <port> <group> [connections]".into());
+    let [folder, provider, group, rest @ ..] = args.as_slice() else {
+        return Err(
+            "usage: probe_overview <data folder> <provider id> <group> [connections]".into(),
+        );
     };
-    let connections: u64 = rest.first().map_or(Ok(1), |n| n.parse())?;
+    let limit = rest
+        .first()
+        .map_or(Ok(1), |n| n.parse())
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .filter(|n| n.get() <= MAX_CONNECTIONS)
+        .ok_or("connections must be 1 to 4")?;
+    let connections = limit.get() as u64;
+    let folder = Path::new(folder);
+    // Opening a folder that is not there would create it.
+    if !folder.join(PrivateRootManager::MARKER).is_file() {
+        return Err("this is not a BinDiggity data folder".into());
+    }
+    let root = PrivateRootManager::open(folder)?;
+    let id = ProviderEndpointId::new(provider.parse()?).ok_or("invalid provider id")?;
+    let mut saved = load_credentials(&root, None)?;
+    if saved.credentials_locked {
+        return Err("the saved logins cannot be unlocked by this user".into());
+    }
+    let login = saved
+        .entries
+        .remove(&id)
+        .ok_or("no login is saved for this provider")?;
     // Fresh articles for every run, so that no cache helps the later ones.
     let mut offset = 0;
     for compress in [false, true] {
-        let credentials = std::env::var("NNTP_USER")
-            .ok()
-            .zip(std::env::var("NNTP_PASS").ok());
-        let pool = Pool::new(
+        let pool = Pool::new_with_tls_mode(
             Endpoint {
                 id: ProviderEndpointId(1),
-                host: host.clone(),
-                port: port.parse()?,
-                server_name: host.clone(),
+                host: login.host.trim().to_owned(),
+                port: login.port,
+                server_name: login.host.trim().to_owned(),
                 roots: default_root_cert_store(
-                    std::env::var_os("NNTP_CA").as_deref().map(AsRef::as_ref),
+                    std::env::var_os("BINDIGGITY_CA_CERT_FILE")
+                        .as_deref()
+                        .map(Path::new),
                 )?,
-                credentials,
+                credentials: Some((login.username.clone(), login.password.clone())),
                 compress,
             },
-            NonZeroUsize::new(connections as usize).ok_or("connections must be positive")?,
+            limit,
+            login.tls_mode == "starttls",
         )?;
         let client = pool.acquire().await?;
         if !compress {
