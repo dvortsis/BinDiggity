@@ -20,13 +20,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-const BACKUPS_DIR: &str = "backups";
+pub(super) const BACKUPS_DIR: &str = "backups";
 const TIER_A_FORMAT_VERSION: u32 = 1;
-const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 14;
+const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 15;
 const BACKUP_PAGES_PER_STEP: i32 = 256;
 const MAX_BACKUP_BUSY_RETRIES: u32 = 2_000;
-const MAX_TIER_A_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_TIER_A_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageDiagnostics {
@@ -62,6 +63,24 @@ pub struct BackupReceiptRow {
     pub byte_size: u64,
     pub schema_version: i64,
     pub created_at_utc: i64,
+    pub origin: BackupOrigin,
+}
+
+/// Who asked for a backup. Automatic ones may be removed when newer ones replace them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupOrigin {
+    Manual,
+    Auto,
+}
+
+impl BackupOrigin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,7 +290,7 @@ pub fn collect_storage_diagnostics(
 // ---------------------------------------------------------------------------------------------
 
 const RECEIPT_COLUMNS: &str =
-    "receipt_id,tier,rel_path,blake3_hex,byte_size,schema_version,created_at_utc";
+    "receipt_id,tier,rel_path,blake3_hex,byte_size,schema_version,created_at_utc,origin";
 
 fn receipt_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackupReceiptRow> {
     Ok(BackupReceiptRow {
@@ -282,30 +301,42 @@ fn receipt_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackupReceiptRow>
         byte_size: to_u64(r.get(4)?),
         schema_version: r.get(5)?,
         created_at_utc: r.get(6)?,
+        origin: match r.get_ref(7)?.as_str()? {
+            "auto" => BackupOrigin::Auto,
+            _ => BackupOrigin::Manual,
+        },
     })
 }
 
+/// Records a published backup. Without its receipt nobody would find the file again, so the
+/// file goes if the receipt cannot be written.
 fn record_receipt(
     catalog: &SqliteCatalog,
+    dir: &Directory,
     tier: &str,
     rel_path: &str,
-    blake3_hex: &str,
-    byte_size: u64,
+    (blake3_hex, byte_size): (String, u64),
+    origin: BackupOrigin,
 ) -> Result<BackupReceiptRow, ContractError> {
-    let size = i64::try_from(byte_size).map_err(persist)?;
-    catalog
-        .lock()?
-        .conn
-        .query_row(
-            &format!(
-                "INSERT INTO backup_receipts(tier,rel_path,blake3_hex,byte_size,schema_version,created_at_utc)
-                 SELECT ?1,?2,?3,?4,COALESCE(MAX(version),0),unixepoch() FROM schema_migrations
-                 RETURNING {RECEIPT_COLUMNS}"
-            ),
-            params![tier, rel_path, blake3_hex, size],
-            receipt_from_row,
-        )
-        .map_err(persist)
+    let insert = || {
+        let size = i64::try_from(byte_size).map_err(persist)?;
+        catalog
+            .lock()?
+            .conn
+            .query_row(
+                &format!(
+                    "INSERT INTO backup_receipts(tier,rel_path,blake3_hex,byte_size,schema_version,created_at_utc,origin)
+                     SELECT ?1,?2,?3,?4,COALESCE(MAX(version),0),unixepoch(),?5 FROM schema_migrations
+                     RETURNING {RECEIPT_COLUMNS}"
+                ),
+                params![tier, rel_path, blake3_hex, size, origin.as_str()],
+                receipt_from_row,
+            )
+            .map_err(persist)
+    };
+    insert().inspect_err(|_| {
+        let _ = dir.remove(rel_path);
+    })
 }
 
 pub fn list_backup_receipts(
@@ -324,7 +355,9 @@ pub fn list_backup_receipts(
 }
 
 /// Opens `<root>/backups` through the handle-anchored, non-following directory chain.
-fn backups_directory(root: &PrivateRootManager) -> Result<Arc<Directory>, ContractError> {
+pub(super) fn backups_directory(
+    root: &PrivateRootManager,
+) -> Result<Arc<Directory>, ContractError> {
     root.directory.child(BACKUPS_DIR, true)
 }
 
@@ -354,34 +387,55 @@ fn hash_sync_publish(
     dir: &Directory,
     tmp_leaf: &str,
     final_leaf: &str,
+    stop: &AtomicBool,
 ) -> Result<(String, u64), ContractError> {
     let mut file = dir
         .leaf(tmp_leaf, OpenMode::Lock)?
         .ok_or_else(|| persist("staged backup vanished"))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut size = 0u64;
-    loop {
-        let n = file.read(&mut buf).map_err(persist)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        size = size.saturating_add(n as u64);
-    }
+    let digest = hash_file(&mut file, stop)?;
     file.sync_all().map_err(persist)?;
     drop(file);
     super::link(dir, tmp_leaf, dir, final_leaf)?;
     dir.sync()?;
     dir.remove(tmp_leaf)?;
-    Ok((hasher.finalize().to_hex().to_string(), size))
+    Ok(digest)
+}
+
+/// Digest and size of the rest of `file`.
+pub(super) fn hash_file(
+    file: &mut std::fs::File,
+    stop: &AtomicBool,
+) -> Result<(String, u64), ContractError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        go_on(stop)?;
+        let n = file.read(&mut buf).map_err(persist)?;
+        if n == 0 {
+            return Ok((hasher.finalize().to_hex().to_string(), size));
+        }
+        hasher.update(&buf[..n]);
+        size = size.saturating_add(n as u64);
+    }
+}
+
+fn go_on(stop: &AtomicBool) -> Result<(), ContractError> {
+    if stop.load(Ordering::Acquire) {
+        return Err(persist("the backup was stopped"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
 // Tier B: consistent SQLite snapshot
 // ---------------------------------------------------------------------------------------------
 
-fn snapshot_into(catalog: &SqliteCatalog, dst_path: &Path) -> Result<(), ContractError> {
+fn snapshot_into(
+    catalog: &SqliteCatalog,
+    dst_path: &Path,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), ContractError> {
     let mut reader = catalog.open_dedicated_read_connection()?;
     let snapshot = reader
         .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
@@ -389,13 +443,14 @@ fn snapshot_into(catalog: &SqliteCatalog, dst_path: &Path) -> Result<(), Contrac
     snapshot
         .query_row("SELECT 1 FROM catalog_meta WHERE id=1", [], |_| Ok(()))
         .map_err(persist)?;
-    copy_pinned_snapshot(&snapshot, dst_path)?;
+    copy_pinned_snapshot(&snapshot, dst_path, stop)?;
     snapshot.commit().map_err(persist)
 }
 
 pub(super) fn copy_pinned_snapshot(
     snapshot: &Connection,
     dst_path: &Path,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(), ContractError> {
     let mut dst = Connection::open_with_flags(
         dst_path,
@@ -408,6 +463,7 @@ pub(super) fn copy_pinned_snapshot(
         let backup = Backup::new(snapshot, &mut dst).map_err(persist)?;
         let mut retries = 0u32;
         loop {
+            go_on(stop)?;
             match backup.step(BACKUP_PAGES_PER_STEP).map_err(persist)? {
                 StepResult::Done => break,
                 StepResult::More => {}
@@ -424,6 +480,9 @@ pub(super) fn copy_pinned_snapshot(
     // Reading first makes the destination re-parse page 1, which was copied verbatim and so carries
     // the live catalog's WAL header flag. Switching to DELETE then rewrites it into a self-contained
     // rollback-journal database that opens without `-wal`/`-shm` sidecars.
+    let stopped = stop.clone();
+    dst.progress_handler(100_000, Some(move || stopped.load(Ordering::Acquire)))
+        .map_err(persist)?;
     let check: String = dst
         .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .map_err(persist)?;
@@ -450,6 +509,36 @@ pub fn create_tier_b_backup(
     root: &PrivateRootManager,
     catalog: &SqliteCatalog,
 ) -> Result<(BackupReceiptRow, String), ContractError> {
+    back_up_catalog(root, catalog, BackupOrigin::Manual, &Arc::default())
+}
+
+/// Bytes that must be free before a full backup starts: a copy of every page, and the reserve
+/// that keeps crawls and downloads going.
+pub fn full_backup_space(catalog: &SqliteCatalog) -> Result<u64, ContractError> {
+    Ok(full_backup_bytes(catalog)? + LOW_DISK_BYTES)
+}
+
+/// How large a full backup is now.
+pub fn full_backup_bytes(catalog: &SqliteCatalog) -> Result<u64, ContractError> {
+    catalog.with_reader(|db| {
+        db.query_row(
+            "SELECT page_count*page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |r| r.get(0),
+        )
+        .map(to_u64)
+        .map_err(persist)
+    })
+}
+
+/// A full copy of the catalog. `stop` ends it early and leaves nothing behind.
+pub fn back_up_catalog(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+    origin: BackupOrigin,
+    stop: &Arc<AtomicBool>,
+) -> Result<(BackupReceiptRow, String), ContractError> {
+    let _copying = catalog.whole_copy()?;
     let dir = backups_directory(root)?;
     let (tmp_leaf, final_leaf) = backup_names("tierb", "catalog-tier-b", "sqlite")?;
     // Create the staging file exclusively (owner-only, never following links) before SQLite opens it.
@@ -458,17 +547,13 @@ pub fn create_tier_b_backup(
             .ok_or_else(|| persist("could not stage Tier B backup"))?,
     );
     let staged = root.path().join(BACKUPS_DIR).join(&tmp_leaf);
-    let published = snapshot_into(catalog, &staged)
-        .and_then(|()| hash_sync_publish(&dir, &tmp_leaf, &final_leaf));
+    let published = snapshot_into(catalog, &staged, stop)
+        .and_then(|()| hash_sync_publish(&dir, &tmp_leaf, &final_leaf, stop));
     remove_sqlite_sidecars(&dir, &tmp_leaf);
-    let (blake3_hex, byte_size) = match published {
-        Ok(done) => done,
-        Err(err) => {
-            let _ = dir.remove(&tmp_leaf);
-            return Err(err);
-        }
-    };
-    let receipt = record_receipt(catalog, "tier_b", &final_leaf, &blake3_hex, byte_size)?;
+    let digest = published.inspect_err(|_| {
+        let _ = dir.remove(&tmp_leaf);
+    })?;
+    let receipt = record_receipt(catalog, &dir, "tier_b", &final_leaf, digest, origin)?;
     Ok((receipt, final_leaf))
 }
 
@@ -859,7 +944,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
         settings: select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','catalog_retention') ORDER BY key",
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention') ORDER BY key",
             &[],
         )?,
         automation_switches: select_json(
@@ -916,6 +1001,15 @@ pub fn create_tier_a_backup(
     root: &PrivateRootManager,
     catalog: &SqliteCatalog,
 ) -> Result<(BackupReceiptRow, String), ContractError> {
+    back_up_settings(root, catalog, BackupOrigin::Manual)
+}
+
+/// A portable copy of what the user made: searches, rules, settings and the like.
+pub fn back_up_settings(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+    origin: BackupOrigin,
+) -> Result<(BackupReceiptRow, String), ContractError> {
     let bundle = {
         let mut handle = catalog.lock()?;
         // One read transaction so every table reflects the same catalog state.
@@ -939,15 +1033,12 @@ pub fn create_tier_a_backup(
         .and_then(|()| file.sync_all())
         .map_err(persist);
     drop(file);
-    let published = written.and_then(|()| hash_sync_publish(&dir, &tmp_leaf, &final_leaf));
-    let (blake3_hex, byte_size) = match published {
-        Ok(done) => done,
-        Err(err) => {
-            let _ = dir.remove(&tmp_leaf);
-            return Err(err);
-        }
-    };
-    let receipt = record_receipt(catalog, "tier_a", &final_leaf, &blake3_hex, byte_size)?;
+    let published = written
+        .and_then(|()| hash_sync_publish(&dir, &tmp_leaf, &final_leaf, &AtomicBool::new(false)));
+    let digest = published.inspect_err(|_| {
+        let _ = dir.remove(&tmp_leaf);
+    })?;
+    let receipt = record_receipt(catalog, &dir, "tier_a", &final_leaf, digest, origin)?;
     Ok((receipt, bundle_json))
 }
 
@@ -1202,6 +1293,7 @@ pub fn restore_tier_a_bundle(
                 | "monotonic_group_id_floor"
                 | "monotonic_epoch_id_floor"
                 | "legacy_file_job_retry_floor"
+                | super::backup_upkeep::STATUS_KEY
                 | crate::catalog::RETENTION_KEY
         ) {
             continue;
@@ -1366,7 +1458,7 @@ mod tests {
         let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_b");
         assert_eq!(receipt.rel_path, rel_path);
-        assert_eq!(receipt.schema_version, 14);
+        assert_eq!(receipt.schema_version, 15);
         assert!(rel_path.starts_with("catalog-tier-b-") && rel_path.ends_with(".sqlite"));
 
         let backups = root.path().join("backups");
@@ -1653,7 +1745,7 @@ mod tests {
 
         let value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
         assert_eq!(value["format_version"], 1);
-        assert_eq!(value["schema_version"], 14);
+        assert_eq!(value["schema_version"], 15);
         let endpoint = &value["provider_endpoints"][0];
         assert_eq!(endpoint["host"], "127.0.0.1");
         let mut keys: Vec<_> = endpoint.as_object().unwrap().keys().cloned().collect();

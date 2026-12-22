@@ -843,13 +843,20 @@ mod tests {
         assert_eq!(pool.load().active_limit, 4);
     }
 
-    /// Passes traffic on to `target`, holding every request for `delay`. With `shared` the
-    /// connections take turns, as if one slow link carried them all.
-    async fn slow_proxy(target: std::net::SocketAddr, delay: Duration, shared: bool) -> u16 {
+    /// What holds up the requests to a provider.
+    #[derive(Clone)]
+    enum Link {
+        /// Every request waits this long, whatever the other connections do.
+        Distant(Duration),
+        /// All connections together get as many requests through as there are permits.
+        Shared(Arc<tokio::sync::Semaphore>),
+    }
+
+    /// Passes traffic on to `target` over `link`.
+    async fn slow_proxy(target: std::net::SocketAddr, link: Link) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let link = Arc::new(tokio::sync::Mutex::new(()));
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let link = link.clone();
@@ -860,13 +867,12 @@ mod tests {
                     let up = async {
                         let mut buf = vec![0; 16 * 1024];
                         while let Ok(n @ 1..) = from_client.read(&mut buf).await {
-                            let turn = if shared {
-                                Some(link.lock().await)
-                            } else {
-                                None
-                            };
-                            tokio::time::sleep(delay).await;
-                            drop(turn);
+                            match &link {
+                                Link::Distant(delay) => tokio::time::sleep(*delay).await,
+                                Link::Shared(permits) => {
+                                    permits.acquire().await.unwrap().forget();
+                                }
+                            }
                             if to_server.write_all(&buf[..n]).await.is_err() {
                                 break;
                             }
@@ -880,16 +886,19 @@ mod tests {
         port
     }
 
-    /// The provider is slow enough that neither the disk nor the processor of a busy test machine
-    /// becomes the limit.
-    ///
     /// Runs a real header crawl under the tuner and returns every limit it chose.
+    ///
+    /// A distant provider is slow enough that neither the disk nor the processor of a busy test
+    /// machine becomes the limit. A shared link is measured without a clock: the same number of
+    /// requests gets through between two samples, however long that takes. It is large enough that
+    /// the few requests still under way at a sample stay below the gain the tuner looks for.
     async fn limits_during_a_crawl(shared: bool, samples: u64) -> Vec<usize> {
         use bindiggity_engine::jobs::crawl::{CrawlOptions, run_header_crawl_with_progress};
         use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
         let f = fixture();
         let name = "alt.binaries.test";
-        let articles = (1..=40_000)
+        // All numbers have the same length, so every reply has the same size.
+        let articles = (100_001..=140_000)
             .map(|n| {
                 let article = SimArticle {
                     article_number: n,
@@ -915,11 +924,17 @@ mod tests {
         .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(sim.cert_der.clone().into()).unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        let link = if shared {
+            Link::Shared(permits.clone())
+        } else {
+            Link::Distant(Duration::from_millis(200))
+        };
         let pool = Pool::new(
             Endpoint {
                 id: f.endpoint,
                 host: "127.0.0.1".into(),
-                port: slow_proxy(sim.addr, Duration::from_millis(200), shared).await,
+                port: slow_proxy(sim.addr, link).await,
                 server_name: "localhost".into(),
                 roots,
                 credentials: None,
@@ -962,10 +977,18 @@ mod tests {
         for sample in 0..=samples {
             f.pass(sample * 30);
             limits.push(f.state().media_coordinator.pools()[0].load().active_limit);
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            if shared {
+                permits.add_permits(30);
+                while permits.available_permits() > 0 && !crawl.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
         }
         assert!(!crawl.is_finished(), "the crawl ended before the tuner did");
         stop.store(true, Ordering::Release);
+        permits.add_permits(10_000);
         let _ = crawl.await;
         limits
     }

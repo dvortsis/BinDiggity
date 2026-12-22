@@ -32,8 +32,9 @@ SQLite stays the only authoritative catalog, and RocksDB holds a derived Message
 | §13.2 (credentials at rest) | Encrypted with DPAPI on Windows only. On Linux and Docker the vault is plaintext inside the owner-only root. An encrypted key file is roadmap item R6. |
 | §17.2 (observability) | Before this audit no log subscriber was installed and every event was dropped. Structured logs now go to stderr (`BINDIGGITY_LOG`). Subjects, filenames, message-IDs and credentials must stay out of log fields (SEC-009). |
 | §9.5 (pagination consistency) | File pages and threads continue from the last row shown, so a running crawl does not disturb them (F-004 resolved). A change of hide or block rules still returns to page 1. Pages of sets use an offset and still restart when the catalog changes. |
-| §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is `bindiggity-app --restore-tier-b`, run while the application is stopped; there is no retention. A daily Tier A backup can be turned on; Tier B is manual. |
+| §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is `bindiggity-app --restore-tier-b`, run while the application is stopped. A daily Tier A and a weekly Tier B backup can be turned on; both are off by default. |
 | §15.8 SRL-023 to SRL-025 (retention) | A limit in days can be set for each newsgroup under Settings, Storage. It is off by default and needs a preview and a confirmation. Expired posts are removed once a day, in steps of at most 20,000 articles, and each step checks the rule and the protections again. There is no limit by size. Posts without a date are never removed by age. An enabled protect rule with search conditions stops all pruning, and the screen says so. Settings backups leave the limits out, because newsgroup IDs belong to one catalog. |
+| §15.9 SRL-031 (backup retention) | The plan proposes 7 daily, 4 weekly and 3 monthly backups. Automatic removal keeps the newest 7 Tier A and 2 Tier B backups, both configurable, because each Tier B copy is as large as the catalog. There are no monthly recovery points and no second destination. Backups made by hand are never removed automatically. |
 | §18 (verification) | CI ran on Windows only, so the Linux sandbox, container filesystem checks and all `cfg(unix)` code were never compiled or tested automatically; Linux `clippy -D warnings` was failing. CI now runs both platforms and builds the binaries the suites need. |
 | §11.9, §15.5 (thumbnail storage, MRC-012 to MRC-015, MRC-028 to MRC-033) | Thumbnails are made by the `image` crate in the sandboxed worker, not libvips: upright, first frame only, JPEG at quality 80 or PNG when transparent, 256 or 512 pixels. They are kept in `cache/thumbs/` without catalog rows, at most 512 MiB, longest unused first out, and 30 days at most without a look. The file names are listed once, on first use after a start, to rebuild the index. A block, a purge and "Purge Cache" delete them at once. |
 
@@ -41,7 +42,9 @@ SQLite stays the only authoritative catalog, and RocksDB holds a derived Message
 
 Resolved (F-008): the resource profile's connection, batch and concurrent-download limits now apply without a restart, and these switches act:
 
-- **Auto backup** writes one Tier A backup a day. Old backups are never deleted automatically.
+- **Auto backup** writes one Tier A backup a day.
+- **Auto backup full** writes one Tier B backup a week, while no job is running and the disk has room. Off by default.
+- **Auto backup cleanup** removes automatic backups beyond the number to keep, after that many newer ones were checked against their digests. On by default. It never removes backups made by hand.
 - **Auto maintenance** checkpoints and optimizes the catalog once a day while no job is running.
 - **Auto delete on block** deletes the downloaded copy when a file becomes blocked by a user action.
 - **Auto extract** lists the contents of a downloaded archive. It never unpacks, because the plan rules out automatic extraction.

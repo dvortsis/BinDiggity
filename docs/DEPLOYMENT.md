@@ -128,10 +128,11 @@ Use **Settings & Activity** to change the persistent switches. Enable `offline_m
 
 ## Backup and restore
 
-In **Storage & Backups**, create the appropriate backup and record the receipt's relative path, full BLAKE3 digest, byte size and schema version. Copy the completed file from the private root to separate protected storage and verify its size and digest there.
+Backups are under **Settings, Storage**. Open **Details** of a backup for its path, BLAKE3 digest and catalog version. Copy the completed file from the private root to separate protected storage and verify its size and digest there.
 
-- **Tier A, portable JSON.** Choose **Create Tier A Backup (JSON)** for user intent such as searches, bookmarks, virtual scopes, policies, settings and non-secret endpoint configuration. On the destination, back up existing state first. Paste the verified bundle into **Tier A bundle JSON**, select **Restore Tier A**, review the replacement warning and select **Confirm Restore Tier A**. Check the restored policies, bookmarks and switches, then re-enter provider credentials as needed.
-- **Tier B, catalog recovery.** Choose **Create Tier B Backup (SQLite)**. The online backup API produces a standalone, checked snapshot while the source catalog is live. Back up downloads and other private-root files separately. To restore, stop the application and run it once with `--restore-tier-b <snapshot> --blake3 <digest from the receipt>` and the same data root. In Docker:
+- **Automatic backups.** **Back up settings every day** and **Back up the full catalog every week** are off until you turn them on. The weekly backup waits until no crawl or download is running, and is skipped with a note when the disk has less free space than the catalog's size plus 2 GB. **Remove old automatic backups** keeps the newest 7 settings backups and the newest 2 full ones; both numbers can be changed. An old one is removed only after that many newer ones were read back and matched their digests. Backups made by hand, and all backups from versions before this setting existed, stay until you delete them.
+- **Settings backup (Tier A, portable JSON).** Select **Back Up Settings Now** for user intent such as searches, bookmarks, virtual scopes, policies, settings and non-secret endpoint configuration. To go back to one, select **Restore** beside it. On another installation, back up existing state first, then use **Restore settings from a file**. Check the restored policies, bookmarks and switches, then re-enter provider credentials as needed.
+- **Full catalog backup (Tier B).** Select **Back Up Full Catalog Now**. The online backup API produces a standalone, checked snapshot while the source catalog is live. Back up downloads and other private-root files separately. To restore, stop the application and run it once with `--restore-tier-b <snapshot> --blake3 <digest from the receipt>` and the same data root. In Docker:
 
   ```sh
   docker compose stop bindiggity
@@ -140,7 +141,7 @@ In **Storage & Backups**, create the appropriate backup and record the receipt's
   ```
 
   The command refuses to run while the application holds the data root. It checks the digest, integrity and schema version, applies any newer migrations to a staged copy, and only then swaps it in. The replaced catalog is kept in `backups/replaced-catalog-…`; delete that folder once you are satisfied. The staged copy needs free space equal to the snapshot. [Backup implementation](../crates/engine/src/storage/lifecycle.rs)
-- **Matched Tier B, hybrid hot + cold pair.** This is an engine API (`create_matched_tier_b_backup` / `restore_matched_tier_b_backup`). The **Create Tier B Backup (SQLite)** button does not yet call it. [Matched backup implementation](../crates/engine/src/storage/hybrid_backup.rs)
+- **Matched Tier B, hybrid hot + cold pair.** This is an engine API (`create_matched_tier_b_backup` / `restore_matched_tier_b_backup`). The **Back Up Full Catalog Now** button does not yet call it. [Matched backup implementation](../crates/engine/src/storage/hybrid_backup.rs)
   - **Backup.** The destination must be a fresh directory disjoint from the hot root, the cold root and each other.
     - The backup waits for the coordinator's writer boundary. It fails if a batch is staged, the store is frozen after an out-of-space error, or jobs are paused.
     - At that boundary it pins one SQLite read transaction and takes an online RocksDB `Checkpoint`. It then releases writers before copying.

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 const PROFILE_KEY: &str = "resource_profile";
 const MAX_EVIDENCE_ROWS: usize = 200;
 
-/// Switch keys seeded by `0004_complete_product.sql`; anything else is rejected.
-pub const KNOWN_SWITCHES: [&str; 9] = [
+/// Switch keys seeded by the migrations; anything else is rejected.
+pub const KNOWN_SWITCHES: [&str; 11] = [
     "offline_mode",
     "pause_all",
     "optional_automation",
@@ -21,6 +21,8 @@ pub const KNOWN_SWITCHES: [&str; 9] = [
     "auto_prefetch",
     "auto_maintenance",
     "auto_backup",
+    "auto_backup_full",
+    "auto_backup_cleanup",
     "auto_delete_on_block",
     "auto_extract",
 ];

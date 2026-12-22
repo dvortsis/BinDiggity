@@ -398,7 +398,11 @@ fn create_with_capture_hook(
     let base = directory(&output.0)?;
     let hot_dir = base.child("hot", true)?;
     drop(file(&hot_dir, HOT_LEAF, OpenMode::New)?);
-    copy_pinned_snapshot(&reader, &output.0.join("hot").join(HOT_LEAF))?;
+    copy_pinned_snapshot(
+        &reader,
+        &output.0.join("hot").join(HOT_LEAF),
+        &Default::default(),
+    )?;
     reader.execute_batch("COMMIT").map_err(persist)?;
     let db = file(&hot_dir, HOT_LEAF, OpenMode::Lock)?;
     db.sync_all().map_err(persist)?;
