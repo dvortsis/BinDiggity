@@ -13,7 +13,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
-const SCHEDULE_KEY: &str = "work_schedule";
+pub(crate) const SCHEDULE_KEY: &str = "work_schedule";
 const CADENCE_KEY: &str = "crawl_cadence";
 const ENVELOPE_KEY: &str = "connection_envelopes";
 /// Automatic scans are found again after a restart by this dedupe key prefix.
@@ -201,8 +201,7 @@ fn read_setting<T: DeserializeOwned + Default>(
     key: &str,
 ) -> Result<T, ContractError> {
     let row: Option<String> = catalog
-        .lock()?
-        .conn
+        .checkout_reader()?
         .query_row(
             "SELECT effective_value_json FROM settings WHERE key=?1",
             [key],
@@ -252,9 +251,8 @@ impl ScheduleStore<'_> {
     }
 
     pub fn followed_groups(&self) -> Result<Vec<FollowedGroup>, ContractError> {
-        let handle = self.0.lock()?;
-        let mut stmt = handle
-            .conn
+        let reader = self.0.checkout_reader()?;
+        let mut stmt = reader
             .prepare(
                 "SELECT g.group_id, g.group_name,
                         (SELECT json_group_array(endpoint_id ORDER BY endpoint_id) FROM (
@@ -290,9 +288,8 @@ impl ScheduleStore<'_> {
 
     /// Unfinished scans, so that recent scans, history and other work can share a provider.
     pub fn open_scans(&self) -> Result<Vec<OpenScan>, ContractError> {
-        let handle = self.0.lock()?;
-        let mut stmt = handle
-            .conn
+        let reader = self.0.checkout_reader()?;
+        let mut stmt = reader
             .prepare(
                 "SELECT j.job_id, CAST(json_extract(j.payload_json,'$.group_id') AS INTEGER),
                         e.endpoint_id,
@@ -323,8 +320,7 @@ impl ScheduleStore<'_> {
     /// Queued work that turns scanned headers into browsable files.
     pub fn waiting_grouping_jobs(&self) -> Result<u64, ContractError> {
         self.0
-            .lock()?
-            .conn
+            .checkout_reader()?
             .query_row(
                 "SELECT COUNT(*) FROM durable_jobs WHERE state='queued' AND kind='grouping_refresh'",
                 [],

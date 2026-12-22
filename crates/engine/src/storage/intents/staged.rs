@@ -294,9 +294,8 @@ impl FilesystemIntentManager<'_> {
 
     /// Every interrupted download, newest first, including those a job is working on.
     pub fn list_partials(&self) -> Result<Vec<PartialSummary>, ContractError> {
-        let handle = self.catalog.lock()?;
-        let mut stmt = handle
-            .conn
+        let reader = self.catalog.checkout_reader()?;
+        let mut stmt = reader
             .prepare(
                 "SELECT o.file_id,o.dest_rel_path,p.file_size,p.updated_at_utc,
                         (SELECT COALESCE(SUM(e.range_end-e.range_start),0)

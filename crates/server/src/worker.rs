@@ -263,6 +263,28 @@ pub struct JobRunner {
     network_resume: Mutex<Instant>,
     /// Jobs whose task has not ended yet, whatever their durable state says.
     active: Mutex<HashMap<JobId, JobKind>>,
+    /// No job is claimed while the catalog cannot be written.
+    held: AtomicBool,
+    /// Newsgroup removals that go on in steps.
+    removals: AtomicU32,
+}
+
+/// Keeps every job in the queue for as long as it lives.
+pub(crate) struct Held<'a>(&'a JobRunner);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::Release);
+        self.0.notify();
+    }
+}
+
+struct Removal<'a>(&'a AtomicU32);
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Removes a job from `active` even when its task panics or is dropped.
@@ -305,6 +327,8 @@ impl JobRunner {
             transient_failures: AtomicU32::new(0),
             network_resume: Mutex::new(Instant::now()),
             active: Mutex::default(),
+            held: AtomicBool::new(false),
+            removals: AtomicU32::new(0),
         })
     }
 
@@ -409,6 +433,8 @@ impl JobRunner {
         mut removed: impl FnMut(&[FileId]),
     ) -> Result<(usize, usize, usize), ContractError> {
         const STEP_ARTICLES: u32 = 20_000;
+        self.removals.fetch_add(1, Ordering::AcqRel);
+        let _removal = Removal(&self.removals);
         if !self.catalog.group_removal_needs_steps(id)? {
             return Ok((0, 0, 0));
         }
@@ -523,6 +549,33 @@ impl JobRunner {
         ])
     }
 
+    pub(crate) fn is_removing_group(&self) -> bool {
+        self.removals.load(Ordering::Acquire) > 0
+    }
+
+    /// Puts running jobs back in the queue, where they stay until the result is dropped, and
+    /// waits until none of them works any more.
+    pub(crate) fn hold(
+        &self,
+        go_on: impl Fn() -> Result<(), ContractError>,
+    ) -> Result<Held<'_>, ContractError> {
+        const GIVE_UP: Duration = Duration::from_secs(120);
+        self.held.store(true, Ordering::Release);
+        let held = Held(self);
+        self.requeue_for_shutdown()?;
+        let started = Instant::now();
+        while !self.active().is_empty() {
+            go_on()?;
+            if started.elapsed() > GIVE_UP {
+                return Err(ContractError::Persistence(
+                    "a running job did not stop in time".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(held)
+    }
+
     fn requeue_running(&self, kinds: &[JobKind]) -> Result<(), ContractError> {
         let _guard = self.transition();
         let store = JobStore(&self.catalog);
@@ -602,6 +655,9 @@ impl JobRunner {
         let catalog = Arc::clone(&self.catalog);
         let transition = self.claim_transition.clone();
         let stopping = Arc::clone(stopping);
+        if self.held.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let has_pools = self.media_coordinator.has_pools();
         let can_download = self.media_coordinator.has_storage_and_pools()
             && !self.media_coordinator.queue_pools().is_empty();

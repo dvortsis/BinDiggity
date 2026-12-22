@@ -1,4 +1,4 @@
-import type { BackupKindStatusDto, BackupsResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, WorkScheduleResponse } from "./contracts";
+import type { BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, WorkScheduleResponse } from "./contracts";
 
 export const workSchedule: WorkScheduleResponse = {
   schedule: {
@@ -30,4 +30,12 @@ const quiet: BackupKindStatusDto = { last_auto_utc: null, problem: null, problem
 export const noBackups: BackupsResponse = {
   receipts: [], policy: { keep_settings: 7, keep_full: 2 }, status: { settings: quiet, full: quiet },
   full_backup_bytes: 38_000_000_000, running: null,
+};
+
+export const nothingToCompact: CompactResponse = {
+  plan: {
+    catalog_bytes: 38_000_000_000, reclaimable_bytes: 200_000_000, after_bytes: 37_800_000_000, needed_bytes: 40_000_000_000,
+    free_bytes: 90_000_000_000, estimated_seconds: 900, refusal: "little_to_gain",
+  },
+  running: null, last: null,
 };

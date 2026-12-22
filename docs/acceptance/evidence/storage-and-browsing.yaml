@@ -78,6 +78,31 @@ entries:
   tests:
   - crates/engine/src/catalog/tests.rs::synthetic_corpus_is_deterministic_and_seed_sensitive
   gap: Measured from 1 to 100 million articles, thread expansion only up to 10 million. 1 billion and mixed media or download load were not run.
+- id: SRL-006
+  status: partial
+  tests:
+  - crates/engine/src/catalog/compact_tests.rs::compacting_returns_space_and_keeps_every_row_and_lookup
+  - crates/engine/src/catalog/compact_tests.rs::tables_with_implicit_row_ids_are_known
+  - crates/engine/src/catalog/compact_tests.rs::a_small_gain_is_refused
+  gap: Free pages are reused, and compacting is only done by hand. INCREMENTAL auto-vacuum was not tested on this schema.
+- id: SRL-026
+  status: partial
+  tests:
+  - crates/engine/src/catalog/compact_tests.rs::a_small_gain_is_refused
+  - crates/engine/src/catalog/compact.rs::compacting_needs_enough_to_gain_and_room_for_the_copy
+  - crates/server/tests/compact_gate.rs::compacting_can_be_cancelled_and_a_small_gain_is_refused
+  gap: Compacting is refused when little would come back or the copy would not fit. Snapshots and reflinks of the file system are not taken into account.
+- id: SRL-027
+  status: partial
+  tests:
+  - crates/engine/src/catalog/compact_tests.rs::reads_go_on_and_writes_are_refused_at_once
+  - crates/engine/src/catalog/compact_tests.rs::the_switch_waits_for_readers_in_use_and_new_ones_wait_for_the_switch
+  - crates/engine/src/catalog/compact_tests.rs::a_run_can_be_cancelled_until_the_files_change_places
+  - crates/engine/src/catalog/compact_tests.rs::a_crash_at_any_step_keeps_the_catalog
+  - crates/engine/src/catalog/compact_tests.rs::a_partial_copy_is_deleted_and_an_unrelated_catalog_is_never_replaced
+  - crates/engine/src/catalog/compact_tests.rs::a_switch_that_fails_is_undone
+  - crates/server/tests/compact_gate.rs::compacting_runs_beside_browsing_and_refuses_changes
+  gap: Covers compacting and backups, which never overlap. Maintenance does not follow measured disk latency or a time window chosen by the user.
 - id: SRL-031
   status: partial
   tests:

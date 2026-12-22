@@ -52,6 +52,10 @@ struct State {
     /// Outcome of a job that failed, for the callers still waiting on it.
     failed: HashMap<Key, String>,
     clock: u64,
+    /// Jobs that hold a connection.
+    connected: usize,
+    /// No job may open a connection, because the catalog file is being replaced.
+    closed: bool,
     #[cfg(test)]
     runs: u64,
 }
@@ -73,6 +77,16 @@ pub(super) struct Aggregates {
     config: CatalogRuntimeConfig,
 }
 
+/// Keeps jobs from opening the catalog for as long as it lives.
+pub(super) struct Closed<'a>(&'a Shared);
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        self.0.lock().closed = false;
+        self.0.changed.notify_all();
+    }
+}
+
 pub(super) struct Aggregate<T> {
     pub value: Arc<T>,
     /// The publication the value was computed from. It can be older than the page's.
@@ -89,6 +103,26 @@ impl Aggregates {
             dir,
             config,
         }
+    }
+
+    /// Cancels the running jobs and returns once none of them has the catalog open. Results
+    /// that are already cached stay valid.
+    pub fn close(&self) -> Closed<'_> {
+        let mut state = self.shared.lock();
+        state.closed = true;
+        let closed = Closed(&self.shared);
+        while state.connected > 0 {
+            for job in state.running.values() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        closed
     }
 
     /// Number of computations started.
@@ -233,13 +267,20 @@ fn run<T: Send + Sync + 'static>(
     cancel: &Arc<AtomicBool>,
     compute: impl FnOnce(&Connection) -> Result<T, ContractError>,
 ) {
+    struct Connected<'a>(&'a Shared);
+    impl Drop for Connected<'_> {
+        fn drop(&mut self) {
+            self.0.lock().connected -= 1;
+            self.0.changed.notify_all();
+        }
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Queue behind the running jobs without holding a connection.
         let mut state = shared.lock();
         while !cancel.load(Ordering::Relaxed) {
             let mine = state.running.get(&key).map_or(0, |r| r.started);
             let ahead = state.running.values().filter(|r| r.started < mine).count();
-            if ahead < MAX_RUNNING {
+            if ahead < MAX_RUNNING && !state.closed {
                 break;
             }
             state = shared
@@ -248,10 +289,13 @@ fn run<T: Send + Sync + 'static>(
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        drop(state);
         if cancel.load(Ordering::Relaxed) {
             return Err(persistence("superseded"));
         }
+        state.connected += 1;
+        drop(state);
+        // Declared before the connection, so it is dropped after it.
+        let _connected = Connected(shared);
         let mut db = open_contained_read_connection(dir, config)?;
         let flag = cancel.clone();
         db.progress_handler(CANCEL_CHECK_OPS, Some(move || flag.load(Ordering::Relaxed)))
