@@ -189,6 +189,17 @@ fn validate_template(template: &str) -> Result<(), ContractError> {
     Ok(())
 }
 
+pub(crate) fn validate(input: &PresetInput) -> Result<(), ContractError> {
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(invalid("a preset name needs 1 to 100 characters"));
+    }
+    if !(-1..=1).contains(&input.priority) {
+        return Err(invalid("the priority must be -1, 0 or 1"));
+    }
+    validate_template(&input.path_template)
+}
+
 struct FileInfo {
     name: String,
     content_type: String,
@@ -356,14 +367,8 @@ impl Presets<'_> {
     }
 
     pub fn save(&self, preset_id: Option<i64>, input: &PresetInput) -> Result<i64, ContractError> {
+        validate(input)?;
         let name = input.name.trim();
-        if name.is_empty() || name.chars().count() > 100 {
-            return Err(invalid("a preset name needs 1 to 100 characters"));
-        }
-        if !(-1..=1).contains(&input.priority) {
-            return Err(invalid("the priority must be -1, 0 or 1"));
-        }
-        validate_template(&input.path_template)?;
         let others = self.list()?;
         if others
             .iter()
@@ -441,6 +446,13 @@ impl Presets<'_> {
                         .collect()
                 })
                 .map_err(persistence)?;
+            let queued_files: HashSet<String> = db
+                .prepare(
+                    "SELECT dedupe_key FROM durable_jobs WHERE kind='file_download'
+                     AND state IN ('queued','running','paused') AND dedupe_key IS NOT NULL",
+                )
+                .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+                .map_err(persistence)?;
             let mut batch = HashSet::new();
             let mut seen = HashSet::new();
             let mut plan = Vec::with_capacity(file_ids.len());
@@ -448,6 +460,15 @@ impl Presets<'_> {
                 let file = file_info(db, file_id)?;
                 let folder = folder_path(&preset.path_template, &file)?;
                 let mut path = format!("{folder}{}", file.name);
+                if queued_files.contains(&format!("dl:{file_id}")) {
+                    plan.push(PlannedDownload {
+                        file_id,
+                        dest_rel_path: path,
+                        state: PlanState::Conflict,
+                        reason: Some("This file is in the download queue already.".into()),
+                    });
+                    continue;
+                }
                 let mut state = PlanState::Ready;
                 let mut reason = taken_by(db, root, &path, &batch, &queued)?;
                 if reason.is_some() && preset.collision == Collision::Rename {

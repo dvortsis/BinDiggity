@@ -29,7 +29,7 @@ fn invalid(message: impl Into<String>) -> ContractError {
     ContractError::InvalidQuery(message.into())
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WatchInput {
     pub name: String,
@@ -166,7 +166,9 @@ fn matching_sql(
     Ok((format!("{ctes} SELECT file_id FROM matching"), args))
 }
 
-fn validated(input: &WatchInput) -> Result<(String, Option<String>, String), ContractError> {
+pub(crate) fn validated(
+    input: &WatchInput,
+) -> Result<(String, Option<String>, String), ContractError> {
     let name = input.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(invalid("a watch name needs 1 to 100 characters"));

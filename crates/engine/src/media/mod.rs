@@ -371,6 +371,35 @@ impl MediaCoordinator {
         }
     }
 
+    /// Reads media facts from a finished download without loading the whole file.
+    pub fn note_local_media_facts(&self, file_id: FileId) -> Result<(), ContractError> {
+        let Some(root) = self.storage_root() else {
+            return Ok(());
+        };
+        let copies: Vec<(String, u64)> = self.catalog.with_reader(|db| {
+            db.prepare(
+                "SELECT managed_rel_path,byte_size FROM local_copies
+                 WHERE file_id=? AND state='finalized'",
+            )
+            .and_then(|mut q| {
+                q.query_map([file_id.get()], |r| {
+                    Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect()
+            })
+            .map_err(|e| ContractError::Persistence(e.to_string()))
+        })?;
+        for (path, size) in copies {
+            if let Some(file) = crate::storage::open_managed_file(&root, &path)?
+                && file.metadata().is_ok_and(|meta| meta.len() == size)
+            {
+                self.note_media_facts(file_id, &mut std::io::BufReader::new(file));
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     pub async fn get_or_create_thumbnail(&self, file_id: FileId, edge: u32) -> Reply {
         if !(16..=512).contains(&edge) {
             return Err(ContractError::InvalidQuery("invalid thumbnail edge".into()));

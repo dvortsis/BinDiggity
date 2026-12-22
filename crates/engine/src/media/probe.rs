@@ -480,9 +480,9 @@ fn chunks(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
 
 fn avi(data: &[u8], size: u64) -> Option<MediaFacts> {
     let list = |data, name: &'static [u8]| {
-        chunks(data).filter_map(move |(id, payload)| {
-            (id == b"LIST" && payload.starts_with(name)).then(|| &payload[4..])
-        })
+        chunks(data)
+            .filter(move |(id, payload)| *id == b"LIST" && payload.starts_with(name))
+            .map(|(_, payload)| &payload[4..])
     };
     let header = list(data.get(12..)?, b"hdrl").next()?;
     let main = chunks(header).find(|(id, _)| id == b"avih")?.1;

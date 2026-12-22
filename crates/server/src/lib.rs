@@ -1,7 +1,10 @@
 //! Axum HTTP + SSE + RFC 9110 Range server & unified same-origin auth (Phase 1 Integrator).
 
+mod accounts_api;
 pub mod api;
 pub mod auth;
+pub mod automation;
+mod library_api;
 pub mod range;
 pub mod sse;
 pub mod static_ui;
@@ -91,6 +94,7 @@ pub async fn serve_application(
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stopping = Arc::new(AtomicBool::new(false));
     let runner = state.jobs_runner.spawn_until(stopping.clone());
+    let automation = automation::spawn(state.clone(), stopping.clone());
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async {
@@ -125,6 +129,15 @@ pub async fn serve_application(
     match tokio::time::timeout(std::time::Duration::from_secs(8), runner).await {
         Ok(joined) => joined?,
         Err(_) => tracing::warn!("job runner did not stop within 8 s; exiting anyway"),
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(5), automation)
+        .await
+        .is_err()
+    {
+        tracing::warn!("background automation did not stop within 5 s; exiting anyway");
+    }
+    if let Err(err) = state.accounts().save() {
+        tracing::warn!(error = %err, "unable to save provider usage at shutdown");
     }
     tracing::info!("shutdown complete");
     Ok(result?)
