@@ -3,8 +3,6 @@ name: Release
 # leaves the files as artifacts of the run. With it, the Docker image becomes available, and the
 # downloads go into a draft release that nobody else sees until it is published on GitHub.
 on:
-  push:
-    branches: [claude/project-thread-ckedd3]
   workflow_dispatch:
     inputs:
       publish:
