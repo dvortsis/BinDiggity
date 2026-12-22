@@ -3,7 +3,7 @@
 //!
 //! `NNTP_USER=… NNTP_PASS=… cargo run --release -p bindiggity-engine --example probe_overview -- <host> <port> <group> [connections]`
 //!
-//! Reads about 60,000 headers (some 16 MB) per connection. Pipelining can save at
+//! Reads about 22,000 headers (some 6 MB) per connection, twice with compression. Pipelining can save at
 //! most the "first line" share of a request.
 
 use bindiggity_contracts::{EpochId, GroupId, ProviderEndpointId, ScopedArticleNumber};
