@@ -3,6 +3,7 @@ import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, Galler
   UserIcon, TagIcon, CalendarIcon, DatabaseIcon, ShieldIcon, ChevronDownIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon } from "./Icons";
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
   type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr, type SortKey } from "../contracts";
+import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFieldsFor, VIDEO_CODECS } from "./mediaFields";
 import { ignoreKey } from "./interaction";
 import { normalizePredicateText } from "./queryValidation";
 
@@ -43,10 +44,15 @@ export function ContentTabs({ value, onChange, counts }: {
   </div>;
 }
 
-const fieldLabels: Partial<Record<AttributeKey, string>> = { post_date_utc: "Posted", size_bytes: "Size", completeness: "Completeness" };
+const fieldLabels: Partial<Record<AttributeKey, string>> = { post_date_utc: "Posted", size_bytes: "Size", completeness: "Completeness", ...MEDIA_LABELS };
 function describe(expr: MemberExpr): string {
   if (expr.node === "leaf") {
     const p = expr.value;
+    if (isMediaAttribute(p.field)) {
+      const words = { eq: "is", contains: "contains", gte_i64: "at least", lte_i64: "at most", is_unknown: "not read yet",
+        is_not_applicable: "does not apply", has_conflict: "in conflict", none_in_collection: "not in" }[p.op];
+      return [MEDIA_LABELS[p.field], words, "value" in p ? formatMediaValue(p.field, p.value) : ""].join(" ").trim();
+    }
     return [fieldLabels[p.field] ?? titleCase(p.field), p.op.replaceAll("_", " ").replace(" i64", ""), "value" in p ? p.value : ""].join(" ").trim();
   }
   if (expr.node === "not") return "Not (" + describe(expr.value) + ")";
@@ -64,6 +70,17 @@ function describeSetGate(gate: SetGateExpr): string {
   }
 }
 
+function MediaChoice<T extends number | string>({ field, values, value, onChange }: {
+  field: AttributeKey; values: readonly T[]; value: number | string; onChange: (value: T | "") => void;
+}) {
+  const custom = value !== "" && !values.some(v => v === value);
+  return <select value={String(value)} onChange={e => onChange(values.find(v => String(v) === e.target.value) ?? "")}>
+    <option value="">Any</option>
+    {custom && <option value={String(value)}>{formatMediaValue(field, value)}</option>}
+    {values.map(v => <option key={v} value={String(v)}>{formatMediaValue(field, v)}</option>)}
+  </select>;
+}
+
 export interface QueryControlsProps {
   grouping: PageGrouping;
   onGrouping: (grouping: PageGrouping) => void;
@@ -78,6 +95,9 @@ export interface QueryControlsProps {
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onSaveSearch: () => void;
+  collapseDuplicates?: boolean;
+  /** Absent when duplicate facts are unavailable. */
+  onCollapseDuplicates?: (collapse: boolean) => void;
 }
 export type PageGrouping = "None" | "Sender" | "Subject pattern" | "Date";
 const GROUPINGS = [
@@ -90,7 +110,8 @@ const PRESENTATIONS = [
 ] as const;
 
 export function QueryControls({ query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
-  thumbnailSize, onThumbnailSize, inspectorOpen, onToggleInspector, onSaveSearch, grouping, onGrouping }: QueryControlsProps) {
+  thumbnailSize, onThumbnailSize, inspectorOpen, onToggleInspector, onSaveSearch, grouping, onGrouping,
+  collapseDuplicates = false, onCollapseDuplicates }: QueryControlsProps) {
   const { ast, phrase, branch } = query;
   const [senderDraft, setSenderDraft] = useState("");
   const senderId = useId();
@@ -108,9 +129,9 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   function setSelectors(parts: MemberExpr[]) {
     update({ member_selector: !parts.length ? null : parts.length === 1 ? parts[0] : { node: "and", value: parts } });
   }
-  function quickFilter(field: AttributeKey, op: "eq" | "gte_i64", value: number | string) {
+  function quickFilter(field: AttributeKey, op: "eq" | "gte_i64" | "lte_i64", value: number | string) {
     const parts = selectors.filter(s => !(s.node === "leaf" && s.value.field === field && s.value.op === op));
-    if (typeof value === "number") parts.push({ node: "leaf", value: { op: "gte_i64", field, value } });
+    if (typeof value === "number") parts.push({ node: "leaf", value: { op: op === "lte_i64" ? op : "gte_i64", field, value } });
     else if (value) parts.push({ node: "leaf", value: { op: "eq", field, value } });
     setSelectors(parts);
   }
@@ -127,8 +148,10 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   }
   const sender = filterValue("sender", "eq");
   const posted = filterValue("post_date_utc", "gte_i64");
-  const directions = directionLabels[sort.field] ?? ["Ascending", "Descending"];
-  const sortText = `${sortLabels[sort.field] ?? sort.field} (${directions[sort.direction === "asc" ? 0 : 1]})`;
+  const directions = directionLabels[sort.field] ?? (isMediaAttribute(sort.field) && !sort.field.endsWith("_codec") ? ["Lowest", "Highest"] : ["Ascending", "Descending"]);
+  const mediaFields = mediaFieldsFor(ast.content_type);
+  const sortName = sortLabels[sort.field] ?? (isMediaAttribute(sort.field) ? MEDIA_LABELS[sort.field] : sort.field);
+  const sortText = `${sortName} (${directions[sort.direction === "asc" ? 0 : 1]})`;
   const minimumSize = filterValue("size_bytes", "gte_i64");
   const sizePresets = [10, 100, 1000];
   const listed = new Set(groups.map(group => group.group_id));
@@ -160,6 +183,9 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
               <span><ImageIcon size={16} /><input type="range" min="160" max="340" value={thumbnailSize} aria-valuetext={thumbnailSize + " pixels"}
                 onChange={e => onThumbnailSize(e.target.valueAsNumber)} /><ImageIcon size={20} /></span></label>
             : <p className="muted">Thumbnail size applies to Grid and Gallery.</p>}
+          {ast.projection === "files" && onCollapseDuplicates && <><label className="check-row"><input type="checkbox" checked={collapseDuplicates}
+            onChange={e => onCollapseDuplicates(e.target.checked)} /> Fold identical files on this page</label>
+            <p className="muted">Folds the same post, or files with the same verified content. Similar names are never folded.</p></>}
         </section></>}
         <button type="button" className="icon-button" aria-label="Details" aria-keyshortcuts="i" aria-expanded={inspectorOpen}
           title="Details inspector (i)" onClick={onToggleInspector}><PanelRightIcon /></button>
@@ -187,6 +213,21 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
           Hide Known Incomplete</label>
         {presentation !== "threaded" && ast.projection === "sets" && <label className="check-row"><input type="checkbox" checked={ast.include_singletons_in_sets}
           onChange={e => update({ include_singletons_in_sets: e.target.checked })} /> Include singletons</label>}
+        {mediaFields.length > 0 && <fieldset className="media-filters"><legend>Read from the file</legend>
+          <label>Minimum resolution <MediaChoice field="pixel_count" values={[500_000, 2_000_000, 8_000_000]}
+            value={filterValue("pixel_count", "gte_i64")} onChange={v => quickFilter("pixel_count", "gte_i64", v)} /></label>
+          {ast.content_type !== "photos" && <>
+            <label>Minimum duration <MediaChoice field="duration_ms" values={[60_000, 600_000, 1_200_000, 3_600_000]}
+              value={filterValue("duration_ms", "gte_i64")} onChange={v => quickFilter("duration_ms", "gte_i64", v)} /></label>
+            <label>Maximum duration <MediaChoice field="duration_ms" values={[60_000, 600_000, 1_200_000, 3_600_000]}
+              value={filterValue("duration_ms", "lte_i64")} onChange={v => quickFilter("duration_ms", "lte_i64", v)} /></label>
+            <label>Video codec <MediaChoice field="video_codec" values={VIDEO_CODECS}
+              value={filterValue("video_codec", "eq")} onChange={v => quickFilter("video_codec", "eq", v)} /></label>
+            <label>Audio codec <MediaChoice field="audio_codec" values={AUDIO_CODECS}
+              value={filterValue("audio_codec", "eq")} onChange={v => quickFilter("audio_codec", "eq", v)} /></label>
+          </>}
+          <p className="muted">Only files that were previewed or downloaded have these values. Other files do not match.</p>
+        </fieldset>}
       </section>
       <label className="pill pill-select"><LayersIcon size={16} /><span className="visually-hidden">Scope</span><select aria-label="Scope" value={savedGroups ? "saved_groups" : ast.scope.scope} onChange={e => {
         const mode = e.target.value;
@@ -221,12 +262,13 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
         <option value="">Any completeness</option><option value="structurally_complete">Structurally complete</option><option value="known_incomplete">Known incomplete</option><option value="unknown">Unknown completeness</option></select><ChevronDownIcon size={16} /></label>
       <div className="toolbar-end">
         <span className="toolbar-label">Sort:</span>
-        <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={`Sort by ${sortLabels[sort.field] ?? sort.field}, ${sort.direction === "asc" ? "ascending" : "descending"}`}>
+        <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={`Sort by ${sortName}, ${sort.direction === "asc" ? "ascending" : "descending"}`}>
           <SortIcon size={16} />{sortText}<ChevronDownIcon size={16} /></button>
         <div popover="auto" id={sortId} className="panel browse-popover" aria-label="Sort options">
           <label>Sort <select value={sort.field} onChange={e => changeSort({ field: e.target.value as AttributeKey })}>
             {Object.entries(sortLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            {!["post_date_utc", "filename", "size_bytes", "sender"].includes(sort.field) && <option value={sort.field}>{sort.field}</option>}
+            {mediaFields.length > 0 && <optgroup label="Read from the file">{mediaFields.map(k => <option key={k} value={k}>{MEDIA_LABELS[k]}</option>)}</optgroup>}
+            {!Object.hasOwn(sortLabels, sort.field) && !mediaFields.some(k => k === sort.field) && <option value={sort.field}>{sortName}</option>}
           </select></label>
           <div className="segmented-control" role="group" aria-label="Sort direction">
             {(["desc", "asc"] as const).map(direction => <button type="button" key={direction} aria-pressed={sort.direction === direction}

@@ -1,8 +1,10 @@
+import { MEDIA_LABELS } from "./mediaFields";
 import { buildDefaultQueryAst, type ContentType, type MemberExpr, type QueryAst } from "../contracts";
 
 const fields = ["sender", "subject", "filename", "extension", "post_date_utc", "size_bytes", "group_name",
-  "completeness", "availability", "set_tag", "content_type"];
-const numeric = ["post_date_utc", "size_bytes"];
+  "completeness", "availability", "set_tag", "content_type", ...Object.keys(MEDIA_LABELS)];
+const numericMedia = Object.keys(MEDIA_LABELS).filter(field => !field.endsWith("_codec"));
+const numeric = ["post_date_utc", "size_bytes", ...numericMedia];
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const keys = (v: Record<string, unknown>, ...names: string[]) => Object.keys(v).length === names.length && names.every(k => Object.hasOwn(v, k));
 
@@ -22,6 +24,8 @@ export function isMemberExpr(expr: unknown, depth = 0): expr is MemberExpr {
   if (!keys(value, "op", "field", "value")) return false;
   if (op === "gte_i64" || op === "lte_i64") return numeric.includes(field) && Number.isSafeInteger(value.value);
   if (op === "none_in_collection") return field === "group_name" && typeof value.value === "string";
+  // Categories match one exact media number as text, such as a frame rate.
+  if (op === "eq" && numericMedia.includes(field)) return typeof value.value === "string" && /^\d+$/.test(value.value);
   return (op === "eq" || op === "contains") && !numeric.includes(field) && typeof value.value === "string";
 }
 
@@ -61,5 +65,5 @@ export function readSavedQuery(json: string): QueryAst {
  * match. Fold those operands the same way before they reach the server.
  */
 export function normalizePredicateText(field: string, value: string): string {
-  return field === "sender" || field === "subject" || field === "extension" ? value.toLowerCase() : value;
+  return ["sender", "subject", "extension", "video_codec", "audio_codec"].includes(field) ? value.toLowerCase() : value;
 }

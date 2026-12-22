@@ -538,3 +538,17 @@
   .bulk-bar { bottom: 8px; }
   .rail-mascot img { width: 112px; }
 }
+
+/* Usage cards, media filters and planned destinations */
+.usage-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
+.usage-card { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border-soft); border-radius: var(--control-radius); }
+.usage-card h3, .usage-card dl { margin: 0; }
+.usage-card progress { inline-size: 100%; }
+.media-filters { display: grid; gap: var(--space-2); min-width: 0; margin: 0; padding: var(--space-2) 0 0; border: 0; border-top: 1px solid var(--border-soft); }
+.media-filters legend { font-weight: 600; padding: 0 var(--space-2) 0 0; }
+.card-evidence { display: flex; flex-wrap: wrap; gap: 4px; }
+.card-evidence:empty { display: none; }
+.preset-plan { max-block-size: 40vh; overflow: auto; }
+.preset-plan td { overflow-wrap: anywhere; }
+.provider-fields label.check-row { display: flex; align-items: center; }
+.preset-plan + .row-inline { margin-block-start: var(--space-3); }

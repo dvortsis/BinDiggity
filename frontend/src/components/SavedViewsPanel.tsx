@@ -1,13 +1,18 @@
 import { useState } from "react";
 import type { ApiClient } from "../api";
-import type { BookmarkDto, ContentType, Presentation, QueryAst, ThreadLevelSpec } from "../contracts";
+import type { BookmarkDto, ContentType, DecimalId, Presentation, QueryAst, ThreadLevelSpec } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { decimalId, readSavedQuery } from "./queryValidation";
 import type { BrowseQuery } from "./BrowseQueryControls";
+import { WatchesPanel } from "./WatchesPanel";
 
-export function SavedViewsPanel({ client, query, presentation, threadLevels, onLoad, onJump }: {
+export function SavedViewsPanel({ client, query, presentation, threadLevels, onLoad, onJump, watchRevision = 0, onWatchesChanged = () => {}, onOpenFile, onStatus = () => {} }: {
+  watchRevision?: number;
+  onWatchesChanged?: () => void;
+  onOpenFile?: (id: DecimalId) => void;
+  onStatus?: (message: string) => void;
   client: ApiClient; query: BrowseQuery; presentation: Presentation;
   threadLevels?: ThreadLevelSpec[];
   onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
@@ -137,5 +142,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
             setStatus(`Deleted virtual scope ${s.name}.`);
             await scopes.refresh();
           })} />}
-      </li>)}</ul></section></div>;
+      </li>)}</ul></section>
+    <WatchesPanel client={client} query={query} revision={watchRevision} onChanged={onWatchesChanged}
+      onOpenFile={id => onOpenFile?.(id)} onStatus={onStatus} /></div>;
 }

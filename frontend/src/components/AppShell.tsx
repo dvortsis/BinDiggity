@@ -44,6 +44,8 @@ export interface AppShellProps {
   jobsError?: string;
   jobs: readonly DurableJobDto[] | null;
   hiddenCount: number | null;
+  /** Unreviewed files found by watches. */
+  reviewCount?: number | null;
   catalogCount: number | null;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
   offlineMode?: boolean;
@@ -193,7 +195,7 @@ export function AppShell(props: AppShellProps) {
   function railButton(s: SectionDefinition) {
     const library = LIBRARY_SECTIONS[s.id];
     const count = library ? props.contentTypeCounts?.[library] :
-      s.id === "queue" ? activeJobs : s.id === "rules" ? props.hiddenCount : null;
+      s.id === "queue" ? activeJobs : s.id === "rules" ? props.hiddenCount : s.id === "saved" ? props.reviewCount ?? null : null;
     const showCount = appearance.showItemCounts && count != null && (!!library || count > 0);
     return <button key={s.id} type="button" aria-label={s.label} aria-description={showCount
         ? count + (library ? " matching files" : s.id === "rules" ? " hidden files" : " active or queued jobs") : undefined}
