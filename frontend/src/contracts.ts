@@ -24,6 +24,7 @@ export interface HeaderCrawlPayload {
 export interface CrawlEstimateDto {
   headers: number;
   seconds: number;
+  speed_measured: boolean;
   catalog_bytes: number;
   first_article: number | null;
   last_article: number | null;

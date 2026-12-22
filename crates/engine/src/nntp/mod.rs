@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 mod wire;
+use crate::jobs::date_search::DateSearch;
 use bindiggity_contracts::{
     EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
 };
@@ -119,7 +120,12 @@ struct PoolInner {
     /// Callers blocked in `acquire` because every connection is leased.
     waiting: AtomicUsize,
     idle: Mutex<Vec<(Instant, Session)>>,
+    /// The last search for a date window in each group, to continue or reuse.
+    date_searches: Mutex<BTreeMap<String, (Instant, DateSearch)>>,
 }
+
+/// Long enough to size a crawl and then start it, short enough to notice renumbering.
+const DATE_SEARCH_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The right to hold one connection of a pool.
 pub(crate) struct Reservation(OwnedSemaphorePermit);
@@ -161,7 +167,19 @@ impl Pool {
             permits: Arc::new(Semaphore::new(max_connections.get())),
             waiting: AtomicUsize::new(0),
             idle: Mutex::default(),
+            date_searches: Mutex::default(),
         })))
+    }
+
+    pub(crate) fn take_date_search(&self, group: &str) -> Option<(Instant, DateSearch)> {
+        let mut searches = self.0.date_searches.lock().expect("date searches lock");
+        searches.retain(|_, (started, _)| started.elapsed() < DATE_SEARCH_TTL);
+        searches.remove(group)
+    }
+
+    pub(crate) fn keep_date_search(&self, group: &str, started: Instant, search: DateSearch) {
+        let mut searches = self.0.date_searches.lock().expect("date searches lock");
+        searches.insert(group.to_owned(), (started, search));
     }
 
     /// Connections nobody has leased right now.

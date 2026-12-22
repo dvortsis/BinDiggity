@@ -9,7 +9,7 @@ use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
 use bindiggity_engine::downloads::download_and_publish_cancellable;
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::{
-    CrawlDirection, CrawlOptions, CrawlProgress, DEFAULT_INITIAL_CRAWL_WINDOW,
+    CrawlDirection, CrawlOptions, CrawlProgress, CrawlSizing, DEFAULT_INITIAL_CRAWL_WINDOW,
     UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl, run_header_crawl_with_progress,
 };
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
@@ -214,6 +214,7 @@ impl CrawlRequest {
             stop_at_catalog_bytes: self.stop_at_catalog_bytes,
             backfill_count: self.backfill_count,
             max_fetch_workers: None,
+            grow_requests: self.chunk_size.is_none(),
         }
     }
 }
@@ -680,15 +681,20 @@ impl JobRunner {
         }
         req.group_id = req.group_id.or(GroupId::new(i64::MAX));
         let (group_id, epoch_id) = req.target()?;
-        let estimate = estimate_header_crawl(
+        let sizing = estimate_header_crawl(
             &self.catalog,
             pool,
             &req.group_name,
             group_id,
             epoch_id,
             req.options(),
+            Duration::from_secs(4),
         )
         .await?;
+        let estimate = match sizing {
+            CrawlSizing::Done(estimate) => estimate,
+            CrawlSizing::Searching(progress) => return Ok(json!({"searching": progress})),
+        };
         let mut reply = json!(estimate);
         reply["catalog_total_bytes"] = json!(self.catalog.catalog_bytes()?);
         reply["volume_free_bytes"] = json!(self.catalog.volume_free_bytes()?);

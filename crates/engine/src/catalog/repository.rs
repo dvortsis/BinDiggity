@@ -445,6 +445,10 @@ fn checkpoint_passive(conn: &Connection) -> Result<CheckpointMetrics, ContractEr
     .map_err(persistence)
 }
 
+fn crawl_speed_key(endpoint: ProviderEndpointId) -> String {
+    format!("crawl_headers_per_second.{}", endpoint.get())
+}
+
 fn validate_bounds(lo: u64, hi: u64) -> Result<(), ContractError> {
     if lo == 0 || lo > hi || hi > i64::MAX as u64 {
         return Err(persistence("invalid crawl range bounds"));
@@ -788,6 +792,41 @@ impl SqliteCatalog {
                 |r| r.get::<_, i64>(0),
             )
             .map(|bytes| bytes.max(0) as u64)
+            .map_err(persistence)
+    }
+
+    /// Headers per second that crawls from this provider reached lately.
+    pub fn crawl_speed(&self, endpoint: ProviderEndpointId) -> Result<Option<u64>, ContractError> {
+        self.with_reader(|db| {
+            db.query_row(
+                "SELECT CAST(effective_value_json AS INTEGER) FROM settings WHERE key=?",
+                [crawl_speed_key(endpoint)],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(persistence)
+        })
+        .map(|speed| speed.and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0))
+    }
+
+    /// Remember the speed of a crawl, averaged with what earlier ones reached.
+    pub fn record_crawl_speed(
+        &self,
+        endpoint: ProviderEndpointId,
+        per_second: u64,
+    ) -> Result<(), ContractError> {
+        let known = self.crawl_speed(endpoint)?;
+        let speed = known
+            .map_or(per_second, |old| old.midpoint(per_second))
+            .max(1);
+        self.lock()?
+            .conn
+            .execute(
+                "INSERT INTO settings(key,effective_value_json,updated_at_utc) VALUES(?1,?2,unixepoch())
+                 ON CONFLICT(key) DO UPDATE SET effective_value_json=?2,updated_at_utc=unixepoch()",
+                params![crawl_speed_key(endpoint), speed.to_string()],
+            )
+            .map(|_| ())
             .map_err(persistence)
     }
 
