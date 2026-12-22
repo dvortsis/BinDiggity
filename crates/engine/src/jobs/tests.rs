@@ -441,11 +441,23 @@ async fn crawl_sim(
     crawl_sim_of(1..=last, connections, invalid_ids, fault).await
 }
 
+const SIM_DATE: fn(u64) -> String = |_| "Sun, 13 Dec 2026 12:00:00 +0000".into();
+
 async fn crawl_sim_of(
     numbers: impl IntoIterator<Item = u64>,
     connections: usize,
     invalid_ids: &[u64],
     fault: Option<bindiggity_nntp_sim::SimFault>,
+) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
+    crawl_sim_dated(numbers, connections, invalid_ids, fault, SIM_DATE).await
+}
+
+async fn crawl_sim_dated(
+    numbers: impl IntoIterator<Item = u64>,
+    connections: usize,
+    invalid_ids: &[u64],
+    fault: Option<bindiggity_nntp_sim::SimFault>,
+    date: fn(u64) -> String,
 ) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
     use bindiggity_nntp_sim::{SimArticle, SimGroup};
     let name = "alt.binaries.test";
@@ -463,7 +475,7 @@ async fn crawl_sim_of(
                     },
                     subject: format!("photo-{n}.jpg"),
                     from: "poster".into(),
-                    date: "Sun, 13 Dec 2026 12:00:00 +0000".into(),
+                    date: date(n),
                     declared_bytes: 100,
                     raw_body_lines: Vec::new(),
                 };
@@ -1165,6 +1177,123 @@ async fn text_replies_and_introductions_are_not_listed_as_photos() {
         // Still listed under its name, so nothing disappears.
         assert!(name.ends_with(".jpg"), "{subject}: {name}");
     }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn date_windows_find_their_articles_despite_wrong_dates_and_holes() {
+    use super::crawl::{CrawlOptions, estimate_header_crawl};
+    use bindiggity_contracts::{EpochId, GroupId};
+    // Ten articles an hour from 1 December 2026, with some nonsense dates and a
+    // large expired stretch.
+    const START: i64 = 1_796_083_200;
+    const HOUR: i64 = 3600;
+    fn date(n: u64) -> String {
+        if n.is_multiple_of(97) {
+            return "Thu, 01 Jan 1998 00:00:00 +0000".into();
+        }
+        if n.is_multiple_of(89) {
+            return "no date".into();
+        }
+        let minutes = n * 6;
+        let (day, hour, minute) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+        format!("{:02} Dec 2026 {hour:02}:{minute:02}:00 +0000", day + 1)
+    }
+    let numbers = (1..=1_500).chain(4_500..=6_000);
+    let (_sim, pool) = crawl_sim_dated(numbers, 2, &[], None, date).await;
+    let dir = unique_temp_dir("dates");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = EpochId(1);
+    let window = |since: Option<i64>, until: Option<i64>| CrawlOptions {
+        since_utc: since.map(|h| START + h * HOUR),
+        until_utc: until.map(|h| START + h * HOUR),
+        ..Default::default()
+    };
+    let size = |options| {
+        let (db, pool) = (&db, &pool);
+        async move {
+            let e =
+                estimate_header_crawl(db, pool, "alt.binaries.test", GroupId(1), epoch, options)
+                    .await
+                    .unwrap();
+            (e.first_article, e.last_article)
+        }
+    };
+    // Hour h starts at article 10h; the window reaches one hour past each end.
+    // Dates that are wrong may only widen it, by up to about a thousand articles.
+    for (since, until) in [(500, 520), (20, 40), (460, 470)] {
+        let (first, last) = size(window(Some(since), Some(until))).await;
+        let (first, last) = (first.unwrap() as i64, last.unwrap() as i64);
+        assert!(
+            (since * 10 - 1_010..=since * 10).contains(&first),
+            "{since}: {first}"
+        );
+        assert!(
+            (until * 10 - 1..=until * 10 + 1_010).contains(&last),
+            "{until}: {last}"
+        );
+    }
+    // A window inside the hole starts at the first article after it.
+    let (first, _) = size(window(Some(300), None)).await;
+    assert!(first.unwrap() > 1_490 && first.unwrap() <= 4_500);
+    assert_eq!(
+        size(window(Some(-900), Some(900))).await,
+        (Some(1), Some(6_000))
+    );
+    assert_eq!(size(window(Some(700), None)).await, (None, None));
+
+    let summary = crawl_options(&db, &pool, window(Some(590), None))
+        .await
+        .unwrap();
+    assert!(
+        (100..=1_110).contains(&summary.inserted),
+        "{}",
+        summary.inserted
+    );
+    assert_eq!(
+        db.covered_ranges(epoch, 5_900, 6_000).unwrap(),
+        [(5_900, 6_000)]
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn crawl_stops_at_the_catalog_size_limit_and_continues_once_it_is_raised() {
+    use super::crawl::CrawlOptions;
+    use crate::catalog::test_support::count;
+    let (_sim, pool) = crawl_sim(3_000, 2, &[], None).await;
+    let dir = unique_temp_dir("size_limit");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let limited = |bytes| CrawlOptions {
+        stop_at_catalog_bytes: Some(bytes),
+        ..Default::default()
+    };
+    let empty = db.catalog_bytes().unwrap();
+    let refused = crawl_options(&db, &pool, limited(empty)).await.unwrap_err();
+    assert!(refused.to_string().contains("catalog size limit"));
+    assert_eq!(count(&db, "SELECT count(*) FROM article_locations"), 0);
+
+    let stopped = crawl_options(&db, &pool, limited(empty + 200_000)).await;
+    assert!(
+        stopped
+            .unwrap_err()
+            .to_string()
+            .contains("catalog size limit")
+    );
+    let kept = count(&db, "SELECT count(*) FROM article_locations");
+    assert!((1..3_000).contains(&kept), "{kept}");
+    assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
+    // Commits may exceed the limit by one batch at most.
+    assert!(db.catalog_bytes().unwrap() >= empty + 200_000);
+
+    crawl_options(&db, &pool, limited(u64::MAX)).await.unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM article_locations"), 3_000);
+    assert_eq!(db.covered_ranges(epoch, 1, 3_000).unwrap(), [(1, 3_000)]);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
