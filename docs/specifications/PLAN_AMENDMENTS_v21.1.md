@@ -68,7 +68,7 @@ Ordered by dependency. "Done" items were completed with the audit.
 
 **R1. Operability and safety fixes (done).** Download crash recovery at startup, logging, NNTP session reuse, per-segment size cap, retry backoff, graceful shutdown re-queue, login throttling, session expiry, case-insensitive sender/subject/extension predicates, Linux CI, `--hash-password`, `--version`.
 
-**R2. Owner decisions.** DEC-001 licence. DEC-002 defaults (now including session and throttle values). Build, defer or descope each row in §5. These gate everything below.
+**R2. Owner decisions.** DEC-001 licence: decided, GPL-3.0-or-later. DEC-002 defaults (now including session and throttle values). Build, defer or descope each row in §5. These gate everything below.
 
 **R3. Correctness before scale.**
 1. Subject parser: stop treating a `[n/m]` file index as a yEnc part marker (F-006). Needs independently written fixtures.
@@ -80,10 +80,10 @@ Ordered by dependency. "Done" items were completed with the audit.
 
 **R5. Concurrency.** Done: HTTP handlers run off the async runtime and pure reads use the reader pool. Run crawl and download jobs concurrently under the resource profile, which also makes §4's limits real. Add a persisted `not_before` time for job retries.
 
-**R6. Release readiness.** Advisory scanning in CI (`cargo deny check advisories`), digest-pinned base images, SBOM and notices, image publishing under an owned namespace (the Unraid template currently points at `ghcr.io/bindiggity/bindiggity`, which this project does not demonstrably own), encrypted credential vault on Linux, upgrade and rollback procedure with a pre-migration backup, Argon2 parameter floor, removal of self-test operations from the production worker.
+**R6. Release readiness.** Advisory scanning in CI (`cargo deny check advisories`), digest-pinned base images, SBOM and notices, image publishing as `ghcr.io/dvortsis/bindiggity` (named in the Unraid template and Compose files; nothing is published yet), encrypted credential vault on Linux, upgrade and rollback procedure with a pre-migration backup, Argon2 parameter floor, removal of self-test operations from the production worker.
 
 **R7. Evidence.** Back-fill `evidence_path` for each requirement as it is verified and make `validate_traceability.py` fail when a requirement marked verified has none. Real browser accessibility run (Playwright + axe-core). The externally blocked items in `blockers.json` (real provider, endurance hardware, signing keys, human usability cohort) stay as they are.
 
 ## 7. Release gate
 
-Not ready for release. Blocking: R2 decisions, R3 item 1, R6 licence and image namespace, and R7 evidence for whatever scope the release claims.
+Not ready for release. Blocking: R2 decisions, R3 item 1, R6 image publishing, and R7 evidence for whatever scope the release claims.

@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>BinDiggity</Name>
-  <Repository>ghcr.io/bindiggity/bindiggity:latest</Repository>
+  <Repository>ghcr.io/dvortsis/bindiggity:0.1.0</Repository>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
   <ExtraParams>--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --tmpfs=/tmp --publish=127.0.0.1:8080:8080</ExtraParams>
