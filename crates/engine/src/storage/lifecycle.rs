@@ -161,6 +161,14 @@ pub(crate) fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
     ))
 }
 
+/// Free space below which automatic work stops, so requested downloads and the catalog keep room.
+const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Whether automatic work should stop writing to the volume holding `path`.
+pub fn disk_is_low(path: &Path) -> bool {
+    volume_space(path).is_ok_and(|(_, free)| free < LOW_DISK_BYTES)
+}
+
 pub fn collect_storage_diagnostics(
     root: &PrivateRootManager,
     catalog: &SqliteCatalog,

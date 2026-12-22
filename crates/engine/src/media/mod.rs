@@ -7,9 +7,15 @@ use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+mod prefetch;
+pub use prefetch::{PrefetchHold, PrefetchScope, PrefetchStatus};
 
 pub trait ThumbnailDecoder: Send + Sync {
     fn decode_thumbnail(
@@ -120,6 +126,8 @@ fn copy_error(err: &ContractError) -> ContractError {
     }
 }
 
+const CANCELLED: &str = "media retrieval cancelled";
+
 async fn cached<K: Copy + Eq + Hash>(
     cache: &Mutex<Cache<K>>,
     key: K,
@@ -156,7 +164,7 @@ async fn cached<K: Copy + Eq + Hash>(
         receiver
             .changed()
             .await
-            .map_err(|_| ContractError::Persistence("media retrieval cancelled".into()))?;
+            .map_err(|_| ContractError::Persistence(CANCELLED.into()))?;
     }
     receiver
         .borrow()
@@ -180,6 +188,28 @@ pub struct MediaCoordinator {
     sources: Mutex<Sources>,
     payloads: Mutex<Cache<FileId>>,
     thumbnails: Mutex<Cache<(FileId, u32)>>,
+    prefetch: prefetch::Prefetcher,
+    foreground: Foreground,
+}
+
+/// Retrieval that a person is waiting for.
+#[derive(Default)]
+struct Foreground {
+    active: AtomicUsize,
+    /// Recent waits, in milliseconds per MiB, since the last [`MediaCoordinator::take_latency`].
+    waits: Mutex<VecDeque<u64>>,
+}
+
+const MAX_WAIT_SAMPLES: usize = 256;
+const MIN_WAIT_SAMPLES: usize = 3;
+const MIB: u64 = 1024 * 1024;
+
+struct ForegroundGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ForegroundGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl MediaCoordinator {
@@ -194,6 +224,8 @@ impl MediaCoordinator {
             sources: Mutex::default(),
             payloads: Mutex::new(Cache::new(payload_budget_bytes)),
             thumbnails: Mutex::new(Cache::new(thumbnail_budget_bytes)),
+            prefetch: Default::default(),
+            foreground: Default::default(),
         })
     }
 
@@ -249,6 +281,7 @@ impl MediaCoordinator {
 
     pub fn purge_files(&self, file_ids: &[FileId]) {
         let ids: std::collections::HashSet<_> = file_ids.iter().copied().collect();
+        self.prefetch.forget(|id| ids.contains(&id));
         self.payloads.lock().unwrap().purge(|id| ids.contains(&id));
         self.thumbnails
             .lock()
@@ -268,6 +301,71 @@ impl MediaCoordinator {
         pools
     }
 
+    /// Pools for queued downloads and scans: every provider that is not paused.
+    pub fn queue_pools(&self) -> Vec<Arc<Pool>> {
+        self.without_paused(self.pools())
+    }
+
+    /// Pools for work nobody asked for: [`Self::optional_pools`] without paused providers.
+    pub fn background_pools(&self) -> Vec<Arc<Pool>> {
+        self.without_paused(self.optional_pools())
+    }
+
+    fn without_paused(&self, mut pools: Vec<Arc<Pool>>) -> Vec<Arc<Pool>> {
+        match crate::jobs::schedule::ScheduleStore(&self.catalog).load() {
+            Ok(schedule) => {
+                let now = jiff::Timestamp::now().as_second();
+                pools.retain(|pool| !schedule.provider_paused(pool.endpoint_id(), now));
+                pools
+            }
+            // A pause that cannot be read must not be ignored.
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Retrievals that a person is waiting for now.
+    pub fn foreground_active(&self) -> usize {
+        self.foreground.active.load(Ordering::Acquire)
+    }
+
+    /// The 95th percentile wait for media since the last call, in milliseconds per MiB. `None`
+    /// when too little was opened to tell.
+    pub fn take_latency(&self) -> Option<u64> {
+        let mut waits = self.foreground.waits.lock().unwrap();
+        if waits.len() < MIN_WAIT_SAMPLES {
+            return None;
+        }
+        let mut sorted: Vec<_> = waits.drain(..).collect();
+        sorted.sort_unstable();
+        Some(sorted[(sorted.len() * 95).div_ceil(100) - 1])
+    }
+
+    fn is_cached(&self, file_id: FileId) -> bool {
+        self.payloads
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|(id, _)| *id == file_id)
+    }
+
+    /// Whether another caller is waiting for the retrieval of this file.
+    fn is_awaited(&self, file_id: FileId) -> bool {
+        let payloads = self.payloads.lock().unwrap();
+        // The caller doing the work holds one receiver itself.
+        payloads
+            .flights
+            .get(&file_id)
+            .is_some_and(|flight| flight.receiver_count() > 1)
+    }
+
+    /// Cache space that can be filled without evicting `file_id`, which becomes the newest entry.
+    fn payload_room_beside(&self, file_id: FileId) -> u64 {
+        let mut payloads = self.payloads.lock().unwrap();
+        let held = payloads.hit(file_id).map_or(0, |bytes| bytes.len() as u64);
+        payloads.budget - held
+    }
+
     fn check_access(&self, file_id: FileId) -> Result<(), ContractError> {
         if !crate::policies::PolicyEngine(&self.catalog)
             .evaluate_file_permissions(file_id)?
@@ -281,12 +379,26 @@ impl MediaCoordinator {
     }
 
     pub async fn get_or_retrieve(&self, file_id: FileId) -> Reply {
+        self.foreground.active.fetch_add(1, Ordering::AcqRel);
+        let _waiting = ForegroundGuard(&self.foreground.active);
+        self.prefetch.note_use(file_id);
+        let speculative = self.prefetch.is_loading(file_id);
+        let reply = self.retrieve(file_id, self.pools(), None).await;
+        match &reply {
+            // The retrieval it joined was dropped, or was a prefetch, which may use fewer
+            // providers than this one is entitled to.
+            Err(ContractError::Persistence(m)) if speculative || m == CANCELLED => {
+                self.retrieve(file_id, self.pools(), None).await
+            }
+            _ => reply,
+        }
+    }
+
+    /// `limit` marks a speculative retrieval and bounds its size.
+    async fn retrieve(&self, file_id: FileId, pools: Vec<Arc<Pool>>, limit: Option<u64>) -> Reply {
         self.check_access(file_id)?;
         let result = cached(&self.payloads, file_id, async {
-            let (root, pools) = {
-                let sources = self.sources.lock().unwrap();
-                (sources.root.clone(), sources.pools.clone())
-            };
+            let root = self.storage_root();
             let local = if let Some(root) = root {
                 let catalog = self.catalog.clone();
                 tokio::task::spawn_blocking(move || read_local(&catalog, &root, file_id))
@@ -309,11 +421,27 @@ impl MediaCoordinator {
                         ));
                     }
                     let refs: Vec<_> = pools.iter().map(Arc::as_ref).collect();
-                    retrieve_verified_file(&self.catalog, &refs, file_id)
+                    let started = Instant::now();
+                    let bytes = retrieve_verified_file(&self.catalog, &refs, file_id)
                         .await?
-                        .bytes
+                        .bytes;
+                    if limit.is_none() {
+                        let wait = started.elapsed().as_millis() as u64 * MIB
+                            / (bytes.len() as u64).max(MIB);
+                        let mut waits = self.foreground.waits.lock().unwrap();
+                        if waits.len() == MAX_WAIT_SAMPLES {
+                            waits.pop_front();
+                        }
+                        waits.push_back(wait);
+                    }
+                    bytes
                 }
             };
+            if limit.is_some_and(|limit| bytes.len() as u64 > limit) {
+                return Err(ContractError::Persistence(
+                    "larger than the space reserved for it".into(),
+                ));
+            }
             self.check_access(file_id)?;
             Ok(Arc::new(bytes))
         })
@@ -353,6 +481,7 @@ impl MediaCoordinator {
     }
 
     pub fn purge_file(&self, file_id: FileId) {
+        self.prefetch.forget(|id| id == file_id);
         self.payloads.lock().unwrap().purge(|id| id == file_id);
         self.thumbnails
             .lock()
@@ -361,6 +490,7 @@ impl MediaCoordinator {
     }
 
     pub fn purge_all(&self) {
+        self.prefetch.forget(|_| true);
         self.payloads.lock().unwrap().purge(|_| true);
         self.thumbnails.lock().unwrap().purge(|_| true);
     }

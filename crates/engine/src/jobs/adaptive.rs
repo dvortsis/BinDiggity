@@ -88,8 +88,19 @@ impl ConnectionEnvelope {
         }
     }
 
+    /// Continues from the last value that worked, for a restart under the same user limit.
+    pub fn resume(hard_cap: u32, limit: u32) -> Self {
+        let mut envelope = Self::new(hard_cap);
+        envelope.limit = limit.clamp(1, envelope.hard_cap);
+        envelope
+    }
+
     pub fn limit(&self) -> u32 {
         self.limit
+    }
+
+    pub fn hard_cap(&self) -> u32 {
+        self.hard_cap
     }
 
     /// Applies a new cap at once. A changed cap is a changed environment, so tuning restarts.
@@ -211,7 +222,9 @@ pub const CADENCE_MAX_SECS: i64 = 60 * 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanOutcome {
     /// The provider answered fully. `new_articles` may be zero.
-    Completed { new_articles: u64 },
+    Completed {
+        new_articles: u64,
+    },
     Failed,
     /// Paused, cancelled or cut short. This says nothing about how active the group is.
     Interrupted,
@@ -283,7 +296,7 @@ impl ScanCadence {
                 self.error_streak = self.error_streak.saturating_add(1);
                 doubled.min(CADENCE_MAX_SECS)
             }
-            ScanOutcome::Interrupted => CADENCE_MIN_SECS,
+            ScanOutcome::Interrupted => self.interval_secs,
         };
         self.next_due_utc = now_utc.saturating_add(wait);
     }
@@ -402,7 +415,10 @@ mod tests {
         let mut envelope = ConnectionEnvelope::new(5);
         run(&mut envelope, 1..60, |n| u64::from(n) * 1000);
         let change = envelope.set_hard_cap(3).unwrap();
-        assert_eq!((envelope.limit(), change.reason), (3, EnvelopeReason::HardCap));
+        assert_eq!(
+            (envelope.limit(), change.reason),
+            (3, EnvelopeReason::HardCap)
+        );
         assert!(envelope.set_hard_cap(3).is_none());
     }
 
@@ -435,7 +451,7 @@ mod tests {
             .collect();
         assert_eq!(waits, [300, 600, 1200, 2400, 3600, 3600]);
         cadence.record(0, ScanOutcome::Interrupted);
-        assert_eq!(cadence.next_due_utc, CADENCE_MIN_SECS);
+        assert_eq!(cadence.next_due_utc, CADENCE_START_SECS);
         assert_eq!(cadence.interval_secs, CADENCE_START_SECS);
         assert_eq!((cadence.empty_streak, cadence.active_streak), (0, 0));
     }

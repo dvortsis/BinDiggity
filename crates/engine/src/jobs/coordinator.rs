@@ -2,9 +2,10 @@
 //! `automation_switches` and `decision_evidence` (`migrations/0004_complete_product.sql`),
 //! plus a pure in-memory per-endpoint circuit breaker.
 
+use super::adaptive::{EnvelopeChange, EnvelopeReason};
 use super::persistence;
 use crate::catalog::SqliteCatalog;
-use bindiggity_contracts::ContractError;
+use bindiggity_contracts::{ContractError, ProviderEndpointId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -347,6 +348,42 @@ impl Coordinator<'_> {
         let rows = read_switches(&tx)?;
         tx.commit().map_err(persistence)?;
         Ok(rows)
+    }
+
+    /// Records an automatic change of the connection count, and forgets those older than a week.
+    pub fn record_connection_change(
+        &self,
+        endpoint: ProviderEndpointId,
+        change: EnvelopeChange,
+    ) -> Result<(), ContractError> {
+        let reason = match change.reason {
+            EnvelopeReason::HardCap => "your connection limit changed",
+            EnvelopeReason::ConnectionRefused => "the provider refused another connection",
+            EnvelopeReason::Pressure => "errors, slow previews or a backlog",
+            EnvelopeReason::NoGain => "the extra connection did not make it faster",
+            EnvelopeReason::ThroughputTrial => "work is waiting and the connections are healthy",
+        };
+        let mut handle = self.0.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        tx.execute(
+            "DELETE FROM decision_evidence
+             WHERE trigger='tune_connections' AND recorded_at_utc < unixepoch() - 604800",
+            [],
+        )
+        .map_err(persistence)?;
+        record_evidence(
+            &tx,
+            "tune_connections",
+            Some(&endpoint.to_string()),
+            Some(&change.previous.to_string()),
+            Some(&change.limit.to_string()),
+            reason,
+        )
+        .map_err(persistence)?;
+        tx.commit().map_err(persistence)
     }
 
     /// Newest first, capped at 200 rows.

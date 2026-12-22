@@ -665,3 +665,53 @@ export interface PlaybackPlanDto {
 export interface PlaybackSeekDto { requested_ms: number; actual_ms: number }
 export interface PlaybackPolicyDto { remux: boolean; transcode: boolean }
 export interface PlaybackSettingsDto { policy: PlaybackPolicyDto; engine_available: boolean; engine_detail: string }
+
+export interface QuietHoursDto {
+  enabled: boolean;
+  start_minute: number;
+  end_minute: number;
+  timezone: string;
+  hold_queue: boolean;
+}
+
+export interface PauseDto {
+  until_utc: number | null;
+}
+
+export type PauseScope =
+  | { scope: "all" }
+  | { scope: "optional" }
+  | { scope: "group"; id: DecimalId }
+  | { scope: "provider"; id: DecimalId };
+
+export interface ScanCadenceDto {
+  interval_secs: number;
+  next_due_utc: number;
+  error_streak: number;
+  last_completed_utc: number | null;
+  last_new_articles: number | null;
+}
+
+export type ScanHold =
+  | "pause_all" | "offline" | "switched_off" | "optional_paused"
+  | "quiet_hours" | "no_provider" | "low_disk" | "backlog";
+
+export type PrefetchHold =
+  | "switched_off" | "profile" | "paused" | "quiet_hours" | "offline"
+  | "no_provider" | "requested_work" | "low_disk" | "provider_errors" | "rarely_used";
+
+export interface WorkScheduleResponse {
+  schedule: {
+    quiet_hours: QuietHoursDto;
+    pause_all_until_utc: number | null;
+    optional: PauseDto | null;
+    providers: Record<DecimalId, PauseDto>;
+    groups: Record<DecimalId, PauseDto>;
+    fixed_connections: boolean;
+  };
+  scan_hold: ScanHold | null;
+  groups: Array<{ group_id: DecimalId; group_name: string; cadence: ScanCadenceDto | null }>;
+  connections: Array<{ endpoint_id: DecimalId; load: { active: number; waiting: number; active_limit: number; hard_cap: number } }>;
+  prefetch: { hold: PrefetchHold | null; ready_files: number; ready_bytes: number; used: number; unused: number };
+  now_utc: number;
+}

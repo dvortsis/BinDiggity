@@ -62,6 +62,10 @@ pub struct AppState {
     pub jobs_runner: Arc<JobRunner>,
     policy_sync: std::sync::Mutex<PolicySyncState>,
     providers: RwLock<ProviderRuntimeState>,
+    /// Held while the stored pause schedule is read, changed and written back.
+    pub(crate) schedule_changes: std::sync::Mutex<()>,
+    /// What stopped automatic scans at the scheduler's last pass.
+    pub(crate) scan_hold: std::sync::Mutex<Option<crate::scheduler::ScanHold>>,
 }
 
 impl AppState {
@@ -92,6 +96,8 @@ impl AppState {
             media_coordinator,
             policy_sync: Default::default(),
             providers: Default::default(),
+            schedule_changes: Default::default(),
+            scan_hold: Default::default(),
         }))
     }
 
@@ -320,6 +326,8 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/automation/switches/{key}", post(update_switch))
         .route("/api/v1/providers/stats", get(provider_stats))
         .route("/api/v1/decision-evidence", get(decision_evidence))
+        .route("/api/v1/prefetch", post(prefetch))
+        .merge(crate::schedule_api::router())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             authenticate_request,
@@ -494,6 +502,7 @@ async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         Err(err) => return auth_error_response(err),
     };
     state.auth.logout(&session.token);
+    state.media_coordinator.clear_prefetch();
     let mut resp = (StatusCode::OK, Json(json!({ "status": "logged_out" }))).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
@@ -1121,7 +1130,7 @@ fn enqueue_downloads(state: &AppState, payloads: Vec<DownloadRequest>) -> Respon
     json_with_status(StatusCode::CREATED, json!({"jobs":jobs}))
 }
 
-fn json_ok(value: Value) -> Response {
+pub(crate) fn json_ok(value: Value) -> Response {
     (
         StatusCode::OK,
         [
@@ -1601,7 +1610,7 @@ async fn job_transition(
     };
     let store = JobStore(&state.catalog);
     let updated = match action {
-        "pause" => store.pause(job_id),
+        "pause" => state.jobs_runner.pause_job(job_id),
         "resume" => store.resume(job_id),
         "cancel" => state.jobs_runner.cancel_job(job_id),
         _ => Ok(false),
@@ -2115,7 +2124,7 @@ async fn authenticate_request(
     next.run(request).await
 }
 
-enum ApiError {
+pub(crate) enum ApiError {
     Contract(ContractError),
     Unavailable(&'static str),
     Missing(&'static str),
@@ -2139,7 +2148,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult = Result<Response, ApiError>;
+pub(crate) type ApiResult = Result<Response, ApiError>;
 
 fn invalid(message: impl Into<String>) -> ContractError {
     ContractError::InvalidQuery(message.into())
@@ -2800,6 +2809,16 @@ async fn update_profile(
     profile_dto(name, limits)
 }
 
+/// The open file and its neighbours in the viewer's order (`MRC-003`).
+async fn prefetch(
+    State(s): State<Arc<AppState>>,
+    Json(scope): Json<bindiggity_engine::media::PrefetchScope>,
+) -> ApiResult {
+    Ok(json_ok(
+        json!({"accepted":s.media_coordinator.set_prefetch_scope(scope)?}),
+    ))
+}
+
 async fn switches(State(s): State<Arc<AppState>>) -> ApiResult {
     Ok(json_ok(
         json!({"switches":Coordinator(&s.catalog).get_switches()?}),
@@ -2812,6 +2831,7 @@ async fn update_switch(
     Json(req): Json<SwitchRequest>,
 ) -> ApiResult {
     let coordinator = Coordinator(&s.catalog);
+    let _changing = s.schedule_changes.lock().expect("schedule lock");
     let _claims = s.jobs_runner.lock_claims();
     let previous = coordinator.is_switch_enabled(&key)?;
     let switches = coordinator.set_switch(&key, req.enabled, req.reason.as_deref())?;
@@ -2819,6 +2839,14 @@ async fn update_switch(
         .into_iter()
         .find(|r| r.switch_key == key)
         .ok_or(ApiError::Missing("unknown switch"))?;
+    if key == "pause_all" {
+        // Set by hand, so an earlier timed pause no longer decides when it ends.
+        let store = bindiggity_engine::jobs::schedule::ScheduleStore(&s.catalog);
+        let mut schedule = store.load()?;
+        if schedule.pause_all_until_utc.take().is_some() {
+            store.save(&schedule)?;
+        }
+    }
     if key == "offline_mode" && switch.enabled {
         s.jobs_runner.requeue_network_jobs()?;
     }

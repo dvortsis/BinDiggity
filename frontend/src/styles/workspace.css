@@ -576,3 +576,7 @@
 @media (width < 768px) {
   .media-viewer.viewer-docked { inset-inline: var(--space-2); width: auto; max-height: 50dvh; }
 }
+
+.schedule-list > li { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.schedule-list > li > span:first-child { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.schedule-list small { color: var(--muted); }

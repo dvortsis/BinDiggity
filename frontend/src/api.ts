@@ -1,4 +1,7 @@
 import type {
+  PauseScope,
+  QuietHoursDto,
+  WorkScheduleResponse,
   ActionKind,
   AuthStatusDto,
   ProviderUpsertPayload,
@@ -623,6 +626,23 @@ export class ApiClient {
       profile_name: update.profile_name,
       custom_limits: update.custom_limits ?? null,
     });
+  }
+
+  getWorkSchedule(): Promise<WorkScheduleResponse> {
+    return this.request("GET", "/api/v1/automation/schedule");
+  }
+
+  updateWorkSchedule(settings: { quiet_hours: QuietHoursDto; fixed_connections: boolean }): Promise<WorkScheduleResponse> {
+    return this.request("PUT", "/api/v1/automation/schedule", settings);
+  }
+
+  /** Pauses until resumed by hand when `minutes` is null. */
+  pauseWork(scope: PauseScope, minutes: number | null): Promise<WorkScheduleResponse> {
+    return this.request("POST", "/api/v1/automation/pause", { ...scope, minutes });
+  }
+
+  resumeWork(scope: PauseScope): Promise<WorkScheduleResponse> {
+    return this.request("POST", "/api/v1/automation/resume", scope);
   }
 
   listAutomationSwitches(): Promise<{ switches: AutomationSwitchDto[] }> {

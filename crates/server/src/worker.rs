@@ -10,6 +10,7 @@ use bindiggity_engine::downloads::download_and_publish_cancellable;
 use bindiggity_engine::jobs::crawl::{
     CrawlDirection, CrawlOptions, DEFAULT_INITIAL_CRAWL_WINDOW, run_header_crawl_with_progress,
 };
+use bindiggity_engine::jobs::schedule::ScheduleStore;
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use bindiggity_engine::media::MediaCoordinator;
 use bindiggity_engine::storage::{DestinationRoot, PrivateRootManager};
@@ -236,6 +237,19 @@ impl JobRunner {
         Ok(changed)
     }
 
+    /// Pausing a running job also stops its work; it starts again from its last durable step.
+    pub(crate) fn pause_job(&self, job_id: JobId) -> Result<bool, ContractError> {
+        let _guard = self
+            .download_transition
+            .lock()
+            .expect("download transition lock");
+        let changed = JobStore(&self.catalog).pause(job_id)?;
+        if changed {
+            self.signal_cancel(job_id);
+        }
+        Ok(changed)
+    }
+
     fn group_jobs(
         &self,
         group_id: GroupId,
@@ -424,7 +438,8 @@ impl JobRunner {
         let catalog = Arc::clone(&self.catalog);
         let transition = self.claim_transition.clone();
         let has_pools = self.media_coordinator.has_pools();
-        let can_download = self.media_coordinator.has_storage_and_pools();
+        let can_download = self.media_coordinator.has_storage_and_pools()
+            && !self.media_coordinator.queue_pools().is_empty();
         let claimed = tokio::task::spawn_blocking(move || {
             let _guard = transition.lock().expect("claim transition lock");
             let coordinator = bindiggity_engine::jobs::coordinator::Coordinator(&catalog);
@@ -432,7 +447,10 @@ impl JobRunner {
                 return Ok(None);
             }
             let mut runnable_kinds = vec![JobKind::GroupingRefresh];
-            if !coordinator.is_offline()? {
+            let held = ScheduleStore(&catalog)
+                .load()?
+                .holds_queue(crate::scheduler::utc_now());
+            if !held && !coordinator.is_offline()? {
                 if has_pools {
                     runnable_kinds.push(JobKind::HeaderCrawl);
                 }
@@ -498,7 +516,7 @@ impl JobRunner {
         let req: DownloadRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid download payload: {e}")))?;
         let dest = req.destination(&self.catalog)?;
-        let pools = self.media_coordinator.pools();
+        let pools = self.media_coordinator.queue_pools();
         let root = self
             .media_coordinator
             .storage_root()

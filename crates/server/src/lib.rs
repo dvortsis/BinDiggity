@@ -3,6 +3,8 @@
 pub mod api;
 pub mod auth;
 pub mod range;
+mod schedule_api;
+pub mod scheduler;
 pub mod sse;
 pub mod static_ui;
 pub mod worker;
@@ -131,6 +133,15 @@ pub async fn serve_application(
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stopping = Arc::new(AtomicBool::new(false));
     let runner = state.jobs_runner.spawn_until(stopping.clone());
+    let background = tokio::spawn({
+        let (state, stopping) = (state.clone(), stopping.clone());
+        async move {
+            tokio::join!(
+                scheduler::Scheduler::new(state.clone()).run(stopping.clone()),
+                state.media_coordinator.run_prefetch(&stopping),
+            );
+        }
+    });
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async {
@@ -162,9 +173,16 @@ pub async fn serve_application(
         tracing::warn!(error = %err, "unable to re-queue running jobs at shutdown");
     }
     state.jobs_runner.notify();
+    state.media_coordinator.clear_prefetch();
     match tokio::time::timeout(std::time::Duration::from_secs(8), runner).await {
         Ok(joined) => joined?,
         Err(_) => tracing::warn!("job runner did not stop within 8 s; exiting anyway"),
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(2), background)
+        .await
+        .is_err()
+    {
+        tracing::warn!("scheduler did not stop within 2 s; exiting anyway");
     }
     tracing::info!("shutdown complete");
     Ok(result?)
