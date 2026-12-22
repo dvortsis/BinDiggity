@@ -9,10 +9,11 @@ Authoritative architecture: [USENET_BROWSER_MASTER_PLAN_v21.md](specifications/U
 
 ## Phase 1: Decoupled Crawl Pipeline
 Header crawling separates network, parsing and SQLite writes so a slow stage cannot stall the others. [Crawl job](../crates/engine/src/jobs/crawl.rs)
-- **Fetch:** Up to 4 fetch workers (`max_fetch_workers`, clamped to 1–4) claim article ranges per wave through `crawl_range_leases` (600 s TTL). A lease is renewed just before commit. A lost lease aborts that commit, and leases are released after commit or on drop.
+- **Fetch:** Up to 16 fetch workers (`max_fetch_workers`, from the resource profile) claim article ranges through `crawl_range_leases` (600 s TTL). A lease is renewed just before commit. A lost lease aborts that commit, and leases are released after commit or on drop.
 - **Parse:** The overview callback sends 256-row chunks into a bounded channel drained by a `spawn_blocking` parser.
-- **Commit:** Results commit in dispatch order through a single blocking catalog writer fed by a bounded command channel. A flush happens at 5,000 rows, after 100 ms, when fetches drain, or before exceeding `MAX_INGEST_BATCH = 25_000`. A passive WAL checkpoint and crawl-range coalescing run every 32 commits.
+- **Commit:** Results commit in dispatch order through a single blocking catalog writer fed by a bounded command channel. A batch commits as soon as the writer is free, up to `MAX_INGEST_BATCH = 25_000` rows. A passive WAL checkpoint and crawl-range coalescing run every 32 commits.
 - **Senders:** `ingest_batch` interns normalized senders into `senders` with a per-batch cache and checks the disk reserve before its `IMMEDIATE` transaction. [Ingest](../crates/engine/src/catalog/ingest.rs)
+- **Size:** A crawl over `UNCONFIRMED_CRAWL_LIMIT` (10 million headers) is refused unless the job carries the size the user confirmed. `POST /api/v1/crawls/estimate` returns the size, time and disk estimate. Catch-up crawls start after the newest range on record; older gaps belong to backward and custom-range crawls.
 - The crawl currently commits to `SqliteCatalog::ingest_crawl_subranges`, not to the hybrid coordinator below.
 
 ## Phase 2B: Hybrid Hot SQLite / Cold RocksDB Topology

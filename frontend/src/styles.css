@@ -137,6 +137,4 @@ h1[tabindex="-1"]:focus:not(:focus-visible) { outline: none; box-shadow: none; }
 }
 .badge-muted { color: var(--muted); font-size: 0.78rem; font-weight: 500; }
 
-.group-card-main { display: grid; gap: var(--space-1); min-width: 0; overflow-wrap: anywhere; }
-.group-card-header { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
 dialog.group-removal { border: 1px solid var(--border-soft); background: var(--surface); color: var(--text); max-width: min(34rem, calc(100vw - 2rem)); border-radius: var(--panel-radius); padding: calc(var(--panel-pad) + 10px); }

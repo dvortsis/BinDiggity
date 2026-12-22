@@ -14,18 +14,23 @@
 .provider-fields > :is(button, .confirm-inline > button) { justify-self: start; }
 .provider-fields :is(p, small, h3) { margin: 0; }
 .provider-fields .check-row { font-weight: 500; }
+.provider-fields label > :is(input, select, textarea) { font-weight: 400; }
 .field { display: grid; align-content: start; gap: var(--space-1); min-width: 0; }
 .field > small, .field-hint { color: var(--muted); font-size: .8125rem; line-height: 1.4; }
 .field.wide, .provider-fields > label:has(> textarea) { grid-column: 1 / -1; }
+
+.stacked-label { font-size: .9rem; font-weight: 600; }
+.stacked-label > :is(input, textarea) { font-weight: 400; }
 
 /* A short form or a set of filters on one line. Controls line up along their bottom edge. */
 .field-row { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-3); }
 .field-row > label:not(.check-row) { display: grid; gap: var(--space-1); font-size: .9rem; font-weight: 600; min-width: 0; }
 .field-row > label:not(.check-row):has(> input:is(:not([type]), [type="text"], [type="search"])) { flex: 1 1 14rem; max-width: 26rem; }
-.field-row > label > :is(input, select) { width: 100%; font-weight: 400; }
+.field-row > label:not(.check-row) > :is(input, select) { width: 100%; font-weight: 400; }
+.check-row > input { flex: none; margin: 0; }
 .field-row > .check-row { min-height: 36px; }
 .field-row > small { flex-basis: 100%; color: var(--muted); }
-.panel > .field-row + *, .panel > form.field-row + * { margin-block-start: var(--space-3); }
+.panel > form + *, .panel > .field-row + *, .panel > details + .member-list { margin-block-start: var(--space-3); }
 
 .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 
@@ -42,10 +47,12 @@
 .member-list > li + li { border-block-start: 1px solid var(--border-soft); }
 .member-list > li:first-child { padding-block-start: var(--space-1); }
 .member-list > li:last-child { padding-block-end: var(--space-1); }
-.member-list p { margin: 2px 0 0; }
+.panel .member-list p { margin: 2px 0 0; max-width: none; }
 .job-row:last-child, .copy-row:last-child { border-block-end: 0; }
 .inventory-row > .grow { flex: 1 1 12rem; }
 .inventory-row > .grow > p, .inventory-row > .grow > small { color: var(--muted); font-size: .85rem; }
+.inventory-row > .grow > small { display: block; }
+.job-row, .copy-row { border-radius: 0; }
 .row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .data-table .row-actions { flex-wrap: nowrap; }
 .data-table .row-actions:has(> .confirm-box) { flex-wrap: wrap; min-width: 20rem; }
@@ -72,12 +79,14 @@
 
 /* ---- Panels ---- */
 .panel > :first-child { margin-block-start: 0; }
-.panel > :last-child { margin-block-end: 0; }
+.panel > .panel-notice { margin-block: var(--space-3) 0; }
 .panel > p[role="status"]:empty { display: none; }
 .panel p:not(.empty-note) { max-width: 72ch; }
 .panel > :is(p, .status-banner) { margin-block: 0 var(--space-3); }
 .panel > h2 { margin: 0 0 var(--space-3); font-size: 1.15rem; font-weight: 700; }
 .panel > h3, .panel section > h3 { margin-block: var(--space-6) var(--space-2); }
+.panel > .member-list + p, .panel > .confirm-box + *, .panel > .table-scroll + * { margin-block-start: var(--space-3); }
+.panel > :last-child, .panel > .status-banner:last-child { margin-block-end: 0; }
 .panel-heading > .field-row, .panel-heading > label { flex: none; }
 .empty-note { margin: 0; }
 .panel-lead { color: var(--muted); }
@@ -92,20 +101,29 @@
 .panel-column { display: grid; align-content: start; gap: var(--space-4); min-width: 0; }
 
 /* ---- Newsgroups ---- */
-.group-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2) var(--space-4); }
-.group-row > .group-crawl, .group-row > .row-actions:has(> .confirm-box) { grid-column: 1 / -1; }
+.group-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--space-2) var(--space-6); }
+.group-row > :not(.group-identity, .group-facts) { grid-column: 1 / -1; }
+.group-row > .group-facts { justify-content: flex-end; }
+.group-row > .row-actions > .danger-btn { margin-inline-start: auto; }
+/* The directory is a long list to scan: one line of text, its size, and its actions. */
+.group-row-compact { grid-template-columns: minmax(0, 1fr) 7.5rem 14rem; align-items: center; }
+.group-row-compact > .row-actions { grid-column: auto; justify-content: flex-end; }
+.member-list > .group-row-compact { padding-block: var(--space-2); }
+.group-name { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); }
+.group-identity { min-width: 0; overflow-wrap: anywhere; }
 .group-facts { display: flex; flex-wrap: wrap; gap: 2px var(--space-4); color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
 .group-facts:empty { display: none; }
 .group-facts b { color: var(--text); font-weight: 600; }
 .group-description { margin: 0; font-size: .875rem; }
-.group-search { display: block; margin-block-end: var(--space-3); }
-.group-search input { width: 100%; }
+.group-search { margin-block-end: var(--space-3); font-size: .9rem; font-weight: 600; }
+.group-search input { width: 100%; font-weight: 400; }
 .group-toolbar { display: grid; gap: var(--space-4); }
 .group-toolbar > .field-row + .field-row { padding-block-start: var(--space-4); border-block-start: 1px solid var(--border-soft); }
 .group-crawl { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 0; background: var(--surface-alt); }
 .pager { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); font-variant-numeric: tabular-nums; }
 @container canvas (width < 44rem) {
   .group-row { grid-template-columns: minmax(0, 1fr); }
+  .group-row > .group-facts, .group-row-compact > .row-actions { justify-content: flex-start; }
 }
 
 /* ---- Rules ---- */
@@ -144,7 +162,9 @@
 .category-panel:not(:has(> [aria-expanded="true"]))::before { content: none; }
 @container canvas (width < 1240px) { .filter-row .toolbar-end > .toolbar-label { display: none; } }
 
-/* ---- Small additions ---- */
+.usage-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); align-items: start; }
+
+/* ---- Automation and settings ---- */
 .switch-dependents { padding-block: 0; }
 .switch-dependents > .member-list { margin-inline-start: var(--space-8); }
 .switch-dependents[data-off] > .member-list { opacity: .72; }

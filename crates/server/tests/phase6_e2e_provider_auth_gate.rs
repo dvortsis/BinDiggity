@@ -574,9 +574,24 @@ async fn provider_crawl_thumbnail_download_and_revocation() {
     );
     assert_eq!(followed["group"]["followed"], true);
     assert_eq!(followed["group"]["group_name"], "alt.test");
-    let crawl = success_json(&client.post("/api/v1/jobs",json!({"kind":"header_crawl","payload":{
+    let payload = json!({
         "group_name":"alt.test","group_id":followed["group"]["group_id"],"epoch_id":followed["epoch_id"]
-    }})).await);
+    });
+    let estimate = success_json(
+        &client
+            .post("/api/v1/crawls/estimate", payload.clone())
+            .await,
+    );
+    assert!(estimate["headers"].as_u64().unwrap() > 0);
+    assert_eq!(estimate["confirmation_required"], false);
+    let crawl = success_json(
+        &client
+            .post(
+                "/api/v1/jobs",
+                json!({"kind":"header_crawl","payload":payload}),
+            )
+            .await,
+    );
     wait_for_job(&client, &crawl["job_id"]).await;
     let matches = success_json(
         &client

@@ -249,6 +249,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/jobs",
             get(jobs_list_handler).post(jobs_enqueue_handler),
         )
+        .route("/api/v1/crawls/estimate", post(crawl_estimate_handler))
         .route("/api/v1/jobs/{id}", get(job_get_handler))
         .route("/api/v1/jobs/{id}/pause", post(job_pause_handler))
         .route("/api/v1/jobs/{id}/resume", post(job_resume_handler))
@@ -1797,6 +1798,32 @@ struct EnqueueJobRequest {
     payload: Value,
     dedupe_key: Option<String>,
     max_attempts: Option<i64>,
+}
+
+/// How large a crawl would be, so that the user can confirm a huge one first.
+async fn crawl_estimate_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
+        return auth_error_response(err);
+    }
+    let estimate = state.jobs_runner.estimate_crawl(payload);
+    match tokio::time::timeout(std::time::Duration::from_secs(20), estimate).await {
+        Ok(Ok(estimate)) => Json(estimate).into_response(),
+        Ok(Err(err @ ContractError::InvalidQuery(_))) => contract_err_response(err),
+        Ok(Err(err)) => json_error(
+            StatusCode::BAD_GATEWAY,
+            "provider_unavailable",
+            err.to_string(),
+        ),
+        Err(_) => json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "provider_unavailable",
+            "the provider did not answer in time",
+        ),
+    }
 }
 
 async fn jobs_enqueue_handler(

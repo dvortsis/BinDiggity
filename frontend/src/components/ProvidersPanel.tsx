@@ -18,6 +18,9 @@ const VALUE_LABELS: Record<string, string> = { implicit_tls: "Implicit TLS", sta
 const shown = (value: string | number) => VALUE_LABELS[value] ?? String(value);
 /** Changing one of these makes an earlier test result meaningless. */
 const CONNECTION_FIELDS = ["host", "port", "tls_mode", "username", "password", "clear_credentials"];
+/** A test of unsaved settings always has a connection of its own, so that step says nothing when it passes. */
+const withoutFreeSlot = (report: DraftTestResponse["report"]) =>
+  ({ ...report, stages: report.stages.filter(s => s.stage !== "local_limits" || s.status !== "passed") });
 const NO_ERRORS = { host: false, port: false, credentials: false };
 
 function draftSummary({ report, credentials }: DraftTestResponse, keptElsewhere: boolean): { headline?: string; summary: string } {
@@ -223,10 +226,10 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
             {test.running && <span role="status">Testing the connection.</span>}</div>
         </fieldset>
         {test.error && <p role="alert">{test.error}</p>}
-        {tested && <ConnectionReport report={tested.result.report} name={editing?.name ?? "the new provider"}
+        {tested && <ConnectionReport report={withoutFreeSlot(tested.result.report)} name={editing?.name ?? "the new provider"}
           {...draftSummary(tested.result, tested.keptElsewhere)} />}
       </form>}
     {error && <p role="alert">{error}</p>}
-    <p role="status">{notice}</p>
+    <p role="status" className="panel-notice">{notice}</p>
   </section>;
 }

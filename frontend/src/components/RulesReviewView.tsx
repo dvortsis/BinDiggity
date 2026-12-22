@@ -93,7 +93,7 @@ function RuleAuthor({ client, initialFile, changed }: { client: ApiClient; initi
   const criteriaProps = { "aria-invalid": Boolean(validation), "aria-describedby": validation ? validationId : undefined };
   const payload = draft && { axis, target_kind: draft.target_kind, target_id: draft.target_id, predicate_json: draft.predicate_json, enabled };
   return <section className="panel rule-author"><h2>Create a rule</h2>
-    <fieldset disabled={op.busy}><legend>Rule criteria</legend>
+    <fieldset disabled={op.busy}><legend className="visually-hidden">Rule criteria</legend>
     <label>Action<select value={axis} onChange={e => setAxis(e.target.value as typeof axes[number])}>
       {axes.map(a => <option key={a} value={a}>{humanizeKey(a)}</option>)}</select></label>
     <label>Target<select value={target} onChange={e => { const next = e.target.value as Target; setTarget(next); setMaximum("");
@@ -146,7 +146,7 @@ function RuleCard({ client, rule, entries, changed }: {
       description={`Delete ${rule.axis} rule ${rule.rule_id}?`} onConfirm={async () => {
         await client.deletePolicy(rule.rule_id); await changed({ deleted: rule.rule_id });
       }} /></div>}</div>
-    <p>{humanizeKey(rule.target_kind)} {rule.target_id !== null && numericId(rule.target_id)} {summary}</p>
+    <p>{rule.target_kind === "predicate" ? "Files whose" : humanizeKey(rule.target_kind)} {rule.target_id !== null && numericId(rule.target_id)} {summary}</p>
     {rule.predicate_json && <details><summary>Recorded predicate JSON</summary><code>{rule.predicate_json}</code></details>}
     <details open={entries.length > 0 || undefined}><summary>Exceptions{entries.length > 0 && ` (${entries.length})`}</summary>{!Number.isSafeInteger(rule.rule_id) ? <p>Cannot identify exceptions at this precision.</p> :
       entries.length ? <ul>{entries.map((e, index) => <li key={index}>{humanizeKey(e.target_kind)} {numericId(e.target_id)}</li>)}</ul> : <p className="muted">No exceptions.</p>}

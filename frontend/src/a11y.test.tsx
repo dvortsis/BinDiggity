@@ -289,7 +289,10 @@ describe("authentication and configuration accessibility", () => {
     await mount();
     const main = await sectionPage("Settings");
     await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Providers")!.click());
-    const form = main.querySelector("form")!;
+    // The form opens on request once a provider exists.
+    expect(main.querySelector("form.provider-form")).toBeNull();
+    await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Add Provider")!.click());
+    const form = main.querySelector("form.provider-form")!;
     expect(document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent).toBe("Add Provider");
     auditControls(form);
     await sectionPage("Groups");
