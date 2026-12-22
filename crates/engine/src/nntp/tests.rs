@@ -1246,3 +1246,70 @@ async fn compressed_overview_is_only_used_when_offered() {
     drop(client);
     server.await.unwrap();
 }
+
+/// Eweka's form: a bare zlib stream with the terminator inside.
+fn bare_zlib(rows: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    zlib.write_all(rows).unwrap();
+    let mut reply = b"224 Overview Information Follows [COMPRESS=GZIP]\r\n".to_vec();
+    reply.extend(zlib.finish().unwrap());
+    reply
+}
+
+#[tokio::test]
+async fn bare_zlib_overview_ends_with_its_stream() {
+    let rows: String = (1..=3).map(overview_row).collect();
+    let inside = bare_zlib(format!("{rows}.\r\n").as_bytes());
+    let outside = [bare_zlib(rows.as_bytes()), b".\r\n".to_vec()].concat();
+    let ask = |reply: &[u8]| ("XZVER 1-3", Some(reply.to_vec()));
+    let (pool, server) = scripted_pool(
+        OFFERS_XZVER,
+        vec![vec![
+            ask(&inside),
+            ask(&inside),
+            ask(&bare_zlib(b".\r\n")),
+            ask(&outside),
+            ask(&inside),
+        ]],
+    )
+    .await;
+    let (mut client, info) = grouped(&pool).await;
+    // Waiting for anything after the stream would take the 30 s of a read timeout.
+    let started = std::time::Instant::now();
+    for count in [3, 3, 0, 3, 3] {
+        let overview = client.overview(info.low, info.high).await.unwrap();
+        assert_eq!(overview.records.len(), count);
+    }
+    assert!(started.elapsed() < IO_TIMEOUT / 2);
+    assert_eq!(pool.compressed_overviews(), 5);
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn broken_bare_zlib_is_replaced_by_plain_on_a_new_session() {
+    let mut damaged = bare_zlib(plain_overview().as_slice());
+    let at = damaged.len() - 1;
+    damaged[at] ^= 1;
+    let bomb = bare_zlib(&vec![b'x'; MAX_OVERVIEW_BYTES + 1]);
+    for reply in [damaged, bomb] {
+        let (pool, server) = scripted_pool(
+            OFFERS_XZVER,
+            vec![
+                vec![("XZVER 1-3", Some(reply))],
+                vec![("OVER 1-3", Some(plain_overview()))],
+            ],
+        )
+        .await;
+        let (mut client, info) = grouped(&pool).await;
+        let error = client.overview(info.low, info.high).await.unwrap_err();
+        assert!(matches!(error, Error::Interrupted), "{error}");
+        drop(client);
+        let (mut client, info) = grouped(&pool).await;
+        let overview = client.overview(info.low, info.high).await.unwrap();
+        assert_eq!(overview.records.len(), 3);
+        drop(client);
+        server.await.unwrap();
+    }
+}

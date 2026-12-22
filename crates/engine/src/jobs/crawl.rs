@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -528,6 +528,55 @@ pub fn isolate_unresolved_subranges(lo: u64, hi: u64, numbers: &[u64]) -> Vec<Su
     result
 }
 
+/// A provider's servers do not all have the newest articles yet, so a reply about
+/// numbers this close to the top may lack some that arrive soon. Live, up to one
+/// request in six came back empty 200,000 below the top and none 5 million below.
+const NEAR_TOP: u64 = 5_000_000;
+/// Ask for the missing numbers again after this long. By then the servers agree,
+/// so whatever is still missing does not exist.
+const RECHECK_AFTER_SECS: i64 = 30 * 60;
+const MAX_RECHECKS_PER_RUN: usize = 64;
+const MAX_RECHECKED_ARTICLES: u64 = 1_000_000;
+/// Missing runs closer than this are asked for together.
+const HOLE_DISTANCE: u64 = 500;
+/// Empty replies near the top that a crawl checks at once on a new connection.
+const SECOND_LOOKS: usize = 8;
+
+/// Mark the parts of `lo..=hi` without a row as `partial`. `known` are the numbers
+/// that the reply accounted for, in any order.
+fn mark_missing((lo, hi): Range, subranges: Vec<Subrange>, mut known: Vec<u64>) -> Vec<Subrange> {
+    known.sort_unstable();
+    let mut holes: Vec<Range> = Vec::new();
+    let mut next = lo;
+    for number in known.into_iter().chain([hi + 1]) {
+        if number > next {
+            match holes.last_mut() {
+                Some(last) if next - last.1 <= HOLE_DISTANCE => last.1 = number - 1,
+                _ => holes.push((next, number - 1)),
+            }
+        }
+        next = next.max(number + 1);
+    }
+    let mut marked = Vec::new();
+    for (start, end, state) in subranges {
+        let mut at = start;
+        if state == "processed" {
+            for &(a, b) in holes.iter().filter(|h| h.1 >= start && h.0 <= end) {
+                let (a, b) = (a.max(start), b.min(end));
+                if at < a {
+                    marked.push((at, a - 1, state));
+                }
+                marked.push((a, b, "partial"));
+                at = b + 1;
+            }
+        }
+        if at <= end {
+            marked.push((at, end, state));
+        }
+    }
+    marked
+}
+
 impl Clone for CrawlSummary {
     fn clone(&self) -> Self {
         Self {
@@ -648,6 +697,11 @@ struct Source {
     epoch: EpochId,
     now: i64,
     stop: Arc<AtomicBool>,
+    /// Numbers from here on may be missing only for the moment.
+    settled_below: u64,
+    /// Ranges asked for a second time. What is still missing does not exist.
+    rechecks: Arc<Vec<Range>>,
+    second_looks: Arc<AtomicUsize>,
 }
 
 enum Connection {
@@ -675,6 +729,9 @@ impl Source {
                 .unwrap_or_default()
                 .as_secs() as i64,
             stop,
+            settled_below: u64::MAX,
+            rechecks: Arc::default(),
+            second_looks: Arc::new(AtomicUsize::new(SECOND_LOOKS)),
         }
     }
 
@@ -708,6 +765,7 @@ impl Source {
             rows: Vec::new(),
             stats: Default::default(),
         };
+        let near_top = range.1 >= self.settled_below;
         let mut todo = vec![range];
         let mut failures = 0;
         while let Some((lo, hi)) = todo.pop() {
@@ -755,7 +813,54 @@ impl Source {
                 Err(FetchError::Fatal(err)) => return Err(err),
             }
         }
+        if near_top && fetched.rows.is_empty() && fetched.stats.total == 0 {
+            let looked;
+            (client, looked) = self.look_again(client, scope, range).await?;
+            fetched = looked.unwrap_or(fetched);
+        }
+        let recheck = self
+            .rechecks
+            .iter()
+            .any(|r| r.0 <= range.0 && range.1 <= r.1);
+        if near_top && !recheck {
+            let known = fetched.rows.iter().map(|row| row.article_number as u64);
+            // Rows whose number is known but whose content is not are `unresolved`.
+            let odd = fetched.subranges.iter().filter(|r| r.2 == "unresolved");
+            let known = known.chain(odd.flat_map(|r| r.0..=r.1)).collect();
+            fetched.subranges = mark_missing(range, fetched.subranges, known);
+        }
         Ok((client, fetched))
+    }
+
+    /// Ask once more for a range near the top that came back empty. The session is
+    /// tied to a server that may be behind, so do it on a new one. Any failure
+    /// leaves the range to a later crawl.
+    async fn look_again(
+        &self,
+        client: Option<Client>,
+        scope: ScopedArticleNumber,
+        range: Range,
+    ) -> Result<(Option<Client>, Option<Fetched>), ContractError> {
+        let left = |n: usize| n.checked_sub(1);
+        if self
+            .second_looks
+            .try_update(Ordering::AcqRel, Ordering::Acquire, left)
+            .is_err()
+        {
+            return Ok((client, None));
+        }
+        // Wait for the goodbye, so that the account has room for the new session.
+        if let Some(client) = client {
+            let _ = client.quit().await;
+        }
+        let Ok(mut client) = self.connect(None).await else {
+            return Ok((None, None));
+        };
+        match fetch_chunk(&mut client, scope, range, self.now, self.stop.clone()).await {
+            Ok(fetched) => Ok((Some(client), Some(fetched))),
+            Err(FetchError::Nntp(_)) => Ok((None, None)),
+            Err(FetchError::Fatal(err)) => Err(err),
+        }
     }
 }
 
@@ -1003,6 +1108,8 @@ impl CatalogWriter {
 
 struct CrawlPlan {
     retries: VecDeque<Range>,
+    /// The part of `retries` that fills in numbers missing earlier.
+    rechecks: Vec<Range>,
     low: u64,
     high: u64,
     backward: Option<u64>,
@@ -1035,6 +1142,7 @@ impl CrawlPlan {
         let end = opt.range_end.unwrap_or(high).min(high);
         let mut plan = Self {
             retries: VecDeque::new(),
+            rechecks: Vec::new(),
             low: start,
             high: end,
             backward: None,
@@ -1068,6 +1176,25 @@ impl CrawlPlan {
                 plan.total += range.1 - range.0 + 1;
                 plan.retries.push_back(range);
             }
+        }
+        w.db.prune_partial_ranges(w.epoch, low)?;
+        // Leave most of a limited crawl to new articles.
+        let most = opt.max_articles.map_or(u64::MAX, |max| max / 2);
+        let mut room = most.min(MAX_RECHECKED_ARTICLES);
+        for (lo, hi) in w.db.list_partial_ranges(
+            w.epoch,
+            (start, end),
+            RECHECK_AFTER_SECS,
+            MAX_RECHECKS_PER_RUN,
+        )? {
+            if room == 0 {
+                break;
+            }
+            let hi = hi.min(lo.saturating_add(room - 1));
+            room -= hi - lo + 1;
+            plan.total += hi - lo + 1;
+            plan.retries.push_back((lo, hi));
+            plan.rechecks.push((lo, hi));
         }
         if !explicit {
             let floor = opt
@@ -1529,7 +1656,7 @@ impl CrawlSession<'_> {
         mut progress: impl FnMut(CrawlProgress),
     ) -> Result<CrawlSummary, ContractError> {
         self.check_cancel()?;
-        let source = Source::new(
+        let mut source = Source::new(
             self.pool,
             self.group,
             self.group_id,
@@ -1562,6 +1689,8 @@ impl CrawlSession<'_> {
                 Ok((plan, w.db.crawl_speed(endpoint)?))
             })
             .await?;
+        source.settled_below = high.saturating_sub(NEAR_TOP);
+        source.rechecks = Arc::new(plan.rechecks.clone());
         let total = plan.total;
         if options.refuse_above.is_some_and(|most| total > most) {
             return Err(ContractError::InvalidQuery(

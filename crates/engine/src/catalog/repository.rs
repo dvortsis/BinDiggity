@@ -493,7 +493,7 @@ fn coverage(
     include_leases: bool,
 ) -> Result<Vec<(u64, u64)>, ContractError> {
     let mut q = db.prepare_cached("SELECT range_start,range_end FROM crawl_ranges
-        WHERE epoch_id=?1 AND state IN ('processed','unresolved','pruned') AND range_end>=?2 AND range_start<=?3
+        WHERE epoch_id=?1 AND state IN ('processed','partial','unresolved','pruned') AND range_end>=?2 AND range_start<=?3
         UNION ALL SELECT range_start,range_end FROM crawl_range_leases
         WHERE ?4 AND epoch_id=?1 AND expires_at_utc>unixepoch() AND range_end>=?2 AND range_start<=?3
         ORDER BY 1,2").map_err(persistence)?;
@@ -1463,6 +1463,53 @@ impl SqliteCatalog {
         Ok(out)
     }
 
+    /// Ranges in `start..=end` that were read at least `min_age_secs` ago with
+    /// numbers missing (`partial`), oldest first.
+    pub fn list_partial_ranges(
+        &self,
+        epoch_id: EpochId,
+        (start, end): (u64, u64),
+        min_age_secs: i64,
+        limit: usize,
+    ) -> Result<Vec<(u64, u64)>, ContractError> {
+        validate_bounds(start, end)?;
+        self.with_reader(|db| {
+            db.prepare_cached(
+                "SELECT max(range_start,?2),range_end FROM crawl_ranges
+                 WHERE epoch_id=?1 AND state='partial' AND range_end BETWEEN ?2 AND ?3
+                   AND updated_at_utc<=unixepoch()-?4
+                 ORDER BY updated_at_utc,range_start LIMIT ?5",
+            )
+            .and_then(|mut q| {
+                q.query_map(
+                    params![
+                        epoch_id.get(),
+                        start as i64,
+                        end as i64,
+                        min_age_secs,
+                        limit as i64
+                    ],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+                )?
+                .collect()
+            })
+            .map_err(persistence)
+        })
+    }
+
+    /// Stop looking for missing numbers that the provider has expired.
+    pub fn prune_partial_ranges(&self, epoch_id: EpochId, below: u64) -> Result<(), ContractError> {
+        self.lock()?
+            .conn
+            .execute(
+                "UPDATE crawl_ranges SET state='pruned',updated_at_utc=unixepoch()
+                 WHERE epoch_id=? AND state='partial' AND range_end<?",
+                params![epoch_id.get(), below as i64],
+            )
+            .map_err(persistence)?;
+        Ok(())
+    }
+
     pub fn mark_unresolved_range_pruned(
         &self,
         epoch_id: EpochId,
@@ -1643,7 +1690,7 @@ impl SqliteCatalog {
             .conn
             .query_row(
                 "SELECT MAX(range_end) FROM crawl_ranges
-                 WHERE epoch_id=?1 AND state IN ('processed','unresolved','pruned')",
+                 WHERE epoch_id=?1 AND state IN ('processed','partial','unresolved','pruned')",
                 [epoch_id.get()],
                 |r| r.get(0),
             )

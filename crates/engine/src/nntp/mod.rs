@@ -974,8 +974,23 @@ impl Client {
             Err(error) => return Err(error),
         }
         // Compression that makes a reply larger than the plain one is of no use.
-        let body = match self.session().wire.body(MAX_OVERVIEW_BYTES).await {
-            Ok(body) => body,
+        let reply = async {
+            let wire = &mut self.session().wire;
+            if wire.peek().await? != 0x78 {
+                let body = wire.body(MAX_OVERVIEW_BYTES).await?;
+                return Ok((true, xzver::unpack(&body, MAX_OVERVIEW_BYTES)));
+            }
+            let rows = wire.zlib(MAX_OVERVIEW_BYTES).await?;
+            // The terminator is either the last thing in the stream or follows it.
+            let ended = |rows: &[u8]| rows == b".\r\n" || rows.ends_with(b"\r\n.\r\n");
+            if rows.as_deref().is_ok_and(|rows| !ended(rows)) && wire.line().await? != b"." {
+                return Err(Error::Protocol);
+            }
+            // Without a complete stream there is no telling where the reply ends.
+            Ok((rows.is_ok(), rows))
+        };
+        let (in_step, rows) = match reply.await {
+            Ok(reply) => reply,
             Err(error) => {
                 if state.broken.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_BROKEN_COMPRESSED_REPLIES
                 {
@@ -984,16 +999,21 @@ impl Client {
                 return Err(error);
             }
         };
-        self.ready = true;
+        self.ready = in_step;
         state.broken.store(0, Ordering::Relaxed);
-        match xzver::unpack(&body, MAX_OVERVIEW_BYTES) {
+        match rows {
             Ok(rows) => {
                 state.replies.fetch_add(1, Ordering::Relaxed);
                 Ok(Some(rows))
             }
             Err(fault) => {
                 state.give_up(&fault);
-                Ok(None)
+                if in_step {
+                    Ok(None)
+                } else {
+                    // The caller asks again on a new connection, without compression.
+                    Err(Error::Interrupted)
+                }
             }
         }
     }

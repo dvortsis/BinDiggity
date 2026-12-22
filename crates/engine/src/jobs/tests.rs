@@ -730,6 +730,78 @@ async fn crawl_options(
 }
 
 #[tokio::test]
+async fn newest_posts_missing_from_a_server_are_read_once_more_later() {
+    use super::crawl::CrawlOptions;
+    let ranges = |db: &SqliteCatalog| -> Vec<(u64, u64, String)> {
+        let db = db.lock().unwrap();
+        db.conn
+            .prepare("SELECT range_start,range_end,state FROM crawl_ranges ORDER BY range_start")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let later = |db: &SqliteCatalog| {
+        db.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE crawl_ranges SET updated_at_utc=updated_at_utc-3600",
+                [],
+            )
+            .unwrap();
+    };
+    let dir = unique_temp_dir("newest-missing");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    // Lacks 2001-2100 for now. 3000 never existed.
+    let behind = (1..=2_000).chain(2_101..=2_999).chain(3_001..=4_000);
+    let (_behind, pool) = crawl_sim_of(behind, 2, &[], None).await;
+    let first = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first.inserted, 3_899);
+    let state = |lo, hi, state: &str| (lo, hi, state.to_owned());
+    assert_eq!(
+        ranges(&db),
+        [
+            state(1, 2_000, "processed"),
+            state(2_001, 2_100, "partial"),
+            state(2_101, 2_999, "processed"),
+            state(3_000, 3_000, "partial"),
+            state(3_001, 4_000, "processed"),
+        ]
+    );
+
+    let (_level, pool) = crawl_sim_of((1..=2_999).chain(3_001..=4_000), 2, &[], None).await;
+    // Too early to ask again.
+    let soon = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(soon.scanned_articles, 0);
+    later(&db);
+    let second = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((second.scanned_articles, second.inserted), (100, 100));
+    assert!(ranges(&db).iter().all(|r| r.2 == "processed"));
+    later(&db);
+    let third = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(third.scanned_articles, 0);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn explicit_window_and_successive_backward_crawls() {
     use super::crawl::{CrawlDirection, CrawlOptions};
     let (_sim, pool) = crawl_sim(24, 4, &[], None).await;

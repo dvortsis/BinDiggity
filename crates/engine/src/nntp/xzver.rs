@@ -1,7 +1,8 @@
-//! `XZVER`: `XOVER` rows as a raw deflate stream inside one yEnc block. Unlike
-//! `XFEATURE COMPRESS GZIP` it changes a single reply, not the session, ends like
-//! any other multiline reply and carries a checksum, so a damaged reply can be
-//! discarded and asked for again without compression on the same connection.
+//! `XZVER`: overview rows, compressed. Two forms exist. Published descriptions put
+//! a raw deflate stream inside one yEnc block, which ends like any other multiline
+//! reply. Eweka announces `[COMPRESS=GZIP]` and sends a bare zlib stream, with the
+//! terminator inside it and nothing after it. Both carry a checksum and change a
+//! single reply, not the session.
 
 use flate2::{Decompress, FlushDecompress, Status};
 
@@ -79,44 +80,78 @@ pub(super) fn unpack(body: &[u8], max: usize) -> Result<Vec<u8>, Fault> {
     inflate(&packed, max)
 }
 
+/// Unpacks a stream that arrives in pieces, up to `max` bytes.
+pub(super) struct Inflater {
+    stream: Decompress,
+    rows: Vec<u8>,
+    max: usize,
+}
+
+impl Inflater {
+    pub fn new(zlib: bool, max: usize) -> Self {
+        Self {
+            stream: Decompress::new(zlib),
+            rows: Vec::new(),
+            max,
+        }
+    }
+
+    /// Takes in `input` and unpacks everything it gives. Returns how much of it
+    /// belonged to the stream, and whether the stream has ended.
+    pub fn push(&mut self, input: &[u8]) -> Result<(usize, bool), Fault> {
+        let mut used = 0;
+        loop {
+            if self.rows.len() == self.rows.capacity() {
+                // One byte more than allowed is enough to notice.
+                let room = (self.max + 1).saturating_sub(self.rows.len());
+                if room == 0 {
+                    return Err(Fault::TooLarge);
+                }
+                self.rows
+                    .reserve_exact(self.rows.len().max(64 * 1024).min(room));
+            }
+            let before = self.rows.len();
+            let total = self.stream.total_in();
+            let status = self
+                .stream
+                .decompress_vec(&input[used..], &mut self.rows, FlushDecompress::None)
+                .map_err(|_| Fault::Deflate)?;
+            let taken = (self.stream.total_in() - total) as usize;
+            used += taken;
+            if status == Status::StreamEnd {
+                return if self.rows.len() > self.max {
+                    Err(Fault::TooLarge)
+                } else {
+                    Ok((used, true))
+                };
+            }
+            // With a full buffer there may be more to come without new input.
+            if self.rows.len() < self.rows.capacity() {
+                if used == input.len() {
+                    return Ok((used, false));
+                }
+                if taken == 0 && self.rows.len() == before {
+                    return Err(Fault::Deflate);
+                }
+            }
+        }
+    }
+
+    pub fn into_rows(self) -> Vec<u8> {
+        self.rows
+    }
+}
+
 fn inflate(packed: &[u8], max: usize) -> Result<Vec<u8>, Fault> {
     // Raw deflate is usual, but descriptions of the command also mention zlib. A
     // raw stream that looks like a zlib header would start with an odd empty block.
     let zlib = packed.len() > 1
         && packed[0] == 0x78
         && u16::from_be_bytes([packed[0], packed[1]]).is_multiple_of(31);
-    let mut stream = Decompress::new(zlib);
-    let mut rows = Vec::new();
-    loop {
-        if rows.len() == rows.capacity() {
-            // One byte more than allowed is enough to notice.
-            let room = (max + 1).saturating_sub(rows.len());
-            if room == 0 {
-                return Err(Fault::TooLarge);
-            }
-            rows.reserve_exact(rows.len().max(64 * 1024).min(room));
-        }
-        let before = (stream.total_in(), rows.len());
-        let status = stream
-            .decompress_vec(
-                &packed[stream.total_in() as usize..],
-                &mut rows,
-                FlushDecompress::None,
-            )
-            .map_err(|_| Fault::Deflate)?;
-        if status == Status::StreamEnd {
-            return if rows.len() > max {
-                Err(Fault::TooLarge)
-            } else if stream.total_in() as usize == packed.len() {
-                Ok(rows)
-            } else {
-                Err(Fault::Deflate)
-            };
-        }
-        // No progress although there is room: the stream ends too early.
-        if before == (stream.total_in(), rows.len()) && rows.len() < rows.capacity() {
-            return Err(Fault::Deflate);
-        }
+    let mut inflater = Inflater::new(zlib, max);
+    match inflater.push(packed)? {
+        (used, true) if used == packed.len() => Ok(inflater.into_rows()),
+        _ => Err(Fault::Deflate),
     }
 }
 
@@ -206,6 +241,29 @@ pub(super) mod tests {
         }
         let trailing = [&raw[..], b"x"].concat();
         assert_eq!(unpack(&wrap(&trailing), 1 << 20), Err(Fault::Deflate));
+    }
+
+    #[test]
+    fn a_stream_unpacks_whatever_the_pieces_and_leaves_the_rest() {
+        let plain = rows(20_000);
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        zlib.write_all(&plain).unwrap();
+        let packed = zlib.finish().unwrap();
+        let sent = [&packed[..], b"205 bye"].concat();
+        for piece in [1, 7, 4_096, sent.len()] {
+            let mut inflater = Inflater::new(true, plain.len());
+            let mut at = 0;
+            loop {
+                let end = (at + piece).min(sent.len());
+                let (used, ended) = inflater.push(&sent[at..end]).unwrap();
+                at += used;
+                if ended {
+                    break;
+                }
+            }
+            assert_eq!(at, packed.len());
+            assert_eq!(inflater.into_rows(), plain);
+        }
     }
 
     #[test]

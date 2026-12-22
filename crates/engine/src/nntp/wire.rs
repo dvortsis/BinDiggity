@@ -1,3 +1,4 @@
+use super::xzver::{Fault, Inflater};
 use super::{Error, Result, Tap};
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::DeflateEncoder};
 use std::{io::Write, mem, time::Duration};
@@ -139,18 +140,48 @@ impl Wire {
             .map_err(|_| Error::Interrupted)?
     }
 
+    /// The next byte, which stays unread.
+    pub(super) async fn peek(&mut self) -> Result<u8> {
+        self.fill().await?;
+        Ok(self.plain[self.pos])
+    }
+
+    /// Waits until at least one byte is there.
+    async fn fill(&mut self) -> Result<()> {
+        if self.pos == self.plain.len() {
+            self.settle().await;
+            timeout(IO_TIMEOUT, self.refill())
+                .await
+                .map_err(|_| Error::Interrupted)??;
+        }
+        Ok(())
+    }
+
+    /// Reads one zlib stream and unpacks it. Bytes after it stay unread. After a
+    /// fault the position in the connection is lost.
+    pub(super) async fn zlib(&mut self, max: usize) -> Result<std::result::Result<Vec<u8>, Fault>> {
+        let mut inflater = Inflater::new(true, max);
+        loop {
+            self.fill().await?;
+            match inflater.push(&self.plain[self.pos..]) {
+                Ok((used, ended)) => {
+                    self.pos += used;
+                    if ended {
+                        return Ok(Ok(inflater.into_rows()));
+                    }
+                }
+                Err(fault) => return Ok(Err(fault)),
+            }
+        }
+    }
+
     /// Reads a multiline block through its terminating `.` line and returns it
     /// still dot-stuffed, without the terminator. The caller is positioned right
     /// after the status line, which counts as a line start.
     pub(super) async fn body(&mut self, max: usize) -> Result<Vec<u8>> {
         let mut body = Vec::new();
         loop {
-            if self.pos == self.plain.len() {
-                self.settle().await;
-                timeout(IO_TIMEOUT, self.refill())
-                    .await
-                    .map_err(|_| Error::Interrupted)??;
-            }
+            self.fill().await?;
             let from = body.len();
             body.extend_from_slice(&self.plain[self.pos..]);
             if let Some(end) = terminator(&body, from) {
