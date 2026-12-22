@@ -1,3 +1,4 @@
+import { playbackSettings, workSchedule } from "./test-fixtures";
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, onTestFinished, describe, expect, it, vi } from "vitest";
@@ -818,6 +819,8 @@ async function setupPhase5Workspace() {
         sw.enabled = body.enabled;
         return Response.json({ switch: sw });
       }
+      if (url === "/api/v1/automation/schedule") return Response.json(workSchedule);
+      if (url === "/api/v1/settings/playback") return Response.json(playbackSettings);
       if (url === "/api/v1/settings/profile" && method === "GET") return Response.json(profile);
       if (url === "/api/v1/settings/profile") {
         profile = {

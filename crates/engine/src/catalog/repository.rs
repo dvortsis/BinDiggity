@@ -1719,6 +1719,21 @@ impl SqliteCatalog {
         Ok(counts)
     }
 
+    /// The subject of the file's first article, exactly as it was posted.
+    pub fn original_subject(&self, file_id: FileId) -> Result<Option<String>, ContractError> {
+        use rusqlite::OptionalExtension;
+        self.lock()?
+            .conn
+            .query_row(
+                "SELECT a.raw_subject FROM file_segments s JOIN articles a USING(article_id)
+                 WHERE s.file_id=?1 ORDER BY s.variant_id, s.part_number LIMIT 1",
+                [file_id.get()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(persistence)
+    }
+
     pub fn get_file_segments(&self, file_id: FileId) -> Result<Vec<FileSegmentRef>, ContractError> {
         let handle = self.lock()?;
         let mut stmt = handle

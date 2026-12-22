@@ -345,7 +345,7 @@ export class ApiClient {
     return this.request("DELETE", `/api/v1/groups/${encodeURIComponent(groupId)}`, options);
   }
 
-  getFile(fileId: DecimalId): Promise<FileRowDto> {
+  getFile(fileId: DecimalId): Promise<FileRowDto & { original_subject?: string | null }> {
     return this.request("GET", `/api/v1/files/${encodeURIComponent(fileId)}`);
   }
 

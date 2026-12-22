@@ -28,7 +28,7 @@
 .facet-list > li, .thread-line { padding-block: .4rem; border-block-end: 1px solid var(--border-soft); }
 .category-actions { margin-inline-start: auto; }
 .facet-list .item-count, .thread-line > span, .tab-count { color: var(--muted); }
-.content-tabs [role="tab"][aria-selected="true"] .tab-count { color: inherit; }
+.section-tabs [role="tab"][aria-selected="true"] .tab-count { color: inherit; }
 .category-delete-dialog { background: var(--surface); color: var(--text); border: 1px solid var(--border-soft); max-inline-size: min(36rem, 95vw); }
 .category-delete-dialog label { display: block; }
 .category-delete-dialog .danger-btn { color: var(--danger); background: var(--danger-soft); }

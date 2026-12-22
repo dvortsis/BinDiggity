@@ -3,6 +3,7 @@ import type { ApiClient } from "../api";
 import type { AutomationSwitchDto, EffectiveLimitsDto, NewsgroupDto, ProfileSettingsDto, ProviderDto, ProviderStatsDto, ResourceProfile } from "../contracts";
 import { defaultAppearancePreferences, FONT_SCALES, resolvePaletteTokens, SKINS, type AppearancePreferences, type FontScale } from "../skins";
 import { ProvidersPanel } from "./ProvidersPanel";
+import { PlaybackPanel } from "./PlaybackPanel";
 import { SchedulePanel } from "./SchedulePanel";
 import { ShortcutReference } from "./ShortcutsDialog";
 import { formatUtc, StorageBackupPanel } from "./StorageBackupPanel";
@@ -96,8 +97,6 @@ function ProfileForm({ confirmed, save }: {
     {op.error && <p role="alert">{op.error}</p>}</>;
 }
 
-/** Switches the job runner actually reads. The rest are stored for features that are not built yet. */
-const ACTIVE_SWITCHES = new Set(["offline_mode", "pause_all", "optional_automation", "auto_crawl", "auto_prefetch"]);
 
 type Switches = ReturnType<typeof useResource<{switches: AutomationSwitchDto[]}>>;
 function Automation({ client, providers, switches, pendingSwitch, onSwitch }: {
@@ -121,9 +120,9 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch }: {
     <ul className="member-list">{switches.data?.switches.map(s => <li key={s.switch_key} className="inventory-row">
       <label><input type="checkbox" checked={s.enabled} disabled={pendingSwitch !== null} onChange={e => onSwitch(s.switch_key, e.target.checked)} />
         {humanizeKey(s.switch_key)}</label>
-      {!ACTIVE_SWITCHES.has(s.switch_key) && <span className="badge badge-info status-badge" title="This setting is saved but the engine does not act on it yet.">Not yet active</span>}
       <small>Updated {formatUtc(s.updated_at_utc)}</small></li>)}</ul></section>
-    <SchedulePanel client={client} providers={providers.data?.providers ?? []} onSwitchesChanged={() => void switches.refresh()}/></div>;
+    <SchedulePanel client={client} providers={providers.data?.providers ?? []} onSwitchesChanged={() => void switches.refresh()}/>
+    <PlaybackPanel client={client}/></div>;
 }
 
 type Providers = ReturnType<typeof useResource<{providers: ProviderDto[]}>>;

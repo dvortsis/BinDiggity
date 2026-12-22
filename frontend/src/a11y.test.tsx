@@ -1,3 +1,4 @@
+import { playbackSettings, workSchedule } from "./test-fixtures";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -67,6 +68,7 @@ async function mount() {
     "/api/v1/saved-searches": {searches: []}, "/api/v1/bookmarks": {bookmarks: []},
     "/api/v1/virtual-scopes": {scopes: []}, "/api/v1/providers/stats": {providers: []},
     "/api/v1/automation/switches": {switches: [{switch_key: "pause_all", enabled: false}]},
+    "/api/v1/automation/schedule": workSchedule, "/api/v1/settings/playback": playbackSettings,
     "/api/v1/settings/profile": {profile_name: "balanced", effective_limits: {
       max_connections_per_provider: 4, prefetch_window: 2, batch_size: 100, max_concurrent_downloads: 1,
     }},

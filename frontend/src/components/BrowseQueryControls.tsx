@@ -24,7 +24,7 @@ const CONTENT_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveI
 export function ContentTabs({ value, onChange, counts }: {
   value: ContentType; onChange: (value: ContentType) => void; counts?: Partial<Record<ContentType, number>>;
 }) {
-  return <div className="tablist content-tabs" role="tablist" aria-label="Content type">
+  return <div className="tablist section-tabs" role="tablist" aria-label="Content type">
     {contentTypes.map((type, i) => { const Icon = CONTENT_ICONS[type];
       return <button type="button" role="tab" key={type} id={"tab-" + type}
       aria-selected={type === value} aria-controls="browse-content-panel" tabIndex={type === value ? 0 : -1}

@@ -22,7 +22,6 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   color: var(--accent-text); background: var(--accent); border-color: var(--accent);
 }
 .nav-rail button[aria-current="page"]:hover { background: var(--rail-active-bg); color: var(--rail-active-text); }
-.content-tabs [role="tab"][aria-selected="true"]:hover { background: var(--accent-fill); color: var(--accent-text); }
 .data-table .card-actions button:not(:disabled):hover {
   background: var(--accent-soft); color: var(--text); border-color: var(--accent);
 }

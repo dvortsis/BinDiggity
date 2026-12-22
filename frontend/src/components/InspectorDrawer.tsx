@@ -63,7 +63,7 @@ function Drawer(props: InspectorDrawerProps) {
         <FileActions {...props} file={item} />
         <button type="button" className="wide-button" onClick={() => props.onViewer(item)}><ExternalIcon size={16} />Open Viewer</button>
         <h3 className="drawer-subheading">Details</h3>
-        <FileMetadata file={item} />
+        <FileMetadata client={props.client} file={item} />
         {item.content_type === "archives" && <ArchiveMembers client={props.client} fileId={item.file_id} />}
       </section> : <SetInspector key={item.set_id} {...props} set={item} />}
     {(!item || "set_id" in item) && <Grouping key={props.contentType} {...props} />}

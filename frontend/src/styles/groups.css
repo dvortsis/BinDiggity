@@ -14,15 +14,23 @@
 .group-controls {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-3);
+  align-items: end;
+  gap: var(--space-3) var(--space-4);
 }
 
 .group-controls label {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.group-controls label:has(> input[type="checkbox"]) {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+  min-height: 40px;
 }
+
+nav.group-controls { align-items: center; }
 
 .group-description {
   margin: var(--space-1) 0 0;

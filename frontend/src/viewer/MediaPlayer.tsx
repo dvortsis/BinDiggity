@@ -23,11 +23,11 @@ export interface MediaPlayerProps {
 }
 
 export function MediaPlayer(props: MediaPlayerProps) {
-  const { file } = props;
+  const { client, file } = props;
   const playable = file.content_type === "photos" || file.content_type === "videos";
   return <div className="media-stage">
     {file.content_type === "photos" ? <PhotoStage {...props} /> : file.content_type === "videos" ? <VideoStage {...props} /> : null}
-    {playable ? <details><summary>File metadata</summary><FileMetadata file={file} /></details> : <FileMetadata file={file} />}
+    {playable ? <details><summary>File metadata</summary><FileMetadata client={client} file={file} /></details> : <FileMetadata client={client} file={file} />}
   </div>;
 }
 

@@ -1579,6 +1579,7 @@ async fn single_file(State(s): State<Arc<AppState>>, Path(id): Path<FileId>) -> 
     let mut row = serialize_file_row(&file);
     row["is_personally_hidden"] = json!(file.is_personally_hidden);
     row["is_personally_blocked"] = json!(file.is_personally_blocked);
+    row["original_subject"] = json!(s.catalog.original_subject(id)?);
     Ok(json_ok(row))
 }
 async fn retry_job(State(s): State<Arc<AppState>>, Path(id): Path<JobId>) -> ApiResult {
