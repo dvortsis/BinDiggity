@@ -1,12 +1,18 @@
 //! TLS-only NNTP reader. Each lease owns its session through the final CRLF.
 
+pub mod diagnostics;
+mod governor;
 #[cfg(test)]
 mod tests;
 mod wire;
+mod xzver;
 use crate::jobs::date_search::DateSearch;
 use bindiggity_contracts::{
     EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
 };
+pub use diagnostics::{ConnectionProbe, ConnectionReport, ThroughputLimits, ThroughputReport};
+use governor::{BODY_ESTIMATE, OVERVIEW_ROW_ESTIMATE, Reservation, Slot, Slots, Tap};
+pub use governor::{MIN_BANDWIDTH, Meter, NetworkGovernor};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde::{Deserialize, Serialize};
@@ -14,12 +20,11 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use wire::{IO_TIMEOUT, Wire};
@@ -51,6 +56,8 @@ pub enum Error {
     Status(u16),
     #[error("article number scope or identity conflict")]
     EpochConflict,
+    #[error("provider usage allowance reached")]
+    AllowanceExhausted,
 }
 
 impl From<std::io::Error> for Error {
@@ -68,9 +75,10 @@ impl Error {
     pub fn failure_class(&self) -> FailureClass {
         match self {
             Self::Status(423 | 430 | 411) => FailureClass::SourceAbsent,
-            Self::Status(480..=483 | 502) | Self::Configuration | Self::Tls => {
-                FailureClass::UserOrConfigAction
-            }
+            Self::Status(480..=483 | 502)
+            | Self::Configuration
+            | Self::Tls
+            | Self::AllowanceExhausted => FailureClass::UserOrConfigAction,
             Self::Status(500 | 501 | 503) => FailureClass::UnsupportedOrAmbiguous,
             Self::Protocol | Self::EpochConflict => FailureClass::IntegrityOrSecurity,
             Self::Limit => FailureClass::ResourcePressure,
@@ -117,21 +125,68 @@ struct PoolInner {
     max_connections: NonZeroUsize,
     connector: TlsConnector,
     name: ServerName<'static>,
-    permits: Arc<Semaphore>,
-    /// Callers blocked in `acquire` because every connection is leased.
-    waiting: AtomicUsize,
-    /// How often long-running work went on without a connection it could have used.
-    shortages: AtomicU64,
+    slots: Arc<Slots>,
+    /// The provider's configured maximum. Other limits may only lower it.
+    connection_cap: usize,
+    tap: Mutex<Tap>,
     idle: Mutex<Vec<(Instant, Session)>>,
     /// The last search for a date window in each group, to continue or reuse.
     date_searches: Mutex<BTreeMap<String, (Instant, DateSearch)>>,
+    counters: Counters,
+    compressed: CompressedOverview,
+}
+
+/// How `XZVER` works out with this provider. A provider that offers it but answers
+/// badly is asked for plain overview until the pool is rebuilt.
+#[derive(Default)]
+struct CompressedOverview {
+    replies: AtomicU64,
+    /// Replies in a row that broke off. One may be an ordinary lost connection.
+    broken: AtomicU64,
+    off: AtomicBool,
+}
+
+const MAX_BROKEN_COMPRESSED_REPLIES: u64 = 2;
+
+impl CompressedOverview {
+    fn give_up(&self, reason: &dyn std::fmt::Display) {
+        if !self.off.swap(true, Ordering::Relaxed) {
+            tracing::warn!(%reason, "compressed overview does not work; using plain overview");
+        }
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    connect_limit_errors: AtomicU64,
+    transient_errors: AtomicU64,
+    completed_commands: AtomicU64,
+    /// How often long-running work went on without a connection it could have used.
+    shortages: AtomicU64,
+}
+
+/// A pool's current occupancy and its running totals since it was built.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PoolLoad {
+    pub active: usize,
+    pub waiting: usize,
+    pub active_limit: usize,
+    pub hard_cap: usize,
+    /// Sign-in attempts that the provider refused because of its own connection limit.
+    pub connect_limit_errors: u64,
+    pub transient_errors: u64,
+    pub completed_commands: u64,
+    /// See [`Pool::shortages`].
+    pub shortages: u64,
+    /// Bytes this provider account transferred while the application has been running.
+    pub bytes_received: u64,
 }
 
 /// Long enough to size a crawl and then start it, short enough to notice renumbering.
 const DATE_SEARCH_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The right to hold one connection of a pool.
-pub(crate) struct Reservation(OwnedSemaphorePermit);
+pub(crate) struct ReservedSlot(Slot);
 
 #[derive(Clone)]
 pub struct Pool(Arc<PoolInner>);
@@ -154,7 +209,7 @@ impl Pool {
         max_connections: NonZeroUsize,
         starttls: bool,
     ) -> Result<Self> {
-        if max_connections.get() > Semaphore::MAX_PERMITS || endpoint.id.get() <= 0 {
+        if endpoint.id.get() <= 0 {
             return Err(Error::Configuration);
         }
         let name =
@@ -166,18 +221,94 @@ impl Pool {
         .map_err(|_| Error::Configuration)?
         .with_root_certificates(endpoint.roots.clone())
         .with_no_client_auth();
+        let governor = Arc::new(NetworkGovernor::default());
+        let tap = Tap {
+            meter: governor.meter(endpoint.id),
+            governor,
+        };
         Ok(Self(Arc::new(PoolInner {
             endpoint,
             starttls,
             max_connections,
             connector: TlsConnector::from(Arc::new(config)),
             name,
-            permits: Arc::new(Semaphore::new(max_connections.get())),
-            waiting: AtomicUsize::new(0),
-            shortages: AtomicU64::new(0),
+            slots: Arc::new(Slots::new(max_connections.get())),
+            connection_cap: max_connections.get(),
+            tap: Mutex::new(tap),
+            counters: Counters::default(),
+            compressed: CompressedOverview::default(),
             idle: Mutex::default(),
             date_searches: Mutex::default(),
         })))
+    }
+
+    /// Reports usage to, and takes limits from, a governor shared with other pools.
+    pub fn attach_governor(&self, governor: Arc<NetworkGovernor>) {
+        *self.0.tap.lock().expect("pool tap lock") = Tap {
+            meter: governor.meter(self.endpoint_id()),
+            governor,
+        };
+    }
+
+    fn tap(&self) -> Tap {
+        self.0.tap.lock().expect("pool tap lock").clone()
+    }
+
+    /// This provider's usage counter.
+    pub fn meter(&self) -> Arc<Meter> {
+        self.tap().meter
+    }
+
+    pub fn connection_cap(&self) -> usize {
+        self.0.connection_cap
+    }
+
+    pub fn connection_limit(&self) -> usize {
+        self.0.slots.load().2
+    }
+
+    /// Lowers concurrency below the user's limit, for automatic tuning. Open connections finish
+    /// normally.
+    pub fn set_active_limit(&self, limit: usize) {
+        self.0.slots.set_soft(limit.max(1));
+    }
+
+    pub fn load(&self) -> PoolLoad {
+        let (active, waiting, active_limit, hard_cap) = self.0.slots.load();
+        let counters = &self.0.counters;
+        PoolLoad {
+            active,
+            waiting,
+            active_limit,
+            hard_cap,
+            connect_limit_errors: counters.connect_limit_errors.load(Ordering::Relaxed),
+            transient_errors: counters.transient_errors.load(Ordering::Relaxed),
+            completed_commands: counters.completed_commands.load(Ordering::Relaxed),
+            shortages: counters.shortages.load(Ordering::Relaxed),
+            bytes_received: self.meter().transferred(),
+        }
+    }
+
+    fn count_error(&self, error: &Error, connecting: bool) {
+        let counters = &self.0.counters;
+        if connecting && matches!(error, Error::Status(400 | 502)) {
+            counters
+                .connect_limit_errors
+                .fetch_add(1, Ordering::Relaxed);
+        } else if error.failure_class() == FailureClass::TransientRemote {
+            counters.transient_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Applies at once, also to callers already waiting. The result stays within 1 and the
+    /// provider's configured maximum, and open connections are never cut.
+    pub fn set_connection_limit(&self, limit: usize) {
+        let limit = limit.clamp(1, self.0.connection_cap);
+        if limit < self.connection_limit() {
+            // Parked sessions still occupy the account's connections.
+            self.0.idle.lock().expect("idle pool lock").clear();
+        }
+        self.0.slots.set_hard(limit);
     }
 
     pub(crate) fn take_date_search(&self, group: &str) -> Option<(Instant, DateSearch)> {
@@ -193,59 +324,58 @@ impl Pool {
 
     /// Connections nobody has leased right now.
     pub fn spare(&self) -> usize {
-        self.0.permits.available_permits()
+        self.0.slots.spare()
     }
 
     /// Whether someone is waiting for a connection. Long-running users such as
     /// crawls check this between requests and hand theirs over.
     pub fn contended(&self) -> bool {
-        self.0.waiting.load(Ordering::Acquire) > 0
+        self.0.slots.load().1 > 0
     }
 
-    async fn permit(&self) -> Result<OwnedSemaphorePermit> {
-        struct Waiting<'a>(&'a AtomicUsize);
-        impl Drop for Waiting<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        if let Ok(permit) = self.0.permits.clone().try_acquire_owned() {
-            return Ok(permit);
-        }
-        self.0.waiting.fetch_add(1, Ordering::AcqRel);
-        let _waiting = Waiting(&self.0.waiting);
-        self.0
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Interrupted)
+    /// Overview replies that arrived compressed by `XZVER` and were used.
+    pub fn compressed_overviews(&self) -> u64 {
+        self.0.compressed.replies.load(Ordering::Relaxed)
     }
 
-    /// Running count of the times a crawl had a request ready and no connection to
-    /// send it on. Crawls do not wait for connections, so `contended` stays false;
+    /// Running count of the times a crawl or download had a request ready and no connection
+    /// to send it on. They do not wait for connections, so `contended` stays false;
     /// whoever tunes the connection limit has to look at this as well.
     pub fn shortages(&self) -> u64 {
-        self.0.shortages.load(Ordering::Relaxed)
+        self.0.counters.shortages.load(Ordering::Relaxed)
+    }
+
+    /// How many requests a download may have under way, at most `max`. Ask again while it
+    /// runs, because the limit changes.
+    pub(crate) fn lanes(pools: &[Self], max: usize) -> usize {
+        pools
+            .first()
+            .map_or(1, Self::connection_limit)
+            .clamp(1, max)
     }
 
     pub(crate) fn note_shortage(&self) {
-        self.0.shortages.fetch_add(1, Ordering::Relaxed);
+        self.0.counters.shortages.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Reserve a connection only when at least one more stays free for others.
-    pub(crate) fn reserve_beyond_last(&self) -> Option<Reservation> {
-        let mut two = self.0.permits.clone().try_acquire_many_owned(2).ok()?;
-        two.split(1).map(Reservation)
+    pub(crate) fn reserve_beyond_last(&self) -> Option<ReservedSlot> {
+        self.0.slots.take_beyond_last().map(ReservedSlot)
     }
 
     pub async fn acquire(&self) -> Result<Client> {
-        let permit = self.permit().await?;
-        self.connect(Reservation(permit)).await
+        if self.meter().exhausted() {
+            return Err(Error::AllowanceExhausted);
+        }
+        self.connect(ReservedSlot(self.0.slots.take().await)).await
     }
 
     /// Open or reuse a session for a connection that is already reserved.
-    pub(crate) async fn connect(&self, Reservation(permit): Reservation) -> Result<Client> {
+    pub(crate) async fn connect(&self, ReservedSlot(slot): ReservedSlot) -> Result<Client> {
+        let tap = self.tap();
+        if tap.meter.exhausted() {
+            return Err(Error::AllowanceExhausted);
+        }
         // Providers close idle sessions; reusing one that sat too long only
         // produces a transient failure, so drop those and connect fresh.
         let idle = {
@@ -256,57 +386,71 @@ impl Pool {
         let fresh = idle.is_none();
         let session = match idle {
             Some(session) => session,
-            None => {
-                let endpoint = &self.0.endpoint;
-                let mut tcp = timeout(
-                    IO_TIMEOUT,
-                    TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
-                )
+            None => async { self.secure(self.dial().await?, tap).await }
                 .await
-                .map_err(|_| Error::Interrupted)??;
-                if self.0.starttls {
-                    timeout(IO_TIMEOUT, negotiate_starttls(&mut tcp))
-                        .await
-                        .map_err(|_| Error::Tls)?
-                        .map_err(|_| Error::Tls)?;
-                }
-                let tls = timeout(
-                    IO_TIMEOUT,
-                    self.0.connector.connect(self.0.name.clone(), tcp),
-                )
-                .await
-                .map_err(|_| {
-                    if self.0.starttls {
-                        Error::Tls
-                    } else {
-                        Error::Interrupted
-                    }
-                })?
-                .map_err(|e| {
-                    if self.0.starttls || e.kind() == std::io::ErrorKind::InvalidData {
-                        Error::Tls
-                    } else {
-                        Error::Interrupted
-                    }
-                })?;
-                Session {
-                    wire: Wire::new(tls),
-                    capabilities: Capabilities::new(),
-                }
-            }
+                .inspect_err(|err| self.count_error(err, true))?,
         };
-        let mut client = Client {
-            pool: self.clone(),
-            session: Some(session),
-            _permit: permit,
-            ready: !fresh,
-            group: None,
-        };
+        let mut client = self.client(session, slot, !fresh);
         if fresh && let Err(error) = client.initialize().await {
             client.ready = false;
+            self.count_error(&error, true);
             return Err(error);
         }
         Ok(client)
+    }
+
+    fn client(&self, session: Session, slot: Slot, ready: bool) -> Client {
+        Client {
+            pool: self.clone(),
+            session: Some(session),
+            reservation: None,
+            _slot: slot,
+            ready,
+            signing_in: false,
+            group: None,
+        }
+    }
+
+    async fn dial(&self) -> Result<TcpStream> {
+        let endpoint = &self.0.endpoint;
+        Ok(timeout(
+            IO_TIMEOUT,
+            TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+        )
+        .await
+        .map_err(|_| Error::Interrupted)??)
+    }
+
+    async fn secure(&self, mut tcp: TcpStream, tap: Tap) -> Result<Session> {
+        if self.0.starttls {
+            timeout(IO_TIMEOUT, negotiate_starttls(&mut tcp))
+                .await
+                .map_err(|_| Error::Tls)?
+                .map_err(|_| Error::Tls)?;
+        }
+        let tls = timeout(
+            IO_TIMEOUT,
+            self.0.connector.connect(self.0.name.clone(), tcp),
+        )
+        .await
+        .map_err(|_| {
+            if self.0.starttls {
+                Error::Tls
+            } else {
+                Error::Interrupted
+            }
+        })?
+        .map_err(|e| {
+            if self.0.starttls || e.kind() == std::io::ErrorKind::InvalidData {
+                Error::Tls
+            } else {
+                Error::Interrupted
+            }
+        })?;
+        Ok(Session {
+            wire: Wire::new(tls, tap),
+            capabilities: Capabilities::new(),
+        })
     }
 }
 
@@ -358,8 +502,11 @@ pub struct ActiveGroupEntry {
 pub struct Client {
     pool: Pool,
     session: Option<Session>,
-    _permit: OwnedSemaphorePermit,
+    /// Estimate held for the response now being read.
+    reservation: Option<Reservation>,
+    _slot: Slot,
     ready: bool,
+    signing_in: bool,
     group: Option<(GroupId, EpochId)>,
 }
 
@@ -393,7 +540,31 @@ impl Client {
         Ok((code, line.get(4..).unwrap_or_default().to_vec()))
     }
 
+    /// Refuses a transfer that could pass the provider's allowance. The session stays usable.
+    fn reserve(&mut self, estimate: u64) -> Result<Reservation> {
+        self.pool.meter().reserve(estimate)
+    }
+
     async fn command(&mut self, command: &str, expected: &[u16]) -> Result<(u16, Vec<u8>)> {
+        let result = self.exchange(command, expected).await;
+        match &result {
+            Ok(_) => {
+                self.pool
+                    .0
+                    .counters
+                    .completed_commands
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            // Sign-in failures are counted once, by `acquire`.
+            Err(error) if !self.signing_in => {
+                self.pool.count_error(error, false);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn exchange(&mut self, command: &str, expected: &[u16]) -> Result<(u16, Vec<u8>)> {
         if !self.ready {
             return Err(Error::Interrupted);
         }
@@ -401,6 +572,7 @@ impl Client {
             return Err(Error::Configuration);
         }
         self.ready = false;
+        self.reservation = None;
         self.session().wire.command(command).await?;
         let (code, detail) = self.status().await?;
         if !expected.contains(&code) {
@@ -412,6 +584,13 @@ impl Client {
     }
 
     async fn initialize(&mut self) -> Result<()> {
+        self.signing_in = true;
+        let result = self.sign_in().await;
+        self.signing_in = false;
+        result
+    }
+
+    async fn sign_in(&mut self) -> Result<()> {
         if !self.pool.0.starttls {
             let (greeting, _) = self.status().await?;
             if !matches!(greeting, 200 | 201) {
@@ -527,6 +706,9 @@ impl Client {
             Some(w) => format!("LIST {verb} {w}"),
             None => format!("LIST {verb}"),
         };
+        if self.pool.meter().exhausted() {
+            return Err(Error::AllowanceExhausted);
+        }
         self.command(&command, &[215]).await?;
         timeout(LIST_DEADLINE, async {
             let mut block = Block::new(self);
@@ -658,7 +840,7 @@ impl Client {
 
         let deadline = Instant::now() + OVERVIEW_DEADLINE;
         let mut summary = OverviewStreamSummary::default();
-        let Some(mut block) = timeout_at(deadline, self.overview_block(first, last))
+        let Some(mut rows) = timeout_at(deadline, self.overview_rows(first, last))
             .await
             .map_err(|_| Error::Interrupted)??
         else {
@@ -672,7 +854,7 @@ impl Client {
             if Instant::now() >= deadline {
                 return Err(Error::Interrupted);
             }
-            let Some(line) = timeout_at(deadline, block.next_line())
+            let Some(line) = timeout_at(deadline, rows.next_line())
                 .await
                 .map_err(|_| Error::Interrupted)??
             else {
@@ -702,7 +884,8 @@ impl Client {
             }
         }
         // next_line consumed the dot. Guard the lease during the final callback too.
-        block.client.ready = false;
+        let client = rows.client();
+        client.ready = false;
         if !chunk.records.is_empty() || !chunk.unresolved.is_empty() {
             summary.deliver(chunk, &mut on_chunk)?;
         }
@@ -711,15 +894,15 @@ impl Client {
         }
         summary.unresolved_numbers.sort_unstable();
         summary.unresolved_numbers.dedup();
-        block.client.ready = true;
+        client.ready = true;
         Ok(summary)
     }
 
-    async fn overview_block(
+    async fn overview_rows(
         &mut self,
         first: ScopedArticleNumber,
         last: ScopedArticleNumber,
-    ) -> Result<Option<Block<'_>>> {
+    ) -> Result<Option<Rows<'_>>> {
         if self.number(first.article_number)? != first || self.number(last.article_number)? != last
         {
             return Err(Error::EpochConflict);
@@ -735,6 +918,16 @@ impl Client {
             return Err(Error::Configuration);
         }
         let range = format!("{lo}-{hi}");
+        let reservation = self.reserve((hi - lo + 1).saturating_mul(OVERVIEW_ROW_ESTIMATE))?;
+        if self.offers_xzver()
+            && let Some(rows) = self.compressed_overview(&range).await?
+        {
+            return Ok(Some(Rows::Unpacked {
+                client: self,
+                rows,
+                at: 0,
+            }));
+        }
         let result = if self.capabilities().contains_key("OVER") {
             self.command(&format!("OVER {range}"), &[224]).await
         } else {
@@ -755,7 +948,74 @@ impl Client {
                 res?;
             }
         }
-        Ok(Some(Block::new(self)))
+        self.reservation = Some(reservation);
+        Ok(Some(Rows::Wire(Block::new(self))))
+    }
+
+    fn offers_xzver(&mut self) -> bool {
+        self.pool.0.endpoint.compress
+            && !self.pool.0.compressed.off.load(Ordering::Relaxed)
+            && self.capabilities().contains_key("XZVER")
+            && !self.session().wire.compressed()
+    }
+
+    /// The rows from `XZVER`, or `None` when plain overview has to be asked for on
+    /// this connection. An empty range is left to plain overview as well.
+    async fn compressed_overview(&mut self, range: &str) -> Result<Option<Vec<u8>>> {
+        let pool = self.pool.clone();
+        let state = &pool.0.compressed;
+        match self.command(&format!("XZVER {range}"), &[224]).await {
+            Ok(_) => {}
+            Err(Error::Status(420 | 423)) => return Ok(None),
+            Err(Error::Status(code)) if self.ready => {
+                state.give_up(&format_args!("status {code}"));
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        // Compression that makes a reply larger than the plain one is of no use.
+        let reply = async {
+            let wire = &mut self.session().wire;
+            if wire.peek().await? != 0x78 {
+                let body = wire.body(MAX_OVERVIEW_BYTES).await?;
+                return Ok((true, xzver::unpack(&body, MAX_OVERVIEW_BYTES)));
+            }
+            let rows = wire.zlib(MAX_OVERVIEW_BYTES).await?;
+            // The terminator is either the last thing in the stream or follows it.
+            let ended = |rows: &[u8]| rows == b".\r\n" || rows.ends_with(b"\r\n.\r\n");
+            if rows.as_deref().is_ok_and(|rows| !ended(rows)) && wire.line().await? != b"." {
+                return Err(Error::Protocol);
+            }
+            // Without a complete stream there is no telling where the reply ends.
+            Ok((rows.is_ok(), rows))
+        };
+        let (in_step, rows) = match reply.await {
+            Ok(reply) => reply,
+            Err(error) => {
+                if state.broken.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_BROKEN_COMPRESSED_REPLIES
+                {
+                    state.give_up(&error);
+                }
+                return Err(error);
+            }
+        };
+        self.ready = in_step;
+        state.broken.store(0, Ordering::Relaxed);
+        match rows {
+            Ok(rows) => {
+                state.replies.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(rows))
+            }
+            Err(fault) => {
+                state.give_up(&fault);
+                if in_step {
+                    Ok(None)
+                } else {
+                    // The caller asks again on a new connection, without compression.
+                    Err(Error::Interrupted)
+                }
+            }
+        }
     }
 
     async fn article_command(
@@ -799,7 +1059,9 @@ impl Client {
     }
 
     pub async fn body(&mut self, selector: Selector<'_>) -> Result<Block<'_>> {
+        let reservation = self.reserve(BODY_ESTIMATE)?;
         self.article_command("BODY", selector, 222).await?;
+        self.reservation = Some(reservation);
         Ok(Block::new(self))
     }
 
@@ -811,7 +1073,27 @@ impl Client {
     /// and the others continue. An `Err` return means the session broke, and
     /// commands without an outcome were not answered. Cancelling retires the
     /// session, because later responses are still on the wire.
+    ///
+    /// Only as many commands are sent as the provider's allowance admits. When it refuses
+    /// some, the result is [`Error::AllowanceExhausted`] and the session stays usable.
     pub async fn bodies<F, Fut>(
+        &mut self,
+        message_ids: &[&str],
+        max_body_bytes: usize,
+        each: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, Result<Vec<u8>>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let result = self.pipeline(message_ids, max_body_bytes, each).await;
+        if let Err(error) = &result {
+            self.pool.count_error(error, false);
+        }
+        result
+    }
+
+    async fn pipeline<F, Fut>(
         &mut self,
         message_ids: &[&str],
         max_body_bytes: usize,
@@ -827,11 +1109,22 @@ impl Client {
         if message_ids.is_empty() {
             return Ok(());
         }
+        if message_ids
+            .iter()
+            .any(|id| !message_id(id) || id.len() > 500)
+        {
+            return Err(Error::Configuration);
+        }
+        let reservations: Vec<_> = message_ids
+            .iter()
+            .map_while(|_| self.reserve(BODY_ESTIMATE).ok())
+            .collect();
+        let admitted = &message_ids[..reservations.len()];
+        if admitted.is_empty() {
+            return Err(Error::AllowanceExhausted);
+        }
         let mut commands = String::new();
-        for (i, id) in message_ids.iter().enumerate() {
-            if !message_id(id) || id.len() > 500 {
-                return Err(Error::Configuration);
-            }
+        for (i, id) in admitted.iter().enumerate() {
             if i > 0 {
                 commands.push_str("\r\n");
             }
@@ -840,7 +1133,7 @@ impl Client {
         }
         self.ready = false;
         self.session().wire.command(&commands).await?;
-        for (i, id) in message_ids.iter().enumerate() {
+        for (i, (id, reservation)) in admitted.iter().zip(reservations).enumerate() {
             let (code, detail) = self.status().await?;
             let outcome = if code == 222 {
                 Self::check_article_reply(&detail, Selector::MessageId(id))?;
@@ -850,16 +1143,27 @@ impl Client {
             } else {
                 return Err(Error::Status(code));
             };
-            if i + 1 == message_ids.len() {
+            drop(reservation);
+            self.pool
+                .0
+                .counters
+                .completed_commands
+                .fetch_add(1, Ordering::Relaxed);
+            if i + 1 == admitted.len() {
                 self.ready = true;
             }
             each(i, outcome).await;
+        }
+        if admitted.len() < message_ids.len() {
+            return Err(Error::AllowanceExhausted);
         }
         Ok(())
     }
 
     pub async fn article(&mut self, selector: Selector<'_>) -> Result<Block<'_>> {
+        let reservation = self.reserve(BODY_ESTIMATE)?;
         self.article_command("ARTICLE", selector, 220).await?;
+        self.reservation = Some(reservation);
         Ok(Block::new(self))
     }
 
@@ -1089,6 +1393,42 @@ impl YencBlockError {
     }
 }
 
+/// Overview rows, read from the connection or unpacked from a compressed reply.
+enum Rows<'a> {
+    Wire(Block<'a>),
+    Unpacked {
+        client: &'a mut Client,
+        rows: Vec<u8>,
+        at: usize,
+    },
+}
+
+impl<'a> Rows<'a> {
+    async fn next_line(&mut self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Wire(block) => block.next_line().await,
+            Self::Unpacked { rows, at, .. } => {
+                let rest = &rows[*at..];
+                // Some servers compress the terminator too.
+                if rest.is_empty() || rest == b".\r\n" {
+                    return Ok(None);
+                }
+                let len = memchr::memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
+                *at += len;
+                let line = rest[..len].strip_suffix(b"\n").unwrap_or(&rest[..len]);
+                Ok(Some(line.strip_suffix(b"\r").unwrap_or(line).to_vec()))
+            }
+        }
+    }
+
+    fn client(self) -> &'a mut Client {
+        match self {
+            Self::Wire(block) => block.client,
+            Self::Unpacked { client, .. } => client,
+        }
+    }
+}
+
 pub struct Block<'a> {
     client: &'a mut Client,
     done: bool,
@@ -1128,6 +1468,7 @@ impl<'a> Block<'a> {
         let mut line = self.client.session().wire.line().await?;
         if line == b"." {
             self.client.ready = true;
+            self.client.reservation = None;
             return Ok(None);
         }
         if line.starts_with(b".") {

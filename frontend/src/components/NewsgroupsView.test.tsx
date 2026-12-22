@@ -254,10 +254,10 @@ it("debounces directory searches and shows only available metadata for each grou
   expect(search).toHaveBeenLastCalledWith(expect.objectContaining({ q: "photos", offset: 0 }));
   const [unknown, indexed] = panel.querySelectorAll("li");
   expect(unknown.textContent).toContain("120 headers");
-  expect(unknown.textContent).not.toMatch(/Photos|Videos|Archives|Unidentified/);
+  expect(unknown.textContent).not.toMatch(/\d photos|videos|archives|unidentified/i);
   expect(indexed.textContent).toContain("Indexed photos");
-  expect(indexed.textContent).toContain("Photos 4");
-  expect(indexed.textContent).toContain("Archives 1");
+  expect(indexed.textContent).toContain("4 photos");
+  expect(indexed.textContent).toContain("1 archives");
 });
 
 it("pages directory results and returns to the first page when filtering", async () => {

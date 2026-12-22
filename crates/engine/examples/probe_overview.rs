@@ -10,7 +10,7 @@
 //!
 //! Reads about 22,000 headers (some 6 MB) per connection, and the same again if
 //! the provider offers compression. Pipelining can save at most the "first line"
-//! share of a request.
+//! share of a request. With XZVER the first line includes the whole transfer.
 
 use bindiggity_contracts::{EpochId, GroupId, ProviderEndpointId, ScopedArticleNumber};
 use bindiggity_engine::nntp::{Endpoint, Pool, default_root_cert_store};
@@ -116,16 +116,16 @@ async fn main() -> Result<(), Error> {
         let client = pool.acquire().await?;
         if !compress {
             println!("capabilities: {:?}", client.capabilities());
-        } else if !client
-            .capabilities()
-            .get("COMPRESS")
-            .is_some_and(|methods| methods.iter().any(|m| m == "DEFLATE"))
+        } else if !["COMPRESS", "XZVER"]
+            .iter()
+            .any(|name| client.capabilities().contains_key(*name))
         {
-            println!("the provider does not offer COMPRESS DEFLATE");
+            println!("the provider offers no compression that BinDiggity knows");
             break;
         }
         drop(client);
         for shape in SHAPES {
+            let (replies, received) = (pool.compressed_overviews(), pool.load().bytes_received);
             let started = Instant::now();
             let mut tasks = tokio::task::JoinSet::new();
             for _ in 0..connections {
@@ -141,10 +141,13 @@ async fn main() -> Result<(), Error> {
             }
             let took = started.elapsed().as_secs_f64();
             println!(
-                "compress={compress} connections={connections} request={:>6}: {:>7.0} headers/s, {:>6.0} KB/s, first line after {:.2} s of {:.2} s per request",
+                "compress={compress} connections={connections} request={:>6}: {:>7.0} headers/s, {:>6.0} KB/s of headers, {:>5.0} KB/s received, {} of {} replies by XZVER, first line after {:.2} s of {:.2} s per request",
                 shape.1,
                 headers as f64 / took,
                 bytes as f64 / took / 1000.0,
+                (pool.load().bytes_received - received) as f64 / took / 1000.0,
+                pool.compressed_overviews() - replies,
+                connections * shape.0,
                 waited.as_secs_f64() / (connections * shape.0) as f64,
                 took / shape.0 as f64,
             );

@@ -181,8 +181,8 @@ impl SqliteCatalog {
         &self,
         query: &DirectorySearchQuery,
     ) -> Result<DirectorySearchPage, ContractError> {
-        let mut handle = self.lock()?;
-        let tx = handle.conn.transaction().map_err(persistence)?;
+        let handle = self.checkout_reader()?;
+        let tx = handle.unchecked_transaction().map_err(persistence)?;
         let mut args: Vec<Value> = Vec::new();
         let filter = if let Some(endpoint) = query.endpoint_id {
             args.push(endpoint.get().into());
@@ -281,8 +281,8 @@ impl SqliteCatalog {
             (SELECT max(estimated_articles) FROM newsgroup_directory WHERE group_name=g.group_name) estimated_articles,
             (SELECT description FROM newsgroup_directory WHERE group_name=g.group_name AND description IS NOT NULL ORDER BY endpoint_id LIMIT 1) description, st.*
             FROM newsgroups g LEFT JOIN stats st USING(group_id) ORDER BY g.group_name");
-        let handle = self.lock()?;
-        let mut stmt = handle.conn.prepare(&sql).map_err(persistence)?;
+        let handle = self.checkout_reader()?;
+        let mut stmt = handle.prepare(&sql).map_err(persistence)?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(EnrichedNewsgroupRow {

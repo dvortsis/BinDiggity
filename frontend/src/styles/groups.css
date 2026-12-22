@@ -11,29 +11,10 @@
   gap: var(--space-3);
 }
 
-.group-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-3);
-}
-
-.group-controls label {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
 .group-description {
   margin: var(--space-1) 0 0;
   color: var(--muted);
   font-size: 0.9rem;
-}
-
-.group-count {
-  background: var(--accent-soft);
-  color: var(--accent-soft-text);
-  border: 1px solid var(--border-soft);
 }
 
 .group-removal .danger-btn {

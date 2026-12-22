@@ -3,7 +3,7 @@ import { ApiError, errorText, type ApiClient } from "../api";
 import type { DurableJobDto } from "../contracts";
 import { inventoryResponse } from "./WorkspacePanels";
 
-export type TransferTab = "Queue" | "Local copies" | "NZB" | "Cache";
+export type TransferTab = "Queue" | "Local copies" | "NZB" | "Cache" | "Presets" | "History";
 export function activeJob(job: DurableJobDto) { return job.state === "running" || job.state === "queued"; }
 type Downloads = Awaited<ReturnType<ApiClient["listDownloads"]>>;
 type ReadMode = "footer" | "full" | "poll";

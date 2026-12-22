@@ -627,8 +627,8 @@ pub fn list_archive_entries(
     catalog: &SqliteCatalog,
     file_id: FileId,
 ) -> Result<Vec<ArchiveEntryRow>, ContractError> {
-    let handle = catalog.lock()?;
-    list_entries(&handle.conn, file_id)
+    let handle = catalog.checkout_reader()?;
+    list_entries(&handle, file_id)
 }
 
 #[cfg(test)]

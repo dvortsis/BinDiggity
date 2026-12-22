@@ -321,9 +321,9 @@ impl SqliteCatalog {
     }
 
     pub fn quick_check(&self) -> Result<(), ContractError> {
+        // Reads the whole catalog, so it runs beside the writer rather than in its place.
         let result: String = self
-            .lock()?
-            .conn
+            .open_dedicated_read_connection()?
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .map_err(persistence)?;
         if result != "ok" {
@@ -333,9 +333,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_saved_searches(&self) -> Result<Vec<SavedSearchRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(&format!(
                 "SELECT {SAVED_SEARCH_COLUMNS} FROM saved_searches ORDER BY name, search_id"
             ))
@@ -437,9 +436,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_bookmarks(&self) -> Result<Vec<BookmarkRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(&format!(
                 "SELECT {BOOKMARK_COLUMNS} FROM bookmarks ORDER BY created_at_utc DESC, bookmark_id DESC"
             ))
@@ -508,15 +506,14 @@ impl SqliteCatalog {
     }
 
     pub fn list_virtual_scopes(&self) -> Result<Vec<VirtualScopeRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let ids: Vec<i64> = handle
-            .conn
             .prepare("SELECT scope_id FROM virtual_scopes ORDER BY name, scope_id")
             .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
             .map_err(persistence)?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(row) = read_scope(&handle.conn, id)? {
+            if let Some(row) = read_scope(&handle, id)? {
                 out.push(row);
             }
         }
@@ -601,9 +598,8 @@ impl SqliteCatalog {
     pub fn provider_contribution_stats(
         &self,
     ) -> Result<Vec<ProviderContributionRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT p.endpoint_id,p.name,p.host,p.port,p.role,p.max_connections,
                     (SELECT count(*) FROM numbering_epochs e WHERE e.endpoint_id=p.endpoint_id),
@@ -865,6 +861,32 @@ mod tests {
         assert_eq!(cat.list_bookmarks().unwrap(), vec![again.clone()]);
         assert!(cat.delete_bookmark(again.bookmark_id).unwrap());
         assert!(cat.list_bookmarks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_location_or_an_nzb_file_does_not_read_the_whole_newsgroup() {
+        let cat = catalog("location_delete_cost");
+        for id in 1..=2_000 {
+            seed_file(&cat, id, Some(id), 1);
+        }
+        let conn = &cat.lock().unwrap().conn;
+        conn.execute_batch(
+            "INSERT INTO nzb_file_groups(file_id,group_name)
+             SELECT f.file_id, g.group_name FROM files f, newsgroups g WHERE f.file_id<=20;",
+        )
+        .unwrap();
+        // As a prune or a purge does it: segments and files go before the locations.
+        for (sql, rows) in [
+            ("DELETE FROM file_segments WHERE file_id<=10", 10),
+            ("DELETE FROM files WHERE file_id<=10", 10),
+            ("DELETE FROM article_locations WHERE location_id<=11", 11),
+            ("DELETE FROM nzb_file_groups WHERE file_id=11", 1),
+        ] {
+            let mut delete = conn.prepare(sql).unwrap();
+            assert_eq!(delete.execute([]).unwrap(), rows, "{sql}");
+            let steps = delete.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 5_000, "{sql}: {steps} steps");
+        }
     }
 
     #[test]

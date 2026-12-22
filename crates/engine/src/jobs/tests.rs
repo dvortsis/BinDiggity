@@ -730,6 +730,78 @@ async fn crawl_options(
 }
 
 #[tokio::test]
+async fn newest_posts_missing_from_a_server_are_read_once_more_later() {
+    use super::crawl::CrawlOptions;
+    let ranges = |db: &SqliteCatalog| -> Vec<(u64, u64, String)> {
+        let db = db.lock().unwrap();
+        db.conn
+            .prepare("SELECT range_start,range_end,state FROM crawl_ranges ORDER BY range_start")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let later = |db: &SqliteCatalog| {
+        db.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE crawl_ranges SET updated_at_utc=updated_at_utc-3600",
+                [],
+            )
+            .unwrap();
+    };
+    let dir = unique_temp_dir("newest-missing");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    // Lacks 2001-2100 for now. 3000 never existed.
+    let behind = (1..=2_000).chain(2_101..=2_999).chain(3_001..=4_000);
+    let (_behind, pool) = crawl_sim_of(behind, 2, &[], None).await;
+    let first = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first.inserted, 3_899);
+    let state = |lo, hi, state: &str| (lo, hi, state.to_owned());
+    assert_eq!(
+        ranges(&db),
+        [
+            state(1, 2_000, "processed"),
+            state(2_001, 2_100, "partial"),
+            state(2_101, 2_999, "processed"),
+            state(3_000, 3_000, "partial"),
+            state(3_001, 4_000, "processed"),
+        ]
+    );
+
+    let (_level, pool) = crawl_sim_of((1..=2_999).chain(3_001..=4_000), 2, &[], None).await;
+    // Too early to ask again.
+    let soon = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(soon.scanned_articles, 0);
+    later(&db);
+    let second = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((second.scanned_articles, second.inserted), (100, 100));
+    assert!(ranges(&db).iter().all(|r| r.2 == "processed"));
+    later(&db);
+    let third = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(third.scanned_articles, 0);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn explicit_window_and_successive_backward_crawls() {
     use super::crawl::{CrawlDirection, CrawlOptions};
     let (_sim, pool) = crawl_sim(24, 4, &[], None).await;
@@ -1138,7 +1210,11 @@ async fn text_replies_and_introductions_are_not_listed_as_photos() {
         ("AW: Trains engine.jpg (1/3)", 3_000, false),
         ("Trains engine.jpg (0/1)", 900, false),
         (r#"Trains "engine.jpg" yEnc (00/12)"#, 5_000, false),
+        (r#"Neon Saturn - "saturn.jpg"  yEnc"#, 1_159, false),
         // Real files, whatever their subject starts with.
+        (r#"Neon Saturn - "small.jpg" yEnc"#, 2_400, true),
+        (r#"Neon Saturn - "last.jpg" yEnc (9/9)"#, 900, true),
+        (r#"Neon Saturn - "dot.gif" yEnc"#, 900, true),
         (r#"Re: Trains - "request1.jpg" yEnc (1/1)"#, 240_000, true),
         ("Re: Trains request2.jpg (1/2)", 390_000, true),
         ("Re: Trains request2.jpg (2/2)", 2_000, true),
@@ -1188,7 +1264,8 @@ async fn text_replies_and_introductions_are_not_listed_as_photos() {
             .unwrap();
         assert_eq!(kind == "photos", *photo, "{subject}: {kind}");
         // Still listed under its name, so nothing disappears.
-        assert!(name.ends_with(".jpg"), "{subject}: {name}");
+        let named = subject.split([' ', '"']).any(|word| word == name);
+        assert!(named && name.contains('.'), "{subject}: {name}");
     }
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
@@ -1417,6 +1494,56 @@ async fn crawl_outgrows_a_provider_that_is_slow_to_answer_and_remembers_its_spee
 }
 
 #[tokio::test]
+async fn a_raised_connection_limit_reaches_a_running_crawl_and_leaves_one_free() {
+    use bindiggity_contracts::{EpochId, GroupId};
+    use std::time::Duration;
+    const LAST: u64 = 20_000;
+    let (sim, direct) = crawl_sim(LAST, 4, &[], None).await;
+    drop(direct);
+    let (port, _) = slow_proxy(sim.addr, Duration::from_millis(50)).await;
+    let pool = sim_pool(&sim, port, 4);
+    pool.set_active_limit(2);
+    let dir = unique_temp_dir("raised_limit");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let crawl = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        GroupId(1),
+        EpochId(1),
+        200,
+        None,
+        Default::default(),
+        |_| {},
+    );
+    // Stands in for the automatic tuning: one step up for each reported shortage.
+    let (mut most, mut before_raise) = (0, 0);
+    let tuning = async {
+        loop {
+            let load = pool.load();
+            assert!(load.active < load.active_limit, "one stays free: {load:?}");
+            most = most.max(load.active);
+            if load.active_limit == 2 {
+                before_raise = most;
+            }
+            if load.active == load.active_limit - 1 && pool.shortages() > 0 {
+                pool.set_active_limit((load.active_limit + 1).min(4));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let summary = tokio::select! {
+        summary = crawl => summary.unwrap(),
+        () = tuning => unreachable!(),
+    };
+    assert_eq!(summary.inserted as u64, LAST);
+    assert_eq!((before_raise, most), (1, 3));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release_leases() {
     use crate::catalog::test_support::count;
     use crate::nntp::OverviewUnresolvedReason::InvalidArticleNumber;
@@ -1444,6 +1571,24 @@ async fn unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release
     assert_eq!(db.covered_ranges(epoch, 1, 12).unwrap(), [(1, 4)]);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_higher_priority_job_starts_first_and_equal_jobs_keep_their_order() {
+    let catalog = SqliteCatalog::open(&unique_temp_dir("job_priority")).unwrap();
+    let store = JobStore(&catalog);
+    let add = |priority| {
+        store
+            .enqueue_with_priority(JobKind::GroupingRefresh, "{}", None, 1, priority)
+            .unwrap()
+    };
+    let (low, first, second, high) = (add(-1), add(0), add(0), add(1));
+    assert!(store.set_priority(second, 1).unwrap());
+    let order: Vec<_> = std::iter::from_fn(|| store.claim_next().unwrap())
+        .map(|job| job.job_id)
+        .collect();
+    assert_eq!(order, [second, high, first, low]);
+    assert!(!store.set_priority(high, 0).unwrap());
 }
 
 /// Forward to `target`, cutting each connection once it has carried `limit` bytes

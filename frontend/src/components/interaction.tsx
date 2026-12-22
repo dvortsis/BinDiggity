@@ -39,32 +39,45 @@ export function useMediaQuery(condition: string) {
   return useSyncExternalStore(subscribe, () => window.matchMedia?.(condition).matches ?? false, () => false);
 }
 
+/** Matches dialogs that cover the page. A docked viewer leaves the page usable. */
+export const MODAL_SELECTOR = "dialog[open]:not([data-docked])";
+
 // Mount a dialog only while open. Native modality supplies focus containment and inertness.
-export function Modal({ onDismiss, onKeyDown, ...props }: DialogHTMLAttributes<HTMLDialogElement> & { onDismiss: () => void }) {
+// A docked dialog stays open beside the page. Switching modes keeps the same element, so its media keeps playing.
+export function Modal({ onDismiss, onKeyDown, docked = false, ...props }: DialogHTMLAttributes<HTMLDialogElement> & {
+  onDismiss: () => void; docked?: boolean;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
+  const focusAfterSwitch = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    const invoker = document.activeElement;
+    return () => restoreFocus(invoker instanceof HTMLElement ? invoker : null);
+  }, []);
   useLayoutEffect(() => {
     const dialog = ref.current!;
-    const invoker = document.activeElement;
-    dialog.showModal();
+    if (docked) dialog.show(); else dialog.showModal();
+    // Opening moves focus to the first control. A mode switch returns it to the control that was used.
+    if (focusAfterSwitch.current instanceof HTMLElement) focusAfterSwitch.current.focus();
     return () => {
+      focusAfterSwitch.current = dialog.contains(document.activeElement) ? document.activeElement : null;
       dialog.close();
-      restoreFocus(invoker instanceof HTMLElement ? invoker : null);
     };
-  }, []);
+  }, [docked]);
   useLayoutEffect(() => {
     // Browser hosts can deliver Escape to the document while native media controls own focus.
     const dismiss = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || ignoreKey(event) || event.ctrlKey || event.altKey || event.shiftKey || openPopover()) return;
-      const dialogs = document.querySelectorAll("dialog[open]");
+      if (docked || document.fullscreenElement) return;
+      const dialogs = document.querySelectorAll(MODAL_SELECTOR);
       if (dialogs[dialogs.length - 1] !== ref.current || (event.target instanceof Node && ref.current?.contains(event.target))) return;
       event.preventDefault(); onDismiss();
     };
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
-  }, [onDismiss]);
-  return <dialog {...props} ref={ref} role="dialog" aria-modal="true" onKeyDown={event => {
+  }, [onDismiss, docked]);
+  return <dialog {...props} ref={ref} role="dialog" aria-modal={docked ? undefined : "true"} data-docked={docked || undefined} onKeyDown={event => {
     onKeyDown?.(event);
-    if (event.key === "Escape" && !ignoreKey(event.nativeEvent) && !openPopover()) {
+    if (event.key === "Escape" && !ignoreKey(event.nativeEvent) && !openPopover() && !document.fullscreenElement) {
       event.preventDefault(); onDismiss();
     }
   }} onCancel={event => {

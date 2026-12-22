@@ -20,32 +20,28 @@ Open the dedicated HTTPS URL to sign in. The image health check runs `/app/bindi
 
 On Unraid, choose a direct SSD pool path outside Mover such as `/mnt/cache/appdata/bindiggity/UsenetData`. An ext4, XFS, Btrfs or ZFS pool can host the catalog. The catalog rejects FUSE/shfs paths under `/mnt/user`, network shares and overlay filesystems. To use the packaging Compose file, set `BINDIGGITY_DATA_PATH` to the prepared directory and run `docker compose -f packaging/docker/compose.yml up --build -d`. For the Unraid template, configure the same dedicated hostname, private root and read-only admin hash mount. [Unraid template](../packaging/unraid/bindiggity.xml) · [Packaging Compose configuration](../packaging/docker/compose.yml)
 
-### Hot and optional cold storage
+### Catalog storage
 
-The catalog has a hot SQLite root and a cold RocksDB store. By default the cold store lives in `<data root>/cold`, so a single-volume deployment needs no extra configuration.
+The catalog is one SQLite database in `<data root>/catalog`, on a local NVMe or SSD. Next to it, `message-index` holds a RocksDB index of Message-IDs. It is derived data: with the application stopped you can delete it, and the next crawl or import rebuilds it. Allow about 400 bytes per article, measured from 1 to 100 million synthetic articles.
 
-| Root | Contents | Recommended storage |
-| --- | --- | --- |
-| Hot (`BINDIGGITY_DATA_ROOT`) | SQLite catalog and WAL, credentials, cache, staging, downloads, runtime, backups | Local NVMe or SSD |
-| Cold (`BINDIGGITY_COLD_ROOT`, optional) | RocksDB article, location and segment column families | Local NVMe or SSD. Use a spanned pool when one device is too small. |
+**Upgrading a large catalog.** The first start after an update can rewrite part of the catalog. For 10 million articles (4.8 GB) this took 45 to 80 seconds and up to 3.3 GB of extra disk space, and both grow with the catalog.
+- Startup needs as much free space as the catalog uses, plus 64 MB. With less, it stops with a message and changes nothing.
+- The log says when the upgrade starts and ends. After 10 seconds, the browser shows a page that waits for it.
+- Stopping it, a crash or a full disk loses nothing. The next start begins the upgrade again.
+- The Docker health check fails until it is finished. Don't let anything restart the container for that reason.
+- An older version cannot open an upgraded catalog. Make a backup first if you may want to go back.
+- Temporary files took up to 0.6 GB for 10 million articles. The Docker image keeps them on the data volume. Elsewhere they go to the system's temporary directory, or to `SQLITE_TMPDIR` on Linux.
 
-To span the cold store across devices, use an OS-level pool and point one cold root at it. Suitable pools are an Unraid Btrfs or ZFS pool, or a Windows Storage Spaces virtual disk formatted NTFS. RocksDB then stays one directory, so matched backups can take an online `Checkpoint`. The engine can describe extra RocksDB `db_paths` slots (`DualRootConfig.path_slot_mapping`) as a fallback. Such a multi-directory layout can only be backed up or restored while the engine is stopped and the store is closed, copying every slot. The store currently opens slot 0 only.
+`BINDIGGITY_COLD_ROOT` has no effect on the running application, because the hybrid store is not connected to it. If it is set, startup still refuses an unsafe path. [ADR-003](decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md)
 
-To place the cold store on another volume:
-1. Prepare a directory that does not overlap the data root. Make it owner-only, with UID/GID 10001 and mode 0700 in Docker, or created by the running user on Windows.
-2. Mount it, for example at `/var/lib/bindiggity/UsenetCold`.
-3. Set `BINDIGGITY_COLD_ROOT` to the container path. Both Compose files and the Unraid template include the variable and a commented or optional mount.
+### Video playback
 
-An empty or unset `BINDIGGITY_COLD_ROOT` selects the default. When the variable is set, startup rejects a cold root that is not owner-only, that equals the data root or nests with it, or whose path or existing tree contains a symlink, junction or reparse point. The runtime does not yet open the cold store from this setting. [Dual root configuration](../crates/engine/src/storage/private_root.rs)
+The browser plays what it supports by itself. For other files, BinDiggity runs FFmpeg in the same sandbox as the image decoder: without network access, and with only the one file as input. The Docker image contains a small LGPL build with its source and licences under `/app/third-party/ffmpeg/`. Outside Docker, on Linux:
 
-RocksDB memory budgets ([cold-store configuration](../crates/cold-store/src/config.rs)):
+1. Build it with [`packaging/ffmpeg/build.sh`](../packaging/ffmpeg/build.sh), or use an installed FFmpeg.
+2. Set `BINDIGGITY_FFMPEG` to the path of `ffmpeg`. `ffprobe` must be in the same directory. Without the variable, BinDiggity looks for both next to `bindiggity-app`.
 
-| Host RAM | Budget | Block cache | Memtables (write buffer manager) |
-| --- | --- | --- | --- |
-| 8 GiB | `Budget8GiB` (default) | 3.25 GiB | 512 MiB |
-| 16 GiB | `Budget16GiB` | 7 GiB | 768 MiB |
-
-Each column family's write buffer is the smaller of one-eighth of the memtable budget and 64 MiB. Leave headroom for SQLite's page cache, the media worker and the OS page cache. Keep free space on the cold volume for compaction and a full checkpoint. Matched backups first create the checkpoint under `<cold root>/checkpoints/`.
+**Settings → Automation → Video playback** shows whether it was found. Repackaging keeps the original picture and sound and is on by default. Conversion re-encodes up to 720p, uses a lot of processor time and is off until you allow it. At most two videos are processed at once.
 
 ### Building from source
 

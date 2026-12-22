@@ -7,6 +7,7 @@ import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import { formatBytes } from "./StorageBackupPanel";
 import { ArchiveMembers, CompletenessBadge, FileActions, FileMetadata, FileTypeIcon, PhotoThumbnail, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
+import { DuplicateEvidence, MediaFacts } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, ExternalIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
 
@@ -64,7 +65,9 @@ function Drawer(props: InspectorDrawerProps) {
         <FileActions {...props} file={item} />
         <button type="button" className="wide-button" onClick={() => props.onViewer(item)}><ExternalIcon size={16} />Open Viewer</button>
         <h3 className="drawer-subheading">Details</h3>
-        <FileMetadata file={item} />
+        <FileMetadata client={props.client} file={item} />
+        <MediaFacts key={"media-" + item.file_id} client={props.client} fileId={item.file_id} contentType={item.content_type} />
+        <DuplicateEvidence key={"copies-" + item.file_id} client={props.client} fileId={item.file_id} onOpen={props.onViewer} />
         {item.content_type === "archives" && <ArchiveMembers client={props.client} fileId={item.file_id} />}
       </section> : <SetInspector key={item.set_id} {...props} set={item} />}
     {(!item || "set_id" in item) && <Grouping key={props.contentType} {...props} />}

@@ -65,7 +65,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
   }
   return <div className="groups-view">
     <ReadStatus error={error} retry={refresh} loading={!providers || !groups} />
-    <div role="tablist" aria-label="Newsgroups" className="content-tabs" onKeyDown={event => {
+    <div role="tablist" aria-label="Newsgroups" className="tablist section-tabs" onKeyDown={event => {
       if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
@@ -82,11 +82,11 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
       {tab === "directory" && <Directory {...{client, refresh, onJobChanged, onBrowse, onStatus, onTransfers}} providers={active ?? []} />}
     </div>
     <div role="tabpanel" hidden={tab !== "catalog"} id={id + "catalog-panel"} aria-labelledby={id + "catalog"} className="section-columns">
-    <section className="panel"><h2>Cataloged newsgroups</h2>
-      <label>Search groups <input type="search" placeholder="Filter by group name or description…" value={search} onChange={e => setSearch(e.target.value)} /></label>
-      {visible && (visible.length ? <ul className="member-list">{visible.map(g => <li key={g.group_id} className="inventory-row group-card">
+    <section className="panel panel-main"><h2>Cataloged newsgroups</h2>
+      <label className="group-search field">Search groups<input type="search" placeholder="Filter by group name or description…" value={search} onChange={e => setSearch(e.target.value)} /></label>
+      {visible && (visible.length ? <ul className="member-list">{visible.map(g => <li key={g.group_id} className="group-row">
         <GroupMetadata group={g} providers={providers} />
-        <div className="group-actions">
+        <div className="row-actions">
           <button className="primary-btn" aria-label={`Browse group ${g.group_name}`} onClick={() => onBrowse(g.group_id)}>Browse Group</button>
           {!!active?.length && <button aria-expanded={crawlGroup === g.group_name}
             onClick={() => setCrawlGroup(crawlGroup === g.group_name ? "" : g.group_name)}>Crawl options</button>}
@@ -95,7 +95,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
           <button className="danger-btn" aria-label={"Remove & Delete… " + g.group_name} onClick={event => { event.currentTarget.focus(); setRemove(g); }}>Remove &amp; Delete…</button>
         </div>
         {!!active?.length && crawlGroup === g.group_name && <GroupCrawl client={client} group={g} providers={active} {...{ refresh, onJobChanged, onTransfers }} />}
-      </li>)}</ul> : <p>{groups?.length ? "No matching groups." : "No cataloged newsgroups."}</p>)}
+      </li>)}</ul> : <p className="empty-note">{groups?.length ? "No matching groups." : "No cataloged newsgroups."}</p>)}
       {catalogOperation.error && <p role="alert">{catalogOperation.error}</p>}
       {groups?.length === 0 && !!active?.length && <button className="primary-btn" onClick={() => selectTab("directory")}>Browse Group Directory</button>}
     </section>
@@ -114,7 +114,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
           aria-describedby={nameError ? id + "-name-error" : undefined} onInvalid={e => setNameError(e.currentTarget.validationMessage)}
           onChange={e => { setName(e.target.value); setNameError(""); }} required pattern="\S+" placeholder="alt.binaries.example" /></label>
         {nameError && <p id={id + "-name-error"} role="alert">{nameError}</p>}
-        <button>Add &amp; Follow Group</button></fieldset></form>}
+        <button className="primary-btn">Add &amp; Follow Group</button></fieldset></form>}
       {follow && <p>Following {follow.group.group_name}. <button aria-label={"Crawl Now " + follow.group.group_name} disabled={operation.busy || !!job} onClick={() => operation.run(async () => {
         await crawl.queue(follow, {}, queued => { setJob(queued.job_id); onJobChanged(); });
       })}>Crawl Now</button></p>}
@@ -133,7 +133,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
     </div>;
 }
 
-const fileTypes = [["photos", "Photos"], ["videos", "Videos"], ["archives", "Archives"], ["unidentified", "Unidentified"]] as const;
+const fileTypes = [["photos", "photos"], ["videos", "videos"], ["archives", "archives"], ["unidentified", "unidentified"]] as const;
 
 const compactHeaders = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
@@ -144,20 +144,20 @@ function formatHeaderCount(count: number) {
 function GroupMetadata({ group, providers }: { group: NewsgroupDto | DirectoryGroupEntryDto; providers?: ProviderDto[] | null }) {
   const stats = group.catalog_stats;
   const count = group.estimated_articles;
-  return <div className="group-card-main">
-    <div className="group-card-header">
-      <strong>{group.group_name}</strong>
-      <span className={group.followed ? "badge badge-success" : "badge"}>{group.followed ? "Followed" : "Not followed"}</span>
-      {group.group_id && <small className="muted">#{group.group_id}</small>}
+  const carriers = providers?.filter(p => group.endpoint_ids?.includes(p.endpoint_id));
+  return <>
+    <div className="group-identity">
+      <div className="group-name"><strong>{group.group_name}</strong>
+        {group.followed && <span className="badge badge-success">Followed</span>}</div>
+      {group.description?.trim() && <p className="group-description">{group.description}</p>}
     </div>
-    {group.description?.trim() && <p className="group-description">{group.description}</p>}
-    <div className="group-meta">
-      {count != null && <span className="badge badge-muted item-count" title={count.toLocaleString() + " headers"}>{formatHeaderCount(count)} headers</span>}
-      {stats && fileTypes.map(([key, label]) =>
-        <span key={key} className="badge group-count item-count">{label} {stats[key].toLocaleString()}</span>)}
-      {providers?.filter(p => group.endpoint_ids?.includes(p.endpoint_id)).map(p => <span className="badge" key={p.endpoint_id}>{p.name}</span>)}
+    <div className="group-facts">
+      {count != null && <span className="item-count" title={count.toLocaleString() + " headers"}><b>{formatHeaderCount(count)}</b> headers</span>}
+      {stats && fileTypes.filter(([key]) => stats[key] > 0).map(([key, label]) =>
+        <span key={key} className="item-count"><b>{stats[key].toLocaleString()}</b> {label}</span>)}
+      {!!carriers?.length && <span>{carriers.map(p => p.name).join(", ")}</span>}
     </div>
-  </div>;
+  </>;
 }
 
 type DirectoryOptions = Parameters<ApiClient["searchGroupDirectory"]>[0];
@@ -224,42 +224,42 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
       onStatus?.(`${g.followed ? "Unfollowed" : "Following"} ${g.group_name}.`);
     });
   }
-  return <section className="panel group-directory">
-    <div className="row-inline group-controls">
+  return <section className="panel group-directory"><div className="group-toolbar">
+    <div className="field-row">
       <label>Provider <select value={endpoint ?? ""} disabled={op.busy} onChange={e => filter({ endpoint_id: e.target.value || undefined })}>
         <option value="">All synced providers</option>
         {providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
       <label>Group pattern (optional) <input value={wildmat} onChange={e => setWildmat(e.target.value)} placeholder="alt.binaries.*" /></label>
-      <label><input type="checkbox" checked={descriptions} onChange={e => setDescriptions(e.target.checked)} /> Fetch group descriptions (slower)</label>
+      <label className="check-row"><input type="checkbox" checked={descriptions} onChange={e => setDescriptions(e.target.checked)} /> Fetch group descriptions (slower)</label>
       <button disabled={op.busy || !providers.length} onClick={() => op.run(async () => {
         await client.syncGroupDirectory({ endpoint_id: endpoint, wildmat: wildmat.trim() || undefined, include_descriptions: descriptions });
         setRevision(value => value + 1);
       })}>Sync Directory</button>
+      {page?.last_synced_utc != null && <small>Last synced {new Date(page.last_synced_utc * 1000).toLocaleString()}</small>}
     </div>
-    {page?.last_synced_utc != null && <small>Last synced {new Date(page.last_synced_utc * 1000).toLocaleString()}</small>}
-    <div className="row-inline group-controls">
+    <div className="field-row">
       <label>Search directory <input type="search" placeholder="Name or description" value={search} onChange={e => setSearch(e.target.value)} /></label>
       <label>Sort by <select value={options.sort} onChange={e => filter({ sort: e.target.value as DirectoryOptions["sort"] })}>
         <option value="estimated_articles_desc">Most headers</option><option value="name_asc">Name A–Z</option>
         <option value="indexed_files_desc">Most indexed files</option></select></label>
-      <label><input type="checkbox" checked={!!options.followed_only} onChange={e => filter({ followed_only: e.target.checked })} /> Followed only</label>
-      <label><input type="checkbox" checked={!!options.crawled_only} onChange={e => filter({ crawled_only: e.target.checked })} /> Indexed only</label>
-    </div>
+      <label className="check-row"><input type="checkbox" checked={!!options.followed_only} onChange={e => filter({ followed_only: e.target.checked })} /> Followed only</label>
+      <label className="check-row"><input type="checkbox" checked={!!options.crawled_only} onChange={e => filter({ crawled_only: e.target.checked })} /> Indexed only</label>
+    </div></div>
     {op.error && <p role="alert">{op.error}</p>}
-    {queued && <button onClick={() => onTransfers(queued)}>View job {queued} in Queue</button>}
+    {queued && <div><button onClick={() => onTransfers(queued)}>View job {queued} in Queue</button></div>}
     {error ? <p role="alert">{error} <button onClick={() => setRevision(v => v + 1)}>Retry search</button></p> :
       !page ? <p role="status">Searching directory…</p> : <>
-        {page.items.length ? <ul className="member-list">{page.items.map(g => <li className="inventory-row group-card" key={g.group_name}>
+        {page.items.length ? <ul className="member-list">{page.items.map(g => <li className="group-row group-row-compact" key={g.group_name}>
           <GroupMetadata group={g} />
-          <div className="group-actions">
-            {g.group_id && <button className="primary-btn" onClick={() => onBrowse(g.group_id!)}>Browse Group</button>}
+          <div className="row-actions">
+            {g.group_id && <button onClick={() => onBrowse(g.group_id!)}>Browse Group</button>}
             <button aria-label={(g.followed ? "Crawl Now " : "Follow & Crawl ") + g.group_name} disabled={op.busy || !providerFor(g)} onClick={() => act(g, true)}>{g.followed ? "Crawl Now" : "Follow & Crawl"}</button>
             <button aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy || (!g.group_id && (g.followed || !providerFor(g)))}
               onClick={() => act(g, false)}>{g.followed ? "Unfollow" : "Follow"}</button>
           </div>
           {largeCrawl.pendingGroup === g.group_name && largeCrawl.prompt}
-        </li>)}</ul> : <p>No matching directory groups.</p>}
-        <nav className="row-inline group-controls" aria-label="Directory pages"><button disabled={offset === 0} onClick={() => filter({ offset: offset - pageSize })}>Prev</button>
+        </li>)}</ul> : <p className="empty-note">No matching directory groups.</p>}
+        <nav className="pager" aria-label="Directory pages"><button disabled={offset === 0} onClick={() => filter({ offset: offset - pageSize })}>Prev</button>
           <span>{page.total ? `${offset + 1}–${offset + page.items.length} of ${page.total.toLocaleString()}` : "0 groups"}</span>
           <button disabled={offset + pageSize >= page.total} onClick={() => filter({ offset: offset + pageSize })}>Next</button></nav>
       </>}
@@ -291,14 +291,14 @@ function Removal({ client, group, close, onRemoved }: { client: ApiClient; group
         ["Bookmarked files", plan.bookmarked_files], ["Local downloads", `${plan.local_copies_count.toLocaleString()} (${formatBytes(plan.local_copies_bytes)})`],
       ].map(([label, count]) => <div key={label}><dt>{label}</dt><dd>{count.toLocaleString()}</dd></div>)}</dl>
       <p className="muted">Cross-posted files and NZB-imported sources in other groups are preserved.</p>
-      <label><input type="checkbox" disabled={op.busy} checked={local} onChange={e => setLocal(e.target.checked)} /> Also delete downloaded files on disk</label>
+      <label className="check-row"><input type="checkbox" disabled={op.busy} checked={local} onChange={e => setLocal(e.target.checked)} /> Also delete downloaded files on disk</label>
       {plan.local_copies_count > 0 && !local && <p className="muted">Downloaded local copies exist for this group. Check "Also delete downloaded files on disk" to include them in removal.</p>}
-      {(plan.protected_files > 0 || plan.bookmarked_files > 0) && <label><input type="checkbox" disabled={op.busy} checked={override}
+      {(plan.protected_files > 0 || plan.bookmarked_files > 0) && <label className="check-row"><input type="checkbox" disabled={op.busy} checked={override}
         onChange={e => setOverride(e.target.checked)} /> Include protected &amp; bookmarked files in group deletion</label>}
     </>}
     {op.busy && <p role="status">Removing group and cleaning catalog…</p>}
     {(error || op.error) && <p role="alert">{error || op.error} {error && <button onClick={() => { setError(""); retry(n => n + 1); }}>Retry</button>}</p>}
-    <div className="group-controls"><button disabled={op.busy} onClick={close}>Cancel</button>
+    <div className="dialog-actions"><button disabled={op.busy} onClick={close}>Cancel</button>
       <button className="danger-btn" disabled={!plan || op.busy} onClick={() => op.run(async () => {
         const outcome = await client.removeGroup(group.group_id, { confirmed: true, delete_local_copies: local, override_protections: override });
         const failed = outcome.failed_local_paths?.length;

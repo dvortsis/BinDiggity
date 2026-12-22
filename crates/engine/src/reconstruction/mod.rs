@@ -16,6 +16,9 @@ pub(crate) use yenc::encode_line;
 pub enum DecodeError {
     #[error("malformed or incomplete encoding")]
     Format,
+    /// The article is intact but holds only text.
+    #[error("the post contains text and no file")]
+    NoFile,
     #[error("declared size or range mismatch")]
     Bounds,
     #[error("CRC32 mismatch")]

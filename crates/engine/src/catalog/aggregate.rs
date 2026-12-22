@@ -1,0 +1,319 @@
+//! Whole-population results (counts, facets, branch lists) for browse pages.
+//!
+//! Their cost grows with the newsgroup, so they never hold up a page. Each one
+//! runs once on its own thread and connection. A caller waits for a short time
+//! and then continues without it, while the work goes on and fills the cache
+//! for the next request.
+use super::{
+    containment::{CatalogRuntimeConfig, open_contained_read_connection},
+    repository::{persistence, publication},
+};
+use bindiggity_contracts::{ContractError, QueryPublicationMeta};
+use rusqlite::Connection;
+use std::{
+    any::Any,
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+type Value = Arc<dyn Any + Send + Sync>;
+pub(super) type Key = [u8; 32];
+
+const MAX_RUNNING: usize = 2;
+const MAX_ENTRIES: usize = 64;
+/// Results cheaper than this are recomputed instead of being served stale.
+const CHEAP: Duration = Duration::from_millis(100);
+const MIN_REFRESH: Duration = Duration::from_secs(2);
+const CANCEL_CHECK_OPS: i32 = 10_000;
+
+struct Entry {
+    value: Value,
+    meta: QueryPublicationMeta,
+    cost: Duration,
+    finished: Instant,
+    used: u64,
+}
+
+struct Running {
+    cancel: Arc<AtomicBool>,
+    waiters: usize,
+    started: u64,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<Key, Entry>,
+    running: HashMap<Key, Running>,
+    /// Outcome of a job that failed, for the callers still waiting on it.
+    failed: HashMap<Key, String>,
+    clock: u64,
+    #[cfg(test)]
+    runs: u64,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(super) struct Aggregates {
+    shared: Arc<Shared>,
+    dir: PathBuf,
+    config: CatalogRuntimeConfig,
+}
+
+pub(super) struct Aggregate<T> {
+    pub value: Arc<T>,
+    /// The publication the value was computed from. It can be older than the page's.
+    pub meta: QueryPublicationMeta,
+}
+
+impl Aggregates {
+    pub fn new(dir: PathBuf, config: CatalogRuntimeConfig) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::default(),
+                changed: Condvar::new(),
+            }),
+            dir,
+            config,
+        }
+    }
+
+    /// Number of computations started.
+    #[cfg(test)]
+    pub fn runs(&self) -> u64 {
+        self.shared.lock().runs
+    }
+
+    /// The cached value at exactly this catalog revision, if it is still held.
+    pub fn snapshot<T: Send + Sync + 'static>(
+        &self,
+        key: &Key,
+        revision: i64,
+    ) -> Option<Aggregate<T>> {
+        let mut state = self.shared.lock();
+        state.clock += 1;
+        let clock = state.clock;
+        let entry = state.entries.get_mut(key)?;
+        if entry.meta.catalog_revision != revision {
+            return None;
+        }
+        entry.used = clock;
+        Some(Aggregate {
+            value: entry.value.clone().downcast().ok()?,
+            meta: entry.meta.clone(),
+        })
+    }
+
+    /// `None` means the work is still running after `wait`. The key must cover
+    /// everything the computation reads apart from the catalog revision,
+    /// including the policy generation.
+    pub fn get<T: Send + Sync + 'static>(
+        &self,
+        key: Key,
+        meta: QueryPublicationMeta,
+        wait: Duration,
+        compute: impl FnOnce(&Connection) -> Result<T, ContractError> + Send + 'static,
+    ) -> Result<Option<Aggregate<T>>, ContractError> {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        state.clock += 1;
+        let clock = state.clock;
+        let mut stale = None;
+        if let Some(entry) = state.entries.get_mut(&key) {
+            entry.used = clock;
+            let found = Aggregate {
+                value: entry
+                    .value
+                    .clone()
+                    .downcast()
+                    .map_err(|_| persistence("aggregate cache key collision"))?,
+                meta: entry.meta.clone(),
+            };
+            if entry.meta.catalog_revision == meta.catalog_revision {
+                return Ok(Some(found));
+            }
+            if entry.cost > CHEAP {
+                // A crawl publishes many revisions a minute. Refresh at most a
+                // tenth of the time rather than once per revision.
+                if entry.finished.elapsed() < MIN_REFRESH.max(entry.cost * 10) {
+                    return Ok(Some(found));
+                }
+                stale = Some(found);
+            }
+        }
+        state.failed.remove(&key);
+        if !state.running.contains_key(&key) {
+            if state.running.len() >= MAX_RUNNING {
+                // The user has moved on from the oldest one nobody waits for.
+                let oldest = state
+                    .running
+                    .values()
+                    .filter(|r| r.waiters == 0 && !r.cancel.load(Ordering::Relaxed))
+                    .min_by_key(|r| r.started);
+                if let Some(job) = oldest {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            state.running.insert(
+                key,
+                Running {
+                    cancel: cancel.clone(),
+                    waiters: 0,
+                    started: clock,
+                },
+            );
+            #[cfg(test)]
+            {
+                state.runs += 1;
+            }
+            let (shared, dir, config) = (shared.clone(), self.dir.clone(), self.config.clone());
+            let spawned = std::thread::Builder::new()
+                .name("catalog-aggregate".into())
+                .spawn(move || run(&shared, key, &dir, &config, &cancel, compute));
+            if let Err(err) = spawned {
+                state.running.remove(&key);
+                return Err(persistence(err));
+            }
+        }
+        if stale.is_some() {
+            return Ok(stale);
+        }
+        let deadline = Instant::now() + wait;
+        if let Some(job) = state.running.get_mut(&key) {
+            job.waiters += 1;
+        }
+        loop {
+            if !state.running.contains_key(&key) {
+                if let Some(message) = state.failed.get(&key) {
+                    return Err(persistence(message));
+                }
+                let Some(entry) = state.entries.get(&key) else {
+                    return Ok(None);
+                };
+                return Ok(entry.value.clone().downcast().ok().map(|value| Aggregate {
+                    value,
+                    meta: entry.meta.clone(),
+                }));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if let Some(job) = state.running.get_mut(&key) {
+                    job.waiters -= 1;
+                }
+                return Ok(None);
+            }
+            state = shared
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+fn run<T: Send + Sync + 'static>(
+    shared: &Shared,
+    key: Key,
+    dir: &std::path::Path,
+    config: &CatalogRuntimeConfig,
+    cancel: &Arc<AtomicBool>,
+    compute: impl FnOnce(&Connection) -> Result<T, ContractError>,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Queue behind the running jobs without holding a connection.
+        let mut state = shared.lock();
+        while !cancel.load(Ordering::Relaxed) {
+            let mine = state.running.get(&key).map_or(0, |r| r.started);
+            let ahead = state.running.values().filter(|r| r.started < mine).count();
+            if ahead < MAX_RUNNING {
+                break;
+            }
+            state = shared
+                .changed
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(state);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(persistence("superseded"));
+        }
+        let mut db = open_contained_read_connection(dir, config)?;
+        let flag = cancel.clone();
+        db.progress_handler(CANCEL_CHECK_OPS, Some(move || flag.load(Ordering::Relaxed)))
+            .map_err(persistence)?;
+        let started = Instant::now();
+        let tx = db.unchecked_transaction().map_err(persistence)?;
+        let meta = publication(&tx).map_err(persistence)?;
+        let value = compute(&tx)?;
+        Ok((value, meta, started.elapsed()))
+    }));
+    let mut state = shared.lock();
+    state.running.remove(&key);
+    state.clock += 1;
+    let used = state.clock;
+    match result {
+        Ok(Ok((value, meta, cost))) => {
+            if state.entries.len() >= MAX_ENTRIES
+                && let Some(oldest) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.used)
+                    .map(|(k, _)| *k)
+            {
+                state.entries.remove(&oldest);
+            }
+            state.entries.insert(
+                key,
+                Entry {
+                    value: Arc::new(value),
+                    meta,
+                    cost,
+                    finished: Instant::now(),
+                    used,
+                },
+            );
+        }
+        _ if cancel.load(Ordering::Relaxed) => {}
+        Ok(Err(err)) => {
+            state.failed.insert(key, err.to_string());
+        }
+        Err(_) => {
+            state.failed.insert(key, "aggregate worker panicked".into());
+        }
+    }
+    drop(state);
+    shared.changed.notify_all();
+}
+
+impl Drop for Aggregates {
+    /// The catalog files must be closed before the owner removes or restores them.
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        while !state.running.is_empty() {
+            for job in state.running.values() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}

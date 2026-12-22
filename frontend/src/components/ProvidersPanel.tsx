@@ -1,8 +1,10 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiClient, errorText } from "../api";
-import type { ProviderDto, ProviderUpsertPayload } from "../contracts";
-
+import type { DraftTestResponse, ProviderDto, ProviderUpsertPayload } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
+import { ConnectionReport, useStoppableTest } from "./ConnectionTest";
+import { PlusIcon } from "./Icons";
+import { restoreFocus } from "./interaction";
 
 interface Props {
   client: ApiClient;
@@ -11,23 +13,66 @@ interface Props {
   onCreated?: (id: string) => void;
 }
 
+const FIELD_LABELS = { name: "Name", host: "Host", port: "Port", tls_mode: "TLS mode", role: "Role", max_connections: "Max connections" } as const;
+const VALUE_LABELS: Record<string, string> = { implicit_tls: "Implicit TLS", starttls: "STARTTLS", primary: "Primary", fill: "Fill", disabled: "Disabled" };
+const shown = (value: string | number) => VALUE_LABELS[value] ?? String(value);
+/** Changing one of these makes an earlier test result meaningless. */
+const CONNECTION_FIELDS = ["host", "port", "tls_mode", "username", "password", "clear_credentials"];
+/** A test of unsaved settings always has a connection of its own, so that step says nothing when it passes. */
+const withoutFreeSlot = (report: DraftTestResponse["report"]) =>
+  ({ ...report, stages: report.stages.filter(s => s.stage !== "local_limits" || s.status !== "passed") });
+const NO_ERRORS = { host: false, port: false, credentials: false };
+
+function draftSummary({ report, credentials }: DraftTestResponse, keptElsewhere: boolean): { headline?: string; summary: string } {
+  if (!report.ok) return { summary: "" };
+  if (credentials === "entered") return { summary: "Signed in with the user name and password you entered. They are not saved yet." };
+  if (credentials === "stored") return { summary: "Signed in with the stored user name and password." };
+  return { headline: "The server answered, but sign-in was not tested.",
+    summary: keptElsewhere ? "The stored user name and password belong to the earlier host, port and TLS mode. Enter them again to test them."
+      : report.capabilities.includes("AUTHINFO") ? "This server asks for a user name and password. Enter them and test again." : "No user name was entered." };
+}
+
 export function ProvidersPanel({ client, providers, onChanged, onCreated }: Props) {
   const [editing, setEditing] = useState<ProviderDto | null>(null);
+  const [adding, setAdding] = useState(false);
   const [clearCredentials, setClearCredentials] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [fieldErrors, setFieldErrors] = useState({ host: false, port: false, credentials: false });
+  const [fieldErrors, setFieldErrors] = useState(NO_ERRORS);
   const [review, setReview] = useState("");
   const [notice, setNotice] = useState("");
+  const panel = useRef<HTMLElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
   const [revision, setRevision] = useState(0);
+  const [tested, setTested] = useState<{ result: DraftTestResponse; keptElsewhere: boolean } | null>(null);
+  const test = useStoppableTest();
+  const formOpen = editing !== null || adding || providers.length === 0;
 
-  function edit(provider: ProviderDto | null) {
-    setFieldErrors({ host: false, port: false, credentials: false });
+  function show(provider: ProviderDto | null, add = false) {
+    test.stop();
+    setTested(null);
+    setFieldErrors(NO_ERRORS);
     setError("");
     setClearCredentials(false);
     setEditing(provider);
+    setAdding(add);
   }
+  function openForm(provider: ProviderDto | null) {
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setNotice("");
+    show(provider, !provider);
+  }
+  // A form the user opened takes focus. Closing it returns focus to the button that opened it.
+  useEffect(() => {
+    if (editing || adding) formRef.current?.querySelector<HTMLInputElement>('input[name="name"]')?.focus();
+    else if (opener.current) {
+      // The Add Provider button is replaced while the form is open.
+      restoreFocus(opener.current.isConnected ? opener.current : addButton.current);
+      opener.current = null;
+    }
+  }, [editing, adding]);
 
   async function change(operation: () => Promise<string>) {
     if (busy) return;
@@ -60,6 +105,23 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
     return payload;
   }
 
+  /** Tries the connection fields as they are now. The other fields do not matter for a test. */
+  async function testDraft() {
+    const form = formRef.current;
+    if (!form) return;
+    for (const name of ["host", "port"]) {
+      const input = form.elements.namedItem(name);
+      if (input instanceof HTMLInputElement && !input.reportValidity()) return;
+    }
+    const { host, port, tls_mode, username, password, clear_credentials } = draft(form);
+    if (!!username !== !!password) { setFieldErrors(fields => ({ ...fields, credentials: true })); return; }
+    setTested(null);
+    await test.start(async signal => {
+      const result = await client.testProviderDraft({ endpoint_id: editing?.endpoint_id, host, port, tls_mode, username, password, clear_credentials }, signal);
+      if (!signal.aborted) setTested({ result, keptElsewhere: !!editing?.has_credentials && !clear_credentials });
+    });
+  }
+
   async function saveProvider() {
     const form = formRef.current;
     if (!form || !form.reportValidity()) return;
@@ -73,48 +135,51 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
         if (provider.role !== "disabled" && !credentials_locked && !provider.credentials_locked) createdId = provider.endpoint_id;
       }
       form.reset();
-      edit(null);
+      show(null);
       return "Provider saved.";
     });
-    if (createdId && form.isConnected) onCreated?.(createdId);
+    if (createdId && panel.current?.isConnected) onCreated?.(createdId);
   }
 
   function reviewProvider() {
     if (!editing || !formRef.current?.reportValidity()) return false;
     const proposed = draft(formRef.current);
     if (!!proposed.username !== !!proposed.password) { setFieldErrors(fields => ({ ...fields, credentials: true })); return false; }
-    const changes = (["name", "host", "port", "tls_mode", "role", "max_connections"] as const)
-      .filter(k => editing[k] !== proposed[k]).map(k => k + " " + editing[k] + " → " + proposed[k]);
+    const changes = (Object.keys(FIELD_LABELS) as (keyof typeof FIELD_LABELS)[])
+      .filter(k => editing[k] !== proposed[k]).map(k => `${FIELD_LABELS[k]}: ${shown(editing[k])} → ${shown(proposed[k])}.`);
     const bindingChanged = (["host", "port", "tls_mode"] as const).some(k => proposed[k] !== editing[k]);
-    const credentials = clearCredentials ? "Clear stored credentials." : proposed.username ? "Replace the stored credentials." :
-      bindingChanged ? "The previous credential binding will be cleared." : "Keep stored credentials.";
-    setReview([`Update provider ${editing.name} (#${editing.endpoint_id})?`, changes.join(", "), credentials].filter(Boolean).join(" "));
+    const credentials = clearCredentials ? "The stored user name and password will be removed." :
+      proposed.username ? "The stored user name and password will be replaced." :
+      !editing.has_credentials ? "" :
+      bindingChanged ? "The stored user name and password will be removed, because they belong to the earlier host, port and TLS mode." :
+      "The stored user name and password are kept.";
+    setReview([`Update ${editing.name}?`, ...(changes.length ? changes : ["Nothing else changed."]), credentials].filter(Boolean).join(" "));
     setError("");
     return true;
   }
-  return <section className="panel providers-panel" aria-labelledby="provider-heading">
-    <h2 id="provider-heading">Providers</h2>
+  return <section className="panel providers-panel" aria-labelledby="provider-heading" ref={panel}>
+    <div className="panel-heading"><h2 id="provider-heading">Providers</h2>
+      {!formOpen && <button type="button" ref={addButton} className="primary-btn" onClick={() => openForm(null)}><PlusIcon size={16} />Add Provider</button>}</div>
     {providers.some(p => p.credentials_locked) &&
       <p role="alert">Stored credentials are locked. Edit the affected providers and re-enter their credentials.</p>}
     {providers.length > 0 && <div className="provider-table"><table className="data-table" aria-label="Configured providers">
       <thead><tr>{["Name", "Server", "TLS mode", "Role", "Connections", "Credentials", "Actions"].map(title =>
         <th key={title} scope="col">{title}</th>)}</tr></thead>
-      <tbody>{providers.map(p => <tr key={p.endpoint_id}>
-        <th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{p.tls_mode === "starttls" ? "STARTTLS" : "Implicit TLS"}</td><td>{p.role.charAt(0).toUpperCase() + p.role.slice(1)}</td>
+      <tbody>{providers.map(p => <tr key={p.endpoint_id} data-editing={editing?.endpoint_id === p.endpoint_id || undefined}>
+        <th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{shown(p.tls_mode)}</td><td>{shown(p.role)}</td>
         <td>{p.max_connections}</td><td>{p.credentials_locked ? "Locked" : p.has_credentials ? "Stored" : "None"}</td>
-        <td className="row-actions"><button type="button" disabled={busy || typeof client.updateProvider !== "function"}
-          aria-label={`Edit ${p.name}`} onClick={() => edit(p)}>Edit</button>
+        <td><div className="row-actions"><button type="button" disabled={busy || typeof client.updateProvider !== "function"}
+          aria-label={`Edit ${p.name}`} onClick={() => openForm(p)}>Edit</button>
           <ConfirmButton ariaLabel={`Remove / Disable ${p.name}`} label="Remove / Disable" confirmLabel="Remove / Disable Provider" target={p.endpoint_id}
-            disabled={busy} description={`Remove ${p.name} (${p.host}:${p.port}) and its stored credentials? In-use endpoints are disabled.`}
+            disabled={busy} description={`Remove ${p.name} (${p.host}:${p.port}) and its stored credentials? A provider that is still in use is disabled instead.`}
             onConfirm={() => change(async () => {
               const result = await client.deleteProvider(p.endpoint_id);
-              if (editing?.endpoint_id === p.endpoint_id) edit(null);
+              if (editing?.endpoint_id === p.endpoint_id) show(null);
               return result.status === "disabled_in_use" ? "Provider is in use and was disabled." : "Provider removed.";
-            })} /></td>
+            })} /></div></td>
       </tr>)}</tbody>
     </table></div>}
-    <div className="section-columns">
-      <form key={editing?.endpoint_id ?? "new"} aria-labelledby="provider-form-heading" ref={formRef}
+    {formOpen && <form key={editing?.endpoint_id ?? "new"} className="provider-form" aria-labelledby="provider-form-heading" ref={formRef}
         onInvalid={e => {
           const input = e.target;
           if (!(input instanceof HTMLInputElement)) return;
@@ -123,42 +188,53 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
         onChange={e => {
           setRevision(n => n + 1);
           const input = e.target;
-          if (!(input instanceof HTMLInputElement)) return;
+          if (!(input instanceof HTMLInputElement || input instanceof HTMLSelectElement)) return;
+          if (CONNECTION_FIELDS.includes(input.name)) { test.stop(); setTested(null); }
           if (input.name === "host" || input.name === "port") {
             const invalid = !input.validity.valid;
             setFieldErrors(fields => ({ ...fields, [input.name]: invalid }));
           }
-          if (input.name === "username" || input.name === "password" || input.type === "checkbox")
+          if (["username", "password", "clear_credentials"].includes(input.name))
             setFieldErrors(fields => ({ ...fields, credentials: false }));
         }}
         onSubmit={event => { event.preventDefault(); if (!editing) void saveProvider(); }}>
-        <h3 id="provider-form-heading">{editing ? "Edit Provider" : "Add Provider"}</h3>
-        <fieldset disabled={busy} className="provider-fields">
+        <h3 id="provider-form-heading">{editing ? `Edit ${editing.name}` : "Add Provider"}</h3>
+        <fieldset disabled={busy} className="provider-fields form-grid">
           <label>Name<input name="name" required pattern=".*\S.*" defaultValue={editing?.name} /></label>
-          <label>Host<input aria-invalid={fieldErrors.host} aria-describedby={fieldErrors.host ? "provider-host-error" : undefined} name="host" required pattern="\S+" defaultValue={editing?.host} /></label>
-          {fieldErrors.host && <small role="alert" id="provider-host-error">Enter a host name without spaces.</small>}
-          <label>Port<input aria-invalid={fieldErrors.port} aria-describedby={fieldErrors.port ? "provider-port-error" : undefined} name="port" type="number" required min="1" max="65535" defaultValue={editing?.port ?? 563} /></label>
-          {fieldErrors.port && <small role="alert" id="provider-port-error">Enter a whole-number port from 1 through 65535.</small>}
+          <div className="field"><label>Host<input aria-invalid={fieldErrors.host} aria-describedby={fieldErrors.host ? "provider-host-error" : undefined} name="host" required pattern="\S+"
+            placeholder="news.example.com" autoCapitalize="none" spellCheck={false} defaultValue={editing?.host} /></label>
+            {fieldErrors.host && <small role="alert" id="provider-host-error">Enter a host name without spaces.</small>}</div>
+          <div className="field"><label>Port<input aria-invalid={fieldErrors.port} aria-describedby={fieldErrors.port ? "provider-port-error" : undefined} name="port" type="number" required min="1" max="65535" defaultValue={editing?.port ?? 563} /></label>
+            {fieldErrors.port && <small role="alert" id="provider-port-error">Enter a whole-number port from 1 through 65535.</small>}</div>
           <label>TLS mode<select name="tls_mode" defaultValue={editing?.tls_mode ?? "implicit_tls"}>
             <option value="implicit_tls">Implicit TLS</option><option value="starttls">STARTTLS</option></select></label>
-          <label>Role<select name="role" defaultValue={editing?.role ?? "primary"}>
-            {["primary", "fill", "disabled"].map(role => <option key={role} value={role}>{role.charAt(0).toUpperCase() + role.slice(1)}</option>)}</select></label>
-          <label>Max connections<input name="max_connections" type="number" required min="1" max="64"
+          <label>Username<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="username" autoComplete="off"
+            autoCapitalize="none" spellCheck={false} placeholder={editing?.has_credentials ? "Unchanged" : undefined} disabled={clearCredentials} /></label>
+          <label>Password<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="password" type="password" autoComplete="new-password"
+            placeholder={editing?.has_credentials ? "Unchanged" : undefined} disabled={clearCredentials} /></label>
+          {fieldErrors.credentials && <small className="field-wide" role="alert" id="provider-credentials-error">Enter both a username and a password.</small>}
+          {(editing?.has_credentials || editing?.credentials_locked) && <label className="check-row field-wide"><input type="checkbox" name="clear_credentials" checked={clearCredentials}
+            onChange={e => setClearCredentials(e.target.checked)} /> Remove the stored user name and password</label>}
+          <div className="field"><label>Role<select name="role" defaultValue={editing?.role ?? "primary"} aria-describedby="provider-role-hint">
+            {["primary", "fill", "disabled"].map(role => <option key={role} value={role}>{shown(role)}</option>)}</select></label>
+            <small id="provider-role-hint" className="muted">A fill provider is only asked for what the primary ones are missing.</small></div>
+          <div className="field"><label>Max connections<input name="max_connections" type="number" required min="1" max="64" aria-describedby="provider-connections-hint"
             defaultValue={editing?.max_connections ?? 4} /></label>
-          <label>Username<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="username" autoComplete="off" disabled={clearCredentials} /></label>
-          <label>Password<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="password" type="password" autoComplete="new-password" disabled={clearCredentials} /></label>
-          {fieldErrors.credentials && <small role="alert" id="provider-credentials-error">Enter both a username and a password.</small>}
-          {editing && <label><input type="checkbox" checked={clearCredentials}
-            onChange={e => setClearCredentials(e.target.checked)} /> Clear stored credentials</label>}
-          <div className="row-inline">{editing ? <ConfirmButton label="Save Changes" confirmLabel="Update Provider"
+            <small id="provider-connections-hint" className="muted">Stay within what your account allows.</small></div>
+          <div className="form-actions field-wide">{editing ? <ConfirmButton label="Save Changes" confirmLabel="Update Provider" variant="default"
             target={editing.endpoint_id + "/" + revision} disabled={busy}
             onReview={reviewProvider} description={review}
-            onConfirm={saveProvider} /> : <button>Add Provider</button>}
-            {editing && <button type="button" onClick={() => edit(null)}>Cancel Edit</button>}</div>
+            onConfirm={saveProvider} /> : <button className="primary-btn">Add Provider</button>}
+            {test.running ? <button type="button" onClick={test.stop}>Stop Test</button>
+              : <button type="button" onClick={() => void testDraft()}>Test Connection</button>}
+            {(editing || providers.length > 0) && <button type="button" onClick={() => show(null)}>Cancel</button>}
+            {test.running && <span role="status">Testing the connection.</span>}</div>
         </fieldset>
-      </form>
-    </div>
+        {test.error && <p role="alert">{test.error}</p>}
+        {tested && <ConnectionReport report={withoutFreeSlot(tested.result.report)} name={editing?.name ?? "the new provider"}
+          {...draftSummary(tested.result, tested.keptElsewhere)} />}
+      </form>}
     {error && <p role="alert">{error}</p>}
-    <p role="status">{notice}</p>
+    <p role="status" className="panel-notice">{notice}</p>
   </section>;
 }

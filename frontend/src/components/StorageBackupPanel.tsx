@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { type ApiClient, errorText } from "../api";
 import { ConfirmButton } from "./ConfirmButton";
+import { RefreshIcon } from "./Icons";
 import type {
   NewsgroupDto,
   BackupTier,
@@ -99,19 +100,23 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
   ] : [];
 
   return (
-    <div className="section-columns">
+    <div className="settings-stack">
       <p className="status-banner section-message" aria-live="polite">{message}</p>
 
       <section className="panel" aria-labelledby="storage-diag-heading">
-        <div className="row-inline">
-          <h2 id="storage-diag-heading" className="grow">Storage Diagnostics</h2>
-          <button type="button" onClick={() => void reload()}>Refresh Diagnostics</button>
+        <div className="panel-heading">
+          <h2 id="storage-diag-heading">Storage Diagnostics</h2>
+          <button type="button" onClick={() => void reload()}><RefreshIcon size={16} />Refresh Diagnostics</button>
+          <button type="button" disabled={busy} onClick={() => void run(async () => {
+            const res = await client.runMaintenance();
+            return `Maintenance freed ${formatBytes(res.freed_bytes)}. Integrity check ${res.integrity_ok ? "passed" : "failed"}.`;
+          }, "Maintenance failed")}>Run DB Maintenance</button>
         </div>
         {diagnostics.error && <p role="alert">{diagnostics.error} {diag && "Showing last successful reading."}</p>}
         {diag && (
           <>
-            <p className="status-banner">Root {diag.root_path} · {diag.root_uuid}</p>
-            <table className="data-table" aria-label="Storage diagnostics">
+            <p className="status-banner">Data folder {diag.root_path} · {diag.root_uuid}</p>
+            <table className="data-table fact-table" aria-label="Storage diagnostics">
               <tbody>
                 {rows.map(([label, value]) => (
                   <tr key={label}><th scope="row">{label}</th><td>{value}</td></tr>
@@ -121,16 +126,12 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
           </>
         )}
         {!diag && !diagnostics.error && <p role="status">Loading diagnostics…</p>}
-        <button type="button" disabled={busy} onClick={() => void run(async () => {
-          const res = await client.runMaintenance();
-          return `Maintenance freed ${formatBytes(res.freed_bytes)}. Integrity check ${res.integrity_ok ? "passed" : "failed"}.`;
-        }, "Maintenance failed")}>Run DB Maintenance</button>
       </section>
 
       <section className="panel" aria-labelledby="prune-heading">
-        <h2 id="prune-heading">Reference-safe Prune Planner</h2>
-        <p className="status-banner">Protected, bookmarked, and locally copied files are never pruned.</p>
-        <div className="row-inline">
+        <h2 id="prune-heading">Prune Old Catalog Entries</h2>
+        <p className="status-banner">Removes catalog entries, not downloads. Protected, bookmarked, and locally copied files are never pruned.</p>
+        <div className="field-row">
           <label>
             Older than (days){" "}
             <input aria-label="Prune older than days" type="number" min={0} max={36500} step={1} aria-invalid={!daysValid}
@@ -184,6 +185,7 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
 
       <section className="panel" aria-labelledby="backups-heading">
         <h2 id="backups-heading">Backups</h2>
+        <p className="status-banner">Tier A keeps your settings, rules and saved searches as JSON. Tier B is a full copy of the catalog database.</p>
         <div className="row-inline">
           {(["tier_a", "tier_b"] as BackupTier[]).map((tier) => (
             <button key={tier} type="button" disabled={busy} onClick={() => void run(async () => {
@@ -197,8 +199,8 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
         <h3>Backup Receipts</h3>
         {backups.error && <p role="alert">{backups.error} {receipts && "Showing last successful reading."}</p>}
         {!receipts && !backups.error && <p role="status">Loading backup receipts…</p>}
-        {receipts && (receipts.length === 0 ? <p className="status-banner">No backup receipts.</p> : (
-          <table className="data-table" aria-label="Backup receipts">
+        {receipts && (receipts.length === 0 ? <p className="empty-note">No backup receipts.</p> : (
+          <div className="table-scroll"><table className="data-table" aria-label="Backup receipts">
             <thead><tr><th scope="col">#</th><th scope="col">Tier</th><th scope="col">Path</th><th scope="col">Size</th><th scope="col">BLAKE3</th><th scope="col">Schema</th><th scope="col">Created</th></tr></thead>
             <tbody>
               {receipts.map((r) => (
@@ -213,13 +215,13 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         ))}
         <h3>Restore Tier A</h3>
         <textarea aria-label="Tier A bundle JSON" rows={5} value={restoreJson}
           onChange={(e) => setRestoreJson(e.target.value)}
           placeholder='{"schema_version": 4, ...}' />
-        <div className="row-inline">
+        <div className="form-actions">
           <ConfirmButton label="Restore Tier A" confirmLabel="Restore Tier A" target={restoreJson}
             description="Merge saved searches, bookmarks, rules, settings, and automation switches from this Tier A bundle into the current catalog?"
             disabled={busy || !restoreJson.trim()}

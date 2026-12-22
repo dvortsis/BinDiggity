@@ -29,6 +29,7 @@ fast_image_resize = "6.2.0"
 flate2 = "1"
 futures-core = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 libc = "0.2"
 mail-parser = "1.0.5"
 md-5 = "0.11"
@@ -38,7 +39,7 @@ proptest = "1.12.0"
 quick-xml = "0.42.0"
 rand = "0.9"
 rcgen = "0.13"
-rusqlite = { version = "0.44.0", features = ["bundled", "backup", "vtab"] }
+rusqlite = { version = "0.44.0", features = ["hooks", "bundled", "backup", "vtab"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 webpki-roots = "1"

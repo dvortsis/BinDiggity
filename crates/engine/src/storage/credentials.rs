@@ -423,6 +423,106 @@ pub fn remove_endpoint_credentials(
     update(root, endpoint_id, None)
 }
 
+/// Connection settings that a person wants to try before saving them.
+pub struct DraftEndpoint<'a> {
+    /// The saved provider being edited, when there is one.
+    pub saved: Option<&'a ProviderEndpointRow>,
+    pub host: &'a str,
+    pub port: u16,
+    pub tls_mode: &'a str,
+    /// A user name and password that were typed in and are not stored.
+    pub entered: Option<(&'a str, &'a str)>,
+    /// Whether the saved provider's stored credentials may be used when none were typed in.
+    pub use_stored: bool,
+}
+
+/// Which credentials a draft test signs in with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftCredentials {
+    Entered,
+    Stored,
+    None,
+}
+
+/// Builds a single-connection pool for unsaved settings. Nothing is written, and the pool is never
+/// given to other work.
+///
+/// Stored credentials are pinned to the host, port and TLS mode they were saved for, so changing any
+/// of those in the draft withholds them instead of sending them to another server.
+pub fn build_draft_pool(
+    root: &PrivateRootManager,
+    extra_ca_pem: Option<&Path>,
+    extra_secret_file: Option<&Path>,
+    draft: &DraftEndpoint<'_>,
+) -> Result<(Pool, DraftCredentials), ContractError> {
+    let invalid = |why: &str| ContractError::InvalidQuery(why.into());
+    let host = draft.host.trim();
+    if draft.port == 0 || !matches!(draft.tls_mode, "implicit_tls" | "starttls") {
+        return Err(invalid("invalid provider port or TLS mode"));
+    }
+    let (credentials, source) = match (draft.entered, draft.saved) {
+        (Some((user, pass)), _) => {
+            let entered = ProviderCredentials {
+                host: host.to_owned(),
+                port: draft.port,
+                tls_mode: draft.tls_mode.to_owned(),
+                username: user.into(),
+                password: pass.into(),
+            };
+            if !entered.valid() {
+                return Err(invalid("invalid provider credentials"));
+            }
+            (
+                Some((entered.username, entered.password)),
+                DraftCredentials::Entered,
+            )
+        }
+        (None, Some(saved)) if draft.use_stored => {
+            let loaded = load_credentials(root, extra_secret_file)?;
+            if loaded.credentials_locked {
+                return Err(invalid(
+                    "stored credentials are locked. Enter the user name and password to test them",
+                ));
+            }
+            let target = ProviderEndpointRow {
+                host: host.to_owned(),
+                port: draft.port,
+                tls_mode: draft.tls_mode.to_owned(),
+                ..saved.clone()
+            };
+            loaded
+                .entries
+                .get(&saved.endpoint_id)
+                .or_else(|| loaded.name_entries.get(&saved.name))
+                .filter(|cred| cred.matches_endpoint(&target))
+                .map_or((None, DraftCredentials::None), |cred| {
+                    (
+                        Some((cred.username.clone(), cred.password.clone())),
+                        DraftCredentials::Stored,
+                    )
+                })
+        }
+        _ => (None, DraftCredentials::None),
+    };
+    let endpoint = Endpoint {
+        // A new provider has no ID yet. This one only names the draft's private usage meter.
+        id: draft
+            .saved
+            .map_or(ProviderEndpointId(i64::MAX), |row| row.endpoint_id),
+        server_name: host.to_owned(),
+        host: host.to_owned(),
+        port: draft.port,
+        credentials,
+        roots: default_root_cert_store(extra_ca_pem)
+            .map_err(|e| ContractError::InvalidQuery(e.to_string()))?,
+        compress: true,
+    };
+    let pool = Pool::new_with_tls_mode(endpoint, NonZeroUsize::MIN, draft.tls_mode == "starttls")
+        .map_err(|_| invalid("invalid TLS server name"))?;
+    Ok((pool, source))
+}
+
 pub struct ProviderPoolBuildResult {
     pub pools: Vec<Arc<Pool>>,
     pub credentials_locked: bool,
@@ -440,6 +540,7 @@ pub fn build_provider_pools(
     let loaded = load_credentials(root, extra_secret_file)?;
     let roots = default_root_cert_store(extra_ca_pem)
         .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+    let (_, limits) = crate::jobs::coordinator::Coordinator(catalog).get_profile()?;
     let mut pools = Vec::new();
     let mut endpoints_with_credentials = HashSet::new();
     for row in endpoints {
@@ -466,10 +567,10 @@ pub fn build_provider_pools(
             roots: roots.clone(),
             compress: true,
         };
-        pools.push(Arc::new(
-            Pool::new_with_tls_mode(endpoint, limit, row.tls_mode == "starttls")
-                .map_err(|e| ContractError::InvalidQuery(e.to_string()))?,
-        ));
+        let pool = Pool::new_with_tls_mode(endpoint, limit, row.tls_mode == "starttls")
+            .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+        pool.set_connection_limit(limits.max_connections_per_provider as usize);
+        pools.push(Arc::new(pool));
     }
     Ok(ProviderPoolBuildResult {
         pools,

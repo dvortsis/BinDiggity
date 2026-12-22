@@ -405,11 +405,6 @@ impl Assembly<'_> {
             }
         }
 
-        let lanes = self
-            .pools
-            .first()
-            .map_or(1, Pool::max_connections)
-            .clamp(1, MAX_LANES);
         let mut overlaps = Vec::new();
         let mut transient_run = 0;
         let mut stop = None;
@@ -417,12 +412,16 @@ impl Assembly<'_> {
         let mut tick = tokio::time::interval(CANCEL_POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let lanes = Pool::lanes(&self.pools, MAX_LANES);
             while stop.is_none() && lanes_running.len() < lanes && !queue.is_empty() {
                 // Short queues are spread over the connections instead of piling
                 // the last parts onto one of them.
                 let depth = (queue.len() / lanes).clamp(1, PIPELINE_DEPTH);
                 let batch: Vec<_> = queue.drain(..depth.min(queue.len())).collect();
                 lanes_running.spawn(fetch_parts(self.pools.clone(), sink.clone(), batch));
+            }
+            if stop.is_none() && !queue.is_empty() {
+                self.pools[0].note_shortage();
             }
             let finished = tokio::select! {
                 finished = lanes_running.join_next() => finished,
@@ -649,14 +648,17 @@ impl Assembly<'_> {
     ) -> Result<(), ContractError> {
         stage.reset();
         run.progress.parts_done = 0;
-        let lanes = self
-            .pools
-            .first()
-            .map_or(1, Pool::max_connections)
-            .clamp(1, 16);
         let mut offset = 0;
         let mut ended = false;
-        for (window, chunk) in jobs.chunks(lanes).enumerate() {
+        let mut rest = jobs;
+        while !rest.is_empty() {
+            let at_start = rest.len() == jobs.len();
+            let lanes = Pool::lanes(&self.pools, 16);
+            let (chunk, tail) = rest.split_at(lanes.min(rest.len()));
+            rest = tail;
+            if !rest.is_empty() {
+                self.pools[0].note_shortage();
+            }
             let mut fetches = JoinSet::new();
             for (i, job) in chunk.iter().enumerate() {
                 let (pools, id) = (self.pools.clone(), job.message_ids[0].clone());
@@ -671,7 +673,7 @@ impl Assembly<'_> {
                         return Err(SegmentError::from(DecodeError::Format).error);
                     }
                 };
-                let first = window == 0 && i == 0;
+                let first = at_start && i == 0;
                 if ended || first != fragment.name.is_some() {
                     return Err(SegmentError::new(
                         FailureClass::IntegrityOrSecurity,

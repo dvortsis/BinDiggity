@@ -91,6 +91,48 @@ pub enum AttributeKey {
     Availability,
     SetTag,
     ContentType,
+    Width,
+    Height,
+    PixelCount,
+    DurationMs,
+    /// Width divided by height, times 1000.
+    AspectRatioMilli,
+    VideoCodec,
+    AudioCodec,
+    /// Frames per second, times 1000.
+    FrameRateMilli,
+    /// Bits per second.
+    BitRate,
+    /// Samples per second.
+    AudioSampleRate,
+    AudioChannels,
+}
+
+impl AttributeKey {
+    /// Attributes read from the bytes of a media file, not from its article headers.
+    pub fn is_media(self) -> bool {
+        self as u32 >= Self::Width as u32
+    }
+
+    /// Attributes with an integer value, which the range predicates accept.
+    pub fn is_numeric(self) -> bool {
+        matches!(self, Self::PostDateUtc | Self::SizeBytes)
+            || (self.is_media() && !matches!(self, Self::VideoCodec | Self::AudioCodec))
+    }
+
+    /// Whether files of this content type can never have a value for this attribute.
+    pub fn never_applies_to(self, content_type: ContentType) -> bool {
+        let still_image = matches!(
+            self,
+            Self::Width | Self::Height | Self::PixelCount | Self::AspectRatioMilli
+        );
+        self.is_media()
+            && match content_type {
+                ContentType::Archives => true,
+                ContentType::Photos => !still_image,
+                ContentType::Videos | ContentType::Unidentified => false,
+            }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

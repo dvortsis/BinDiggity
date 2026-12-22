@@ -1,0 +1,79 @@
+area: accounts-watches-and-presets
+entries:
+- id: CFW-002
+  status: partial
+  tests:
+  - crates/engine/src/accounts.rs::usage_is_saved_once_and_survives_a_restart
+  - crates/engine/src/accounts.rs::fill_accounts_get_no_optional_work_until_allowed
+  - crates/engine/src/accounts.rs::an_exhausted_allowance_resets_only_on_the_users_date_or_request
+  - crates/engine/src/nntp/governor.rs::reservations_never_pass_the_allowance_and_are_released
+  - crates/engine/src/nntp/governor.rs::unsaved_usage_survives_a_reload_and_a_failed_save
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::usage_is_measured_and_an_exhausted_allowance_stops_the_account
+  - crates/server/tests/phase6_e2e_provider_auth_gate.rs::provider_crawl_thumbnail_download_and_revocation
+  - "frontend/src/components/AccountsAndEvidence.test.tsx::says that an exhausted account stops, and saves an allowance in gigabytes without a guessed reset"
+  gap: Usage is counted per configured provider; two entries that share one login are not added together.
+- id: CFW-003
+  status: partial
+  tests:
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::provider_tests_are_explicit_bounded_and_respect_offline_mode
+  - crates/server/tests/phase6_e2e_provider_auth_gate.rs::unsaved_settings_can_be_tested_without_storing_or_redirecting_a_login
+  - "frontend/src/components/ProvidersPanel.test.tsx::tests the entered settings without saving them"
+  - "frontend/src/components/ProvidersPanel.test.tsx::says which step failed and what to check, and drops the result when the settings change"
+  - "frontend/src/components/AccountsAndEvidence.test.tsx::runs nothing on its own, and a speed test only after confirmation"
+  - "frontend/src/components/AccountsAndEvidence.test.tsx::shows each stage and stops a running test on request"
+  gap: A rejected login is tested end to end. Other failed stages and timed-out stages are not, and no live provider has been tested.
+- id: CFW-010
+  status: partial
+  tests:
+  - crates/engine/src/watches.rs::existing_results_raise_nothing_and_each_arrival_is_reported_once
+  - crates/engine/src/watches.rs::later_evidence_on_an_old_file_is_reported_as_new_evidence
+  - crates/engine/src/watches.rs::a_reused_file_id_counts_as_a_new_file
+  - crates/engine/src/watches.rs::include_existing_lists_old_matches_without_a_notice
+  - crates/engine/src/watches.rs::edits_and_restarts_keep_reported_files_quiet
+  - crates/engine/src/watches.rs::hidden_matches_stay_out_of_notices_and_the_inbox_until_unhidden
+  - crates/engine/src/watches.rs::the_inbox_is_bounded_and_drops_reviewed_items_first
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::a_watch_reports_a_crawl_once_and_never_downloads
+  - "frontend/src/components/AccountsAndEvidence.test.tsx::shows lag and coverage and marks items reviewed without a download"
+  gap: Pruned article ranges are not shown as a coverage gap of a watch.
+- id: CFW-013
+  status: met
+  tests:
+  - crates/engine/src/duplicates.rs::each_kind_of_duplicate_keeps_its_own_evidence
+  - crates/engine/src/duplicates.rs::short_or_numbered_names_are_not_repost_evidence
+  - crates/engine/src/duplicates.rs::local_copy_state_follows_the_file_on_disk
+  - crates/engine/src/duplicates.rs::history_is_opt_in_bounded_and_says_since_when_it_is_complete
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::preset_downloads_use_the_previewed_paths_and_leave_facts_behind
+  - "frontend/src/components/AccountsAndEvidence.test.tsx::folds only equal posts or equal content, in order, and says why"
+- id: CFW-014
+  status: partial
+  tests:
+  - crates/engine/src/catalog/media_fields_tests.rs::media_filters_use_read_values_and_never_the_filename
+  - crates/engine/src/catalog/media_fields_tests.rs::media_fields_keep_unknown_conflict_and_not_applicable_apart
+  - crates/engine/src/catalog/media_fields_tests.rs::media_sort_puts_unread_files_last
+  - crates/engine/src/catalog/media_fields_tests.rs::media_facet_thread_and_hierarchy_buckets_match_their_predicates
+  - crates/engine/src/media/probe.rs::reads_image_dimensions
+  - crates/engine/src/media/probe.rs::reads_an_mp4_whose_index_is_last
+  - crates/engine/src/media/probe.rs::reads_webm_and_avi
+  - crates/engine/src/media/probe.rs::damaged_input_never_panics_or_invents_values
+  - "frontend/src/components/AccountsAndEvidence.test.tsx::formats values, and separates missing from conflicting ones"
+  - "frontend/src/components/AccountsAndEvidence.test.tsx::reads a file only when asked"
+  gap: Values that a post only declares are not stored, and a remote video above the preview limit must be downloaded before it is read.
+- id: CFW-017
+  status: partial
+  tests:
+  - crates/engine/src/presets.rs::templates_reject_paths_outside_the_downloads_folder
+  - crates/engine/src/presets.rs::hostile_metadata_becomes_one_safe_name
+  - crates/engine/src/presets.rs::plans_fill_tokens_and_report_every_conflict
+  - crates/engine/src/presets.rs::missing_metadata_gets_a_named_folder
+  - crates/engine/src/accounts.rs::a_timed_bandwidth_cap_falls_back_to_the_chosen_one
+  - crates/engine/src/nntp/governor.rs::bandwidth_is_shared_and_a_new_cap_releases_waiters
+  - crates/engine/src/jobs/tests.rs::a_higher_priority_job_starts_first_and_equal_jobs_keep_their_order
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::preset_downloads_use_the_previewed_paths_and_leave_facts_behind
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::bandwidth_cap_and_connection_limit_apply_without_a_restart
+  - "frontend/src/components/AccountsAndEvidence.test.tsx::queues exactly the previewed paths, and plans again when they changed"
+  gap: Timed pause and resume is not part of this work.
+- id: CFW-024
+  status: partial
+  tests:
+  - crates/engine/src/storage/lifecycle.rs::tier_a_export_restore_round_trip
+  gap: Restore has no preview, and the review inbox is not exported.

@@ -1,3 +1,4 @@
+import { playbackSettings, workSchedule } from "./test-fixtures";
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, onTestFinished, describe, expect, it, vi } from "vitest";
@@ -550,14 +551,14 @@ describe("BinDiggity browsing & grouping workspace", () => {
     await openSection(root, "Downloads", "Cache");
     const rows = () => [...byLabel(root, "Cache statistics").querySelectorAll("tbody tr")].map(row =>
       [...row.children].map(cell => cell.textContent));
-    expect(rows()[0]).toEqual(["Payload", "1", "2000000", "10000000"]);
+    expect(rows()[0]).toEqual(["Payload", "1", "2 MB", "10 MB"]);
     await clickAndFlush(button(root, "Purge Cache"));
     expect(calls.some(c => c.url.endsWith("/cache/purge"))).toBe(false);
     await clickAndFlush(button(root, "Confirm Purge Cache"));
     expect(calls).toContainEqual(expect.objectContaining({
       method: "POST", url: "/api/v1/cache/purge", csrf: "csrf-test-token",
     }));
-    expect(rows()).toEqual([["Payload", "1", "0", "10000000"], ["Thumbnail", "1", "0", "1000000"]]);
+    expect(rows()).toEqual([["Payload", "1", "0 B", "10 MB"], ["Thumbnail", "1", "0 B", "1 MB"]]);
   });
 
   it("recovers cleanly to page 1 with no error when hiding a file from page 2 triggers 409 stale_revision", async () => {
@@ -818,6 +819,8 @@ async function setupPhase5Workspace() {
         sw.enabled = body.enabled;
         return Response.json({ switch: sw });
       }
+      if (url === "/api/v1/automation/schedule") return Response.json(workSchedule);
+      if (url === "/api/v1/settings/playback") return Response.json(playbackSettings);
       if (url === "/api/v1/settings/profile" && method === "GET") return Response.json(profile);
       if (url === "/api/v1/settings/profile") {
         profile = {
@@ -1153,7 +1156,7 @@ describe("Phase 5 complete-product workspace", () => {
 
     await clickAndFlush(button(settings, "Providers"));
     expect([...byLabel(settings, "Provider contribution").querySelectorAll("tbody tr > *")].map(cell => cell.textContent))
-      .toEqual(["Primary Feed", "news.example.test:563", "primary", "20", "2", "12345", "1", "0", "4"]);
+      .toEqual(["Primary Feed", "news.example.test:563", "Primary", "20", "2", "12345", "1", "0", "4"]);
     await openSection(root, "Rules", "Decision evidence");
     expect(settings.textContent).toContain("Switched to download profile");
     await openSection(root, "Settings", "Automation");
@@ -1174,7 +1177,7 @@ describe("Phase 5 complete-product workspace", () => {
       expect(checkbox.checked).toBe(false);
     }
     const autoBackup = Array.from(settings.querySelectorAll("label")).find((l) => l.textContent === "Auto Backup")!;
-    await clickAndFlush(autoBackup.querySelector("input")!);
+    await clickAndFlush(autoBackup.control!);
     expect(lastCall(calls, "POST", "/api/v1/automation/switches/auto_backup").body).toEqual({
       enabled: true, reason: "Workspace control",
     });
@@ -1870,8 +1873,8 @@ describe("provider and newsgroup configuration", () => {
     await clickAndFlush(view.querySelector<HTMLInputElement>('.provider-fields input[type="checkbox"]')!);
     await clickAndFlush(button(view, "Save Changes"));
     const review = view.querySelector(".confirm-box")!;
-    expect(review.textContent).toContain("Clear stored credentials.");
-    expect(review.textContent).toContain("host news.example.org → new.example.org");
+    expect(review.textContent).toContain("The stored user name and password will be removed.");
+    expect(review.textContent).toContain("Host: news.example.org → new.example.org.");
     expect(fetchMock.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(1);
     await clickAndFlush(button(view, "Confirm Update Provider"));
     const confirmed = fetchMock.mock.calls.filter(([, init]) => init.method === "PUT").at(-1)![1];

@@ -137,9 +137,10 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
             onChange={(e) => { xmlRevision.current++; setNzb(e.target.value); setPreview(null); }} placeholder="<nzb>...</nzb>" />
         </label> : <p className="row-inline">{formatBytes(nzb.size)} NZB file loaded.
           <button type="button" disabled={writing} onClick={() => { xmlRevision.current++; setNzb(""); setPreview(null); }}>Clear</button></p>}
-        <div className="row-inline">
+        <div className="field-row">
           <label>Target group (optional)<input disabled={writing} aria-label="Target group (optional)" type="text" value={groupName}
-            onChange={(e) => setGroupName(e.target.value)} placeholder="Target group (optional)" /></label>
+            onChange={(e) => setGroupName(e.target.value)} placeholder="alt.binaries.example" /></label></div>
+        <div className="form-actions">
           <button type="button" disabled={!hasXml || previewPending || writing} onClick={() => {
             const revision = ++xmlRevision.current;
             setPreviewPending(true);
@@ -167,7 +168,7 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
               <dt>Already-known articles</dt><dd>{preview.existing_article_overlaps}</dd>
               <dt>Files already in the catalog</dt><dd>{preview.existing_files ?? 0}</dd>
             </dl>
-            <table className="data-table" aria-label="NZB preview files">
+            <div className="table-scroll"><table className="data-table" aria-label="NZB preview files">
               <thead><tr><th scope="col">File</th><th scope="col">Type</th><th scope="col">Groups</th><th scope="col">Segments</th><th scope="col">Size</th><th scope="col">Notes</th></tr></thead>
               <tbody>
                 {(preview.files ?? []).slice(0, MAX_PREVIEW_ROWS).map((f, idx) => (
@@ -185,7 +186,7 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
             {preview.files.length > MAX_PREVIEW_ROWS && <p>And {(preview.files.length - MAX_PREVIEW_ROWS).toLocaleString()} more files.</p>}
           </div>
         )}
@@ -197,7 +198,8 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
         <button type="button" disabled={selectedFileIds.length === 0 || exportPending} onClick={() => exportSelected(false)}>Export Selected NZB</button>
         {exported && <NzbExportResult result={exported} busy={exportPending} onAllow={() => exportSelected(true)} />}
         <h3>Attach to download job</h3>
-        <div className="row-inline">
+        <p className="status-banner">Adds missing parts from the NZB on this page to a download.</p>
+        <div className="field-row">
           <label>Supplemental job ID<input disabled={writing} aria-invalid={!!jobId && !validTargetId(jobId)}
             aria-describedby={jobId && !validTargetId(jobId) ? "job-id-error" : undefined} aria-label="Supplemental job ID" type="text" inputMode="numeric" value={jobId}
             onChange={(e) => setJobId(e.target.value)} placeholder="Job ID" /></label>
@@ -209,7 +211,7 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
 
       <details className="panel"><summary>Advanced archive lookup</summary>
         <h2>Archive Member Inspector</h2>
-        <div className="row-inline">
+        <div className="field-row">
           <label>Archive file ID<input aria-invalid={!!archiveFileId && !validTargetId(archiveFileId)}
             aria-describedby={archiveFileId && !validTargetId(archiveFileId) ? "archive-id-error" : undefined} aria-label="Archive file ID" type="text" inputMode="numeric" value={archiveFileId}
             onChange={e => { archiveRevision.current++; setArchiveFileId(e.target.value); setEntries(null); }} placeholder="File ID" /></label>

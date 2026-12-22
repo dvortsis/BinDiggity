@@ -7,7 +7,7 @@ import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, Rules
   ChevronDownIcon, CheckCircleIcon, AlertIcon, KeyboardIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog";
-import { editableTarget, ignoreKey, openPopover, useMediaQuery } from "./interaction";
+import { editableTarget, ignoreKey, openPopover, useMediaQuery, MODAL_SELECTOR } from "./interaction";
 
 export type WorkspaceSection = "home" | "discover" | "groups" | "photos" | "videos" | "archives" | "saved" |
   "queue" | "downloads" | "rules" | "settings";
@@ -44,6 +44,8 @@ export interface AppShellProps {
   jobsError?: string;
   jobs: readonly DurableJobDto[] | null;
   hiddenCount: number | null;
+  /** Unreviewed files found by watches. */
+  reviewCount?: number | null;
   catalogCount: number | null;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
   offlineMode?: boolean;
@@ -156,7 +158,7 @@ export function AppShell(props: AppShellProps) {
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
       const sectionShortcut = e.altKey && !e.ctrlKey && !e.shiftKey && new RegExp(`^[1-${SHORTCUT_SECTIONS.length}]$`).test(e.key);
-      if (ignoreKey(e, sectionShortcut) || document.querySelector("dialog[open]") || dialog) return;
+      if (ignoreKey(e, sectionShortcut) || document.querySelector(MODAL_SELECTOR) || dialog) return;
       if (openPopover()) return;
       const plain = !e.ctrlKey && !e.altKey;
       if (railOpen && e.key === "Escape" && plain) closeRail();
@@ -193,7 +195,7 @@ export function AppShell(props: AppShellProps) {
   function railButton(s: SectionDefinition) {
     const library = LIBRARY_SECTIONS[s.id];
     const count = library ? props.contentTypeCounts?.[library] :
-      s.id === "queue" ? activeJobs : s.id === "rules" ? props.hiddenCount : null;
+      s.id === "queue" ? activeJobs : s.id === "rules" ? props.hiddenCount : s.id === "saved" ? props.reviewCount ?? null : null;
     const showCount = appearance.showItemCounts && count != null && (!!library || count > 0);
     return <button key={s.id} type="button" aria-label={s.label} aria-description={showCount
         ? count + (library ? " matching files" : s.id === "rules" ? " hidden files" : " active or queued jobs") : undefined}
@@ -218,7 +220,7 @@ export function AppShell(props: AppShellProps) {
       <form className="catalog-search" role="search" onSubmit={e => { e.preventDefault(); if (!browsing) navigate("discover"); props.onSearch(searchText.trim()); }}>
         <button type="submit" aria-label="Search catalog"><SearchIcon size={18} /></button>
         <input type="search" aria-label="Search" value={searchText} onChange={e => setSearchText(e.target.value)}
-          placeholder={'Search Usenet (e.g., "4K nature", "S01E01", "photo set")'} />
+          placeholder="Search file names and subjects" />
         <button type="button" className="kbd-chip" aria-label="Search or run a command" onClick={() => setDialog("commands")} title="Command palette (Ctrl+K)"><kbd className="kbd-chip-text">Ctrl K</kbd></button>
       </form>
       <div className="status-widgets">

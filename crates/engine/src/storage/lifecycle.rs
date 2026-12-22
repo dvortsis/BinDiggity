@@ -10,6 +10,8 @@ use super::{PrivateRootManager, persist, random_uuid};
 use crate::catalog::maintenance::{BookmarkRow, SavedSearchRow, parse_query_ast};
 use crate::catalog::{SqliteCatalog, interface::CatalogReadRepository};
 use crate::jobs::coordinator::{AutomationSwitchRow, KNOWN_SWITCHES, ResourceProfile};
+use crate::presets::{PresetInput, Presets};
+use crate::watches::{WatchInput, Watches};
 use bindiggity_contracts::ContractError;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -21,7 +23,7 @@ use std::sync::Arc;
 
 const BACKUPS_DIR: &str = "backups";
 const TIER_A_FORMAT_VERSION: u32 = 1;
-const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 12;
+const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 14;
 const BACKUP_PAGES_PER_STEP: i32 = 256;
 const MAX_BACKUP_BUSY_RETRIES: u32 = 2_000;
 const MAX_TIER_A_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
@@ -70,6 +72,10 @@ pub struct TierARestoreResult {
     pub restored_rules: usize,
     pub restored_settings: usize,
     pub restored_switches: usize,
+    #[serde(default)]
+    pub restored_watches: usize,
+    #[serde(default)]
+    pub restored_presets: usize,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -93,7 +99,7 @@ fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
 
 /// Sum of regular-file sizes below `path` without following symlinks, junctions or reparse points.
 /// Entries that vanish or cannot be read mid-walk are skipped; diagnostics are best-effort.
-fn tree_bytes(path: &Path) -> u64 {
+pub(crate) fn tree_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -161,6 +167,45 @@ pub(crate) fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
     ))
 }
 
+/// Free space below which automatic work stops, so requested downloads and the catalog keep room.
+const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Whether automatic work should stop writing to the volume holding `path`.
+pub fn disk_is_low(path: &Path) -> bool {
+    volume_space(path).is_ok_and(|(_, free)| free < LOW_DISK_BYTES)
+}
+
+/// Tables whose IDs span more than this are counted from a sample.
+const EXACT_COUNT_IDS: i64 = 5_000_000;
+
+/// Number of rows: exact for ordinary catalogs, and for huge ones an estimate from 1,000
+/// evenly spaced runs of 200 IDs, because an exact count reads the whole table.
+fn count_rows(db: &rusqlite::Connection, table: &str, id: &str) -> Result<u64, ContractError> {
+    let get = |sql: String, args: &[i64]| -> Result<i64, ContractError> {
+        db.query_row(&sql, rusqlite::params_from_iter(args), |r| {
+            r.get::<_, Option<i64>>(0)
+        })
+        .map(Option::unwrap_or_default)
+        .map_err(persist)
+    };
+    let min = get(format!("SELECT min({id}) FROM {table}"), &[])?;
+    let max = get(format!("SELECT max({id}) FROM {table}"), &[])?;
+    let span = max - min + 1;
+    if span <= EXACT_COUNT_IDS {
+        return get(format!("SELECT count(*) FROM {table}"), &[]).map(to_u64);
+    }
+    let sampled = get(
+        format!(
+            "WITH RECURSIVE run(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM run WHERE n<999)
+             SELECT sum((SELECT count(*) FROM {table} WHERE {id} BETWEEN ?1+n*?2 AND ?1+n*?2+199)) FROM run"
+        ),
+        &[min, span / 1000],
+    )?;
+    Ok(to_u64(
+        (i128::from(span) * i128::from(sampled) / 200_000) as i64,
+    ))
+}
+
 pub fn collect_storage_diagnostics(
     root: &PrivateRootManager,
     catalog: &SqliteCatalog,
@@ -168,29 +213,27 @@ pub fn collect_storage_diagnostics(
 ) -> Result<StorageDiagnostics, ContractError> {
     let base = root.path();
     let (volume_total_bytes, volume_free_bytes) = volume_space(base)?;
-    // `dbstat_bytes` takes the catalog lock itself, so it must run before we hold the guard.
-    let dbstat_allocated_bytes = catalog
-        .dbstat_bytes()?
-        .iter()
-        .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
-    let (db_path, page_size, page_count, freelist_count, article_count, file_count) = {
-        let handle = catalog.lock()?;
-        let pragma = |sql: &str| -> Result<u64, ContractError> {
-            handle
-                .conn
-                .query_row(sql, [], |r| r.get::<_, i64>(0))
-                .map(to_u64)
-                .map_err(persist)
-        };
-        (
-            handle.db_path.clone(),
-            pragma("PRAGMA page_size")?,
-            pragma("PRAGMA page_count")?,
-            pragma("PRAGMA freelist_count")?,
-            pragma("SELECT count(*) FROM articles")?,
-            pragma("SELECT count(*) FROM files")?,
-        )
-    };
+    let db_path = catalog.lock()?.db_path.clone();
+    // On a reader: counting every article of a huge catalog must not hold up the writer.
+    let (page_size, page_count, freelist_count, article_count, file_count) =
+        catalog.with_reader(|db| {
+            let pragma = |sql: &str| -> Result<u64, ContractError> {
+                db.query_row(sql, [], |r| r.get::<_, i64>(0))
+                    .map(to_u64)
+                    .map_err(persist)
+            };
+            Ok((
+                pragma("PRAGMA page_size")?,
+                pragma("PRAGMA page_count")?,
+                pragma("PRAGMA freelist_count")?,
+                count_rows(db, "articles", "article_id")?,
+                count_rows(db, "files", "file_id")?,
+            ))
+        })?;
+    // Every page that is not free belongs to a table or an index.
+    let dbstat_allocated_bytes = page_count
+        .saturating_sub(freelist_count)
+        .saturating_mul(page_size);
     let sidecar = |suffix: &str| {
         let mut name = db_path.as_os_str().to_owned();
         name.push(suffix);
@@ -696,6 +739,16 @@ struct TierABundle {
     sets: Vec<SetEntry>,
     set_members: Vec<SetMemberEntry>,
     grouping_rejections: Vec<GroupingRejectionEntry>,
+    #[serde(default)]
+    watches: Vec<WatchEntry>,
+    #[serde(default)]
+    destination_presets: Vec<PresetInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WatchEntry {
+    enabled: bool,
+    watch: WatchInput,
 }
 
 /// Runs `sql` and maps every row through serde from a `{column: value}` JSON object.
@@ -731,6 +784,34 @@ fn select_json<T: DeserializeOwned>(
         out.push(serde_json::from_value(serde_json::Value::Object(object)).map_err(persist)?);
     }
     Ok(out)
+}
+
+fn export_watches(conn: &Connection) -> Result<Vec<WatchEntry>, ContractError> {
+    let rows: Vec<(bool, String, String, Option<String>, bool)> = conn
+        .prepare(
+            "SELECT enabled,name,query_ast_json,search_phrase,include_existing
+             FROM watches ORDER BY name",
+        )
+        .and_then(|mut q| {
+            q.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect()
+        })
+        .map_err(persist)?;
+    rows.into_iter()
+        .map(|(enabled, name, ast, search_phrase, include_existing)| {
+            Ok(WatchEntry {
+                enabled,
+                watch: WatchInput {
+                    name,
+                    query_ast: serde_json::from_str(&ast).map_err(persist)?,
+                    search_phrase,
+                    include_existing,
+                },
+            })
+        })
+        .collect()
 }
 
 fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
@@ -778,7 +859,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
         settings: select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor') ORDER BY key",
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history') ORDER BY key",
             &[],
         )?,
         automation_switches: select_json(
@@ -820,6 +901,12 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
             conn,
             "SELECT group_key,file_id,rejected_at_utc FROM grouping_rejections
              ORDER BY group_key,file_id",
+            &[],
+        )?,
+        watches: export_watches(conn)?,
+        destination_presets: select_json(
+            conn,
+            "SELECT name,path_template,collision,priority FROM destination_presets ORDER BY name",
             &[],
         )?,
     })
@@ -910,6 +997,12 @@ fn validate_bundle(bundle: &TierABundle) -> Result<(), ContractError> {
             )));
         }
         require_text("bookmark label", &b.label)?;
+    }
+    for w in &bundle.watches {
+        crate::watches::validated(&w.watch).map_err(invalid_bundle)?;
+    }
+    for p in &bundle.destination_presets {
+        crate::presets::validate(p).map_err(invalid_bundle)?;
     }
     for v in &bundle.virtual_scopes {
         require_text("virtual scope name", &v.name)?;
@@ -1140,6 +1233,27 @@ pub fn restore_tier_a_bundle(
     )
     .map_err(persist)?;
     tx.commit().map_err(persist)?;
+    drop(handle);
+
+    // Both are replaced by name. A restored watch stays off until the user
+    // has looked at it and turns it on (CFW-024).
+    let watches = Watches(catalog);
+    let existing = watches.list()?;
+    for entry in &bundle.watches {
+        let current = existing.iter().find(|w| w.name == entry.watch.name.trim());
+        let id = watches.save(current.map(|w| w.watch_id), &entry.watch)?;
+        watches.set_enabled(id, false)?;
+        result.restored_watches += 1;
+    }
+    let presets = Presets(catalog);
+    let existing = presets.list()?;
+    for preset in &bundle.destination_presets {
+        let current = existing
+            .iter()
+            .find(|p| p.preset.name == preset.name.trim());
+        presets.save(current.map(|p| p.preset_id), preset)?;
+        result.restored_presets += 1;
+    }
     Ok(result)
 }
 
@@ -1237,7 +1351,9 @@ mod tests {
         assert!(d.catalog_db_bytes + d.catalog_wal_bytes > 0);
         assert!(d.sqlite_page_size >= 512);
         assert!(d.sqlite_page_count > 0);
-        assert!(d.dbstat_allocated_bytes > 0);
+        let dbstat: u64 = catalog.dbstat_bytes().unwrap().iter().map(|r| r.1).sum();
+        assert_eq!(d.dbstat_allocated_bytes, dbstat);
+        assert!(catalog.catalog_bytes().unwrap() >= dbstat);
         assert_eq!((d.article_count, d.file_count), (25, 25));
         assert_eq!(d.estimated_bytes_per_article, d.dbstat_allocated_bytes / 25);
     }
@@ -1249,7 +1365,7 @@ mod tests {
         let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_b");
         assert_eq!(receipt.rel_path, rel_path);
-        assert_eq!(receipt.schema_version, 12);
+        assert_eq!(receipt.schema_version, 14);
         assert!(rel_path.starts_with("catalog-tier-b-") && rel_path.ends_with(".sqlite"));
 
         let backups = root.path().join("backups");
@@ -1501,6 +1617,25 @@ mod tests {
             .set_profile("download", Some(6), None, None)
             .unwrap();
         coordinator.set_switch("auto_backup", true, None).unwrap();
+        let mut query_ast = parse_query_ast(&ast_json()).unwrap();
+        query_ast.projection = bindiggity_contracts::Projection::Files;
+        let watch = WatchInput {
+            name: "watched".into(),
+            query_ast,
+            search_phrase: Some("cats".into()),
+            include_existing: false,
+        };
+        Watches(&catalog).save(None, &watch).unwrap();
+        let preset = PresetInput {
+            name: "By group".into(),
+            path_template: "{group}".into(),
+            collision: crate::presets::Collision::Rename,
+            priority: 0,
+        };
+        Presets(&catalog).save(None, &preset).unwrap();
+        crate::duplicates::DownloadHistory(&catalog)
+            .set_enabled(true, 1)
+            .unwrap();
 
         let (receipt, bundle_json) = create_tier_a_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_a");
@@ -1514,7 +1649,7 @@ mod tests {
 
         let value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
         assert_eq!(value["format_version"], 1);
-        assert_eq!(value["schema_version"], 12);
+        assert_eq!(value["schema_version"], 14);
         let endpoint = &value["provider_endpoints"][0];
         assert_eq!(endpoint["host"], "127.0.0.1");
         let mut keys: Vec<_> = endpoint.as_object().unwrap().keys().cloned().collect();
@@ -1540,6 +1675,8 @@ mod tests {
         assert_eq!(value["set_members"].as_array().unwrap().len(), 1);
         assert_eq!(value["newsgroups"][0]["group_name"], "alt.binaries.test");
 
+        assert!(!bundle_json.contains("download_history"));
+
         // Restore into an unrelated catalog where file 3 does not exist.
         let other =
             SqliteCatalog::open(&unique_temp_dir("lifecycle_tiera_dst").join("catalog")).unwrap();
@@ -1556,6 +1693,8 @@ mod tests {
                 restored_rules: 2,
                 restored_settings: 1,
                 restored_switches: KNOWN_SWITCHES.len(),
+                restored_watches: 1,
+                restored_presets: 1,
             }
         );
         assert_eq!(
@@ -1563,6 +1702,8 @@ mod tests {
             before + 1
         );
         assert_eq!(other.list_saved_searches().unwrap()[0].name, "cats");
+        assert!(!Watches(&other).list().unwrap()[0].enabled);
+        assert_eq!(Presets(&other).list().unwrap()[0].preset.name, "By group");
         assert_eq!(
             other.list_saved_searches().unwrap()[0]
                 .thread_config_json

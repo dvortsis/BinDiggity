@@ -11,6 +11,7 @@ bytes.workspace = true
 crc32fast.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
+jiff.workspace = true
 libc.workspace = true
 mail-parser.workspace = true
 md-5.workspace = true
@@ -41,6 +42,7 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 bindiggity-nntp-sim = { path = "../../tests/nntp-sim" }
 bindiggity-oracle = { path = "../../tests/oracle" }

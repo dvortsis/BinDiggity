@@ -1,9 +1,11 @@
 //! Durable crash-resilient job queue backed by `durable_jobs` (`migrations/0002_durable_jobs.sql`).
 
+pub mod adaptive;
 pub mod coordinator;
 pub mod crawl;
 pub(crate) mod date_search;
 mod header_text;
+pub mod schedule;
 pub use crawl::{parse_binary_subject, parse_rfc5322_date_utc as parse_rfc5322_date};
 #[cfg(test)]
 mod tests;
@@ -125,6 +127,8 @@ pub struct DurableJob {
     pub progress_total: Option<i64>,
     pub created_at_utc: i64,
     pub updated_at_utc: i64,
+    /// Jobs with a higher priority start first. New jobs have 0.
+    pub priority: i64,
 }
 
 fn read_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DurableJob> {
@@ -166,10 +170,11 @@ fn read_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DurableJob> {
         progress_total: r.get(10)?,
         created_at_utc: r.get(11)?,
         updated_at_utc: r.get(12)?,
+        priority: r.get(13)?,
     })
 }
 
-const JOB_SELECT_COLS: &str = "job_id,kind,state,payload_json,dedupe_key,attempts,max_attempts,failure_class,last_error,progress_done,progress_total,created_at_utc,updated_at_utc";
+const JOB_SELECT_COLS: &str = "job_id,kind,state,payload_json,dedupe_key,attempts,max_attempts,failure_class,last_error,progress_done,progress_total,created_at_utc,updated_at_utc,priority";
 
 pub struct JobStore<'a>(pub &'a SqliteCatalog);
 
@@ -215,6 +220,17 @@ impl<'a> JobStore<'a> {
         dedupe_key: Option<&str>,
         max_attempts: i64,
     ) -> Result<JobId, ContractError> {
+        self.enqueue_with_priority(kind, payload_json, dedupe_key, max_attempts, 0)
+    }
+
+    pub fn enqueue_with_priority(
+        &self,
+        kind: JobKind,
+        payload_json: &str,
+        dedupe_key: Option<&str>,
+        max_attempts: i64,
+        priority: i64,
+    ) -> Result<JobId, ContractError> {
         if max_attempts < 1 {
             return Err(persistence("max_attempts must be >= 1"));
         }
@@ -238,9 +254,15 @@ impl<'a> JobStore<'a> {
             return JobId::new(existing).ok_or_else(|| persistence("invalid job_id"));
         }
         tx.execute(
-            "INSERT INTO durable_jobs(kind,state,payload_json,dedupe_key,attempts,max_attempts,progress_done,created_at_utc,updated_at_utc)
-             VALUES(?1,'queued',?2,?3,0,?4,0,unixepoch(),unixepoch())",
-            params![kind.as_str(), payload_json, dedupe_key, max_attempts],
+            "INSERT INTO durable_jobs(kind,state,payload_json,dedupe_key,attempts,max_attempts,progress_done,created_at_utc,updated_at_utc,priority)
+             VALUES(?1,'queued',?2,?3,0,?4,0,unixepoch(),unixepoch(),?5)",
+            params![
+                kind.as_str(),
+                payload_json,
+                dedupe_key,
+                max_attempts,
+                priority
+            ],
         )
         .map_err(persistence)?;
         let id = tx.last_insert_rowid();
@@ -339,7 +361,7 @@ impl<'a> JobStore<'a> {
             let ids: Vec<_> = busy.iter().map(|id| id.get().to_string()).collect();
             sql.push_str(&format!(" AND job_id NOT IN ({})", ids.join(",")));
         }
-        sql.push_str(" ORDER BY job_id LIMIT 1");
+        sql.push_str(" ORDER BY priority DESC, job_id LIMIT 1");
         let next_id: Option<i64> = tx
             .query_row(&sql, rusqlite::params_from_iter(names), |row| row.get(0))
             .optional()
@@ -383,6 +405,20 @@ impl<'a> JobStore<'a> {
             )
             .map_err(persistence)?;
         Ok(())
+    }
+
+    /// Changes the place of a waiting job in the queue. Running jobs are not interrupted.
+    pub fn set_priority(&self, job_id: JobId, priority: i64) -> Result<bool, ContractError> {
+        self.0
+            .lock()?
+            .conn
+            .execute(
+                "UPDATE durable_jobs SET priority=?2, updated_at_utc=unixepoch()
+                 WHERE job_id=?1 AND state IN ('queued','paused')",
+                params![job_id.get(), priority],
+            )
+            .map(|n| n > 0)
+            .map_err(persistence)
     }
 
     /// Takes back the attempt charged to a running job, because it made progress.
@@ -599,8 +635,7 @@ impl<'a> JobStore<'a> {
 
     pub fn get(&self, job_id: JobId) -> Result<Option<DurableJob>, ContractError> {
         self.0
-            .lock()?
-            .conn
+            .checkout_reader()?
             .query_row(
                 &format!("SELECT {JOB_SELECT_COLS} FROM durable_jobs WHERE job_id=?1"),
                 [job_id.get()],
@@ -611,9 +646,8 @@ impl<'a> JobStore<'a> {
     }
 
     pub fn list(&self) -> Result<Vec<DurableJob>, ContractError> {
-        let handle = self.0.lock()?;
+        let handle = self.0.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(&format!(
                 "SELECT {JOB_SELECT_COLS} FROM durable_jobs ORDER BY job_id"
             ))

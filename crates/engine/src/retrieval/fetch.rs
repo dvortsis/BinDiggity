@@ -20,6 +20,8 @@ const ATTEMPTS_PER_POOL: usize = 2;
 pub(super) struct SegmentError {
     pub class: FailureClass,
     pub error: ContractError,
+    /// The provider's allowance is used up, so only the other providers can help.
+    pub allowance: bool,
 }
 
 impl SegmentError {
@@ -27,6 +29,7 @@ impl SegmentError {
         Self {
             class,
             error: ContractError::Persistence(format!("{detail} ({class:?})")),
+            allowance: false,
         }
     }
     /// Another article or provider can still supply the bytes.
@@ -46,6 +49,7 @@ impl From<NntpError> for SegmentError {
         Self {
             class,
             error: ContractError::Persistence(format!("NNTP retrieval error ({class:?}): {err}")),
+            allowance: matches!(err, NntpError::AllowanceExhausted),
         }
     }
 }
@@ -56,6 +60,7 @@ impl From<DecodeError> for SegmentError {
         Self {
             class,
             error: ContractError::Persistence(format!("segment decode failed ({class:?}): {err}")),
+            allowance: false,
         }
     }
 }
@@ -89,7 +94,30 @@ pub(super) fn decode_body(body: &[u8]) -> Result<Decoded, SegmentError> {
     for line in body.split_inclusive(|&b| b == b'\n') {
         plain.extend_from_slice(line.strip_prefix(b".").unwrap_or(line));
     }
-    Ok(Decoded::Uu(decode_uu_fragment(&plain)?))
+    match decode_uu_fragment(&plain) {
+        Err(DecodeError::Format) if is_prose(&plain) => Err(DecodeError::NoFile.into()),
+        decoded => Ok(Decoded::Uu(decoded?)),
+    }
+}
+
+/// Whether a body is ordinary text rather than what is left of an encoded file.
+/// In doubt it is not, so that damage is never explained away.
+fn is_prose(body: &[u8]) -> bool {
+    let encoded = |line: &[u8]| {
+        line.starts_with(b"=y")
+            || line.starts_with(b"begin ")
+            || line.len() >= 60
+                && line
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b))
+    };
+    !body.trim_ascii().is_empty()
+        && !body
+            .iter()
+            .any(|b| b.is_ascii_control() && !b"\r\n\t\x0c".contains(b))
+        && !body
+            .split(|&b| b == b'\n')
+            .any(|line| encoded(line.trim_ascii_end()))
 }
 
 /// Runs CPU or disk work off the async workers.
@@ -133,14 +161,16 @@ pub(super) async fn fetch_segment(
                 },
                 Err(err) => err.into(),
             };
-            if !err.is_local() {
+            if !err.is_local() && !err.allowance {
                 return Err(err);
             }
             let retry = err.class == FailureClass::TransientRemote;
-            // A corrupt or unreachable copy says more than "absent elsewhere".
-            if last
-                .as_ref()
-                .is_none_or(|e: &SegmentError| e.class == FailureClass::SourceAbsent)
+            // A corrupt or unreachable copy says more than "absent elsewhere". A provider
+            // that could not be asked says the most: the article may well be there.
+            if err.allowance
+                || last
+                    .as_ref()
+                    .is_none_or(|e: &SegmentError| e.class == FailureClass::SourceAbsent)
             {
                 last = Some(err);
             }
@@ -199,7 +229,11 @@ pub(super) async fn fetch_mime(pools: &[Pool], message_id: &str) -> Result<Vec<u
         };
         match decoded {
             Ok(data) => return Ok(data),
-            Err(err) if err.is_local() => last = Some(err),
+            Err(err) if err.is_local() || err.allowance => {
+                if !last.as_ref().is_some_and(|e: &SegmentError| e.allowance) {
+                    last = Some(err);
+                }
+            }
             Err(err) => return Err(err),
         }
     }
@@ -299,4 +333,28 @@ where
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_told_from_a_damaged_file() {
+        let no_file = |body: &[u8]| {
+            let err = decode_body(body).err().expect("nothing to decode");
+            assert_eq!(err.class, FailureClass::IntegrityOrSecurity);
+            err.error.to_string().contains("text and no file")
+        };
+        assert!(no_file(
+            b"Great picture!\r\n\r\n> \"saturn.jpg\" yEnc (1/1)\r\n-- \r\nJ\xf6rg\r\n"
+        ));
+        assert!(!no_file(b""));
+        assert!(!no_file(b"\r\n\r\n"));
+        // yEnc without its header, a cut yEnc trailer, uuencode and base64 leftovers.
+        assert!(!no_file(b"r)J\x01*:tpsp*+++\x8a\x8a*\x13\r\n"));
+        assert!(!no_file(b"abc\r\n=yend size=3\r\n"));
+        assert!(!no_file(b"begin 644 saturn.jpg\r\n"));
+        assert!(!no_file("/9j/4AAQSkZJRgABAQEASABIAAD".repeat(3).as_bytes()));
+    }
 }

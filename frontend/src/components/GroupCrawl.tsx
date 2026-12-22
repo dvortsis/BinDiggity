@@ -138,14 +138,12 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
         <label>Older header count <select value={backfillCount} disabled={op.busy} onChange={e => change(() => setBackfillCount(Number(e.target.value)))}>
           {olderCounts.map(([count, label]) => <option key={count} value={count}>{label}</option>)}
         </select></label>
-      </div>
-      <div className="form-actions">
         <button aria-label={"Crawl older headers " + group.group_name} disabled={!available || op.busy || !!limitProblem || job?.direction === "backward"}
           onClick={() => enqueue({ direction: "backward", backfill_count: backfillCount, ...limitOption })}>Crawl older headers</button>
       </div>
     </>}
     {crawl.prompt}
-    {job && <button onClick={() => onTransfers(job.id)}>View job {job.id} in Queue</button>}
+    {job && <div><button onClick={() => onTransfers(job.id)}>View job {job.id} in Queue</button></div>}
     {op.error && <p role="alert">{op.error}</p>}
   </div>;
 }

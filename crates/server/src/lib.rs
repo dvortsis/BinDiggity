@@ -1,10 +1,17 @@
 //! Axum HTTP + SSE + RFC 9110 Range server & unified same-origin auth (Phase 1 Integrator).
 
+mod accounts_api;
 pub mod api;
 pub mod auth;
+pub mod automation;
 mod failure_text;
+mod library_api;
+mod playback_api;
 pub mod range;
+mod schedule_api;
+pub mod scheduler;
 pub mod sse;
+mod startup;
 pub mod static_ui;
 pub mod worker;
 
@@ -114,14 +121,23 @@ pub async fn serve_application(
     static_dir: Option<std::path::PathBuf>,
     initialize: impl FnOnce(
         std::net::SocketAddr,
-    ) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error>>,
+    ) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error>>
+    + Send
+    + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    let state = initialize(listener.local_addr()?)?;
+    // Off the async threads, because upgrading a large catalog takes minutes.
+    let addr = listener.local_addr()?;
+    let starting =
+        tokio::task::spawn_blocking(move || initialize(addr).map_err(|err| err.to_string()));
+    let state = tokio::select! {
+        state = starting => state??,
+        () = startup::answer_while_starting(&listener) => unreachable!("it never ends"),
+    };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         address = %listener.local_addr()?,
@@ -132,6 +148,16 @@ pub async fn serve_application(
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stopping = Arc::new(AtomicBool::new(false));
     let runner = state.jobs_runner.spawn_until(stopping.clone());
+    let background = tokio::spawn({
+        let (state, stopping) = (state.clone(), stopping.clone());
+        async move {
+            tokio::join!(
+                scheduler::Scheduler::new(state.clone()).run(stopping.clone()),
+                state.media_coordinator.run_prefetch(&stopping),
+            );
+        }
+    });
+    let automation = automation::spawn(state.clone(), stopping.clone());
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async {
@@ -163,9 +189,25 @@ pub async fn serve_application(
         tracing::warn!(error = %err, "unable to re-queue running jobs at shutdown");
     }
     state.jobs_runner.notify();
+    state.media_coordinator.clear_prefetch();
     match tokio::time::timeout(std::time::Duration::from_secs(8), runner).await {
         Ok(joined) => joined?,
         Err(_) => tracing::warn!("job runner did not stop within 8 s; exiting anyway"),
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(2), background)
+        .await
+        .is_err()
+    {
+        tracing::warn!("scheduler did not stop within 2 s; exiting anyway");
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(5), automation)
+        .await
+        .is_err()
+    {
+        tracing::warn!("background automation did not stop within 5 s; exiting anyway");
+    }
+    if let Err(err) = state.accounts().save() {
+        tracing::warn!(error = %err, "unable to save provider usage at shutdown");
     }
     tracing::info!("shutdown complete");
     Ok(result?)

@@ -50,7 +50,22 @@ export type AttributeKey =
   | "completeness"
   | "availability"
   | "set_tag"
-  | "content_type";
+  | "content_type"
+  | MediaAttribute;
+
+/** Values read from file contents. A file that was never read has no value. */
+export type MediaAttribute =
+  | "width"
+  | "height"
+  | "pixel_count"
+  | "duration_ms"
+  | "aspect_ratio_milli"
+  | "video_codec"
+  | "audio_codec"
+  | "frame_rate_milli"
+  | "bit_rate"
+  | "audio_sample_rate"
+  | "audio_channels";
 
 export type FieldPredicate =
   | { op: "eq"; field: AttributeKey; value: string }
@@ -154,7 +169,21 @@ export interface HierarchyGroup {
   buckets: HierarchyBucket[];
 }
 
-export interface QueryResponse {
+/** Counts can lag behind the page they came with. An absent field means exact and complete. */
+export interface CountState {
+  /** False while the count is an upper bound or belongs to an earlier catalog revision. */
+  total_is_exact?: boolean;
+  /** The server is still counting. */
+  pending?: boolean;
+}
+
+export interface QuerySummary extends CountState {
+  meta: QueryPublicationMeta;
+  total_distinct: number;
+  hierarchy: HierarchyGroup[];
+}
+
+export interface QueryResponse extends CountState {
   meta: QueryPublicationMeta;
   total_distinct: number;
   next_cursor: string | null;
@@ -256,7 +285,7 @@ export interface GroupRemovalOutcomeDto {
 }
 
 export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "date_day" |
-  "age_bucket" | "size_bucket" | "completeness" | "availability" | "set_status" | "set_tag";
+  "age_bucket" | "size_bucket" | "completeness" | "availability" | "set_status" | "set_tag" | MediaGroupKey;
 
 export interface FacetBucketDto {
   value: string | null;
@@ -291,6 +320,7 @@ export interface FacetQueryResponse {
   meta: QueryPublicationMeta;
   total_matching: number;
   facets: FacetGroupDto[];
+  pending?: boolean;
 }
 
 export interface CategoryPolicyResponse {
@@ -320,8 +350,12 @@ export interface CategoryDeleteOutcomeDto {
   meta: QueryPublicationMeta;
 }
 
+export const MEDIA_GROUP_KEYS = ["resolution_bucket", "duration_bucket", "aspect_ratio", "video_codec", "audio_codec",
+  "frame_rate", "audio_sample_rate", "audio_channels"] as const;
+export type MediaGroupKey = typeof MEDIA_GROUP_KEYS[number];
+
 export const THREAD_GROUP_KEYS = ["group_name", "content_type", "extension", "sender", "release_set",
-  "subject_pattern", "date_day", "date_month", "age_bucket", "size_bucket", "completeness", "availability", "set_tag"] as const;
+  "subject_pattern", "date_day", "date_month", "age_bucket", "size_bucket", "completeness", "availability", "set_tag", ...MEDIA_GROUP_KEYS] as const;
 export type ThreadGroupKey = typeof THREAD_GROUP_KEYS[number];
 export type ThreadSortBy = "count" | "label" | "latest_date" | "total_bytes";
 
@@ -362,7 +396,7 @@ export interface ThreadNodesRequest extends GroupedQueryFilter {
   page_size?: number | null;
 }
 
-export interface ThreadNodesResponse {
+export interface ThreadNodesResponse extends CountState {
   meta: QueryPublicationMeta;
   total_distinct: number;
   next_cursor: string | null;
@@ -387,6 +421,13 @@ export interface ProviderUpsertPayload {
   username?: string | null;
   password?: string | null;
   clear_credentials?: boolean;
+}
+
+/** Unsaved connection settings to try. */
+export interface ProviderDraftPayload extends Pick<ProviderUpsertPayload,
+  "host" | "port" | "tls_mode" | "username" | "password" | "clear_credentials"> {
+  /** The provider being edited. Its stored credentials are used only for the target they were saved for. */
+  endpoint_id?: DecimalId;
 }
 
 export interface GroupCreatePayload {
@@ -452,6 +493,8 @@ export interface DurableJobDto {
   last_error: string | null;
   progress_done: number;
   progress_total: number | null;
+  /** -1 low, 0 normal, 1 high. */
+  priority?: number;
   created_at_utc: number;
   updated_at_utc: number;
 }
@@ -705,6 +748,201 @@ export interface ProviderStatsDto {
   pruned_ranges: number;
 }
 
+// ---- Accounts: allowances, bandwidth and provider tests ----
+
+export interface ProviderUsageDto {
+  endpoint_id: DecimalId;
+  name: string;
+  role: string;
+  allowance_bytes: number | null;
+  reset_at_utc: number | null;
+  reset_timezone: string | null;
+  allow_optional: boolean;
+  observed_bytes: number;
+  reserved_bytes: number;
+  period_started_at_utc: number | null;
+  reported_remaining_bytes: number | null;
+  reported_at_utc: number | null;
+  exhausted: boolean;
+  optional_work_allowed: boolean;
+}
+
+export type AllowancePayload = Pick<ProviderUsageDto,
+  "allowance_bytes" | "reset_at_utc" | "reset_timezone" | "allow_optional" | "reported_remaining_bytes">;
+
+export interface ProviderUsageResponse {
+  providers: ProviderUsageDto[];
+  connections: Record<DecimalId, { connection_limit: number; connection_cap: number }>;
+}
+
+export interface BandwidthPolicyDto {
+  bytes_per_sec: number | null;
+  until_utc: number | null;
+  then_bytes_per_sec: number | null;
+}
+
+export interface BandwidthResponse {
+  policy: BandwidthPolicyDto;
+  effective_bytes_per_sec: number | null;
+}
+
+export interface ConnectionReportDto {
+  ok: boolean;
+  compressed: boolean;
+  capabilities: string[];
+  stages: {
+    stage: string;
+    status: "passed" | "failed" | "skipped";
+    elapsed_ms: number;
+    detail: string;
+    failure_class: string | null;
+  }[];
+}
+
+export interface DraftTestResponse {
+  report: ConnectionReportDto;
+  credentials: "entered" | "stored" | "none";
+}
+
+export interface ThroughputTestPayload {
+  max_bytes: number;
+  max_seconds: number;
+  connections: number;
+  confirmed: true;
+  allow_fill: boolean;
+}
+
+export interface ThroughputReportDto {
+  received_bytes: number;
+  elapsed_ms: number;
+  bytes_per_second: number;
+  articles_read: number;
+  articles_missing: number;
+  ended_by: string;
+  bandwidth_cap: number | null;
+  connection_limit: number;
+  error: string | null;
+}
+
+// ---- Watches and the review inbox ----
+
+export interface WatchPayload {
+  name: string;
+  query_ast: QueryAst;
+  search_phrase: string | null;
+  include_existing: boolean;
+}
+
+export interface WatchDto extends WatchPayload {
+  watch_id: number;
+  enabled: boolean;
+  watch_revision: number;
+  seed_state: "pending" | "complete" | "too_large";
+  backlog: number;
+  new_items: number;
+  dropped_items: number;
+  evaluated_at_utc: number | null;
+  last_error: string | null;
+}
+
+/** One entry of the `watch_matches` event. */
+export interface WatchNoticeDto {
+  watch_id: number;
+  name: string;
+  new_items: number;
+}
+
+export interface ReviewItemDto {
+  item_id: number;
+  watch_id: number;
+  watch_name: string;
+  file_id: DecimalId;
+  display_filename: string | null;
+  normalized_subject: string | null;
+  content_type: ContentType;
+  known_bytes: number | null;
+  post_date_utc: number | null;
+  reason: string;
+  state: string;
+  created_at_utc: number;
+}
+
+export interface ReviewPageDto {
+  items: ReviewItemDto[];
+  next_before: number | null;
+}
+
+// ---- Duplicate evidence, download history and media facts ----
+
+export interface FileStatusDto {
+  file_id: DecimalId;
+  queued: boolean;
+  local_copy: "present" | "modified" | "missing" | null;
+  history:
+    | { state: "off" }
+    | { state: "completed"; completed_at_utc: number }
+    | { state: "no_record"; since_utc: number };
+  source_key: string | null;
+  content_key: string | null;
+}
+
+export interface DuplicateReportDto {
+  status: FileStatusDto;
+  matches: {
+    file_id: DecimalId;
+    kind: "same_source" | "same_bytes" | "possible_repost";
+    display_filename: string | null;
+    normalized_sender: string | null;
+    post_date_utc: number | null;
+    known_bytes: number | null;
+    reason: string;
+  }[];
+}
+
+export interface DownloadHistoryDto {
+  enabled: boolean;
+  since_utc: number;
+  entries: number;
+  max_entries: number;
+}
+
+export interface MediaFactsDto {
+  file_id: DecimalId;
+  container: string | null;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
+  duration_conflict: boolean;
+  video_codec: string | null;
+  audio_codec: string | null;
+  frame_rate_milli: number | null;
+  bit_rate: number | null;
+  audio_sample_rate: number | null;
+  audio_channels: number | null;
+  evidence: string;
+  read_at_utc: number;
+}
+
+// ---- Destination presets ----
+
+export interface PresetPayload {
+  name: string;
+  path_template: string;
+  collision: "reject" | "rename";
+  priority: number;
+}
+
+export interface PresetDto extends PresetPayload {
+  preset_id: number;
+}
+
+export interface PlannedDownloadDto {
+  file_id: DecimalId;
+  dest_rel_path: string;
+  state: "ready" | "renamed" | "conflict" | "rejected";
+  reason: string | null;
+}
+
 export function buildDefaultQueryAst(contentType: ContentType = "photos"): QueryAst {
   return {
     semantic_version: CURRENT_SEMANTIC_VERSION,
@@ -734,4 +972,72 @@ export function branchForBucket(key: AttributeKey, value: string | null): Member
     return { node: "leaf", value: { op: "is_unknown", field: key } };
   }
   return { node: "leaf", value: { op: "eq", field: key, value } };
+}
+
+/** How a video will be played. Only `ready` plans have a usable `mode`. */
+export interface PlaybackPlanDto {
+  status: "ready" | "unsupported" | "unavailable" | "blocked";
+  mode: "direct" | "remux" | "transcode";
+  reason: string | null;
+  duration_ms: number | null;
+  container: string | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  width: number | null;
+  height: number | null;
+  transcode_available: boolean;
+  transcode_enabled: boolean;
+}
+export interface PlaybackSeekDto { requested_ms: number; actual_ms: number }
+export interface PlaybackPolicyDto { remux: boolean; transcode: boolean }
+export interface PlaybackSettingsDto { policy: PlaybackPolicyDto; engine_available: boolean; engine_detail: string }
+
+export interface QuietHoursDto {
+  enabled: boolean;
+  start_minute: number;
+  end_minute: number;
+  timezone: string;
+  hold_queue: boolean;
+}
+
+export interface PauseDto {
+  until_utc: number | null;
+}
+
+export type PauseScope =
+  | { scope: "all" }
+  | { scope: "optional" }
+  | { scope: "group"; id: DecimalId }
+  | { scope: "provider"; id: DecimalId };
+
+export interface ScanCadenceDto {
+  interval_secs: number;
+  next_due_utc: number;
+  error_streak: number;
+  last_completed_utc: number | null;
+  last_new_articles: number | null;
+}
+
+export type ScanHold =
+  | "pause_all" | "offline" | "switched_off" | "optional_paused"
+  | "quiet_hours" | "no_provider" | "low_disk" | "backlog";
+
+export type PrefetchHold =
+  | "switched_off" | "profile" | "paused" | "quiet_hours" | "offline"
+  | "no_provider" | "requested_work" | "low_disk" | "provider_errors" | "rarely_used";
+
+export interface WorkScheduleResponse {
+  schedule: {
+    quiet_hours: QuietHoursDto;
+    pause_all_until_utc: number | null;
+    optional: PauseDto | null;
+    providers: Record<DecimalId, PauseDto>;
+    groups: Record<DecimalId, PauseDto>;
+    fixed_connections: boolean;
+  };
+  scan_hold: ScanHold | null;
+  groups: Array<{ group_id: DecimalId; group_name: string; cadence: ScanCadenceDto | null }>;
+  connections: Array<{ endpoint_id: DecimalId; load: { active: number; waiting: number; active_limit: number; hard_cap: number } }>;
+  prefetch: { hold: PrefetchHold | null; ready_files: number; ready_bytes: number; used: number; unused: number };
+  now_utc: number;
 }

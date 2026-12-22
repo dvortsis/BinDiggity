@@ -1,0 +1,106 @@
+area: browsing-and-media
+entries:
+- id: PRD-003
+  status: partial
+  tests:
+  - "frontend/src/components/SchedulePanel.test.tsx::adds, orders and removes sort keys and keeps the focus in the list (PRD-003)"
+  gap: Sort keys and thread levels are fully configurable, but the Group by buttons offer four fixed groupings.
+- id: PRD-004
+  status: partial
+  tests:
+  - "frontend/src/viewer/playback.test.tsx::keeps the main viewer until the new window has taken over, and takes its position back"
+  - "frontend/src/App.test.tsx::steps the preview with keyboard and buttons, runs a pausable slideshow, and downloads current media"
+  gap: Docked and full-screen modes and the end-of-set choice have no automated test. The separate window is a browser window, not a native one.
+- id: MRC-003
+  status: partial
+  tests:
+  - crates/engine/src/media/prefetch.rs::neighbours_are_ready_before_they_are_opened
+  - crates/engine/src/media/prefetch.rs::the_background_loop_waits_for_the_scope_to_settle
+  - crates/engine/src/media/prefetch.rs::the_open_file_keeps_its_place_in_a_full_cache
+  - crates/engine/src/media/prefetch.rs::requested_work_switches_and_pauses_hold_it_back
+  - crates/engine/src/media/prefetch.rs::a_superseded_fetch_stops_unless_someone_waits_for_it
+  - crates/engine/src/media/prefetch.rs::it_rests_when_the_results_are_rarely_opened
+  - crates/engine/src/media/prefetch.rs::blocked_files_are_never_fetched_and_failures_cause_a_rest
+  gap: Only whole files that fit the prefetch budget are loaded ahead, and a metered connection is not detected.
+- id: MRC-020
+  status: partial
+  tests:
+  - crates/desktop/src/video_tools_tests.rs::samples_are_inspected_seeked_and_repackaged_in_the_sandbox
+  - crates/server/tests/playback_and_schedule_gate.rs::seeks_report_the_position_that_can_be_shown
+  - "frontend/src/viewer/playback.test.tsx::asks for one seek after a scrub and shows where it really starts"
+  - "frontend/src/viewer/playback.test.tsx::ignores the answer to a seek that was overtaken"
+  - "frontend/src/viewer/playback.test.tsx::switches seeking off when the length is unknown"
+  gap: A video over 128 MiB that needs repackaging or conversion must be downloaded first. Subtitles are not played, and a copied stream starts at the picture before the chosen position.
+- id: MRC-021
+  status: partial
+  tests:
+  - "frontend/src/viewer/playback.test.tsx::counts only what plays without a gap"
+  - "frontend/src/viewer/playback.test.tsx::waits longer for a slow source, within the high mark and the time left"
+  - "frontend/src/viewer/playback.test.tsx::speaks up only after repeated stalls"
+  - "frontend/src/viewer/playback.test.tsx::holds playback after a stall, and not while a new position is opening (MRC-021)"
+  - "frontend/src/viewer/playback.test.tsx::continues a stream that was cut off once, and then reports it"
+  gap: A slow source leads to a notice that suggests a download. There is no lower-quality conversion to fall back to, and the browser decides how far it loads ahead.
+- id: MRC-022
+  status: partial
+  tests:
+  - crates/engine/src/media/playback.rs::the_least_work_that_plays_is_chosen
+  - crates/desktop/src/video_tools_tests.rs::samples_are_inspected_seeked_and_repackaged_in_the_sandbox
+  - crates/desktop/src/video_tools_tests.rs::a_conversion_plays_from_the_exact_position_and_ends_when_dropped
+  - crates/desktop/src/video_tools_tests.rs::files_that_are_not_video_are_refused
+  - crates/desktop/src/video_tools_tests.rs::reports_are_read_defensively
+  - crates/server/tests/playback_and_schedule_gate.rs::plans_follow_the_browser_the_policy_and_blocks
+  - crates/server/tests/playback_and_schedule_gate.rs::a_generated_stream_ends_when_replaced_left_or_revoked
+  - crates/server/tests/playback_and_schedule_gate.rs::only_two_videos_are_generated_at_once
+  - crates/server/tests/playback_and_schedule_gate.rs::without_an_engine_only_direct_playback_is_offered
+  - "frontend/src/viewer/playback.test.tsx::offers conversion, and turns it on only when asked"
+  files:
+  - packaging/ffmpeg/build.sh
+  - packaging/ffmpeg/configure-flags.txt
+  gap: Repackaging and conversion work on Linux only; Windows has no confined FFmpeg yet. Two viewers of the same file each run their own worker. The time and output limits have no test.
+- id: MRC-023
+  status: partial
+  tests:
+  - "frontend/src/viewer/playback.test.tsx::puts only a random id in the address"
+  - "frontend/src/viewer/playback.test.tsx::keeps the main viewer until the new window has taken over, and takes its position back"
+  - "frontend/src/viewer/playback.test.tsx::gives up on a window that never takes over"
+  gap: A repackaged or converted stream starts a new worker when it moves to another window. Resuming after an application restart is not offered.
+- id: AID-013
+  status: partial
+  tests:
+  - crates/engine/src/jobs/adaptive.rs::starts_low_and_climbs_one_at_a_time_to_the_cap
+  - crates/engine/src/jobs/adaptive.rs::refusal_and_pressure_lower_the_limit_at_once
+  - crates/engine/src/jobs/adaptive.rs::a_lower_cap_applies_immediately
+  - crates/server/src/scheduler.rs::connections_start_low_and_the_learned_limit_survives_a_restart
+  - "frontend/src/components/SchedulePanel.test.tsx::says why automatic scans wait and how connections are used (AID-013, AID-014)"
+  gap: Two provider entries that share one login are tuned separately.
+- id: AID-014
+  status: partial
+  tests:
+  - crates/engine/src/jobs/adaptive.rs::an_increase_that_adds_nothing_is_undone_and_not_retried_soon
+  - crates/engine/src/jobs/adaptive.rs::slower_browsing_lowers_background_connections
+  - crates/engine/src/jobs/adaptive.rs::idle_time_never_justifies_an_increase
+  gap: Only the number of connections is tuned. Processor workers, batch sizes and the prefetch budget stay fixed, and no tuning was measured against a live provider.
+- id: AID-015
+  status: partial
+  tests:
+  - crates/engine/src/jobs/adaptive.rs::active_groups_are_scanned_more_often_and_quiet_ones_less
+  - crates/engine/src/jobs/adaptive.rs::failures_and_interruptions_do_not_change_the_activity_estimate
+  - crates/engine/src/jobs/adaptive.rs::missed_scans_collapse_and_a_clock_change_cannot_block_scanning
+  - crates/server/src/scheduler.rs::a_followed_group_is_scanned_once_per_interval
+  - crates/server/src/scheduler.rs::downtime_leads_to_one_scan_and_a_restart_adopts_the_open_one
+  - crates/server/src/scheduler.rs::history_keeps_its_share_of_a_provider
+  gap: Only recent posts are scanned automatically. A crawl of older history is still started by hand, and the intervals were not qualified on live groups.
+- id: AID-018
+  status: partial
+  tests:
+  - crates/engine/src/jobs/schedule.rs::quiet_hours_cross_midnight_in_the_chosen_zone
+  - crates/engine/src/jobs/schedule.rs::quiet_hours_follow_the_wall_clock_when_it_changes
+  - crates/engine/src/jobs/schedule.rs::invalid_windows_are_rejected_and_unreadable_ones_hold_work
+  - crates/engine/src/jobs/schedule.rs::timed_pauses_end_and_return_only_their_own_jobs
+  - crates/server/src/scheduler.rs::every_pause_level_holds_automatic_scans
+  - crates/server/src/scheduler.rs::quiet_hours_follow_the_wall_clock
+  - crates/server/src/scheduler.rs::a_timed_pause_ends_by_itself_and_resumes_what_it_paused
+  - crates/server/tests/playback_and_schedule_gate.rs::pauses_and_quiet_hours_hold_automatic_scans
+  - crates/server/tests/playback_and_schedule_gate.rs::a_pause_does_not_lose_the_cleanup_of_a_blocked_file
+  - "frontend/src/components/SchedulePanel.test.tsx::pauses one group for the chosen time and resumes it (AID-018)"
+  gap: What happens to background work when the native window closes is not configurable.

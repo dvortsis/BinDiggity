@@ -7,12 +7,15 @@ use bindiggity_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
 };
 use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
-use bindiggity_engine::downloads::{DownloadControl, download_and_publish_cancellable};
+use bindiggity_engine::downloads::{
+    DownloadControl, DownloadOutcome, download_and_publish_cancellable,
+};
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::{
     CrawlDirection, CrawlOptions, CrawlProgress, CrawlSizing, DEFAULT_INITIAL_CRAWL_WINDOW,
     UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl, run_header_crawl_with_progress,
 };
+use bindiggity_engine::jobs::schedule::ScheduleStore;
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use bindiggity_engine::media::MediaCoordinator;
 use bindiggity_engine::repair::repair_and_publish;
@@ -337,14 +340,22 @@ impl JobRunner {
         Ok(changed)
     }
 
+    /// Pausing a running job also stops its work; it starts again from its last durable step.
+    pub(crate) fn pause_job(&self, job_id: JobId) -> Result<bool, ContractError> {
+        let _guard = self.transition();
+        let changed = JobStore(&self.catalog).pause(job_id)?;
+        if changed {
+            self.signal_cancel(job_id);
+        }
+        Ok(changed)
+    }
+
     fn group_jobs(
         &self,
         group_id: GroupId,
         group_name: &str,
         epoch_ids: &[EpochId],
-        file_ids: &[FileId],
     ) -> Result<Vec<JobId>, ContractError> {
-        let files: std::collections::HashSet<_> = file_ids.iter().map(|id| id.get()).collect();
         let epochs: std::collections::HashSet<_> = epoch_ids.iter().map(|id| id.get()).collect();
         let mut jobs = Vec::new();
         for job in JobStore(&self.catalog).list()? {
@@ -368,9 +379,10 @@ impl JobRunner {
                         || payload["group_name"].as_str() == Some(group_name)
                         || id("epoch_id").is_some_and(|id| epochs.contains(&id))
                 }
-                JobKind::FileDownload | JobKind::FileRetrieve => {
-                    id("file_id").is_some_and(|id| files.contains(&id))
-                }
+                JobKind::FileDownload | JobKind::FileRetrieve => match id("file_id") {
+                    Some(id) => self.catalog.file_is_in_group(FileId(id), group_id)?,
+                    None => false,
+                },
                 _ => false,
             };
             if matches {
@@ -385,12 +397,49 @@ impl JobRunner {
         group_id: GroupId,
         group_name: &str,
         epoch_ids: &[EpochId],
-        file_ids: &[FileId],
     ) -> Result<usize, ContractError> {
-        Ok(self
-            .group_jobs(group_id, group_name, epoch_ids, file_ids)?
-            .len())
+        Ok(self.group_jobs(group_id, group_name, epoch_ids)?.len())
     }
+    /// Take the ordinary files out of a huge group in short steps, so downloads and other
+    /// writes go on in between. `remove_group` then decides on what is left. Returns the
+    /// number of files, articles and sets removed.
+    pub(crate) fn remove_group_in_steps(
+        &self,
+        id: GroupId,
+        mut removed: impl FnMut(&[FileId]),
+    ) -> Result<(usize, usize, usize), ContractError> {
+        const STEP_ARTICLES: u32 = 20_000;
+        if !self.catalog.group_removal_needs_steps(id)? {
+            return Ok((0, 0, 0));
+        }
+        let crawls = {
+            let _claims = self.lock_claims();
+            let _guard = self.transition();
+            self.catalog.begin_group_removal(id)?
+        };
+        self.signal_committed_cancellations(&crawls);
+        let mut totals = (0, 0, 0);
+        let mut cursor = Default::default();
+        loop {
+            let step = {
+                let _claims = self.lock_claims();
+                let _guard = self.transition();
+                self.catalog.remove_group_step(id, cursor, STEP_ARTICLES)?
+            };
+            let Some(step) = step else {
+                return Ok(totals);
+            };
+            self.signal_committed_cancellations(&step.cancelled_jobs);
+            removed(&step.deleted_file_ids);
+            totals.0 += step.deleted_file_ids.len();
+            totals.1 += step.deleted_articles;
+            totals.2 += step.deleted_sets;
+            cursor = step.next;
+            // The locks are not fair; give a waiting job or request its turn.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub(crate) fn remove_group(
         &self,
         id: GroupId,
@@ -554,7 +603,8 @@ impl JobRunner {
         let transition = self.claim_transition.clone();
         let stopping = Arc::clone(stopping);
         let has_pools = self.media_coordinator.has_pools();
-        let can_download = self.media_coordinator.has_storage_and_pools();
+        let can_download = self.media_coordinator.has_storage_and_pools()
+            && !self.media_coordinator.queue_pools().is_empty();
         // A transiently failed job is re-queued at once. Without a pause it would
         // be re-claimed immediately and spend every attempt inside one outage.
         let network_ready = self.network_backoff().is_zero();
@@ -573,8 +623,11 @@ impl JobRunner {
             if running(JobKind::GroupingRefresh) == 0 {
                 runnable_kinds.push(JobKind::GroupingRefresh);
             }
-            if network_ready && has_pools && !coordinator.is_offline()? {
-                if running(JobKind::HeaderCrawl) < MAX_CONCURRENT_CRAWLS {
+            let held = ScheduleStore(&catalog)
+                .load()?
+                .holds_queue(crate::automation::now());
+            if network_ready && !held && !coordinator.is_offline()? {
+                if has_pools && running(JobKind::HeaderCrawl) < MAX_CONCURRENT_CRAWLS {
                     runnable_kinds.push(JobKind::HeaderCrawl);
                 }
                 let slots = coordinator.get_profile()?.1.max_concurrent_downloads as usize;
@@ -656,7 +709,7 @@ impl JobRunner {
         let req: DownloadRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid download payload: {e}")))?;
         let dest = req.destination(&self.catalog)?;
-        let pools = self.media_coordinator.pools();
+        let pools = self.media_coordinator.queue_pools();
         let root = self
             .media_coordinator
             .storage_root()
@@ -704,13 +757,25 @@ impl JobRunner {
             }
         }
         let outcome = result?;
-        Ok(json!({
-            "file_id": req.file_id,
+        Ok(self.finished_download(req.file_id, outcome))
+    }
+
+    /// Starts the follow-up work of a download or repair and describes its result.
+    fn finished_download(&self, file_id: FileId, outcome: DownloadOutcome) -> serde_json::Value {
+        if let Some(state) = self.state.upgrade() {
+            let (hash, size) = (outcome.blake3_hex.clone(), outcome.byte_size);
+            // This future is polled under the download lock, so the disk work runs elsewhere.
+            tokio::task::spawn_blocking(move || {
+                crate::automation::after_download(&state, file_id, &hash, size);
+            });
+        }
+        json!({
+            "file_id": file_id,
             "op_id": outcome.op_id,
             "managed_rel_path": outcome.managed_rel_path,
             "blake3_hex": outcome.blake3_hex,
             "byte_size": outcome.byte_size,
-        }))
+        })
     }
 
     async fn execute_repair(
@@ -734,13 +799,7 @@ impl JobRunner {
             },
         )
         .await?;
-        Ok(json!({
-            "file_id": req.file_id,
-            "op_id": outcome.op_id,
-            "managed_rel_path": outcome.managed_rel_path,
-            "blake3_hex": outcome.blake3_hex,
-            "byte_size": outcome.byte_size,
-        }))
+        Ok(self.finished_download(req.file_id, outcome))
     }
 
     /// Reclaims the staged parts of a download that is not going to continue.
@@ -834,7 +893,8 @@ impl JobRunner {
         let pool = pools
             .first()
             .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
-        let limits = Coordinator(&self.catalog).get_profile()?.1;
+        let (profile, limits) = Coordinator(&self.catalog).get_profile()?;
+        let options = req.options();
         // Progress writes wait for the catalog writer, which a crawl keeps busy.
         // Do them off the async runtime and only ever write the latest value.
         let (report, mut latest) = tokio::sync::watch::channel(CrawlProgress::default());
@@ -909,7 +969,9 @@ impl JobRunner {
             Some(signal),
             CrawlOptions {
                 max_fetch_workers: Some(limits.max_connections_per_provider as usize),
-                ..req.options()
+                // A batch size that the user chose is a limit, not a starting point.
+                grow_requests: options.grow_requests && profile != "custom",
+                ..options
             },
             |progress| {
                 report.send_replace(progress);

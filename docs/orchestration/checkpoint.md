@@ -1,6 +1,6 @@
 # Orchestration Checkpoint
 
-- **Active Milestone:** **Post-audit remediation** on top of commit `1744f77`. The unlimited-articles work (stages 1–4) is **built and benchmarked as libraries; the runtime cutover has not started** and awaits owner decision ADR-003. See [PLAN_AMENDMENTS_v21.1.md](../specifications/PLAN_AMENDMENTS_v21.1.md) for current status and roadmap, and [the audit](../../audit-report/FINAL_AUDIT_REPORT.md).
+- **Active Milestone:** **Post-audit remediation** on top of commit `1744f77`. The unlimited-articles work (stages 1–4) is **built and benchmarked as libraries and is not connected to the application** ([ADR-003](../decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md)). See [PLAN_AMENDMENTS_v21.1.md](../specifications/PLAN_AMENDMENTS_v21.1.md) for current status and roadmap, and [the audit](../../audit-report/FINAL_AUDIT_REPORT.md).
 - **Status wording:** "Qualified" and "Complete" below mean the phase gate suites passed and an independent review approved. No requirement has per-requirement evidence in `test_matrix.yaml` yet (396 of 411 checks `pending`).
 - **Active Orchestration Policy:** **Claude Code CLI** (`--agent claude --mode write`) is the active builder per explicit user direction (*"Continue with Claude Code, rather than Codex"* — do **not** use Codex or Codex Switch). Antigravity acts as orchestrator (planning, running `cargo`/frontend/Docker verification directly, checkpointing); fresh-context **Claude Code CLI** (`--agent claude --mode readonly`) performs independent reviews.
 - **Prior Baseline Preserved:** Phase 6 Production Qualification (`35c87b2`, review `205e5d78-e09c-4fc7-b711-13ee473a7dd6` `APPROVED`) and earlier Phase 0–5 commits (`11ac732`, `7d46381`, `69fa1d2`, `0865087`, `f8b0e09`, `876e012`, `bc13594`, `4723728`).
@@ -8,7 +8,7 @@
 ## Audit 2026-12-22 (baseline `1744f77`)
 - **Baseline on Linux:** `cargo fmt` clean; `cargo clippy -D warnings` **failed** (2 `unnecessary_cast` errors in `cfg(unix)` code never linted by the Windows-only CI); `cargo test --workspace` **failed 11 tests** because the suites need `bindiggity-app` and `bindiggity-media-worker`, which `cargo test` does not build; frontend 158/158; traceability and lockfile audits pass.
 - **Fixed with the audit:** see the remediation section of the audit report. Next steps are roadmap items R2 onward in the plan amendments; R2 is owner decisions.
-- **Open owner decisions:** DEC-001 (licence), DEC-002 (defaults), ADR-003 (hybrid store cutover vs feature-gate), and build/defer/descope for the unimplemented mandatory requirements listed in the amendments §5.
+- **Open owner decisions:** DEC-001 (licence), DEC-002 (defaults), and build/defer/descope for the unimplemented mandatory requirements listed in the amendments §5.
 
 ## Unlimited Articles Strategy — Independent Claude Code Reviews
 - **Stage 1 (Phase 1 — Decouple Ingest & Fix SQLite Bottlenecks):**

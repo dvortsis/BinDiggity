@@ -2,12 +2,14 @@
 
 mod support;
 
-use bindiggity_contracts::ContractError;
-use bindiggity_engine::catalog::SqliteCatalog;
+use bindiggity_contracts::{ContractError, ProviderEndpointId};
+use bindiggity_engine::accounts::{ProviderAccounts, UsagePolicyInput};
+use bindiggity_engine::catalog::{ProviderEndpointInput, SqliteCatalog};
 use bindiggity_engine::downloads::{
     DownloadControl, download_and_publish, download_and_publish_cancellable,
 };
 use bindiggity_engine::media::MediaCoordinator;
+use bindiggity_engine::nntp::NetworkGovernor;
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -258,6 +260,45 @@ async fn a_cancelled_download_keeps_its_parts_and_reports_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_running_download_asks_for_and_uses_a_higher_connection_limit() {
+    let fx = Fixture::new("dl_grow");
+    let file = Synthetic::new("g.bin", 400 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let server = Server::start(Duration::from_millis(5), serve(&file, [])).await;
+    let pool = server.pool(1, 8);
+    pool.set_active_limit(2);
+    let cancel = AtomicBool::new(false);
+    let (mut before, mut after) = (0, 0);
+    download_and_publish_cancellable(
+        &fx.root,
+        &fx.catalog,
+        &[&pool],
+        id,
+        DestinationRoot::Downloads,
+        "g.bin",
+        DownloadControl {
+            cancel: &cancel,
+            report: &mut |p| {
+                let load = pool.load();
+                if p.parts_done < 60 {
+                    before = before.max(load.active);
+                } else if load.active_limit == 2 {
+                    assert!(load.shortages > 0, "it never said that it needs more");
+                    pool.set_active_limit(6);
+                } else {
+                    after = after.max(load.active);
+                }
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(before <= 2, "{before} connections under a limit of 2");
+    assert!(after > 2, "the raised limit was not used");
+    file.assert_file(&fx.dir.join("downloads/g.bin"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_outage_stops_early_as_transient_and_discard_frees_the_space() {
     let fx = Fixture::new("dl_outage");
     let file = Synthetic::new("c.bin", 400 * PART as u64, PART);
@@ -494,4 +535,115 @@ async fn ranged_reads_of_a_huge_file_fetch_only_the_articles_they_touch() {
         Err(ContractError::Unauthorized(_))
     ));
     assert!(media.open_reader(id).await.is_err());
+}
+
+/// Two configured accounts, of which the first may transfer `allowance` bytes.
+fn accounts(fx: &Fixture, governor: &NetworkGovernor, allowance: u64) -> [ProviderEndpointId; 2] {
+    let ids = ["primary", "fill"].map(|role| {
+        let input = ProviderEndpointInput {
+            name: role.into(),
+            host: format!("{role}.example"),
+            port: 563,
+            tls_mode: "implicit_tls".into(),
+            role: role.into(),
+            max_connections: 8,
+        };
+        let saved = fx.catalog.upsert_provider_endpoint(None, &input).unwrap();
+        saved.endpoint_id
+    });
+    set_allowance(fx, governor, ids[0], Some(allowance));
+    ids
+}
+
+fn set_allowance(
+    fx: &Fixture,
+    governor: &NetworkGovernor,
+    id: ProviderEndpointId,
+    allowance_bytes: Option<u64>,
+) {
+    let accounts = ProviderAccounts {
+        catalog: &fx.catalog,
+        governor,
+    };
+    accounts.save().unwrap();
+    let policy = UsagePolicyInput {
+        allowance_bytes,
+        reset_at_utc: None,
+        reset_timezone: None,
+        allow_optional: false,
+        reported_remaining_bytes: None,
+    };
+    accounts.set_policy(id, &policy, 1).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_parts_stop_at_the_allowance_and_continue_elsewhere_or_later() {
+    const ALLOWANCE: u64 = 6 * 1024 * 1024;
+    let fx = Fixture::new("dl_allowance");
+    let file = Synthetic::new("a.bin", 200 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let governor = Arc::new(NetworkGovernor::default());
+    let [first, second] = accounts(&fx, &governor, ALLOWANCE);
+    let server = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let pool = server.pool(first.get(), 4);
+    pool.attach_governor(governor.clone());
+    let get = |pools: Vec<bindiggity_engine::nntp::Pool>, name: &'static str| {
+        let fx = &fx;
+        async move {
+            let refs: Vec<_> = pools.iter().collect();
+            let to = DestinationRoot::Downloads;
+            download_and_publish(&fx.root, &fx.catalog, &refs, id, to, name).await
+        }
+    };
+
+    let err = get(vec![pool.clone()], "a.bin").await.unwrap_err();
+    let err = err.to_string();
+    assert!(
+        err.contains("allowance") && err.contains("UserOrConfigAction"),
+        "{err}"
+    );
+    let used = pool.meter().observed();
+    assert!(used > 0 && used <= ALLOWANCE, "{used}");
+    assert_eq!(pool.meter().reserved(), 0);
+    let kept = server.requested();
+    assert!(!kept.is_empty() && kept.len() < 100, "{}", kept.len());
+    assert_eq!(fx.inflight(), 1, "the finished parts stay");
+
+    let other = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let fill = other.pool(second.get(), 4);
+    fill.attach_governor(governor.clone());
+    get(vec![pool.clone(), fill], "a.bin").await.unwrap();
+    file.assert_file(&fx.dir.join("downloads/a.bin"));
+    assert!(pool.meter().observed() <= ALLOWANCE);
+    assert!(
+        other.requested().is_disjoint(&kept),
+        "nothing is paid twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_parts_obey_the_bandwidth_cap() {
+    let fx = Fixture::new("dl_bandwidth");
+    let file = Synthetic::new("a.bin", 48 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let governor = Arc::new(NetworkGovernor::default());
+    governor.set_bandwidth(Some(2 * 1024 * 1024));
+    let server = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let pool = server.pool(1, 4);
+    pool.attach_governor(governor);
+    let started = std::time::Instant::now();
+    download_and_publish(
+        &fx.root,
+        &fx.catalog,
+        &[&pool],
+        id,
+        DestinationRoot::Downloads,
+        "a.bin",
+    )
+    .await
+    .unwrap();
+    // 3 MiB at 2 MiB/s. The last reads of each connection are charged to later ones.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(1200), "{took:?}");
+    file.assert_file(&fx.dir.join("downloads/a.bin"));
 }

@@ -230,6 +230,7 @@ impl Remote {
         let refuse = |error| SegmentError {
             class: FailureClass::UserOrConfigAction,
             error,
+            allowance: false,
         };
         let permitted = crate::policies::PolicyEngine(&self.catalog)
             .evaluate_file_permissions(self.file_id)

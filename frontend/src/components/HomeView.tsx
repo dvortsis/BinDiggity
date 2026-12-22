@@ -95,7 +95,7 @@ export function HomeView(props: HomeViewProps) {
             <span className="job-kind-icon" aria-hidden="true">{job.kind === "header_crawl" ? <GroupsIcon /> : job.kind === "grouping_refresh" ? <LayersIcon /> : <DownloadIcon />}</span>
             <span className="activity-text"><strong>{jobLabel(job)} · #{job.job_id}</strong>
               <small>{relativeAge(job.updated_at_utc)}{job.last_error ? " · " + jobFailureText(job) : ""}</small></span>
-            <span className="state-pill" data-state={job.state}>{job.state}</span></button></li>)}</ul>
+            <span className="state-pill" data-state={job.state}>{job.state === "succeeded" ? "Completed" : job.state}</span></button></li>)}</ul>
       </section>
       <section className="panel">
         <div className="panel-heading"><h2>Saved views</h2>

@@ -2,14 +2,21 @@ use super::repository::persistence;
 use crate::query::{self, QueryInputs};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, params_from_iter, types::Value};
+use std::{cmp::Ordering, collections::HashMap};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Distinct values held per grouping. Beyond this, values seen once are dropped:
+/// nobody pages through a million branches, and the frequent ones stay exact.
+const MAX_DISTINCT: usize = 1_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Grouping {
     Attribute(AttributeKey),
     Day,
     Month,
     Age,
     Size,
+    Resolution,
+    Duration,
     SetStatus,
     ReleaseSet,
     SubjectPattern,
@@ -22,6 +29,7 @@ pub(super) struct Population {
     offset: i32,
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct Bucket {
     pub value: Option<String>,
     pub label: String,
@@ -33,6 +41,44 @@ pub(super) struct Bucket {
     pub predicate: Option<MemberExpr>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BucketOrder {
+    Files,
+    Label,
+    Latest,
+    Bytes,
+}
+
+/// Unknown values and dates come last in either direction.
+pub(super) fn sort_buckets(buckets: &mut [Bucket], order: BucketOrder, descending: bool) {
+    fn nulls_last<T: Ord>(a: &Option<T>, b: &Option<T>, descending: bool) -> Ordering {
+        match (a, b) {
+            (Some(a), Some(b)) if descending => b.cmp(a),
+            (Some(a), Some(b)) => a.cmp(b),
+            _ => a.is_none().cmp(&b.is_none()),
+        }
+    }
+    buckets.sort_by(|a, b| {
+        match order {
+            BucketOrder::Files => nulls_last(&Some(a.files), &Some(b.files), descending),
+            BucketOrder::Bytes => nulls_last(&Some(a.bytes), &Some(b.bytes), descending),
+            BucketOrder::Label => nulls_last(&a.value, &b.value, descending),
+            BucketOrder::Latest => nulls_last(&a.latest, &b.latest, descending),
+        }
+        .then_with(|| a.label.cmp(&b.label))
+        .then_with(|| a.value.cmp(&b.value))
+        .then_with(|| a.set_id.map(|s| s.get()).cmp(&b.set_id.map(|s| s.get())))
+    });
+}
+
+#[derive(Default)]
+struct Tally {
+    files: u64,
+    bytes: u64,
+    unknown_sizes: u64,
+    latest: Option<i64>,
+}
+
 type Bounds = (Option<i64>, Option<i64>);
 
 impl Grouping {
@@ -41,6 +87,8 @@ impl Grouping {
             Self::Attribute(field) => Some(field),
             Self::Day | Self::Month | Self::Age => Some(AttributeKey::PostDateUtc),
             Self::Size => Some(AttributeKey::SizeBytes),
+            Self::Resolution => Some(AttributeKey::PixelCount),
+            Self::Duration => Some(AttributeKey::DurationMs),
             _ => None,
         }
     }
@@ -53,6 +101,22 @@ impl Grouping {
                 ("10-100MB", (Some(10_000_000), Some(99_999_999))),
                 ("100MB-1GB", (Some(100_000_000), Some(999_999_999))),
                 (">=1GB", (Some(1_000_000_000), None)),
+            ];
+        }
+        if self == Self::Resolution {
+            return vec![
+                ("<0.5 MP", (Some(0), Some(499_999))),
+                ("0.5-2 MP", (Some(500_000), Some(1_999_999))),
+                ("2-8 MP", (Some(2_000_000), Some(7_999_999))),
+                (">=8 MP", (Some(8_000_000), None)),
+            ];
+        }
+        if self == Self::Duration {
+            return vec![
+                ("<1 min", (Some(0), Some(59_999))),
+                ("1-10 min", (Some(60_000), Some(599_999))),
+                ("10-60 min", (Some(600_000), Some(3_599_999))),
+                (">=60 min", (Some(3_600_000), None)),
             ];
         }
         // Future posts belong to the youngest bucket. Skip intervals preceding i64::MIN.
@@ -75,6 +139,7 @@ impl Grouping {
             Self::Attribute(AttributeKey::GroupName) => "Unknown / NZB",
             Self::Attribute(AttributeKey::SetTag) => "Untagged / Ungrouped",
             Self::ReleaseSet => "Ungrouped",
+            _ if self.field().is_some_and(AttributeKey::is_media) => "No value read",
             _ => "Unknown",
         }
     }
@@ -88,10 +153,18 @@ impl Grouping {
     ) -> Option<MemberExpr> {
         let field = self.field()?;
         let Some(value) = value else {
+            if field.is_media() {
+                // This bucket also holds files the attribute cannot apply to.
+                return Some(MemberExpr::Or(vec![
+                    MemberExpr::Leaf(FieldPredicate::IsUnknown { field }),
+                    MemberExpr::Leaf(FieldPredicate::IsNotApplicable { field }),
+                    MemberExpr::Leaf(FieldPredicate::HasConflict { field }),
+                ]));
+            }
             return Some(MemberExpr::Leaf(FieldPredicate::IsUnknown { field }));
         };
         let bounds = match self {
-            Self::Age | Self::Size => {
+            Self::Age | Self::Size | Self::Resolution | Self::Duration => {
                 self.ranges(now)
                     .into_iter()
                     .find(|(label, _)| *label == value)?
@@ -171,23 +244,18 @@ pub(super) fn register_functions(db: &Connection) -> rusqlite::Result<()> {
 }
 
 impl Population {
-    pub fn new(
+    pub fn with_mode(
         scope: &QueryScope,
         content_type: Option<ContentType>,
         selector: Option<&MemberExpr>,
         hide: bool,
         inputs: &QueryInputs<'_>,
-        now: i64,
-        offset: i32,
+        clock: (i64, i32),
+        mode: query::PopulationMode,
     ) -> Result<Self, ContractError> {
-        let (sql, args) = query::grouped_population(
-            scope,
-            content_type,
-            selector,
-            hide,
-            inputs,
-            query::PopulationMode::GroupedBrowse,
-        )?;
+        let (now, offset) = clock;
+        let (sql, args) =
+            query::grouped_population(scope, content_type, selector, hide, inputs, mode)?;
         Ok(Self {
             sql,
             args,
@@ -202,10 +270,10 @@ impl Population {
     }
 
     fn range_expression(&mut self, key: Grouping) -> String {
-        let col = if key == Grouping::Age {
-            "f.post_date_utc"
-        } else {
-            "f.known_bytes"
+        let col = match key {
+            Grouping::Age => "f.post_date_utc".to_owned(),
+            Grouping::Size => "f.known_bytes".to_owned(),
+            _ => key.field().map(query::scalar).unwrap_or_default(),
         };
         let mut case = String::from("CASE");
         for (label, (lower, upper)) in key.ranges(self.now) {
@@ -223,50 +291,32 @@ impl Population {
         case + " END"
     }
 
-    /// Return a relation with one row per (file, key identity). Collection facts
-    /// are distinct in scoped_ctes, and release membership is unique per file/set.
-    fn key_rows(&mut self, key: Grouping, source: &str) -> String {
+    /// One value per file, or for collections a JSON array of values.
+    fn key_expression(&mut self, key: Grouping) -> String {
         use AttributeKey::*;
         use Grouping::*;
-        let (join, set_id, expr) = match key {
-            Attribute(GroupName) => (
-                "LEFT JOIN json_each(f.groups_json) j",
-                "NULL",
-                "j.value".into(),
-            ),
-            Attribute(SetTag) => (
-                "LEFT JOIN json_each(f.tags_json) j",
-                "NULL",
-                "j.value".into(),
-            ),
-            ReleaseSet => (
-                "LEFT JOIN visible_members m ON m.file_id=f.file_id",
-                "m.set_id",
-                "CASE WHEN m.set_id IS NOT NULL THEN coalesce(m.title,'Set '||m.set_id) END".into(),
-            ),
-            SetStatus => (
-                "",
-                "NULL",
+        match key {
+            Attribute(GroupName) => "f.groups_json".into(),
+            Attribute(SetTag) => "f.tags_json".into(),
+            ReleaseSet => {
+                "(SELECT json_group_array(json_array(m.set_id,coalesce(m.title,'Set '||m.set_id)))
+                FROM visible_members m WHERE m.file_id=f.file_id)"
+                    .into()
+            }
+            SetStatus => {
                 "CASE WHEN EXISTS (SELECT 1 FROM visible_members m WHERE m.file_id=f.file_id)
                 THEN 'in_set' ELSE 'ungrouped' END"
-                    .into(),
-            ),
-            Attribute(field) => ("", "NULL", query::group_scalar(field)),
+                    .into()
+            }
+            Attribute(field) => query::group_scalar(field),
             Day | Month => {
                 let offset = self.bind(self.offset);
                 let month_only = i32::from(key == Month);
-                (
-                    "",
-                    "NULL",
-                    format!("local_calendar_key(f.post_date_utc,{offset},{month_only})"),
-                )
+                format!("local_calendar_key(f.post_date_utc,{offset},{month_only})")
             }
-            Age | Size => ("", "NULL", self.range_expression(key)),
-            SubjectPattern => ("", "NULL", "subject_stem(f.normalized_subject)".into()),
-        };
-        format!(
-            "SELECT f.file_id,f.known_bytes,f.post_date_utc,{expr} AS value,{set_id} AS set_id FROM {source} f {join}"
-        )
+            Age | Size | Resolution | Duration => self.range_expression(key),
+            SubjectPattern => "subject_stem(f.normalized_subject)".into(),
+        }
     }
 
     pub fn narrow(
@@ -277,15 +327,138 @@ impl Population {
         value: Option<String>,
         set_id: Option<SetId>,
     ) -> String {
-        let rows = self.key_rows(key, "matching");
-        let test = if key == Grouping::ReleaseSet {
-            format!("k.set_id IS {}", self.bind(set_id.map(|id| id.get())))
-        } else {
-            format!("k.value IS {}", self.bind(value))
+        let test = match key {
+            Grouping::ReleaseSet => match set_id {
+                Some(id) => format!(
+                    "EXISTS (SELECT 1 FROM visible_members m WHERE m.file_id=f.file_id AND m.set_id={})",
+                    self.bind(id.get())
+                ),
+                None => {
+                    "NOT EXISTS (SELECT 1 FROM visible_members m WHERE m.file_id=f.file_id)".into()
+                }
+            },
+            Grouping::Attribute(AttributeKey::GroupName | AttributeKey::SetTag) => {
+                let list = self.key_expression(key);
+                match value {
+                    Some(value) => format!(
+                        "EXISTS (SELECT 1 FROM json_each({list}) j WHERE j.value={})",
+                        self.bind(value)
+                    ),
+                    None => format!("{list} IS NULL"),
+                }
+            }
+            _ => {
+                let expr = self.key_expression(key);
+                format!("({expr}) IS {}", self.bind(value))
+            }
         };
         let next = format!("level_{index}");
-        self.sql.push_str(&format!(", {next} AS (SELECT f.* FROM {source} f WHERE f.file_id IN (SELECT k.file_id FROM ({rows}) k WHERE {test}))"));
+        self.sql.push_str(&format!(
+            ", {next} AS (SELECT f.* FROM {source} f WHERE {test})"
+        ));
         next
+    }
+
+    /// Count the files of `source` and bucket them by every key in one scan.
+    pub fn tally(
+        &mut self,
+        db: &Connection,
+        source: &str,
+        keys: &[Grouping],
+    ) -> Result<(u64, Vec<Vec<Bucket>>), ContractError> {
+        if keys.is_empty() {
+            return Ok((self.count(db, source)?, Vec::new()));
+        }
+        let columns: String = keys
+            .iter()
+            .map(|&key| format!(",{}", self.key_expression(key)))
+            .collect();
+        let sql = format!(
+            "{} SELECT f.known_bytes,f.post_date_utc{columns} FROM {source} f",
+            self.sql
+        );
+        let mut stmt = db.prepare(&sql).map_err(persistence)?;
+        let mut rows = stmt
+            .query(params_from_iter(&self.args))
+            .map_err(persistence)?;
+        let mut total = 0;
+        // Release sets are keyed by ID; every other grouping by its text.
+        type Identity = (Option<i64>, Option<Box<str>>);
+        let mut tallies: Vec<HashMap<Identity, Tally>> =
+            keys.iter().map(|_| HashMap::new()).collect();
+        while let Some(row) = rows.next().map_err(persistence)? {
+            total += 1;
+            let bytes: Option<i64> = row.get(0).map_err(persistence)?;
+            let date: Option<i64> = row.get(1).map_err(persistence)?;
+            let add = |tally: &mut Tally| {
+                tally.files += 1;
+                tally.unknown_sizes += u64::from(bytes.is_none());
+                tally.bytes = tally.bytes.saturating_add(bytes.unwrap_or(0) as u64);
+                tally.latest = tally.latest.max(date);
+            };
+            for (index, (key, tally)) in keys.iter().zip(&mut tallies).enumerate() {
+                let value = row
+                    .get_ref(index + 2)
+                    .and_then(|v| Ok(v.as_str_or_null()?))
+                    .map_err(persistence)?;
+                match key {
+                    Grouping::ReleaseSet => {
+                        let sets: Vec<(i64, String)> =
+                            serde_json::from_str(value.unwrap_or("[]")).map_err(persistence)?;
+                        if sets.is_empty() {
+                            add(tally.entry((None, None)).or_default());
+                        }
+                        for (id, title) in sets {
+                            add(tally.entry((Some(id), Some(title.into()))).or_default());
+                        }
+                    }
+                    Grouping::Attribute(AttributeKey::GroupName | AttributeKey::SetTag) => {
+                        let values: Vec<String> =
+                            serde_json::from_str(value.unwrap_or("[]")).map_err(persistence)?;
+                        if values.is_empty() {
+                            add(tally.entry((None, None)).or_default());
+                        }
+                        for value in values {
+                            add(tally.entry((None, Some(value.into()))).or_default());
+                        }
+                    }
+                    _ => add(tally.entry((None, value.map(Into::into))).or_default()),
+                }
+                if tally.len() > MAX_DISTINCT {
+                    tally.retain(|_, t| t.files > 1);
+                }
+            }
+        }
+        let buckets = keys
+            .iter()
+            .zip(tallies)
+            .map(|(&key, tally)| {
+                tally
+                    .into_iter()
+                    .map(|((set_id, value), t)| {
+                        let value: Option<String> = value.map(Into::into);
+                        Bucket {
+                            label: value
+                                .clone()
+                                .unwrap_or_else(|| key.unknown_label().to_owned()),
+                            predicate: key.predicate(
+                                value.as_deref(),
+                                t.latest,
+                                self.now,
+                                self.offset,
+                            ),
+                            value,
+                            set_id: set_id.map(SetId),
+                            files: t.files,
+                            bytes: t.bytes,
+                            unknown_sizes: t.unknown_sizes,
+                            latest: t.latest,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok((total, buckets))
     }
 
     pub fn count(&self, db: &Connection, source: &str) -> Result<u64, ContractError> {
@@ -295,58 +468,5 @@ impl Population {
             |r| Ok(r.get::<_, i64>(0)? as u64),
         )
         .map_err(persistence)
-    }
-
-    pub fn buckets(
-        &mut self,
-        db: &Connection,
-        source: &str,
-        key: Grouping,
-        order: &str,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(u64, Vec<Bucket>), ContractError> {
-        let rows = self.key_rows(key, source);
-        let label = self.bind(key.unknown_label().to_owned());
-        self.sql.push_str(&format!(", buckets AS MATERIALIZED (SELECT value,set_id,coalesce(value,{label}) AS label,count(*) AS files,
-            coalesce(sum(known_bytes),0) AS bytes,count(*)-count(known_bytes) AS unknown_sizes,max(post_date_utc) AS latest
-            FROM ({rows}) GROUP BY value,set_id)"));
-        // Materializing the buckets once also returns the correct total for an
-        // empty page (including an offset beyond the final bucket).
-        let limit = self.bind(limit);
-        let offset = self.bind(offset);
-        let order = format!("{order},label,value,set_id");
-        let sql=format!("{} SELECT p.*,t.total FROM (SELECT count(*) AS total FROM buckets) t
-            LEFT JOIN (SELECT * FROM buckets ORDER BY {order} LIMIT {limit} OFFSET {offset}) p ON true
-            ORDER BY {order}",self.sql);
-        let mut stmt = db.prepare(&sql).map_err(persistence)?;
-        let mut rows = stmt
-            .query(params_from_iter(&self.args))
-            .map_err(persistence)?;
-        let mut total = 0;
-        let mut buckets = Vec::new();
-        while let Some(row) = rows.next().map_err(persistence)? {
-            total = row.get::<_, i64>("total").map_err(persistence)? as u64;
-            let Some(files) = row.get::<_, Option<i64>>("files").map_err(persistence)? else {
-                continue;
-            };
-            let value: Option<String> = row.get("value").map_err(persistence)?;
-            let latest = row.get("latest").map_err(persistence)?;
-            let predicate = key.predicate(value.as_deref(), latest, self.now, self.offset);
-            buckets.push(Bucket {
-                value,
-                label: row.get("label").map_err(persistence)?,
-                set_id: row
-                    .get::<_, Option<i64>>("set_id")
-                    .map_err(persistence)?
-                    .map(SetId),
-                files: files as u64,
-                bytes: row.get::<_, i64>("bytes").map_err(persistence)? as u64,
-                unknown_sizes: row.get::<_, i64>("unknown_sizes").map_err(persistence)? as u64,
-                latest,
-                predicate,
-            });
-        }
-        Ok((total, buckets))
     }
 }

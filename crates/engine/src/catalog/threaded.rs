@@ -1,9 +1,11 @@
 use super::{
-    SqliteCatalog,
-    grouped::{Grouping, Population},
+    AggregateWait, SqliteCatalog,
+    browse::{Cursor, PopulationSpec, ScopeSize},
+    grouped::{Bucket, BucketOrder, Grouping, Population, sort_buckets},
     read::content_type,
     repository::{persistence, publication},
 };
+use crate::query::{Drive, PopulationMode};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, functions::FunctionFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,14 @@ pub enum ThreadGroupKey {
     Completeness,
     Availability,
     SetTag,
+    ResolutionBucket,
+    DurationBucket,
+    AspectRatio,
+    VideoCodec,
+    AudioCodec,
+    FrameRate,
+    AudioSampleRate,
+    AudioChannels,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +106,106 @@ pub struct ThreadNodesResponse {
     pub kind: String,
     pub branches: Vec<ThreadBranchNode>,
     pub files: Vec<ThreadFileItem>,
+    /// Counts are still being computed. Ask again for them.
+    #[serde(default)]
+    pub pending: bool,
+    /// False while `total_distinct` is an upper bound or from an earlier revision.
+    #[serde(default = "exact")]
+    pub total_is_exact: bool,
+}
+
+fn exact() -> bool {
+    true
+}
+
+impl ThreadNodesRequest {
+    fn validate(&self) -> Result<(), ContractError> {
+        if !(1..=6).contains(&self.levels.len())
+            || self.path.len() > self.levels.len()
+            || self.path.iter().zip(&self.levels).any(|(p, l)| {
+                p.key != l.key
+                    || (p.key != ThreadGroupKey::ReleaseSet && p.set_id.is_some())
+                    || (p.key == ThreadGroupKey::ReleaseSet
+                        && p.value.is_some()
+                        && p.set_id.is_none())
+            })
+        {
+            return Err(ContractError::InvalidQuery(
+                "invalid thread levels or path".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn limit(&self) -> i64 {
+        i64::from(self.page_size.unwrap_or(50).clamp(1, 200))
+    }
+
+    fn spec(&self, rules: &[(i64, String)]) -> PopulationSpec {
+        PopulationSpec {
+            scope: self.scope.clone(),
+            content_type: self.content_type,
+            selector: self.member_selector.clone(),
+            hide_known_incomplete: self.hide_known_incomplete,
+            search_phrase: self.search_phrase.clone(),
+            rules: rules.to_vec(),
+            now: self.evaluated_at_utc_secs,
+            offset: self.timezone_offset_secs,
+            mode: PopulationMode::GroupedBrowse,
+            path: self
+                .path
+                .iter()
+                .map(|p| (p.key.into(), p.value.clone(), p.set_id))
+                .collect(),
+        }
+    }
+}
+
+/// Every branch of one level, in display order.
+fn branches(
+    db: &Connection,
+    spec: &PopulationSpec,
+    level: &ThreadLevelSpec,
+) -> Result<Vec<Bucket>, ContractError> {
+    let drive = match ScopeSize::read(db, &spec.scope, spec.content_type)? {
+        Some(size) => size.drive(db, spec.search_phrase.as_deref())?,
+        None => Drive::Files,
+    };
+    let (mut pop, source) = spec.build(drive)?;
+    let (_, mut results) = pop.tally(db, &source, &[level.key.into()])?;
+    let mut buckets = results.pop().unwrap_or_default();
+    let order = match level.sort_by {
+        ThreadSortBy::Count => BucketOrder::Files,
+        ThreadSortBy::Label => BucketOrder::Label,
+        ThreadSortBy::LatestDate => BucketOrder::Latest,
+        ThreadSortBy::TotalBytes => BucketOrder::Bytes,
+    };
+    sort_buckets(&mut buckets, order, level.direction == SortDirection::Desc);
+    Ok(buckets)
+}
+
+fn branch_nodes(
+    key: ThreadGroupKey,
+    buckets: &[Bucket],
+    limit: i64,
+    offset: i64,
+) -> Vec<ThreadBranchNode> {
+    buckets
+        .iter()
+        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+        .take(limit as usize)
+        .map(|b| ThreadBranchNode {
+            key,
+            value: b.value.clone(),
+            set_id: b.set_id,
+            label: b.label.clone(),
+            file_count: b.files,
+            total_known_bytes: b.bytes,
+            unknown_size_count: b.unknown_sizes,
+            latest_post_date_utc: b.latest,
+            predicate: b.predicate.clone(),
+        })
+        .collect()
 }
 
 impl From<ThreadGroupKey> for Grouping {
@@ -115,6 +225,14 @@ impl From<ThreadGroupKey> for Grouping {
             Completeness => Self::Attribute(AttributeKey::Completeness),
             Availability => Self::Attribute(AttributeKey::Availability),
             SetTag => Self::Attribute(AttributeKey::SetTag),
+            ResolutionBucket => Self::Resolution,
+            DurationBucket => Self::Duration,
+            AspectRatio => Self::Attribute(AttributeKey::AspectRatioMilli),
+            VideoCodec => Self::Attribute(AttributeKey::VideoCodec),
+            AudioCodec => Self::Attribute(AttributeKey::AudioCodec),
+            FrameRate => Self::Attribute(AttributeKey::FrameRateMilli),
+            AudioSampleRate => Self::Attribute(AttributeKey::AudioSampleRate),
+            AudioChannels => Self::Attribute(AttributeKey::AudioChannels),
         }
     }
 }
@@ -249,8 +367,7 @@ fn leaves(
     pop: &mut Population,
     source: &str,
     req: &ThreadNodesRequest,
-    limit: i64,
-    offset: i64,
+    window: Option<(i64, i64)>,
 ) -> Result<Vec<ThreadFileItem>, ContractError> {
     let release = req
         .path
@@ -263,10 +380,12 @@ fn leaves(
         None => "(SELECT min(v.set_id) FROM visible_members v WHERE v.file_id=f.file_id)".into(),
     };
     let order = leaf_order(req);
-    let limit = pop.bind(limit);
-    let offset = pop.bind(offset);
+    let window = match window {
+        Some((limit, offset)) => format!("LIMIT {} OFFSET {}", pop.bind(limit), pop.bind(offset)),
+        None => String::new(),
+    };
     let sql=format!("{} SELECT f.*,m.set_id,m.title FROM {source} f LEFT JOIN visible_members m ON m.file_id=f.file_id AND m.set_id={membership}
-        ORDER BY {order} LIMIT {limit} OFFSET {offset}",pop.sql);
+        ORDER BY {order} {window}",pop.sql);
     db.prepare(&sql)
         .and_then(|mut stmt| {
             stmt.query_map(params_from_iter(&pop.args), |r| {
@@ -303,90 +422,29 @@ fn leaves(
 }
 
 impl SqliteCatalog {
+    /// Evaluate one level at the current revision, however long that takes.
     pub fn query_thread_nodes(
         &self,
         req: &ThreadNodesRequest,
         inline_predicate_rules: &[(i64, String)],
     ) -> Result<ThreadNodesResponse, ContractError> {
-        if !(1..=6).contains(&req.levels.len())
-            || req.path.len() > req.levels.len()
-            || req.path.iter().zip(&req.levels).any(|(p, l)| {
-                p.key != l.key
-                    || (p.key != ThreadGroupKey::ReleaseSet && p.set_id.is_some())
-                    || (p.key == ThreadGroupKey::ReleaseSet
-                        && p.value.is_some()
-                        && p.set_id.is_none())
-            })
-        {
-            return Err(ContractError::InvalidQuery(
-                "invalid thread levels or path".into(),
-            ));
-        }
+        req.validate()?;
         let reader = self.checkout_reader()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
         let offset = offset(self, req, &meta)?;
-        let limit = i64::from(req.page_size.unwrap_or(50).clamp(1, 200));
-        let inputs = crate::query::QueryInputs {
-            search_phrase: req.search_phrase.as_deref(),
-            inline_predicate_rules: Some(inline_predicate_rules.to_vec()),
-            ..Default::default()
-        };
-        let mut pop = Population::new(
-            &req.scope,
-            req.content_type,
-            req.member_selector.as_ref(),
-            req.hide_known_incomplete,
-            &inputs,
-            req.evaluated_at_utc_secs,
-            req.timezone_offset_secs,
-        )?;
-        let mut source = String::from("matching");
-        for (i, p) in req.path.iter().enumerate() {
-            source = pop.narrow(&source, i, p.key.into(), p.value.clone(), p.set_id);
-        }
-        let (kind, total_distinct, branches, files) =
+        let limit = req.limit();
+        let spec = req.spec(inline_predicate_rules);
+        let (kind, total_distinct, nodes, files) =
             if let Some(level) = req.levels.get(req.path.len()) {
-                let sort = match level.sort_by {
-                    ThreadSortBy::Count => "files",
-                    ThreadSortBy::Label => "value",
-                    ThreadSortBy::LatestDate => "latest",
-                    ThreadSortBy::TotalBytes => "bytes",
-                };
-                let dir = match level.direction {
-                    SortDirection::Asc => "ASC",
-                    SortDirection::Desc => "DESC",
-                };
-                let (count, rows) = pop.buckets(
-                    &tx,
-                    &source,
-                    level.key.into(),
-                    &format!("{sort} {dir} NULLS LAST"),
-                    limit,
-                    offset,
-                )?;
-                let branches = rows
-                    .into_iter()
-                    .map(|b| ThreadBranchNode {
-                        key: level.key,
-                        value: b.value,
-                        set_id: b.set_id,
-                        label: b.label,
-                        file_count: b.files,
-                        total_known_bytes: b.bytes,
-                        unknown_size_count: b.unknown_sizes,
-                        latest_post_date_utc: b.latest,
-                        predicate: b.predicate,
-                    })
-                    .collect();
-                ("branches", count, branches, vec![])
+                let buckets = branches(&tx, &spec, level)?;
+                let nodes = branch_nodes(level.key, &buckets, limit, offset);
+                ("branches", buckets.len() as u64, nodes, vec![])
             } else {
-                (
-                    "files",
-                    pop.count(&tx, &source)?,
-                    vec![],
-                    leaves(&tx, &mut pop, &source, req, limit, offset)?,
-                )
+                let (mut pop, source) = spec.build(Drive::Files)?;
+                let total = pop.count(&tx, &source)?;
+                let files = leaves(&tx, &mut pop, &source, req, Some((limit, offset)))?;
+                ("files", total, vec![], files)
             };
         let end = offset.saturating_add(limit);
         let next_cursor = ((end as u64) < total_distinct)
@@ -397,8 +455,139 @@ impl SqliteCatalog {
             total_distinct,
             next_cursor,
             kind: kind.into(),
-            branches,
+            branches: nodes,
             files,
+            pending: false,
+            total_is_exact: true,
+        })
+    }
+
+    /// One level for interactive use. Files come from an ordered walk, so they
+    /// page on while a crawl publishes. Branches come from the aggregate cache:
+    /// later pages read the same list as the first one, and `pending` is set
+    /// when the list is not ready within `wait`.
+    pub fn browse_thread_nodes(
+        &self,
+        req: &ThreadNodesRequest,
+        wait: AggregateWait,
+    ) -> Result<ThreadNodesResponse, ContractError> {
+        req.validate()?;
+        if matches!(req.scope, QueryScope::Set(_))
+            || (req.path.len() == req.levels.len() && leaf_order(req).starts_with("m.ordinal"))
+        {
+            // Bounded by one release set.
+            let rules = self.with_reader(crate::policies::inline_rules)?;
+            return self.query_thread_nodes(req, &rules);
+        }
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let meta = publication(&tx).map_err(persistence)?;
+        let spec = req.spec(&crate::policies::inline_rules(&tx)?);
+        let size = ScopeSize::read(&tx, &spec.scope, spec.content_type)?
+            .ok_or_else(|| persistence("newsgroup scope has no size"))?;
+        let limit = req.limit();
+        let Some(level) = req.levels.get(req.path.len()) else {
+            let cursor = req
+                .cursor
+                .as_deref()
+                .map(|c| Cursor::parse(c, req.leaf_sort_keys.len()))
+                .transpose()?;
+            if let Some(c) = &cursor {
+                c.check(&meta)?;
+            }
+            let (after, shown) = cursor.map_or((None, 0), |c| (c.after, c.rows));
+            let skip = if after.is_some() { 0 } else { shown };
+            let page = spec.page(&tx, &size, &req.leaf_sort_keys, after, skip, limit as usize)?;
+            let (mut pop, source) = spec.build(Drive::Ids)?;
+            pop.args[0] = serde_json::to_string(&page.ids)
+                .map_err(persistence)?
+                .into();
+            let mut files = leaves(&tx, &mut pop, &source, req, None)?;
+            let rank: std::collections::HashMap<_, _> = page
+                .ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i))
+                .collect();
+            files.sort_by_key(|f| rank.get(&f.file_id.get()).copied());
+            let rows = shown + files.len() as u64;
+            let summary = self.summary(&tx, spec, &size, &meta, &[], wait)?;
+            return Ok(ThreadNodesResponse {
+                next_cursor: page.next.map(|p| Cursor::format(&meta, &p, rows)),
+                meta,
+                total_distinct: summary.total,
+                kind: "files".into(),
+                branches: vec![],
+                files,
+                pending: summary.pending,
+                total_is_exact: summary.total_is_exact,
+            });
+        };
+        tx.commit().map_err(persistence)?;
+        drop(reader);
+        let detail = format!("{:?}{:?}{:?}", level.key, level.sort_by, level.direction);
+        let key = spec.key("branches", &detail, meta.policy_generation);
+        let cursor = req
+            .cursor
+            .as_deref()
+            .map(|c| Cursor::parse(c, 0))
+            .transpose()?;
+        let found = match &cursor {
+            Some(c) if c.revision != meta.catalog_revision => {
+                // Only a crawl may have happened since, and its list must still be held.
+                if c.policy != meta.policy_generation
+                    || !self.thread_revisions_allow(c.revision, meta.catalog_revision)
+                {
+                    return Err(ContractError::StaleRevision);
+                }
+                Some(
+                    self.aggregates
+                        .snapshot::<Vec<Bucket>>(&key, c.revision)
+                        .ok_or(ContractError::StaleRevision)?,
+                )
+            }
+            _ => {
+                if let Some(c) = &cursor {
+                    c.check(&meta)?;
+                }
+                let wait = if size.files <= super::browse::SMALL {
+                    wait.small
+                } else {
+                    wait.large
+                };
+                let level = level.clone();
+                self.aggregates.get(key, meta.clone(), wait, move |db| {
+                    branches(db, &spec, &level)
+                })?
+            }
+        };
+        let offset = cursor.map_or(0, |c| c.rows.min(i64::MAX as u64) as i64);
+        let Some(found) = found else {
+            return Ok(ThreadNodesResponse {
+                meta,
+                total_distinct: 0,
+                next_cursor: None,
+                kind: "branches".into(),
+                branches: vec![],
+                files: vec![],
+                pending: true,
+                total_is_exact: false,
+            });
+        };
+        let total = found.value.len() as u64;
+        let end = offset.saturating_add(limit);
+        Ok(ThreadNodesResponse {
+            total_distinct: total,
+            next_cursor: ((end as u64) < total).then(|| {
+                let (r, p) = (found.meta.catalog_revision, found.meta.policy_generation);
+                format!("{r}:{p}:{end}")
+            }),
+            kind: "branches".into(),
+            branches: branch_nodes(level.key, &found.value, limit, offset),
+            files: vec![],
+            pending: false,
+            total_is_exact: found.meta.catalog_revision == meta.catalog_revision,
+            meta: found.meta,
         })
     }
 }

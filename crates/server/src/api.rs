@@ -16,9 +16,10 @@ use bindiggity_contracts::{
     ProviderEndpointId, QueryAst, QueryPublicationMeta, SetId,
 };
 use bindiggity_engine::catalog::{
-    CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest, DirectorySearchQuery,
-    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
-    facets::FacetQueryRequest, threaded::ThreadNodesRequest,
+    AggregateWait, CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest,
+    DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
+    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, facets::FacetQueryRequest,
+    threaded::ThreadNodesRequest,
 };
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use bindiggity_engine::jobs::{JobKind, JobStore};
@@ -27,8 +28,9 @@ use bindiggity_engine::nntp::Pool;
 use bindiggity_engine::policies::{PolicySyncCursor, PolicySyncDelta};
 use bindiggity_engine::query::QueryInputs;
 use bindiggity_engine::storage::{
-    FilesystemIntentManager, PrivateRootManager, ProviderPoolBuildResult, build_provider_pools,
-    remove_endpoint_credentials, set_endpoint_credentials,
+    DraftCredentials, DraftEndpoint, FilesystemIntentManager, PrivateRootManager,
+    ProviderPoolBuildResult, build_draft_pool, build_provider_pools, remove_endpoint_credentials,
+    set_endpoint_credentials,
 };
 use bindiggity_engine::{archives, nzb, policies::PolicyEngine, storage::lifecycle};
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,11 @@ pub struct AppState {
     pub jobs_runner: Arc<JobRunner>,
     policy_sync: std::sync::Mutex<PolicySyncState>,
     providers: RwLock<ProviderRuntimeState>,
+    /// Held while the stored pause schedule is read, changed and written back.
+    pub(crate) schedule_changes: std::sync::Mutex<()>,
+    pub(crate) playback: crate::playback_api::PlaybackSessions,
+    /// What stopped automatic scans at the scheduler's last pass.
+    pub(crate) scan_hold: std::sync::Mutex<Option<crate::scheduler::ScanHold>>,
 }
 
 impl AppState {
@@ -92,6 +99,9 @@ impl AppState {
             media_coordinator,
             policy_sync: Default::default(),
             providers: Default::default(),
+            schedule_changes: Default::default(),
+            playback: Default::default(),
+            scan_hold: Default::default(),
         }))
     }
 
@@ -103,6 +113,9 @@ impl AppState {
         let _claims = self.jobs_runner.lock_claims();
         self.media_coordinator
             .attach_storage_and_pools(root.clone(), pools);
+        // Allowances and the bandwidth cap must hold before the first transfer.
+        self.accounts().load()?;
+        crate::automation::apply_bandwidth(self)?;
         // Finish or abandon download publications interrupted by a crash, and
         // reclaim their `.inflight` residue. One unrecoverable intent must not
         // keep the application from starting, so a failure is reported and skipped.
@@ -125,6 +138,13 @@ impl AppState {
             .purge_files(&recovered.deleted_file_ids);
         self.jobs_runner.notify();
         Ok(())
+    }
+
+    pub(crate) fn accounts(&self) -> bindiggity_engine::accounts::ProviderAccounts<'_> {
+        bindiggity_engine::accounts::ProviderAccounts {
+            catalog: &self.catalog,
+            governor: self.media_coordinator.governor(),
+        }
     }
 
     pub fn attach_thumbnail_decoder(&self, decoder: Arc<dyn ThumbnailDecoder>) {
@@ -175,6 +195,8 @@ impl AppState {
                     .endpoints_with_credentials
                     .clone_from(&built.endpoints_with_credentials);
                 self.media_coordinator.replace_pools(built.pools.clone());
+                // A new account or role changes which work each provider may do.
+                self.accounts().load()?;
             }
             Err(_) => {
                 // An invalid trust configuration must not leave stale pools available to jobs.
@@ -234,7 +256,48 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/jobs/{id}/resume", post(job_resume_handler))
         .route("/api/v1/jobs/{id}/cancel", post(job_cancel_handler))
         .merge(phase_five_router(state.clone()))
+        .merge(
+            crate::accounts_api::routes()
+                .merge(crate::library_api::routes())
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    authenticate_request,
+                )),
+        )
+        .layer(axum::middleware::from_fn(off_runtime))
         .with_state(state)
+}
+
+/// Requests handled at once. Below Tokio's limit of 512 blocking threads, because
+/// a handler can itself wait for blocking work.
+static HANDLERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+
+/// Handlers read and write the catalog directly, and a write waits for the crawl
+/// commit in progress. Run them on the blocking pool, so that none of that stalls
+/// the network connections, streams and timers on the async runtime.
+async fn off_runtime(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let _permit = HANDLERS.acquire().await.expect("never closed");
+    let runtime = tokio::runtime::Handle::current();
+    // Dropped with this future when the client disconnects.
+    let (_connected, disconnected) = tokio::sync::oneshot::channel::<()>();
+    let handled = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async move {
+            tokio::select! {
+                response = next.run(request) => Some(response),
+                _ = disconnected => None,
+            }
+        })
+    })
+    .await;
+    match handled {
+        Ok(Some(response)) => response,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        _ => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "the server is shutting down",
+        ),
+    }
 }
 
 fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -247,6 +310,8 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/providers/{id}",
             axum::routing::put(update_provider).delete(delete_provider),
         )
+        .route("/api/v1/query/summary", post(query_summary))
+        .route("/api/v1/query/matches", post(query_matches))
         .route("/api/v1/query/facets", post(query_facets))
         .route("/api/v1/query/thread-nodes", post(thread_nodes))
         .route("/api/v1/categories/policy", post(category_policy))
@@ -327,6 +392,9 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/automation/switches/{key}", post(update_switch))
         .route("/api/v1/providers/stats", get(provider_stats))
         .route("/api/v1/decision-evidence", get(decision_evidence))
+        .route("/api/v1/prefetch", post(prefetch))
+        .merge(crate::schedule_api::router())
+        .merge(crate::playback_api::router())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             authenticate_request,
@@ -501,6 +569,7 @@ async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         Err(err) => return auth_error_response(err),
     };
     state.auth.logout(&session.token);
+    state.media_coordinator.clear_prefetch();
     let mut resp = (StatusCode::OK, Json(json!({ "status": "logged_out" }))).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
@@ -532,6 +601,10 @@ async fn block_file_handler(
             "invalid file id",
         );
     };
+    let cleanup = match crate::automation::BlockCleanup::prepare(&state) {
+        Ok(cleanup) => cleanup,
+        Err(err) => return contract_err_response(err),
+    };
     let mut guard = match lock_policy_sync(&state) {
         Ok(guard) => guard,
         Err(err) => {
@@ -556,6 +629,8 @@ async fn block_file_handler(
             err.to_string(),
         );
     }
+    drop(guard);
+    cleanup.finish(&state);
     let event_id = state.events.publish(
         "file_blocked",
         json!({
@@ -637,6 +712,101 @@ enum QueryPayload {
     Plain(QueryAst),
 }
 
+impl QueryPayload {
+    fn into_parts(self) -> (QueryAst, Option<String>, Option<MemberExpr>, Option<String>) {
+        match self {
+            Self::WithInputs {
+                ast,
+                search_phrase,
+                branch,
+                cursor,
+            } => (ast, search_phrase, branch, cursor),
+            Self::Plain(ast) => (ast, None, None, None),
+        }
+    }
+}
+
+fn summary_fields(summary: PopulationSummary) -> Value {
+    let hierarchy: Vec<Value> = summary
+        .hierarchy
+        .into_iter()
+        .map(|(key, buckets)| json!({ "key": key, "buckets": buckets }))
+        .collect();
+    json!({
+        "total_distinct": summary.total,
+        "total_is_exact": summary.total_is_exact,
+        "pending": summary.pending,
+        "hierarchy": hierarchy,
+    })
+}
+
+fn browse_page(state: &AppState, req: FileBrowseRequest<'_>) -> Response {
+    match state.catalog.browse_files(req, AggregateWait::default()) {
+        Ok(page) => {
+            let mut body = summary_fields(page.summary);
+            body["meta"] = json!(page.meta);
+            body["next_cursor"] = json!(page.next_cursor);
+            body["items"] = page.items.iter().map(serialize_file_row).collect();
+            json_ok(body)
+        }
+        Err(err) => contract_err_response(err),
+    }
+}
+
+/// How long a request for pending counts waits for them.
+const SUMMARY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The counts of a file query whose page was returned before they were ready.
+async fn query_summary(
+    State(s): State<Arc<AppState>>,
+    Json(payload): Json<QueryPayload>,
+) -> ApiResult {
+    let (ast, search_phrase, branch, _) = payload.into_parts();
+    if !SqliteCatalog::browses_by_position(&ast) {
+        return Err(invalid("this query always returns its counts with the page").into());
+    }
+    let (meta, summary) = s.catalog.browse_summary(
+        FileBrowseRequest {
+            ast: &ast,
+            search_phrase: search_phrase.as_deref(),
+            branch: branch.as_ref(),
+            cursor: None,
+        },
+        AggregateWait {
+            small: SUMMARY_WAIT,
+            large: SUMMARY_WAIT,
+        },
+    )?;
+    let mut body = summary_fields(summary);
+    body["meta"] = json!(meta);
+    Ok(json_ok(body))
+}
+
+#[derive(Deserialize)]
+struct MatchRequest {
+    query: QueryPayload,
+    file_ids: Vec<FileId>,
+}
+
+/// Which of the named files a query matches.
+async fn query_matches(
+    State(s): State<Arc<AppState>>,
+    Json(MatchRequest { query, file_ids }): Json<MatchRequest>,
+) -> ApiResult {
+    let (ast, search_phrase, branch, _) = query.into_parts();
+    if !SqliteCatalog::browses_by_position(&ast) {
+        return Err(invalid("only a file query can be matched against files").into());
+    }
+    let request = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: search_phrase.as_deref(),
+        branch: branch.as_ref(),
+        cursor: None,
+    };
+    let (meta, file_ids) = s.catalog.matching_files(request, &file_ids)?;
+    Ok(json_ok(json!({ "meta": meta, "file_ids": file_ids })))
+}
+
 async fn query_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -645,15 +815,18 @@ async fn query_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
-    let (ast, search_phrase, branch, cursor) = match payload {
-        QueryPayload::WithInputs {
-            ast,
-            search_phrase,
-            branch,
-            cursor,
-        } => (ast, search_phrase, branch, cursor),
-        QueryPayload::Plain(ast) => (ast, None, None, None),
-    };
+    let (ast, search_phrase, branch, cursor) = payload.into_parts();
+    if SqliteCatalog::browses_by_position(&ast) {
+        return browse_page(
+            &state,
+            FileBrowseRequest {
+                ast: &ast,
+                search_phrase: search_phrase.as_deref(),
+                branch: branch.as_ref(),
+                cursor: cursor.as_deref(),
+            },
+        );
+    }
     let (offset, expected_snapshot) = match parse_cursor(cursor.as_deref()) {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
@@ -898,7 +1071,7 @@ fn blocked_file_response() -> Response {
     )
 }
 
-fn media_error(err: ContractError, thumbnail: bool) -> Response {
+pub(crate) fn media_error(err: ContractError, thumbnail: bool) -> Response {
     let (status, code) = match &err {
         ContractError::Unauthorized(_) => (StatusCode::FORBIDDEN, "forbidden"),
         ContractError::InvalidQuery(m) if thumbnail && !m.contains("no segments") => {
@@ -1087,7 +1260,7 @@ async fn downloads_enqueue_handler(
             payloads.push(req);
         }
         if !offline {
-            return enqueue_downloads(&state, payloads);
+            return enqueue_downloads(&state, payloads, 0);
         }
         if payloads.iter().any(|p| p.repair) {
             return contract_err_response(invalid("repair is not available in offline mode"));
@@ -1100,17 +1273,22 @@ async fn downloads_enqueue_handler(
     }
 }
 
-fn enqueue_downloads(state: &AppState, payloads: Vec<DownloadRequest>) -> Response {
+pub(crate) fn enqueue_downloads(
+    state: &AppState,
+    payloads: Vec<DownloadRequest>,
+    priority: i64,
+) -> Response {
     let store = JobStore(&state.catalog);
     let mut jobs = Vec::new();
     for payload in payloads {
         let key = format!("dl:{}", payload.file_id);
         let job = match store
-            .enqueue(
+            .enqueue_with_priority(
                 JobKind::FileDownload,
                 &json!(payload).to_string(),
                 Some(&key),
                 3,
+                priority,
             )
             .and_then(|id| store.get(id))
         {
@@ -1134,7 +1312,7 @@ fn enqueue_downloads(state: &AppState, payloads: Vec<DownloadRequest>) -> Respon
     json_with_status(StatusCode::CREATED, json!({"jobs":jobs}))
 }
 
-fn json_ok(value: Value) -> Response {
+pub(crate) fn json_ok(value: Value) -> Response {
     (
         StatusCode::OK,
         [
@@ -1208,6 +1386,91 @@ fn existing_provider(
         .ok_or(ApiError::Missing("provider endpoint not found"))
 }
 
+/// The user name and password in a provider form. Both or neither must be given.
+fn entered_credentials<'a>(
+    username: Option<&'a str>,
+    password: Option<&'a str>,
+    clear: bool,
+) -> Result<Option<(&'a str, &'a str)>, ApiError> {
+    match (username, password) {
+        (None, None) => Ok(None),
+        _ if clear => Ok(None),
+        (Some(user), Some(pass))
+            if !user.is_empty()
+                && !pass.is_empty()
+                && !user.contains(['\r', '\n', '\0'])
+                && !pass.contains(['\r', '\n', '\0']) =>
+        {
+            Ok(Some((user, pass)))
+        }
+        _ => Err(
+            invalid("both username and password are required to update provider credentials")
+                .into(),
+        ),
+    }
+}
+
+/// The connection part of the provider form, before it is saved.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProviderDraft {
+    /// The provider being edited. Absent while adding one.
+    endpoint_id: Option<ProviderEndpointId>,
+    host: String,
+    port: u16,
+    tls_mode: String,
+    username: Option<String>,
+    password: Option<String>,
+    #[serde(default)]
+    clear_credentials: bool,
+}
+
+/// The connection to test for unsaved settings, and which credentials it signs in with.
+pub(crate) fn draft_pool(
+    state: &AppState,
+    draft: &ProviderDraft,
+) -> Result<(Arc<Pool>, DraftCredentials), ApiError> {
+    let entered = entered_credentials(
+        draft.username.as_deref(),
+        draft.password.as_deref(),
+        draft.clear_credentials,
+    )?;
+    if rustls_pki_types::ServerName::try_from(draft.host.trim()).is_err() {
+        return Err(invalid("invalid TLS server name").into());
+    }
+    let root = root(state)?;
+    let runtime = state.providers.read().map_err(|_| provider_lock_error())?;
+    let saved = draft
+        .endpoint_id
+        .map(|id| existing_provider(state, id))
+        .transpose()?;
+    let (pool, source) = build_draft_pool(
+        &root,
+        runtime.ca_cert_file.as_deref(),
+        runtime.credentials_file.as_deref(),
+        &DraftEndpoint {
+            saved: saved.as_ref(),
+            host: &draft.host,
+            port: draft.port,
+            tls_mode: &draft.tls_mode,
+            entered,
+            use_stored: !draft.clear_credentials,
+        },
+    )?;
+    if let Some(saved) = &saved {
+        // Unchanged settings use the provider's own connections, which may all be busy. The
+        // provider would refuse one more.
+        if source == DraftCredentials::Stored
+            && let Some(own) = state.media_coordinator.pool_for_endpoint(saved.endpoint_id)
+        {
+            return Ok((own, source));
+        }
+        // Everything else on a known account still counts toward its allowance.
+        pool.attach_governor(state.media_coordinator.governor().clone());
+    }
+    Ok((Arc::new(pool), source))
+}
+
 fn save_provider(
     state: &AppState,
     id: Option<ProviderEndpointId>,
@@ -1225,24 +1488,11 @@ fn save_provider(
         }
     };
     let clear = payload.clear_credentials.unwrap_or(false);
-    let credentials = match (payload.username.as_deref(), payload.password.as_deref()) {
-        (None, None) => None,
-        _ if clear => None,
-        (Some(user), Some(pass))
-            if !user.is_empty()
-                && !pass.is_empty()
-                && !user.contains(['\r', '\n', '\0'])
-                && !pass.contains(['\r', '\n', '\0']) =>
-        {
-            Some((user, pass))
-        }
-        _ => {
-            return Err(invalid(
-                "both username and password are required to update provider credentials",
-            )
-            .into());
-        }
-    };
+    let credentials = entered_credentials(
+        payload.username.as_deref(),
+        payload.password.as_deref(),
+        clear,
+    )?;
     let input = ProviderEndpointInput {
         name: payload.name,
         host: payload.host,
@@ -1470,11 +1720,11 @@ async fn update_group(
 }
 async fn plan_group(State(s): State<Arc<AppState>>, Path(id): Path<GroupId>) -> ApiResult {
     tokio::task::spawn_blocking(move || -> ApiResult {
-        let (name, epochs, files) = s.catalog.group_removal_scope(id)?;
+        let (name, epochs) = s.catalog.group_epochs(id)?;
         let mut plan = json!(s.catalog.plan_group_removal(id)?);
         plan["active_jobs"] = json!(
             s.jobs_runner
-                .count_active_jobs_for_group(id, &name, &epochs, &files)?
+                .count_active_jobs_for_group(id, &name, &epochs)?
         );
         Ok(json_ok(plan))
     })
@@ -1497,22 +1747,29 @@ async fn remove_group(
         return Err(invalid("confirmation required").into());
     }
     tokio::task::spawn_blocking(move || -> ApiResult {
+        let evict = |ids: &[FileId]| {
+            for id in ids {
+                s.media.evict(*id);
+            }
+            s.media_coordinator.purge_files(ids);
+        };
+        let (files, articles, sets) = s.jobs_runner.remove_group_in_steps(id, evict)?;
         let _claims = s.jobs_runner.lock_claims();
         let storage = if req.delete_local_copies {
             Some(root(&s)?)
         } else {
             None
         };
-        let outcome = s.jobs_runner.remove_group(
+        let mut outcome = s.jobs_runner.remove_group(
             id,
             req.override_protections,
             req.override_protections || req.delete_local_copies,
             storage.as_deref(),
         )?;
-        for id in &outcome.deleted_file_ids {
-            s.media.evict(*id);
-        }
-        s.media_coordinator.purge_files(&outcome.deleted_file_ids);
+        evict(&outcome.deleted_file_ids);
+        outcome.deleted_files += files;
+        outcome.deleted_articles += articles;
+        outcome.deleted_sets += sets;
         sync_policy(&s)?;
         s.events.publish("catalog_updated", json!(&outcome.meta));
         s.events.publish("groups_updated", json!({"group_id":id}));
@@ -1549,6 +1806,7 @@ async fn single_file(State(s): State<Arc<AppState>>, Path(id): Path<FileId>) -> 
     let mut row = serialize_file_row(&file);
     row["is_personally_hidden"] = json!(file.is_personally_hidden);
     row["is_personally_blocked"] = json!(file.is_personally_blocked);
+    row["original_subject"] = json!(s.catalog.original_subject(id)?);
     Ok(json_ok(row))
 }
 async fn retry_job(State(s): State<Arc<AppState>>, Path(id): Path<JobId>) -> ApiResult {
@@ -1614,7 +1872,7 @@ async fn job_transition(
     };
     let store = JobStore(&state.catalog);
     let updated = match action {
-        "pause" => store.pause(job_id),
+        "pause" => state.jobs_runner.pause_job(job_id),
         "resume" => store.resume(job_id),
         "cancel" => state.jobs_runner.cancel_job(job_id),
         _ => Ok(false),
@@ -1646,7 +1904,7 @@ async fn job_transition(
     json_ok(json!({ "changed": changed, "job": job }))
 }
 
-fn json_with_status(status: StatusCode, value: Value) -> Response {
+pub(crate) fn json_with_status(status: StatusCode, value: Value) -> Response {
     (
         status,
         [
@@ -1691,6 +1949,9 @@ async fn crawl_estimate_handler(
 ) -> Response {
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
+    }
+    if let Err(err) = crate::automation::require_network(&state) {
+        return err.into_response();
     }
     let estimate = state.jobs_runner.estimate_crawl(payload);
     match tokio::time::timeout(std::time::Duration::from_secs(20), estimate).await {
@@ -2154,7 +2415,7 @@ async fn authenticate_request(
     next.run(request).await
 }
 
-enum ApiError {
+pub(crate) enum ApiError {
     Contract(ContractError),
     Unavailable(&'static str),
     Missing(&'static str),
@@ -2178,24 +2439,24 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult = Result<Response, ApiError>;
+pub(crate) type ApiResult = Result<Response, ApiError>;
 
-fn invalid(message: impl Into<String>) -> ContractError {
+pub(crate) fn invalid(message: impl Into<String>) -> ContractError {
     ContractError::InvalidQuery(message.into())
 }
 
-fn decimal_id(text: &str) -> Result<i64, ContractError> {
+pub(crate) fn decimal_id(text: &str) -> Result<i64, ContractError> {
     text.parse::<i64>()
         .ok()
         .filter(|id| *id > 0 && text.bytes().all(|c| c.is_ascii_digit()))
         .ok_or_else(|| invalid("expected a positive decimal ID"))
 }
 
-fn file_id(text: &str) -> Result<FileId, ContractError> {
+pub(crate) fn file_id(text: &str) -> Result<FileId, ContractError> {
     FileId::new(decimal_id(text)?).ok_or_else(|| invalid("invalid file ID"))
 }
 
-fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError> {
+pub(crate) fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError> {
     state
         .media_coordinator
         .storage_root()
@@ -2271,31 +2532,26 @@ async fn query_facets(
     State(s): State<Arc<AppState>>,
     Json(req): Json<FacetQueryRequest>,
 ) -> ApiResult {
-    let (snapshot, rules) = PolicyEngine(&s.catalog).query_predicate_rules()?;
-    let result = s.catalog.compute_facets(&req, &rules)?;
-    if snapshot != result.meta {
-        return Err(ContractError::StaleRevision.into());
-    }
-    Ok(json_ok(json!(result)))
+    Ok(json_ok(json!(s.catalog.browse_facets(&req, SUMMARY_WAIT)?)))
 }
 async fn thread_nodes(
     State(s): State<Arc<AppState>>,
     Json(req): Json<ThreadNodesRequest>,
 ) -> ApiResult {
-    let (snapshot, rules) = PolicyEngine(&s.catalog).query_predicate_rules()?;
-    let result = s.catalog.query_thread_nodes(&req, &rules)?;
-    if snapshot != result.meta {
-        return Err(ContractError::StaleRevision.into());
-    }
-    Ok(json_ok(json!(result)))
+    Ok(json_ok(json!(
+        s.catalog
+            .browse_thread_nodes(&req, AggregateWait::default())?
+    )))
 }
 
 async fn category_policy(
     State(s): State<Arc<AppState>>,
     Json(req): Json<bindiggity_engine::policies::CategoryPolicyRequest>,
 ) -> ApiResult {
+    let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
     let result = PolicyEngine(&s.catalog).apply_category_policy(&req)?;
     sync_policy(&s)?;
+    cleanup.finish(&s);
     s.events.publish("policy_updated", json!(&result.meta));
     Ok(json_ok(json!(result)))
 }
@@ -2370,6 +2626,7 @@ fn rule_response(s: &AppState, id: i64, meta: QueryPublicationMeta) -> ApiResult
 }
 
 async fn create_policy(State(s): State<Arc<AppState>>, Json(req): Json<RuleRequest>) -> ApiResult {
+    let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
     let engine = PolicyEngine(&s.catalog);
     let (id, mut meta) = engine.create_rule(
         &req.axis,
@@ -2380,7 +2637,9 @@ async fn create_policy(State(s): State<Arc<AppState>>, Json(req): Json<RuleReque
     if req.enabled == Some(false) {
         meta = engine.toggle_rule(id, false)?.1;
     }
-    rule_response(&s, id, meta)
+    let response = rule_response(&s, id, meta)?;
+    cleanup.finish(&s);
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -2395,8 +2654,11 @@ async fn toggle_policy(
     Json(req): Json<SwitchRequest>,
 ) -> ApiResult {
     let id = decimal_id(&id)?;
+    let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
     let (_, meta) = PolicyEngine(&s.catalog).toggle_rule(id, req.enabled)?;
-    rule_response(&s, id, meta)
+    let response = rule_response(&s, id, meta)?;
+    cleanup.finish(&s);
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -2527,7 +2789,7 @@ async fn import_nzb(
     .await
 }
 
-fn require_retrieval(s: &AppState, id: FileId) -> Result<(), ContractError> {
+pub(crate) fn require_retrieval(s: &AppState, id: FileId) -> Result<(), ContractError> {
     if !PolicyEngine(&s.catalog)
         .evaluate_file_permissions(id)?
         .retrievable
@@ -2843,18 +3105,22 @@ async fn execute_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequ
 }
 
 async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
-    let root = root(&s)?;
-    let catalog = &s.catalog;
-    let disk_bytes = || -> Result<u64, ContractError> {
-        let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
-        Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
-    };
-    let before = disk_bytes()?;
-    catalog.run_maintenance()?;
-    catalog.quick_check()?;
-    Ok(json_ok(
-        json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
-    ))
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        let root = root(&s)?;
+        let catalog = &s.catalog;
+        let disk_bytes = || -> Result<u64, ContractError> {
+            let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
+            Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
+        };
+        let before = disk_bytes()?;
+        catalog.run_maintenance()?;
+        catalog.quick_check()?;
+        Ok(json_ok(
+            json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
+        ))
+    })
+    .await
+    .map_err(|err| ContractError::Persistence(format!("maintenance task failed: {err}")))?
 }
 
 async fn backups(State(s): State<Arc<AppState>>) -> ApiResult {
@@ -2949,7 +3215,21 @@ async fn update_profile(
         l.map(|l| l.batch_size),
         l.map(|l| l.max_concurrent_downloads),
     )?;
+    for pool in s.media_coordinator.pools() {
+        pool.set_connection_limit(limits.max_connections_per_provider as usize);
+    }
+    s.jobs_runner.notify();
     profile_dto(name, limits)
+}
+
+/// The open file and its neighbours in the viewer's order (`MRC-003`).
+async fn prefetch(
+    State(s): State<Arc<AppState>>,
+    Json(scope): Json<bindiggity_engine::media::PrefetchScope>,
+) -> ApiResult {
+    Ok(json_ok(
+        json!({"accepted":s.media_coordinator.set_prefetch_scope(scope)?}),
+    ))
 }
 
 async fn switches(State(s): State<Arc<AppState>>) -> ApiResult {
@@ -2964,6 +3244,7 @@ async fn update_switch(
     Json(req): Json<SwitchRequest>,
 ) -> ApiResult {
     let coordinator = Coordinator(&s.catalog);
+    let _changing = s.schedule_changes.lock().expect("schedule lock");
     let _claims = s.jobs_runner.lock_claims();
     let previous = coordinator.is_switch_enabled(&key)?;
     let switches = coordinator.set_switch(&key, req.enabled, req.reason.as_deref())?;
@@ -2971,6 +3252,14 @@ async fn update_switch(
         .into_iter()
         .find(|r| r.switch_key == key)
         .ok_or(ApiError::Missing("unknown switch"))?;
+    if key == "pause_all" {
+        // Set by hand, so an earlier timed pause no longer decides when it ends.
+        let store = bindiggity_engine::jobs::schedule::ScheduleStore(&s.catalog);
+        let mut schedule = store.load()?;
+        if schedule.pause_all_until_utc.take().is_some() {
+            store.save(&schedule)?;
+        }
+    }
     if key == "offline_mode" && switch.enabled {
         s.jobs_runner.requeue_network_jobs()?;
     }
@@ -2995,7 +3284,10 @@ async fn decision_evidence(
     ))
 }
 
-async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadRequest>) -> ApiResult {
+pub(crate) async fn publish_offline_downloads(
+    state: &AppState,
+    requests: Vec<DownloadRequest>,
+) -> ApiResult {
     use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager};
     let root = root(state)?;
     for request in requests {
@@ -3033,6 +3325,8 @@ async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadReque
             &destination,
             bytes.as_slice(),
         )?;
+        let hash = blake3::hash(&bytes).to_hex();
+        crate::automation::after_download(state, id, &hash, bytes.len() as u64);
     }
     Ok(json_ok(json!({"jobs":[]})))
 }
@@ -3058,4 +3352,45 @@ fn read_archive_header(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// On one runtime thread, a handler that ran there would stop every timer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocked_handler_leaves_the_runtime_running() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let app = Router::<()>::new()
+            .route(
+                "/",
+                get(move || async move {
+                    wait.lock().unwrap().recv().unwrap();
+                    "done"
+                }),
+            )
+            .layer(axum::middleware::from_fn(off_runtime));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let handled = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        });
+        for _ in 0..5 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!handled.is_finished());
+        release.send(()).unwrap();
+        assert!(handled.await.unwrap().ends_with("done"));
+    }
 }

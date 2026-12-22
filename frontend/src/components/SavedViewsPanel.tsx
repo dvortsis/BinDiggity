@@ -1,13 +1,19 @@
 import { useState } from "react";
 import type { ApiClient } from "../api";
-import type { BookmarkDto, ContentType, Presentation, QueryAst, ThreadLevelSpec } from "../contracts";
+import type { BookmarkDto, ContentType, DecimalId, Presentation, QueryAst, ThreadLevelSpec } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { decimalId, readSavedQuery } from "./queryValidation";
 import type { BrowseQuery } from "./BrowseQueryControls";
+import { WatchesPanel } from "./WatchesPanel";
+import { humanizeKey } from "./ThemesSettings";
 
-export function SavedViewsPanel({ client, query, presentation, threadLevels, onLoad, onJump }: {
+export function SavedViewsPanel({ client, query, presentation, threadLevels, onLoad, onJump, watchRevision = 0, onWatchesChanged = () => {}, onOpenFile, onStatus = () => {} }: {
+  watchRevision?: number;
+  onWatchesChanged?: () => void;
+  onOpenFile?: (id: DecimalId) => void;
+  onStatus?: (message: string) => void;
   client: ApiClient; query: BrowseQuery; presentation: Presentation;
   threadLevels?: ThreadLevelSpec[];
   onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
@@ -70,7 +76,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
     {(query.phrase || query.branch) && <p className="section-wide">Saved searches and virtual scopes omit the active
       {" "}{[query.phrase && "search phrase", query.branch && "hierarchy branch"].filter(Boolean).join(" and ")}.</p>}
     <section className="panel"><h2>Saved Searches</h2>
-      <form className="row-inline" onSubmit={e => {
+      <form className="field-row" onSubmit={e => {
         e.preventDefault();
         if (!searchDisabled && !existingSearch) void saveSearch();
       }}>
@@ -80,13 +86,13 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
           : <button type="submit" disabled={searchDisabled}>Save Current Search</button>}
       </form>
       <ReadStatus {...searches} retry={searches.refresh} loading={!searches.data && !searches.error} />
-      {searches.data?.searches.length === 0 && <p>No saved searches.</p>}
+      {searches.data?.searches.length === 0 && <p className="empty-note">No saved searches.</p>}
       <ul className="member-list">{searches.data?.searches.map(s => <li key={s.search_id} className="inventory-row">
-        <strong className="grow">{s.name}</strong><span>{s.presentation}</span>
-        <button disabled={op.busy} aria-label={`Load saved search ${s.name}`} onClick={() => load(s.query_ast_json, s.presentation, s.thread_config_json)}>Load</button>
+        <div className="grow"><strong>{s.name}</strong><small> {humanizeKey(s.presentation)} view</small></div>
+        <div className="row-actions"><button disabled={op.busy} aria-label={`Load saved search ${s.name}`} onClick={() => load(s.query_ast_json, s.presentation, s.thread_config_json)}>Load</button>
         <ConfirmButton ariaLabel={`Delete saved search ${s.name}`} label="Delete" confirmLabel="Delete Saved Search" target={String(s.search_id)}
           disabled={op.busy} description={`Delete saved search "${s.name}" (#${s.search_id})?`}
-          onConfirm={() => op.run(async () => { await client.deleteSavedSearch(s.search_id); await searches.refresh(); })} />
+          onConfirm={() => op.run(async () => { await client.deleteSavedSearch(s.search_id); await searches.refresh(); })} /></div>
       </li>)}</ul></section>
     <section className="panel"><h2>Bookmarks</h2>
       <details><summary>Add bookmark</summary><form onSubmit={e => {
@@ -103,16 +109,16 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
           onConfirm={saveBookmark} /> : <button type="submit" disabled={bookmarkDisabled}>Save Bookmark</button>}
       </fieldset></form></details>
       <ReadStatus {...bookmarks} retry={bookmarks.refresh} loading={!bookmarks.data && !bookmarks.error} />
-      {bookmarks.data?.bookmarks.length === 0 && <p>No bookmarks.</p>}
+      {bookmarks.data?.bookmarks.length === 0 && <p className="empty-note">No bookmarks.</p>}
       <ul className="member-list">{bookmarks.data?.bookmarks.map(b => <li key={b.bookmark_id} className="inventory-row">
         <span className="badge">{b.target_kind}</span><div className="grow"><strong>{b.label}</strong>{b.note && <p>{b.note}</p>}</div>
-        <button disabled={op.busy} aria-label={`Jump to bookmark ${b.label}`} onClick={() => onJump(b)}>Jump</button>
+        <div className="row-actions"><button disabled={op.busy} aria-label={`Jump to bookmark ${b.label}`} onClick={() => onJump(b)}>Jump</button>
         <ConfirmButton ariaLabel={`Delete bookmark ${b.label}`} label="Delete" confirmLabel="Remove Bookmark" target={String(b.bookmark_id)}
           disabled={op.busy} description={`Remove "${b.label}" for ${b.target_kind} ${b.target_id}?${b.note ? ` This also removes the note "${b.note}".` : ""}`}
-          onConfirm={() => op.run(async () => { await client.deleteBookmark(b.bookmark_id); await bookmarks.refresh(); })} />
+          onConfirm={() => op.run(async () => { await client.deleteBookmark(b.bookmark_id); await bookmarks.refresh(); })} /></div>
       </li>)}</ul></section>
     <section className="panel"><h2>Virtual Scopes</h2>
-      <form className="row-inline" onSubmit={e => {
+      <form className="field-row" onSubmit={e => {
         e.preventDefault();
         if (!scopeDisabled && !existingScope) void saveScope();
       }}>
@@ -122,11 +128,10 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
           : <button type="submit" disabled={scopeDisabled}>Create Scope from Current Query</button>}
       </form>
       <ReadStatus {...scopes} retry={scopes.refresh} loading={!scopes.data && !scopes.error} />
-      {scopes.data?.scopes.length === 0 && <p>No virtual scopes.</p>}
+      {scopes.data?.scopes.length === 0 && <p className="empty-note">No virtual scopes.</p>}
       <ul className="member-list">{scopes.data?.scopes.map(s => <li key={s.scope_id} className="inventory-row">
-        <div className="grow"><strong>{s.name}</strong><small> Reviewed at revision {s.last_reviewed_revision}</small></div>
-        <span className="badge">{s.new_since_reviewed_count} new</span>
-        <button disabled={op.busy} aria-label={`Open virtual scope ${s.name}`} onClick={() => load(s.query_ast_json, presentation)}>Open</button>
+        <div className="grow"><strong>{s.name}</strong><small> {s.new_since_reviewed_count.toLocaleString()} new since you last reviewed it</small></div>
+        <div className="row-actions"><button disabled={op.busy} aria-label={`Open virtual scope ${s.name}`} onClick={() => load(s.query_ast_json, presentation)}>Open</button>
         <button aria-label={`Mark ${s.name} reviewed`} disabled={op.busy || s.new_since_reviewed_count === 0} onClick={() => op.run(async () => {
           await client.markVirtualScopeReviewed(s.scope_id); await scopes.refresh();
         })}>Mark Reviewed</button>
@@ -136,6 +141,8 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
             await client.deleteVirtualScope(s.scope_id);
             setStatus(`Deleted virtual scope ${s.name}.`);
             await scopes.refresh();
-          })} />}
-      </li>)}</ul></section></div>;
+          })} />}</div>
+      </li>)}</ul></section>
+    <WatchesPanel client={client} query={query} revision={watchRevision} onChanged={onWatchesChanged}
+      onOpenFile={id => onOpenFile?.(id)} onStatus={onStatus} /></div>;
 }

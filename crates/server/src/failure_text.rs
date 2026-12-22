@@ -7,6 +7,27 @@ use bindiggity_engine::retrieval::DownloadProgress;
 /// Repair writes its own readable sentence after one of these class tags.
 const REPAIR_TAGS: [&str; 2] = ["SourceAbsent: ", "IntegrityOrSecurity: "];
 
+/// The engine's wording for an article that holds only text.
+const NO_FILE: &str = "the post contains text and no file";
+const NO_FILE_TEXT: &str =
+    "This post has no file in it. It only contains text, such as a reply that mentions the file.";
+
+/// Stops that the user's own settings caused, by the engine's wording.
+const LIMITS: [(&str, &str); 3] = [
+    (
+        "provider usage allowance reached",
+        "The provider account has reached the data allowance you set. Finished work is kept. Raise or reset the allowance in Settings, or add another provider, then try again.",
+    ),
+    (
+        "provider accounts are reserved for requested downloads",
+        "Previews are off for the accounts that could supply this file. Download the file, or select \"Allow previews and prefetch on this account\" in Settings.",
+    ),
+    (
+        "offline mode enabled",
+        "Offline mode is on, so nothing was requested from your provider. Turn it off in Settings, then try again.",
+    ),
+];
+
 pub(crate) fn classify(err: &ContractError) -> FailureClass {
     match err {
         ContractError::InvalidQuery(m) | ContractError::Persistence(m)
@@ -50,6 +71,9 @@ fn sentence(text: &str) -> String {
 /// Explains why a download failed. `progress` is where it stopped.
 pub(crate) fn download(err: &ContractError, progress: &DownloadProgress) -> String {
     const ADVICE: &str = "Try PAR2 repair or a supplemental NZB in Job Details, or add another provider and select Retry.";
+    if matches!(err, ContractError::Persistence(m) if m.contains(NO_FILE)) {
+        return NO_FILE_TEXT.to_owned();
+    }
     let (missing, total) = (progress.parts_missing, progress.parts_total);
     match (classify(err), err) {
         (FailureClass::SourceAbsent | FailureClass::IntegrityOrSecurity, _) if missing > 0 => {
@@ -94,6 +118,16 @@ pub(crate) fn response(err: &ContractError) -> String {
 
 /// Explains a failure without knowing which work it stopped.
 pub(crate) fn common(err: &ContractError) -> String {
+    if let ContractError::Persistence(m) = err
+        && m.contains(NO_FILE)
+    {
+        return NO_FILE_TEXT.to_owned();
+    }
+    if let ContractError::Persistence(m) = err
+        && let Some((_, text)) = LIMITS.iter().find(|(detail, _)| m.contains(detail))
+    {
+        return (*text).to_owned();
+    }
     match (classify(err), err) {
         (FailureClass::SourceAbsent, _) => {
             "Your providers no longer have all the articles this needs. Another provider may still have them."
@@ -172,6 +206,38 @@ mod tests {
                 assert!(!text.contains(internal), "{detail}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn stops_from_the_users_own_limits_name_the_setting() {
+        use bindiggity_engine::nntp::Error;
+        let allowance = format!(
+            "NNTP retrieval error (UserOrConfigAction): {}",
+            Error::AllowanceExhausted
+        );
+        let text = download(&failed(&allowance), &DownloadProgress::default());
+        assert!(text.contains("data allowance you set"), "{text}");
+        assert!(!text.contains("sign-in"), "{text}");
+        let text = response(&failed("offline mode enabled; network retrieval disabled"));
+        assert!(text.starts_with("Offline mode is on"), "{text}");
+        let text = response(&failed(
+            "provider accounts are reserved for requested downloads",
+        ));
+        assert!(text.contains("Allow previews and prefetch"), "{text}");
+    }
+
+    #[test]
+    fn a_text_post_is_not_called_damaged() {
+        use bindiggity_engine::reconstruction::DecodeError;
+        let error =
+            |e: DecodeError| failed(&format!("segment decode failed (IntegrityOrSecurity): {e}"));
+        let none = DownloadProgress::default();
+        let text = error(DecodeError::NoFile);
+        assert!(response(&text).starts_with("This post has no file in it"));
+        assert!(download(&text, &none).starts_with("This post has no file in it"));
+        let damaged = error(DecodeError::Checksum);
+        assert!(response(&damaged).contains("is damaged"));
+        assert!(download(&damaged, &none).contains("is damaged"));
     }
 
     #[test]

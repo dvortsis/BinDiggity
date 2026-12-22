@@ -36,6 +36,25 @@ pub struct GroupRemovalDbOutcome {
     pub meta: QueryPublicationMeta,
 }
 
+/// Where the next step of a removal starts; the default is the start of the group.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GroupRemovalCursor {
+    epoch_id: i64,
+    article_number: i64,
+}
+
+#[derive(Debug)]
+pub struct GroupRemovalStep {
+    pub next: GroupRemovalCursor,
+    pub deleted_file_ids: Vec<FileId>,
+    pub deleted_articles: usize,
+    pub deleted_sets: usize,
+    pub cancelled_jobs: Vec<bindiggity_contracts::JobId>,
+}
+
+/// Groups with more files than this are removed in steps.
+const STEP_REMOVAL_FILES: i64 = 100_000;
+
 const GROUP_FILES: &str =
     "SELECT DISTINCT seg.file_id FROM numbering_epochs e JOIN article_locations l USING(epoch_id)
  JOIN file_segments seg USING(article_id) WHERE e.group_id=?1";
@@ -75,18 +94,9 @@ fn reset_removal_tables(db: &Connection) -> Result<(), ContractError> {
     )
     .map_err(persistence)
 }
-fn candidates(db: &Connection, id: GroupId) -> Result<GroupRemovalPlan, ContractError> {
-    reset_removal_tables(db)?;
-    let group_name = name(db, id)?;
-    db.execute_batch("CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0);
-        CREATE TEMP TABLE removal_locations(location_id INTEGER PRIMARY KEY, article_id INTEGER);
-        CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
-        CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);").map_err(persistence)?;
-    db.execute(&format!("INSERT INTO removal_files(file_id,shared) SELECT c.file_id,{OTHER_GROUP} FROM ({GROUP_FILES}) c"),[id.get()]).map_err(persistence)?;
-    db.execute("INSERT INTO removal_locations SELECT location_id,article_id FROM article_locations JOIN numbering_epochs USING(epoch_id) WHERE group_id=?",[id.get()]).map_err(persistence)?;
-    db.execute_batch("INSERT INTO removal_articles SELECT article_id FROM removal_locations
-        UNION SELECT seg.article_id FROM file_segments seg JOIN removal_files c USING(file_id) WHERE NOT c.shared;
-        UPDATE removal_files AS c SET bookmarked=EXISTS(SELECT 1 FROM bookmarks b WHERE (b.target_kind='file' AND b.target_id=c.file_id)
+/// Mark the staged files that stay unless the user overrides, and stage the sets of the rest.
+fn mark_protected(db: &Connection) -> Result<(), ContractError> {
+    db.execute_batch("UPDATE removal_files AS c SET bookmarked=EXISTS(SELECT 1 FROM bookmarks b WHERE (b.target_kind='file' AND b.target_id=c.file_id)
             OR (b.target_kind='set' AND b.target_id IN (SELECT set_id FROM set_members WHERE file_id=c.file_id))) WHERE NOT shared;
         UPDATE removal_files AS c SET protected=bookmarked OR EXISTS(SELECT 1 FROM local_copies WHERE file_id=c.file_id)
             OR EXISTS(SELECT 1 FROM selection_manifest_items WHERE file_id=c.file_id)
@@ -110,6 +120,21 @@ fn candidates(db: &Connection, id: GroupId) -> Result<GroupRemovalPlan, Contract
             }
         }
     }
+    Ok(())
+}
+
+fn candidates(db: &Connection, id: GroupId) -> Result<GroupRemovalPlan, ContractError> {
+    reset_removal_tables(db)?;
+    let group_name = name(db, id)?;
+    db.execute_batch("CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0);
+        CREATE TEMP TABLE removal_locations(location_id INTEGER PRIMARY KEY, article_id INTEGER);
+        CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
+        CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);").map_err(persistence)?;
+    db.execute(&format!("INSERT INTO removal_files(file_id,shared) SELECT c.file_id,{OTHER_GROUP} FROM ({GROUP_FILES}) c"),[id.get()]).map_err(persistence)?;
+    db.execute("INSERT INTO removal_locations SELECT location_id,article_id FROM article_locations JOIN numbering_epochs USING(epoch_id) WHERE group_id=?",[id.get()]).map_err(persistence)?;
+    db.execute_batch("INSERT INTO removal_articles SELECT article_id FROM removal_locations
+        UNION SELECT seg.article_id FROM file_segments seg JOIN removal_files c USING(file_id) WHERE NOT c.shared;").map_err(persistence)?;
+    mark_protected(db)?;
     let(local_copies_count,local_copies_bytes)=db.query_row("SELECT count(*),coalesce(sum(byte_size),0) FROM local_copies JOIN removal_files USING(file_id) WHERE NOT shared",[],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64))).map_err(persistence)?;
     Ok(GroupRemovalPlan {
         group_id: id,
@@ -159,6 +184,21 @@ fn stage_policy_targets(tx: &Connection) -> Result<(), ContractError> {
 // The caller has staged the eligible files, emptied sets, referenced articles,
 // and structural policy targets inside the same immediate transaction.
 fn delete_removal_rows(tx: &Connection) -> Result<(usize, usize, usize, usize), ContractError> {
+    // Taking a file out of the search index costs more than indexing one again.
+    // The projection has already lost the removed files, so these are the ones that stay.
+    let rebuild_search = count(tx, "SELECT count(*) FROM removal_files")? * 3
+        > count(
+            tx,
+            "SELECT coalesce(sum(file_count),0) FROM group_file_counts",
+        )?;
+    if !rebuild_search {
+        tx.execute_batch(
+            "INSERT INTO files_fts(files_fts,rowid,display_filename,normalized_subject,normalized_sender)
+             SELECT 'delete',file_id,display_filename,normalized_subject,normalized_sender
+             FROM files WHERE file_id IN (SELECT file_id FROM removal_files);",
+        )
+        .map_err(persistence)?;
+    }
     for table in [
         "selection_manifest_items",
         "filesystem_operations",
@@ -195,10 +235,26 @@ fn delete_removal_rows(tx: &Connection) -> Result<(usize, usize, usize, usize), 
             [],
         )
         .map_err(persistence)?;
+    if rebuild_search && deleted_files > 0 {
+        tx.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')", [])
+            .map_err(persistence)?;
+    }
     // idx_file_segments_article keeps the segment lookup indexed for each candidate article.
     let deleted_articles=tx.execute("DELETE FROM articles WHERE article_id IN removal_articles AND NOT EXISTS(SELECT 1 FROM file_segments s WHERE s.article_id=articles.article_id)
             AND NOT EXISTS(SELECT 1 FROM article_locations l WHERE l.article_id=articles.article_id)",[]).map_err(persistence)?;
     Ok((deleted_files, deleted_sets, deleted_articles, policies))
+}
+
+/// Unfinished crawls of the group, while its epochs still exist.
+fn group_crawls(db: &Connection, id: GroupId) -> Result<Vec<i64>, ContractError> {
+    values::<i64>(
+        db,
+            "SELECT job_id FROM durable_jobs WHERE kind='header_crawl' AND state IN ('queued','running','paused')
+             AND json_valid(payload_json) AND (
+               json_extract(payload_json,'$.group_id') IN (SELECT group_id FROM newsgroups WHERE group_id=?1)
+               OR json_extract(payload_json,'$.group_name')=?2 OR json_extract(payload_json,'$.epoch_id') IN
+               (SELECT epoch_id FROM numbering_epochs WHERE group_id=?1))",rusqlite::params![id.get(), name(db, id)?],
+    )
 }
 
 struct AppliedRemoval {
@@ -208,13 +264,68 @@ struct AppliedRemoval {
     policies: usize,
 }
 
-fn apply_removal(tx: &Connection, group: Option<GroupId>) -> Result<AppliedRemoval, ContractError> {
+/// Take the removed files, and with a group everything in it, out of the browse projection.
+fn delete_projection(tx: &Connection, group: Option<GroupId>) -> rusqlite::Result<()> {
+    let group = group.map(GroupId::get);
+    tx.execute(
+        "WITH gone AS (SELECT group_id,kind,count(*) AS files FROM file_groups
+                       WHERE group_id=?1 OR file_id IN (SELECT file_id FROM removal_files)
+                       GROUP BY group_id,kind)
+         UPDATE group_file_counts SET file_count=file_count-gone.files FROM gone
+         WHERE group_file_counts.group_id=gone.group_id AND group_file_counts.kind=gone.kind",
+        [group],
+    )?;
+    tx.execute(
+        "DELETE FROM file_groups WHERE group_id=?1 OR file_id IN (SELECT file_id FROM removal_files)",
+        [group],
+    )?;
+    tx.execute("DELETE FROM group_file_counts WHERE group_id=?1", [group])?;
+    Ok(())
+}
+
+/// Files that stay but lost their last location are in the newsgroups that an NZB named again.
+fn restore_nzb_groups(tx: &Connection) -> rusqlite::Result<()> {
+    let added: Vec<(i64, i64)> = tx
+        .prepare(
+            "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
+             SELECT ng.group_id,
+                    CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+                    f.file_id,f.post_date_utc
+             FROM nzb_file_groups n CROSS JOIN newsgroups ng ON ng.group_name=n.group_name
+             CROSS JOIN files f ON f.file_id=n.file_id
+             WHERE NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id=n.file_id AND g.group_id=ng.group_id)
+               AND NOT EXISTS (SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id=s.article_id
+                    WHERE s.file_id=n.file_id)
+             RETURNING group_id,kind",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for key in added {
+        tx.execute(
+            "INSERT INTO group_file_counts(group_id,kind,file_count) VALUES(?,?,1)
+             ON CONFLICT(group_id,kind) DO UPDATE SET file_count=file_count+1",
+            key,
+        )?;
+    }
+    Ok(())
+}
+
+/// `locations` also takes the staged article locations; a group always does.
+fn apply_removal(
+    tx: &Connection,
+    group: Option<GroupId>,
+    locations: bool,
+) -> Result<AppliedRemoval, ContractError> {
+    let _off = super::repository::WithoutTriggers::new(tx).map_err(persistence)?;
+    delete_projection(tx, group).map_err(persistence)?;
     tx.execute("DELETE FROM removal_sets WHERE EXISTS(SELECT 1 FROM set_members m WHERE m.set_id=removal_sets.set_id AND file_id NOT IN (SELECT file_id FROM removal_files))",[]).map_err(persistence)?;
     stage_policy_targets(tx)?;
-    if let Some(id) = group {
-        super::repository::preserve_group_epoch_floors(tx)?;
+    if locations || group.is_some() {
         tx.execute_batch("INSERT INTO removal_targets SELECT 'source_observation',location_id FROM removal_locations;
             DELETE FROM article_locations WHERE location_id IN(SELECT location_id FROM removal_locations);").map_err(persistence)?;
+    }
+    if let Some(id) = group {
+        super::repository::preserve_group_epoch_floors(tx)?;
         tx.execute("DELETE FROM crawl_ranges WHERE epoch_id IN(SELECT epoch_id FROM numbering_epochs WHERE group_id=?)",[id.get()]).map_err(persistence)?;
         tx.execute("DELETE FROM numbering_epochs WHERE group_id=?", [id.get()])
             .map_err(persistence)?;
@@ -222,6 +333,9 @@ fn apply_removal(tx: &Connection, group: Option<GroupId>) -> Result<AppliedRemov
             .map_err(persistence)?;
     }
     let (files, sets, articles, policies) = delete_removal_rows(tx)?;
+    if group.is_some() {
+        restore_nzb_groups(tx).map_err(persistence)?;
+    }
     Ok(AppliedRemoval {
         files,
         sets,
@@ -257,7 +371,7 @@ fn remove_batch<'a>(
     if !copies.is_empty() {
         tx.execute_batch("SAVEPOINT removal_preflight")
             .map_err(persistence)?;
-        apply_removal(&tx, group)?;
+        apply_removal(&tx, group, false)?;
         crate::policies::check_before_unlink(&tx)?;
         tx.execute_batch("ROLLBACK TO removal_preflight; RELEASE removal_preflight")
             .map_err(persistence)?;
@@ -309,11 +423,11 @@ fn remove_batch<'a>(
             successful_paths.push(copy.managed_rel_path);
         }
     }
-    let applied = apply_removal(&tx, if failed_paths.is_empty() { group } else { None })?;
-    if applied.files > 0 {
-        tx.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')", [])
-            .map_err(persistence)?;
-    }
+    let applied = apply_removal(
+        &tx,
+        if failed_paths.is_empty() { group } else { None },
+        false,
+    )?;
     let deleted_file_ids = values::<i64>(
         &tx,
         "SELECT file_id FROM removal_files ORDER BY file_id",
@@ -360,11 +474,180 @@ impl SqliteCatalog {
             .collect(),
         ))
     }
+    pub fn group_epochs(&self, id: GroupId) -> Result<(String, Vec<EpochId>), ContractError> {
+        self.with_reader(|db| {
+            let epochs = values::<i64>(
+                db,
+                "SELECT epoch_id FROM numbering_epochs WHERE group_id=? ORDER BY epoch_id",
+                [id.get()],
+            )?;
+            Ok((name(db, id)?, epochs.into_iter().map(EpochId).collect()))
+        })
+    }
+
+    pub fn file_is_in_group(&self, file: FileId, id: GroupId) -> Result<bool, ContractError> {
+        self.with_reader(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM file_groups WHERE file_id=? AND group_id=?)",
+                [file.get(), id.get()],
+                |r| r.get(0),
+            )
+            .map_err(persistence)
+        })
+    }
+
     pub fn plan_group_removal(&self, id: GroupId) -> Result<GroupRemovalPlan, ContractError> {
-        let mut h = self.lock()?;
-        let tx = h.conn.transaction().map_err(persistence)?;
+        // Minutes in a huge newsgroup, so this must not hold up the writer. The
+        // connection stays read-only for the catalog; only TEMP tables are written.
+        let mut db = self.open_dedicated_read_connection()?;
+        db.pragma_update(None, "query_only", false)
+            .map_err(persistence)?;
+        let tx = db.transaction().map_err(persistence)?;
         candidates(&tx, id)
     }
+    /// Whether removing the group in one transaction would hold up every other write for long.
+    pub fn group_removal_needs_steps(&self, id: GroupId) -> Result<bool, ContractError> {
+        self.with_reader(|db| {
+            db.query_row(
+                "SELECT coalesce(sum(file_count),0) > ?2 FROM group_file_counts WHERE group_id=?1",
+                [id.get(), STEP_REMOVAL_FILES],
+                |r| r.get(0),
+            )
+            .map_err(persistence)
+        })
+    }
+
+    /// Stop collecting a group that is about to be removed in steps. Returns the cancelled crawls.
+    pub fn begin_group_removal(
+        &self,
+        id: GroupId,
+    ) -> Result<Vec<bindiggity_contracts::JobId>, ContractError> {
+        let mut h = self.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        reset_removal_tables(&tx)?;
+        tx.execute_batch("CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY)")
+            .map_err(persistence)?;
+        let crawls = group_crawls(&tx, id)?;
+        let cancelled = cancel_removal_jobs(&tx, &crawls)?;
+        tx.execute(
+            "UPDATE newsgroups SET followed=0 WHERE group_id=?",
+            [id.get()],
+        )
+        .map_err(persistence)?;
+        reset_removal_tables(&tx)?;
+        bump_catalog_revision(&tx)?;
+        tx.commit().map_err(persistence)?;
+        Ok(cancelled)
+    }
+
+    /// Remove the ordinary files among the next `limit` articles of a group, in one short
+    /// transaction. Files that are shared with another group or protected stay, whatever the
+    /// user chose, for `execute_group_removal` to decide on at the end. Returns `None` after
+    /// the last article. Stopping between steps leaves a valid, smaller group.
+    pub fn remove_group_step(
+        &self,
+        id: GroupId,
+        cursor: GroupRemovalCursor,
+        limit: u32,
+    ) -> Result<Option<GroupRemovalStep>, ContractError> {
+        let mut h = self.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        reset_removal_tables(&tx)?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0);
+             CREATE TEMP TABLE removal_locations(location_id INTEGER PRIMARY KEY, article_id INTEGER);
+             CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);",
+        )
+        .map_err(persistence)?;
+        let mut next = None;
+        for epoch in values::<i64>(
+            &tx,
+            "SELECT epoch_id FROM numbering_epochs WHERE group_id=?1 AND epoch_id>=?2 ORDER BY epoch_id",
+            [id.get(), cursor.epoch_id],
+        )? {
+            let after = if epoch == cursor.epoch_id {
+                cursor.article_number
+            } else {
+                0
+            };
+            let last: Option<i64> = tx
+                .query_row(
+                    "SELECT max(article_number) FROM (SELECT article_number FROM article_locations
+                     WHERE epoch_id=?1 AND article_number>?2 ORDER BY article_number LIMIT ?3)",
+                    [epoch, after, i64::from(limit.max(1))],
+                    |r| r.get(0),
+                )
+                .map_err(persistence)?;
+            if let Some(last) = last {
+                tx.execute(
+                    "INSERT INTO removal_locations SELECT location_id,article_id FROM article_locations
+                     WHERE epoch_id=?1 AND article_number>?2 AND article_number<=?3",
+                    [epoch, after, last],
+                )
+                .map_err(persistence)?;
+                next = Some(GroupRemovalCursor {
+                    epoch_id: epoch,
+                    article_number: last,
+                });
+                break;
+            }
+        }
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        tx.execute(
+            &format!(
+                "INSERT INTO removal_files(file_id,shared) SELECT c.file_id,{OTHER_GROUP} FROM
+                 (SELECT DISTINCT seg.file_id FROM removal_locations CROSS JOIN file_segments seg USING(article_id)) c"
+            ),
+            [id.get()],
+        )
+        .map_err(persistence)?;
+        mark_protected(&tx)?;
+        // A file goes whole, with its articles outside this step. An article that a
+        // remaining file needs keeps its place in the group.
+        tx.execute_batch(
+            "DELETE FROM removal_files WHERE shared OR protected;
+             INSERT OR IGNORE INTO removal_locations SELECT l.location_id,l.article_id FROM removal_files
+                CROSS JOIN file_segments seg USING(file_id) CROSS JOIN article_locations l USING(article_id);
+             DELETE FROM removal_locations WHERE EXISTS(SELECT 1 FROM file_segments seg
+                WHERE seg.article_id=removal_locations.article_id AND seg.file_id NOT IN (SELECT file_id FROM removal_files));
+             INSERT INTO removal_articles SELECT article_id FROM removal_locations
+                UNION SELECT seg.article_id FROM removal_files CROSS JOIN file_segments seg USING(file_id);",
+        )
+        .map_err(persistence)?;
+        let deleted_file_ids = values::<i64>(
+            &tx,
+            "SELECT file_id FROM removal_files ORDER BY file_id",
+            [],
+        )?
+        .into_iter()
+        .map(FileId)
+        .collect();
+        let applied = apply_removal(&tx, None, true)?;
+        bump_catalog_revision(&tx)?;
+        if applied.policies > 0 {
+            bump_policy_generation(&tx)?;
+        }
+        let cancelled_jobs = cancel_removal_jobs(&tx, &[])?;
+        reset_removal_tables(&tx)?;
+        tx.commit().map_err(persistence)?;
+        Ok(Some(GroupRemovalStep {
+            next,
+            deleted_file_ids,
+            deleted_articles: applied.articles,
+            deleted_sets: applied.sets,
+            cancelled_jobs,
+        }))
+    }
+
     pub fn execute_group_removal(
         &self,
         id: GroupId,
@@ -412,12 +695,7 @@ impl SqliteCatalog {
         )
         .map_err(persistence)?;
         // Snapshot the affected crawls while the group's epochs still exist.
-        let crawls=values::<i64>(&tx,
-            "SELECT job_id FROM durable_jobs WHERE kind='header_crawl' AND state IN ('queued','running','paused')
-             AND json_valid(payload_json) AND (
-               json_extract(payload_json,'$.group_id') IN (SELECT group_id FROM newsgroups WHERE group_id=?1)
-               OR json_extract(payload_json,'$.group_name')=?2 OR json_extract(payload_json,'$.epoch_id') IN
-               (SELECT epoch_id FROM numbering_epochs WHERE group_id=?1))",rusqlite::params![id.get(),plan.group_name])?;
+        let crawls = group_crawls(&tx, id)?;
         let (tx, batch) = remove_batch(
             &h.conn,
             tx,

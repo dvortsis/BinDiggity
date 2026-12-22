@@ -1,6 +1,10 @@
 //! Shared verified payload and sandboxed thumbnail retrieval.
+pub mod facts;
+pub mod playback;
+pub mod probe;
+
 use crate::catalog::SqliteCatalog;
-use crate::nntp::Pool;
+use crate::nntp::{NetworkGovernor, Pool};
 use crate::retrieval::reader::ArticleCache;
 pub use crate::retrieval::reader::MediaReader;
 use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, retrieve_verified_file};
@@ -9,9 +13,15 @@ use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+mod prefetch;
+pub use prefetch::{PrefetchHold, PrefetchScope, PrefetchStatus};
 
 pub trait ThumbnailDecoder: Send + Sync {
     fn decode_thumbnail(
@@ -122,15 +132,16 @@ fn copy_error(err: &ContractError) -> ContractError {
     }
 }
 
+/// Also reports whether this call loaded the value, rather than joining another caller's load.
 async fn cached<K: Copy + Eq + Hash>(
     cache: &Mutex<Cache<K>>,
     key: K,
     load: impl Future<Output = Reply>,
-) -> Reply {
+) -> (Reply, bool) {
     let (leader, mut receiver) = {
         let mut state = cache.lock().unwrap();
         if let Some(bytes) = state.hit(key) {
-            return Ok(bytes);
+            return (Ok(bytes), false);
         }
         if let Some(flight) = state.flights.get(&key) {
             (None, flight.subscribe())
@@ -140,6 +151,7 @@ async fn cached<K: Copy + Eq + Hash>(
             (Some(Leader { cache, key, sender }), receiver)
         }
     };
+    let led = leader.is_some();
     if let Some(leader) = leader {
         let result = load.await;
         let mut state = cache.lock().unwrap();
@@ -154,19 +166,29 @@ async fn cached<K: Copy + Eq + Hash>(
             }
         }
         leader.sender.send_replace(Some(result));
-    } else {
-        receiver
-            .changed()
-            .await
-            .map_err(|_| ContractError::Persistence("media retrieval cancelled".into()))?;
+    } else if receiver.changed().await.is_err() {
+        let cancelled = ContractError::Persistence("media retrieval cancelled".into());
+        return (Err(cancelled), false);
     }
-    receiver
+    let reply = receiver
         .borrow()
         .as_ref()
         .expect("published result")
         .as_ref()
         .cloned()
-        .map_err(copy_error)
+        .map_err(copy_error);
+    (reply, led)
+}
+
+/// Who asked for a file. Decides which provider accounts may be used to fetch it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    /// The user opened or downloads this file.
+    Requested,
+    /// Thumbnails and other work that nobody asked for.
+    Optional,
+    /// A neighbour of the open file, at most `limit` bytes.
+    Prefetch { limit: u64 },
 }
 
 #[derive(Default)]
@@ -174,14 +196,45 @@ struct Sources {
     root: Option<Arc<PrivateRootManager>>,
     pools: Vec<Arc<Pool>>,
     decoder: Option<Arc<dyn ThumbnailDecoder>>,
+    player: Option<Arc<dyn playback::PlaybackEngine>>,
 }
 
 pub struct MediaCoordinator {
     catalog: Arc<SqliteCatalog>,
+    governor: Arc<NetworkGovernor>,
     sources: Mutex<Sources>,
     payloads: Mutex<Cache<FileId>>,
     thumbnails: Mutex<Cache<(FileId, u32)>>,
+    prefetch: prefetch::Prefetcher,
+    foreground: Foreground,
     articles: Arc<ArticleCache>,
+}
+
+/// Retrieval that a person is waiting for.
+#[derive(Default)]
+struct Foreground {
+    active: AtomicUsize,
+    /// Recent waits, in milliseconds per MiB, since the last [`MediaCoordinator::take_latency`].
+    waits: Mutex<VecDeque<u64>>,
+}
+
+const MAX_WAIT_SAMPLES: usize = 256;
+const MIN_WAIT_SAMPLES: usize = 3;
+const MIB: u64 = 1024 * 1024;
+
+struct ForegroundGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ForegroundGuard<'a> {
+    fn new(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(active)
+    }
+}
+
+impl Drop for ForegroundGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl MediaCoordinator {
@@ -192,14 +245,18 @@ impl MediaCoordinator {
     ) -> Arc<Self> {
         Arc::new(Self {
             catalog,
+            governor: Arc::default(),
             sources: Mutex::default(),
             payloads: Mutex::new(Cache::new(payload_budget_bytes)),
             thumbnails: Mutex::new(Cache::new(thumbnail_budget_bytes)),
+            prefetch: Default::default(),
+            foreground: Default::default(),
             articles: ArticleCache::new(payload_budget_bytes),
         })
     }
 
     pub fn attach_storage_and_pools(&self, root: Arc<PrivateRootManager>, pools: Vec<Arc<Pool>>) {
+        self.govern(&pools);
         let mut sources = self.sources.lock().unwrap();
         sources.root = Some(root);
         sources.pools = pools;
@@ -209,7 +266,27 @@ impl MediaCoordinator {
         self.sources.lock().unwrap().decoder = Some(decoder);
     }
 
+    pub fn attach_playback_engine(&self, player: Arc<dyn playback::PlaybackEngine>) {
+        self.sources.lock().unwrap().player = Some(player);
+    }
+
+    pub fn playback_engine(&self) -> Option<Arc<dyn playback::PlaybackEngine>> {
+        self.sources.lock().unwrap().player.clone()
+    }
+
+    fn govern(&self, pools: &[Arc<Pool>]) {
+        for pool in pools {
+            pool.attach_governor(self.governor.clone());
+        }
+    }
+
+    /// Usage counters and the bandwidth cap shared by every pool.
+    pub fn governor(&self) -> &Arc<NetworkGovernor> {
+        &self.governor
+    }
+
     pub fn replace_pools(&self, pools: Vec<Arc<Pool>>) {
+        self.govern(&pools);
         self.sources.lock().unwrap().pools = pools;
     }
 
@@ -238,6 +315,7 @@ impl MediaCoordinator {
 
     pub fn purge_files(&self, file_ids: &[FileId]) {
         let ids: std::collections::HashSet<_> = file_ids.iter().copied().collect();
+        self.prefetch.forget(|id| ids.contains(&id));
         self.payloads.lock().unwrap().purge(|id| ids.contains(&id));
         self.articles.purge(|id| ids.contains(&id));
         self.thumbnails
@@ -248,6 +326,79 @@ impl MediaCoordinator {
 
     pub fn pools(&self) -> Vec<Arc<Pool>> {
         self.sources.lock().unwrap().pools.clone()
+    }
+
+    /// Pools that work nobody asked for may use. Fill accounts are left out unless the user
+    /// allowed them, and so is any account close to its allowance.
+    pub fn optional_pools(&self) -> Vec<Arc<Pool>> {
+        let mut pools = self.pools();
+        pools.retain(|pool| pool.meter().allows_optional());
+        pools
+    }
+
+    /// Pools for queued downloads and scans: every provider that is not paused.
+    pub fn queue_pools(&self) -> Vec<Arc<Pool>> {
+        self.without_paused(self.pools())
+    }
+
+    /// Pools for work nobody asked for: [`Self::optional_pools`] without paused providers.
+    pub fn background_pools(&self) -> Vec<Arc<Pool>> {
+        self.without_paused(self.optional_pools())
+    }
+
+    fn without_paused(&self, mut pools: Vec<Arc<Pool>>) -> Vec<Arc<Pool>> {
+        match crate::jobs::schedule::ScheduleStore(&self.catalog).load() {
+            Ok(schedule) => {
+                let now = jiff::Timestamp::now().as_second();
+                pools.retain(|pool| !schedule.provider_paused(pool.endpoint_id(), now));
+                pools
+            }
+            // A pause that cannot be read must not be ignored.
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Retrievals that a person is waiting for now.
+    pub fn foreground_active(&self) -> usize {
+        self.foreground.active.load(Ordering::Acquire)
+    }
+
+    /// The 95th percentile wait for media since the last call, in milliseconds per MiB. `None`
+    /// when too little was opened to tell.
+    pub fn take_latency(&self) -> Option<u64> {
+        let mut waits = self.foreground.waits.lock().unwrap();
+        if waits.len() < MIN_WAIT_SAMPLES {
+            return None;
+        }
+        let mut sorted: Vec<_> = waits.drain(..).collect();
+        sorted.sort_unstable();
+        Some(sorted[(sorted.len() * 95).div_ceil(100) - 1])
+    }
+
+    fn is_cached(&self, file_id: FileId) -> bool {
+        self.payloads
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|(id, _)| *id == file_id)
+    }
+
+    /// Whether another caller is waiting for the retrieval of this file.
+    fn is_awaited(&self, file_id: FileId) -> bool {
+        let payloads = self.payloads.lock().unwrap();
+        // The caller doing the work holds one receiver itself.
+        payloads
+            .flights
+            .get(&file_id)
+            .is_some_and(|flight| flight.receiver_count() > 1)
+    }
+
+    /// Cache space that can be filled without evicting `file_id`, which becomes the newest entry.
+    fn payload_room_beside(&self, file_id: FileId) -> u64 {
+        let mut payloads = self.payloads.lock().unwrap();
+        let held = payloads.hit(file_id).map_or(0, |bytes| bytes.len() as u64);
+        payloads.budget - held
     }
 
     fn check_access(&self, file_id: FileId) -> Result<(), ContractError> {
@@ -263,11 +414,32 @@ impl MediaCoordinator {
     }
 
     pub async fn get_or_retrieve(&self, file_id: FileId) -> Reply {
-        self.check_access(file_id)?;
-        let result = cached(&self.payloads, file_id, async {
-            let (root, pools) = {
-                let sources = self.sources.lock().unwrap();
-                (sources.root.clone(), sources.pools.clone())
+        self.retrieve_for(file_id, Purpose::Requested).await
+    }
+
+    pub async fn retrieve_for(&self, file_id: FileId, purpose: Purpose) -> Reply {
+        let requested = purpose == Purpose::Requested;
+        let _waiting = requested.then(|| ForegroundGuard::new(&self.foreground.active));
+        if requested {
+            self.prefetch.note_use(file_id);
+        }
+        let (reply, led) = self.retrieve_once(file_id, purpose).await;
+        if reply.is_err() && !led && requested {
+            // The load that this call joined may have been dropped, or limited to fewer providers.
+            return self.retrieve_once(file_id, purpose).await.0;
+        }
+        reply
+    }
+
+    async fn retrieve_once(&self, file_id: FileId, purpose: Purpose) -> (Reply, bool) {
+        if let Err(err) = self.check_access(file_id) {
+            return (Err(err), true);
+        }
+        let (reply, led) = cached(&self.payloads, file_id, async {
+            let root = self.storage_root();
+            let pools = match purpose {
+                Purpose::Requested => self.pools(),
+                Purpose::Optional | Purpose::Prefetch { .. } => self.background_pools(),
             };
             let local = if let Some(root) = root {
                 let catalog = self.catalog.clone();
@@ -286,22 +458,92 @@ impl MediaCoordinator {
                         ));
                     }
                     if pools.is_empty() {
-                        return Err(ContractError::Persistence(
-                            "no NNTP provider pools configured".into(),
-                        ));
+                        let reason = if self.has_pools() {
+                            "provider accounts are reserved for requested downloads"
+                        } else {
+                            "no NNTP provider pools configured"
+                        };
+                        return Err(ContractError::Persistence(reason.into()));
                     }
                     let refs: Vec<_> = pools.iter().map(Arc::as_ref).collect();
-                    retrieve_verified_file(&self.catalog, &refs, file_id)
+                    let started = Instant::now();
+                    let bytes = retrieve_verified_file(&self.catalog, &refs, file_id)
                         .await?
-                        .bytes
+                        .bytes;
+                    if purpose == Purpose::Requested {
+                        let wait = started.elapsed().as_millis() as u64 * MIB
+                            / (bytes.len() as u64).max(MIB);
+                        let mut waits = self.foreground.waits.lock().unwrap();
+                        if waits.len() == MAX_WAIT_SAMPLES {
+                            waits.pop_front();
+                        }
+                        waits.push_back(wait);
+                    }
+                    bytes
                 }
             };
+            if matches!(purpose, Purpose::Prefetch { limit } if bytes.len() as u64 > limit) {
+                return Err(ContractError::Persistence(
+                    "larger than the space reserved for it".into(),
+                ));
+            }
             self.check_access(file_id)?;
+            self.note_media_facts(file_id, &mut std::io::Cursor::new(&bytes));
             Ok(Arc::new(bytes))
         })
-        .await?;
-        self.check_access(file_id)?;
-        Ok(result)
+        .await;
+        (
+            reply.and_then(|bytes| self.check_access(file_id).map(|()| bytes)),
+            led,
+        )
+    }
+
+    /// Stores what a verified file's own header says. Metadata is a by-product, so a failure
+    /// here never fails the retrieval.
+    pub fn note_media_facts(
+        &self,
+        file_id: FileId,
+        source: &mut (impl std::io::Read + std::io::Seek),
+    ) {
+        if let Some(facts) = probe::probe_media(source)
+            && let Err(err) = facts::record_media_facts(&self.catalog, file_id, &facts)
+        {
+            tracing::warn!(file_id = %file_id, error = %err, "unable to store media metadata");
+        }
+    }
+
+    /// Path below the data folder and size of each finished local copy.
+    fn finished_copies(&self, file_id: FileId) -> Result<Vec<(String, u64)>, ContractError> {
+        self.catalog.with_reader(|db| {
+            db.prepare(
+                "SELECT managed_rel_path,byte_size FROM local_copies
+                 WHERE file_id=? AND state='finalized'",
+            )
+            .and_then(|mut q| {
+                q.query_map([file_id.get()], |r| {
+                    Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect()
+            })
+            .map_err(|e| ContractError::Persistence(e.to_string()))
+        })
+    }
+
+    /// Reads media facts from a finished download without loading the whole file.
+    pub fn note_local_media_facts(&self, file_id: FileId) -> Result<(), ContractError> {
+        let Some(root) = self.storage_root() else {
+            return Ok(());
+        };
+        let copies = self.finished_copies(file_id)?;
+        for (path, size) in copies {
+            if let Some(file) = crate::storage::open_managed_file(&root, &path)?
+                && file.metadata().is_ok_and(|meta| meta.len() == size)
+            {
+                self.note_media_facts(file_id, &mut std::io::BufReader::new(file));
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Opens a file of any size for random access. A small file is retrieved whole and
@@ -384,7 +626,7 @@ impl MediaCoordinator {
             )
         })?;
         let result = cached(&self.thumbnails, (file_id, edge), async {
-            let bytes = self.get_or_retrieve(file_id).await?;
+            let bytes = self.retrieve_for(file_id, Purpose::Optional).await?;
             let thumb = tokio::task::spawn_blocking(move || {
                 decoder.decode_thumbnail(&bytes, edge, Duration::from_secs(5))
             })
@@ -393,12 +635,14 @@ impl MediaCoordinator {
             self.check_access(file_id)?;
             Ok(Arc::new(thumb))
         })
-        .await?;
+        .await
+        .0?;
         self.check_access(file_id)?;
         Ok(result)
     }
 
     pub fn purge_file(&self, file_id: FileId) {
+        self.prefetch.forget(|id| id == file_id);
         self.payloads.lock().unwrap().purge(|id| id == file_id);
         self.articles.purge(|id| id == file_id);
         self.thumbnails
@@ -408,6 +652,7 @@ impl MediaCoordinator {
     }
 
     pub fn purge_all(&self) {
+        self.prefetch.forget(|_| true);
         self.payloads.lock().unwrap().purge(|_| true);
         self.articles.purge(|_| true);
         self.thumbnails.lock().unwrap().purge(|_| true);
@@ -745,9 +990,10 @@ mod tests {
         let mut second = Box::pin(cached(&cache, 1, async { panic!("duplicate leader") }));
         tokio::select! { biased; _ = &mut first => panic!(), _ = &mut second => panic!(), _ = std::future::ready(()) => {} }
         drop(first);
-        assert!(matches!(second.await, Err(ContractError::Persistence(_))));
+        assert!(matches!(second.await.0, Err(ContractError::Persistence(_))));
         let bytes = cached(&cache, 1, async { Ok(Arc::new(vec![1, 2])) })
             .await
+            .0
             .unwrap();
         assert_eq!(*bytes, [1, 2]);
         assert!(cache.lock().unwrap().entries.is_empty());

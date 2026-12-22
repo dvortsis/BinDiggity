@@ -89,7 +89,7 @@ button.link-button:not(:disabled):hover { background: transparent; text-decorati
 }
 .segmented-control button { min-height: 32px; padding: 4px 12px; border-color: transparent; background: transparent; }
 .segmented-control button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-soft-text); border-color: color-mix(in srgb, var(--accent) 45%, var(--surface)); }
-.stacked-label, .rule-card, .theme-swatch { display: flex; flex-direction: column; gap: var(--space-1); }
+.stacked-label, .theme-swatch { display: flex; flex-direction: column; gap: var(--space-1); }
 .stacked-label { margin-bottom: var(--space-2); }
 
 /* Section tabs */
@@ -176,14 +176,14 @@ button.link-button:not(:disabled):hover { background: transparent; text-decorati
 .bucket-list, .member-list, .job-list, .copy-list, .items-threaded, .activity-list {
   list-style: none; padding: 0; margin: var(--space-1) 0 0; display: grid; gap: var(--space-1);
 }
-.rule-card, .item-card {
+.item-card {
   min-width: 0; border: 1px solid var(--border-soft); border-radius: var(--control-radius);
   padding: max(var(--space-3), calc(1.5 * var(--density-pad))); background: var(--surface-alt);
 }
 .confirm-inline { display: contents; }
 .confirm-box {
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2);
-  border: 1px solid var(--danger); border-radius: var(--control-radius); padding: var(--space-2) var(--space-3); margin-top: var(--space-2);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); border-radius: var(--control-radius); padding: var(--space-2) var(--space-3); margin-top: var(--space-2);
   background: var(--danger-soft);
 }
 .confirm-box > span:first-child { flex: 1 1 14rem; }
@@ -252,10 +252,9 @@ fieldset { min-width: 0; }
 .auth-gate h1 { margin-block: 0 var(--space-2); }
 .splash { display: grid; gap: var(--space-2); width: min(64rem, calc(100% - 2rem)); }
 .splash p { margin: 0; }
-.auth-gate form, .provider-fields, .provider-fields label { display: grid; gap: var(--space-2); }
+.auth-gate form, .provider-fields label { display: grid; gap: var(--space-2); }
 .provider-fields { min-width: 0; margin: 0; border: 0; padding: 0; }
 .provider-fields label { font-weight: 600; font-size: .9rem; }
-.providers-panel { margin-bottom: var(--space-4); }
 .auth-layout { width: min(52rem, calc(100% - 2rem)); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: var(--space-6); align-items: center; }
 .auth-layout img, .splash img, .browse-state img { width: 100%; height: auto; object-fit: contain; }
 .auth-layout form { margin-block-end: var(--space-3); }
@@ -293,15 +292,10 @@ fieldset { min-width: 0; }
 
 /* Rules and forms in other sections */
 .rule-author fieldset { min-width: 0; margin: 0; padding: var(--space-3); border: 1px solid var(--border-soft); border-radius: var(--control-radius); }
-.rule-author label, .rule-card label { display: grid; gap: var(--space-1); margin-block-end: var(--space-2); }
+.rule-author label { display: grid; gap: var(--space-1); }
 .rule-author label:has(input[type="checkbox"]) { display: flex; align-items: center; }
 .rule-author pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-alt); padding: var(--space-3); border-radius: var(--control-radius); }
 .rule-author details { margin-block: var(--space-3); }
-.rule-card { align-items: flex-start; background: var(--surface); }
-.rule-card :is(h4, p) { margin-block: var(--space-1); }
-.transfer-toolbar { gap: var(--space-2); }
 
-/* Row actions in data tables sit apart instead of touching. */
-.data-table td.row-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .inventory-row > .badge { flex: none; }
 .inventory-row > .badge + small { margin-inline-start: auto; }
