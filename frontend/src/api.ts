@@ -209,6 +209,13 @@ export class ApiClient {
     });
   }
 
+  /** Which of up to 1,000 files the query matches. */
+  matchFiles(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }, file_ids: readonly DecimalId[]):
+    Promise<{ meta: QueryPublicationMeta; file_ids: DecimalId[] }> {
+    return this.request("POST", "/api/v1/query/matches", {
+      query: { ast: payload.ast, search_phrase: payload.search_phrase || null, branch: payload.branch ?? null }, file_ids });
+  }
+
   createSelection(action_kind: ActionKind, file_ids: DecimalId[]): Promise<SelectionResponse> {
     return this.request("POST", "/api/v1/selections", { action_kind, file_ids });
   }

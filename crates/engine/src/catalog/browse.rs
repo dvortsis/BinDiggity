@@ -18,6 +18,8 @@ use rusqlite::{Connection, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+/// Most files that one [`SqliteCatalog::matching_files`] call tests.
+const MAX_MATCH_IDS: usize = 1_000;
 /// Counting a population up to this size is quick enough to wait for.
 pub(super) const SMALL: u64 = 20_000;
 /// Up to this size, sorting the whole population is as fast as walking an index.
@@ -846,6 +848,37 @@ impl SqliteCatalog {
             next_cursor,
             summary,
         })
+    }
+
+    /// Which of these files the query matches, whatever the size of its scope.
+    pub fn matching_files(
+        &self,
+        req: FileBrowseRequest<'_>,
+        ids: &[FileId],
+    ) -> Result<(QueryPublicationMeta, Vec<FileId>), ContractError> {
+        if ids.len() > MAX_MATCH_IDS {
+            return Err(ContractError::InvalidQuery(format!(
+                "more than {MAX_MATCH_IDS} files"
+            )));
+        }
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let (spec, _, meta) = self.browse_spec(&tx, &req)?;
+        let (pop, source) = spec.build(Drive::Ids)?;
+        let mut args = pop.args;
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        args[0] = Value::Text(serde_json::to_string(&ids).map_err(persistence)?);
+        let found = tx
+            .prepare(&format!(
+                "{} SELECT f.file_id FROM {source} f ORDER BY f.file_id",
+                pop.sql
+            ))
+            .and_then(|mut q| {
+                q.query_map(params_from_iter(&args), |r| r.get(0).map(FileId))?
+                    .collect()
+            })
+            .map_err(persistence)?;
+        Ok((meta, found))
     }
 
     /// The counts alone, for a page that was returned before they were ready.

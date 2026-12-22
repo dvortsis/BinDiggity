@@ -5,7 +5,7 @@ import { ApiClient } from "../api";
 import { buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type FileRowDto, type QueryResponse,
   type ThreadNodesResponse } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
-import { countLabel, useBrowsePage, type BrowsePage } from "./browseCatalog";
+import { countLabel, resolveSelectionFiles, useBrowsePage, type BrowsePage } from "./browseCatalog";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 
 const meta = { semantic_version: 1, catalog_revision: 17, policy_generation: 4 };
@@ -88,4 +88,17 @@ it("asks again for thread branches that are still being counted", async () => {
   await act(async () => { await vi.advanceTimersByTimeAsync(300); });
   expect(read).toHaveBeenCalledTimes(2);
   expect(labels()).toEqual(["alt.samples"]);
+});
+
+it("matches the files of selected sets by name while a crawl adds posts, and stops when rules change", async () => {
+  const members = Array.from({ length: 1500 }, (_, i) => ({ ...file, file_id: String(i + 1) }));
+  vi.spyOn(client, "listSetMembers").mockResolvedValue({ members } as unknown as Awaited<ReturnType<ApiClient["listSetMembers"]>>);
+  const match = vi.spyOn(client, "matchFiles").mockImplementation(async (_, ids) =>
+    ({ meta: { ...meta, catalog_revision: 99 }, file_ids: ids.filter(id => Number(id) % 2 === 0) }));
+  const sets: BrowseQuery = { ...query, ast: { ...query.ast, projection: "sets" } };
+  const found = await resolveSelectionFiles(client, sets, meta, ["7"], "download_matching", () => true);
+  expect(found).toHaveLength(750);
+  expect(match.mock.calls.map(([payload, ids]) => [payload.ast.projection, ids.length])).toEqual([["files", 1000], ["files", 500]]);
+  match.mockResolvedValue({ meta: { ...meta, policy_generation: 5 }, file_ids: [] });
+  await expect(resolveSelectionFiles(client, sets, meta, ["7"], "download_matching", () => true)).rejects.toThrow("rules changed");
 });

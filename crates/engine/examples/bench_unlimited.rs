@@ -5,13 +5,13 @@
 //! the cold-store directory) after commits and maintenance operations.
 #![recursion_limit = "256"]
 use bindiggity_contracts::{
-    AttributeKey, ContentType, EpochId, FieldPredicate, FileId, GroupId, MemberExpr, Projection,
-    QueryAst, QueryScope, SortDirection,
+    AttributeKey, ContentType, EpochId, FieldPredicate, GroupId, MemberExpr, Projection, QueryAst,
+    QueryScope, SortDirection,
 };
 use bindiggity_engine::{
     catalog::{
-        AggregateWait, CatalogRuntimeConfig, CrawlCandidate, FileBrowseRequest, IngestRecord,
-        MAX_INGEST_BATCH, SqliteCatalog,
+        AggregateWait, CatalogRuntimeConfig, CrawlCandidate, FileBrowseRequest, MAX_INGEST_BATCH,
+        SqliteCatalog,
         threaded::{
             ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadPathSegment, ThreadSortBy,
         },
@@ -258,58 +258,14 @@ impl Batch {
         }
         cat.ingest_crawl_subranges(primary, &self.ranges, &self.rows)?;
         stats.malformed += self.malformed;
-        let mut copies = Vec::new();
-        {
-            // Reobserve the logical segment selected by the crawl in the other epoch.
-            let reader = cat.checkout_reader()?;
-            let mut owner = reader.prepare_cached(
-                "SELECT s.file_id,s.range_start,s.range_end
-                 FROM article_locations l JOIN file_segments s USING(article_id)
-                 WHERE l.epoch_id=? AND l.article_number=? AND s.part_number=?
-                 ORDER BY s.segment_id DESC LIMIT 1",
-            )?;
-            for (offset, r) in self.rows.iter().enumerate() {
-                let i = start + offset as u64;
-                let cross = random(i ^ 303) % 100 < 3;
-                let duplicate = random(i ^ 202) % 100 < 2;
-                if !cross && !duplicate {
-                    continue;
-                }
-                // The range can come from an earlier NZB import of the same article.
-                let (file_id, range_start, range_end) = owner
-                    .query_row((primary.get(), r.article_number, r.part_number), |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                    })?;
-                let record = IngestRecord {
-                    message_id: r.message_id.clone(),
-                    subject: r.raw_subject.clone(),
-                    sender: r.sender.clone(),
-                    post_date_utc: r.post_date_utc,
-                    declared_bytes: r.declared_bytes,
-                    epoch_id: primary,
-                    article_number: r.article_number,
-                    observed_at_utc: r.observed_at_utc,
-                    file_id: FileId(file_id),
-                    filename: r.filename.clone(),
-                    content_type: r.content_type,
-                    known_bytes: r.declared_bytes,
-                    part_number: r.part_number,
-                    range_start,
-                    range_end,
-                };
-                if duplicate {
-                    copies.push(record.clone());
-                }
-                if cross {
-                    copies.push(IngestRecord {
-                        epoch_id: second,
-                        ..record
-                    });
-                }
-            }
-        }
-        for chunk in copies.chunks(self.rows.len()) {
-            let counts = cat.ingest_batch(chunk)?;
+        // The crawl meets some articles again, and others in a second newsgroup.
+        for (epoch, salt, percent) in [(primary, 202, 2), (second, 303, 3)] {
+            let again: Vec<_> = (start..)
+                .zip(&self.rows)
+                .filter(|(i, _)| random(i ^ salt) % 100 < percent)
+                .map(|(_, row)| row.clone())
+                .collect();
+            let counts = cat.ingest_crawl_subranges(epoch, &self.ranges, &again)?;
             stats.duplicates += counts.ignored;
             stats.crossposts += counts.inserted;
         }

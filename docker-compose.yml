@@ -21,9 +21,6 @@ services:
       BINDIGGITY_PUBLIC_PORT:
       SCHMOOZE_PUBLIC_PORT:
       BINDIGGITY_ADMIN_PASSWORD_HASH_FILE: /run/secrets/bindiggity_admin_hash
-      # Optional separate RocksDB cold root. Leave unset or empty to use UsenetData/cold.
-      # To use it, set this to /var/lib/bindiggity/UsenetCold and enable the cold mount below.
-      BINDIGGITY_COLD_ROOT:
       # Encrypts provider credentials saved in the app. Uncomment with the secret below.
       # BINDIGGITY_VAULT_KEY_FILE: /run/secrets/bindiggity_vault_key
     secrets:
@@ -32,14 +29,9 @@ services:
     volumes:
       # Use local storage supporting SQLite WAL and owner-only permissions.
       - data:/var/lib/bindiggity/UsenetData
-      # Optional cold root on a separate (spanned) volume. Startup rejects it unless it is owned by
-      # UID 10001 with mode 0700. An empty named volume inherits the image's 10001:10001 0700 mount
-      # point; a bind mount must be precreated with that owner and mode (see packaging/docker/compose.yml).
-      # - cold:/var/lib/bindiggity/UsenetCold
 
 volumes:
   data:
-  # cold:
 
 secrets:
   bindiggity_admin_hash:

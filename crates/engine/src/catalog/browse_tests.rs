@@ -248,6 +248,22 @@ fn filters_search_and_hide_rules_apply_to_the_walk() {
         }
     }
     super::browse::FORCE_WALK.set(false);
+    // Naming files finds the same ones as paging through the scope.
+    let mut query = ast(QueryScope::FollowedGroups, sorts()[0].clone(), 10);
+    query.hide_known_incomplete = true;
+    let ids: Vec<_> = (1..=450).filter_map(FileId::new).collect();
+    let request = super::FileBrowseRequest {
+        ast: &query,
+        search_phrase: Some("photo"),
+        branch: None,
+        cursor: None,
+    };
+    let mut wanted = all_pages(cat, &query, Some("photo"));
+    wanted.sort_unstable();
+    let named = cat.matching_files(request, &ids).unwrap().1;
+    let named: Vec<_> = named.into_iter().map(|id| id.get()).collect();
+    assert!(!named.is_empty());
+    assert_eq!(named, wanted);
     fx.cleanup();
 }
 

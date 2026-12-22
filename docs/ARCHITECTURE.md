@@ -12,10 +12,16 @@ Header crawling separates network, parsing and SQLite writes so a slow stage can
 - **Fetch:** Up to 4 fetch workers (`max_fetch_workers`, clamped to 1–4) claim article ranges per wave through `crawl_range_leases` (600 s TTL). A lease is renewed just before commit. A lost lease aborts that commit, and leases are released after commit or on drop.
 - **Parse:** The overview callback sends 256-row chunks into a bounded channel drained by a `spawn_blocking` parser.
 - **Commit:** Results commit in dispatch order through a single blocking catalog writer fed by a bounded command channel. A flush happens at 5,000 rows, after 100 ms, when fetches drain, or before exceeding `MAX_INGEST_BATCH = 25_000`. A passive WAL checkpoint and crawl-range coalescing run every 32 commits.
-- **Senders:** `ingest_batch` interns normalized senders into `senders` with a per-batch cache and checks the disk reserve before its `IMMEDIATE` transaction. [Ingest](../crates/engine/src/catalog/ingest.rs)
-- The crawl currently commits to `SqliteCatalog::ingest_crawl_subranges`, not to the hybrid coordinator below.
+- **Store:** `ingest_crawl_subranges` writes one batch per `IMMEDIATE` transaction, after checking the disk reserve. It reads what is already stored once per batch, matches multipart files in memory and writes derived rows directly, with triggers off. A new trigger on `files`, `file_segments` or `article_locations` therefore needs its effect added there. [Crawl ingest](../crates/engine/src/catalog/crawl_ingest.rs)
+
+## Catalog reads at scale
+- **Position, not offset:** File pages walk an index of `files` or `file_groups` from the last row shown, so page depth and concurrent crawl commits do not matter. A policy change still expires a cursor. [Browse](../crates/engine/src/catalog/browse.rs)
+- **Counts:** One scan per population fills the total, buckets and facets, and is cached. A page never waits for a slow count; it returns `pending`, and `/api/v1/query/summary` delivers the count. [Aggregates](../crates/engine/src/catalog/aggregate.rs)
+- **Message-ID index:** `articles.message_id` has no SQL index. Look Message-IDs up through `catalog.messages`, never with SQL. [Message index](../crates/engine/src/catalog/message_index.rs)
+- **Handlers:** Every API handler runs off the async runtime, and reads use the reader pool instead of the writer.
 
 ## Phase 2B: Hybrid Hot SQLite / Cold RocksDB Topology
+Library and benchmark only. The application does not use it; see [ADR-003](decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md).
 - **Hot (SQLite):** `<hot_root>/catalog/catalog.db` keeps the relational, user-visible and policy state (files, sets, groups, policies, jobs) plus the `hybrid_meta` publication row.
 - **Cold (RocksDB):** `bindiggity-cold-store` holds high-volume per-article facts in 10 data column families (`cf_mid`, `cf_art`, `cf_loc`, `cf_loc_by_id`, `cf_loc_override`, `cf_art_loc`, `cf_seg`, `cf_art_seg`, `cf_unpromoted`, `cf_stage`) plus `default` for pairing metadata. Every file operation goes through the contained Env (see [SECURITY_MODEL.md](SECURITY_MODEL.md)). [Column families](../crates/cold-store/src/cf.rs)
 - **Roots:** The cold root defaults to `<hot_root>/cold`. `BINDIGGITY_COLD_ROOT` may name a disjoint directory on another volume. `validate_cold_root` rejects overlap and redirection, and startup validates an explicit setting. `DualRootConfig.path_slot_mapping` records the RocksDB directory slots. Prefer an OS-level spanned pool so the store stays one directory (slot 0). The runtime does not yet open the cold store from `DualRootConfig`. [Dual root configuration](../crates/engine/src/storage/private_root.rs)

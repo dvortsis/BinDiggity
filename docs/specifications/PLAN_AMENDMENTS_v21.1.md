@@ -8,26 +8,14 @@ The v21 plan is kept byte-identical because `docs/requirements/registry.yaml` is
 
 v21's header says "not yet implemented or qualified". That is out of date in one direction, and the later "Qualified" and "Stages 1–4 Complete" labels are out of date in the other. The accurate statement is:
 
-- **Implemented and exercised by automated tests:** private storage root, SQLite catalog and migrations 1–9, provider CRUD and credential vault, TLS NNTP client, header crawl, yEnc reconstruction, grouping, query and browse (four content tabs, four projections), policies (hide, block, protect, purge), sandboxed thumbnails, Range delivery with revocation, managed downloads, NZB import and export, archive listing, Tier A and Tier B backup, authentication for loopback and Docker modes, hardened container.
+- **Implemented and exercised by automated tests:** private storage root, SQLite catalog and its migrations, provider CRUD and credential vault, TLS NNTP client, header crawl, yEnc reconstruction, grouping, query and browse (four content tabs, four projections), policies (hide, block, protect, purge), sandboxed thumbnails, Range delivery with revocation, managed downloads, NZB import and export, archive listing, Tier A and Tier B backup, authentication for loopback and Docker modes, hardened container.
 - **Implemented as libraries but not connected to the running application:** the hybrid RocksDB cold store (§2), `retrieve_verified_range`, the endpoint circuit breaker, resource-profile limits and seven of the nine automation switches (§4).
 - **Not implemented:** see §5.
 - **Qualification:** no requirement has recorded per-requirement evidence. All 411 acceptance checks in `test_matrix.yaml` have `evidence_path: null` and 396 are `pending`; `validate_traceability.py` checks structure only (F-002). "Qualified" in `QUALIFICATION_REPORT.md` means "the phase gate suites passed and an independent review approved", not "each requirement was verified". Do not describe a requirement as verified until its matrix row carries an evidence path.
 
-## 2. Hybrid cold store: decision required (ADR-003)
+## 2. Hybrid cold store: decided by measurement (ADR-003)
 
-The "unlimited articles" work added about 10k lines and a static RocksDB build (`crates/cold-store`, `catalog/hybrid_*`). The shipped binary validates `BINDIGGITY_COLD_ROOT` and then opens the SQLite-only catalog. v21 never mentions RocksDB and no requirement or ADR covers it (F-003).
-
-The project's own 1M-article benchmark shows why it matters: on the live SQLite path browse p95 is 737 ms and thread expansion 1,435 ms, against budgets of 250 ms and 300 ms (ADR-002). The hybrid path measured about 2 ms but only inside a benchmark harness.
-
-The owner must choose one before further storage work:
-
-| Option | Consequence |
-|---|---|
-| **A. Commit to the cutover** | Rewrite the SQL read paths that join article-level tables, wire `HybridCoordinator` into crawl and browse, connect matched backup, re-run the 1M benchmark through the HTTP API. Large. Unblocks the scale claims. |
-| **B. Park it behind a default-off cargo feature** (recommended until A is scheduled) | Shipped binary drops RocksDB, builds in a fraction of the time, and the documented ceiling becomes "about 100k files per browse population". Remove `BINDIGGITY_COLD_ROOT` from templates. Small. |
-| C. Leave as is | Every build and image carries an unused database engine, and templates expose a setting that does nothing. Not recommended. |
-
-Until then: the milestone is "hybrid store built and benchmarked; runtime cutover not started", and work on query performance (F-005) or stored yEnc ranges should wait, because both have hybrid-side equivalents and would be done twice.
+SQLite stays the only authoritative catalog, and RocksDB holds a derived Message-ID index. At 10 million synthetic articles browse p95 is 117 ms and thread expansion 45 ms, against budgets of 250 ms and 300 ms (ADR-002). The hybrid store is not connected to the application. Its remaining advantage is disk space, about a third of SQLite's. Figures, limits and the conditions for reopening the decision are in [ADR-003](../decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md).
 
 ## 3. Corrections to the plan text
 
@@ -40,7 +28,7 @@ Until then: the milestone is "hybrid store built and benchmarked; runtime cutove
 | §13.1 line 719 (login rate limit), line 725 (session expiration) | Now implemented: 10 failed password logins per minute across all clients, then `429`; password sessions expire after 7 days idle or 30 days total, at most 32 kept. These values are provisional and fall under DEC-002. |
 | §13.2 (credentials at rest) | Encrypted with DPAPI on Windows only. On Linux and Docker the vault is plaintext inside the owner-only root. An encrypted key file is roadmap item R6. |
 | §17.2 (observability) | Before this audit no log subscriber was installed and every event was dropped. Structured logs now go to stderr (`BINDIGGITY_LOG`). Subjects, filenames, message-IDs and credentials must stay out of log fields (SEC-009). |
-| §9.5 (pagination consistency) | Browse cursors are offset-based and are rejected when the catalog revision changes. While a crawl is committing, paging past page 1 keeps resetting to page 1 (F-004). Keyset cursors are roadmap item R3. |
+| §9.5 (pagination consistency) | File pages and threads continue from the last row shown, so a running crawl does not disturb them (F-004 resolved). A change of hide or block rules still returns to page 1. Pages of sets use an offset and still restart when the catalog changes. |
 | §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is `bindiggity-app --restore-tier-b`, run while the application is stopped; there is no retention. A daily Tier A backup can be turned on; Tier B is manual. |
 | §18 (verification) | CI ran on Windows only, so the Linux sandbox, container filesystem checks and all `cfg(unix)` code were never compiled or tested automatically; Linux `clippy -D warnings` was failing. CI now runs both platforms and builds the binaries the suites need. |
 
@@ -77,17 +65,17 @@ Ordered by dependency. "Done" items were completed with the audit.
 
 **R1. Operability and safety fixes (done).** Download crash recovery at startup, logging, NNTP session reuse, per-segment size cap, retry backoff, graceful shutdown re-queue, login throttling, session expiry, case-insensitive sender/subject/extension predicates, Linux CI, `--hash-password`, `--version`.
 
-**R2. Owner decisions.** DEC-001 licence. DEC-002 defaults (now including session and throttle values). ADR-003 hybrid store (§2). Build, defer or descope each row in §5. These gate everything below.
+**R2. Owner decisions.** DEC-001 licence. DEC-002 defaults (now including session and throttle values). Build, defer or descope each row in §5. These gate everything below.
 
 **R3. Correctness before scale.**
 1. Subject parser: stop treating a `[n/m]` file index as a yEnc part marker (F-006). Needs independently written fixtures.
-2. Keyset browse cursors so paging survives a running crawl (F-004).
+2. Done, except for pages of sets: keyset browse cursors so paging survives a running crawl (F-004).
 3. Lenient overview rows: tolerate empty or non-numeric `Bytes`/`Lines` (F-013). Confirm against a real provider first.
 4. Done: Tier B restore command with round-trip and rejection tests (F-015).
 
 **R4. Retrieval.** Stream segments to the staging file instead of memory, removing the 128 MiB ceiling; bounded parallel segment fetch; cache or stream files between 64 and 128 MiB instead of re-downloading per Range request.
 
-**R5. Concurrency.** Move synchronous SQLite and filesystem work in HTTP handlers onto `spawn_blocking`; stop pure reads taking the writer mutex; run crawl and download jobs concurrently under the resource profile, which also makes §4's limits real. Add a persisted `not_before` time for job retries.
+**R5. Concurrency.** Done: HTTP handlers run off the async runtime and pure reads use the reader pool. Run crawl and download jobs concurrently under the resource profile, which also makes §4's limits real. Add a persisted `not_before` time for job retries.
 
 **R6. Release readiness.** Advisory scanning in CI (`cargo deny check advisories`), digest-pinned base images, SBOM and notices, image publishing under an owned namespace (the Unraid template currently points at `ghcr.io/bindiggity/bindiggity`, which this project does not demonstrably own), encrypted credential vault on Linux, upgrade and rollback procedure with a pre-migration backup, Argon2 parameter floor, removal of self-test operations from the production worker.
 
@@ -95,4 +83,4 @@ Ordered by dependency. "Done" items were completed with the audit.
 
 ## 7. Release gate
 
-Not ready for release. Blocking: R2 decisions, R3 items 1–2, R4 ceiling removal or an explicit documented limit accepted by the owner, R6 licence and image namespace, and R7 evidence for whatever scope the release claims.
+Not ready for release. Blocking: R2 decisions, R3 item 1, R4 ceiling removal or an explicit documented limit accepted by the owner, R6 licence and image namespace, and R7 evidence for whatever scope the release claims.

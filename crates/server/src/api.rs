@@ -309,6 +309,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             axum::routing::put(update_provider).delete(delete_provider),
         )
         .route("/api/v1/query/summary", post(query_summary))
+        .route("/api/v1/query/matches", post(query_matches))
         .route("/api/v1/query/facets", post(query_facets))
         .route("/api/v1/query/thread-nodes", post(thread_nodes))
         .route("/api/v1/categories/policy", post(category_policy))
@@ -771,6 +772,31 @@ async fn query_summary(
     let mut body = summary_fields(summary);
     body["meta"] = json!(meta);
     Ok(json_ok(body))
+}
+
+#[derive(Deserialize)]
+struct MatchRequest {
+    query: QueryPayload,
+    file_ids: Vec<FileId>,
+}
+
+/// Which of the named files a query matches.
+async fn query_matches(
+    State(s): State<Arc<AppState>>,
+    Json(MatchRequest { query, file_ids }): Json<MatchRequest>,
+) -> ApiResult {
+    let (ast, search_phrase, branch, _) = query.into_parts();
+    if !SqliteCatalog::browses_by_position(&ast) {
+        return Err(invalid("only a file query can be matched against files").into());
+    }
+    let request = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: search_phrase.as_deref(),
+        branch: branch.as_ref(),
+        cursor: None,
+    };
+    let (meta, file_ids) = s.catalog.matching_files(request, &file_ids)?;
+    Ok(json_ok(json!({ "meta": meta, "file_ids": file_ids })))
 }
 
 async fn query_handler(

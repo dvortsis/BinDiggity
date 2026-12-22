@@ -1,0 +1,59 @@
+area: storage-and-browsing
+entries:
+- id: DAT-001
+  status: met
+  tests:
+  - crates/engine/src/catalog/browse_tests.rs::message_ids_are_found_after_a_crash_a_restore_and_a_foreign_insert
+  - crates/engine/src/catalog/browse_tests.rs::crawl_batches_group_parts_and_cross_posts_and_keep_derived_rows
+  - crates/engine/src/catalog/tests.rs::ingest_crawl_batch_replay_ignores_advisory_byte_drift_and_rejects_message_id_change
+- id: DAT-002
+  status: met
+  tests:
+  - crates/engine/src/catalog/browse_tests.rs::crawl_batches_group_parts_and_cross_posts_and_keep_derived_rows
+  - crates/engine/src/catalog/tests.rs::ingest_crawl_batch_replay_ignores_advisory_byte_drift_and_rejects_message_id_change
+- id: DAT-013
+  status: partial
+  tests:
+  - crates/engine/src/catalog/browse_tests.rs::message_ids_are_found_after_a_crash_a_restore_and_a_foreign_insert
+  - crates/engine/src/catalog/browse_tests.rs::the_newsgroup_projection_follows_every_change
+  gap: The Message-ID index is rebuilt automatically. The newsgroup projection is checked against its source in tests, but the application has no command that rebuilds it.
+- id: DAT-022
+  status: met
+  tests:
+  - crates/engine/src/catalog/tests.rs::exact_subrange_states_sender_dictionary_and_atomic_replay
+  - crates/engine/src/catalog/tests.rs::crawl_plans_fill_crash_gaps_and_respect_owned_leases
+  - crates/engine/src/catalog/tests.rs::ingest_batch_reingest_is_strict_noop_srl_003
+  - crates/engine/src/catalog/browse_tests.rs::message_ids_are_found_after_a_crash_a_restore_and_a_foreign_insert
+- id: PRD-012
+  status: partial
+  tests:
+  - crates/engine/src/catalog/browse_tests.rs::every_sort_and_scope_pages_like_a_full_sort
+  - crates/engine/src/catalog/browse_tests.rs::paging_continues_while_a_crawl_commits
+  - crates/engine/src/catalog/browse_tests.rs::a_browse_request_evaluates_its_population_once
+  - crates/engine/src/catalog/browse_tests.rs::slow_counts_never_hold_the_page
+  - crates/engine/src/catalog/browse_tests.rs::reads_finish_while_a_crawl_commit_holds_the_writer
+  - crates/server/src/api.rs::a_blocked_handler_leaves_the_runtime_running
+  files:
+  - docs/decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md
+  - crates/engine/examples/bench_unlimited.rs
+  gap: Measured up to 10 million synthetic articles, not on a full historical newsgroup.
+- id: SRL-003
+  status: met
+  tests:
+  - crates/engine/src/catalog/tests.rs::ingest_batch_reingest_is_strict_noop_srl_003
+  - crates/engine/src/catalog/tests.rs::exact_subrange_states_sender_dictionary_and_atomic_replay
+  - crates/engine/src/catalog/browse_tests.rs::crawl_batches_group_parts_and_cross_posts_and_keep_derived_rows
+- id: SRL-004
+  status: partial
+  tests:
+  - crates/engine/src/catalog/tests.rs::synthetic_corpus_10k_checkpoint_passive_and_dbstat_telemetry
+  - crates/engine/src/catalog/tests.rs::runtime_page_size_cache_and_disk_admission
+  gap: Log size and checkpoint progress are reported, and new batches stop at the free-space reserve. There are no thresholds on the size of the log itself.
+- id: SRL-035
+  status: partial
+  files:
+  - crates/engine/examples/bench_unlimited.rs
+  - docs/decisions/ADR-003-sqlite-catalog-with-derived-rocksdb-index.md
+  tests:
+  - crates/engine/src/catalog/tests.rs::synthetic_corpus_is_deterministic_and_seed_sensitive
+  gap: Measured at 1 and 10 million articles. 100 million, 1 billion and mixed media or download load were not run.
