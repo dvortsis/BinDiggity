@@ -8,7 +8,7 @@ A private, single-user Usenet binaries browser. It crawls newsgroup headers from
 
 - NZB export is the only handoff to SABnzbd or NZBGet; there is no direct connection to them.
 - The catalog is SQLite only. It is fast to about 100k files per query population and slows beyond that; the RocksDB cold tier that fixes this is built but not connected.
-- Provider passwords are encrypted at rest on Windows (DPAPI) but not on Linux/Docker, where they are protected by file permissions only.
+- Provider passwords are always encrypted at rest on Windows (DPAPI). On Linux and Docker they are encrypted only if you set `BINDIGGITY_VAULT_KEY_FILE`; otherwise file permissions protect them.
 - Videos that the browser cannot play directly are repackaged or converted on Linux and Docker only, not on Windows. Conversion is off until you allow it in Settings.
 
 ## Layout
@@ -58,7 +58,9 @@ Logs go to standard error. Set `BINDIGGITY_LOG` to `warn`, `info` (default) or `
 
 ## Licence
 
-Not yet chosen (owner decision DEC-001). Until a licence file is added, no rights are granted to copy or redistribute this code.
+BinDiggity is free software under the [GNU General Public License, version 3](LICENSE) or, at your option, any later version. It comes with no warranty.
+
+The Docker image also contains third-party software under its own licences. They are listed in `/app/third-party/THIRD_PARTY_NOTICES.txt`, and FFmpeg's licence and source are in `/app/third-party/ffmpeg/`.
 
 ## Security
 

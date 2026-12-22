@@ -74,6 +74,7 @@ async function flushAsync(): Promise<void> {
 const cacheStats = {
   payload_entries: 1, payload_bytes: 2_000_000, payload_budget_bytes: 10_000_000,
   thumbnail_entries: 1, thumbnail_bytes: 500_000, thumbnail_budget_bytes: 1_000_000,
+  thumbnail_disk_entries: 20, thumbnail_disk_bytes: 300_000, thumbnail_disk_budget_bytes: 500_000_000,
 };
 
 function downloadInspectorResponse(url: string) {
@@ -98,7 +99,7 @@ async function setupWorkspace() {
         return Response.json({ jobs: [] }, { status: 201 });
       }
       if (url === "/api/v1/cache/purge") {
-        return Response.json({ stats: { ...cacheStats, payload_bytes: 0, thumbnail_bytes: 0 } });
+        return Response.json({ stats: { ...cacheStats, payload_bytes: 0, thumbnail_bytes: 0, thumbnail_disk_entries: 0, thumbnail_disk_bytes: 0 } });
       }
       const auxiliary = downloadInspectorResponse(url);
       if (auxiliary) return auxiliary;
@@ -551,14 +552,15 @@ describe("BinDiggity browsing & grouping workspace", () => {
     await openSection(root, "Downloads", "Cache");
     const rows = () => [...byLabel(root, "Cache statistics").querySelectorAll("tbody tr")].map(row =>
       [...row.children].map(cell => cell.textContent));
-    expect(rows()[0]).toEqual(["Payload", "1", "2 MB", "10 MB"]);
+    expect(rows()[0]).toEqual(["Files in memory", "1", "2 MB", "10 MB"]);
     await clickAndFlush(button(root, "Purge Cache"));
     expect(calls.some(c => c.url.endsWith("/cache/purge"))).toBe(false);
     await clickAndFlush(button(root, "Confirm Purge Cache"));
     expect(calls).toContainEqual(expect.objectContaining({
       method: "POST", url: "/api/v1/cache/purge", csrf: "csrf-test-token",
     }));
-    expect(rows()).toEqual([["Payload", "1", "0 B", "10 MB"], ["Thumbnail", "1", "0 B", "1 MB"]]);
+    expect(rows()).toEqual([["Files in memory", "1", "0 B", "10 MB"],
+      ["Thumbnails in memory", "1", "0 B", "1 MB"], ["Thumbnails on disk", "0", "0 B", "500 MB"]]);
   });
 
   it("recovers cleanly to page 1 with no error when hiding a file from page 2 triggers 409 stale_revision", async () => {
@@ -954,6 +956,7 @@ async function setupPhase5Workspace() {
           estimated_bytes_per_article: 512,
         });
       }
+      if (url === "/api/v1/storage/retention") return Response.json({ rules: [], hold: null });
       if (url === "/api/v1/storage/prune/plan") {
         return Response.json({ eligible_files: 12, eligible_articles: 340, affected_ranges: 3, skipped_protected_files: 2 });
       }
@@ -1252,24 +1255,26 @@ describe("Phase 5 complete-product workspace", () => {
     act(() => root.querySelector<HTMLInputElement>('input[aria-label="Select file p1.jpg"]')!.click());
 
     const view = await openSection(root, "Downloads", "NZB");
-    const fileInput = byLabel<HTMLInputElement>(view, "NZB file");
+    const fileInput = view.querySelector<HTMLInputElement>('.nzb-picker input[type="file"]')!;
     expect(fileInput.getAttribute("accept")).toBe(".nzb");
+    expect(fileInput.multiple).toBe(true);
     const nzbXml = "<nzb><file subject=\"set [1/2]\"/></nzb>";
     Object.defineProperty(fileInput, "files", { value: [new File([nzbXml], "set.nzb")], configurable: true });
     act(() => fileInput.dispatchEvent(new Event("change", { bubbles: true })));
     await flushAsync();
     await flushAsync();
-    expect(byLabel<HTMLTextAreaElement>(view, "NZB XML").value).toBe(nzbXml);
-
-    await clickAndFlush(button(view, "Preview NZB"));
     expect(lastCall(calls, "POST", "/api/v1/nzb/preview")).toMatchObject({ csrf: "csrf-p5", body: { xml: nzbXml } });
+    expect(view.textContent).toContain("2 files, at least 3 MB");
+    expect(calls.some(c => c.url === "/api/v1/nzb/import")).toBe(false);
+    const contents = view.querySelector<HTMLDetailsElement>(".nzb-details")!;
+    await act(async () => { contents.open = true; contents.dispatchEvent(new Event("toggle")); });
     expect(view.textContent).toContain("nzb_photo.jpg");
     expect(view.textContent).toContain("Segments42");
 
-    setFieldValue(byLabel<HTMLInputElement>(view, "Target group (optional)"), "alt.binaries.test");
+    setFieldValue(view.querySelector<HTMLInputElement>('input[aria-describedby="nzb-group-help"]')!, "alt.binaries.test");
     await clickAndFlush(button(view, "Import NZB"));
     expect(lastCall(calls, "POST", "/api/v1/nzb/import").body).toEqual({ xml: nzbXml, group_name: "alt.binaries.test" });
-    expect(view.textContent).toContain("Imported 2 file(s)");
+    expect(view.textContent).toContain("Imported 2 files, 42 articles.");
 
     await clickAndFlush(button(view, "Export Selected NZB"));
     expect(lastCall(calls, "POST", "/api/v1/nzb/export").body).toEqual({ file_ids: ["301"] });

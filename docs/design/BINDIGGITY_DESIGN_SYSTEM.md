@@ -39,6 +39,7 @@ Header and Browse indicators show only recorded facts. Provider "online" state, 
 | `ProvidersPanel.tsx` | Provider and credential management in Settings → Providers. Follow/crawl in Newsgroups. Both consume one provider inventory. |
 | `WorkflowViews.tsx` → `SavedScopesView` | Saved searches, Bookmarks and Virtual scopes, with contextual save/bookmark actions in Browse. |
 | `WorkflowViews.tsx` → `NzbArchivesView`, `ArchiveEntriesTable`, `loadArchiveEntries` | Downloads → NZB, Job Details and Browse → Archive Details. Contextual inspection and manual ID lookup use the same loader and table. |
+| `NzbIntake.tsx`, `NzbDropTarget.tsx` | The NZB file list in Downloads → NZB and the drop overlay over the canvas. `App.tsx` owns the list. |
 | `ThemesSettings.tsx` → appearance, profiles, switches, stats and evidence | Settings → Appearance, Automation and Providers → Contribution; Rules & review → Decision evidence. Retain Refresh Activity. |
 | `ThemesSettings.tsx` → `PoliciesPanel` | Rules & review → Rules. File → Protect opens the same authoring preview with its target filled in. |
 | `StorageBackupPanel.tsx` | Settings → Storage → Diagnostics, Maintenance, Prune and Backups. |
@@ -82,7 +83,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `splitSet` | `POST /sets/{setId}/split` | Confirm Split Set with selected file IDs and optional title; inspect returned new set. |
 | `mergeSets` | `POST /sets/merge` | Confirm Merge Sets with target, sources and optional title; inspect returned target. |
 | `mediaUrl` | URL builder `/media/{fileId}` | Authenticated full image or native video source, including range seeking. |
-| `thumbnailUrl` | URL builder `/media/{fileId}/thumbnail?edge={edge}` | Lazy photo thumbnails, default edge 256. Named fallback on failure. |
+| `thumbnailUrl` | URL builder `/media/{fileId}/thumbnail?edge={edge}` | Lazy photo thumbnails, edge 256, or 512 when tile width × pixel ratio is over 256. `.media-tile` fixes the slot, fades the picture in and carries the GIF badge. Named fallback on failure. |
 | `hideFile` | `POST /files/{fileId}/hide` | File menu/Viewer → Hide; refresh Browse and personal hidden inventory, offer Undo. |
 | `unhideFile` | `POST /files/{fileId}/unhide` | Hide Undo and Rules & review → Hidden files → Unhide. |
 | `blockFile` | `POST /files/{fileId}/block` | Confirm Block File. Close affected media; refresh results and rules. Recovery uses the corresponding logical-file block rule. |
@@ -109,7 +110,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `enqueueDownload` | `POST /downloads` | Download a file from Browse, member preview or Viewer. Optional advanced `dest_rel_path`. |
 | `enqueueManifestDownload` | `POST /downloads` | Queue Manifest Downloads using the frozen `manifest_id`. Show returned jobs. |
 | `deleteLocalCopy` | `DELETE /downloads/{localCopyId}` | Confirm Delete Local Copy against the **copy ID** and managed relative path. |
-| `getCacheStats` | `GET /cache/stats` | Payload/thumbnail entries, bytes and respective budgets. |
+| `getCacheStats` | `GET /cache/stats` | Entries, bytes and budgets of files in memory, thumbnails in memory and thumbnails on disk. |
 | `purgeCache` | `POST /cache/purge` | Confirm Purge Cache. Update both categories from returned `stats`. |
 | `previewNzb` | `POST /nzb/preview` | Preview local `.nzb` or pasted XML. |
 | `importNzb` | `POST /nzb/import` | Explicit import of XML with optional group. Show actual imported files/articles and refresh catalog. |
@@ -504,7 +505,7 @@ While the document is visible and authenticated, poll `listJobs()` **every 5 sec
 |---|---|---|
 | Queue | Show `header_crawl`, `grouping_refresh`, `file_retrieve`, `file_download`, job ID, state, attempts, times, progress and errors. Queued/running allow Pause or Cancel; paused allows Resume or Cancel. | Succeeded/failed/cancelled are terminal in these controls. Respect `changed:false`. Preserve focus in a refreshed row. A background poll must not overwrite a newer mutation response. |
 | Local copies | Managed path, file and copy IDs, bytes, verified time, hash and state. Copy deletion and metadata purge use different identities and named confirmations. | Distinguish multiple copies of one file. Server refusal remains visible. Refresh before claiming removal on ambiguous outcomes. |
-| NZB intake | Choose `.nzb` or paste XML, optional group. Preview file/segment counts, declared bytes, unknown-size files, existing overlaps and per-file subject/name, type, groups, counts and size. Import explicitly. | Replacing file/XML invalidates prior preview. Read/parse errors preserve correctable inputs. Never infer missing byte sizes. |
+| NZB intake | Choose several `.nzb` files, drop them anywhere in the window, or paste text. A drop shows an overlay on the canvas and opens this view. Each file is a row with its file count and size, and a Contents disclosure with segments, unknown sizes, overlaps and per-file facts. **Import** and **Import all** are explicit. | At most 20 files at once. Other file types and files already listed are named and skipped. Each file has its own request, so a bad one never blocks the rest. The list survives a visit to another section. Never infer missing byte sizes. Drops are refused while a dialog is open. |
 | NZB export | Enable for explicit file IDs, return XML in labeled read-only field, show returned file count and offer **Save .nzb file** with `bindiggity-export.nzb`. | Set projections require resolved files. Exported XML is data. |
 | Supplemental NZB | In Job Details prefill ID. Manual path requires a valid decimal ID. Show the target and attach only on explicit action. | Report actual `added_segments`, including zero. Preserve input for correctable job/XML errors during the authenticated session. |
 | Cache | Show payload and thumbnail counts, usage and separate budgets. Confirm Purge Cache, then use returned stats. | Preserve stale readings on failure. Do not conflate cached payload with a managed local copy. |
