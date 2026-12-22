@@ -9,14 +9,19 @@ use tokio::{
 /// A normal start is faster than this. Until then a request waits for the application itself.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// Colours are the Modern skin's, because the visitor's own skin is not known yet.
 const PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width\"><meta http-equiv=\"refresh\" content=\"5\">\
 <title>BinDiggity is starting</title>\
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34em;margin:15vh auto;padding:0 1em;\
-color-scheme:light dark}</style></head><body><h1>BinDiggity is starting</h1>\
+<style>:root{color-scheme:light dark;--bg:#f2f3f8;--surface:#fff;--text:#161b30;--muted:#535a6e}\
+@media (prefers-color-scheme:dark){:root{--bg:#0e1222;--surface:#171c30;--text:#f3f4fa;--muted:#b4b9cc}}\
+body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:15vh 16px 16px;background:var(--bg);color:var(--text)}\
+main{max-width:32rem;margin:auto;padding:24px;border-radius:12px;background:var(--surface)}\
+h1{margin:0;font-size:1.5rem;line-height:1.2}p{margin:12px 0 0;color:var(--muted)}</style></head>\
+<body><main><h1>BinDiggity is starting</h1>\
 <p>After an update it may first have to upgrade its catalog. With many millions of articles \
 that takes several minutes.</p>\
-<p>Please leave it running. This page opens BinDiggity when it is ready.</p></body></html>";
+<p>Please leave it running. This page opens BinDiggity when it is ready.</p></main></body></html>";
 
 /// Answer every request with the page. Runs until it is dropped.
 pub(crate) async fn answer_while_starting(listener: &TcpListener) {
