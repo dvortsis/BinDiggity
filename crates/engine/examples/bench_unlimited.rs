@@ -5,8 +5,8 @@
 //! the cold-store directory) after commits and maintenance operations.
 #![recursion_limit = "256"]
 use bindiggity_contracts::{
-    AttributeKey, ContentType, EpochId, FieldPredicate, GroupId, MemberExpr, NullOrdering,
-    Projection, QueryAst, QueryScope, SortDirection, SortKey,
+    AttributeKey, ContentType, ContractError, EpochId, FieldPredicate, GroupId, MemberExpr,
+    NullOrdering, Projection, QueryAst, QueryScope, SortDirection, SortKey,
 };
 use bindiggity_engine::{
     catalog::{
@@ -51,6 +51,8 @@ struct Options {
     /// Print read and disk figures each time the catalog reaches 1, 2 or 5 times a power of ten.
     growth: bool,
     skip_removal: bool,
+    /// Time first requests, exact counts and removal steps on a catalog that already exists.
+    probe: Option<PathBuf>,
 }
 
 impl Options {
@@ -67,6 +69,7 @@ impl Options {
             keep_dir: false,
             growth: false,
             skip_removal: false,
+            probe: None,
         };
         let mut args = env::args().skip(1);
         while let Some(flag) = args.next() {
@@ -114,6 +117,7 @@ impl Options {
                     options.batch_size = value.parse::<usize>()?.clamp(1, MAX_INGEST_BATCH)
                 }
                 "--dir" => options.dir = PathBuf::from(value),
+                "--probe" => options.probe = Some(PathBuf::from(value)),
                 _ => return Err(format!("invalid argument {flag} {value}").into()),
             }
         }
@@ -570,14 +574,19 @@ fn growth_reads(cat: &SqliteCatalog, group: GroupId) -> Result<Value> {
         cat.browse_files(request, AggregateWait::default())?;
         out[format!("{name}_first_ms")] = json!(ms(counting.elapsed()));
         let long = Duration::from_secs(3600);
-        cat.browse_summary(
+        let (_, summary) = cat.browse_summary(
             request,
             AggregateWait {
                 small: long,
                 large: long,
             },
         )?;
-        out[format!("{name}_count_ms")] = json!(ms(counting.elapsed()));
+        // While a crawl runs, a costly count is refreshed only now and then, and the page
+        // shows the last one. Only a count of this very revision is a measurement.
+        if summary.total_is_exact {
+            out[format!("{name}_count_ms")] = json!(ms(counting.elapsed()));
+            out[format!("{name}_total")] = json!(summary.total);
+        }
         for _ in 0..SAMPLES {
             let started = Instant::now();
             // A page can come back empty with a cursor. The interface then asks again.
@@ -1744,8 +1753,51 @@ mod hybrid {
     }
 }
 
+/// Reads of a catalog opened by a new process, then newsgroup removal in steps. This changes
+/// the catalog, so give it a copy.
+fn probe(dir: &Path) -> Result<Value> {
+    const STEPS: usize = 30;
+    let cat = SqliteCatalog::open(dir)?;
+    let mut out = json!({});
+    let group = GroupId(cat.with_reader(|db| {
+        db.query_row(
+            "SELECT group_id FROM group_file_counts GROUP BY group_id ORDER BY sum(file_count) DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| ContractError::Persistence(e.to_string()))
+    })?);
+    out["reads"] = growth_reads(&cat, group)?;
+    let started = Instant::now();
+    cat.begin_group_removal(group)?;
+    out["removal_begin_ms"] = json!(ms(started.elapsed()));
+    let mut cursor = Default::default();
+    let (mut steps, mut files, mut articles) = (Vec::new(), 0, 0);
+    while steps.len() < STEPS {
+        let started = Instant::now();
+        let Some(step) = cat.remove_group_step(group, cursor, 20_000)? else {
+            break;
+        };
+        steps.push(started.elapsed());
+        cursor = step.next;
+        files += step.deleted_file_ids.len();
+        articles += step.deleted_articles;
+    }
+    out["removal_steps"] = json!(steps.len());
+    out["removal_step_p50_ms"] = json!(percentile(&steps, 50));
+    out["removal_step_max_ms"] = json!(percentile(&steps, 100));
+    out["removed_files"] = json!(files);
+    out["removed_articles"] = json!(articles);
+    out["removed_articles_per_sec"] =
+        json!(articles as f64 / steps.iter().sum::<Duration>().as_secs_f64());
+    Ok(out)
+}
+
 fn run() -> Result<Value> {
     let options = Options::parse()?;
+    if let Some(dir) = &options.probe {
+        return probe(dir);
+    }
     // Create an exclusively owned child even when --dir names an existing directory.
     let parent = std::path::absolute(&options.dir)?;
     fs::create_dir_all(&parent)?;

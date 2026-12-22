@@ -174,11 +174,11 @@ async fn fetch_all(
         return first.map(|_| Vec::new()).map_err(|e| e.error);
     }
     out[0] = Some(first);
-    let lanes = pools[0].connection_limit().clamp(1, MEMORY_LANES);
     let mut rest = (1..ids.len()).collect::<std::collections::VecDeque<_>>();
     let mut running = tokio::task::JoinSet::new();
     let mut buffered = 0u64;
     loop {
+        let lanes = Pool::lanes(pools, MEMORY_LANES);
         while running.len() < lanes && !rest.is_empty() {
             let depth = (rest.len() / lanes).clamp(1, fetch::PIPELINE_DEPTH);
             let batch: Vec<usize> = rest.drain(..depth.min(rest.len())).collect();
@@ -188,6 +188,9 @@ async fn fetch_all(
                 let results = fetch::fetch_batch(&pools, &wanted, |_, d| Ok(d)).await;
                 batch.into_iter().zip(results).collect::<Vec<_>>()
             });
+        }
+        if !rest.is_empty() {
+            pools[0].note_shortage();
         }
         let Some(done) = running.join_next().await else {
             break;

@@ -491,8 +491,6 @@ async fn serve_sim(
     connections: usize,
     fault: Option<bindiggity_nntp_sim::SimFault>,
 ) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
-    use crate::nntp::{Endpoint, Pool};
-    use bindiggity_contracts::ProviderEndpointId;
     use bindiggity_nntp_sim::{SimConfig, SimServer};
     let sim = SimServer::start(SimConfig {
         groups: [(group.name.clone(), group)].into(),
@@ -501,13 +499,24 @@ async fn serve_sim(
     })
     .await
     .unwrap();
+    let pool = sim_pool(&sim, sim.addr.port(), connections);
+    (sim, pool)
+}
+
+fn sim_pool(
+    sim: &bindiggity_nntp_sim::SimHandle,
+    port: u16,
+    connections: usize,
+) -> crate::nntp::Pool {
+    use crate::nntp::{Endpoint, Pool};
+    use bindiggity_contracts::ProviderEndpointId;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(sim.cert_der.clone().into()).unwrap();
-    let pool = Pool::new(
+    Pool::new(
         Endpoint {
             id: ProviderEndpointId(1),
             host: "127.0.0.1".into(),
-            port: sim.addr.port(),
+            port,
             server_name: "localhost".into(),
             credentials: None,
             compress: false,
@@ -515,8 +524,7 @@ async fn serve_sim(
         },
         std::num::NonZeroUsize::new(connections).unwrap(),
     )
-    .unwrap();
-    (sim, pool)
+    .unwrap()
 }
 
 #[tokio::test]
@@ -1060,7 +1068,7 @@ async fn catching_up_continues_from_the_newest_article_and_leaves_older_gaps_to_
 
 #[tokio::test]
 async fn oversized_crawls_are_refused_before_reading_and_scans_skip_a_huge_backlog() {
-    use super::crawl::{CrawlOptions, UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl};
+    use super::crawl::{CrawlOptions, CrawlSizing, UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl};
     use bindiggity_contracts::{EpochId, GroupId};
     // Few articles, but numbered like a group far over the limit.
     let last = UNCONFIRMED_CRAWL_LIMIT * 2;
@@ -1076,9 +1084,14 @@ async fn oversized_crawls_are_refused_before_reading_and_scans_skip_a_huge_backl
     let estimate = |options| {
         let (db, pool) = (&db, &pool);
         async move {
-            estimate_header_crawl(db, pool, "alt.binaries.test", GroupId(1), epoch, options)
+            let (group, budget) = ("alt.binaries.test", std::time::Duration::ZERO);
+            match estimate_header_crawl(db, pool, group, GroupId(1), epoch, options, budget)
                 .await
                 .unwrap()
+            {
+                CrawlSizing::Done(estimate) => estimate,
+                CrawlSizing::Searching(_) => panic!("no dates to look for"),
+            }
         }
     };
     let full = estimate(guarded).await;
@@ -1183,7 +1196,7 @@ async fn text_replies_and_introductions_are_not_listed_as_photos() {
 
 #[tokio::test]
 async fn date_windows_find_their_articles_despite_wrong_dates_and_holes() {
-    use super::crawl::{CrawlOptions, estimate_header_crawl};
+    use super::crawl::{CrawlOptions, CrawlSizing, estimate_header_crawl};
     use bindiggity_contracts::{EpochId, GroupId};
     // Ten articles an hour from 1 December 2026, with some nonsense dates and a
     // large expired stretch.
@@ -1214,11 +1227,18 @@ async fn date_windows_find_their_articles_despite_wrong_dates_and_holes() {
     let size = |options| {
         let (db, pool) = (&db, &pool);
         async move {
-            let e =
-                estimate_header_crawl(db, pool, "alt.binaries.test", GroupId(1), epoch, options)
+            // Without a budget every call makes one round and the next carries on.
+            let (group, budget) = ("alt.binaries.test", std::time::Duration::ZERO);
+            for _ in 0..15 {
+                match estimate_header_crawl(db, pool, group, GroupId(1), epoch, options, budget)
                     .await
-                    .unwrap();
-            (e.first_article, e.last_article)
+                    .unwrap()
+                {
+                    CrawlSizing::Done(e) => return (e.first_article, e.last_article),
+                    CrawlSizing::Searching(share) => assert!((0.0..=1.0).contains(&share)),
+                }
+            }
+            panic!("the search does not end");
         }
     };
     // Hour h starts at article 10h; the window reaches one hour past each end.
@@ -1294,6 +1314,154 @@ async fn crawl_stops_at_the_catalog_size_limit_and_continues_once_it_is_raised()
     crawl_options(&db, &pool, limited(u64::MAX)).await.unwrap();
     assert_eq!(count(&db, "SELECT count(*) FROM article_locations"), 3_000);
     assert_eq!(db.covered_ranges(epoch, 1, 3_000).unwrap(), [(1, 3_000)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Forward to `target`, holding back every request for `delay` like a provider
+/// that has to look for old headers. Counts the requests, handshakes included.
+async fn slow_proxy(
+    target: std::net::SocketAddr,
+    delay: std::time::Duration,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(target).await.unwrap();
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let up = async {
+                    let mut buf = vec![0; 16 * 1024];
+                    while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+                        counter.fetch_add(1, Ordering::AcqRel);
+                        tokio::time::sleep(delay).await;
+                        if to_server.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let down = tokio::io::copy(&mut from_server, &mut to_client);
+                tokio::select! { _ = up => {}, _ = down => {} }
+            });
+        }
+    });
+    (port, requests)
+}
+
+/// Live crawls ran at about 1,000 headers a second: the provider needs up to a
+/// second per request, and requests of 500 headers spent all their time waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crawl_outgrows_a_provider_that_is_slow_to_answer_and_remembers_its_speed() {
+    use super::crawl::{CrawlOptions, CrawlSizing, estimate_header_crawl};
+    use bindiggity_contracts::{EpochId, GroupId, ProviderEndpointId};
+    use std::{sync::atomic::Ordering, time::Duration};
+    const LAST: u64 = 60_000;
+    let (sim, direct) = crawl_sim(LAST, 4, &[], None).await;
+    drop(direct);
+    let (port, requests) = slow_proxy(sim.addr, Duration::from_millis(100)).await;
+    let pool = sim_pool(&sim, port, 4);
+    let dir = unique_temp_dir("slow_provider");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let options = CrawlOptions {
+        grow_requests: true,
+        ..Default::default()
+    };
+    let sizing = async || {
+        let (group, budget) = ("alt.binaries.test", Duration::ZERO);
+        let ids = (GroupId(1), EpochId(1));
+        match estimate_header_crawl(&db, &pool, group, ids.0, ids.1, options, budget)
+            .await
+            .unwrap()
+        {
+            CrawlSizing::Done(estimate) => estimate,
+            CrawlSizing::Searching(_) => panic!("no dates to look for"),
+        }
+    };
+    let guess = sizing().await;
+    assert_eq!((guess.seconds, guess.speed_measured), (60, false));
+
+    let before = requests.load(Ordering::Acquire);
+    let summary = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        GroupId(1),
+        EpochId(1),
+        500,
+        None,
+        options,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.inserted as u64, LAST);
+    assert_eq!(db.covered_ranges(EpochId(1), 1, LAST).unwrap(), [(1, LAST)]);
+    // 120 requests of 500 headers without growing, plus a few to connect.
+    let sent = requests.load(Ordering::Acquire) - before;
+    assert!(sent < 60, "{sent} requests");
+    // It left the last connection free and said that it could have used it.
+    assert!(pool.shortages() > 0);
+    let speed = db.crawl_speed(ProviderEndpointId(1)).unwrap().unwrap();
+    assert!(speed > 1_000, "{speed}/s");
+    assert!(sizing().await.speed_measured);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_raised_connection_limit_reaches_a_running_crawl_and_leaves_one_free() {
+    use bindiggity_contracts::{EpochId, GroupId};
+    use std::time::Duration;
+    const LAST: u64 = 20_000;
+    let (sim, direct) = crawl_sim(LAST, 4, &[], None).await;
+    drop(direct);
+    let (port, _) = slow_proxy(sim.addr, Duration::from_millis(50)).await;
+    let pool = sim_pool(&sim, port, 4);
+    pool.set_active_limit(2);
+    let dir = unique_temp_dir("raised_limit");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let crawl = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        GroupId(1),
+        EpochId(1),
+        200,
+        None,
+        Default::default(),
+        |_| {},
+    );
+    // Stands in for the automatic tuning: one step up for each reported shortage.
+    let (mut most, mut before_raise) = (0, 0);
+    let tuning = async {
+        loop {
+            let load = pool.load();
+            assert!(load.active < load.active_limit, "one stays free: {load:?}");
+            most = most.max(load.active);
+            if load.active_limit == 2 {
+                before_raise = most;
+            }
+            if load.active == load.active_limit - 1 && pool.shortages() > 0 {
+                pool.set_active_limit((load.active_limit + 1).min(4));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let summary = tokio::select! {
+        summary = crawl => summary.unwrap(),
+        () = tuning => unreachable!(),
+    };
+    assert_eq!(summary.inserted as u64, LAST);
+    assert_eq!((before_raise, most), (1, 3));
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -14,8 +14,8 @@ const HEALTHY_SAMPLES: u32 = 3;
 const INCREASE_COOLDOWN: Duration = Duration::from_secs(90);
 /// Wait after an increase that did not help, or after the provider refused a connection.
 const FAILED_INCREASE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
-/// An extra connection has to add at least this much throughput to be kept.
-const MIN_GAIN_PERCENT: u64 = 5;
+/// An extra connection has to add at least this much throughput to be kept, in thousandths.
+const MIN_GAIN: u64 = 50;
 /// Foreground latency above this multiple of the calm baseline counts as pressure.
 const LATENCY_PRESSURE_PERCENT: u64 = 200;
 const MIN_ERRORS_FOR_PRESSURE: u64 = 3;
@@ -28,7 +28,8 @@ pub struct EnvelopeSample {
     pub transient_errors: u64,
     /// The provider refused a connection because too many are open.
     pub connection_limit_errors: u64,
-    /// Requests that waited for a connection at the time of the sample.
+    /// Requests that waited for a connection at the time of the sample, plus one if work went
+    /// on with fewer connections than it could have used.
     pub waiting: u32,
     /// `None` when nothing was requested in the foreground.
     pub foreground_p95_ms: Option<u64>,
@@ -180,7 +181,9 @@ impl ConnectionEnvelope {
             let trial = self.trial.take()?;
             self.healthy = HEALTHY_SAMPLES;
             self.window_bytes = trial.bytes;
-            if trial.bytes * 100 < trial.baseline_bytes * (100 + MIN_GAIN_PERCENT) {
+            // Where many are open, one more cannot add 5%. Half of its fair share is enough.
+            let gain = MIN_GAIN.min(500 / u64::from(trial.previous));
+            if trial.bytes * 1000 < trial.baseline_bytes * (1000 + gain) {
                 self.next_increase = now + FAILED_INCREASE_COOLDOWN;
                 return self.lower(trial.previous, EnvelopeReason::NoGain);
             }
@@ -350,6 +353,22 @@ mod tests {
         assert!(changes.iter().all(|c| c.limit == c.previous + 1));
         assert_eq!(changes.len(), 3);
         assert_eq!(ConnectionEnvelope::new(1).limit(), 1);
+    }
+
+    #[test]
+    fn a_large_account_can_use_all_of_its_connections() {
+        let mut envelope = ConnectionEnvelope::new(50);
+        for step in 1..400 {
+            let useful_bytes = u64::from(envelope.limit()) * 10_000;
+            envelope.observe(
+                at(step),
+                EnvelopeSample {
+                    useful_bytes,
+                    ..BUSY
+                },
+            );
+        }
+        assert_eq!(envelope.limit(), 50);
     }
 
     #[test]
