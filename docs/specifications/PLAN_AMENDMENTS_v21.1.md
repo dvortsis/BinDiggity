@@ -41,7 +41,7 @@ Until then: the milestone is "hybrid store built and benchmarked; runtime cutove
 | §13.2 (credentials at rest) | Encrypted with DPAPI on Windows only. On Linux and Docker the vault is plaintext inside the owner-only root. An encrypted key file is roadmap item R6. |
 | §17.2 (observability) | Before this audit no log subscriber was installed and every event was dropped. Structured logs now go to stderr (`BINDIGGITY_LOG`). Subjects, filenames, message-IDs and credentials must stay out of log fields (SEC-009). |
 | §9.5 (pagination consistency) | Browse cursors are offset-based and are rejected when the catalog revision changes. While a crawl is committing, paging past page 1 keeps resetting to page 1 (F-004). Keyset cursors are roadmap item R3. |
-| §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is a manual stop-and-copy; there is no restore command, no retention and no scheduled backup. |
+| §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is `bindiggity-app --restore-tier-b`, run while the application is stopped; there is no retention and no scheduled backup. |
 | §18 (verification) | CI ran on Windows only, so the Linux sandbox, container filesystem checks and all `cfg(unix)` code were never compiled or tested automatically; Linux `clippy -D warnings` was failing. CI now runs both platforms and builds the binaries the suites need. |
 
 ## 4. Controls that are shown but do nothing
@@ -76,7 +76,7 @@ Ordered by dependency. "Done" items were completed with the audit.
 1. Subject parser: stop treating a `[n/m]` file index as a yEnc part marker (F-006). Needs independently written fixtures.
 2. Keyset browse cursors so paging survives a running crawl (F-004).
 3. Lenient overview rows: tolerate empty or non-numeric `Bytes`/`Lines` (F-013). Confirm against a real provider first.
-4. Tier B restore test that reopens a snapshot through `SqliteCatalog::open`, then a restore command.
+4. Done: Tier B restore command with round-trip and rejection tests (F-015).
 
 **R4. Retrieval.** Stream segments to the staging file instead of memory, removing the 128 MiB ceiling; bounded parallel segment fetch; cache or stream files between 64 and 128 MiB instead of re-downloading per Range request.
 

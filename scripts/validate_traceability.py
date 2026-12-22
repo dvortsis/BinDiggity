@@ -2,8 +2,10 @@
 """Validate traceability invariants between verbatim spec, registry.yaml, and test_matrix.yaml."""
 from __future__ import annotations
 
+import collections
 import hashlib
 import pathlib
+import re
 import sys
 import yaml
 
@@ -11,9 +13,56 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPEC_PATH = ROOT / "docs" / "specifications" / "USENET_BROWSER_MASTER_PLAN_v21.md"
 REGISTRY_PATH = ROOT / "docs" / "requirements" / "registry.yaml"
 MATRIX_PATH = ROOT / "docs" / "acceptance" / "test_matrix.yaml"
+EVIDENCE_DIR = ROOT / "docs" / "acceptance" / "evidence"
+
+
+def load_evidence(known: set[str], errors: list[str]) -> dict[str, dict]:
+    """Evidence entries by requirement ID. Every linked test and file must exist."""
+    evidence: dict[str, dict] = {}
+    for path in sorted(EVIDENCE_DIR.glob("*.yaml")):
+        for entry in yaml.safe_load(path.read_text(encoding="utf-8"))["entries"]:
+            rid, where = entry["id"], f"{path.name}: {entry['id']}"
+            if rid not in known:
+                errors.append(f"{where}: unknown requirement")
+            if rid in evidence:
+                errors.append(f"{where}: requirement already has an evidence entry")
+            evidence[rid] = entry
+            tests, files = entry.get("tests") or [], entry.get("files") or []
+            if entry["status"] not in ("met", "partial"):
+                errors.append(f"{where}: status must be met or partial")
+            if entry["status"] == "partial" and not entry.get("gap"):
+                errors.append(f"{where}: a partial entry must state its gap")
+            if entry["status"] == "met" and entry.get("gap"):
+                errors.append(f"{where}: an entry with a gap is partial, not met")
+            if not tests and not files:
+                errors.append(f"{where}: no test or file linked")
+            for name in files:
+                if not (ROOT / name).is_file():
+                    errors.append(f"{where}: missing file {name}")
+            for link in tests:
+                if not test_exists(link):
+                    errors.append(f"{where}: missing test {link}")
+    return evidence
+
+
+def test_exists(link: str) -> bool:
+    name, _, test = link.partition("::")
+    path = ROOT / name
+    if not test or not path.is_file():
+        return False
+    source = path.read_text(encoding="utf-8")
+    if path.suffix == ".rs":
+        # A test attribute, then only other attributes, then the function.
+        attribute = r"#\[(?:tokio::)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*"
+        return re.search(attribute + rf"(?:async\s+)?fn\s+{re.escape(test)}\s*\(", source) is not None
+    return any(f"{call}({quote}{test}{quote}" in source for call in ("it", "test") for quote in "\"'`")
 
 
 def main() -> int:
+    flags = set(sys.argv[1:])
+    if unknown := flags - {"--coverage", "--release"}:
+        print(f"unknown option {sorted(unknown)[0]}", file=sys.stderr)
+        return 2
     errors: list[str] = []
 
     reg = yaml.safe_load(REGISTRY_PATH.read_text(encoding="utf-8"))
@@ -86,6 +135,26 @@ def main() -> int:
             if not active or any(c["status"] != "passed" for c in active):
                 errors.append(f"{rid}: marked verified without 100% active checks passed")
 
+    evidence = load_evidence(seen_ids, errors)
+    mandatory = [r["id"] for r in reqs if r["applicability"] == "mandatory"]
+    states = {rid: evidence.get(rid, {}).get("status", "none") for rid in mandatory}
+    unmet = [rid for rid in mandatory if states[rid] != "met"]
+    if "--release" in flags and unmet:
+        errors.append(
+            f"release gate: {len(unmet)} of {len(mandatory)} mandatory requirements lack full evidence: "
+            + ", ".join(unmet)
+        )
+    if "--coverage" in flags:
+        families = collections.defaultdict(lambda: collections.defaultdict(list))
+        for rid in mandatory:
+            families[rid.split("-")[0]][states[rid]].append(rid)
+        for family, by_state in families.items():
+            print(f"{family}: " + ", ".join(f"{len(by_state[s])} {s}" for s in ("met", "partial", "none")))
+            for rid in by_state["partial"]:
+                print(f"  {rid} partial: {evidence[rid].get('gap')}")
+            if by_state["none"]:
+                print("  no evidence: " + ", ".join(by_state["none"]))
+
     if errors:
         print("TRACEABILITY VALIDATION FAILED:", file=sys.stderr)
         for e in errors[:50]:
@@ -95,6 +164,11 @@ def main() -> int:
     print(
         f"Traceability valid: {len(reqs)} unique requirements, {len(checks)} matrix checks, "
         f"0 empty-set mandatory requirements, 0 consistency errors."
+    )
+    counts = collections.Counter(states.values())
+    print(
+        f"Evidence for {len(mandatory)} mandatory requirements: {counts['met']} met, "
+        f"{counts['partial']} partial, {counts['none']} none."
     )
     return 0
 

@@ -1,4 +1,9 @@
 # cargo-deny policy for BinDiggity (ADR-001)
+[graph]
+# Our own frozen crate, whose manifest has no licence or publish field. Its
+# dependencies are shared with, and checked through, the other crates.
+exclude = ["bindiggity-contracts"]
+
 [advisories]
 version = 2
 yanked = "warn"
@@ -18,10 +23,13 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
+# The workspace itself is unpublished and its licence is an open owner decision (DEC-001).
+private = { ignore = true }
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     # Enforce DEP-013 / PRD-013: zero runtime AI/LLM/ML crates
     { name = "ort" },

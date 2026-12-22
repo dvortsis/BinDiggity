@@ -19,6 +19,7 @@ rust-version = "1.99.1"
 
 [workspace.dependencies]
 argon2 = "0.5"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 axum = "0.8.9"
 blake3 = "1.8.9"
 bytes = "1"
@@ -36,7 +37,7 @@ quick-xml = "0.42.0"
 rand = "0.9"
 rcgen = "0.13"
 rusqlite = { version = "0.44.0", features = ["bundled", "backup", "vtab"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 webpki-roots = "1"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -44,7 +45,8 @@ serde_json = "1.0"
 simd-yenc = "0.2.0"
 thiserror = "2"
 tokio = { version = "1.54.2", features = ["full"] }
-tokio-rustls = "0.26"
+# aws-lc-rs is the only crypto backend that ships; the NNTP simulator adds ring for tests.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }

@@ -11,6 +11,8 @@ mod tests;
 #[cfg(windows)]
 mod windows_acl;
 
+#[cfg(not(windows))]
+pub use credentials::use_vault_key_file;
 pub use credentials::{
     LoadedCredentials, ProviderCredentials, ProviderPoolBuildResult, build_provider_pools,
     load_credentials, remove_endpoint_credentials, set_endpoint_credentials,
