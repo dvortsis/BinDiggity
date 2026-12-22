@@ -65,7 +65,8 @@ pub struct SqliteCatalog {
     pub(crate) messages: super::message_index::Messages,
 }
 
-struct ThreadRevisionState {
+#[derive(Debug)]
+pub(super) struct ThreadRevisionState {
     revision: i64,
     floor: i64,
 }
@@ -517,6 +518,33 @@ fn coverage(
     Ok(merged)
 }
 
+fn used_bytes(db: &Connection) -> Result<u64, ContractError> {
+    db.query_row(
+        "SELECT (page_count-freelist_count)*page_size
+         FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(i64::unsigned_abs)
+    .map_err(persistence)
+}
+
+/// An upgrade writes the new tables and indexes to the log first and then to the database.
+/// Migration 14 took 60 to 90% of the catalog's size, measured at 1 and 10 million articles.
+fn check_upgrade_space(used: u64, free: u64) -> Result<(), ContractError> {
+    let needed = used + (64 << 20);
+    if free < needed {
+        let mb = |bytes: u64| bytes.div_ceil(1_000_000);
+        return Err(persistence(format!(
+            "upgrading the catalog needs {} MB of free disk space, but only {} MB is free. \
+             Nothing was changed. Free up space and start again",
+            mb(needed),
+            free / 1_000_000
+        )));
+    }
+    Ok(())
+}
+
 impl SqliteCatalog {
     pub fn open(catalog_dir: &Path) -> Result<Self, ContractError> {
         Self::open_with_config(catalog_dir, CatalogRuntimeConfig::default())
@@ -527,10 +555,30 @@ impl SqliteCatalog {
         config: CatalogRuntimeConfig,
     ) -> Result<Self, ContractError> {
         let mut handle = super::containment::open_configured_catalog(catalog_dir, &config)?;
+        let thread_revisions = Self::upgrade(&mut handle.conn, || {
+            Ok(crate::storage::lifecycle::volume_space(catalog_dir)?.1)
+        })?;
+        Ok(Self {
+            handle: Mutex::new(handle),
+            messages: super::message_index::Messages::new(catalog_dir),
+            thread_revisions: Mutex::new(Some(thread_revisions)),
+            catalog_dir: catalog_dir.to_owned(),
+            reader_slots: Mutex::new((0..config.read_pool_size).map(|_| None).collect()),
+            reader_available: Condvar::new(),
+            aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
+            config,
+        })
+    }
+
+    /// Bring the catalog to the current schema in one transaction. Whatever stops it
+    /// partway, a crash or a full disk included, leaves the catalog as it was.
+    pub(super) fn upgrade(
+        conn: &mut Connection,
+        free_bytes: impl FnOnce() -> Result<u64, ContractError>,
+    ) -> Result<ThreadRevisionState, ContractError> {
         // Migration 14 replaces a table that others refer to. Both settings are
         // fixed inside a transaction, so they are chosen before it.
-        let replaces_tables = handle
-            .conn
+        let replaces_tables = conn
             .query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='message_index_owner')",
                 [],
@@ -538,13 +586,13 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?;
         if replaces_tables {
-            handle
-                .conn
-                .execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
+            // The log of an upgrade that was stopped is as large as the space it needs again.
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .map_err(persistence)?;
+            conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
                 .map_err(persistence)?;
         }
-        let tx = handle
-            .conn
+        let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
         let empty: bool = tx
@@ -631,6 +679,20 @@ impl SqliteCatalog {
             )));
         }
         let upgrading_to_v5 = current_version < 5;
+        let upgrade = (!empty && current_version < MAX_SCHEMA_VERSION)
+            .then(|| used_bytes(&tx))
+            .transpose()?;
+        if let Some(used) = upgrade {
+            check_upgrade_space(used, free_bytes()?)?;
+            tracing::info!(
+                from = current_version,
+                to = MAX_SCHEMA_VERSION,
+                catalog_mb = used / 1_000_000,
+                "upgrading the catalog; a large one takes several minutes. If this is \
+                 stopped, nothing is lost and the next start begins the upgrade again"
+            );
+        }
+        let started = std::time::Instant::now();
         for (version, name, sql) in migrations {
             if current_version < version {
                 tx.execute_batch(sql).map_err(persistence)?;
@@ -680,20 +742,12 @@ impl SqliteCatalog {
         super::threaded::initialize_thread_revisions(&tx).map_err(persistence)?;
         let thread_revisions = ThreadRevisionState::read(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
-        handle
-            .conn
-            .execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
+        if upgrade.is_some() {
+            tracing::info!(seconds = started.elapsed().as_secs(), "catalog upgraded");
+        }
+        conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
             .map_err(persistence)?;
-        Ok(Self {
-            handle: Mutex::new(handle),
-            messages: super::message_index::Messages::new(catalog_dir),
-            thread_revisions: Mutex::new(Some(thread_revisions)),
-            catalog_dir: catalog_dir.to_owned(),
-            reader_slots: Mutex::new((0..config.read_pool_size).map(|_| None).collect()),
-            reader_available: Condvar::new(),
-            aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
-            config,
-        })
+        Ok(thread_revisions)
     }
 
     #[cfg(test)]
@@ -806,16 +860,7 @@ impl SqliteCatalog {
 
     /// Bytes in use by the catalog: database pages that are not free, plus the Message-ID index.
     pub fn catalog_bytes(&self) -> Result<u64, ContractError> {
-        let pages = self.with_reader(|db| {
-            db.query_row(
-                "SELECT (page_count-freelist_count)*page_size
-                 FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(persistence)
-        })?;
-        Ok(pages.unsigned_abs() + self.messages.disk_bytes())
+        Ok(self.with_reader(used_bytes)? + self.messages.disk_bytes())
     }
 
     /// Headers per second that crawls from this provider reached lately.
