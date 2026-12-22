@@ -147,7 +147,11 @@ fn classify_extension(filename: Option<&str>) -> ContentType {
     };
     match ext.as_str() {
         "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" => ContentType::Photos,
-        "mkv" | "mp4" | "avi" | "mov" | "webm" | "wmv" | "m4v" => ContentType::Videos,
+        // The formats that the media worker can read.
+        "mkv" | "mp4" | "avi" | "mov" | "webm" | "wmv" | "m4v" | "ts" | "m2ts" | "mts" | "flv"
+        | "f4v" | "mpg" | "mpeg" | "vob" | "asf" | "ogv" | "3gp" | "divx" | "rm" | "rmvb" => {
+            ContentType::Videos
+        }
         "rar" | "zip" | "7z" | "tar" | "gz" | "par2" | "nzb" => ContentType::Archives,
         // Old-style RAR and split ZIP volumes: .r00, .s00, .z01.
         _ if ext.len() == 3
