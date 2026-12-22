@@ -1,5 +1,7 @@
 services:
   bindiggity:
+    # Not published yet. "docker compose up --build" builds it here under the same name.
+    image: ghcr.io/dvortsis/bindiggity:0.1.0
     build:
       context: .
       dockerfile: packaging/docker/Dockerfile

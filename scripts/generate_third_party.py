@@ -168,7 +168,12 @@ def main():
         "specVersion": "1.5",
         "version": 1,
         "metadata": {
-            "component": {"type": "application", "name": "bindiggity", "version": "0.1.0"},
+            "component": {
+                "type": "application",
+                "name": "bindiggity",
+                "version": "0.1.0",
+                "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+            },
             "properties": [
                 {"name": "bindiggity:target", "value": args.target},
                 {"name": "bindiggity:lockfiles-sha256", "value": lock_digest},

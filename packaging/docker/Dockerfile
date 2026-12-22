@@ -32,10 +32,13 @@ COPY --from=ffmpeg /out/licences/ /build/ffmpeg-licences/
 RUN python3 scripts/generate_third_party.py --extra /build/ffmpeg-licences/components.json --out /build/third-party
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+LABEL org.opencontainers.image.source="https://github.com/dvortsis/BinDiggity" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
 RUN groupadd --gid 10001 bindiggity && useradd --uid 10001 --gid 10001 --no-create-home bindiggity \
     && install -d -o 10001 -g 10001 -m 0700 /var/lib/bindiggity/UsenetData /var/lib/bindiggity/UsenetCold
 COPY --from=rust /build/target/release/bindiggity-app /build/target/release/bindiggity-media-worker /app/
 COPY --from=ui --chown=0:0 /build/frontend/dist/ /app/dist/
+COPY LICENSE /app/
 COPY --from=rust /build/third-party/ /app/third-party/
 COPY --from=ffmpeg /out/ffmpeg /out/ffprobe /app/
 COPY --from=ffmpeg /out/licences/ /app/third-party/ffmpeg/

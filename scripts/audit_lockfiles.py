@@ -12,6 +12,9 @@ from urllib.parse import unquote
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+# DEC-001. Everything written for this project carries this licence.
+PROJECT_LICENSE = "GPL-3.0-or-later"
+
 BANNED_CARGO_CRATES = {
     "ort",
     "candle-core",
@@ -129,9 +132,10 @@ def cargo_license_errors(packages, allowed):
         license_id = pkg["license"]
         exceptions = set()
         if pkg["id"] in workspace:
-            if license_id is None:
-                continue
-            exceptions.update(("UNLICENSED", "Public Domain"))
+            # The frozen contracts crate declares none; LICENSE covers it.
+            if license_id != PROJECT_LICENSE and (license_id, pkg["name"]) != (None, "bindiggity-contracts"):
+                errors.append(f"{pkg['name']}: licence is {license_id!r}, not {PROJECT_LICENSE}")
+            continue
         if pkg["name"] in {"libsqlite3-sys", "sqlite-wasm-rs"}:
             exceptions.update(("Public Domain", "UNLICENSED"))
         if not license_allowed(license_id, allowed | exceptions, cargo=True):
@@ -187,7 +191,9 @@ def main() -> int:
             print(f"ERROR: Banned npm dependency name or source in {path or 'root package'}", file=sys.stderr)
             return 1
         license_id = entry.get("license")
-        if not path and license_id in (None, "UNLICENSED", "Public Domain"):
+        if not path:
+            if license_id != PROJECT_LICENSE:
+                errors.append(f"frontend: licence is {license_id!r}, not {PROJECT_LICENSE}")
             continue
         npm_allowed = allowed | {"MIT-0"}
         if entry.get("dev") is True:
