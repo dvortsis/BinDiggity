@@ -121,6 +121,9 @@
 .group-toolbar { display: grid; gap: var(--space-4); }
 .group-toolbar > .field-row + .field-row { padding-block-start: var(--space-4); border-block-start: 1px solid var(--border-soft); }
 .group-crawl { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 0; background: var(--surface-alt); }
+.group-crawl > .field-row:first-child { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }
+.group-crawl > .field-row > small { grid-column: 1 / -1; order: 1; }
+.group-crawl > p { font-size: .9rem; }
 .pager { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); font-variant-numeric: tabular-nums; }
 @container canvas (width < 44rem) {
   .group-row-compact { grid-template-columns: minmax(0, 1fr); }

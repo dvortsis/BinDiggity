@@ -96,6 +96,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `createGroup` | `POST /groups` | Add & Follow Group with `endpoint_id`, `group_name`, `followed:true`. Keep returned `group` and `epoch_id`. |
 | `listProviders` | `GET /providers` | Provider settings, group provider picker and configured count. |
 | `createProvider` | `POST /providers` | Add Provider. Reconcile returned provider and credential-lock state. |
+| `testProviderDraft` | `POST /providers/test` | Test the entered provider settings before saving. Nothing is stored. |
 | `updateProvider` | `PUT /providers/{endpointId}` | Edit Provider, replace/clear credentials, change host/port/TLS or role. Review exact changes before saving. |
 | `deleteProvider` | `DELETE /providers/{endpointId}` | Confirm Remove / Disable Provider. Report `deleted` or `disabled_in_use`, then refresh. |
 | `listProviderStats` | `GET /providers/stats` | Providers → Contribution → Refresh Activity. |
@@ -342,6 +343,19 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 
 **Acceptance.** Build from a clean checkout; compare committed runtime bytes with `dist/branding/`, enforce each size cap and GET/HEAD each newly supported extension from the installed static server. Verify headers and absence of off-origin requests. Delay the JavaScript entry, stall the splash image, then fail it: initial HTML still says “Checking session,” authentication proceeds when its module is available and focus reaches the gate/workspace. Audit all persistent-shell image sources in every skin for the approved geometric mark.
 
+### 3.11 Shared layout patterns
+
+`frontend/src/styles/patterns.css` holds the layout rules that every section shares. Use these classes before adding a rule for one screen.
+
+| Pattern | Class | Rule |
+|---|---|---|
+| Form | `.form-grid`, `.field`, `.field-wide` | Labels sit above fields. Two columns when there is room, one on a phone. Help sits under its field. |
+| Toolbar of fields | `.field-row`, `.check-row` | Controls align on their bottom edge. A checkbox stays beside its label. |
+| Actions | `.form-actions`, `.row-actions` | One primary action for each area. While a confirmation is open, it replaces the other actions. |
+| Confirmation | `.confirm-box` | Red when the action deletes something, amber when it only takes long or uses space. |
+| List | `.member-list`, `.inventory-row`, `.group-row` | Rows divided by one line, not a card for each item. |
+| Values | `.fact-table`, `.stat-grid` | Label and value in aligned columns with tabular numerals. |
+
 ## 4. Five-skin system and palette validation
 
 ### 4.1 Skin identity
@@ -518,7 +532,7 @@ While the document is visible and authenticated, poll `listJobs()` **every 5 sec
 | Sub-view | Interaction | Edge-case validation |
 |---|---|---|
 | Appearance | All five skins, both skin-relative palettes, 30 curated swatches, densities, font scales and both display toggles. Selected swatches have human names and state. | Legacy preferences migrate. Changes work with storage unavailable, do not send a server mutation and do not dismiss the current surface. |
-| Providers | Add/edit name, host, port `1–65535`, TLS `implicit_tls`/`starttls`, role `primary`/`fill`/`disabled`, max connections `0–64`, optional credentials. Existing form defaults port 563 and four connections. Support Cancel Edit. | On unchanged endpoint, blank credentials omit replacement. Replacing requires both values. Clear uses `clear_credentials:true`. Host/port/TLS changes review credential binding. Never prefill secrets. Show Locked recovery and `disabled_in_use`. |
+| Providers | Add/edit name, host, port `1–65535`, TLS `implicit_tls`/`starttls`, role `primary`/`fill`/`disabled`, max connections `0–64`, optional credentials. Existing form defaults port 563 and four connections. Support Cancel Edit. **Test Connection** checks the entered values before they are saved and shows each step. | On unchanged endpoint, blank credentials omit replacement. Replacing requires both values. Clear uses `clear_credentials:true`. Host/port/TLS changes review credential binding. Never prefill secrets. A test saves nothing, and uses a stored login only for the server that login belongs to. Changing a tested value removes the result. Show Locked recovery and `disabled_in_use`. |
 | Provider Contribution | Endpoint name, host:port, role, max connections, epochs, locations, unscanned/partial, unresolved and pruned ranges. Refresh Activity. | Missing statistics remain unavailable. A configured endpoint does not imply a live connection. |
 | Automation profiles | Balanced, Browsing, Crawl, Download, Background, Custom. Show effective connections/provider, prefetch window, batch size and concurrent downloads. Custom exposes four positive integer inputs. | Preserve draft on server refusal. The last confirmed profile remains identifiable until successful Apply. |
 | Automation switches | Actual switch key, confirmed enabled state, server update time. Share with footer. | Disable pending duplicate writes. An omitted switch is unavailable. Do not synthesize a timestamp. |

@@ -16,9 +16,12 @@ entries:
   status: partial
   tests:
   - crates/server/tests/phase8_accounts_watches_presets_gate.rs::provider_tests_are_explicit_bounded_and_respect_offline_mode
+  - crates/server/tests/phase6_e2e_provider_auth_gate.rs::unsaved_settings_can_be_tested_without_storing_or_redirecting_a_login
+  - "frontend/src/components/ProvidersPanel.test.tsx::tests the entered settings without saving them"
+  - "frontend/src/components/ProvidersPanel.test.tsx::says which step failed and what to check, and drops the result when the settings change"
   - "frontend/src/components/AccountsAndEvidence.test.tsx::runs nothing on its own, and a speed test only after confirmation"
   - "frontend/src/components/AccountsAndEvidence.test.tsx::shows each stage and stops a running test on request"
-  gap: Failed and timed-out stages have no end-to-end test, and no live provider has been tested.
+  gap: A rejected login is tested end to end. Other failed stages and timed-out stages are not, and no live provider has been tested.
 - id: CFW-010
   status: partial
   tests:
