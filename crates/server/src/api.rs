@@ -1126,7 +1126,11 @@ async fn media_thumbnail_handler(
         Ok(_) if require_retrieval(&state, id).is_err() => blocked_file_response(),
         Ok(bytes) => (
             [
-                (header::CONTENT_TYPE, "image/png"),
+                (
+                    header::CONTENT_TYPE,
+                    bindiggity_engine::media::thumbnail_type(&bytes)
+                        .unwrap_or("application/octet-stream"),
+                ),
                 (header::CACHE_CONTROL, "private, no-store"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 (

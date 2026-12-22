@@ -95,7 +95,7 @@ fn broker_deadline_interrupts_stalled_pipe() {
 }
 
 #[test]
-fn broker_decodes_png_in_confined_process() {
+fn broker_decodes_pictures_in_confined_process() {
     // 1x1 RGBA PNG.
     let png = [
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
@@ -104,6 +104,14 @@ fn broker_decodes_png_in_confined_process() {
     ];
     let broker = WorkerBroker::new(&executable()).unwrap();
     let thumbnail = broker.thumbnail(&png, 64, Duration::from_secs(10)).unwrap();
+    // An opaque picture becomes a JPEG. Its frame header holds precision, height and width.
+    assert!(thumbnail.starts_with(&[0xff, 0xd8, 0xff]));
+    let header = thumbnail.windows(4).position(|w| w == [0xff, 0xc0, 0, 17]);
+    assert_eq!(&thumbnail[header.unwrap() + 4..][..5], &[8, 0, 1, 0, 1]);
+
+    // A 1x1 transparent GIF becomes a PNG.
+    let gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x01D\0;";
+    let thumbnail = broker.thumbnail(gif, 64, Duration::from_secs(10)).unwrap();
     assert_eq!(&thumbnail[..8], &png[..8]);
     assert_eq!(&thumbnail[16..24], &[0, 0, 0, 1, 0, 0, 0, 1]);
 }

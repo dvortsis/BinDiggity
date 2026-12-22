@@ -483,14 +483,14 @@ async fn sandboxed_thumbnail_range_and_cache_gate() {
         "{}",
         String::from_utf8_lossy(&thumbnail.body)
     );
-    assert_eq!(thumbnail.header("content-type"), Some("image/png"));
+    assert_eq!(thumbnail.header("content-type"), Some("image/jpeg"));
     assert_eq!(thumbnail.header("cache-control"), Some("private, no-store"));
     assert_eq!(
         thumbnail.header("content-security-policy"),
         Some("default-src 'none'; sandbox")
     );
     assert_eq!(thumbnail.header("x-content-type-options"), Some("nosniff"));
-    let im = image::load_from_memory(&thumbnail.body).unwrap();
+    let im = image::load_from_memory_with_format(&thumbnail.body, ImageFormat::Jpeg).unwrap();
     assert!(im.width() <= 64 && im.height() <= 64);
     assert_eq!(
         client
@@ -502,6 +502,8 @@ async fn sandboxed_thumbnail_range_and_cache_gate() {
     let populated = client.get(stats).await.json();
     assert_eq!(populated["thumbnail_entries"], 1);
     assert_eq!(populated["thumbnail_bytes"], thumbnail.body.len());
+    assert_eq!(populated["thumbnail_disk_entries"], 1);
+    assert_eq!(populated["thumbnail_disk_bytes"], thumbnail.body.len());
     assert_eq!(populated["payload_bytes"], png.len());
     let purge_resp = client.post("/api/v1/cache/purge", json!({})).await;
     assert_eq!(purge_resp.status, 200);
@@ -512,6 +514,8 @@ async fn sandboxed_thumbnail_range_and_cache_gate() {
         "thumbnail_bytes",
         "payload_bytes",
         "thumbnail_entries",
+        "thumbnail_disk_bytes",
+        "thumbnail_disk_entries",
         "payload_entries",
     ] {
         assert_eq!(empty[k], 0);

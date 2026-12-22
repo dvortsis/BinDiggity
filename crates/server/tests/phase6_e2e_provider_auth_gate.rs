@@ -644,7 +644,7 @@ async fn provider_crawl_thumbnail_download_and_revocation() {
         "{}",
         String::from_utf8_lossy(&thumbnail.body)
     );
-    let decoded = image::load_from_memory_with_format(&thumbnail.body, ImageFormat::Png).unwrap();
+    let decoded = image::load_from_memory_with_format(&thumbnail.body, ImageFormat::Jpeg).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (128, 128));
 
     let download = success_json(

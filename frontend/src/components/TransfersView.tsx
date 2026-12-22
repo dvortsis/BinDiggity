@@ -130,16 +130,18 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
     </details>{op.error && <p role="alert">{op.error}</p>}</li>;
 }
 
+const CACHES = [["payload", "Files in memory"], ["thumbnail", "Thumbnails in memory"], ["thumbnail_disk", "Thumbnails on disk"]] as const;
+
 function Cache({ client, refresh }: { client: ApiClient; refresh: () => void }) {
   const stats = useResource(() => client.getCacheStats());
   return <section className="panel"><div className="panel-heading"><h2>Cache</h2>
     <button type="button" disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} />Refresh cache statistics</button></div>
-    <p className="panel-lead">Recently loaded files and thumbnails, kept in memory so that they open faster.</p>
+    <p className="panel-lead">Recently loaded files and thumbnails, kept so that they open faster. Thumbnails on disk stay after a restart.</p>
     <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
     {stats.data && <div className="table-scroll"><table className="data-table" aria-label="Cache statistics"><thead><tr>
       {["Category", "Entries", "Used", "Limit"].map(label => <th key={label} scope="col">{label}</th>)}
     </tr></thead>
-      <tbody>{(["payload", "thumbnail"] as const).map(key => <tr key={key}><th scope="row">{key === "payload" ? "Payload" : "Thumbnail"}</th>
+      <tbody>{CACHES.map(([key, label]) => <tr key={key}><th scope="row">{label}</th>
         <td>{stats.data![`${key}_entries`]?.toLocaleString()}</td><td>{formatBytes(stats.data![`${key}_bytes`])}</td><td>{formatBytes(stats.data![`${key}_budget_bytes`])}</td></tr>)}</tbody></table></div>}
     <div className="form-actions panel-footer"><ConfirmButton label="Purge Cache" target="payload and thumbnail cache" description="Purge cached payloads and thumbnails? Offline items may need to be fetched again."
       onConfirm={async () => { const res = await client.purgeCache(); stats.setData(res.stats); refresh(); }} /></div></section>;

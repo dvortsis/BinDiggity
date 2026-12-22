@@ -11,6 +11,9 @@ import { DuplicateEvidence, MediaFacts } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, ExternalIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
 
+/** About the drawer's inner width, in CSS pixels. */
+const DRAWER_PHOTO = 360;
+
 type InspectorSet = Pick<SetRowDto, "set_id" | "content_type"> & Partial<SetRowDto>;
 export type InspectorItem = FileRowDto | InspectorSet;
 export interface InspectorDrawerProps extends FileActionHandlers {
@@ -57,7 +60,7 @@ function Drawer(props: InspectorDrawerProps) {
     {!item ? <p className="empty-note">Select a file or set to inspect its details.</p> : "file_id" in item ?
       <section key={"file-" + item.file_id} aria-label="File Details">
         <button type="button" className="inspector-photo" data-medium={item.content_type} aria-label={"Preview " + fileName(item)}
-          onClick={() => props.onViewer(item)}>{item.content_type === "photos" ? <PhotoThumbnail client={props.client} file={item} /> :
+          onClick={() => props.onViewer(item)}>{item.content_type === "photos" ? <PhotoThumbnail client={props.client} file={item} width={DRAWER_PHOTO} /> :
             <span className="inspector-tile">{props.showFileTypeIcons === false ? fileName(item) : item.content_type === "videos" ? <PlayIcon /> : <FileTypeIcon file={item} showIcons />}</span>}</button>
         <div className="inspector-summary"><CompletenessBadge file={item} />
           {item.post_date_utc !== null && <span>{relativeAge(item.post_date_utc)}</span>}
@@ -183,12 +186,12 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
   }
   return <section aria-label="Set Inspector" aria-busy={busy}>
     {currentPhoto && <><div className="set-stage">
-      <button className="stage-image" aria-label={"Preview " + fileName(currentPhoto)} onClick={() => onViewer(currentPhoto, ordered, id)}><PhotoThumbnail file={currentPhoto} client={client}/></button>
+      <button className="stage-image" aria-label={"Preview " + fileName(currentPhoto)} onClick={() => onViewer(currentPhoto, ordered, id)}><PhotoThumbnail file={currentPhoto} client={client} width={DRAWER_PHOTO} /></button>
       <span className="slide-position">{position+1} / {photos.length}</span>
       <button className="slide-prev" aria-label="Previous set photo" disabled={!position} onClick={() => setSlide(position-1)}><ChevronLeftIcon /></button>
       <button className="slide-next" aria-label="Next set photo" disabled={position===photos.length-1} onClick={() => setSlide(position+1)}><ChevronRightIcon /></button></div>
       <div className="set-filmstrip" aria-label="Set photos">{photos.slice(stripStart, stripStart + 5).map(m =>
-        <button key={m.membership_id} aria-label={"Show " + fileName(m)} aria-pressed={m===currentPhoto} onClick={() => setSlide(photos.indexOf(m))}><PhotoThumbnail file={m} client={client}/></button>)}</div></>}
+        <button key={m.membership_id} aria-label={"Show " + fileName(m)} aria-pressed={m===currentPhoto} onClick={() => setSlide(photos.indexOf(m))}><PhotoThumbnail file={m} client={client} width={DRAWER_PHOTO / 5} /></button>)}</div></>}
     {!currentPhoto && members !== null && <div className="set-stage set-stage-empty" aria-hidden="true">
       {set.content_type === "videos" ? <PlayIcon /> : set.content_type === "photos" ? <ImageIcon /> : <FolderIcon />}</div>}
     <div className="set-retrieval"><div className="split-button"><ConfirmButton label={"Download set" + (bytes === null ? "" : " · " + formatBytes(bytes))}

@@ -243,7 +243,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !data.branches.length && !fileIndex) ? 0 : -1} key={id}
           onFocus={() => { setFocused(id); props.onActiveItem?.(file); }} onKeyDown={e => navigate(e, path, file, data.files)}>
           <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={props.selected.includes(file.file_id)} onChange={() => props.onToggle(file.file_id)} />
-          {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
+          {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
           <button onClick={() => props.onPreview(file, data.files)}>{name}</button><CompletenessBadge file={file} />
           <span>{file.known_bytes === null ? "Unknown size" : formatBytes(file.known_bytes)}</span>
           <span>{file.post_date_utc === null ? "Unknown date" : relativeAge(file.post_date_utc)}</span>
