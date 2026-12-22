@@ -316,7 +316,10 @@ impl Scheduler {
                     let next = catalog.next_new_crawl_start(scan.epoch_id)?;
                     ScanOutcome::Completed {
                         new_articles: match (scan.next_article, next) {
-                            (Some(before), Some(after)) => after.saturating_sub(before),
+                            // A scan that skipped ahead did not read what it skipped.
+                            (Some(before), Some(after)) => {
+                                after.saturating_sub(before).min(MAX_SCAN_ARTICLES)
+                            }
                             // The first scan of a group: something arrived if anything was read.
                             (None, Some(_)) => 1,
                             (_, None) => 0,
@@ -409,19 +412,15 @@ impl Scheduler {
                     .catalog
                     .ensure_followed_newsgroup(endpoint, &group.group_name, true)?;
             let next_article = state.catalog.next_new_crawl_start(epoch_id)?;
-            let mut request = json!({
+            let request = json!({
                 "group_id": group_id,
                 "epoch_id": epoch_id,
                 "group_name": group.group_name,
                 "direction": "forward",
+                // Read on its own for a new group, or when the last scan is hopelessly far behind.
+                "initial_window": DEFAULT_INITIAL_CRAWL_WINDOW,
+                "max_articles": MAX_SCAN_ARTICLES,
             });
-            match next_article {
-                Some(next) => {
-                    request["range_start"] = json!(next);
-                    request["range_end"] = json!(next.saturating_add(MAX_SCAN_ARTICLES - 1));
-                }
-                None => request["initial_window"] = json!(DEFAULT_INITIAL_CRAWL_WINDOW),
-            }
             let job_id = JobStore(&state.catalog).enqueue(
                 JobKind::HeaderCrawl,
                 &request.to_string(),
@@ -647,23 +646,18 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&job.payload_json).unwrap()
         };
         f.pass(0);
-        let first = request(&f.scans()[0]);
-        assert_eq!(first["initial_window"], json!(50_000));
-        assert!(first.get("range_end").is_none());
         f.finish(100);
         f.pass(10);
         f.pass(10 + CADENCE_START_SECS as u64);
         let scans = f.scans();
-        let next = scans
-            .iter()
-            .map(request)
-            .find(|r| *r != first)
-            .expect("a second scan");
-        // Only what follows the newest scanned article, never older gaps.
-        assert_eq!(next["range_start"], json!(101));
-        assert_eq!(next["range_end"], json!(100 + MAX_SCAN_ARTICLES));
-        for request in [first, next] {
-            assert!(request.get("backfill").is_none());
+        assert_eq!(scans.len(), 2);
+        for scan in scans.iter().map(request) {
+            assert_eq!(scan["max_articles"], json!(MAX_SCAN_ARTICLES));
+            assert_eq!(scan["initial_window"], json!(50_000));
+            // Only a person can ask for a whole group or confirm a very large crawl.
+            for key in ["backfill", "confirmed_headers", "range_start", "range_end"] {
+                assert!(scan.get(key).is_none(), "{key}");
+            }
         }
     }
 

@@ -9,15 +9,18 @@ Authoritative architecture: [USENET_BROWSER_MASTER_PLAN_v21.md](specifications/U
 
 ## Phase 1: Decoupled Crawl Pipeline
 Header crawling separates network, parsing and SQLite writes so a slow stage cannot stall the others. [Crawl job](../crates/engine/src/jobs/crawl.rs)
-- **Fetch:** Up to 4 fetch workers (`max_fetch_workers`, clamped to 1–4) claim article ranges per wave through `crawl_range_leases` (600 s TTL). A lease is renewed just before commit. A lost lease aborts that commit, and leases are released after commit or on drop.
+- **Fetch:** Up to 16 fetch workers (`max_fetch_workers`, from the resource profile) claim article ranges through `crawl_range_leases` (600 s TTL). A lease is renewed just before commit. A lost lease aborts that commit, and leases are released after commit or on drop.
 - **Parse:** The overview callback sends 256-row chunks into a bounded channel drained by a `spawn_blocking` parser.
-- **Commit:** Results commit in dispatch order through a single blocking catalog writer fed by a bounded command channel. A flush happens at 5,000 rows, after 100 ms, when fetches drain, or before exceeding `MAX_INGEST_BATCH = 25_000`. A passive WAL checkpoint and crawl-range coalescing run every 32 commits.
+- **Commit:** Results commit in dispatch order through a single blocking catalog writer fed by a bounded command channel. A batch commits as soon as the writer is free, up to `MAX_INGEST_BATCH = 25_000` rows. A passive WAL checkpoint and crawl-range coalescing run every 32 commits.
 - **Store:** `ingest_crawl_subranges` writes one batch per `IMMEDIATE` transaction, after checking the disk reserve. It reads what is already stored once per batch, matches multipart files in memory and writes derived rows directly, with triggers off. A new trigger on `files`, `file_segments` or `article_locations` therefore needs its effect added there. [Crawl ingest](../crates/engine/src/catalog/crawl_ingest.rs)
+- **Size:** A crawl over `UNCONFIRMED_CRAWL_LIMIT` (10 million headers) is refused unless the job carries the size the user confirmed. `POST /api/v1/crawls/estimate` returns the size, time and disk estimate. Catch-up crawls start after the newest range on record; older gaps belong to backward and custom-range crawls.
 
 ## Catalog reads at scale
 - **Position, not offset:** File pages walk an index of `files` or `file_groups` from the last row shown, so page depth and concurrent crawl commits do not matter. A policy change still expires a cursor. [Browse](../crates/engine/src/catalog/browse.rs)
 - **Counts:** One scan per population fills the total, buckets and facets, and is cached. A page never waits for a slow count; it returns `pending`, and `/api/v1/query/summary` delivers the count. [Aggregates](../crates/engine/src/catalog/aggregate.rs)
+- **Newsgroup membership:** `file_groups` holds one row per newsgroup and file, from article locations or, for a file without any, from the newsgroups its NZB names. Triggers maintain it. Writers that turn triggers off maintain it themselves.
 - **Message-ID index:** `articles.message_id` has no SQL index. Look Message-IDs up through `catalog.messages`, never with SQL. [Message index](../crates/engine/src/catalog/message_index.rs)
+- **Removing a newsgroup:** Above 100,000 files, `remove_group_step` takes out ordinary files 20,000 articles at a time, so other writes go on in between. One last transaction decides on shared and protected files. [Removal](../crates/engine/src/catalog/group_removal.rs)
 - **Handlers:** Every API handler runs off the async runtime, and reads use the reader pool instead of the writer.
 
 ## Phase 2B: Hybrid Hot SQLite / Cold RocksDB Topology

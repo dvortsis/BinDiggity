@@ -15,6 +15,14 @@ export interface HeaderCrawlPayload {
   range_start?: number;
   range_end?: number;
   backfill_count?: number;
+  confirmed_headers?: number;
+}
+
+export interface CrawlEstimateDto {
+  headers: number;
+  seconds: number;
+  catalog_bytes: number;
+  confirmation_required: boolean;
 }
 
 export type ContentType = "photos" | "videos" | "archives" | "unidentified";
