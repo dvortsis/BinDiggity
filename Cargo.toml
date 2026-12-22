@@ -32,6 +32,9 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 libc = "0.2"
 mail-parser = "1.0.5"
+md-5 = "0.11"
+memchr = "2"
+rust-par2 = "0.2.0"
 proptest = "1.12.0"
 quick-xml = "0.42.0"
 rand = "0.9"

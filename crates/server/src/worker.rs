@@ -6,7 +6,9 @@ use bindiggity_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
 };
 use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
-use bindiggity_engine::downloads::download_and_publish_cancellable;
+use bindiggity_engine::downloads::{
+    DownloadControl, DownloadOutcome, download_and_publish_cancellable,
+};
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::{
     CrawlDirection, CrawlOptions, CrawlProgress, DEFAULT_INITIAL_CRAWL_WINDOW,
@@ -15,12 +17,14 @@ use bindiggity_engine::jobs::crawl::{
 use bindiggity_engine::jobs::schedule::ScheduleStore;
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use bindiggity_engine::media::MediaCoordinator;
-use bindiggity_engine::storage::{DestinationRoot, PrivateRootManager};
+use bindiggity_engine::repair::repair_and_publish;
+use bindiggity_engine::retrieval::DownloadProgress;
+use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -45,6 +49,9 @@ fn default_block_cap() -> usize {
 pub(crate) struct DownloadRequest {
     pub file_id: FileId,
     pub dest_rel_path: Option<String>,
+    /// Rebuild the file from PAR2 recovery data instead of fetching its missing articles.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair: bool,
 }
 
 impl DownloadRequest {
@@ -162,15 +169,7 @@ struct CrawlRequest {
     backfill_count: Option<u64>,
 }
 
-type CancelSignal = (AtomicBool, Notify);
-
-async fn cancelled(signal: &CancelSignal) {
-    // Register before reading the flag so notify_waiters cannot pass us by.
-    let notified = signal.1.notified();
-    if !signal.0.load(Ordering::Acquire) {
-        notified.await;
-    }
-}
+type CancelSignal = AtomicBool;
 
 /// Crawls that may run side by side. Two let a quick scan of one group through
 /// while a long history crawl of another is under way.
@@ -197,7 +196,7 @@ pub struct JobRunner {
     media_coordinator: Arc<MediaCoordinator>,
     notify: Notify,
     claim_transition: Arc<Mutex<()>>,
-    download_transition: Mutex<()>,
+    download_transition: RwLock<()>,
     cancels: Mutex<HashMap<JobId, Arc<CancelSignal>>>,
     /// Consecutive pool jobs that ended in a transient remote failure.
     transient_failures: AtomicU32,
@@ -238,7 +237,7 @@ impl JobRunner {
             media_coordinator,
             notify: Notify::new(),
             claim_transition: Arc::default(),
-            download_transition: Mutex::new(()),
+            download_transition: RwLock::new(()),
             cancels: Mutex::new(HashMap::new()),
             transient_failures: AtomicU32::new(0),
             network_resume: Mutex::new(Instant::now()),
@@ -252,9 +251,9 @@ impl JobRunner {
 
     /// Orders cancellation against publication. A panicking job must not take
     /// every later cancellation down with it, so poisoning is ignored.
-    fn transition(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn transition(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
         self.download_transition
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
     }
 
@@ -264,19 +263,23 @@ impl JobRunner {
 
     pub(crate) fn cancel_job(&self, job_id: JobId) -> Result<bool, ContractError> {
         let _guard = self.transition();
-        let changed = JobStore(&self.catalog).cancel(job_id)?;
+        let store = JobStore(&self.catalog);
+        let changed = store.cancel(job_id)?;
         if changed {
             self.signal_cancel(job_id);
+            // A running download discards its own parts once it has stopped writing.
+            if let Some(job) = store.get(job_id)?
+                && job.kind == JobKind::FileDownload
+            {
+                self.discard_partial(&job);
+            }
         }
         Ok(changed)
     }
 
     /// Pausing a running job also stops its work; it starts again from its last durable step.
     pub(crate) fn pause_job(&self, job_id: JobId) -> Result<bool, ContractError> {
-        let _guard = self
-            .download_transition
-            .lock()
-            .expect("download transition lock");
+        let _guard = self.transition();
         let changed = JobStore(&self.catalog).pause(job_id)?;
         if changed {
             self.signal_cancel(job_id);
@@ -362,6 +365,7 @@ impl JobRunner {
                 .execute_group_removal(id, override_protections, release_copies)?
         };
         self.signal_committed_cancellations(&outcome.cancelled_jobs);
+        self.sweep_orphaned_stages();
         Ok(outcome)
     }
 
@@ -376,7 +380,19 @@ impl JobRunner {
         let _guard = self.transition();
         let outcome = self.catalog.execute_category_delete(req, remove_paths)?;
         self.signal_committed_cancellations(&outcome.cancelled_jobs);
+        self.sweep_orphaned_stages();
         Ok(outcome)
+    }
+
+    /// Deleted files may have left staged parts behind. A running download still holds
+    /// its own, and discards them when it notices the cancellation.
+    fn sweep_orphaned_stages(&self) {
+        if let Some(root) = self.media_coordinator.storage_root()
+            && let Err(err) =
+                FilesystemIntentManager::new(&root, &self.catalog).sweep_orphaned_stages()
+        {
+            tracing::warn!(error = %err, "unable to reclaim staged downloads of deleted files");
+        }
     }
 
     fn signal_committed_cancellations(&self, jobs: &[JobId]) {
@@ -430,8 +446,7 @@ impl JobRunner {
         if let Ok(guard) = self.cancels.lock()
             && let Some(flag) = guard.get(&job_id)
         {
-            flag.0.store(true, Ordering::Release);
-            flag.1.notify_waiters();
+            flag.store(true, Ordering::Release);
         }
     }
 
@@ -569,9 +584,13 @@ impl JobRunner {
             JobKind::FileDownload => {
                 // A durable cancellation and the final synchronous publish + completion
                 // must be ordered. Release the lock whenever retrieval yields to NNTP.
+                // Downloads share it, so they never wait for each other.
                 let mut work = std::pin::pin!(self.execute_pool_job(job));
                 std::future::poll_fn(|cx| {
-                    let _guard = self.transition();
+                    let _guard = self
+                        .download_transition
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
                     work.as_mut().poll(cx)
                 })
                 .await
@@ -597,34 +616,126 @@ impl JobRunner {
             .filter(|_| !pools.is_empty())
             .ok_or_else(|| ContractError::Persistence("download sources unavailable".into()))?;
         ensure_parents(&root, &dest)?;
+        if req.repair {
+            return self.execute_repair(job.job_id, &req, &dest, signal).await;
+        }
         let refs = pools.iter().map(Arc::as_ref).collect::<Vec<_>>();
-        let outcome = tokio::select! {
-            biased;
-            _ = cancelled(signal) => return Err(ContractError::Persistence("cancelled by user".into())),
-            result = download_and_publish_cancellable(
-                &root,
-                &self.catalog,
-                &refs,
-                req.file_id,
-                DestinationRoot::Downloads,
-                &dest,
-                Some(&signal.0),
-            ) => result?,
-        };
+        let job_id = job.job_id;
+        let started_with = std::sync::OnceLock::new();
+        let mut last_emit: Option<Instant> = None;
+        let mut latest = DownloadProgress::default();
+        // The download watches the flag itself, so that a pause or shutdown still
+        // records the parts that are already on disk.
+        let result = download_and_publish_cancellable(
+            &root,
+            &self.catalog,
+            &refs,
+            req.file_id,
+            DestinationRoot::Downloads,
+            &dest,
+            DownloadControl {
+                cancel: signal,
+                report: &mut |progress| {
+                    started_with.get_or_init(|| progress.bytes_done);
+                    latest = progress;
+                    if last_emit.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                        return;
+                    }
+                    last_emit = Some(Instant::now());
+                    self.report_download(job_id, progress);
+                },
+            },
+        )
+        .await;
+        if result.is_err() {
+            self.report_download(job_id, latest);
+            // An attempt that moved the file forward is not a failed attempt, so a
+            // long download survives any number of short outages.
+            if latest.bytes_done > started_with.get().copied().unwrap_or(0) {
+                JobStore(&self.catalog).refund_attempt(job_id)?;
+            }
+        }
+        let outcome = result?;
+        Ok(self.finished_download(req.file_id, outcome))
+    }
+
+    /// Starts the follow-up work of a download or repair and describes its result.
+    fn finished_download(&self, file_id: FileId, outcome: DownloadOutcome) -> serde_json::Value {
         if let Some(state) = self.state.upgrade() {
-            let (id, hash, size) = (req.file_id, outcome.blake3_hex.clone(), outcome.byte_size);
+            let (hash, size) = (outcome.blake3_hex.clone(), outcome.byte_size);
             // This future is polled under the download lock, so the disk work runs elsewhere.
             tokio::task::spawn_blocking(move || {
-                crate::automation::after_download(&state, id, &hash, size);
+                crate::automation::after_download(&state, file_id, &hash, size);
             });
         }
-        Ok(json!({
-            "file_id": req.file_id,
+        json!({
+            "file_id": file_id,
             "op_id": outcome.op_id,
             "managed_rel_path": outcome.managed_rel_path,
             "blake3_hex": outcome.blake3_hex,
             "byte_size": outcome.byte_size,
-        }))
+        })
+    }
+
+    async fn execute_repair(
+        &self,
+        job_id: JobId,
+        req: &DownloadRequest,
+        dest: &str,
+        signal: &CancelSignal,
+    ) -> Result<serde_json::Value, ContractError> {
+        let mut last_emit: Option<Instant> = None;
+        let outcome = repair_and_publish(
+            &self.media_coordinator,
+            req.file_id,
+            dest,
+            signal,
+            &mut |progress| {
+                if last_emit.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    last_emit = Some(Instant::now());
+                    self.report_download(job_id, progress);
+                }
+            },
+        )
+        .await?;
+        Ok(self.finished_download(req.file_id, outcome))
+    }
+
+    /// Reclaims the staged parts of a download that is not going to continue.
+    fn discard_partial(&self, job: &DurableJob) {
+        let Ok(req) = serde_json::from_str::<DownloadRequest>(&job.payload_json) else {
+            return;
+        };
+        // Cancelling a repair leaves the download it was meant to complete as it was.
+        if req.repair {
+            return;
+        }
+        if let Some(root) = self.media_coordinator.storage_root()
+            && let Err(err) =
+                FilesystemIntentManager::new(&root, &self.catalog).discard_partials(req.file_id)
+        {
+            tracing::warn!(job_id = %job.job_id, error = %err, "unable to discard partial download");
+        }
+    }
+
+    fn report_download(&self, job_id: JobId, progress: DownloadProgress) {
+        let done = i64::try_from(progress.bytes_done).unwrap_or(i64::MAX);
+        let total = progress.bytes_total.and_then(|n| i64::try_from(n).ok());
+        if let Err(err) = JobStore(&self.catalog).update_progress(job_id, done, total) {
+            tracing::warn!(job_id = %job_id, error = %err, "unable to persist download progress");
+        }
+        self.events.publish(
+            "job_updated",
+            json!({
+                "job_id": job_id,
+                "state": "running",
+                "progress_done": done,
+                "progress_total": total,
+                "parts_done": progress.parts_done,
+                "parts_total": progress.parts_total,
+                "parts_missing": progress.parts_missing,
+            }),
+        );
     }
 
     async fn execute_header_crawl(
@@ -729,7 +840,7 @@ impl JobRunner {
             epoch_id,
             req.chunk_size
                 .map_or(u64::from(limits.batch_size), |n| n as u64),
-            Some(&signal.0),
+            Some(signal),
             CrawlOptions {
                 initial_window,
                 direction: req.direction,
@@ -793,7 +904,7 @@ impl JobRunner {
                 {
                     sync_policy(&state)?;
                 }
-                let completed = !flag.0.load(Ordering::Acquire) && store.complete(id)?;
+                let completed = !flag.load(Ordering::Acquire) && store.complete(id)?;
                 if completed {
                     if let Some(current) = store.get(id)?
                         && let Some(total) = current.progress_total.filter(|&t| t > 0)
@@ -809,7 +920,16 @@ impl JobRunner {
                     self.events.publish(event, payload);
                 }
             }
-            Err(_) if flag.0.load(Ordering::Acquire) => {}
+            Err(_) if flag.load(Ordering::Acquire) => {
+                // A pause keeps the finished parts; a cancellation gives the space back.
+                if job.kind == JobKind::FileDownload
+                    && store
+                        .get(id)?
+                        .is_none_or(|j| j.state == JobState::Cancelled)
+                {
+                    self.discard_partial(&job);
+                }
+            }
             Err(err) => {
                 let class = match &err {
                     ContractError::InvalidQuery(m) | ContractError::Persistence(m)
@@ -821,6 +941,9 @@ impl JobRunner {
                     | ContractError::Unauthorized(_)
                     | ContractError::UnsafePathRedirection(_)
                     | ContractError::ExternalFileConflict(_) => FailureClass::UserOrConfigAction,
+                    ContractError::Persistence(m) if m.contains("ResourcePressure") => {
+                        FailureClass::ResourcePressure
+                    }
                     ContractError::Persistence(m) if m.contains("IntegrityOrSecurity") => {
                         FailureClass::IntegrityOrSecurity
                     }
@@ -887,15 +1010,15 @@ impl JobRunner {
                 let job_id = job.job_id;
                 let flag = Arc::clone(&cancel_flag);
                 let result = tokio::task::spawn_blocking(move || {
-                    if flag.0.load(Ordering::Acquire) {
+                    if flag.load(Ordering::Acquire) {
                         return Ok(None);
                     }
                     match catalog.refresh_grouping_cancellable(
                         req.content_type,
                         req.block_cap,
-                        &flag.0,
+                        &flag,
                     ) {
-                        Err(_) if flag.0.load(Ordering::Acquire) => Ok(None),
+                        Err(_) if flag.load(Ordering::Acquire) => Ok(None),
                         result => result.map(Some),
                     }
                 })

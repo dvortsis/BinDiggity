@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import type { ApiClient } from "../api";
-import type { ActionKind, ContentType, DecimalId, FileRowDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, ThreadLevelSpec } from "../contracts";
+import type { ActionKind, ContentType, DecimalId, FileRowDto, NewsgroupDto, NzbExportDto, Presentation, SelectionResponse, SetRowDto, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { ContentTabs, QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping } from "./BrowseQueryControls";
 import { publicationKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage } from "./browseCatalog";
@@ -13,6 +13,7 @@ import { PresetDownloadDialog } from "./PresetDownloads";
 import { formatBytes } from "./StorageBackupPanel";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
+import { NzbExportResult } from "./NzbExchange";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
 import { editableTarget, ignoreKey, openPopover, MODAL_SELECTOR } from "./interaction";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
@@ -218,8 +219,8 @@ function Results(props: BrowseViewProps & {
   const [active, setActive] = useState<string | null>(null);
   const [notice, setNotice] = useState<UndoNotice | null>(null);
   const [kind, setKind] = useState<ActionKind>("download_matching");
-  const [xml, setXml] = useState<string | null>(null);
   const [presetFiles, setPresetFiles] = useState<DecimalId[] | null>(null);
+  const [exported, setExported] = useState<{ ids: DecimalId[]; result: NzbExportDto } | null>(null);
   const { run, busy, error } = useOperation();
   const singleChar = useSingleCharacterShortcuts();
   const list = useRef<HTMLDivElement>(null);
@@ -306,10 +307,10 @@ function Results(props: BrowseViewProps & {
     const frozen = await client.createSelection(kind, ids);
     if (mounted.current) props.onManifest({ ...frozen, kind, count: ids.length, exportIds: kind === "export_nzb" ? ids : undefined });
   }
-  async function exportNzb(ids: DecimalId[]) {
-    const receipt = await client.exportNzb(ids);
-    setXml(receipt.xml);
-    props.onStatus(`Exported ${receipt.file_count} files to NZB.`);
+  async function exportNzb(ids: DecimalId[], allowIncomplete = false) {
+    const result = await client.exportNzb(ids, allowIncomplete);
+    setExported({ ids, result });
+    props.onStatus(result.xml === null ? "Some parts are missing. Review the warnings before exporting." : `Exported ${result.file_count} files to NZB.`);
   }
   function renderRow(item: Row, index: number) {
     const heading = headings.get(item);
@@ -393,11 +394,9 @@ function Results(props: BrowseViewProps & {
   const noun = query.ast.projection === "sets" ? ["set", "sets"] : ["file", "files"];
   return <div className="browse-results" aria-busy={page.loading} ref={list}>
     {error && <p role="alert">{error}</p>}
-    {xml !== null && <div className="panel export-panel">
-      <label>Exported NZB <textarea readOnly value={xml} /></label>
-      <div className="row-inline"><a className="link-btn primary-btn" download="bindiggity-export.nzb"
-        href={`data:application/x-nzb;charset=utf-8,${encodeURIComponent(xml)}`}>Save .nzb file</a>
-        <button type="button" onClick={() => setXml(null)}>Dismiss</button></div>
+    {exported && <div className="panel export-panel">
+      <NzbExportResult result={exported.result} busy={busy} onDismiss={() => setExported(null)}
+        onAllow={() => run(() => exportNzb(exported.ids, true))} />
     </div>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selected={selected} onToggle={toggle}
       snapshot={publicationKey(result?.meta)} /> : page.loading ? <div className="results-skeleton" role="status"><span className="visually-hidden">Loading catalog.</span>

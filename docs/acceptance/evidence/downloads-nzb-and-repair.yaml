@@ -1,0 +1,104 @@
+area: downloads-nzb-and-repair
+entries:
+- id: CFW-004
+  status: partial
+  tests:
+  - crates/engine/src/nzb/mod.rs::supplemental_nzb_adds_missing_part
+  - crates/engine/src/nzb/mod.rs::preview_counts_missing_parts_and_existing_overlaps
+  - frontend/src/components/Transfers.test.tsx::asks before a match by name only and passes the answer on
+  - crates/server/tests/phase5_complete_product_gate.rs::nzb_reconciliation_and_archive_headers
+  gap: The proposal does not show how many bytes of the file are already verified on disk.
+- id: CFW-006
+  status: met
+  tests:
+  - crates/engine/tests/par2_repair.rs::rebuilds_missing_articles_with_the_fewest_recovery_blocks
+  - crates/engine/tests/par2_repair.rs::completes_every_interrupted_file_of_the_set
+  - crates/engine/tests/par2_repair.rs::says_what_is_missing_when_repair_is_impossible
+  - crates/engine/tests/par2_repair.rs::keeps_a_damaged_finished_copy_and_publishes_a_repaired_one
+  - frontend/src/components/Transfers.test.tsx::does not offer a repair that cannot succeed
+  - crates/server/tests/phase5_complete_product_gate.rs::nzb_reconciliation_and_archive_headers
+- id: CFW-015
+  status: partial
+  tests:
+  - frontend/src/components/Transfers.test.tsx::shows byte progress and queues a PAR2 repair after a check
+  - crates/engine/tests/par2_repair.rs::says_what_is_missing_when_repair_is_impossible
+  - crates/engine/tests/large_downloads.rs::a_cancelled_download_keeps_its_parts_and_reports_bytes
+  gap: The age of the observations behind a missing part is not shown, and there are no user-defined stop or wait rules.
+- id: DAT-006
+  status: met
+  tests:
+  - crates/engine/src/reconstruction/extent.rs::conflicting_payloads_for_one_message_id_are_isolated_variants
+  - crates/engine/src/reconstruction/extent.rs::overlapping_disagreement_from_another_message_is_isolated
+  - crates/engine/tests/large_downloads.rs::contradicting_overlap_and_wrong_size_never_publish
+  - crates/engine/src/nntp/tests.rs::conflicting_fill_provider_payloads_stay_isolated_variants
+- id: DAT-007
+  status: met
+  tests:
+  - crates/engine/src/reconstruction/extent.rs::interior_gap_is_not_structurally_complete
+  - crates/engine/tests/large_downloads.rs::missing_parts_are_kept_and_only_they_are_fetched_after_a_restart
+  - crates/engine/src/nntp/tests.rs::empty_group_overview_succeeds_and_truncated_yenc_body_never_completes
+- id: DAT-018
+  status: met
+  tests:
+  - crates/engine/tests/large_downloads.rs::parallel_download_falls_back_per_article_and_leaves_no_staging
+  - crates/engine/tests/large_downloads.rs::contradicting_overlap_and_wrong_size_never_publish
+  - crates/engine/tests/par2_repair.rs::rebuilds_missing_articles_with_the_fewest_recovery_blocks
+- id: EFM-007
+  status: partial
+  tests:
+  - crates/engine/src/reconstruction/extent.rs::out_of_order_parts_fill_one_variant_gap_free
+  - crates/engine/src/reconstruction/extent.rs::interior_gap_is_not_structurally_complete
+  - crates/engine/tests/large_downloads.rs::contradicting_overlap_and_wrong_size_never_publish
+  gap: Conflicting declared totals from different postings of one file are not covered by a retrieval test.
+- id: EFM-008
+  status: partial
+  tests:
+  - crates/engine/src/reconstruction/extent.rs::agreeing_overlaps_and_aliases_count_coverage_once
+  - crates/engine/src/reconstruction/extent.rs::identical_replay_is_idempotent
+  - crates/engine/src/reconstruction/extent.rs::conflicting_payloads_for_one_message_id_are_isolated_variants
+  - crates/engine/tests/large_downloads.rs::contradicting_overlap_and_wrong_size_never_publish
+  gap: No test changes the evidence after a copy was finished and checks that the copy is kept.
+- id: MRC-005
+  status: met
+  tests:
+  - crates/engine/tests/large_downloads.rs::ranged_reads_of_a_huge_file_fetch_only_the_articles_they_touch
+  - crates/engine/src/media/mod.rs::verified_range_skips_absent_nonoverlapping_article_and_handles_fallbacks
+- id: MRC-007
+  status: partial
+  tests:
+  - crates/engine/tests/large_downloads.rs::ranged_reads_of_a_huge_file_fetch_only_the_articles_they_touch
+  - crates/engine/src/media/mod.rs::verified_range_skips_absent_nonoverlapping_article_and_handles_fallbacks
+  - crates/engine/src/media/mod.rs::cancelled_flight_releases_waiters_and_allows_retry
+  gap: Concurrent requests for the same article in different ranges are not shown by a test to share one fetch.
+- id: MRC-008
+  status: partial
+  tests:
+  - crates/engine/tests/large_downloads.rs::missing_parts_are_kept_and_only_they_are_fetched_after_a_restart
+  - crates/engine/tests/large_downloads.rs::bytes_damaged_on_disk_between_attempts_are_fetched_again
+  - crates/engine/tests/large_downloads.rs::contradicting_overlap_and_wrong_size_never_publish
+  gap: Later evidence that disputes already published bytes does not invalidate thumbnails made from them.
+- id: NNT-017
+  status: met
+  tests:
+  - crates/engine/src/reconstruction/yenc.rs::multipart_bounds_convert_one_based_inclusive_to_half_open
+  - crates/engine/src/reconstruction/yenc.rs::invalid_part_bounds_are_rejected
+  - crates/engine/src/reconstruction/yenc.rs::part_larger_than_cap_is_rejected_before_any_byte_is_buffered
+  - crates/engine/src/reconstruction/extent.rs::bounds_and_identity_are_enforced
+- id: NNT-020
+  status: met
+  tests:
+  - crates/engine/src/nzb/mod.rs::rejects_malformed_and_oversized_documents
+  - crates/engine/src/nzb/mod.rs::reads_documents_real_indexers_wrote
+- id: NNT-021
+  status: met
+  tests:
+  - crates/engine/src/nzb/mod.rs::export_report_finds_what_is_missing
+  - frontend/src/components/Transfers.test.tsx::lists what an export lacks
+  - crates/server/tests/phase5_complete_product_gate.rs::nzb_reconciliation_and_archive_headers
+- id: SRL-018
+  status: partial
+  tests:
+  - crates/engine/tests/large_downloads.rs::missing_parts_are_kept_and_only_they_are_fetched_after_a_restart
+  - crates/engine/tests/large_downloads.rs::an_outage_stops_early_as_transient_and_discard_frees_the_space
+  - frontend/src/components/Transfers.test.tsx::resumes or discards an interrupted download, but not a running one
+  gap: Crashes are simulated by restarting between attempts, not by killing the process at every durable step.

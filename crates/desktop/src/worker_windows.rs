@@ -61,10 +61,10 @@ static PROFILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Serializes the inheritable-handle window so concurrent spawns never inherit each other's pipes.
 static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Errors seen while another process is registering the same profile: the
-/// registry key was deleted, "unexpected", and ERROR_BAD_ENVIRONMENT.
+/// Errors seen while the same profile is still being registered: the registry
+/// key was deleted, "unexpected", ERROR_BAD_ENVIRONMENT and ERROR_PATH_NOT_FOUND.
 fn is_transient_profile_race(hr: i32) -> bool {
-    [0x8007_03FA_u32, 0x8000_FFFF, 0x8007_000A].contains(&(hr as u32))
+    [0x8007_03FA_u32, 0x8000_FFFF, 0x8007_000A, 0x8007_0003].contains(&(hr as u32))
 }
 
 /// Held while this process reads or registers the AppContainer profile.
@@ -130,7 +130,7 @@ fn profile() -> io::Result<Sid> {
                 }
                 FreeSid(sid);
                 if is_transient_profile_race(chr) && attempt < 7 {
-                    thread::sleep(Duration::from_millis(15));
+                    thread::sleep(Duration::from_millis(15 << attempt));
                     continue;
                 }
                 return Err(io::Error::from_raw_os_error(chr));
@@ -147,7 +147,7 @@ fn profile() -> io::Result<Sid> {
                 let dhr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
                 if dhr < 0 {
                     if is_transient_profile_race(dhr) && attempt < 7 {
-                        thread::sleep(Duration::from_millis(15));
+                        thread::sleep(Duration::from_millis(15 << attempt));
                         continue;
                     }
                     return Err(io::Error::from_raw_os_error(dhr));
@@ -155,7 +155,7 @@ fn profile() -> io::Result<Sid> {
                 return Ok(Sid(sid));
             } else if hr < 0 {
                 if is_transient_profile_race(hr) && attempt < 7 {
-                    thread::sleep(Duration::from_millis(15));
+                    thread::sleep(Duration::from_millis(15 << attempt));
                     continue;
                 }
                 return Err(io::Error::from_raw_os_error(hr));

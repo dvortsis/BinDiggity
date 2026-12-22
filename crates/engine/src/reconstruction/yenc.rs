@@ -200,6 +200,68 @@ impl<W: Write> YencDecoder<W> {
     }
 }
 
+/// Lines allowed before `=ybegin`. Some posting tools add a short text preamble.
+const MAX_PREAMBLE_LINES: usize = 64;
+
+/// Decodes one whole yEnc article body as returned by `Client::bodies`: dot-stuffed,
+/// CRLF line ends, no NNTP terminator. Applies the same header, bounds and checksum
+/// rules as [`YencDecoder`], but decodes the data section in one vectorized pass.
+pub fn decode_yenc_body(body: &[u8], max_part_bytes: u64) -> Result<(Part, Vec<u8>)> {
+    fn split_line(rest: &[u8]) -> Result<(&[u8], &[u8])> {
+        let lf = memchr::memchr(b'\n', rest).ok_or(DecodeError::Format)?;
+        let line = rest[..lf].strip_suffix(b"\r").ok_or(DecodeError::Format)?;
+        Ok((line, &rest[lf + 1..]))
+    }
+
+    let mut decoder = YencDecoder::new(Vec::new()).with_max_part_bytes(max_part_bytes);
+    let mut rest = body;
+    let mut preamble = 0;
+    let begin = loop {
+        let (line, tail) = split_line(rest)?;
+        rest = tail;
+        if line.starts_with(b"=ybegin ") {
+            break line;
+        }
+        preamble += 1;
+        if preamble > MAX_PREAMBLE_LINES {
+            return Err(DecodeError::Format);
+        }
+    };
+    decoder.push_line(begin)?;
+    if decoder.header.as_ref().is_some_and(|h| h.needs_range) {
+        let (line, tail) = split_line(rest)?;
+        decoder.push_line(line)?;
+        rest = tail;
+    }
+    let range = &decoder
+        .header
+        .as_ref()
+        .ok_or(DecodeError::Format)?
+        .part
+        .range;
+    let expected = range.end - range.start;
+    if expected > max_part_bytes {
+        return Err(DecodeError::Bounds);
+    }
+    // Decoded output never exceeds its input, so an inflated declared size cannot
+    // make this allocate more than the article that was actually received.
+    let mut data = Vec::with_capacity(rest.len());
+    let (consumed, end) =
+        simd_yenc::decode_incremental(rest, &mut data, &mut simd_yenc::DecoderState::default());
+    if end != simd_yenc::DecodeEnd::Control || consumed < 2 {
+        return Err(DecodeError::Format);
+    }
+    let (trailer, _) = split_line(&rest[consumed - 2..])?;
+    if data.len() as u64 != expected {
+        return Err(DecodeError::Bounds);
+    }
+    decoder.written = expected;
+    decoder.crc.update(&data);
+    decoder.push_line(trailer)?;
+    let (part, _) = decoder.finish()?;
+    Ok((part, data))
+}
+
 /// Independent reference encoder: escapes only NUL, LF, CR and `=`.
 #[cfg(test)]
 pub(crate) fn encode_line(data: &[u8]) -> Vec<u8> {
@@ -226,6 +288,69 @@ mod tests {
             decoder.push_line(line)?;
         }
         decoder.finish()
+    }
+
+    fn article(lines: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for line in lines {
+            if line.starts_with(b".") {
+                body.push(b'.');
+            }
+            body.extend_from_slice(line);
+            body.extend_from_slice(b"\r\n");
+        }
+        body
+    }
+
+    #[test]
+    fn whole_body_decode_agrees_with_the_line_decoder() {
+        for len in [1usize, 2, 127, 128, 129, 5000, 70_001] {
+            let data: Vec<u8> = (0..len as u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            let crc = crc32fast::hash(&data);
+            let mut lines = vec![
+                format!(
+                    "=ybegin part=2 total=3 line=128 size={} name=a b.bin",
+                    len * 3
+                )
+                .into_bytes(),
+                format!("=ypart begin={} end={}", len + 1, len * 2).into_bytes(),
+            ];
+            lines.extend(data.chunks(128).map(encode_line));
+            lines.push(format!("=yend size={len} part=2 pcrc32={crc:08x}").into_bytes());
+            let by_line = decode(&lines).unwrap();
+            let (part, bytes) = decode_yenc_body(&article(&lines), u64::MAX).unwrap();
+            assert_eq!(bytes, data);
+            assert_eq!(bytes, by_line.1);
+            assert_eq!(part.range, by_line.0.range);
+            assert_eq!(part.name, b"a b.bin");
+            assert_eq!(part.part_crc32, Some(crc));
+
+            let mut corrupt = lines.clone();
+            let last = corrupt.len() - 1;
+            corrupt[last] = format!("=yend size={len} part=2 pcrc32={:08x}", crc ^ 1).into_bytes();
+            assert!(matches!(
+                decode_yenc_body(&article(&corrupt), u64::MAX),
+                Err(DecodeError::Checksum)
+            ));
+            let mut truncated = lines.clone();
+            truncated.pop();
+            assert!(matches!(
+                decode_yenc_body(&article(&truncated), u64::MAX),
+                Err(DecodeError::Format)
+            ));
+            assert!(matches!(
+                decode_yenc_body(&article(&lines), len as u64 - 1),
+                Err(DecodeError::Bounds)
+            ));
+            let mut with_text = vec![b"posted with a tool".to_vec(), Vec::new()];
+            with_text.extend(lines);
+            assert_eq!(
+                decode_yenc_body(&article(&with_text), u64::MAX).unwrap().1,
+                data
+            );
+        }
     }
 
     #[test]

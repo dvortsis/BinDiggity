@@ -35,7 +35,10 @@ Until then: the milestone is "hybrid store built and benchmarked; runtime cutove
 |---|---|
 | §3, §13.1, §17.1 (Tauri 2 / WebView2 shell, detached windows) | Not implemented. `crates/desktop` is a launcher; the UI opens in the user's browser. The WebView2 request-filter controls in §13.1 therefore do not exist. Stays planned. |
 | §16.1 dependency inventory | See the amendments table in [ADR-001](../decisions/ADR-001-foundation-and-dependencies.md): custom NNTP client (not `nntp-rs`), RocksDB added, `tracing-subscriber` added, no Radix/TanStack/Playwright/axe-core. |
-| §11.4, §11.8 (streamed, article-aware retrieval) | Retrieval is whole-file in memory with a 128 MiB ceiling (`MAX_IN_MEMORY_RETRIEVE_BYTES`). Larger files cannot be previewed or downloaded. Streamed retrieval to the staging file is roadmap item R4. Each segment's decoded size is now capped independently of what the article declares. |
+| §11.4, §11.8 (streamed, article-aware retrieval) | Implemented (F-001). Segments stream to the staging file with parallel pipelined fetches; there is no file-size ceiling beyond free disk space. An interrupted download keeps its verified parts (migration 12), re-checks them on resume and fetches only what is missing. Range requests on files that are not downloaded fetch only the articles they touch. A 2 GiB synthetic file downloads with 99 MiB peak memory (`crates/engine/tests/large_download_memory.rs`). |
+| §11.8 CFW-006, §16.1 (PAR2 repair) | Adopted with `rust-par2`, on explicit request only. The application verifies blocks, fetches the smallest sufficient recovery volumes and publishes only a file whose checksum matches the recovery set. A damaged finished copy is never changed; the repaired file is saved next to it as `name.repaired.ext`. |
+| §7 (NZB interchange) | Documents up to 192 MiB, 100,000 files and 2,000,000 segments. Bare ampersands and non-UTF-8 encodings are accepted; DTDs and external entities are never resolved. An incomplete export needs an explicit choice. |
+| §11, §18 (SABnzbd/NZBGet handoff, CFW-021) | Conditional and not built. NZB export is the fallback. |
 | §10.2, §10.7 (resource coordinator, adaptive automation) | The job runner executes one job at a time. Profile limits and most automation switches are stored and displayed but have no effect (§4). |
 | §13.1 line 719 (login rate limit), line 725 (session expiration) | Now implemented: 10 failed password logins per minute across all clients, then `429`; password sessions expire after 7 days idle or 30 days total, at most 32 kept. These values are provisional and fall under DEC-002. |
 | §13.2 (credentials at rest) | Encrypted with DPAPI on Windows only. On Linux and Docker the vault is plaintext inside the owner-only root. An encrypted key file is roadmap item R6. |
@@ -85,7 +88,7 @@ Ordered by dependency. "Done" items were completed with the audit.
 3. Lenient overview rows: tolerate empty or non-numeric `Bytes`/`Lines` (F-013). Confirm against a real provider first.
 4. Done: Tier B restore command with round-trip and rejection tests (F-015).
 
-**R4. Retrieval.** Stream segments to the staging file instead of memory, removing the 128 MiB ceiling; bounded parallel segment fetch; cache or stream files between 64 and 128 MiB instead of re-downloading per Range request.
+**R4. Retrieval (done).** Streamed staging, parallel segment fetch, resume, ranged reads of large files, PAR2 repair and large NZB documents; see §3.
 
 **R5. Concurrency.** Move synchronous SQLite and filesystem work in HTTP handlers onto `spawn_blocking`; stop pure reads taking the writer mutex; run crawl and download jobs concurrently under the resource profile, which also makes §4's limits real. Add a persisted `not_before` time for job retries.
 
@@ -95,4 +98,4 @@ Ordered by dependency. "Done" items were completed with the audit.
 
 ## 7. Release gate
 
-Not ready for release. Blocking: R2 decisions, R3 items 1–2, R4 ceiling removal or an explicit documented limit accepted by the owner, R6 licence and image namespace, and R7 evidence for whatever scope the release claims.
+Not ready for release. Blocking: R2 decisions, R3 items 1–2, R6 licence and image namespace, and R7 evidence for whatever scope the release claims.

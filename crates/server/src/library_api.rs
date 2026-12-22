@@ -319,6 +319,7 @@ async fn download_with_preset(
             let request = DownloadRequest {
                 file_id: item.file_id,
                 dest_rel_path: Some(item.dest_rel_path),
+                repair: false,
             };
             // The same check that every other download destination passes.
             request.destination(&s.catalog)?;

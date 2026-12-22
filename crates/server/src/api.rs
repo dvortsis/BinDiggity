@@ -2,7 +2,7 @@
 //! query execution, selection manifest snapshots, personal blocking, SSE, and Range streaming.
 
 use crate::auth::{AuthError, AuthManager};
-use crate::range::{MediaRegistry, serve_bytes_with_range, serve_media};
+use crate::range::{MediaRegistry, serve_media, serve_reader_with_range};
 use crate::sse::{EventBus, stream_events, unauthorized_sse_response};
 use crate::worker::{DownloadRequest, JobRunner};
 use axum::extract::{Path, Query, State};
@@ -304,18 +304,24 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/policies/{id}/exceptions", post(policy_exception))
         .route("/api/v1/downloads/{id}", delete(delete_copy))
         .route("/api/v1/files/{id}/metadata", delete(purge_metadata))
+        .route("/api/v1/files/{id}/repair-plan", get(repair_plan))
+        .route("/api/v1/downloads/partials/{id}", delete(discard_partial))
         .route(
             "/api/v1/nzb/preview",
-            post(preview_nzb).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(preview_nzb).layer(axum::extract::DefaultBodyLimit::max(MAX_NZB_BODY)),
         )
         .route(
             "/api/v1/nzb/import",
-            post(import_nzb).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(import_nzb).layer(axum::extract::DefaultBodyLimit::max(MAX_NZB_BODY)),
         )
         .route("/api/v1/nzb/export", post(export_nzb))
         .route(
             "/api/v1/jobs/{id}/supplemental-nzb",
-            post(supplement_nzb).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(supplement_nzb).layer(axum::extract::DefaultBodyLimit::max(MAX_NZB_BODY)),
+        )
+        .route(
+            "/api/v1/jobs/{id}/supplemental-nzb/preview",
+            post(preview_supplement).layer(axum::extract::DefaultBodyLimit::max(MAX_NZB_BODY)),
         )
         .route("/api/v1/archives/{id}/entries", get(archive_entries))
         .route("/api/v1/archives/{id}/inspect", post(inspect_archive))
@@ -913,16 +919,11 @@ async fn media_handler(
         return blocked_file_response();
     }
     // The coordinator checks persisted blocks before and after retrieval, including cache hits.
-    match state.media_coordinator.get_or_retrieve(file_id).await {
+    match state.media_coordinator.open_reader(file_id).await {
         Ok(_) if require_retrieval(&state, file_id).is_err() => blocked_file_response(),
-        Ok(bytes) => serve_bytes_with_range(
-            state.auth.clone(),
-            session.token,
-            file_id,
-            bytes,
-            None,
-            &headers,
-        ),
+        Ok(reader) => {
+            serve_reader_with_range(state.auth.clone(), session.token, file_id, reader, &headers)
+        }
         Err(err) => media_error(err, false),
     }
 }
@@ -1042,9 +1043,16 @@ async fn downloads_list_handler(
             .collect::<Vec<_>>(),
         Err(err) => return contract_err_response(err),
     };
+    let partials = match state.media_coordinator.storage_root() {
+        Some(root) => match FilesystemIntentManager::new(&root, &state.catalog).list_partials() {
+            Ok(partials) => partials,
+            Err(err) => return contract_err_response(err),
+        },
+        None => Vec::new(),
+    };
     match JobStore(&state.catalog).list() {
         Ok(jobs) => json_ok(
-            json!({"local_copies":copies, "jobs":jobs.into_iter().filter(|j| j.kind == JobKind::FileDownload).collect::<Vec<_>>()}),
+            json!({"local_copies":copies, "partials":partials, "jobs":jobs.into_iter().filter(|j| j.kind == JobKind::FileDownload).collect::<Vec<_>>()}),
         ),
         Err(err) => contract_err_response(err),
     }
@@ -1098,6 +1106,7 @@ async fn downloads_enqueue_handler(
                     .map(|file_id| DownloadRequest {
                         file_id,
                         dest_rel_path: None,
+                        repair: false,
                     })
                     .collect(),
                 Err(e) => return contract_err_response(e),
@@ -1116,6 +1125,9 @@ async fn downloads_enqueue_handler(
         }
         if !offline {
             return enqueue_downloads(&state, payloads, 0);
+        }
+        if payloads.iter().any(|p| p.repair) {
+            return contract_err_response(invalid("repair is not available in offline mode"));
         }
         payloads
     };
@@ -2455,43 +2467,89 @@ async fn purge_metadata(State(s): State<Arc<AppState>>, Path(id): Path<String>) 
     Ok(json_ok(json!({"file_id":id,"meta":outcome.meta})))
 }
 
-#[derive(Deserialize)]
-struct NzbRequest {
-    xml: String,
-}
+/// Room for the largest accepted NZB sent as it is, plus JSON escaping of ordinary ones.
+const MAX_NZB_BODY: usize = nzb::MAX_NZB_BYTES + 1024 * 1024;
 
-async fn preview_nzb(State(s): State<Arc<AppState>>, Json(req): Json<NzbRequest>) -> ApiResult {
-    Ok(json_ok(json!(nzb::parse_nzb_preview(
-        &s.catalog,
-        req.xml.as_bytes()
-    )?)))
-}
-
-#[derive(Deserialize)]
-struct ImportRequest {
-    xml: String,
+#[derive(Default, Deserialize)]
+struct NzbOptions {
     group_name: Option<String>,
+    #[serde(default)]
+    accept_name_match: bool,
 }
 
-async fn import_nzb(State(s): State<Arc<AppState>>, Json(req): Json<ImportRequest>) -> ApiResult {
-    if let Some(group) = req
-        .group_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-    {
-        let files = nzb::parse_nzb(req.xml.as_bytes())?;
-        if files
-            .iter()
-            .any(|file| !file.groups.iter().any(|g| g.eq_ignore_ascii_case(group)))
+#[derive(Deserialize)]
+struct NzbJson {
+    xml: String,
+    #[serde(flatten)]
+    options: NzbOptions,
+}
+
+/// Reads an NZB sent either as `{"xml": ...}` or, for large files, as the raw document with
+/// its options in the query string. Raw bytes also keep encodings that JSON cannot carry.
+fn nzb_document(
+    headers: &HeaderMap,
+    query: NzbOptions,
+    body: axum::body::Bytes,
+) -> Result<(axum::body::Bytes, NzbOptions), ContractError> {
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if !json {
+        return Ok((body, query));
+    }
+    let request: NzbJson =
+        serde_json::from_slice(&body).map_err(|e| invalid(format!("invalid request: {e}")))?;
+    Ok((request.xml.into(), request.options))
+}
+
+/// Runs NZB work off the async threads: a large document takes seconds.
+async fn nzb_task<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| ContractError::Persistence(format!("NZB task failed: {err}")))?
+}
+
+async fn preview_nzb(
+    State(s): State<Arc<AppState>>,
+    Query(query): Query<NzbOptions>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let (xml, _) = nzb_document(&headers, query, body)?;
+    nzb_task(move || Ok(json_ok(json!(nzb::parse_nzb_preview(&s.catalog, &xml)?)))).await
+}
+
+async fn import_nzb(
+    State(s): State<Arc<AppState>>,
+    Query(query): Query<NzbOptions>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let (xml, options) = nzb_document(&headers, query, body)?;
+    nzb_task(move || {
+        if let Some(group) = options
+            .group_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            && nzb::parse_nzb(&xml)?
+                .iter()
+                .any(|file| !file.groups.iter().any(|g| g.eq_ignore_ascii_case(group)))
         {
             return Err(invalid("target group differs from the groups declared in the NZB").into());
         }
-    }
-    let out = nzb::import_nzb_into_catalog(&s.catalog, req.xml.as_bytes())?;
-    Ok(json_ok(
-        json!({"imported_files":out.imported_files,"imported_articles":out.imported_segments,"meta":out.meta}),
-    ))
+        let out = nzb::import_nzb_into_catalog(&s.catalog, &xml)?;
+        Ok(json_ok(json!({
+            "imported_files": out.imported_files,
+            "imported_articles": out.imported_segments,
+            "skipped_duplicates": out.skipped_duplicates,
+            "meta": out.meta,
+        })))
+    })
+    .await
 }
 
 pub(crate) fn require_retrieval(s: &AppState, id: FileId) -> Result<(), ContractError> {
@@ -2510,23 +2568,35 @@ pub(crate) fn require_retrieval(s: &AppState, id: FileId) -> Result<(), Contract
 #[derive(Deserialize)]
 struct ExportRequest {
     file_ids: std::collections::BTreeSet<FileId>,
+    #[serde(default)]
+    allow_incomplete: bool,
 }
 
+/// Exports a selection. When parts are missing and the caller did not allow that, `xml` is null
+/// and `report` says what is missing.
 async fn export_nzb(State(s): State<Arc<AppState>>, Json(req): Json<ExportRequest>) -> ApiResult {
-    for id in &req.file_ids {
-        require_retrieval(&s, *id)?;
-    }
-    let ids: Vec<_> = req.file_ids.into_iter().collect();
-    let xml = nzb::export_nzb(&s.catalog, &ids)?;
-    Ok(json_ok(json!({"xml":xml,"file_count":ids.len()})))
+    nzb_task(move || {
+        for id in &req.file_ids {
+            require_retrieval(&s, *id)?;
+        }
+        let ids: Vec<_> = req.file_ids.into_iter().collect();
+        let report = nzb::nzb_export_report(&s.catalog, &ids)?;
+        let xml = if report.is_incomplete() && !req.allow_incomplete {
+            None
+        } else {
+            Some(nzb::export_nzb(&s.catalog, &ids)?)
+        };
+        let file_count = ids.len() - report.empty_files.len();
+        Ok(json_ok(
+            json!({"xml":xml,"file_count":file_count,"report":report}),
+        ))
+    })
+    .await
 }
 
-async fn supplement_nzb(
-    State(s): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(req): Json<NzbRequest>,
-) -> ApiResult {
-    let id = JobId::new(decimal_id(&id)?).ok_or_else(|| invalid("invalid job ID"))?;
+/// The file a supplemental NZB for this job may extend.
+fn supplement_target(s: &AppState, id: &str) -> Result<(JobId, FileId), ApiError> {
+    let id = JobId::new(decimal_id(id)?).ok_or_else(|| invalid("invalid job ID"))?;
     let job = JobStore(&s.catalog)
         .get(id)?
         .ok_or(ApiError::Missing("unknown job"))?;
@@ -2535,28 +2605,67 @@ async fn supplement_nzb(
     }
     let download: DownloadRequest =
         serde_json::from_str(&job.payload_json).map_err(|e| invalid(e.to_string()))?;
-    require_retrieval(&s, download.file_id)?;
-    let segments: std::collections::HashSet<_> = s
-        .catalog
-        .get_file_segments(download.file_id)?
-        .into_iter()
-        .map(|s| s.message_id.trim_matches(['<', '>']).to_owned())
-        .collect();
-    for file in nzb::parse_nzb(req.xml.as_bytes())? {
-        if !file
-            .segments
-            .iter()
-            .any(|part| segments.contains(&part.message_id))
-        {
-            return Err(
-                invalid("supplemental file does not reference a segment of this job").into(),
-            );
-        }
+    require_retrieval(s, download.file_id)?;
+    Ok((id, download.file_id))
+}
+
+async fn preview_supplement(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<NzbOptions>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let (xml, _) = nzb_document(&headers, query, body)?;
+    nzb_task(move || {
+        let (_, file) = supplement_target(&s, &id)?;
+        Ok(json_ok(json!(nzb::propose_supplemental_nzb(
+            &s.catalog, file, &xml
+        )?)))
+    })
+    .await
+}
+
+async fn supplement_nzb(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<NzbOptions>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let (xml, options) = nzb_document(&headers, query, body)?;
+    nzb_task(move || {
+        let (id, file) = supplement_target(&s, &id)?;
+        let out =
+            nzb::reconcile_supplemental_nzb(&s.catalog, file, &xml, options.accept_name_match)?;
+        Ok(json_ok(json!({
+            "job_id": id,
+            "added_segments": out.added_segments,
+            "added_alternatives": out.added_alternatives,
+            "missing_parts": out.proposal.missing_parts_after,
+        })))
+    })
+    .await
+}
+
+/// Estimates whether PAR2 data can complete or repair a file. Starting the repair is a
+/// download request with `repair` set.
+async fn repair_plan(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let id = file_id(&id)?;
+    require_retrieval(&s, id)?;
+    let plan = bindiggity_engine::repair::plan_repair(&s.media_coordinator, id).await?;
+    Ok(json_ok(json!(plan)))
+}
+
+/// Gives back the disk space of an interrupted download.
+async fn discard_partial(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let id = file_id(&id)?;
+    let discarded =
+        FilesystemIntentManager::new(root(&s)?.as_ref(), &s.catalog).discard_partials(id)?;
+    if discarded == 0 {
+        return Err(ApiError::Missing("no interrupted download to discard"));
     }
-    let out = nzb::reconcile_supplemental_nzb(&s.catalog, req.xml.as_bytes())?;
-    Ok(json_ok(
-        json!({"job_id":id,"added_segments":out.added_segments}),
-    ))
+    Ok(json_ok(json!({"file_id":id,"discarded":true})))
 }
 
 async fn archive_entries(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
@@ -2581,8 +2690,9 @@ async fn inspect_archive(State(s): State<Arc<AppState>>, Path(id): Path<String>)
     } else {
         match s.media.get(id) {
             Some(crate::range::MediaEntry::Available { data, .. }) => data,
-            _ => match s.media_coordinator.get_or_retrieve(id).await {
-                Ok(bytes) => bytes,
+            // The header is all that is needed, so a huge archive costs a few articles.
+            _ => match read_prefix(&s, id, MAX_HEADER).await {
+                Ok(bytes) => Arc::new(bytes),
                 Err(err) => return Ok(media_error(err, false)),
             },
         }
@@ -2591,6 +2701,21 @@ async fn inspect_archive(State(s): State<Arc<AppState>>, Path(id): Path<String>)
     require_retrieval(&s, id)?;
     let entries = archives::record_archive_entries(&s.catalog, id, &inspection)?;
     Ok(json_ok(json!({"file_id":id,"entries":entries})))
+}
+
+async fn read_prefix(state: &AppState, id: FileId, limit: usize) -> Result<Vec<u8>, ContractError> {
+    let reader = state.media_coordinator.open_reader(id).await?;
+    let mut prefix = Vec::new();
+    while prefix.len() < limit {
+        let chunk = reader
+            .read_at(prefix.len() as u64, limit - prefix.len())
+            .await?;
+        if chunk.is_empty() {
+            break;
+        }
+        prefix.extend_from_slice(&chunk);
+    }
+    Ok(prefix)
 }
 
 async fn saved_searches(State(s): State<Arc<AppState>>) -> ApiResult {
@@ -2972,9 +3097,9 @@ fn read_archive_header(
     limit: usize,
 ) -> Result<Option<Vec<u8>>, ContractError> {
     for row in catalog
-        .list_local_copies()?
+        .local_copies_of(id)?
         .into_iter()
-        .filter(|r| r.file_id == id && r.state == "finalized")
+        .filter(|r| r.state == "finalized")
     {
         if let Some(header) = bindiggity_engine::storage::read_managed_file_prefix_checked(
             root,
