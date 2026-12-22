@@ -864,6 +864,32 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_location_or_an_nzb_file_does_not_read_the_whole_newsgroup() {
+        let cat = catalog("location_delete_cost");
+        for id in 1..=2_000 {
+            seed_file(&cat, id, Some(id), 1);
+        }
+        let conn = &cat.lock().unwrap().conn;
+        conn.execute_batch(
+            "INSERT INTO nzb_file_groups(file_id,group_name)
+             SELECT f.file_id, g.group_name FROM files f, newsgroups g WHERE f.file_id<=20;",
+        )
+        .unwrap();
+        // As a prune or a purge does it: segments and files go before the locations.
+        for (sql, rows) in [
+            ("DELETE FROM file_segments WHERE file_id<=10", 10),
+            ("DELETE FROM files WHERE file_id<=10", 10),
+            ("DELETE FROM article_locations WHERE location_id<=11", 11),
+            ("DELETE FROM nzb_file_groups WHERE file_id=11", 1),
+        ] {
+            let mut delete = conn.prepare(sql).unwrap();
+            assert_eq!(delete.execute([]).unwrap(), rows, "{sql}");
+            let steps = delete.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 5_000, "{sql}: {steps} steps");
+        }
+    }
+
+    #[test]
     fn virtual_scope_new_count_increments_and_resets() {
         let cat = catalog("maint_scope");
         seed_file(&cat, 1, Some(10), 1);
