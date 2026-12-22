@@ -54,6 +54,7 @@ enum UserEvent {
     SignedOut,
     BrowserEnded,
     Fullscreen(WindowId, bool),
+    PlaceChanged,
     ViewerTitle(WindowId, String),
     ViewerClosed(WindowId),
     Check(check::Event),
@@ -330,12 +331,25 @@ impl Shell {
                     viewer.window.set_fullscreen(screen());
                 }
             }
+            UserEvent::PlaceChanged => self.remember_place(),
             UserEvent::ViewerTitle(id, title) => {
                 if let Some(viewer) = self.viewers.borrow().get(&id) {
                     viewer.window.set_title(&title);
                 }
             }
             UserEvent::ViewerClosed(id) => self.close_viewer(id),
+            UserEvent::Check(check::Event::Maximised) => {
+                let place = self.state.maximised.then_some(self.state.place);
+                if self
+                    .check
+                    .as_ref()
+                    .is_some_and(|check| check.place_is_kept(place))
+                {
+                    self.quit();
+                } else {
+                    return Some(1);
+                }
+            }
             UserEvent::Check(event) => {
                 let browser = self.browser.as_ref();
                 let done = self
@@ -343,7 +357,11 @@ impl Shell {
                     .as_mut()
                     .and_then(|check| check.advance(event, browser, &self.viewers));
                 match done {
-                    Some(true) => self.quit(),
+                    Some(true) => {
+                        if let Some(check) = &mut self.check {
+                            check.maximise(&self.window, self.state.place);
+                        }
+                    }
                     Some(false) => return Some(1),
                     None => {}
                 }
@@ -382,7 +400,11 @@ impl Shell {
         }
         match event {
             WindowEvent::CloseRequested => self.close(),
-            WindowEvent::Moved(_) | WindowEvent::Resized(_) => self.remember_place(),
+            // Looked at later: when Windows maximises the window, it reports the new place
+            // before the window counts as maximised.
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                let _ = self.proxy.send_event(UserEvent::PlaceChanged);
+            }
             _ => {}
         }
     }

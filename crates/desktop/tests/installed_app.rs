@@ -99,7 +99,9 @@ fn the_app_window_signs_in_opens_a_viewer_and_quits() {
     let errors = String::from_utf8_lossy(&done.stderr);
     let log = fs::read_to_string(root.join("logs/bindiggity.log")).unwrap_or_default();
     assert!(done.status.success(), "{text}\n{errors}\n{log}");
-    assert!(text.contains("ok: it closes"), "{text}\n{errors}\n{log}");
+    for line in ["ok: it closes", "ok: the maximised window"] {
+        assert!(text.contains(line), "{text}\n{errors}\n{log}");
+    }
     assert!(log.contains("shutdown complete"), "{log}");
     // The next start opens the same port and place, and the browser's data stayed private.
     let state = fs::read_to_string(root.join("config/shell.json")).unwrap();

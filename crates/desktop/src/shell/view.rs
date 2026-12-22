@@ -31,8 +31,11 @@ use wry::{
 
 /// The first two groups are wry's own defaults: no hover menu, no SmartScreen lookups, and
 /// playback without a click, because a detached viewer goes on playing. The rest keeps the
-/// browser from contacting anything except this computer.
-const BROWSER_ARGUMENTS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+/// browser from contacting anything except this computer. `msOneAuthWAM` is Edge's sign-in to
+/// Microsoft accounts: it opens a connection a few seconds after every start, and it does not
+/// use the browser's network code, so the switches below do not reach it.
+const BROWSER_ARGUMENTS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,\
+     msOneAuthWAM \
      --autoplay-policy=no-user-gesture-required \
      --disable-background-networking --disable-component-update --disable-domain-reliability \
      --no-pings --no-proxy-server \

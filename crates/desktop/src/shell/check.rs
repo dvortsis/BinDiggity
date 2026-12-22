@@ -3,11 +3,13 @@ use super::{
     UserEvent, send_later,
     view::{Browser, Viewers},
 };
+use crate::shell_state::Place;
 use std::{
     thread,
     time::{Duration, Instant},
 };
-use tao::event_loop::EventLoopProxy;
+use tao::{event_loop::EventLoopProxy, platform::windows::WindowExtWindows, window::Window};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MAXIMIZE, WM_SYSCOMMAND};
 
 const TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -15,6 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 pub(super) enum Event {
     Tick,
     Answer(bool),
+    Maximised,
     TimedOut,
 }
 
@@ -53,6 +56,7 @@ const STEPS: [Step; 4] = [
 pub(super) struct Check {
     step: usize,
     waiting: Option<Instant>,
+    normal_place: Option<Place>,
     proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -68,11 +72,35 @@ impl Check {
         Self {
             step: 0,
             waiting: None,
+            normal_place: None,
             proxy: proxy.clone(),
         }
     }
 
-    /// `Some` at the end, with whether everything worked.
+    /// The last step. Maximises the window the way its title bar does, because Windows reports
+    /// that in another order than a call from inside the program.
+    pub fn maximise(&mut self, window: &Window, normal_place: Option<Place>) {
+        self.normal_place = normal_place;
+        // SAFETY: an ordinary message for this program's own window.
+        unsafe {
+            PostMessageW(window.hwnd() as _, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
+        }
+        let later = Duration::from_secs(2);
+        send_later(&self.proxy, later, UserEvent::Check(Event::Maximised));
+    }
+
+    /// `place` is what is remembered now, or `None` if the window did not count as maximised.
+    pub fn place_is_kept(&self, place: Option<Option<Place>>) -> bool {
+        let kept = place == Some(self.normal_place);
+        if kept {
+            println!("ok: the maximised window remembers its normal size");
+        } else {
+            println!("Error: {:?} became {place:?}", self.normal_place);
+        }
+        kept
+    }
+
+    /// `Some` when the pages are done, with whether they worked.
     pub fn advance(
         &mut self,
         event: Event,
@@ -114,7 +142,7 @@ impl Check {
                     self.waiting = asked.is_ok().then(Instant::now);
                 }
             }
-            Event::Tick => {}
+            Event::Tick | Event::Maximised => {}
         }
         None
     }

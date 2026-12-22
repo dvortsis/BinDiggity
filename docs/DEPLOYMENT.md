@@ -91,7 +91,7 @@ Start `BinDiggity.exe`. It is the same application with a window, and it needs `
 - **Closing the window** keeps BinDiggity running, so that crawls and downloads continue. The icon in the notification area opens the window again. Its menu has **Quit**, and a switch for keeping BinDiggity running.
 - **A second start** shows the window that is already open. `BinDiggity.exe --quit` ends the running copy and waits for it, and `--background` starts without showing the window.
 - **Settings** of the window (size, place, port) are in `<root>/config/shell.json`, the browser data in `<root>/runtime/webview2`, and the logs in `<root>/logs` (five files of 5 MB).
-- **WebView2** is part of Windows 11. The window opens only BinDiggity's own address and contacts no other computer.
+- **WebView2** is part of Windows 11. The window opens only BinDiggity's own address. Edge's background services and its sign-in to Microsoft accounts are switched off, so WebView2 should contact no other computer. Microsoft updates WebView2 and can change these switches.
 
 `BinDiggity.exe` and `bindiggity-app.exe` cannot use the same data folder at the same time.
 
