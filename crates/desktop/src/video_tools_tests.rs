@@ -77,7 +77,8 @@ fn memory(path: &Path) -> MediaInput {
 }
 
 fn collect(tools: &VideoTools, input: &MediaInput, recipe: StreamRecipe, start: u64) -> Vec<u8> {
-    let RunningStream { mut output, stop } = tools.stream(input, recipe, start).unwrap();
+    let info = tools.inspect(input, TIMEOUT).unwrap();
+    let RunningStream { mut output, stop } = tools.stream(input, &info, recipe, start).unwrap();
     let mut bytes = Vec::new();
     output.read_to_end(&mut bytes).unwrap();
     drop(stop);
@@ -139,6 +140,62 @@ fn samples_are_inspected_seeked_and_repackaged_in_the_sandbox() {
     }
 }
 
+/// FFmpeg seeks earlier when pictures are stored out of order, which moved a copied stream to the
+/// seek point before the reported one.
+#[test]
+fn a_copied_stream_starts_at_the_reported_picture() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let samples = Samples::new("video_start");
+    let tools = tools(&ffmpeg, &samples);
+    for (name, codecs) in [
+        ("plain.mkv", ["-bf", "0", "-c:v", "mpeg4", "-c:a", "aac"]),
+        (
+            "reordered.mkv",
+            ["-bf", "2", "-c:v", "mpeg4", "-c:a", "aac"],
+        ),
+        (
+            "reordered.mp4",
+            ["-bf", "2", "-c:v", "mpeg4", "-c:a", "aac"],
+        ),
+        ("reordered.ts", ["-bf", "2", "-c:v", "mpeg4", "-c:a", "aac"]),
+        (
+            "reordered.avi",
+            ["-bf", "2", "-c:v", "mpeg4", "-c:a", "aac"],
+        ),
+    ] {
+        let input = memory(&samples.make(&ffmpeg, name, &codecs));
+        let info = tools.inspect(&input, TIMEOUT).unwrap();
+        assert_eq!(
+            info.video.as_ref().unwrap().reordered,
+            name != "plain.mkv",
+            "{name}"
+        );
+        let duration = info.duration_ms.unwrap();
+        for audio in [AudioOutput::CopyAac, AudioOutput::Opus] {
+            let recipe = StreamRecipe {
+                container: OutputContainer::Mp4,
+                video: VideoOutput::Copy,
+                audio,
+            };
+            for at in [0, 4_500, 8_500] {
+                let start = match at {
+                    0 => 0,
+                    _ => tools.keyframe_before(&input, &info, at, TIMEOUT).unwrap(),
+                };
+                let rest = collect(&tools, &input, recipe, start);
+                let rest = tools
+                    .inspect(&MediaInput::Memory(Arc::new(rest)), TIMEOUT)
+                    .unwrap();
+                let end = start + rest.duration_ms.unwrap();
+                assert!(
+                    end.abs_diff(duration) <= 250,
+                    "{name} from {start} ms ends at {end} ms, not {duration}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_conversion_plays_from_the_exact_position_and_ends_when_dropped() {
     let Some(ffmpeg) = ffmpeg() else { return };
@@ -156,7 +213,8 @@ fn a_conversion_plays_from_the_exact_position_and_ends_when_dropped() {
     assert_eq!(info.video.unwrap().codec, "vp9");
     assert_eq!(info.audio_codec.as_deref(), Some("opus"));
 
-    let RunningStream { mut output, stop } = tools.stream(&input, recipe, 0).unwrap();
+    let info = tools.inspect(&input, TIMEOUT).unwrap();
+    let RunningStream { mut output, stop } = tools.stream(&input, &info, recipe, 0).unwrap();
     let mut first = [0; 4];
     output.read_exact(&mut first).unwrap();
     drop(stop);
@@ -192,8 +250,8 @@ fn reports_are_read_defensively() {
     assert_eq!(parse_report(b"{}"), None);
     assert_eq!(parse_report(b"not json"), None);
     assert_eq!(
-        parse_pictures(b"0.083,K__\nN/A,__\n2.0001,___\n"),
-        [(83, true), (2_001, false)]
+        parse_pictures(b"0.083,0.000,K__\nN/A,N/A,__\n2.0001,N/A,___\nN/A,4.0,K__\n"),
+        [(83, true), (2_001, false), (4_000, true)]
     );
 }
 

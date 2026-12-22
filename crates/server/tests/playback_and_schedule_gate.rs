@@ -71,6 +71,7 @@ impl PlaybackEngine for Engine {
                 width: 640,
                 height: 480,
                 pixel_format: "yuv420p".into(),
+                reordered: false,
             }),
             audio_codec: Some("aac".into()),
         })
@@ -87,6 +88,7 @@ impl PlaybackEngine for Engine {
     fn stream(
         &self,
         _: &MediaInput,
+        _: &MediaInfo,
         recipe: StreamRecipe,
         start_ms: u64,
     ) -> Result<RunningStream, ContractError> {
@@ -119,11 +121,11 @@ async fn with_engine() -> (Fixture, Arc<Engine>) {
     (f, engine)
 }
 
-/// Opens a stream and reads the first bytes of its body.
-async fn open_stream(f: &Fixture, file: u32, query: &str) -> TcpStream {
+/// Asks for a stream as a media element does, and returns the head of the response.
+async fn request_stream(f: &Fixture, file: u32, query: &str, range: &str) -> (TcpStream, String) {
     let mut socket = TcpStream::connect(f.client.addr).await.unwrap();
     let request = format!(
-        "GET /api/v1/playback/{file}/stream?{query} HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nConnection: close\r\n\r\n",
+        "GET /api/v1/playback/{file}/stream?{query} HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nRange: {range}\r\nConnection: close\r\n\r\n",
         f.client.addr, f.client.cookie
     );
     socket.write_all(request.as_bytes()).await.unwrap();
@@ -131,7 +133,15 @@ async fn open_stream(f: &Fixture, file: u32, query: &str) -> TcpStream {
     while !head.ends_with(b"\r\n\r\n") {
         head.push(socket.read_u8().await.unwrap());
     }
-    let head = String::from_utf8(head).unwrap().to_lowercase();
+    (
+        socket,
+        String::from_utf8(head).unwrap().to_ascii_lowercase(),
+    )
+}
+
+/// Opens a stream and reads the first bytes of its body.
+async fn open_stream(f: &Fixture, file: u32, query: &str) -> TcpStream {
+    let (mut socket, head) = request_stream(f, file, query, "bytes=0-").await;
     assert!(head.starts_with("http/1.1 200 "), "{head}");
     assert!(head.contains("content-type: video/mp4"), "{head}");
     assert!(head.contains("x-content-type-options: nosniff"), "{head}");
@@ -263,6 +273,18 @@ async fn a_generated_stream_ends_when_replaced_left_or_revoked() {
     assert_eq!(status, 200);
     ends(signed_out).await;
     until_running(&engine, 0).await;
+}
+
+/// A media element whose stream was replaced asks for the rest of it. That must not end the
+/// stream that replaced it.
+#[tokio::test]
+async fn the_rest_of_an_old_stream_is_refused_and_replaces_nothing() {
+    let (f, engine) = with_engine().await;
+    let _current = open_stream(&f, 1, &format!("{MKV}&start_ms=8000")).await;
+    let (_, head) = request_stream(&f, 1, MKV, "bytes=65536-").await;
+    assert!(head.starts_with("http/1.1 409 "), "{head}");
+    assert_eq!(engine.streams.lock().unwrap().len(), 1);
+    until_running(&engine, 1).await;
 }
 
 #[tokio::test]

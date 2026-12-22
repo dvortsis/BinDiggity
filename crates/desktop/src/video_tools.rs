@@ -3,7 +3,7 @@
 use crate::worker_broker::platform::Process;
 use bindiggity_contracts::ContractError;
 use bindiggity_engine::media::playback::{
-    MediaInfo, MediaInput, PlaybackEngine, RunningStream, StreamRecipe, VideoInfo,
+    MediaInfo, MediaInput, PlaybackEngine, RunningStream, StreamRecipe, VideoInfo, VideoOutput,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPORT_BYTES: u64 = 1024 * 1024;
 /// How far back to look for a picture that decodes by itself when the container has no index.
 const KEYFRAME_SEARCH_MS: i64 = 60_000;
+/// FFmpeg looks this much earlier than asked (3/23 s) when pictures are stored out of order.
+const REORDERED_SEEK_LEAD_MS: u64 = 131;
 
 pub struct VideoTools {
     runner: platform::Runner,
@@ -79,6 +81,7 @@ struct ReportStream {
     width: u32,
     height: u32,
     pix_fmt: String,
+    has_b_frames: u32,
     disposition: std::collections::HashMap<String, u8>,
 }
 
@@ -116,6 +119,7 @@ fn parse_report(report: &[u8]) -> Option<MediaInfo> {
                     width: stream.width,
                     height: stream.height,
                     pixel_format: stream.pix_fmt,
+                    reordered: stream.has_b_frames > 0,
                 });
             }
             "audio" if info.audio_codec.is_none() => info.audio_codec = Some(stream.codec_name),
@@ -131,10 +135,28 @@ fn parse_pictures(list: &[u8]) -> Vec<(i64, bool)> {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(',');
-            let at = milliseconds(fields.next()?)?;
-            Some((at, fields.next()?.contains('K')))
+            let shown = milliseconds(fields.next()?);
+            // AVI often has only the time at which a picture is decoded.
+            let decoded = milliseconds(fields.next()?);
+            Some((shown.or(decoded)?, fields.next()?.contains('K')))
         })
         .collect()
+}
+
+/// Where FFmpeg has to start so that a copied picture begins at the seek point `start_ms`. In
+/// containers whose index it follows, its own lead would end at the seek point before. MP4 has
+/// no such lead, and transport streams need it, because they are searched without an index.
+fn copy_start(info: &MediaInfo, start_ms: u64) -> u64 {
+    let reordered = info.video.as_ref().is_some_and(|video| video.reordered);
+    let indexed = info
+        .container
+        .split(',')
+        .any(|name| matches!(name, "matroska" | "avi" | "flv"));
+    if start_ms > 0 && reordered && indexed {
+        start_ms.saturating_add(REORDERED_SEEK_LEAD_MS)
+    } else {
+        start_ms
+    }
 }
 
 impl VideoTools {
@@ -243,12 +265,16 @@ impl PlaybackEngine for VideoTools {
     fn stream(
         &self,
         input: &MediaInput,
+        info: &MediaInfo,
         recipe: StreamRecipe,
         start_ms: u64,
     ) -> Result<RunningStream, ContractError> {
         let mut job = json!(recipe);
         job["op"] = json!("stream");
-        job["start_ms"] = json!(start_ms);
+        job["start_ms"] = json!(match recipe.video {
+            VideoOutput::Vp9 => start_ms,
+            VideoOutput::Copy | VideoOutput::CopyHevc => copy_start(info, start_ms),
+        });
         let (process, output) = self
             .runner
             .start(&self.ffmpeg, &job, Some(input))

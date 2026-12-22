@@ -107,7 +107,7 @@ impl Job {
                 add(&input);
                 add(&[
                     "-show_entries",
-                    "format=format_name,start_time,duration:stream=codec_type,codec_name,width,height,pix_fmt:stream_disposition=attached_pic",
+                    "format=format_name,start_time,duration:stream=codec_type,codec_name,width,height,pix_fmt,has_b_frames:stream_disposition=attached_pic",
                     "-of",
                     "json",
                     INPUT,
@@ -126,7 +126,7 @@ impl Job {
                     "-read_intervals",
                     &interval,
                     "-show_entries",
-                    "packet=pts_time,flags",
+                    "packet=pts_time,dts_time,flags",
                     "-of",
                     "csv=p=0",
                     INPUT,
@@ -140,8 +140,12 @@ impl Job {
             } => {
                 add(&["-nostdin", "-v", "quiet"]);
                 add(&input);
-                let start = seconds(i64::try_from(start_ms).unwrap_or(i64::MAX));
-                add(&["-ss", &start, "-i", INPUT, "-map", "0:V:0"]);
+                // Even a seek to zero makes AVI and FLV files with B-frames skip their first pictures.
+                if start_ms > 0 {
+                    let start = seconds(i64::try_from(start_ms).unwrap_or(i64::MAX));
+                    add(&["-ss", &start]);
+                }
+                add(&["-i", INPUT, "-map", "0:V:0"]);
                 if audio != Audio::None {
                     add(&["-map", "0:a:0"]);
                 }
@@ -180,6 +184,10 @@ impl Job {
                     Audio::Copy => add(&["-c:a", "copy"]),
                     Audio::CopyAac => add(&["-c:a", "copy", "-bsf:a", "aac_adtstoasc"]),
                     Audio::Opus => add(&["-c:a", "libopus", "-b:a", "128k", "-ac", "2"]),
+                }
+                if matches!(audio, Audio::Copy | Audio::CopyAac) {
+                    // Sound from before the start would put the picture behind the reported position.
+                    add(&["-copypriorss:a", "0"]);
                 }
                 add(&["-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
                 add(&[
