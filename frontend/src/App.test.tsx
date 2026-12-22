@@ -74,6 +74,7 @@ async function flushAsync(): Promise<void> {
 const cacheStats = {
   payload_entries: 1, payload_bytes: 2_000_000, payload_budget_bytes: 10_000_000,
   thumbnail_entries: 1, thumbnail_bytes: 500_000, thumbnail_budget_bytes: 1_000_000,
+  thumbnail_disk_entries: 20, thumbnail_disk_bytes: 300_000, thumbnail_disk_budget_bytes: 500_000_000,
 };
 
 function downloadInspectorResponse(url: string) {
@@ -98,7 +99,7 @@ async function setupWorkspace() {
         return Response.json({ jobs: [] }, { status: 201 });
       }
       if (url === "/api/v1/cache/purge") {
-        return Response.json({ stats: { ...cacheStats, payload_bytes: 0, thumbnail_bytes: 0 } });
+        return Response.json({ stats: { ...cacheStats, payload_bytes: 0, thumbnail_bytes: 0, thumbnail_disk_entries: 0, thumbnail_disk_bytes: 0 } });
       }
       const auxiliary = downloadInspectorResponse(url);
       if (auxiliary) return auxiliary;
@@ -551,14 +552,15 @@ describe("BinDiggity browsing & grouping workspace", () => {
     await openSection(root, "Downloads", "Cache");
     const rows = () => [...byLabel(root, "Cache statistics").querySelectorAll("tbody tr")].map(row =>
       [...row.children].map(cell => cell.textContent));
-    expect(rows()[0]).toEqual(["Payload", "1", "2 MB", "10 MB"]);
+    expect(rows()[0]).toEqual(["Files in memory", "1", "2 MB", "10 MB"]);
     await clickAndFlush(button(root, "Purge Cache"));
     expect(calls.some(c => c.url.endsWith("/cache/purge"))).toBe(false);
     await clickAndFlush(button(root, "Confirm Purge Cache"));
     expect(calls).toContainEqual(expect.objectContaining({
       method: "POST", url: "/api/v1/cache/purge", csrf: "csrf-test-token",
     }));
-    expect(rows()).toEqual([["Payload", "1", "0 B", "10 MB"], ["Thumbnail", "1", "0 B", "1 MB"]]);
+    expect(rows()).toEqual([["Files in memory", "1", "0 B", "10 MB"],
+      ["Thumbnails in memory", "1", "0 B", "1 MB"], ["Thumbnails on disk", "0", "0 B", "500 MB"]]);
   });
 
   it("recovers cleanly to page 1 with no error when hiding a file from page 2 triggers 409 stale_revision", async () => {

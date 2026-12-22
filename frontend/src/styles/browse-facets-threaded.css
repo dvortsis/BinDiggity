@@ -37,4 +37,4 @@
 .thread-pipeline ol { flex-basis: 100%; }
 .thread-pipeline li { border: 1px solid var(--border-soft); cursor: grab; }
 .threaded-browser [role="group"] { margin-inline-start: clamp(.35rem, 2vw, 1.5rem); padding-inline-start: .375rem; border-inline-start: 1px solid var(--border-soft); }
-.thread-line .photo-thumbnail { inline-size: 2.5rem; block-size: 2.5rem; object-fit: cover; }
+.thread-line .media-tile { inline-size: 2.5rem; block-size: 2.5rem; }

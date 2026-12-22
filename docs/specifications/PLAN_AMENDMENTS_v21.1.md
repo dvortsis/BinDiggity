@@ -34,6 +34,7 @@ SQLite stays the only authoritative catalog, and RocksDB holds a derived Message
 | §9.5 (pagination consistency) | File pages and threads continue from the last row shown, so a running crawl does not disturb them (F-004 resolved). A change of hide or block rules still returns to page 1. Pages of sets use an offset and still restart when the catalog changes. |
 | §15.3 (restore) | Tier A restore is implemented. Tier B (full snapshot) restore is `bindiggity-app --restore-tier-b`, run while the application is stopped; there is no retention. A daily Tier A backup can be turned on; Tier B is manual. |
 | §18 (verification) | CI ran on Windows only, so the Linux sandbox, container filesystem checks and all `cfg(unix)` code were never compiled or tested automatically; Linux `clippy -D warnings` was failing. CI now runs both platforms and builds the binaries the suites need. |
+| §11.9, §15.5 (thumbnail storage, MRC-012 to MRC-015, MRC-028 to MRC-033) | Thumbnails are made by the `image` crate in the sandboxed worker, not libvips: upright, first frame only, JPEG at quality 80 or PNG when transparent, 256 or 512 pixels. They are kept in `cache/thumbs/` without catalog rows, at most 512 MiB, longest unused first out, and 30 days at most without a look. The file names are listed once, on first use after a start, to rebuild the index. A block, a purge and "Purge Cache" delete them at once. |
 
 ## 4. Controls that are shown but do nothing
 

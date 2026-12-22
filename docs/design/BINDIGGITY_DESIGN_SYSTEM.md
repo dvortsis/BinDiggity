@@ -82,7 +82,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `splitSet` | `POST /sets/{setId}/split` | Confirm Split Set with selected file IDs and optional title; inspect returned new set. |
 | `mergeSets` | `POST /sets/merge` | Confirm Merge Sets with target, sources and optional title; inspect returned target. |
 | `mediaUrl` | URL builder `/media/{fileId}` | Authenticated full image or native video source, including range seeking. |
-| `thumbnailUrl` | URL builder `/media/{fileId}/thumbnail?edge={edge}` | Lazy photo thumbnails, default edge 256. Named fallback on failure. |
+| `thumbnailUrl` | URL builder `/media/{fileId}/thumbnail?edge={edge}` | Lazy photo thumbnails, edge 256, or 512 when tile width × pixel ratio is over 256. `.media-tile` fixes the slot, fades the picture in and carries the GIF badge. Named fallback on failure. |
 | `hideFile` | `POST /files/{fileId}/hide` | File menu/Viewer → Hide; refresh Browse and personal hidden inventory, offer Undo. |
 | `unhideFile` | `POST /files/{fileId}/unhide` | Hide Undo and Rules & review → Hidden files → Unhide. |
 | `blockFile` | `POST /files/{fileId}/block` | Confirm Block File. Close affected media; refresh results and rules. Recovery uses the corresponding logical-file block rule. |
@@ -109,7 +109,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `enqueueDownload` | `POST /downloads` | Download a file from Browse, member preview or Viewer. Optional advanced `dest_rel_path`. |
 | `enqueueManifestDownload` | `POST /downloads` | Queue Manifest Downloads using the frozen `manifest_id`. Show returned jobs. |
 | `deleteLocalCopy` | `DELETE /downloads/{localCopyId}` | Confirm Delete Local Copy against the **copy ID** and managed relative path. |
-| `getCacheStats` | `GET /cache/stats` | Payload/thumbnail entries, bytes and respective budgets. |
+| `getCacheStats` | `GET /cache/stats` | Entries, bytes and budgets of files in memory, thumbnails in memory and thumbnails on disk. |
 | `purgeCache` | `POST /cache/purge` | Confirm Purge Cache. Update both categories from returned `stats`. |
 | `previewNzb` | `POST /nzb/preview` | Preview local `.nzb` or pasted XML. |
 | `importNzb` | `POST /nzb/import` | Explicit import of XML with optional group. Show actual imported files/articles and refresh catalog. |

@@ -98,8 +98,8 @@ function MediaTile({ file, showIcons }: { file: FileRowDto; showIcons: boolean }
   </div>;
 }
 
-function Thumb({ file, client, showIcons }: { file: FileRowDto; client: ApiClient; showIcons: boolean }) {
-  return file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} /> : <MediaTile file={file} showIcons={showIcons} />;
+function Thumb({ file, client, showIcons, width }: { file: FileRowDto; client: ApiClient; showIcons: boolean; width: number }) {
+  return file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={width} /> : <MediaTile file={file} showIcons={showIcons} />;
 }
 
 /** Reads the first four permitted members once the card is visible, for the mosaic and its byline. */
@@ -124,11 +124,13 @@ function useSetSample(client: ApiClient, set: SetRowDto, root: React.RefObject<H
   return sample;
 }
 
-function SetMosaic({ set, sample, client, showIcons }: { set: SetRowDto; sample: FileRowDto[] | null; client: ApiClient; showIcons: boolean }) {
+function SetMosaic({ set, sample, client, showIcons, width }: { set: SetRowDto; sample: FileRowDto[] | null; client: ApiClient; showIcons: boolean; width: number }) {
   const shown = sample ?? [];
+  // The lead picture takes about half of the mosaic, and the others share the rest.
+  const share = (index: number) => shown.length === 1 ? 1 : index === 0 ? .6 : .35;
   const extra = set.eligible_count - shown.length;
   return <div className="set-cover" data-count={shown.length} data-extra={extra > 0 || undefined} aria-hidden="true">
-    {shown.length ? shown.map(file => <Thumb key={file.file_id} file={file} client={client} showIcons={showIcons} />) :
+    {shown.length ? shown.map((file, index) => <Thumb key={file.file_id} file={file} client={client} showIcons={showIcons} width={width * share(index)} />) :
       <span className="set-cover-empty"><FolderIcon /></span>}
     {shown.length > 0 && extra > 0 && <span className="cover-extra"><ImageIcon size={16} />+{extra.toLocaleString()}</span>}
   </div>;
@@ -229,6 +231,8 @@ function Results(props: BrowseViewProps & {
   selectionCallback.current = props.onSelectionChange;
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { selectionCallback.current?.(selectionProjection, selected); }, [selectionProjection, selected]);
+  // The narrowest column the grid allows (`.items-grid` and `.items-gallery` in workspace.css).
+  const tileWidth = presentation === "gallery" ? props.size * 1.45 : props.size;
   const visibleActive = items.some(r => rowKey(r) === active) ? active : items[0] && rowKey(items[0]);
   const scopeGroup = query.ast.scope.scope === "group" ? props.groups.find(g => g.group_id === (query.ast.scope as { value: string }).value)?.group_name : undefined;
   function toggle(id: DecimalId) {
@@ -317,7 +321,7 @@ function Results(props: BrowseViewProps & {
     return <Fragment key={rowKey(item)}>{heading && (presentation === "details" ? <tr><th colSpan={5}>{heading}</th></tr> :
       <h3 className="result-group-heading">{heading}</h3>)}
       {"set_id" in item && presentation !== "details"
-        ? <SetCard key={rowId(item)} set={item} index={index} render={renderItem} client={client} showIcons={props.showFileTypeIcons} />
+        ? <SetCard key={rowId(item)} set={item} index={index} render={renderItem} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />
         : renderItem(item, index)}</Fragment>;
   }
   function renderItem(item: Row, index: number, sample?: FileRowDto[] | null, cover?: ReactNode, cardRef?: React.Ref<HTMLElement>) {
@@ -370,7 +374,7 @@ function Results(props: BrowseViewProps & {
         set!.matching_count < set!.eligible_count ? `${set!.matching_count.toLocaleString()} matching` : null];
     return <article key={id} {...attrs} ref={cardRef} className="result-card" data-kind={set ? "set" : file!.content_type}>
       <div className="card-media">
-        {cover ?? (file && <Thumb file={file} client={client} showIcons={props.showFileTypeIcons} />)}
+        {cover ?? (file && <Thumb file={file} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />)}
         <label className="card-check" title="Select">{check}</label>
         {actions}
       </div>
@@ -475,11 +479,11 @@ function Results(props: BrowseViewProps & {
   </div>;
 }
 
-function SetCard({ set, index, render, client, showIcons }: {
-  set: SetRowDto; index: number; client: ApiClient; showIcons: boolean;
+function SetCard({ set, index, render, client, showIcons, width }: {
+  set: SetRowDto; index: number; client: ApiClient; showIcons: boolean; width: number;
   render: (item: Row, index: number, sample?: FileRowDto[] | null, cover?: ReactNode, ref?: React.Ref<HTMLElement>) => ReactNode;
 }) {
   const ref = useRef<HTMLElement>(null);
   const sample = useSetSample(client, set, ref);
-  return <>{render(set, index, sample, <SetMosaic set={set} sample={sample} client={client} showIcons={showIcons} />, ref)}</>;
+  return <>{render(set, index, sample, <SetMosaic set={set} sample={sample} client={client} showIcons={showIcons} width={width} />, ref)}</>;
 }

@@ -403,7 +403,7 @@ export class ApiClient {
     return `/api/v1/media/${encodeURIComponent(fileId)}`;
   }
 
-  thumbnailUrl(fileId: DecimalId, edge = 256): string {
+  thumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 256): string {
     return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}`;
   }
 

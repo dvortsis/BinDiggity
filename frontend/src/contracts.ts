@@ -479,6 +479,9 @@ export interface CacheStatsDto {
   thumbnail_entries: number;
   thumbnail_bytes: number;
   thumbnail_budget_bytes: number;
+  thumbnail_disk_entries: number;
+  thumbnail_disk_bytes: number;
+  thumbnail_disk_budget_bytes: number;
 }
 
 export interface DurableJobDto {

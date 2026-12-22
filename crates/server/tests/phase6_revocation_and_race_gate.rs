@@ -149,6 +149,6 @@ async fn concurrent_png_preview_thumbnail_download_and_purge() {
         "{}",
         String::from_utf8_lossy(&thumb.body)
     );
-    let decoded = image::load_from_memory_with_format(&thumb.body, ImageFormat::Png).unwrap();
+    let decoded = image::load_from_memory_with_format(&thumb.body, ImageFormat::Jpeg).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (128, 128));
 }
