@@ -38,12 +38,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4bc6e92ca17e3
-        with:
-          python-version: "3.12"
-      - run: pip install pyyaml==6.0.3
-      - run: python scripts/validate_traceability.py
-      - run: python scripts/audit_lockfiles.py
+      # The runner image ships Python 3.12 and Node; no setup actions needed.
+      - run: python3 -m pip install --user --break-system-packages pyyaml==6.0.3
+      - run: python3 scripts/validate_traceability.py
+      - run: python3 scripts/audit_lockfiles.py
       - name: Frontend build & test
         working-directory: frontend
         run: |
