@@ -108,6 +108,22 @@ pub(crate) fn checked_path(path: &Path) -> Result<PathBuf, PathError> {
     Ok(full)
 }
 
+/// Write a checked `\\?\C:\dir` path, as `canonicalize` returns it, as `C:\dir`.
+///
+/// RocksDB joins names with `/`, which Windows does not treat as a separator in the
+/// extended-length form. Both forms name the same file here, because [`checked_path`]
+/// rejects the names that Windows would rewrite: device names, `..`, and names that end
+/// in a dot or a space.
+#[cfg(windows)]
+pub(crate) fn drive_form(path: PathBuf) -> PathBuf {
+    path.to_str()
+        .and_then(|path| path.strip_prefix(r"\\?\"))
+        .map(PathBuf::from)
+        // Without its root, a drive path is relative to that drive's current directory.
+        .filter(|drive| drive.is_absolute())
+        .unwrap_or(path)
+}
+
 pub(crate) fn verify_no_reparse_tree(dir: &Path) -> Result<(), PathError> {
     let root = checked_path(dir)?;
     let mut stack = vec![root];
