@@ -3,22 +3,22 @@
 //! FTS5 literal phrase search, primary+fill NNTP failover + verified download publication,
 //! personal block enforcement, and job HTTP control endpoints.
 
-use rustls::RootCertStore;
-use rustls_pki_types::CertificateDer;
-use schmooze_contracts::{
+use bindiggity_contracts::{
     CURRENT_SEMANTIC_VERSION, ContentType, ContractError, FileId, Projection, QueryAst, QueryScope,
 };
-use schmooze_engine::catalog::{CatalogReadRepository, SqliteCatalog};
-use schmooze_engine::downloads::download_and_publish;
-use schmooze_engine::jobs::crawl::run_header_crawl;
-use schmooze_engine::jobs::{JobKind, JobState, JobStore};
-use schmooze_engine::nntp::{Endpoint, Pool};
-use schmooze_engine::query::{QueryInputs, compile_with_inputs};
-use schmooze_engine::storage::{DestinationRoot, PrivateRootManager};
-use schmooze_nntp_sim::{SimArticle, SimConfig, SimGroup, SimHandle, SimServer};
-use schmooze_server::{
+use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
+use bindiggity_engine::downloads::download_and_publish;
+use bindiggity_engine::jobs::crawl::run_header_crawl;
+use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
+use bindiggity_engine::nntp::{Endpoint, Pool};
+use bindiggity_engine::query::{QueryInputs, compile_with_inputs};
+use bindiggity_engine::storage::{DestinationRoot, PrivateRootManager};
+use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimHandle, SimServer};
+use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router, random_256bit_hex,
 };
+use rustls::RootCertStore;
+use rustls_pki_types::CertificateDer;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -34,7 +34,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "schmooze_phase2_gate_{label}_{}_{}",
+            "bindiggity_phase2_gate_{label}_{}_{}",
             std::process::id(),
             Uuid::new_v4()
         ));
@@ -282,7 +282,7 @@ async fn phase2_durable_core_crawl_search_failover_download_and_jobs_gate() {
         require_auth: true,
         supports_compress_deflate: true,
         groups: groups_all,
-        fault: Some(schmooze_nntp_sim::SimFault::DropConnectionOnCommand(
+        fault: Some(bindiggity_nntp_sim::SimFault::DropConnectionOnCommand(
             "BODY".into(),
         )),
         ..Default::default()
@@ -306,7 +306,7 @@ async fn phase2_durable_core_crawl_search_failover_download_and_jobs_gate() {
             .unwrap();
         Pool::new(
             Endpoint {
-                id: schmooze_contracts::ProviderEndpointId::new(id).unwrap(),
+                id: bindiggity_contracts::ProviderEndpointId::new(id).unwrap(),
                 host: "127.0.0.1".into(),
                 port: sim.addr.port(),
                 server_name: "localhost".into(),
@@ -380,7 +380,7 @@ async fn phase2_durable_core_crawl_search_failover_download_and_jobs_gate() {
     assert_eq!(reconciled.state, JobState::Queued);
     assert_eq!(
         reconciled.failure_class,
-        Some(schmooze_contracts::FailureClass::InternalPersistence)
+        Some(bindiggity_contracts::FailureClass::InternalPersistence)
     );
     let app = build_router(state);
     tokio::spawn(async move {
@@ -842,7 +842,9 @@ async fn phase2_unresolved_range_retries_without_rescanning_processed_ranges() {
         require_auth: true,
         supports_compress_deflate: true,
         groups,
-        fault: Some(schmooze_nntp_sim::SimFault::InvalidLineInOverviewAtIndex(0)),
+        fault: Some(bindiggity_nntp_sim::SimFault::InvalidLineInOverviewAtIndex(
+            0,
+        )),
         ..Default::default()
     })
     .await
@@ -857,7 +859,7 @@ async fn phase2_unresolved_range_retries_without_rescanning_processed_ranges() {
         )
         .unwrap();
 
-    let make_cand = |num: i64| schmooze_engine::catalog::CrawlCandidate {
+    let make_cand = |num: i64| bindiggity_engine::catalog::CrawlCandidate {
         message_id: Some(format!("<u-{num}@example.test>")),
         raw_subject: format!("Set {num} - photo_{num}.jpg [1/1]"),
         base_subject: format!("Set {num} - photo_{num}.jpg"),
@@ -963,7 +965,9 @@ async fn phase2_unresolved_range_retry_never_rescans_processed_chunks() {
         require_auth: true,
         supports_compress_deflate: true,
         groups,
-        fault: Some(schmooze_nntp_sim::SimFault::InvalidLineInOverviewAtIndex(1)),
+        fault: Some(bindiggity_nntp_sim::SimFault::InvalidLineInOverviewAtIndex(
+            1,
+        )),
         ..Default::default()
     })
     .await

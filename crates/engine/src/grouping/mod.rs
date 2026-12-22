@@ -1,7 +1,7 @@
 //! Deterministic grouping from direct, shared evidence. Each accepted set
 //! comes from one bounded block. Members never bridge two evidence keys.
 
-use schmooze_contracts::FileId;
+use bindiggity_contracts::FileId;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 

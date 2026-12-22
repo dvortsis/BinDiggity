@@ -4,10 +4,10 @@
 use super::SqliteCatalog;
 use super::read::content_type_name;
 use super::repository::{persistence, publication};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use schmooze_contracts::{
+use bindiggity_contracts::{
     ContractError, GroupId, ProviderEndpointId, QueryAst, QueryPublicationMeta,
 };
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +16,7 @@ pub struct SavedSearchRow {
     pub name: String,
     pub query_ast_json: String,
     pub presentation: String,
+    pub thread_config_json: Option<String>,
     pub created_at_utc: i64,
     pub updated_at_utc: i64,
 }
@@ -102,13 +103,14 @@ fn saved_search_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedSearchR
         name: r.get(1)?,
         query_ast_json: r.get(2)?,
         presentation: r.get(3)?,
+        thread_config_json: r.get(6)?,
         created_at_utc: r.get(4)?,
         updated_at_utc: r.get(5)?,
     })
 }
 
 const SAVED_SEARCH_COLUMNS: &str =
-    "search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc";
+    "search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json";
 
 fn bookmark_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkRow> {
     Ok(BookmarkRow {
@@ -290,6 +292,34 @@ fn build_prune_sets(
 }
 
 impl SqliteCatalog {
+    pub fn ui_preferences(&self) -> Result<serde_json::Value, ContractError> {
+        let row: Option<String> = self
+            .lock()?
+            .conn
+            .query_row(
+                "SELECT user_value_json FROM settings WHERE key='ui_preferences'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)?
+            .flatten();
+        row.map(|v| serde_json::from_str(&v).map_err(persistence))
+            .unwrap_or_else(|| Ok(serde_json::json!({})))
+    }
+
+    pub fn save_ui_preferences(&self, prefs: &serde_json::Value) -> Result<(), ContractError> {
+        if !prefs.is_object() {
+            return Err(ContractError::InvalidQuery(
+                "UI preferences must be an object".into(),
+            ));
+        }
+        self.lock()?.conn.execute("INSERT INTO settings(key,user_value_json,effective_value_json,updated_at_utc)
+          VALUES('ui_preferences',?1,?1,unixepoch()) ON CONFLICT(key) DO UPDATE SET user_value_json=excluded.user_value_json,
+          effective_value_json=excluded.effective_value_json,updated_at_utc=excluded.updated_at_utc",[prefs.to_string()]).map_err(persistence)?;
+        Ok(())
+    }
+
     pub fn quick_check(&self) -> Result<(), ContractError> {
         let result: String = self
             .lock()?
@@ -323,6 +353,27 @@ impl SqliteCatalog {
         query_ast_json: &str,
         presentation: &str,
     ) -> Result<SavedSearchRow, ContractError> {
+        self.upsert_saved_search_with_thread_config(
+            search_id,
+            name,
+            query_ast_json,
+            presentation,
+            None,
+        )
+    }
+
+    pub fn upsert_saved_search_with_thread_config(
+        &self,
+        search_id: Option<i64>,
+        name: &str,
+        query_ast_json: &str,
+        presentation: &str,
+        thread_config_json: Option<&str>,
+    ) -> Result<SavedSearchRow, ContractError> {
+        if let Some(config) = thread_config_json {
+            serde_json::from_str::<serde_json::Value>(config)
+                .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+        }
         validate_text("saved search name", name, MAX_NAME_CHARS)?;
         validate_text("presentation", presentation, MAX_NAME_CHARS)?;
         parse_query_ast(query_ast_json)?;
@@ -335,9 +386,9 @@ impl SqliteCatalog {
             Some(id) => {
                 let changed = tx
                     .execute(
-                        "UPDATE saved_searches SET name=?2,query_ast_json=?3,presentation=?4,
+                        "UPDATE saved_searches SET name=?2,query_ast_json=?3,presentation=?4,thread_config_json=?5,
                              updated_at_utc=unixepoch() WHERE search_id=?1",
-                        params![id, name, query_ast_json, presentation],
+                        params![id, name, query_ast_json, presentation,thread_config_json],
                     )
                     .map_err(persistence)?;
                 if changed == 0 {
@@ -347,12 +398,12 @@ impl SqliteCatalog {
             }
             None => tx
                 .query_row(
-                    "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc)
-                     VALUES(?1,?2,?3,unixepoch(),unixepoch())
+                    "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json)
+                     VALUES(?1,?2,?3,unixepoch(),unixepoch(),?4)
                      ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
-                         presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc
+                         thread_config_json=excluded.thread_config_json,presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc
                      RETURNING search_id",
-                    params![name, query_ast_json, presentation],
+                    params![name, query_ast_json, presentation,thread_config_json],
                     |r| r.get(0),
                 )
                 .map_err(persistence)?,
@@ -366,6 +417,14 @@ impl SqliteCatalog {
             .map_err(persistence)?;
         tx.commit().map_err(persistence)?;
         Ok(row)
+    }
+
+    pub fn delete_virtual_scope(&self, scope_id: i64) -> Result<bool, ContractError> {
+        self.lock()?
+            .conn
+            .execute("DELETE FROM virtual_scopes WHERE scope_id=?", [scope_id])
+            .map(|n| n > 0)
+            .map_err(persistence)
     }
 
     pub fn delete_saved_search(&self, search_id: i64) -> Result<bool, ContractError> {
@@ -649,9 +708,10 @@ impl SqliteCatalog {
         run(
             "DELETE FROM file_segments WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)",
         )?;
-        // Rowids may be reused after deletion, so per-file rules must not outlive their file.
+        // Drop structural rules owned by pruned files.
         let dropped_rules = run("DELETE FROM policy_rules WHERE target_kind='logical_file'
              AND target_id IN (SELECT file_id FROM temp.prune_eligible)")?;
+        super::preserve_file_id_floor(&tx)?;
         let deleted_files =
             run("DELETE FROM files WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)")?;
         if deleted_files > 0 {
@@ -680,13 +740,17 @@ impl SqliteCatalog {
         })
     }
 
+    pub fn optimize_catalog(&self) -> Result<(), ContractError> {
+        self.lock()?
+            .conn
+            .execute_batch("PRAGMA optimize=0x10002;")
+            .map_err(persistence)
+    }
+
     /// Passive WAL checkpoint followed by `PRAGMA optimize`.
     pub fn run_maintenance(&self) -> Result<MaintenanceOutcome, ContractError> {
         let checkpoint = self.checkpoint_passive()?;
-        self.lock()?
-            .conn
-            .execute_batch("PRAGMA optimize;")
-            .map_err(persistence)?;
+        self.optimize_catalog()?;
         Ok(MaintenanceOutcome {
             wal_busy: checkpoint.busy,
             wal_frames: checkpoint.wal_frames,
@@ -700,7 +764,7 @@ impl SqliteCatalog {
 mod tests {
     use super::*;
     use crate::catalog::test_support::{count, seed_epoch, unique_temp_dir};
-    use schmooze_contracts::{
+    use bindiggity_contracts::{
         CURRENT_SEMANTIC_VERSION, ContentType, FileId, Projection, QueryScope,
     };
 

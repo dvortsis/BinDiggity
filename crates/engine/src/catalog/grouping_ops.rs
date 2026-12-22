@@ -6,8 +6,8 @@ use super::interface::CatalogFileRow;
 use super::read::{content_type_name, file_row};
 use super::repository::{persistence, publication};
 use crate::grouping::{Evidence, GroupKey, PreviousGroup, group};
+use bindiggity_contracts::{ContentType, ContractError, FileId, QueryPublicationMeta, SetId};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use schmooze_contracts::{ContentType, ContractError, FileId, QueryPublicationMeta, SetId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -93,7 +93,98 @@ fn cleanup_deleted_set_policies(
     Ok(())
 }
 
+fn reject_membership(
+    tx: &rusqlite::Transaction<'_>,
+    set_id: SetId,
+    file_id: FileId,
+) -> Result<(), ContractError> {
+    let removed_mid: Option<i64> = tx
+        .query_row(
+            "SELECT membership_id FROM set_members WHERE set_id = ?1 AND file_id = ?2",
+            params![set_id.get(), file_id.get()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(persistence)?;
+    let Some(mid) = removed_mid else {
+        return Err(ContractError::InvalidQuery(format!(
+            "file {} is not a member of set {}",
+            file_id.get(),
+            set_id.get()
+        )));
+    };
+    cleanup_deleted_membership_policy(tx, mid)?;
+    tx.execute("DELETE FROM set_members WHERE membership_id = ?1", [mid])
+        .map_err(persistence)?;
+    let group_key: Option<String> = tx
+        .query_row(
+            "SELECT group_key FROM set_group_keys WHERE set_id = ?1",
+            [set_id.get()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(persistence)?;
+    if let Some(gk) = group_key {
+        tx.execute(
+            "INSERT OR IGNORE INTO grouping_rejections(group_key, file_id, rejected_at_utc)
+                 VALUES(?1, ?2, unixepoch())",
+            params![gk, file_id.get()],
+        )
+        .map_err(persistence)?;
+    }
+    Ok(())
+}
+
 impl SqliteCatalog {
+    pub fn remove_selection_relationships(
+        &self,
+        manifest_id: i64,
+        set_id: Option<SetId>,
+    ) -> Result<usize, ContractError> {
+        let mut h = self.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let action = super::repository::current_manifest_action(&tx, manifest_id)?;
+        if !matches!(
+            action.as_str(),
+            "remove_from_set" | "delete_set_relationship"
+        ) {
+            return Err(ContractError::InvalidQuery(
+                "not a relationship selection".into(),
+            ));
+        }
+        let sql = "SELECT i.file_id,min(m.set_id),count(m.set_id)
+            FROM selection_manifest_items i LEFT JOIN set_members m
+              ON m.file_id=i.file_id AND (?2 IS NULL OR m.set_id=?2)
+            WHERE i.manifest_id=?1 GROUP BY i.file_id";
+        let targets = tx
+            .prepare(sql)
+            .and_then(|mut stmt| {
+                stmt.query_map(params![manifest_id, set_id.map(SetId::get)], |row| {
+                    Ok((
+                        FileId(row.get(0)?),
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(persistence)?;
+        for &(file, target, count) in &targets {
+            let Some(set) = target.filter(|_| count == 1) else {
+                return Err(ContractError::InvalidQuery("selection requires one target set per file; specify set_id for ambiguous memberships".into()));
+            };
+            reject_membership(&tx, SetId(set), file)?;
+        }
+        if !targets.is_empty() {
+            crate::policies::bump_catalog_revision(&tx)?;
+        }
+        tx.commit().map_err(persistence)?;
+        Ok(targets.len())
+    }
+
     /// Runs deterministic evidence-based grouping over non-blocked files of `content_type`
     /// while preserving locked sets, sequence locks, and persistent rejections.
     pub fn refresh_grouping(
@@ -462,40 +553,7 @@ impl SqliteCatalog {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let removed_mid: Option<i64> = tx
-            .query_row(
-                "SELECT membership_id FROM set_members WHERE set_id = ?1 AND file_id = ?2",
-                params![set_id.get(), file_id.get()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(persistence)?;
-        let Some(mid) = removed_mid else {
-            return Err(ContractError::InvalidQuery(format!(
-                "file {} is not a member of set {}",
-                file_id.get(),
-                set_id.get()
-            )));
-        };
-        cleanup_deleted_membership_policy(&tx, mid)?;
-        tx.execute("DELETE FROM set_members WHERE membership_id = ?1", [mid])
-            .map_err(persistence)?;
-        let group_key: Option<String> = tx
-            .query_row(
-                "SELECT group_key FROM set_group_keys WHERE set_id = ?1",
-                [set_id.get()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(persistence)?;
-        if let Some(gk) = group_key {
-            tx.execute(
-                "INSERT OR IGNORE INTO grouping_rejections(group_key, file_id, rejected_at_utc)
-                 VALUES(?1, ?2, unixepoch())",
-                params![gk, file_id.get()],
-            )
-            .map_err(persistence)?;
-        }
+        reject_membership(&tx, set_id, file_id)?;
         tx.execute(
             "UPDATE catalog_meta SET catalog_revision = catalog_revision + 1 WHERE id = 1",
             [],
@@ -982,7 +1040,7 @@ mod tests {
     use super::*;
     use crate::catalog::IngestRecord;
     use crate::catalog::test_support::unique_temp_dir;
-    use schmooze_contracts::EpochId;
+    use bindiggity_contracts::EpochId;
 
     fn seed_photo_files(catalog: &SqliteCatalog, specs: &[(i64, &str, &str, &str)]) {
         let (_, _, epoch_id) = catalog

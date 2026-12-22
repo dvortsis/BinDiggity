@@ -1,0 +1,166 @@
+path,format,width,height,alpha_range,ico_sizes,bytes,sha256
+application/about-logo.png,PNG,1024,1024,"(0, 255)",,727531,b99fa0611c36bd77dce23cd211d8a9f205e6614962a627d2d75870cbdfae1288
+application/background-1920x1080.png,PNG,1920,1080,,,11623,46abb27820f12803909e63e3247545d1f47b8f1f6cc2bccd324c7c5a709279c0
+application/retro-synthwave-splash-native.png,PNG,1672,941,,,1845482,bbbec77c8d5cba66a60fd5a59fbb2cff02b697e4f7cdc4878afba6220cd96a03
+application/splash-1600x900.png,PNG,1600,900,,,1627365,bae641964bf7912255c63503e8c2d967153fb1c90cec46ba12d246fe81701ca1
+asset-preview.jpg,JPEG,1500,2785,,,1187946,7ed38ebadba947267ff7134ea1410d6b2010d3abb122367cd53e03149d3ee79b
+banners/arcade-adventure-native.png,PNG,1731,909,,,1691854,133e88d06b9b5756a6aacd058e10df92221d6108f2626c0e4a806a91fe46b924
+banners/arcade-hero-native.png,PNG,1672,941,,,1756408,aaf57d0cd61ee01008ec5ad2a1bcf0794e923e1660842d1404eee191f06735b0
+banners/arcade-wide-native.png,PNG,2172,724,,,1692445,87d9f5e8ad999649718ccd67991a5c22688d509e325efe4953f816e05de1d13c
+banners/channel-cover.png,PNG,2560,1440,,,3332582,49bb5aaab30286e6dcb4e741a39caaff2ed5adfcd2f88a7a95f1a1465fdfe0d7
+banners/channel-cover.webp,WEBP,2560,1440,,,2614068,d345783c19ca1d3257cbea8504a5988af24a952cd4446ce5c13a4100817ab3e7
+banners/documentation-header.png,PNG,1600,400,,,773844,347f7ff67145698fed9ada60206d28e359cd86f30e7c18a5828b74e12efdfec6
+banners/documentation-header.webp,WEBP,1600,400,,,639534,ec03efff001a6fe99865fe6002fff84ed854f17f915d68c7292b5eed99915134
+banners/github-readme.png,PNG,1600,400,,,773844,347f7ff67145698fed9ada60206d28e359cd86f30e7c18a5828b74e12efdfec6
+banners/github-readme.webp,WEBP,1600,400,,,639534,ec03efff001a6fe99865fe6002fff84ed854f17f915d68c7292b5eed99915134
+banners/github-social-preview.png,PNG,1280,640,,,978613,7c89fb849043953ffd975157222bfe0db750691d7f4274478073d49997b3ce63
+banners/github-social-preview.webp,WEBP,1280,640,,,801924,57cf64c83cd5ea879f4f7d411ab61494dfa0256fcf0c376e6e324327c9c29e87
+banners/neon-gopher-banner-native.png,PNG,2508,627,,,1729919,ec8eed987593bc02a8ec1b5606cc832268fe049706cdc40764f32bc75cb33b7c
+banners/open-graph.png,PNG,1200,630,,,946377,ba3322cd6ad564214762ee312ad4ece489f05d0ae136bf0935da88c8867e281b
+banners/open-graph.webp,WEBP,1200,630,,,776080,1187abd97b83f71005628580314ac09ecffe01ed3a00a6fcbf91f83374c507a8
+banners/social-cover.png,PNG,1500,500,,,946045,d6735f086c7964093fee23e2a17df85004916427686426a0e35a1e8cc652139c
+banners/social-cover.webp,WEBP,1500,500,,,777830,1a79528ecd5de498f82e66b42b75818f98a16602a3ebcff3a7a4e95c0927fe09
+banners/website-hero.png,PNG,1920,600,,,1297741,f93dca3a35a06975472ba58b48e9a0092d21d494dad997fa5d00b28319a373d9
+banners/website-hero.webp,WEBP,1920,600,,,1054196,b7f33d70b559d693357c2b888d16e3fa802b1b72e7a73b11fce6e44aa6663366
+favicons/circle-teal-master.png,PNG,398,395,"(0, 255)",,215068,533fa6c4b04590b09358f0880ae270d6b769593001bb9720e66574338924cb33
+favicons/favicon-128.png,PNG,128,128,"(0, 255)",,23034,b314e0d693da54a9e813aff228dce3aa99c3e494143fc99b140f9dd84d5bf345
+favicons/favicon-16.png,PNG,16,16,"(0, 255)",,795,18032f52a4baa6c2fd20f70f008207aa0b817abd854eaa60fcc37c208c051636
+favicons/favicon-180.png,PNG,180,180,"(0, 255)",,40686,7bcf41701805205316b1eb5f62f286b6ebaf70ff0719a0760bcf1ddab526a7bc
+favicons/favicon-192.png,PNG,192,192,"(0, 255)",,45584,c193e2be5dfc27cf289814a3cec6d2adf5139d0e3ea4856fff11a7106131ebc3
+favicons/favicon-256.png,PNG,256,256,"(0, 255)",,73303,ccda17d3eff3ef259d705e34433ec0c7dd9db6cce70184871c9de26a38f2972d
+favicons/favicon-32.png,PNG,32,32,"(0, 255)",,2309,8c722e77cf912d7db3dd1c5cd3dd4fdbaee3b46fbe567c58e6a1579589f130ec
+favicons/favicon-48.png,PNG,48,48,"(0, 255)",,4525,58b64e3855bb2b472480035e1c9433b5e7edbe35d5472e75d4630cf4b8d4eb9e
+favicons/favicon-512.png,PNG,512,512,"(0, 255)",,221994,44e888f60dfd0b803d25fa1b551db9ec9c4f48f62e248606847c09b6ec2bab57
+favicons/favicon-64.png,PNG,64,64,"(0, 255)",,7291,037e67924c53c728068cd50bfba62f2ac4e9625321c704ca37d008ba3882eb05
+favicons/favicon-96.png,PNG,96,96,"(0, 255)",,14139,b1d646a2479ae8cdecb7a848923e7dd48a5393f72aeae7cf6aab78a25d0b7e49
+favicons/favicon.ico,ICO,48,48,"(0, 255)",16x16;32x32;48x48,7683,d0f4828a77a24db0fdeccc73226293b9d346e7579ce5abe631e66057baffe992
+favicons/square-teal-pink-master.png,PNG,418,385,"(0, 255)",,223663,ae574e35269d21ea8395c8870d90110f732d04652a756d9533f6dad79beb5ba1
+favicons/variants/circle-purple-128.png,PNG,128,128,"(0, 255)",,28545,1fc29808ff1ff17ca3724cc3a658aae0657bf78a79fe08480bfbc4dd19c16c4f
+favicons/variants/circle-purple-16.png,PNG,16,16,"(0, 255)",,913,b9ebe3001500cc707adddd9cf8bb6d2118927578aef32c026cb51f22fe4b4e3b
+favicons/variants/circle-purple-192.png,PNG,192,192,"(0, 255)",,54888,cd9bbdd75e12b9af05e04deb98db0da711b6f73e194542a174d3b25abe89e222
+favicons/variants/circle-purple-256.png,PNG,256,256,"(0, 255)",,86668,27c59e9197b1931115bbb2b01dbd7360bf5e16fcb49b7e4bb8b4d4060a534ef7
+favicons/variants/circle-purple-32.png,PNG,32,32,"(0, 255)",,2816,f05e2363f6ab1df6ee9534758a3d549e7534b4015e758c9acfa86d09f21c39cc
+favicons/variants/circle-purple-48.png,PNG,48,48,"(0, 255)",,5719,f155406d7f44fe4b9de6cddbf953c74eeac18f363993e3933837441a0714968b
+favicons/variants/circle-purple-64.png,PNG,64,64,"(0, 255)",,9368,88dfc2c6c3c3fcc32f5bfd2050acc7b724e2358d6be7df342f9bea02d8911743
+favicons/variants/circle-teal-128.png,PNG,128,128,"(0, 255)",,29968,8029c08f6ffcf3dbecae7eef89bc23820a8e3221cffb998e491ff5d74d7b809a
+favicons/variants/circle-teal-16.png,PNG,16,16,"(0, 255)",,914,bfca121ca2b9db49ed4fd8a83e67e03593a5dc70d720b4a595f195af7ca1b3c3
+favicons/variants/circle-teal-192.png,PNG,192,192,"(0, 255)",,59645,e0b16708ecb07a038c998f733b6f74918c1ef0285a1effabba47863a6cd94fff
+favicons/variants/circle-teal-256.png,PNG,256,256,"(0, 255)",,95253,f13d6579b0d42339d9d2b80d960f8381c8b594ca7eeef8ed7c6ee938537d4c1e
+favicons/variants/circle-teal-32.png,PNG,32,32,"(0, 255)",,2794,f6a901c3846ae2e4cd57748cf767474aa1ab03b4760f52a2a96f5439eca232b9
+favicons/variants/circle-teal-48.png,PNG,48,48,"(0, 255)",,5688,658fb625392726801745e2128514af4bfc2b758269cdad54c5352a7e833925a8
+favicons/variants/circle-teal-64.png,PNG,64,64,"(0, 255)",,9474,a4d39d70ce39a4bf2192092f28c955d351e7c0573b9aac6d1f674b19825b415e
+favicons/variants/head-128.png,PNG,128,128,"(0, 255)",,23034,b314e0d693da54a9e813aff228dce3aa99c3e494143fc99b140f9dd84d5bf345
+favicons/variants/head-16.png,PNG,16,16,"(0, 255)",,795,18032f52a4baa6c2fd20f70f008207aa0b817abd854eaa60fcc37c208c051636
+favicons/variants/head-192.png,PNG,192,192,"(0, 255)",,45584,c193e2be5dfc27cf289814a3cec6d2adf5139d0e3ea4856fff11a7106131ebc3
+favicons/variants/head-256.png,PNG,256,256,"(0, 255)",,73303,ccda17d3eff3ef259d705e34433ec0c7dd9db6cce70184871c9de26a38f2972d
+favicons/variants/head-32.png,PNG,32,32,"(0, 255)",,2309,8c722e77cf912d7db3dd1c5cd3dd4fdbaee3b46fbe567c58e6a1579589f130ec
+favicons/variants/head-48.png,PNG,48,48,"(0, 255)",,4525,58b64e3855bb2b472480035e1c9433b5e7edbe35d5472e75d4630cf4b8d4eb9e
+favicons/variants/head-64.png,PNG,64,64,"(0, 255)",,7291,037e67924c53c728068cd50bfba62f2ac4e9625321c704ca37d008ba3882eb05
+favicons/variants/square-teal-pink-128.png,PNG,128,128,"(0, 255)",,27988,df084e4be84a2036eeb933d9bb63cdd8492d26d8e03f05d6807c44ebd3c20ab7
+favicons/variants/square-teal-pink-16.png,PNG,16,16,"(0, 255)",,884,bdff97684703b366280d0450d5257c65456e69126256eb0a06719bacf61207b3
+favicons/variants/square-teal-pink-192.png,PNG,192,192,"(0, 255)",,56423,e1d19def522b8969a640e45595a52f2815ac7a99edca87eec68ed7ee7c60959f
+favicons/variants/square-teal-pink-256.png,PNG,256,256,"(0, 255)",,90864,86d047941ce025d8ff7301d48be96f3bb5a6df41dfd459e13d72fdaa78933e05
+favicons/variants/square-teal-pink-32.png,PNG,32,32,"(0, 255)",,2813,03e5bbb29e13c68baf86f9ffd9eebc52295dd733ce0045ec2c2e8acd36bae422
+favicons/variants/square-teal-pink-48.png,PNG,48,48,"(0, 255)",,5314,8ed793be28beb1e6c07322ff197f36788519927d587db4effa2a3d440c76ef0e
+favicons/variants/square-teal-pink-64.png,PNG,64,64,"(0, 255)",,8802,8379c99b9148899a0f27ab833201f65e58e1182e24d83ba3482f4b16421223bf
+file-types/7z-256.png,PNG,256,256,"(0, 255)",,34691,90e170aeec3c4b54b8a5f063c9d54ca7231b32c0e8c0e9455e8e66cb0e44c573
+file-types/7z-64.png,PNG,64,64,"(0, 255)",,4574,539eb76a5764c709da3cb2846dfa55c67f05c177c9b38faf344354a9bc6c1768
+file-types/nfo-256.png,PNG,256,256,"(0, 255)",,35298,2104f59f0f129d6775723e2e94ae3e7fc342367f9047310b096d3a28ea865f34
+file-types/nfo-64.png,PNG,64,64,"(0, 255)",,4836,723c2ebb9218387436c70a08471c91cfcfe608457ded4b54a517e8d9aa4693c4
+file-types/nzb-256.png,PNG,256,256,"(0, 255)",,35357,b30812f06d96b6ede0ed0a171ec761f1db84ed89c07c3b8b556d5f4f02bdcf50
+file-types/nzb-64.png,PNG,64,64,"(0, 255)",,4868,c8cef38c544b1339b727a213963e91ff62fb23695e81316e1be21c843ae6810d
+file-types/par2-256.png,PNG,256,256,"(0, 255)",,36154,f1590107de9c1dcad798f67e4ccd59cca42ee08fb7c5127a83773671abd42b37
+file-types/par2-64.png,PNG,64,64,"(0, 255)",,5044,e25c0386f3c048c1fec0391f7959a0124b3f9fa59e7e9f8985a778f9077456e6
+file-types/rar-256.png,PNG,256,256,"(0, 255)",,35244,baf37f9a995b39402afdcdf26d1fec92e1e4ac0d1c9b4b15a782db7b1d77ac99
+file-types/rar-64.png,PNG,64,64,"(0, 255)",,4786,95a7ad3989d9062ad25d740bd5b233a5efc6c8e63452d2802ced7cb4734efd8d
+file-types/sfv-256.png,PNG,256,256,"(0, 255)",,35385,7fb32dae7e4a0812f9b54ee61140537eb2cd068238239bb384846f8cee9f41c6
+file-types/sfv-64.png,PNG,64,64,"(0, 255)",,4724,8cd0e35600cab9a513d921317e6d8a1f8068c180f0843358cb15ba6e5eefe579
+file-types/zip-256.png,PNG,256,256,"(0, 255)",,34781,adefe9f784be634f7d22cee62cb24717ab5010b8569bac2bd0757cf2e0826933
+file-types/zip-64.png,PNG,64,64,"(0, 255)",,4720,76d7b55bc0ac67427a737091583d7b74b7d498c74fb9cc052d76bba8ef5f7642
+icons/BinDiggity.ico,ICO,256,256,"(0, 255)",16x16;24x24;32x32;48x48;64x64;96x96;128x128;256x256,168416,c9725516b1a854f517fb1d2616dab603a093ce881036f58d8e8d736960aa590f
+icons/app-1024.png,PNG,1024,1024,"(0, 255)",,1113027,8093b19bd74fa5f38de18af2814ed9680aba9323253c90e00bd5b548d9f5fc3e
+icons/app-128.png,PNG,128,128,"(0, 255)",,30986,e9fe126ec13ff51681f1aa8b396bf451a0ee7cb2268033a82ac612b6af25356d
+icons/app-16.png,PNG,16,16,"(0, 255)",,918,b9123394ef2c9059439f1e67184b640608017641ad329303f95d786893dd97c7
+icons/app-180.png,PNG,180,180,"(0, 255)",,53956,26784805742c14d740be05edf742fbd67f40c0e817dbce5642af4853df2edab8
+icons/app-192.png,PNG,192,192,"(0, 255)",,60721,7982ffcf8972a4ee2befdd4cb0b32071d1779f91f757f49c4d0c160bf7ae90ae
+icons/app-24.png,PNG,24,24,"(0, 255)",,1754,b09ac1b5152fcac1283d86b749afa4157112862d0c14302c803008f9928fd8b2
+icons/app-256.png,PNG,256,256,"(0, 255)",,96916,5f5c0d8170aee57165cff97f6bd37dc7f397a0cc7f77d65b1cb10da8d4f5f1e4
+icons/app-32.png,PNG,32,32,"(0, 255)",,2942,1fdfb85e4683bb6e38c2fd4e3acf87b55edf40a49652d116d688b5d6878c237d
+icons/app-48.png,PNG,48,48,"(0, 255)",,5944,04bdb73d30d1c9485b80a17710cf7fe6b871c5d8e1ea668c146102e0e95e1bf8
+icons/app-512.png,PNG,512,512,"(0, 255)",,318102,609f229b435d96ef05aa91509ed5fb2255936599339de273ed7dcce4adf0071a
+icons/app-64.png,PNG,64,64,"(0, 255)",,9743,a4ed62eaac617fb1d281ff3476481bb4ab2ada4be859b3ff0933e8e453de7c54
+icons/app-96.png,PNG,96,96,"(0, 255)",,19079,fc547de1cf835a576bfcc6f22d743e7d161a6a9e1692db425521dd79801b0a12
+icons/app-master.png,PNG,1206,1207,"(0, 255)",,1603816,855e28e99202df0f069d0883d95557fd6135261a763e081ee9b0c0706966bd65
+icons/tray-black-16.png,PNG,16,16,"(0, 255)",,405,dadefb8d3232b86af35049d2feb7eba21dc90e2076a709ebe42277e501a222ae
+icons/tray-black-24.png,PNG,24,24,"(0, 255)",,707,09abbc6fd6fa0f8521c98b8213bce09f192a812a10e0704398c2203570f3dd1e
+icons/tray-black-32.png,PNG,32,32,"(0, 255)",,1122,2baf16094f5338e4eec780fb3d92d1c8a74faf4149e83af2af5eee865210489c
+icons/tray-black-48.png,PNG,48,48,"(0, 255)",,1991,935110f0a044c31b82673f398848b27f7f07f1c6c4ea974d9506342a8bb0d414
+icons/tray-white-16.png,PNG,16,16,"(0, 255)",,444,eef02bf415c82a358c03ebe84f076e68cc7233905dca76f6d6841a0234a1dedb
+icons/tray-white-24.png,PNG,24,24,"(0, 255)",,812,1870e97b4783321afda5d09c2f887cdd3551759dcc8914b781bc8911314fe453
+icons/tray-white-32.png,PNG,32,32,"(0, 255)",,1258,316c7441ad91ba89803f48ed26919a96d3c520310dc56caab98ecc396d1b385c
+icons/tray-white-48.png,PNG,48,48,"(0, 255)",,2220,fa24a9198c414c5f869084c2742ad87cc8391a1fefe773f817b66b16bef9a250
+in-app-illustrations/01-onboarding-welcome.png,PNG,1448,1086,,,1932354,4b0b4e8c169440f902644d3b8db42d80aa0f5a747394b630cc0c7b842afbec2e
+in-app-illustrations/02-search-discovery.png,PNG,1448,1086,,,1966288,a1e4af5dd2928fe85e788c647d7f51df2c04e41351b5bbd9db2fbf0dec3458ef
+in-app-illustrations/03-media-preview.png,PNG,1448,1086,,,1940319,7092dcb5b66d60fde5f00caf2c02eb63f2d53353b77e8587f5d9eacac0bad58b
+in-app-illustrations/04-downloading.png,PNG,1448,1086,,,1969513,a6dac83d10dcf180e4b6d1f13de3c1ed960ad1c4910356b109b4db15ba7505fd
+in-app-illustrations/05-download-complete.png,PNG,1448,1086,,,1956096,b824f3b7573aa366cd663bbb12616f01043f8bd36cb02d153cc224eaf277b8c9
+in-app-illustrations/06-empty-state.png,PNG,1448,1086,,,1781326,069610e7bf3a72bfa960d63c6c867e579ef9bb6534149e61e1a932f56ed2b4bb
+in-app-illustrations/07-no-results.png,PNG,1448,1086,,,1934833,7499d151d4f7d7d740179a0e9916cd54ebb9340c662f95dd2ae4c171194828ec
+in-app-illustrations/08-connection-problem.png,PNG,1448,1086,,,1854054,0b743a2444265bda27dde185e5062b012c94cc9589ebfe46521f150942fdc740
+in-app-illustrations/09-authentication-security.png,PNG,1448,1086,,,1928705,8e677d0a9e9077fbdd93588b46de7f0dfada168dfc57b28979532982bf885c83
+large-icons/arcade-mascot-only-1024.png,PNG,1024,1024,"(0, 255)",,1133466,9b5691e58182db6afb7386b6fae2f9fac5b37e8297a012aa316c67bc9cae661c
+large-icons/arcade-mascot-only-256.png,PNG,256,256,"(0, 255)",,112264,8d5e94b2e70ad1a4290c73530b4329db10e009ddb699294e0e50683a1cc3ccc2
+large-icons/arcade-mascot-only-512.png,PNG,512,512,"(0, 255)",,354122,e2b319827266101dfd5d41d37f667ab5a5b584dea079829607350cb1fad9c362
+large-icons/arcade-mascot-only-master.png,PNG,1214,1223,"(0, 255)",,1702594,2ddb0ef965b06b3cb9d878b1fb3f7343ca07baf743e2e0d272e369ba5117a08b
+large-icons/arcade-round-1024.png,PNG,1024,1024,"(0, 255)",,1130206,329d18763622f0c39e513be5d643405bf9b321b3f94528913bbe521298a12c78
+large-icons/arcade-round-256.png,PNG,256,256,"(0, 255)",,112594,f51c7c529768a33aabc7770c6537b77e6bb170482feb75a16eb6f7adf623141d
+large-icons/arcade-round-512.png,PNG,512,512,"(0, 255)",,354219,9977b012376b0916c35db06600c6dabb8fbb85111e01e6fed91ea4b5b2407885
+large-icons/arcade-round-master.png,PNG,1240,1241,"(0, 255)",,1751233,0afff566d99c70e37b19f0031e4ad05ada83743a023963f81e83b866fce8e1e5
+large-icons/arcade-square-1024.png,PNG,1024,1024,"(0, 255)",,1302003,c3a30f7b613c4a75488c51120fa6928a149df1ad5d824630d990ee4e491fe54b
+large-icons/arcade-square-256.png,PNG,256,256,"(0, 255)",,124609,dbb62d13c1ee730f0304ec709dee9e1b29777769dd0de1dec60f13bb65691a95
+large-icons/arcade-square-512.png,PNG,512,512,"(0, 255)",,402000,947b5265fb04144727c8f770beb48c6e984aeddf7d0eeafb5f66f3c67a24112c
+large-icons/arcade-square-master.png,PNG,1254,1254,"(0, 255)",,1936275,7ddf59346cb81a3b2f7382f16b5c75187d17f5ba53f024ad209300e2c90bb371
+large-icons/memphis-square-1024.png,PNG,1024,1024,"(0, 255)",,1212981,566ee3972a10a869e96e4af52aadf38edfc190c4406af8ea3fc0c0bc5800fcc0
+large-icons/memphis-square-256.png,PNG,256,256,"(0, 255)",,118687,290ad65c2db4efe5e25f63ad3fcbb40d8892757e7c3cae8eca2f7cad2edd31ef
+large-icons/memphis-square-512.png,PNG,512,512,"(0, 255)",,378501,25e6fe05a937615629ecca8fba946a1d4a493570831a71faf8e555aabb484014
+large-icons/memphis-square-master.png,PNG,1246,1242,"(0, 255)",,1767249,09a206b301b509caa741deecb35b5e7caded5dc6e4d7580db85142ffd0917010
+logos/horizontal.png,PNG,1653,535,"(0, 255)",,839446,fc571dd32cb475872e8ebe2ef3350e9411151280cae25d923f12fb260271afd5
+logos/horizontal.webp,WEBP,1653,535,"(0, 255)",,602894,ff82eff40ad0efae835beb87720e60c6b23aed43a8fde0a07806d1d6a1b37760
+logos/pixel-mark.png,PNG,512,512,"(0, 255)",,2549,9dfeab2b4709441a8c7d16e85fd96df4c43be857134f827e13b0ef1dc246ca75
+logos/primary-stacked.png,PNG,1312,1058,"(0, 255)",,1256588,40791626c864e76b89821e8423e7a9cf3625fd388e936befad282caa2189747b
+logos/primary-stacked.webp,WEBP,1312,1058,"(0, 255)",,877300,bc6ea24fe961cad4612dc8ad3b8e1f2c18c074b9fca8a4a35311589f2421863f
+logos/retro-horizontal.png,PNG,2145,719,"(0, 255)",,1266405,93220d004b19dd1ef273ef840f2cf1b13e81c65efb20e2daadf7ad5ed29253b6
+logos/retro-horizontal.webp,WEBP,2145,719,"(0, 255)",,898838,887c4c5aa6c1bc1f8865f5fe9c13f13bb08cd43927a08ad07846527fbaff16e7
+logos/retro-stacked.png,PNG,1416,1073,"(0, 255)",,1281583,0c8a59d5e37cb6f199e698f342009e6a38d21d5dc2ca0cf4e31fd6789004956c
+logos/retro-stacked.webp,WEBP,1416,1073,"(0, 255)",,929426,534ce188c4d9fb1c1ae2ed6cc4ee74997dabc14034cee6ea119d9284e9fd6fb1
+logos/wordmark-compact.png,PNG,334,133,"(0, 255)",,66455,54b4b6f7ced765320e130ed95f60a3b6f38c5ed24bd024bebe2e3380380172b2
+logos/wordmark-compact.webp,WEBP,334,133,"(0, 255)",,48034,5f0400b5830e59d222116dd16816c746ce26c411129a56fb928c975b60fe4b8e
+mascot/full-emblem.png,PNG,1169,1179,"(0, 255)",,1478190,8ff5489c8b25852b6820bff9da83b041167f5bd8e189c3a0450e8bdeb84fd876
+mascot/full-emblem.webp,WEBP,1169,1179,"(0, 255)",,1025510,e3d2feabe5baa64c05df1383a34c292a12f9ee59a6e3d331d132f5cc20a32224
+mascot/head-purple-circle.png,PNG,1240,1239,"(0, 255)",,1340011,6fcc7e41d8315a2804034976c95969859a0b7a86d037b17015b078eb5c94ce22
+mascot/head-transparent.png,PNG,257,210,"(0, 255)",,80566,bf7af2fce71931b63807a6187bdd17a285adea083f41068ca5a6d4dccfeb42e8
+mascot/head-transparent.webp,WEBP,257,210,"(0, 255)",,55842,d0bcbac796fbac9ecda2502bed17468b2361c0eaf4a5b309b9187fe93823ce0a
+platform/apple-touch-icon.png,PNG,180,180,"(255, 255)",,53351,6b06a40b4e81e117d302c0e04699c8dcc48233f4326131b36fc4f8bee465af4c
+platform/community-avatar.png,PNG,512,512,"(0, 255)",,331479,932b84274092a63e11d5c7719c53d287a4f38ab697612ae1d07acadec1b9a386
+platform/docker-icon.png,PNG,512,512,"(0, 255)",,318102,609f229b435d96ef05aa91509ed5fb2255936599339de273ed7dcce4adf0071a
+platform/github-avatar.png,PNG,512,512,"(0, 255)",,274714,089ae07f5ca56d5c19abcd55ecc426417ddfbde55c0084e9fcf317f530b395f4
+platform/pwa-192.png,PNG,192,192,"(255, 255)",,60088,e2dc6b4c107679d38131108bf8c79ae9f7f3cbd9deccf4adc9763062d01766ad
+platform/pwa-512.png,PNG,512,512,"(255, 255)",,315623,4635fbdaed4a23f6d58ead5ddc59bab01c6f7d7c5e4b9848c4a29249736f66db
+platform/pwa-maskable-512.png,PNG,512,512,,,72048,5bf753f5608f485db045093b38016383bf9f357ce05de31e1c30dd194479d476
+platform/social-arcade-round-1024.png,PNG,1024,1024,"(0, 255)",,1130206,329d18763622f0c39e513be5d643405bf9b321b3f94528913bbe521298a12c78
+platform/social-arcade-square-1024.png,PNG,1024,1024,"(0, 255)",,1302003,c3a30f7b613c4a75488c51120fa6928a149df1ad5d824630d990ee4e491fe54b
+platform/social-avatar-square.png,PNG,1024,1024,"(0, 255)",,1113027,8093b19bd74fa5f38de18af2814ed9680aba9323253c90e00bd5b548d9f5fc3e
+platform/social-avatar.png,PNG,1024,1024,"(0, 255)",,905355,5df16487ac6af50918438aec25d205050ed635d6633548681acc12c9f9d0bac3
+reference/approved-favicon-sheet.png,PNG,1448,1086,,,1662134,7be8ae884da43765d2cb7c43d6256d6c8b0be7ae8b996f4939af0e06c06d4958
+reference/approved-style-sheet.png,PNG,1448,1086,,,1855583,54524515ba67690d0d25ba32c58c6c50df9352fed618943b56bed1335e8b9963
+reference/icon-concept-board.png,PNG,1536,1024,"(0, 254)",,2538371,476876c3c95475c21dc226416c6ce5124b1b4724ee7790915da67f97ac11f05d
+reference/loading-screen-mockup-not-live.png,PNG,1672,941,,,1628444,d25becb71cd72d8471368c42c6b2c8fe1bc31fe83507e89dd5abf74ee37088cb
+reference/scenario-concept-board.png,PNG,1536,1024,"(0, 254)",,3022977,f9067b54a533e59d639de9e6582a237f59094f6206482659f7769853cdaac821
+reference/sticker-concept-board.png,PNG,1536,1024,"(0, 254)",,2708773,9955d86cfc629e7eabf3ce74a9d8c4f097383cb466c4700f8b08133970eabd2f
+reference/ui-component-concept-board.png,PNG,1536,1024,"(0, 253)",,2748794,10d89a8b1bea5dca7c9522f2e8d07e79a1b2769d307a96776a5591d8203d2039
+screen-examples/01-dashboard.png,PNG,1672,941,,,1922581,233a9a501ebf6c9003b50fd5631bfb32dd7f301d0de9769a8586ef161a555b65
+screen-examples/02-browse-and-preview.png,PNG,1672,941,,,2104822,17697daa291f6949bf6f839a8d4dc2c83197408f71b5e05fbb96da69f42e341a
+screen-examples/03-newsgroup-browser.png,PNG,1672,941,,,2006614,592fe4f9fa8660c0276a57808d580533c250347b36049ff1db1558bd2d9fa486
+screen-examples/04-download-queue.png,PNG,1672,941,,,2026221,6dec06bd370fd028dd0123a9b9ed0e3752d8e3d310a399bc6de53068ce48d1a7
+screen-examples/05-download-detail.png,PNG,1672,941,,,2002642,050660371f4470fed450b7621b191ee50e15f500c3c5a6f76e882c8d94abe7cd
+screen-examples/06-completed-library.png,PNG,1672,941,,,2079345,7417ebb48b63a826a1a7107cbd9976cfd584451b3d6fdad9c38a5ecbb7b2a2c5

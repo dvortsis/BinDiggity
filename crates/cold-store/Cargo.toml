@@ -1,0 +1,25 @@
+[package]
+name = "bindiggity-cold-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rocksdb = { version = "=0.25.0", default-features = false, features = ["lz4", "zstd", "multi-threaded-cf", "bindgen-runtime"] }
+# Direct dependency exposes DEP_ROCKSDB_CARGO_MANIFEST_DIR to our build script.
+librocksdb-sys = { version = "=0.19.0", default-features = false, features = ["static"] }
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+blake3.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

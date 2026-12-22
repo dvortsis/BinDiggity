@@ -2,7 +2,7 @@ use super::crawl::{parse_binary_subject, parse_rfc5322_date_utc};
 use super::*;
 use crate::catalog::CrawlCandidate;
 use crate::catalog::test_support::unique_temp_dir;
-use schmooze_contracts::{ContentType, FileId};
+use bindiggity_contracts::{ContentType, FileId};
 
 #[test]
 fn durable_job_lifecycle_crash_reconciliation_and_dedupe() {
@@ -10,11 +10,16 @@ fn durable_job_lifecycle_crash_reconciliation_and_dedupe() {
     let catalog = SqliteCatalog::open(&dir).unwrap();
     let store = JobStore(&catalog);
 
+    crate::catalog::test_support::seed_epoch(&catalog);
+    catalog
+        .ingest_batch(&crate::catalog::generate_synthetic_corpus(0, 1))
+        .unwrap();
+
     // Enqueue with dedupe_key prevents duplicate active jobs.
     let j1 = store
         .enqueue(
             JobKind::HeaderCrawl,
-            r#"{"group":"test"}"#,
+            r#"{"group_name":"alt.binaries.test","group_id":"1","epoch_id":"1"}"#,
             Some("crawl:1"),
             3,
         )
@@ -22,7 +27,7 @@ fn durable_job_lifecycle_crash_reconciliation_and_dedupe() {
     let j1_dup = store
         .enqueue(
             JobKind::HeaderCrawl,
-            r#"{"group":"test"}"#,
+            r#"{"group_name":"alt.binaries.test","group_id":"1","epoch_id":"1"}"#,
             Some("crawl:1"),
             3,
         )
@@ -62,7 +67,7 @@ fn durable_job_lifecycle_crash_reconciliation_and_dedupe() {
     let j2 = store
         .enqueue(
             JobKind::HeaderCrawl,
-            r#"{"group":"test"}"#,
+            r#"{"group_name":"alt.binaries.test","group_id":"1","epoch_id":"1"}"#,
             Some("crawl:1"),
             2,
         )
@@ -102,6 +107,15 @@ fn durable_job_lifecycle_crash_reconciliation_and_dedupe() {
         store.get(j3).unwrap().unwrap().failure_class,
         Some(FailureClass::UserCancelled)
     );
+
+    assert!(!store.retry(j1).unwrap());
+    assert!(store.retry(j2).unwrap());
+    let retry = store.get(j2).unwrap().unwrap();
+    assert_eq!(retry.state, JobState::Queued);
+    assert_eq!((retry.attempts, retry.progress_done), (0, 0));
+    assert!(retry.failure_class.is_none() && retry.last_error.is_none());
+    assert!(!store.retry(j2).unwrap());
+    assert!(store.retry(j3).unwrap());
 
     drop(catalog);
     let _ = std::fs::remove_dir_all(&dir);
@@ -320,4 +334,375 @@ fn crawl_batch_handles_duplicate_filenames_filename_less_parts_unresolved_retry_
     assert!(SqliteCatalog::open(&dir).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn crawl_sim(
+    last: u64,
+    connections: usize,
+    invalid_ids: &[u64],
+    fault: Option<bindiggity_nntp_sim::SimFault>,
+) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
+    use crate::nntp::{Endpoint, Pool};
+    use bindiggity_contracts::ProviderEndpointId;
+    use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+    let name = "alt.binaries.test";
+    let group = SimGroup {
+        name: name.into(),
+        articles: (1..=last)
+            .map(|n| {
+                let article = SimArticle {
+                    article_number: n,
+                    message_id: if invalid_ids.contains(&n) {
+                        "invalid".into()
+                    } else {
+                        format!("<{n}@example.org>")
+                    },
+                    subject: format!("photo-{n}.jpg"),
+                    from: "poster".into(),
+                    date: "Sun, 13 Dec 2026 12:00:00 +0000".into(),
+                    declared_bytes: 100,
+                    raw_body_lines: Vec::new(),
+                };
+                (n, article)
+            })
+            .collect(),
+    };
+    let sim = SimServer::start(SimConfig {
+        groups: [(name.into(), group)].into(),
+        fault,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(sim.cert_der.clone().into()).unwrap();
+    let pool = Pool::new(
+        Endpoint {
+            id: ProviderEndpointId(1),
+            host: "127.0.0.1".into(),
+            port: sim.addr.port(),
+            server_name: "localhost".into(),
+            credentials: None,
+            compress: false,
+            roots,
+        },
+        std::num::NonZeroUsize::new(connections).unwrap(),
+    )
+    .unwrap();
+    (sim, pool)
+}
+
+#[tokio::test]
+async fn initial_crawl_window_clamps_to_group_and_reports_each_chunk() {
+    use super::crawl::{CrawlOptions, CrawlProgress, run_header_crawl_with_progress};
+    use bindiggity_contracts::{EpochId, GroupId};
+    let name = "alt.binaries.test";
+    let (_sim, pool) = crawl_sim(10, 1, &[], None).await;
+    let epoch = EpochId(1);
+    for (window, first) in [(3, 8), (50_000, 1)] {
+        let dir = unique_temp_dir("crawl_window");
+        let catalog = SqliteCatalog::open(&dir).unwrap();
+        crate::catalog::test_support::seed_epoch(&catalog);
+        let mut events = Vec::new();
+        let total = 11 - first;
+        let summary = run_header_crawl_with_progress(
+            &catalog,
+            &pool,
+            name,
+            GroupId(1),
+            epoch,
+            2,
+            None,
+            CrawlOptions {
+                initial_window: Some(window),
+                ..Default::default()
+            },
+            |progress| events.push(progress),
+        )
+        .await
+        .unwrap();
+
+        let mut expected = vec![CrawlProgress {
+            total,
+            ..Default::default()
+        }];
+        for lo in (first..=10).step_by(2) {
+            let hi = (lo + 1).min(10);
+            let done = hi - first + 1;
+            expected.push(CrawlProgress {
+                done,
+                total,
+                scanned_articles: done as usize,
+                inserted: done as usize,
+                high_water: Some(hi),
+            });
+        }
+        assert_eq!(events, expected);
+        assert_eq!(summary.inserted, total as usize);
+        assert_eq!(catalog.next_new_crawl_start(epoch).unwrap(), Some(11));
+        let stored_articles = catalog.lock().unwrap().conn
+            .prepare("SELECT article_number FROM article_locations WHERE epoch_id = 1 ORDER BY article_number")
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0).map(|n| n as u64))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(stored_articles, (first..=10).collect::<Vec<_>>());
+        drop(catalog);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn cancelled_crawl_requires_original_group_name_and_active_epoch() {
+    let dir = unique_temp_dir("crawl_retry_identity");
+    let db = SqliteCatalog::open(&dir).unwrap();
+    let (endpoint, group, epoch) = db
+        .ensure_provider_group_epoch("one", "news.example", 563, "alt.original")
+        .unwrap();
+    // An older allocator may have left its settings behind the live rows.
+    db.lock().unwrap().conn.execute("UPDATE settings SET effective_value_json='1' WHERE key IN ('monotonic_group_id_floor','monotonic_epoch_id_floor')",[]).unwrap();
+    let store = JobStore(&db);
+    let enqueue = |name: &str, epoch_id| {
+        let payload = serde_json::json!({"group_id":group,"group_name":name,"epoch_id":epoch_id});
+        let job = store
+            .enqueue(JobKind::HeaderCrawl, &payload.to_string(), None, 1)
+            .unwrap();
+        store.cancel(job).unwrap();
+        job
+    };
+    let wrong_name = enqueue("alt.different", epoch);
+    assert!(matches!(
+        store.retry(wrong_name),
+        Err(ContractError::InvalidQuery(_))
+    ));
+    let old = enqueue("alt.original", epoch);
+    db.lock()
+        .unwrap()
+        .conn
+        .execute(
+            "UPDATE numbering_epochs SET status='obsolete' WHERE epoch_id=?",
+            [epoch.get()],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.retry(old),
+        Err(ContractError::InvalidQuery(_))
+    ));
+    let (_, active) = db
+        .ensure_followed_newsgroup(endpoint, "alt.original", true)
+        .unwrap();
+    assert!(active.get() > epoch.get());
+    let cancelled = enqueue("alt.original", active);
+    db.execute_group_removal(group, false, false).unwrap();
+    let (new_group, new_epoch) = db
+        .ensure_followed_newsgroup(endpoint, "alt.original", true)
+        .unwrap();
+    assert!(new_group.get() > group.get() && new_epoch.get() > active.get());
+    assert!(matches!(
+        store.retry(cancelled),
+        Err(ContractError::InvalidQuery(_))
+    ));
+    assert_eq!(
+        store.get(cancelled).unwrap().unwrap().state,
+        JobState::Cancelled
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_file_jobs_cannot_retry_against_reused_v4_file_ids() {
+    let dir = unique_temp_dir("v4_reused_file");
+    {
+        let h = crate::catalog::test_support::open_v4_catalog(&dir);
+        h.conn.execute_batch(r#"INSERT INTO files(file_id,display_filename,content_type,completeness,availability,created_revision)
+            VALUES(1,'original.jpg','photos','unknown','unknown',1);
+            INSERT INTO durable_jobs(kind,state,payload_json,created_at_utc,updated_at_utc) VALUES
+            ('file_download','cancelled','{"file_id":"1"}',0,0),('file_retrieve','failed','{"file_id":"1"}',0,0);
+            DELETE FROM files WHERE file_id=1;
+            INSERT INTO files(file_id,display_filename,content_type,completeness,availability,created_revision)
+            VALUES(1,'replacement.jpg','photos','unknown','unknown',2);"#).unwrap();
+    }
+    let db = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&db);
+    for id in [JobId(1), JobId(2)] {
+        assert!(
+            matches!(store.retry(id),Err(ContractError::InvalidQuery(message)) if message=="legacy download job cannot be retried after upgrade; re-queue from Browse")
+        );
+    }
+    let current = store
+        .enqueue(JobKind::FileDownload, r#"{"file_id":"1"}"#, None, 2)
+        .unwrap();
+    store.cancel(current).unwrap();
+    drop(db);
+    let db = SqliteCatalog::open(&dir).unwrap();
+    assert!(JobStore(&db).retry(current).unwrap());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unresolved_subranges_isolate_single_articles_and_clusters() {
+    use super::crawl::isolate_unresolved_subranges as split;
+    assert_eq!(split(100, 250, &[]), [(100, 250, "processed")]);
+    assert_eq!(
+        split(1, 3, &[2]),
+        [
+            (1, 1, "processed"),
+            (2, 2, "unresolved"),
+            (3, 3, "processed")
+        ]
+    );
+    assert_eq!(
+        split(1, 3, &[1, 2]),
+        [(1, 2, "unresolved"), (3, 3, "processed")]
+    );
+    assert_eq!(
+        split(100, 250, &[200, 151, 150, 150]),
+        [
+            (100, 149, "processed"),
+            (150, 151, "unresolved"),
+            (152, 199, "processed"),
+            (200, 200, "unresolved"),
+            (201, 250, "processed"),
+        ]
+    );
+    assert_eq!(split(5, 10, &[6, 11]), [(5, 10, "unresolved")]);
+    assert_eq!(
+        split(u64::MAX, u64::MAX, &[u64::MAX]),
+        [(u64::MAX, u64::MAX, "unresolved")]
+    );
+}
+
+async fn crawl_options(
+    db: &std::sync::Arc<SqliteCatalog>,
+    pool: &crate::nntp::Pool,
+    options: super::crawl::CrawlOptions,
+) -> Result<super::crawl::CrawlSummary, ContractError> {
+    super::crawl::run_header_crawl_with_progress(
+        db,
+        pool,
+        "alt.binaries.test",
+        bindiggity_contracts::GroupId(1),
+        bindiggity_contracts::EpochId(1),
+        4,
+        None,
+        options,
+        |_| {},
+    )
+    .await
+}
+
+#[tokio::test]
+async fn explicit_window_and_successive_backward_crawls() {
+    use super::crawl::{CrawlDirection, CrawlOptions};
+    let (_sim, pool) = crawl_sim(24, 4, &[], None).await;
+    let dir = unique_temp_dir("backfill");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    db.ingest_crawl_batch(epoch, 19, 19, "processed", &[])
+        .unwrap();
+    let explicit = CrawlOptions {
+        range_start: Some(17),
+        range_end: Some(100),
+        ..Default::default()
+    };
+    assert_eq!(
+        crawl_options(&db, &pool, explicit).await.unwrap().inserted,
+        7
+    );
+    assert_eq!(
+        crawl_options(&db, &pool, explicit)
+            .await
+            .unwrap()
+            .scanned_articles,
+        0
+    );
+    let backward = CrawlOptions {
+        direction: CrawlDirection::Backward,
+        backfill_count: Some(5),
+        ..Default::default()
+    };
+    for floor in [12, 7] {
+        assert_eq!(
+            crawl_options(&db, &pool, backward).await.unwrap().inserted,
+            5
+        );
+        assert_eq!(db.covered_ranges(epoch, 1, 24).unwrap(), [(floor, 24)]);
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_crawl_repairs_gaps_releases_leases_and_aggregates_reasons() {
+    use crate::catalog::test_support::count;
+    use crate::nntp::OverviewUnresolvedReason::InvalidMessageId;
+    let (_sim, pool) = crawl_sim(28, 4, &[2, 3, 12, 23], None).await;
+    let dir = unique_temp_dir("pipeline");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    // A previous worker committed an upper chunk before the lower one finished.
+    db.ingest_crawl_batch(epoch, 16, 19, "processed", &[])
+        .unwrap();
+    db.lock()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TABLE concurrency(n INTEGER);
+        CREATE TEMP TRIGGER track_leases AFTER INSERT ON crawl_range_leases BEGIN
+          INSERT INTO concurrency SELECT count(*) FROM crawl_range_leases;
+        END;",
+        )
+        .unwrap();
+    let summary = crawl_options(&db, &pool, Default::default()).await.unwrap();
+    assert_eq!(
+        (summary.inserted, summary.unresolved, summary.high_water),
+        (20, 4, Some(28))
+    );
+    assert_eq!(summary.unresolved_stats.by_reason[&InvalidMessageId], 4);
+    assert_eq!(summary.unresolved_stats.samples.len(), 4);
+    assert_eq!(count(&db, "SELECT max(n) FROM concurrency"), 3);
+    assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
+    assert_eq!(db.covered_ranges(epoch, 1, 28).unwrap(), [(1, 28)]);
+    let mut bad = db.list_unresolved_ranges(epoch, 8).unwrap();
+    bad.sort_unstable();
+    assert_eq!(bad, [(2, 3), (12, 12), (23, 23)]);
+    let replay = crawl_options(&db, &pool, Default::default()).await.unwrap();
+    assert_eq!((replay.scanned_articles, replay.unresolved), (0, 4));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release_leases() {
+    use crate::catalog::test_support::count;
+    use crate::nntp::OverviewUnresolvedReason::InvalidArticleNumber;
+    use bindiggity_nntp_sim::SimFault;
+    let epoch = bindiggity_contracts::EpochId(1);
+    let dir = unique_temp_dir("unknown_overview");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let (_sim, pool) = crawl_sim(8, 3, &[3], Some(SimFault::InvalidLineInOverviewAtIndex(0))).await;
+    let options = super::crawl::CrawlOptions {
+        range_end: Some(4),
+        ..Default::default()
+    };
+    let summary = crawl_options(&db, &pool, options).await.unwrap();
+    assert_eq!(summary.unresolved_stats.by_reason[&InvalidArticleNumber], 1);
+    assert_eq!(summary.unresolved, 2);
+    assert_eq!(db.list_unresolved_ranges(epoch, 8).unwrap(), [(1, 4)]);
+    let (_sim, pool) = crawl_sim(12, 4, &[], Some(SimFault::TruncatedMultilineBeforeDot)).await;
+    let options = super::crawl::CrawlOptions {
+        range_start: Some(5),
+        ..Default::default()
+    };
+    assert!(crawl_options(&db, &pool, options).await.is_err());
+    assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
+    assert_eq!(db.covered_ranges(epoch, 1, 12).unwrap(), [(1, 4)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

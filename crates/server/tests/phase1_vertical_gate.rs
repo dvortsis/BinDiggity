@@ -3,27 +3,27 @@
 
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
-use image::{ImageFormat, Rgba, RgbaImage};
-use rustls::RootCertStore;
-use rustls_pki_types::CertificateDer;
-use schmooze_contracts::{
+use bindiggity_contracts::{
     AttributeKey, CURRENT_SEMANTIC_VERSION, ContentType, FieldPredicate, FileId, MemberExpr,
     MembershipId, Projection, QueryAst, QueryScope, SetGateExpr, SetId,
 };
-use schmooze_desktop::allows_webview_request;
-use schmooze_desktop::worker_broker::WorkerBroker;
-use schmooze_engine::catalog::{CatalogReadRepository, IngestRecord, SqliteCatalog};
-use schmooze_engine::grouping::{Evidence, GroupKey, PreviousGroup, group};
-use schmooze_engine::nntp::{Endpoint, Pool, Selector};
-use schmooze_engine::reconstruction::{ExtentMap, YencDecoder};
-use schmooze_engine::storage::{
+use bindiggity_desktop::allows_webview_request;
+use bindiggity_desktop::worker_broker::WorkerBroker;
+use bindiggity_engine::catalog::{CatalogReadRepository, IngestRecord, SqliteCatalog};
+use bindiggity_engine::grouping::{Evidence, GroupKey, PreviousGroup, group};
+use bindiggity_engine::nntp::{Endpoint, Pool, Selector};
+use bindiggity_engine::reconstruction::{ExtentMap, YencDecoder};
+use bindiggity_engine::storage::{
     FilesystemIntentManager, PrivateRootManager, publish_no_clobber_hardlink,
 };
-use schmooze_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
-use schmooze_oracle::{AttrValue, OracleCatalog, OracleFile, OracleSet, evaluate_sets_oracle};
-use schmooze_server::{
+use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+use bindiggity_oracle::{AttrValue, OracleCatalog, OracleFile, OracleSet, evaluate_sets_oracle};
+use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router, random_256bit_hex,
 };
+use image::{ImageFormat, Rgba, RgbaImage};
+use rustls::RootCertStore;
+use rustls_pki_types::CertificateDer;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -41,7 +41,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "schmooze_phase1_gate_{label}_{}_{}",
+            "bindiggity_phase1_gate_{label}_{}_{}",
             std::process::id(),
             Uuid::new_v4()
         ));
@@ -59,7 +59,7 @@ impl Drop for TempDir {
 fn worker_executable_path() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     exe.parent().unwrap().parent().unwrap().join(format!(
-        "schmooze-media-worker{}",
+        "bindiggity-media-worker{}",
         std::env::consts::EXE_SUFFIX
     ))
 }
@@ -470,7 +470,7 @@ async fn phase1_vertical_slice_end_to_end_gate() {
     );
     let _prev = PreviousGroup::default();
 
-    // Enroll set 1 directly so QueryAst (`Projection::Sets`) matches `schmooze_oracle`.
+    // Enroll set 1 directly so QueryAst (`Projection::Sets`) matches `bindiggity_oracle`.
     catalog
         .upsert_set_with_members(
             SetId(1),
@@ -579,7 +579,7 @@ async fn phase1_vertical_slice_end_to_end_gate() {
     assert!(set_cookie_hdr.contains("HttpOnly"));
     assert!(set_cookie_hdr.contains("SameSite=Strict"));
     assert!(set_cookie_hdr.contains("Path=/"));
-    let cookie_pair = extract_session_cookie_pair(&boot, "schmoozenet_session");
+    let cookie_pair = extract_session_cookie_pair(&boot, "bindiggity_session");
     let csrf = boot.json()["csrf_token"].as_str().unwrap().to_string();
 
     let boot_replay = send_raw_http(
@@ -593,7 +593,7 @@ async fn phase1_vertical_slice_end_to_end_gate() {
     assert_eq!(boot_replay.status, 401);
     assert!(!boot_replay.has_header("set-cookie"));
 
-    // 3. QueryAst over HTTP compared against `schmooze_oracle` + frozen selection manifest stability.
+    // 3. QueryAst over HTTP compared against `bindiggity_oracle` + frozen selection manifest stability.
     let query_ast = QueryAst {
         semantic_version: CURRENT_SEMANTIC_VERSION,
         content_type: ContentType::Photos,
@@ -747,7 +747,7 @@ async fn phase1_vertical_slice_end_to_end_gate() {
         vec![file1, file2]
     );
 
-    // 4. Sandboxed `schmooze-media-worker` thumbnail generation on a real PNG.
+    // 4. Sandboxed `bindiggity-media-worker` thumbnail generation on a real PNG.
     let mut img = RgbaImage::new(32, 16);
     for px in img.pixels_mut() {
         *px = Rgba([200, 120, 40, 255]);
@@ -1096,7 +1096,7 @@ async fn phase1_vertical_slice_end_to_end_gate() {
     )
     .await;
     assert_eq!(boot2.status, 200);
-    let cookie2 = extract_session_cookie_pair(&boot2, "schmoozenet_session");
+    let cookie2 = extract_session_cookie_pair(&boot2, "bindiggity_session");
     let still_blocked = send_raw_http(
         restart_addr,
         "GET",
@@ -1121,7 +1121,7 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
  {
     let tmp = TempDir::new("docker_auth");
     let catalog = std::sync::Arc::new(SqliteCatalog::open(&tmp.0.join("catalog")).unwrap());
-    let pw_hash = argon2_hash("s3cr3t-schmooze-pw");
+    let pw_hash = argon2_hash("s3cr3t-bindiggity-pw");
 
     // 1. Missing dedicated_hostname fails closed with 403 and zero Set-Cookie.
     let no_host_state = AppState::new(
@@ -1142,11 +1142,11 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
         "POST",
         "/api/v1/auth/login",
         &[
-            ("Host", "schmooze.home.arpa"),
-            ("Origin", "https://schmooze.home.arpa"),
+            ("Host", "bindiggity.home.arpa"),
+            ("Origin", "https://bindiggity.home.arpa"),
         ],
         Some(
-            json!({ "password": "s3cr3t-schmooze-pw" })
+            json!({ "password": "s3cr3t-bindiggity-pw" })
                 .to_string()
                 .as_bytes(),
         ),
@@ -1159,7 +1159,7 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
     let shared_state = AppState::new(
         catalog.clone(),
         AuthManager::new(DeploymentMode::DockerRemote {
-            dedicated_hostname: Some("schmooze.home.arpa".into()),
+            dedicated_hostname: Some("bindiggity.home.arpa".into()),
             hostname_is_dedicated: false,
             expected_port: None,
             admin_password_hash: pw_hash.clone(),
@@ -1174,11 +1174,11 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
         "POST",
         "/api/v1/auth/login",
         &[
-            ("Host", "schmooze.home.arpa"),
-            ("Origin", "https://schmooze.home.arpa"),
+            ("Host", "bindiggity.home.arpa"),
+            ("Origin", "https://bindiggity.home.arpa"),
         ],
         Some(
-            json!({ "password": "s3cr3t-schmooze-pw" })
+            json!({ "password": "s3cr3t-bindiggity-pw" })
                 .to_string()
                 .as_bytes(),
         ),
@@ -1187,11 +1187,11 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
     assert_eq!(r2.status, 403);
     assert!(!r2.has_header("set-cookie"));
 
-    // 3. Dedicated hostname issues `__Host-schmoozenet_session; Secure; HttpOnly; SameSite=Strict; Path=/`.
+    // 3. Dedicated hostname issues `__Host-bindiggity_session; Secure; HttpOnly; SameSite=Strict; Path=/`.
     let ok_state = AppState::new(
         catalog,
         AuthManager::new(DeploymentMode::DockerRemote {
-            dedicated_hostname: Some("schmooze.home.arpa".into()),
+            dedicated_hostname: Some("bindiggity.home.arpa".into()),
             hostname_is_dedicated: true,
             expected_port: None,
             admin_password_hash: pw_hash,
@@ -1207,8 +1207,8 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
         "POST",
         "/api/v1/auth/login",
         &[
-            ("Host", "schmooze.home.arpa"),
-            ("Origin", "https://schmooze.home.arpa"),
+            ("Host", "bindiggity.home.arpa"),
+            ("Origin", "https://bindiggity.home.arpa"),
         ],
         Some(json!({ "password": "wrong" }).to_string().as_bytes()),
     )
@@ -1221,11 +1221,11 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
         "POST",
         "/api/v1/auth/login",
         &[
-            ("Host", "schmooze.home.arpa"),
-            ("Origin", "https://schmooze.home.arpa"),
+            ("Host", "bindiggity.home.arpa"),
+            ("Origin", "https://bindiggity.home.arpa"),
         ],
         Some(
-            json!({ "password": "s3cr3t-schmooze-pw" })
+            json!({ "password": "s3cr3t-bindiggity-pw" })
                 .to_string()
                 .as_bytes(),
         ),
@@ -1233,12 +1233,12 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
     .await;
     assert_eq!(ok_login.status, 200);
     let sc = ok_login.header("set-cookie").unwrap();
-    assert!(sc.starts_with("__Host-schmoozenet_session="));
+    assert!(sc.starts_with("__Host-bindiggity_session="));
     assert!(sc.contains("Secure"));
     assert!(sc.contains("HttpOnly"));
     assert!(sc.contains("SameSite=Strict"));
     assert!(sc.contains("Path=/"));
-    let cookie = extract_session_cookie_pair(&ok_login, "__Host-schmoozenet_session");
+    let cookie = extract_session_cookie_pair(&ok_login, "__Host-bindiggity_session");
 
     // Foreign Origin on authenticated GET is rejected; absent Origin on authenticated GET succeeds.
     let bad_origin = send_raw_http(
@@ -1246,7 +1246,7 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
         "GET",
         "/api/v1/health",
         &[
-            ("Host", "schmooze.home.arpa"),
+            ("Host", "bindiggity.home.arpa"),
             ("Origin", "https://evil.example"),
             ("Cookie", &cookie),
         ],
@@ -1259,7 +1259,7 @@ async fn docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_h
         ok_addr,
         "GET",
         "/api/v1/health",
-        &[("Host", "schmooze.home.arpa"), ("Cookie", &cookie)],
+        &[("Host", "bindiggity.home.arpa"), ("Cookie", &cookie)],
         None,
     )
     .await;

@@ -11,7 +11,7 @@ pub struct TempDir(pub PathBuf);
 impl TempDir {
     pub fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "schmooze_phase6_gate_{label}_{}_{}",
+            "bindiggity_phase6_gate_{label}_{}_{}",
             std::process::id(),
             Uuid::new_v4()
         ));

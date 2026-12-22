@@ -1,0 +1,259 @@
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ApiClient } from "../api";
+import { branchForBucket, buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type FacetBucketDto, type FileRowDto,
+  type PolicyRuleDto, type ThreadGroupKey, type ThreadNodesResponse } from "../contracts";
+import { ContentTabs, type BrowseQuery } from "./BrowseQueryControls";
+import { BrowseView, type BrowseViewProps } from "./BrowseView";
+import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
+import { RulesReviewView } from "./RulesReviewView";
+import { ThreadedBrowseView } from "./ThreadedBrowseView";
+
+const meta = { semantic_version: 1, catalog_revision: 17, policy_generation: 4 };
+const query: BrowseQuery = { ast: buildDefaultQueryAst("archives"), phrase: "", branch: null };
+const file: FileRowDto = { file_id: "5", display_filename: "sample.zip", content_type: "archives",
+  extension: "zip", normalized_sender: "alice", normalized_subject: null, post_date_utc: 100,
+  known_bytes: 1200, completeness: "structurally_complete", availability: "available" };
+const client = new ApiClient();
+let host: HTMLDivElement;
+let root: Root;
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
+});
+afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+async function render(view: ReactNode) { await act(async () => root.render(view)); }
+function button(name: string, parent: ParentNode = host) {
+  const node = Array.from(parent.querySelectorAll("button")).find(b => b.textContent?.trim() === name || b.getAttribute("aria-label") === name);
+  if (!node) throw new Error("Missing button " + name);
+  return node;
+}
+async function click(name: string, parent: ParentNode = host) { await act(async () => button(name, parent).click()); }
+async function check(name: string) {
+  const node = Array.from(host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).find(input =>
+    input.getAttribute("aria-label") === name || input.closest("label")?.textContent?.trim() === name);
+  if (!node) throw new Error("Missing checkbox " + name);
+  await act(async () => node.click());
+}
+async function key(node: HTMLElement, key: string, altKey = false) {
+  await act(async () => node.dispatchEvent(new KeyboardEvent("keydown", { key, altKey, bubbles: true, cancelable: true })));
+}
+async function field(name: string, value: string) {
+  const label = Array.from(host.querySelectorAll("label")).find(l => l.firstChild?.textContent?.trim() === name);
+  const input = label?.control;
+  if (!(input instanceof HTMLInputElement || input instanceof HTMLSelectElement)) throw new Error("Missing field " + name);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+  });
+}
+
+it("renders supplied live counts including zero and omits unknown counts", async () => {
+  await render(<ContentTabs value="photos" onChange={vi.fn()} counts={{ photos: 1234, archives: 0 }} />);
+  expect(host.querySelector("#tab-photos .tab-count.item-count")?.textContent).toBe("(" + (1234).toLocaleString() + ")");
+  expect(host.querySelector("#tab-archives .item-count")?.textContent).toBe("(0)");
+  expect(host.querySelector("#tab-videos .item-count")).toBeNull();
+});
+
+function bucket(value: string): FacetBucketDto {
+  return { value, label: value, file_count: 3, total_known_bytes: 2000, unknown_size_count: 1, predicate: branchForBucket("extension", value) };
+}
+const buckets = [bucket("zip"), bucket("par2")];
+const predicates = buckets.map(b => b.predicate!);
+async function facets() {
+  const onRefresh = vi.fn(), onQueryChange = vi.fn();
+  const queryFacets = vi.spyOn(client, "queryFacets").mockImplementation(async ({ dimensions }) => ({
+    meta, total_matching: 6, facets: [{ dimension: dimensions[0], buckets }],
+  }));
+  const q: BrowseQuery = { ...query, phrase: "sample", branch: branchForBucket("sender", "alice"), ast: {
+    ...query.ast, projection: "sets", hide_known_incomplete: true, scope: { scope: "group", value: "9" },
+    member_selector: branchForBucket("availability", "available"),
+  } };
+  await render(<CategoryFacetsPanel client={client} query={q} onRefresh={onRefresh} onQueryChange={onQueryChange} />);
+  expect(queryFacets).not.toHaveBeenCalled();
+  await click("Categories");
+  expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["content_type"], content_type: null }));
+  await click("Extension");
+  expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["extension"], content_type: "archives",
+    search_phrase: "sample", scope: q.ast.scope, hide_known_incomplete: true, member_selector: { node: "and", value: [q.ast.member_selector, q.branch] } }));
+  await check("Select zip"); await check("Select par2");
+  return { onRefresh, onQueryChange, queryFacets, q };
+}
+
+it("filters a union in Sets and undoes every created hide rule", async () => {
+  const { onRefresh, onQueryChange, q } = await facets();
+  const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["8", "9223372036854775806"], affected_files: 6, meta });
+  const remove = vi.spyOn(client, "deletePolicy").mockResolvedValue({ deleted: true });
+  await click("Filter selected");
+  expect(onQueryChange).toHaveBeenCalledWith({ ...q, branch: { node: "or", value: predicates } });
+  await click("Hide selected");
+  expect(apply).toHaveBeenCalledWith({ action: "hide", predicates, mode: "per_category" });
+  await click("Undo");
+  expect(remove.mock.calls.map(([id]) => String(id))).toEqual(["8", "9223372036854775806"]);
+  expect(onRefresh).toHaveBeenCalledTimes(2);
+});
+
+it("confirms a multi-category block before applying rules", async () => {
+  const { onRefresh } = await facets();
+  const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["4", "5"], affected_files: 3, meta });
+  await click("Block selected");
+  expect(apply).not.toHaveBeenCalled();
+  await click("Confirm Block selected");
+  expect(apply).toHaveBeenCalledWith({ action: "block", predicates, mode: "per_category" });
+  expect(onRefresh).toHaveBeenCalledOnce();
+});
+
+it("replans category deletion when options change and executes only the reviewed plan", async () => {
+  const proto = HTMLDialogElement.prototype;
+  const shim = !proto.showModal;
+  if (shim) {
+    proto.showModal = function () { this.open = true; };
+    proto.close = function () { this.open = false; };
+  }
+  try {
+    const { onRefresh, queryFacets, q } = await facets();
+    const plan = vi.spyOn(client, "planCategoryDelete").mockImplementation(async req => ({
+      matching_files: 5, eligible_files: req.include_protected ? 5 : 4, skipped_protected_files: req.include_protected ? 0 : 1,
+      local_copies_count: 2, local_copies_bytes: 2000, affected_sets: 3, orphan_articles: 9,
+    }));
+    const execute = vi.spyOn(client, "executeCategoryDelete").mockResolvedValue({ deleted_files: 5, deleted_articles: 9, deleted_sets: 1, skipped_protected_files: 0, meta });
+    await click("Delete selected…");
+    expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["5", "4", "1", "2 (2 KB)", "3", "9"]);
+    await click("Delete category");
+    await check("Include protected files"); await check("Also delete downloaded files on disk");
+    const expected = { content_type: "archives", scope: q.ast.scope, predicates, include_protected: true, delete_local_copies: true };
+    expect(plan).toHaveBeenLastCalledWith(expected);
+    await click("Delete category");
+    expect(execute).not.toHaveBeenCalled();
+    await click("Confirm Delete category");
+    expect(execute).toHaveBeenCalledWith({ ...expected, confirmed: true });
+    expect(host.querySelector("dialog")).toBeNull();
+    expect(onRefresh).toHaveBeenCalledOnce();
+    expect(queryFacets).toHaveBeenCalledTimes(3);
+  } finally {
+    if (shim) { Reflect.deleteProperty(proto, "showModal"); Reflect.deleteProperty(proto, "close"); }
+  }
+});
+
+function branches(key: ThreadGroupKey, value: string): ThreadNodesResponse {
+  return { kind: "branches", meta, files: [], branches: [{ ...bucket(value), key, set_id: null, latest_post_date_utc: null }],
+    total_distinct: 1, next_cursor: null };
+}
+const leaves: ThreadNodesResponse = { kind: "files", meta, branches: [], files: [{ ...file, group_names: [], set_id: null, set_title: null }], total_distinct: 1, next_cursor: null };
+const threadProps = () => ({ client, query, selected: [], onToggle: vi.fn(), onPreview: vi.fn(), onInspect: vi.fn(),
+  onInspectSet: vi.fn(), onRefresh: vi.fn(), onThreadLevelsChange: vi.fn() });
+const items = () => Array.from(host.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+
+it("lazily expands multiple levels, navigates to leaves and reuses cached children", async () => {
+  const props = threadProps();
+  const read = vi.spyOn(client, "queryThreadNodes").mockImplementation(async req => req.path.length === 0 ?
+    branches("group_name", "alt.samples") : req.path.length === 1 ? branches("sender", "alice") : leaves);
+  await render(<ThreadedBrowseView {...props} threadLevels={DEFAULT_THREAD_LEVELS.slice(0, 2)} />);
+  const [group] = items(); act(() => group.focus());
+  expect(read).toHaveBeenCalledTimes(1);
+  await key(group, "ArrowRight");
+  const sender = items()[1];
+  expect(read.mock.lastCall?.[0].path).toEqual([{ key: "group_name", value: "alt.samples", set_id: null }]);
+  await key(group, "ArrowRight"); expect(document.activeElement).toBe(sender);
+  await key(sender, "Enter");
+  expect(read.mock.lastCall?.[0].path.map(s => s.value)).toEqual(["alt.samples", "alice"]);
+  await key(sender, "ArrowDown"); const leaf = items()[2];
+  expect(document.activeElement).toBe(leaf);
+  await key(leaf, " "); await key(leaf, "Enter");
+  expect(props.onToggle).toHaveBeenCalledWith("5"); expect(props.onPreview).toHaveBeenCalledWith(leaves.files[0], leaves.files);
+  await key(leaf, "ArrowLeft"); expect(document.activeElement).toBe(sender);
+  await key(sender, "ArrowLeft"); expect(sender.getAttribute("aria-expanded")).toBe("false");
+  await key(sender, "ArrowRight"); expect(items()).toHaveLength(3); expect(read).toHaveBeenCalledTimes(3);
+});
+
+it("requeries the ordered pipeline using move buttons, Alt+arrows and the all-types toggle", async () => {
+  const props = threadProps();
+  const read = vi.spyOn(client, "queryThreadNodes").mockResolvedValue(branches("group_name", "alt.samples"));
+  await render(<ThreadedBrowseView {...props} />);
+  await click("Move Group right");
+  const expected = ["sender", "group_name", "release_set", "extension"];
+  expect(props.onThreadLevelsChange.mock.lastCall?.[0].map((l: { key: string }) => l.key)).toEqual(expected);
+  expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected);
+  await click("Move Group left");
+  expect(read.mock.lastCall?.[0].levels).toEqual(DEFAULT_THREAD_LEVELS);
+  const pill = host.querySelector<HTMLElement>('[aria-label="Group level"]')!;
+  act(() => pill.focus()); await key(pill, "ArrowRight", true);
+  expect(document.activeElement).toBe(pill);
+  expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected);
+  await check("Thread across all file types");
+  expect(read.mock.lastCall?.[0]).toMatchObject({ path: [], content_type: null });
+});
+
+it("discards child pages from a newer publication and restarts at the root", async () => {
+  const read = vi.spyOn(client, "queryThreadNodes").mockResolvedValueOnce(branches("group_name", "old"))
+    .mockResolvedValueOnce({ ...branches("sender", "stale child"), meta: { ...meta, policy_generation: 5 } })
+    .mockResolvedValueOnce({ ...branches("group_name", "current"), meta: { ...meta, policy_generation: 5 } });
+  await render(<ThreadedBrowseView {...threadProps()} />);
+  await click("Expand old");
+  expect(items().map(el => el.getAttribute("aria-label"))).toEqual(["current"]);
+  expect(read.mock.calls.map(([r]) => r.path.length)).toEqual([0, 1, 0]);
+});
+
+it("appends a branch cursor page without replacing its siblings or refetching the root", async () => {
+  const first = { ...leaves, total_distinct: 2, next_cursor: "17:4:1" };
+  const second = { ...leaves, total_distinct: 2, files: [{ ...leaves.files[0], file_id: "6", display_filename: "second.zip" }] };
+  const read = vi.spyOn(client, "queryThreadNodes").mockResolvedValueOnce(branches("group_name", "alt.samples"))
+    .mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+  await render(<ThreadedBrowseView {...threadProps()} threadLevels={[DEFAULT_THREAD_LEVELS[0]]} />);
+  await click("Expand alt.samples"); await click("Load more…");
+  expect(read.mock.lastCall?.[0]).toMatchObject({ path: [{ key: "group_name", value: "alt.samples", set_id: null }], cursor: "17:4:1" });
+  expect(items().map(row => row.getAttribute("aria-label"))).toEqual(["alt.samples", "sample.zip", "second.zip"]);
+});
+
+it("authors guided extension and content-type rules, displays summaries and confirms rule deletion", async () => {
+  let rules: PolicyRuleDto[] = [];
+  vi.spyOn(client, "listPolicies").mockImplementation(async () => ({ rules, exceptions: [] }));
+  const create = vi.spyOn(client, "createPolicy").mockImplementation(async payload => {
+    const rule: PolicyRuleDto = { rule_id: rules.length + 1, rule_revision: 1, axis: payload.axis, target_kind: payload.target_kind,
+      predicate_json: payload.predicate_json ?? null, target_id: null, enabled: true };
+    rules = [...rules, rule]; return { rule, meta };
+  });
+  const remove = vi.spyOn(client, "deletePolicy").mockImplementation(async id => { rules = rules.filter(r => r.rule_id !== id); return { deleted: true }; });
+  await render(<RulesReviewView client={client} initialFile={null} onChanged={vi.fn()} onUndoNotice={vi.fn()}
+    hidden={{ data: { files: [] }, error: "", refresh: vi.fn(), setData: vi.fn() }} />);
+  await field("Target", "extension"); await field("Extension", "par2"); await click("Create Rule");
+  await field("Action", "auto_delete"); await field("Target", "content_type"); await field("Content Type", "archives"); await click("Create Rule");
+  expect(create.mock.calls.map(([p]) => [p.axis, JSON.parse(p.predicate_json!)])).toEqual([
+    ["hide", branchForBucket("extension", "par2")], ["auto_delete", branchForBucket("content_type", "archives")],
+  ]);
+  const cards = host.querySelectorAll(".rule-card");
+  expect(cards[0].textContent).toContain('Extension = "par2"');
+  expect(cards[1].textContent).toContain('Content Type = "archives"');
+  await click("Delete Rule", cards[0]); expect(remove).not.toHaveBeenCalled();
+  await click("Confirm Delete Rule", cards[0]); expect(remove).toHaveBeenCalledWith(1);
+  expect(host.querySelectorAll(".rule-card")).toHaveLength(1);
+});
+
+it("keeps singleton and set identities distinct and confirms a frozen local-copy deletion", async () => {
+  const onRefresh = vi.fn();
+  const freeze = vi.spyOn(client, "createSelection").mockResolvedValue({ manifest_id: "13", digest_hex: "abc", meta,
+    known_bytes: 1200, unknown_size_count: 1, excluded_blocked_count: 2, excluded_hidden_count: 3 });
+  const execute = vi.spyOn(client, "executeSelectionManifest").mockResolvedValue({ manifest_id: "13", changed: 1, meta });
+  const props: BrowseViewProps = { client, query: { ...query, ast: { ...query.ast, projection: "sets" } },
+    page: { result: { meta, total_distinct: 2, next_cursor: null, hierarchy: [], items: [{ ...file, is_singleton: true },
+      { set_id: "5", title: "Archive set", content_type: "archives", set_tag: null, eligible_count: 2, matching_count: 2, total_authorized_count: 2 }] },
+      loading: false, error: null, previous: null, next: null, retry: vi.fn() }, onRefresh,
+    presentation: "grid", onPresentationChange: vi.fn(), activeCrawls: 0, followedCount: 1, onQueryChange: vi.fn(),
+    groups: [], providerCount: 1, showFileTypeIcons: true, inspectorOpen: false, onToggleInspector: vi.fn(), onSaveSearch: vi.fn(),
+    onActiveItem: vi.fn(), onInspect: vi.fn(), onInspectSet: vi.fn(), onPreview: vi.fn(), onStatus: vi.fn(),
+    onFollowGroup: vi.fn(), onProviders: vi.fn(), onImportNzb: vi.fn(), catalogUpdatePending: true };
+  await render(<BrowseView {...props} />);
+  expect(host.textContent).toContain("New catalog updates available"); expect(host.textContent).toContain("Singleton");
+  const [singleton, realSet] = host.querySelectorAll<HTMLElement>("[data-result]");
+  act(() => singleton.focus()); await key(singleton, "ArrowRight"); expect(document.activeElement).toBe(realSet);
+  await key(realSet, "ArrowLeft"); expect(document.activeElement).toBe(singleton);
+  await check("Select file sample.zip");
+  expect(host.querySelector<HTMLInputElement>('[aria-label="Select set Archive set"]')!.checked).toBe(false);
+  await field("Action", "delete_local_copy"); await click("Freeze Selection Manifest");
+  expect(freeze).toHaveBeenCalledWith("delete_local_copy", ["5"]);
+  expect(host.querySelector(".manifest-receipt")?.textContent).toMatch(/Known size 1.2 KB.*Unknown size 1.*Excluded blocked 2.*Excluded hidden 3/);
+  await click("Execute Local Copy Deletion"); expect(execute).not.toHaveBeenCalled();
+  await click("Confirm Execute Local Copy Deletion"); expect(execute).toHaveBeenCalledWith("13", { confirmed: true });
+  expect(onRefresh).toHaveBeenCalledOnce(); expect(host.querySelector(".manifest-receipt")).toBeNull();
+});

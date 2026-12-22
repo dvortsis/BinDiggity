@@ -2,21 +2,23 @@
 
 use crate::api::{AppState, sync_policy};
 use crate::sse::EventBus;
-use schmooze_contracts::{
+use bindiggity_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
 };
-use schmooze_engine::catalog::{CatalogReadRepository, SqliteCatalog};
-use schmooze_engine::downloads::download_and_publish_cancellable;
-use schmooze_engine::jobs::crawl::run_header_crawl_cancellable;
-use schmooze_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
-use schmooze_engine::media::MediaCoordinator;
-use schmooze_engine::storage::{DestinationRoot, PrivateRootManager};
+use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
+use bindiggity_engine::downloads::download_and_publish_cancellable;
+use bindiggity_engine::jobs::crawl::{
+    CrawlDirection, CrawlOptions, DEFAULT_INITIAL_CRAWL_WINDOW, run_header_crawl_with_progress,
+};
+use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
+use bindiggity_engine::media::MediaCoordinator;
+use bindiggity_engine::storage::{DestinationRoot, PrivateRootManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 #[derive(Deserialize)]
@@ -98,7 +100,8 @@ pub(crate) fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<()
         #[cfg(unix)]
         let created = {
             use std::os::{fd::AsRawFd, unix::fs::DirBuilderExt};
-            let parent = schmooze_engine::storage::validate_dir_no_reparse(root.path(), &relative)?;
+            let parent =
+                bindiggity_engine::storage::validate_dir_no_reparse(root.path(), &relative)?;
             std::fs::DirBuilder::new().mode(0o700).create(
                 std::path::PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
                     .join(name),
@@ -133,7 +136,7 @@ pub(crate) fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<()
         }
         relative.push(name);
     }
-    schmooze_engine::storage::validate_dir_no_reparse(root.path(), &relative)?;
+    bindiggity_engine::storage::validate_dir_no_reparse(root.path(), &relative)?;
     Ok(())
 }
 
@@ -143,6 +146,17 @@ struct CrawlRequest {
     epoch_id: Option<EpochId>,
     group_name: String,
     chunk_size: Option<usize>,
+    initial_window: Option<u64>,
+    #[serde(default)]
+    backfill: bool,
+    #[serde(default)]
+    direction: CrawlDirection,
+    #[serde(default)]
+    range_start: Option<u64>,
+    #[serde(default)]
+    range_end: Option<u64>,
+    #[serde(default)]
+    backfill_count: Option<u64>,
 }
 
 type CancelSignal = (AtomicBool, Notify);
@@ -207,6 +221,115 @@ impl JobRunner {
             self.signal_cancel(job_id);
         }
         Ok(changed)
+    }
+
+    fn group_jobs(
+        &self,
+        group_id: GroupId,
+        group_name: &str,
+        epoch_ids: &[EpochId],
+        file_ids: &[FileId],
+    ) -> Result<Vec<JobId>, ContractError> {
+        let files: std::collections::HashSet<_> = file_ids.iter().map(|id| id.get()).collect();
+        let epochs: std::collections::HashSet<_> = epoch_ids.iter().map(|id| id.get()).collect();
+        let mut jobs = Vec::new();
+        for job in JobStore(&self.catalog).list()? {
+            if !matches!(
+                job.state,
+                JobState::Queued | JobState::Running | JobState::Paused
+            ) {
+                continue;
+            }
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&job.payload_json) else {
+                continue;
+            };
+            let id = |key: &str| {
+                payload[key]
+                    .as_i64()
+                    .or_else(|| payload[key].as_str()?.parse().ok())
+            };
+            let matches = match job.kind {
+                JobKind::HeaderCrawl => {
+                    id("group_id") == Some(group_id.get())
+                        || payload["group_name"].as_str() == Some(group_name)
+                        || id("epoch_id").is_some_and(|id| epochs.contains(&id))
+                }
+                JobKind::FileDownload | JobKind::FileRetrieve => {
+                    id("file_id").is_some_and(|id| files.contains(&id))
+                }
+                _ => false,
+            };
+            if matches {
+                jobs.push(job.job_id);
+            }
+        }
+        Ok(jobs)
+    }
+
+    pub(crate) fn count_active_jobs_for_group(
+        &self,
+        group_id: GroupId,
+        group_name: &str,
+        epoch_ids: &[EpochId],
+        file_ids: &[FileId],
+    ) -> Result<usize, ContractError> {
+        Ok(self
+            .group_jobs(group_id, group_name, epoch_ids, file_ids)?
+            .len())
+    }
+    pub(crate) fn remove_group(
+        &self,
+        id: GroupId,
+        override_protections: bool,
+        release_copies: bool,
+        storage: Option<&bindiggity_engine::storage::PrivateRootManager>,
+    ) -> Result<bindiggity_engine::catalog::GroupRemovalDbOutcome, ContractError> {
+        let _guard = self
+            .download_transition
+            .lock()
+            .expect("download transition lock");
+        let outcome = if let Some(root) = storage {
+            self.catalog.execute_group_removal_checked(
+                id,
+                override_protections,
+                release_copies,
+                |copies| {
+                    Ok(bindiggity_engine::policies::unlink_verified_copies(
+                        root, copies,
+                    ))
+                },
+            )?
+        } else {
+            self.catalog
+                .execute_group_removal(id, override_protections, release_copies)?
+        };
+        self.signal_committed_cancellations(&outcome.cancelled_jobs);
+        Ok(outcome)
+    }
+
+    /// Order the transactional cancellation/deletion against download publication.
+    pub(crate) fn cancel_jobs_for_files(
+        &self,
+        req: &bindiggity_engine::catalog::CategoryDeleteRequest,
+        remove_paths: impl FnOnce(
+            &[bindiggity_engine::catalog::LocalCopyRow],
+        ) -> Result<Vec<i64>, ContractError>,
+    ) -> Result<bindiggity_engine::catalog::CategoryDeleteOutcome, ContractError> {
+        let _guard = self
+            .download_transition
+            .lock()
+            .expect("download transition lock");
+        let outcome = self.catalog.execute_category_delete(req, remove_paths)?;
+        self.signal_committed_cancellations(&outcome.cancelled_jobs);
+        Ok(outcome)
+    }
+
+    fn signal_committed_cancellations(&self, jobs: &[JobId]) {
+        for &id in jobs {
+            self.signal_cancel(id);
+            self.events
+                .publish("job_updated", json!({"job_id":id,"state":"cancelled"}));
+        }
     }
 
     pub(crate) fn lock_claims(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -279,7 +402,7 @@ impl JobRunner {
         let can_download = self.media_coordinator.has_storage_and_pools();
         let claimed = tokio::task::spawn_blocking(move || {
             let _guard = transition.lock().expect("claim transition lock");
-            let coordinator = schmooze_engine::jobs::coordinator::Coordinator(&catalog);
+            let coordinator = bindiggity_engine::jobs::coordinator::Coordinator(&catalog);
             if coordinator.is_paused_all()? {
                 return Ok(None);
             }
@@ -382,6 +505,7 @@ impl JobRunner {
 
     async fn execute_header_crawl(
         &self,
+        job_id: JobId,
         job: &DurableJob,
         signal: &CancelSignal,
     ) -> Result<serde_json::Value, ContractError> {
@@ -404,20 +528,72 @@ impl JobRunner {
         let pool = pools
             .first()
             .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
-        tokio::select! {
-            biased;
-            _ = cancelled(signal) => return Err(ContractError::Persistence("cancelled by user".into())),
-            result = run_header_crawl_cancellable(
-                &self.catalog,
-                pool,
-                &req.group_name,
-                group_id,
-                epoch_id,
-                req.chunk_size.unwrap_or(500) as u64,
-                Some(&signal.0),
-            ) => result?,
+        let initial_window = if req.backfill || req.initial_window == Some(0) {
+            None
+        } else {
+            Some(req.initial_window.unwrap_or(DEFAULT_INITIAL_CRAWL_WINDOW))
         };
-        Ok(json!(self.catalog.current_publication_meta()?))
+        let mut reported_initial = false;
+        let mut last_progress_emit = Instant::now();
+        let mut last_catalog_emit = last_progress_emit;
+        let mut last_inserted = 0;
+        let summary = run_header_crawl_with_progress(
+            &self.catalog,
+            pool,
+            &req.group_name,
+            group_id,
+            epoch_id,
+            req.chunk_size.unwrap_or(5_000) as u64,
+            Some(&signal.0),
+            CrawlOptions {
+                initial_window,
+                direction: req.direction,
+                range_start: req.range_start,
+                range_end: req.range_end,
+                backfill_count: req.backfill_count,
+                ..Default::default()
+            },
+            |progress| {
+                let now = Instant::now();
+                if !reported_initial
+                    || progress.done >= progress.total
+                    || now.duration_since(last_progress_emit) >= Duration::from_secs(1)
+                {
+                    let done = i64::try_from(progress.done).unwrap_or(i64::MAX);
+                    let total = i64::try_from(progress.total).unwrap_or(i64::MAX);
+                    if let Err(err) =
+                        JobStore(&self.catalog).update_progress(job_id, done, Some(total))
+                    {
+                        eprintln!("Unable to persist crawl progress for job {job_id}: {err}");
+                    }
+                    self.events.publish(
+                        "job_updated",
+                        json!({
+                            "job_id": job_id,
+                            "state": "running",
+                            "progress_done": done,
+                            "progress_total": total,
+                        }),
+                    );
+                    reported_initial = true;
+                    last_progress_emit = now;
+                }
+                if progress.inserted > last_inserted
+                    && now.duration_since(last_catalog_emit) >= Duration::from_secs(5)
+                    && let Ok(meta) = self.catalog.current_publication_meta()
+                {
+                    self.events.publish("catalog_updated", json!(meta));
+                    last_inserted = progress.inserted;
+                    last_catalog_emit = now;
+                }
+            },
+        )
+        .await?;
+        let mut meta = json!(self.catalog.current_publication_meta()?);
+        if summary.unresolved_stats.total != 0 {
+            meta["unresolved_stats"] = json!(summary.unresolved_stats);
+        }
+        Ok(meta)
     }
 
     async fn execute_pool_job(&self, job: DurableJob) -> Result<(), ContractError> {
@@ -442,7 +618,7 @@ impl JobRunner {
             ),
             JobKind::HeaderCrawl => (
                 "catalog_updated",
-                self.execute_header_crawl(&job, &flag).await,
+                self.execute_header_crawl(id, &job, &flag).await,
             ),
             _ => unreachable!("only pool jobs dispatched here"),
         };
@@ -460,7 +636,15 @@ impl JobRunner {
                 }
                 let completed = !flag.0.load(Ordering::Acquire) && store.complete(id)?;
                 if completed {
-                    store.update_progress(id, 1, Some(1))?;
+                    if let Some(current) = store.get(id)?
+                        && let Some(total) = current.progress_total.filter(|&t| t > 0)
+                    {
+                        if current.progress_done < total {
+                            store.update_progress(id, total, Some(total))?;
+                        }
+                    } else {
+                        store.update_progress(id, 1, Some(1))?;
+                    }
                 }
                 if completed || job.kind == JobKind::HeaderCrawl {
                     self.events.publish(event, payload);

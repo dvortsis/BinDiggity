@@ -1,5 +1,5 @@
-use schmooze_engine::{catalog::SqliteCatalog, storage::PrivateRootManager};
-use schmooze_server::{AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry};
+use bindiggity_engine::{catalog::SqliteCatalog, storage::PrivateRootManager};
+use bindiggity_server::{AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry};
 use std::{
     env,
     error::Error,
@@ -13,22 +13,41 @@ use std::{
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
+fn env_var(primary: &str, legacy: &str) -> Result<String, env::VarError> {
+    match env::var(primary) {
+        Err(env::VarError::NotPresent) => env::var(legacy),
+        value => value,
+    }
+}
+
+fn env_var_os(primary: &str, legacy: &str) -> Option<std::ffi::OsString> {
+    env::var_os(primary).or_else(|| env::var_os(legacy))
+}
+
 fn admin_hash() -> AppResult<String> {
-    let hash = if let Some(path) = env::var_os("SCHMOOZE_ADMIN_PASSWORD_HASH_FILE") {
+    let hash = if let Some(path) = env_var_os(
+        "BINDIGGITY_ADMIN_PASSWORD_HASH_FILE",
+        "SCHMOOZE_ADMIN_PASSWORD_HASH_FILE",
+    ) {
         fs::read_to_string(path)?
             .trim_end_matches(['\r', '\n'])
             .to_owned()
-    } else if let Some(path) = env::var_os("SCHMOOZE_ADMIN_PASSWORD_FILE") {
+    } else if let Some(path) = env_var_os(
+        "BINDIGGITY_ADMIN_PASSWORD_FILE",
+        "SCHMOOZE_ADMIN_PASSWORD_FILE",
+    ) {
         let password = fs::read_to_string(path)?;
-        return Ok(schmooze_server::hash_admin_password(
+        return Ok(bindiggity_server::hash_admin_password(
             password.trim_end_matches(['\r', '\n']),
         )?);
     } else {
-        env::var("SCHMOOZE_ADMIN_PASSWORD_HASH").map_err(
-            |_| "Docker mode requires a password hash file, password file or password hash",
-        )?
+        env_var(
+            "BINDIGGITY_ADMIN_PASSWORD_HASH",
+            "SCHMOOZE_ADMIN_PASSWORD_HASH",
+        )
+        .map_err(|_| "Docker mode requires a password hash file, password file or password hash")?
     };
-    schmooze_server::validate_admin_hash(&hash)?;
+    bindiggity_server::validate_admin_hash(&hash)?;
     Ok(hash)
 }
 
@@ -58,7 +77,7 @@ fn loopback_mode(addr: SocketAddr, root: &Path) -> AppResult<DeploymentMode> {
     if !addr.ip().is_loopback() {
         return Err("loopback mode requires a loopback bind address".into());
     }
-    let nonce = schmooze_server::random_256bit_hex();
+    let nonce = bindiggity_server::random_256bit_hex();
     let origin = format!("http://{addr}");
     let runtime = root.join("runtime");
     write_bootstrap_file(&runtime, "bootstrap.nonce", &nonce)?;
@@ -71,53 +90,71 @@ fn loopback_mode(addr: SocketAddr, root: &Path) -> AppResult<DeploymentMode> {
 }
 
 fn public_port() -> AppResult<Option<u16>> {
-    match env::var("SCHMOOZE_PUBLIC_PORT") {
+    match env_var("BINDIGGITY_PUBLIC_PORT", "SCHMOOZE_PUBLIC_PORT") {
         Err(env::VarError::NotPresent) => Ok(None),
         Ok(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value
             .parse::<u16>()
             .ok()
             .filter(|&port| port != 0)
             .map(Some)
-            .ok_or_else(|| "SCHMOOZE_PUBLIC_PORT must be in 1..=65535".into()),
-        _ => Err("SCHMOOZE_PUBLIC_PORT must be in 1..=65535".into()),
+            .ok_or_else(|| "BINDIGGITY_PUBLIC_PORT must be in 1..=65535".into()),
+        _ => Err("BINDIGGITY_PUBLIC_PORT must be in 1..=65535".into()),
     }
 }
 
 fn open_data_root() -> AppResult<PrivateRootManager> {
-    if let Some(path) = env::var_os("SCHMOOZE_DATA_ROOT") {
+    if let Some(path) = env_var_os("BINDIGGITY_DATA_ROOT", "SCHMOOZE_DATA_ROOT") {
         return Ok(PrivateRootManager::open(Path::new(&path))?);
     }
     #[cfg(windows)]
-    if let Some(root) = schmooze_desktop::bootstrap::open_configured_root(
+    if let Some(root) = bindiggity_desktop::bootstrap::open_configured_root(
         env::args_os().skip(1).any(|arg| arg == "--pick-root"),
     )? {
         return Ok(root);
     }
-    Ok(PrivateRootManager::open(Path::new("./schmoozenet-data"))?)
+    let primary = Path::new("./bindiggity-data");
+    let legacy = Path::new("./schmoozenet-data");
+    let path = if !primary.try_exists()? && legacy.try_exists()? {
+        legacy
+    } else {
+        primary
+    };
+    Ok(PrivateRootManager::open(path)?)
 }
 
 fn hostname_is_dedicated() -> bool {
     matches!(
-        env::var("SCHMOOZE_HOSTNAME_IS_DEDICATED").as_deref(),
+        env_var(
+            "BINDIGGITY_HOSTNAME_IS_DEDICATED",
+            "SCHMOOZE_HOSTNAME_IS_DEDICATED"
+        )
+        .as_deref(),
         Ok("1" | "true")
     )
 }
 
 fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
     let root = Arc::new(open_data_root()?);
-    let mode = match env::var("SCHMOOZE_MODE").as_deref() {
+    // Fail startup on an unsafe explicit cold root before anything can be placed there.
+    let _storage_roots =
+        bindiggity_server::resolve_dual_roots(root.path(), env::var_os("BINDIGGITY_COLD_ROOT"))?;
+    let mode = match env_var("BINDIGGITY_MODE", "SCHMOOZE_MODE").as_deref() {
         Ok("loopback") | Err(env::VarError::NotPresent) => loopback_mode(addr, root.path())?,
         Ok("docker") => DeploymentMode::DockerRemote {
-            dedicated_hostname: env::var("SCHMOOZE_DEDICATED_HOSTNAME").ok(),
+            dedicated_hostname: env_var(
+                "BINDIGGITY_DEDICATED_HOSTNAME",
+                "SCHMOOZE_DEDICATED_HOSTNAME",
+            )
+            .ok(),
             hostname_is_dedicated: hostname_is_dedicated(),
             expected_port: public_port()?,
             admin_password_hash: admin_hash()?,
         },
-        _ => return Err("SCHMOOZE_MODE must be loopback or docker".into()),
+        _ => return Err("BINDIGGITY_MODE must be loopback or docker".into()),
     };
     let catalog_dir = root.path().join("catalog");
     #[cfg(target_os = "linux")]
-    let _verified = schmooze_desktop::container_fs::verify_catalog_directory(&catalog_dir)?;
+    let _verified = bindiggity_desktop::container_fs::verify_catalog_directory(&catalog_dir)?;
     let catalog = Arc::new(SqliteCatalog::open(&catalog_dir)?);
     let state = AppState::new(
         catalog,
@@ -125,42 +162,48 @@ fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
         EventBus::new(512),
         MediaRegistry::new(),
     )?;
-    state.attach_storage_and_pools(root, vec![]);
+    state.attach_storage_and_pools(root, vec![])?;
     state.configure_provider_runtime(
-        env::var_os("SCHMOOZE_CA_CERT_FILE").map(PathBuf::from),
-        env::var_os("SCHMOOZE_PROVIDER_CREDENTIALS_FILE").map(PathBuf::from),
+        env_var_os("BINDIGGITY_CA_CERT_FILE", "SCHMOOZE_CA_CERT_FILE").map(PathBuf::from),
+        env_var_os(
+            "BINDIGGITY_PROVIDER_CREDENTIALS_FILE",
+            "SCHMOOZE_PROVIDER_CREDENTIALS_FILE",
+        )
+        .map(PathBuf::from),
     );
     state.reload_provider_pools()?;
-    let worker = match env::var_os("SCHMOOZE_MEDIA_WORKER") {
+    let worker = match env_var_os("BINDIGGITY_MEDIA_WORKER", "SCHMOOZE_MEDIA_WORKER") {
         Some(path) => Some(PathBuf::from(path)),
         None => {
-            let sibling = env::current_exe()?
-                .with_file_name(format!("schmooze-media-worker{}", env::consts::EXE_SUFFIX));
-            sibling.is_file().then_some(sibling)
+            let exe = env::current_exe()?;
+            ["bindiggity-media-worker", "schmooze-media-worker"]
+                .iter()
+                .map(|name| exe.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX)))
+                .find(|path| path.is_file())
         }
     };
     if let Some(worker) = worker {
         state.attach_thumbnail_decoder(Arc::new(
-            schmooze_desktop::worker_broker::WorkerBroker::new(&worker)?,
+            bindiggity_desktop::worker_broker::WorkerBroker::new(&worker)?,
         ));
     }
     Ok(state)
 }
 
 fn main() -> AppResult<()> {
-    let bind = env::var("SCHMOOZE_BIND")
+    let bind = env_var("BINDIGGITY_BIND", "SCHMOOZE_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()?;
     if env::args_os().skip(1).any(|arg| arg == "--healthcheck") {
         return healthcheck(bind);
     }
-    let static_dir = env::var_os("SCHMOOZE_STATIC_DIR").map(PathBuf::from);
+    let static_dir = env_var_os("BINDIGGITY_STATIC_DIR", "SCHMOOZE_STATIC_DIR").map(PathBuf::from);
     if let Some(dir) = &static_dir
         && !dir.is_dir()
     {
-        return Err("SCHMOOZE_STATIC_DIR must be an existing directory".into());
+        return Err("BINDIGGITY_STATIC_DIR must be an existing directory".into());
     }
-    schmooze_server::serve_application(bind, static_dir, initialize)
+    bindiggity_server::serve_application(bind, static_dir, initialize)
 }
 
 fn healthcheck(bind: SocketAddr) -> AppResult<()> {
@@ -170,7 +213,7 @@ fn healthcheck(bind: SocketAddr) -> AppResult<()> {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     };
     let target = SocketAddr::new(target_ip, bind.port());
-    let authority = match env::var("SCHMOOZE_MODE").as_deref() {
+    let authority = match env_var("BINDIGGITY_MODE", "SCHMOOZE_MODE").as_deref() {
         Ok("loopback") | Err(env::VarError::NotPresent) => if bind.ip().is_unspecified() {
             target
         } else {
@@ -178,8 +221,13 @@ fn healthcheck(bind: SocketAddr) -> AppResult<()> {
         }
         .to_string(),
         Ok("docker") => {
-            let host = schmooze_server::auth::validate_dedicated_hostname(
-                env::var("SCHMOOZE_DEDICATED_HOSTNAME").ok().as_deref(),
+            let host = bindiggity_server::auth::validate_dedicated_hostname(
+                env_var(
+                    "BINDIGGITY_DEDICATED_HOSTNAME",
+                    "SCHMOOZE_DEDICATED_HOSTNAME",
+                )
+                .ok()
+                .as_deref(),
                 hostname_is_dedicated(),
             )?;
             match public_port()? {
@@ -187,7 +235,7 @@ fn healthcheck(bind: SocketAddr) -> AppResult<()> {
                 _ => host,
             }
         }
-        _ => return Err("SCHMOOZE_MODE must be loopback or docker".into()),
+        _ => return Err("BINDIGGITY_MODE must be loopback or docker".into()),
     };
     let timeout = Duration::from_secs(2);
     let mut stream = TcpStream::connect_timeout(&target, timeout)?;

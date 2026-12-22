@@ -3,7 +3,7 @@
 use crate::catalog::SqliteCatalog;
 use crate::nntp::{Error as NntpError, Pool, Selector, YencBlockError};
 use crate::reconstruction::{ExtentMap, Part, VariantId, YencDecoder};
-use schmooze_contracts::{ContractError, FailureClass, FileId};
+use bindiggity_contracts::{ContractError, FailureClass, FileId};
 
 /// Maximum single-file in-memory reconstruction size allowed by [`retrieve_verified_file`] (128 MiB).
 pub const MAX_IN_MEMORY_RETRIEVE_BYTES: u64 = 128 * 1024 * 1024;

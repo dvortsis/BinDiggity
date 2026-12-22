@@ -1,7 +1,7 @@
 //! FROZEN Phase-0 interface between `catalog` (Worker B) and `query` (Worker C).
 //! Do NOT modify without Lead escalation (`AGENTS.md`).
 
-use schmooze_contracts::{
+use bindiggity_contracts::{
     ContentType, ContractError, FileId, MembershipId, QueryAst, QueryPublicationMeta, SetId,
     TriBool,
 };

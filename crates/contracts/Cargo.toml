@@ -1,5 +1,5 @@
 [package]
-name = "schmooze-contracts"
+name = "bindiggity-contracts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

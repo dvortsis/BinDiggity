@@ -4,7 +4,7 @@ use crate::catalog::SqliteCatalog;
 use crate::nntp::Pool;
 use crate::retrieval::retrieve_verified_file;
 use crate::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
-use schmooze_contracts::{ContractError, FileId};
+use bindiggity_contracts::{ContractError, FileId};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 

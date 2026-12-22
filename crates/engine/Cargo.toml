@@ -1,5 +1,5 @@
 [package]
-name = "schmooze-engine"
+name = "bindiggity-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,11 +12,13 @@ flate2.workspace = true
 libc.workspace = true
 mail-parser.workspace = true
 quick-xml.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 webpki-roots.workspace = true
-schmooze-contracts = { path = "../contracts" }
+bindiggity-contracts = { path = "../contracts" }
+bindiggity-cold-store = { path = "../cold-store" }
+uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 simd-yenc.workspace = true
@@ -28,13 +30,12 @@ zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 rcgen.workspace = true
-schmooze-nntp-sim = { path = "../../tests/nntp-sim" }
-schmooze-oracle = { path = "../../tests/oracle" }
+bindiggity-nntp-sim = { path = "../../tests/nntp-sim" }
+bindiggity-oracle = { path = "../../tests/oracle" }
 uuid.workspace = true
 
 [lints]

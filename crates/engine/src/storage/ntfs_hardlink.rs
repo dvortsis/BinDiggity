@@ -2,7 +2,7 @@
 //! restart-surviving live OS file-object identity verification (`EFM-026`, `EFM-027`).
 
 #[cfg(any(unix, test))]
-use schmooze_contracts::ContractError;
+use bindiggity_contracts::ContractError;
 #[cfg(any(unix, test))]
 use std::fs::File;
 #[cfg(any(unix, test))]
@@ -172,7 +172,7 @@ pub fn publish_no_clobber_hardlink(
 #[cfg(windows)]
 mod win_impl {
     use super::FileObjectIdentity;
-    use schmooze_contracts::ContractError;
+    use bindiggity_contracts::ContractError;
     use std::fs::File;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -461,7 +461,7 @@ mod tests {
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
-            "schmoozenet_proof2_{label}_{}_{}",
+            "bindiggity_proof2_{label}_{}_{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));

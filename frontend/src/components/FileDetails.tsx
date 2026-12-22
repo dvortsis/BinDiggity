@@ -1,0 +1,159 @@
+import { useId, useRef, useState } from "react";
+import { type ApiClient, errorText } from "../api";
+import type { ArchiveEntryDto, DecimalId, FileRowDto } from "../contracts";
+import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
+import { ConfirmButton } from "./ConfirmButton";
+import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
+import type { UndoNotice } from "./UndoToast";
+
+export function fileName(file: FileRowDto) {
+  return file.display_filename ?? file.normalized_subject ?? file.file_id;
+}
+
+export function FileTypeIcon({ file, showIcons }: { file: FileRowDto; showIcons: boolean }) {
+  if (!showIcons) return null;
+  const extension = file.extension?.toLowerCase().replace(/^\./, "");
+  if (extension && ["7z", "nfo", "nzb", "par2", "rar", "sfv", "zip"].includes(extension)) {
+    return <img className="file-type-icon" width="24" height="24" alt="" loading="lazy"
+      src={`/branding/file-types/${extension}-64.png`} />;
+  }
+  const Icon = { archives: ArchiveIcon, photos: ImageIcon, videos: VideoIcon, unidentified: FileIcon }[file.content_type];
+  return <Icon />;
+}
+
+const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [["year", 31536000], ["month", 2592000], ["week", 604800],
+  ["day", 86400], ["hour", 3600], ["minute", 60]];
+/** Posting age relative to now, e.g. "2 hours ago". */
+export function relativeAge(utcSeconds: number, now = Date.now() / 1000): string {
+  if (!Number.isFinite(utcSeconds)) return "Unknown date";
+  const delta = utcSeconds - now;
+  const format = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  for (const [unit, seconds] of UNITS) if (Math.abs(delta) >= seconds) return format.format(Math.round(delta / seconds), unit);
+  return "just now";
+}
+
+const COMPLETENESS: Record<string, { label: string; tone: string }> = {
+  structurally_complete: { label: "Complete", tone: "success" },
+  known_incomplete: { label: "Incomplete", tone: "warning" },
+  unknown: { label: "Unverified", tone: "neutral" },
+};
+/** Structural completeness from the catalog. It is not a trust or spam judgement. */
+export function CompletenessBadge({ file }: { file: Pick<FileRowDto, "completeness"> }) {
+  const entry = COMPLETENESS[file.completeness] ?? { label: file.completeness.replaceAll("_", " "), tone: "neutral" };
+  const Icon = entry.tone === "success" ? CheckCircleIcon : entry.tone === "warning" ? AlertIcon : InfoIcon;
+  return <span className={"badge status-badge tone-" + entry.tone} title="Structural completeness"><Icon size={16} />{entry.label}</span>;
+}
+
+export function PhotoThumbnail({ client, file }: { client: ApiClient; file: FileRowDto }) {
+  const [failedUrl, setFailedUrl] = useState("");
+  const url = client.thumbnailUrl(file.file_id);
+  if (failedUrl === url) return <span className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span>;
+  return <img loading="lazy" className="photo-thumbnail" src={url} alt={fileName(file)} onError={() => setFailedUrl(url)} />;
+}
+
+export function FileMetadata({ file }: { file: FileRowDto }) {
+  const rows = [
+    ["File ID", file.file_id], ["Filename", file.display_filename], ["Subject", file.normalized_subject],
+    ["Sender", file.normalized_sender], ["Type", file.content_type], ["Extension", file.extension],
+    ["Size", file.known_bytes === null ? null : file.known_bytes + " bytes"],
+    ["Posted", file.post_date_utc === null ? null : new Date(file.post_date_utc * 1000).toUTCString()],
+    ["Completeness", COMPLETENESS[file.completeness]?.label ?? file.completeness.replaceAll("_", " ")],
+    ["Availability", file.availability.charAt(0).toUpperCase() + file.availability.slice(1).replaceAll("_", " ")],
+  ];
+  return <dl className="stat-grid">{rows.map(([key, value]) =>
+    <div className="stat-row" key={key}><dt>{key}</dt><dd>{value ?? "Unknown"}</dd></div>)}</dl>;
+}
+
+export function useOperation() {
+  const lock = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function run(action: () => Promise<void>) {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    try { await action(); }
+    catch (err) { setError(errorText(err, "Operation failed. Try again.")); }
+    finally { lock.current = false; setBusy(false); }
+  }
+  return { busy, error, run };
+}
+
+export interface FileActionHandlers {
+  client: ApiClient;
+  onProtect: (file: FileRowDto) => void;
+  onStatus: (message: string) => void;
+  onRefresh: () => void;
+  onViewJob: (jobId: DecimalId) => void;
+  onUnavailable: (fileId: DecimalId) => void;
+  onUndoNotice: (notice: UndoNotice) => void;
+}
+
+export function FileActions({ file, viewer = false, client, onProtect, onStatus, onRefresh, onViewJob, onUnavailable, onUndoNotice }:
+  FileActionHandlers & { file: FileRowDto; viewer?: boolean }) {
+  const { run, busy, error } = useOperation();
+  const id = file.file_id;
+  const name = fileName(file);
+  const [destination, setDestination] = useState("");
+  const pathErrorId = useId();
+  const destinationInput = useRef<HTMLInputElement>(null);
+  const options = useRef<HTMLDetailsElement>(null);
+  const [invalidPath, setInvalidPath] = useState(false);
+  const [queuedJob, setQueuedJob] = useState<DecimalId | null>(null);
+  const removed = () => { onUnavailable(id); onRefresh(); };
+  return <div className="file-actions" aria-busy={busy}>
+    <div className="primary-actions"><button type="button" className="primary-btn" disabled={busy} onClick={() => run(async () => {
+      const path = destination.trim();
+      if (/^(?:[\\/]|[a-z]:)/i.test(path) || path.split(/[\\/]/).includes("..")) {
+        setInvalidPath(true);
+        if (options.current) options.current.open = true;
+        destinationInput.current?.focus();
+        return;
+      }
+      const result = await client.enqueueDownload(id, path || undefined);
+      setQueuedJob(result.jobs[0]?.job_id ?? null);
+      onStatus(`Queued ${result.jobs.length} download job(s) for ${name}.`); onRefresh();
+    })}><DownloadIcon size={16} />{viewer ? "Download current media" : "Download"}</button>
+    {queuedJob && <button type="button" onClick={() => onViewJob(queuedJob)}>View job {queuedJob} in Queue</button>}</div>
+    <details ref={options} className="download-options"><summary>Download options</summary><label>Destination relative path
+      <input ref={destinationInput} value={destination} aria-invalid={invalidPath || undefined}
+        aria-describedby={invalidPath ? pathErrorId : undefined}
+        onChange={e => { setDestination(e.target.value); setInvalidPath(false); }} /></label>
+      {invalidPath && <p role="alert" id={pathErrorId}>Enter a relative path without a drive prefix or parent directory (..).</p>}
+    </details>
+    <div className="secondary-actions"><button type="button" disabled={busy} onClick={() => run(async () => {
+      await client.createBookmark({ target_kind: "file", target_id: id, label: name }); onStatus("Bookmarked " + name);
+    })}><BookmarkIcon size={16} />Bookmark</button>
+    <button type="button" disabled={busy} onClick={() => onProtect(file)}><ShieldIcon size={16} />Protect</button>
+    <button type="button" disabled={busy} onClick={() => run(async () => {
+      await client.hideFile(id);
+      onUndoNotice({ message: "Hidden " + name, onUndo: async () => {
+        await client.unhideFile(id); onStatus("Restored " + name); onRefresh();
+      } });
+      removed();
+    })}><EyeOffIcon size={16} />Hide</button>
+    <ConfirmButton label="Block" confirmLabel="Block File" target={id} disabled={busy}
+      description={`Block retrieval of ${name} (file ${id}). To allow retrieval again, disable its block rule in Rules & review.`}
+      onConfirm={() => run(async () => { await client.blockFile(id); onStatus("Blocked " + name); removed(); })} />
+    <ConfirmButton label="Purge Metadata" target={id} disabled={busy} description={`Remove catalog metadata for ${name} (file ${id})?`}
+      onConfirm={() => run(async () => { await client.purgeFileMetadata(id); onStatus("Purged metadata for " + name); removed(); })} /></div>
+    {error && <p role="alert">{error}</p>}
+  </div>;
+}
+
+export function ArchiveMembers({ client, fileId }: { client: ApiClient; fileId: DecimalId }) {
+  return <ArchiveInventory key={fileId} client={client} fileId={fileId} />;
+}
+function ArchiveInventory({ client, fileId }: { client: ApiClient; fileId: DecimalId }) {
+  const [entries, setEntries] = useState<ArchiveEntryDto[] | null>(null);
+  const { run, busy, error } = useOperation();
+  return <section className="archive-members" aria-label="Archive Members" aria-busy={busy}>
+    <h3>Archive Members</h3>
+    <button disabled={busy} type="button" onClick={() => run(async () => {
+      setEntries(await loadArchiveEntries(client, fileId, entries !== null));
+    })}>{entries === null ? "Inspect Archive Members" : "Re-inspect Archive"}</button>
+    {error && <p role="alert">{error}</p>}
+    {entries && <div className="table-scroll"><ArchiveEntriesTable entries={entries} /></div>}
+  </section>;
+}

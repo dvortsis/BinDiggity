@@ -1,0 +1,637 @@
+use super::{
+    LocalCopyRow, SqliteCatalog,
+    repository::{persistence, publication},
+};
+use crate::policies::{bump_catalog_revision, bump_policy_generation, evaluate_permissions};
+use bindiggity_contracts::{ContractError, EpochId, FileId, GroupId, QueryPublicationMeta};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct GroupRemovalPlan {
+    pub group_id: GroupId,
+    pub group_name: String,
+    pub exclusive_files: u64,
+    pub shared_files_preserved: u64,
+    pub exclusive_articles: u64,
+    pub emptied_sets: u64,
+    pub protected_files: u64,
+    pub bookmarked_files: u64,
+    pub local_copies_count: u64,
+    pub local_copies_bytes: u64,
+}
+#[derive(Debug, Serialize)]
+pub struct GroupRemovalDbOutcome {
+    pub group_id: GroupId,
+    pub group_name: String,
+    pub deleted_files: usize,
+    pub shared_files_preserved: u64,
+    pub deleted_articles: usize,
+    pub deleted_sets: usize,
+    pub deleted_file_ids: Vec<FileId>,
+    pub deleted_local_paths: Vec<String>,
+    pub failed_local_paths: Vec<String>,
+    #[serde(skip)]
+    pub cancelled_jobs: Vec<bindiggity_contracts::JobId>,
+    pub meta: QueryPublicationMeta,
+}
+
+const GROUP_FILES: &str =
+    "SELECT DISTINCT seg.file_id FROM numbering_epochs e JOIN article_locations l USING(epoch_id)
+ JOIN file_segments seg USING(article_id) WHERE e.group_id=?1";
+const OTHER_GROUP: &str =
+    "EXISTS (SELECT 1 FROM file_segments seg JOIN article_locations l USING(article_id)
+ JOIN numbering_epochs e USING(epoch_id) WHERE seg.file_id=c.file_id AND e.group_id<>?1)";
+
+fn name(db: &Connection, id: GroupId) -> Result<String, ContractError> {
+    db.query_row(
+        "SELECT group_name FROM newsgroups WHERE group_id=?",
+        [id.get()],
+        |r| r.get(0),
+    )
+    .map_err(persistence)
+}
+fn values<T: rusqlite::types::FromSql>(
+    db: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<T>, ContractError> {
+    db.prepare(sql)
+        .and_then(|mut s| s.query_map(args, |r| r.get(0))?.collect())
+        .map_err(persistence)
+}
+fn count(db: &Connection, sql: &str) -> Result<u64, ContractError> {
+    db.query_row(sql, [], |r| Ok(r.get::<_, i64>(0)? as u64))
+        .map_err(persistence)
+}
+
+// A failure after the intent commit can leave staged TEMP tables on this
+// connection. Every new plan starts with an empty workspace.
+fn reset_removal_tables(db: &Connection) -> Result<(), ContractError> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS temp.removal_files; DROP TABLE IF EXISTS temp.removal_locations;
+        DROP TABLE IF EXISTS temp.removal_articles; DROP TABLE IF EXISTS temp.removal_sets;
+        DROP TABLE IF EXISTS temp.removal_targets;",
+    )
+    .map_err(persistence)
+}
+fn candidates(db: &Connection, id: GroupId) -> Result<GroupRemovalPlan, ContractError> {
+    reset_removal_tables(db)?;
+    let group_name = name(db, id)?;
+    db.execute_batch("CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0);
+        CREATE TEMP TABLE removal_locations(location_id INTEGER PRIMARY KEY, article_id INTEGER);
+        CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
+        CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);").map_err(persistence)?;
+    db.execute(&format!("INSERT INTO removal_files(file_id,shared) SELECT c.file_id,{OTHER_GROUP} FROM ({GROUP_FILES}) c"),[id.get()]).map_err(persistence)?;
+    db.execute("INSERT INTO removal_locations SELECT location_id,article_id FROM article_locations JOIN numbering_epochs USING(epoch_id) WHERE group_id=?",[id.get()]).map_err(persistence)?;
+    db.execute_batch("INSERT INTO removal_articles SELECT article_id FROM removal_locations
+        UNION SELECT seg.article_id FROM file_segments seg JOIN removal_files c USING(file_id) WHERE NOT c.shared;
+        UPDATE removal_files AS c SET bookmarked=EXISTS(SELECT 1 FROM bookmarks b WHERE (b.target_kind='file' AND b.target_id=c.file_id)
+            OR (b.target_kind='set' AND b.target_id IN (SELECT set_id FROM set_members WHERE file_id=c.file_id))) WHERE NOT shared;
+        UPDATE removal_files AS c SET protected=bookmarked OR EXISTS(SELECT 1 FROM local_copies WHERE file_id=c.file_id)
+            OR EXISTS(SELECT 1 FROM selection_manifest_items WHERE file_id=c.file_id)
+            OR EXISTS(SELECT 1 FROM filesystem_operations WHERE file_id=c.file_id AND state IN ('staging','publishing'))
+            OR EXISTS(SELECT 1 FROM set_members m JOIN sets s USING(set_id) WHERE m.file_id=c.file_id AND
+            (m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked)) WHERE NOT shared;
+        INSERT INTO removal_sets SELECT DISTINCT set_id FROM set_members m JOIN removal_files c USING(file_id) WHERE NOT c.shared;").map_err(persistence)?;
+    if count(
+        db,
+        "SELECT EXISTS(SELECT 1 FROM policy_rules WHERE enabled AND axis='protect')",
+    )? > 0
+    {
+        for id in values::<i64>(
+            db,
+            "SELECT file_id FROM removal_files WHERE NOT shared AND NOT protected",
+            [],
+        )? {
+            if evaluate_permissions(db, FileId(id))?.protected {
+                db.execute("UPDATE removal_files SET protected=1 WHERE file_id=?", [id])
+                    .map_err(persistence)?;
+            }
+        }
+    }
+    let(local_copies_count,local_copies_bytes)=db.query_row("SELECT count(*),coalesce(sum(byte_size),0) FROM local_copies JOIN removal_files USING(file_id) WHERE NOT shared",[],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64))).map_err(persistence)?;
+    Ok(GroupRemovalPlan {
+        group_id: id,
+        group_name,
+        exclusive_files: count(db, "SELECT count(*) FROM removal_files WHERE NOT shared")?,
+        shared_files_preserved: count(db, "SELECT count(*) FROM removal_files WHERE shared")?,
+        exclusive_articles: count(
+            db,
+            "SELECT count(*) FROM removal_articles a WHERE NOT EXISTS(SELECT 1 FROM article_locations l WHERE l.article_id=a.article_id AND location_id NOT IN(SELECT location_id FROM removal_locations))",
+        )?,
+        emptied_sets: count(
+            db,
+            "SELECT count(*) FROM removal_sets s WHERE NOT EXISTS(SELECT 1 FROM set_members m WHERE m.set_id=s.set_id AND file_id NOT IN(SELECT file_id FROM removal_files WHERE NOT shared))",
+        )?,
+        protected_files: count(db, "SELECT count(*) FROM removal_files WHERE protected")?,
+        bookmarked_files: count(db, "SELECT count(*) FROM removal_files WHERE bookmarked")?,
+        local_copies_count,
+        local_copies_bytes,
+    })
+}
+
+fn cancel_removal_jobs(
+    tx: &Connection,
+    crawl_jobs: &[i64],
+) -> Result<Vec<bindiggity_contracts::JobId>, ContractError> {
+    let ids = serde_json::to_string(crawl_jobs).map_err(persistence)?;
+    let cancelled=values::<i64>(tx,
+        "UPDATE durable_jobs SET state='cancelled',failure_class='user_cancelled',updated_at_utc=unixepoch()
+         WHERE state IN ('queued','running','paused') AND
+            (job_id IN (SELECT value FROM json_each(?1)) OR
+            (kind IN ('file_retrieve','file_download') AND json_valid(payload_json) AND
+             json_extract(payload_json,'$.file_id') IN (SELECT file_id FROM removal_files)))
+         RETURNING job_id",[ids])?;
+    Ok(cancelled
+        .into_iter()
+        .map(bindiggity_contracts::JobId)
+        .collect())
+}
+
+fn stage_policy_targets(tx: &Connection) -> Result<(), ContractError> {
+    tx.execute_batch("CREATE TEMP TABLE removal_targets(target_kind TEXT,target_id INTEGER, PRIMARY KEY(target_kind,target_id));
+            INSERT INTO removal_targets SELECT 'membership',membership_id FROM set_members WHERE file_id IN (SELECT file_id FROM removal_files);
+            INSERT INTO removal_targets SELECT 'logical_file',file_id FROM removal_files;
+            INSERT INTO removal_targets SELECT 'real_set',set_id FROM removal_sets;").map_err(persistence)
+}
+
+// The caller has staged the eligible files, emptied sets, referenced articles,
+// and structural policy targets inside the same immediate transaction.
+fn delete_removal_rows(tx: &Connection) -> Result<(usize, usize, usize, usize), ContractError> {
+    for table in [
+        "selection_manifest_items",
+        "filesystem_operations",
+        "local_copies",
+        "archive_entries",
+        "grouping_rejections",
+        "set_members",
+        "file_segments",
+    ] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE file_id IN(SELECT file_id FROM removal_files)"),
+            [],
+        )
+        .map_err(persistence)?;
+    }
+    tx.execute_batch("DELETE FROM bookmarks WHERE (target_kind='file' AND target_id IN(SELECT file_id FROM removal_files)) OR
+            (target_kind='set' AND target_id IN removal_sets);").map_err(persistence)?;
+    let mut policies = 0;
+    for table in ["policy_rule_exceptions", "policy_rules"] {
+        policies += tx
+            .execute(
+                &format!("DELETE FROM {table} WHERE (target_kind,target_id) IN removal_targets"),
+                [],
+            )
+            .map_err(persistence)?;
+    }
+    let deleted_sets = tx
+        .execute("DELETE FROM sets WHERE set_id IN removal_sets", [])
+        .map_err(persistence)?;
+    super::preserve_file_id_floor(tx)?;
+    let deleted_files = tx
+        .execute(
+            "DELETE FROM files WHERE file_id IN(SELECT file_id FROM removal_files)",
+            [],
+        )
+        .map_err(persistence)?;
+    // idx_file_segments_article keeps the segment lookup indexed for each candidate article.
+    let deleted_articles=tx.execute("DELETE FROM articles WHERE article_id IN removal_articles AND NOT EXISTS(SELECT 1 FROM file_segments s WHERE s.article_id=articles.article_id)
+            AND NOT EXISTS(SELECT 1 FROM article_locations l WHERE l.article_id=articles.article_id)",[]).map_err(persistence)?;
+    Ok((deleted_files, deleted_sets, deleted_articles, policies))
+}
+
+struct AppliedRemoval {
+    files: usize,
+    sets: usize,
+    articles: usize,
+    policies: usize,
+}
+
+fn apply_removal(tx: &Connection, group: Option<GroupId>) -> Result<AppliedRemoval, ContractError> {
+    tx.execute("DELETE FROM removal_sets WHERE EXISTS(SELECT 1 FROM set_members m WHERE m.set_id=removal_sets.set_id AND file_id NOT IN (SELECT file_id FROM removal_files))",[]).map_err(persistence)?;
+    stage_policy_targets(tx)?;
+    if let Some(id) = group {
+        super::repository::preserve_group_epoch_floors(tx)?;
+        tx.execute_batch("INSERT INTO removal_targets SELECT 'source_observation',location_id FROM removal_locations;
+            DELETE FROM article_locations WHERE location_id IN(SELECT location_id FROM removal_locations);").map_err(persistence)?;
+        tx.execute("DELETE FROM crawl_ranges WHERE epoch_id IN(SELECT epoch_id FROM numbering_epochs WHERE group_id=?)",[id.get()]).map_err(persistence)?;
+        tx.execute("DELETE FROM numbering_epochs WHERE group_id=?", [id.get()])
+            .map_err(persistence)?;
+        tx.execute("DELETE FROM newsgroups WHERE group_id=?", [id.get()])
+            .map_err(persistence)?;
+    }
+    let (files, sets, articles, policies) = delete_removal_rows(tx)?;
+    Ok(AppliedRemoval {
+        files,
+        sets,
+        articles,
+        policies,
+    })
+}
+
+struct RemovalBatch {
+    applied: AppliedRemoval,
+    successful_paths: Vec<String>,
+    failed_paths: Vec<String>,
+    deleted_file_ids: Vec<FileId>,
+}
+
+// Preflight the full mutation for deferred constraints before unlink. Commit
+// only successful candidates, retaining the group for retry on partial deletion.
+fn remove_batch<'a>(
+    db: &'a Connection,
+    tx: Transaction<'a>,
+    group: Option<GroupId>,
+    release_copies: bool,
+    unlink_copies: bool,
+    remove_paths: impl FnOnce(&[LocalCopyRow]) -> Result<Vec<i64>, ContractError>,
+) -> Result<(Transaction<'a>, RemovalBatch), ContractError> {
+    let copies = tx.prepare("SELECT c.* FROM local_copies c JOIN removal_files USING(file_id) ORDER BY local_copy_id")
+        .and_then(|mut s| s.query_map([],LocalCopyRow::from_row)?.collect::<rusqlite::Result<Vec<_>>>()).map_err(persistence)?;
+    if !copies.is_empty() && !release_copies {
+        return Err(ContractError::ExternalFileConflict(
+            "deleting these files requires deleting their local copy records".into(),
+        ));
+    }
+    if !copies.is_empty() {
+        tx.execute_batch("SAVEPOINT removal_preflight")
+            .map_err(persistence)?;
+        apply_removal(&tx, group)?;
+        crate::policies::check_before_unlink(&tx)?;
+        tx.execute_batch("ROLLBACK TO removal_preflight; RELEASE removal_preflight")
+            .map_err(persistence)?;
+    }
+    // Keep the catalog mutex across both transactions. The first commit makes
+    // every physical unlink recoverable. Metadata-only removal has no disk intent.
+    let journaled = unlink_copies && !copies.is_empty();
+    let tx = if journaled {
+        crate::policies::record_pending_deletions(&tx, &copies)?;
+        tx.commit().map_err(persistence)?;
+        Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(persistence)?
+    } else {
+        tx
+    };
+    let result = remove_paths(&copies);
+    if journaled {
+        for copy in &copies {
+            crate::policies::clear_pending_deletion(&tx, &copy.managed_rel_path)?;
+        }
+    }
+    let failures: std::collections::BTreeSet<_> = match result {
+        Ok(failed) => failed.into_iter().collect(),
+        Err(err) => {
+            if journaled {
+                tx.commit().map_err(persistence)?;
+            }
+            return Err(err);
+        }
+    };
+    let mut successful_paths = Vec::new();
+    let mut failed_paths = Vec::new();
+    for copy in copies {
+        if failures.contains(&copy.local_copy_id) {
+            tx.execute(
+                "DELETE FROM removal_files WHERE file_id=?",
+                [copy.file_id.get()],
+            )
+            .map_err(persistence)?;
+            failed_paths.push(copy.managed_rel_path);
+        } else {
+            if !failures.is_empty() {
+                // Another copy of the same file may have failed.
+                tx.execute(
+                    "DELETE FROM local_copies WHERE local_copy_id=?",
+                    [copy.local_copy_id],
+                )
+                .map_err(persistence)?;
+            }
+            successful_paths.push(copy.managed_rel_path);
+        }
+    }
+    let applied = apply_removal(&tx, if failed_paths.is_empty() { group } else { None })?;
+    if applied.files > 0 {
+        tx.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')", [])
+            .map_err(persistence)?;
+    }
+    let deleted_file_ids = values::<i64>(
+        &tx,
+        "SELECT file_id FROM removal_files ORDER BY file_id",
+        [],
+    )?
+    .into_iter()
+    .map(FileId)
+    .collect();
+    Ok((
+        tx,
+        RemovalBatch {
+            applied,
+            successful_paths,
+            failed_paths,
+            deleted_file_ids,
+        },
+    ))
+}
+
+impl SqliteCatalog {
+    pub fn group_removal_scope(
+        &self,
+        id: GroupId,
+    ) -> Result<(String, Vec<EpochId>, Vec<FileId>), ContractError> {
+        let mut h = self.lock()?;
+        let tx = h.conn.transaction().map_err(persistence)?;
+        Ok((
+            name(&tx, id)?,
+            values::<i64>(
+                &tx,
+                "SELECT epoch_id FROM numbering_epochs WHERE group_id=? ORDER BY epoch_id",
+                [id.get()],
+            )?
+            .into_iter()
+            .map(EpochId)
+            .collect(),
+            values::<i64>(
+                &tx,
+                &format!("{GROUP_FILES} ORDER BY seg.file_id"),
+                [id.get()],
+            )?
+            .into_iter()
+            .map(FileId)
+            .collect(),
+        ))
+    }
+    pub fn plan_group_removal(&self, id: GroupId) -> Result<GroupRemovalPlan, ContractError> {
+        let mut h = self.lock()?;
+        let tx = h.conn.transaction().map_err(persistence)?;
+        candidates(&tx, id)
+    }
+    pub fn execute_group_removal(
+        &self,
+        id: GroupId,
+        override_protections: bool,
+        delete_local_copies_rows: bool,
+    ) -> Result<GroupRemovalDbOutcome, ContractError> {
+        self.remove_group_batch(
+            id,
+            override_protections,
+            delete_local_copies_rows,
+            false,
+            |_| Ok(Vec::new()),
+        )
+    }
+    pub fn execute_group_removal_checked(
+        &self,
+        id: GroupId,
+        override_protections: bool,
+        delete_local_copies_rows: bool,
+        remove_paths: impl FnOnce(&[LocalCopyRow]) -> Result<Vec<i64>, ContractError>,
+    ) -> Result<GroupRemovalDbOutcome, ContractError> {
+        self.remove_group_batch(
+            id,
+            override_protections,
+            delete_local_copies_rows,
+            true,
+            remove_paths,
+        )
+    }
+    fn remove_group_batch(
+        &self,
+        id: GroupId,
+        override_protections: bool,
+        delete_local_copies_rows: bool,
+        unlink_copies: bool,
+        remove_paths: impl FnOnce(&[LocalCopyRow]) -> Result<Vec<i64>, ContractError>,
+    ) -> Result<GroupRemovalDbOutcome, ContractError> {
+        let h = self.lock()?;
+        let tx = Transaction::new_unchecked(&h.conn, TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let plan = candidates(&tx, id)?;
+        tx.execute(
+            "DELETE FROM removal_files WHERE shared OR (protected AND NOT ?)",
+            [override_protections],
+        )
+        .map_err(persistence)?;
+        // Snapshot the affected crawls while the group's epochs still exist.
+        let crawls=values::<i64>(&tx,
+            "SELECT job_id FROM durable_jobs WHERE kind='header_crawl' AND state IN ('queued','running','paused')
+             AND json_valid(payload_json) AND (
+               json_extract(payload_json,'$.group_id') IN (SELECT group_id FROM newsgroups WHERE group_id=?1)
+               OR json_extract(payload_json,'$.group_name')=?2 OR json_extract(payload_json,'$.epoch_id') IN
+               (SELECT epoch_id FROM numbering_epochs WHERE group_id=?1))",rusqlite::params![id.get(),plan.group_name])?;
+        let (tx, batch) = remove_batch(
+            &h.conn,
+            tx,
+            Some(id),
+            delete_local_copies_rows,
+            unlink_copies,
+            remove_paths,
+        )?;
+        let AppliedRemoval {
+            files: deleted_files,
+            sets: deleted_sets,
+            articles: deleted_articles,
+            policies,
+        } = batch.applied;
+        let complete = batch.failed_paths.is_empty();
+        tx.execute_batch("DROP TABLE removal_targets; DROP TABLE removal_sets; DROP TABLE removal_locations; DROP TABLE removal_articles;").map_err(persistence)?;
+        if complete || deleted_files > 0 || !batch.successful_paths.is_empty() {
+            bump_catalog_revision(&tx)?;
+        }
+        if policies > 0 {
+            bump_policy_generation(&tx)?;
+        }
+        let meta = publication(&tx).map_err(persistence)?;
+        let cancelled_jobs = cancel_removal_jobs(&tx, if complete { &crawls } else { &[] })?;
+        tx.execute("DROP TABLE removal_files", [])
+            .map_err(persistence)?;
+        tx.commit().map_err(persistence)?;
+        Ok(GroupRemovalDbOutcome {
+            cancelled_jobs,
+            group_id: id,
+            group_name: plan.group_name,
+            deleted_files,
+            shared_files_preserved: plan.shared_files_preserved,
+            deleted_articles,
+            deleted_sets,
+            deleted_file_ids: batch.deleted_file_ids,
+            deleted_local_paths: batch.successful_paths,
+            failed_local_paths: batch.failed_paths,
+            meta,
+        })
+    }
+}
+
+#[derive(Debug, serde::Deserialize, Serialize)]
+pub struct CategoryDeleteRequest {
+    pub scope: bindiggity_contracts::QueryScope,
+    pub content_type: Option<bindiggity_contracts::ContentType>,
+    #[serde(deserialize_with = "crate::policies::deserialize_category_predicates")]
+    pub predicates: Vec<bindiggity_contracts::MemberExpr>,
+    pub delete_local_copies: Option<bool>,
+    pub include_protected: Option<bool>,
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CategoryDeletePlan {
+    pub matching_files: u64,
+    pub eligible_files: u64,
+    pub skipped_protected_files: u64,
+    pub local_copies_count: u64,
+    pub local_copies_bytes: u64,
+    pub affected_sets: u64,
+    pub orphan_articles: u64,
+}
+#[derive(Debug, Serialize)]
+pub struct CategoryDeleteOutcome {
+    pub deleted_files: usize,
+    pub failed_local_paths: Vec<String>,
+    pub deleted_articles: usize,
+    pub deleted_sets: usize,
+    pub skipped_protected_files: u64,
+    pub meta: QueryPublicationMeta,
+    #[serde(skip)]
+    pub deleted_file_ids: Vec<FileId>,
+    #[serde(skip)]
+    pub cancelled_jobs: Vec<bindiggity_contracts::JobId>,
+}
+
+fn stage_categories(
+    tx: &Connection,
+    req: &CategoryDeleteRequest,
+) -> Result<CategoryDeletePlan, ContractError> {
+    reset_removal_tables(tx)?;
+    let selector = crate::policies::category_union(&req.predicates)?;
+    let inputs = crate::query::QueryInputs {
+        inline_predicate_rules: Some(Vec::new()),
+        ..Default::default()
+    };
+    let (sql, args) = crate::query::grouped_population(
+        &req.scope,
+        req.content_type,
+        Some(&selector),
+        false,
+        &inputs,
+        crate::query::PopulationMode::CategoryDelete,
+    )?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY);
+        CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);
+        CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);",
+    )
+    .map_err(persistence)?;
+    tx.execute(
+        &format!("{sql} INSERT INTO removal_files SELECT file_id FROM matching"),
+        rusqlite::params_from_iter(&args),
+    )
+    .map_err(persistence)?;
+    let matching_files = count(tx, "SELECT count(*) FROM removal_files")?;
+    let (copies,bytes):(i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(byte_size),0) FROM local_copies JOIN removal_files USING(file_id)",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(persistence)?;
+    if req.delete_local_copies != Some(true) {
+        tx.execute(
+            "DELETE FROM removal_files WHERE file_id IN (SELECT file_id FROM local_copies)",
+            [],
+        )
+        .map_err(persistence)?;
+    }
+    if req.include_protected != Some(true) {
+        tx.execute_batch("DELETE FROM removal_files WHERE file_id IN (
+            SELECT target_id FROM bookmarks WHERE target_kind='file'
+            UNION ALL SELECT m.file_id FROM set_members m JOIN sets s USING(set_id)
+                WHERE m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked
+                OR EXISTS(SELECT 1 FROM bookmarks b WHERE b.target_kind='set' AND b.target_id=s.set_id)
+            UNION ALL SELECT file_id FROM filesystem_operations WHERE state IN ('staging','publishing')
+            UNION ALL SELECT i.file_id FROM selection_manifest_items i JOIN selection_manifests m USING(manifest_id)
+                JOIN catalog_meta c ON c.id=1 AND c.catalog_revision=m.catalog_revision AND c.policy_generation=m.policy_generation
+        )").map_err(persistence)?;
+        if count(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM policy_rules WHERE enabled AND axis='protect')",
+        )? > 0
+        {
+            for id in values::<i64>(tx, "SELECT file_id FROM removal_files", [])? {
+                if evaluate_permissions(tx, FileId(id))?.protected {
+                    tx.execute("DELETE FROM removal_files WHERE file_id=?", [id])
+                        .map_err(persistence)?;
+                }
+            }
+        }
+    }
+    tx.execute_batch("INSERT INTO removal_sets SELECT DISTINCT set_id FROM set_members JOIN removal_files USING(file_id);
+        INSERT INTO removal_articles SELECT DISTINCT article_id FROM file_segments JOIN removal_files USING(file_id);
+        DELETE FROM removal_articles WHERE EXISTS(SELECT 1 FROM article_locations l WHERE l.article_id=removal_articles.article_id)
+            OR EXISTS(SELECT 1 FROM file_segments seg WHERE seg.article_id=removal_articles.article_id AND seg.file_id NOT IN removal_files);").map_err(persistence)?;
+    let eligible_files = count(tx, "SELECT count(*) FROM removal_files")?;
+    Ok(CategoryDeletePlan {
+        matching_files,
+        eligible_files,
+        skipped_protected_files: matching_files - eligible_files,
+        local_copies_count: copies as u64,
+        local_copies_bytes: bytes as u64,
+        affected_sets: count(tx, "SELECT count(*) FROM removal_sets")?,
+        orphan_articles: count(tx, "SELECT count(*) FROM removal_articles")?,
+    })
+}
+
+impl SqliteCatalog {
+    pub fn plan_category_delete(
+        &self,
+        req: &CategoryDeleteRequest,
+    ) -> Result<CategoryDeletePlan, ContractError> {
+        let mut h = self.lock()?;
+        let tx = h.conn.transaction().map_err(persistence)?;
+        stage_categories(&tx, req)
+    }
+    pub fn execute_category_delete(
+        &self,
+        req: &CategoryDeleteRequest,
+        remove_paths: impl FnOnce(&[LocalCopyRow]) -> Result<Vec<i64>, ContractError>,
+    ) -> Result<CategoryDeleteOutcome, ContractError> {
+        if req.confirmed != Some(true) {
+            return Err(ContractError::InvalidQuery("confirmation required".into()));
+        }
+        let h = self.lock()?;
+        let tx = Transaction::new_unchecked(&h.conn, TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let plan = stage_categories(&tx, req)?;
+        let (tx, batch) = remove_batch(
+            &h.conn,
+            tx,
+            None,
+            req.delete_local_copies == Some(true),
+            true,
+            remove_paths,
+        )?;
+        let AppliedRemoval {
+            files: deleted_files,
+            sets: deleted_sets,
+            articles: deleted_articles,
+            policies,
+        } = batch.applied;
+        tx.execute_batch(
+            "DROP TABLE removal_targets; DROP TABLE removal_sets; DROP TABLE removal_articles;",
+        )
+        .map_err(persistence)?;
+        if deleted_files > 0 || !batch.successful_paths.is_empty() {
+            bump_catalog_revision(&tx)?;
+        }
+        if policies > 0 {
+            bump_policy_generation(&tx)?;
+        }
+        let meta = publication(&tx).map_err(persistence)?;
+        let cancelled_jobs = cancel_removal_jobs(&tx, &[])?;
+        tx.execute("DROP TABLE removal_files", [])
+            .map_err(persistence)?;
+        tx.commit().map_err(persistence)?;
+        Ok(CategoryDeleteOutcome {
+            deleted_files,
+            deleted_articles,
+            deleted_sets,
+            deleted_file_ids: batch.deleted_file_ids,
+            failed_local_paths: batch.failed_paths,
+            cancelled_jobs,
+            skipped_protected_files: plan.skipped_protected_files,
+            meta,
+        })
+    }
+}

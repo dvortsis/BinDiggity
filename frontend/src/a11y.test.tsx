@@ -31,7 +31,7 @@ if (typeof window.localStorage?.getItem !== "function") {
 
 const pairs = [
   ["text", "bg"], ["text", "surface"], ["text", "surfaceAlt"],
-  ["muted", "bg"], ["accentText", "accent"], ["danger", "surface"],
+  ["muted", "bg"], ["muted", "surface"], ["accentText", "accent"], ["danger", "surface"],
 ] as const;
 
 describe("PRD-011 theme contrast", () => {
@@ -62,10 +62,18 @@ async function mount() {
       items: [{ file_id: "1", content_type: "photos", display_filename: "sample.jpg",
         known_bytes: 128, completeness: "unknown", availability: "unknown" }],
     },
-    "/api/v1/groups": { groups: [] }, "/api/v1/providers": { providers: [] },
+    "/api/v1/groups": { groups: [] }, "/api/v1/providers": { providers: [{endpoint_id: "5", name: "News", role: "primary"}] },
+    "/api/v1/policies": { rules: [], exceptions: [] }, "/api/v1/files/hidden": {files: []},
+    "/api/v1/saved-searches": {searches: []}, "/api/v1/bookmarks": {bookmarks: []},
+    "/api/v1/virtual-scopes": {scopes: []}, "/api/v1/providers/stats": {providers: []},
+    "/api/v1/automation/switches": {switches: [{switch_key: "pause_all", enabled: false}]},
+    "/api/v1/settings/profile": {profile_name: "balanced", effective_limits: {
+      max_connections_per_provider: 4, prefetch_window: 2, batch_size: 100, max_concurrent_downloads: 1,
+    }},
+    "/api/v1/backups": {receipts: []}, "/api/v1/decision-evidence": {events: []},
     "/api/v1/jobs": { jobs: [] }, "/api/v1/downloads": { jobs: [], local_copies: [] },
   };
-  vi.stubGlobal("fetch", async (url: string) => Response.json(responses[url] ?? {}));
+  vi.stubGlobal("fetch", async (url: string) => Response.json(responses[url.split("?")[0]] ?? {}));
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -77,6 +85,8 @@ afterEach(() => {
     act(() => root.unmount());
     host.remove();
   }
+  window.localStorage.clear();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -100,32 +110,86 @@ function auditControls(scope: Element) {
   }
 }
 
-const sections = ["Browse", "Saved & Scopes", "NZB & Archives", "Policies", "Storage & Backups", "Settings & Activity"];
+const sections = ["Home", "Discover", "Groups", "Saved views", "Queue", "Downloads", "Rules", "Settings"];
+const librarySections = ["Photos", "Videos", "Archives"];
+const pageTitles: Record<string, string> = { Discover: "Browse Usenet", Rules: "Rules & review" };
+const subtabs: Record<string, string[]> = {
+  Downloads: ["Local copies", "NZB", "Cache"],
+  Rules: ["Rules", "Hidden files", "Decision evidence"],
+  Settings: ["Appearance", "Providers", "Automation", "Storage", "Shortcuts", "About"],
+};
+
+function landmarks() {
+  expect(host.querySelector("a.skip-link")?.getAttribute("href")).toBe("#main-results");
+  const mains = [...host.querySelectorAll("main")];
+  expect(mains.map(main => main.id)).toEqual(["main-results"]);
+  expect(mains[0].closest("[hidden],[inert]")).toBeNull();
+  expect(host.querySelector("main .page-header h1")).toBeTruthy();
+  expect(host.querySelector("footer [role=status][aria-live=polite]")).toBeTruthy();
+  const nav = host.querySelector('nav[aria-label="Workspace sections"]')!;
+  expect([...nav.querySelectorAll("button[aria-keyshortcuts]")].map(b => b.getAttribute("aria-label"))).toEqual(sections);
+  for (const library of librarySections) expect(nav.querySelector(`button[aria-label="${library}"]`)).toBeTruthy();
+  return nav;
+}
+
+async function sectionPage(label: string) {
+  const nav = landmarks();
+  const item = nav.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+  await act(async () => item.click());
+  expect([...nav.querySelectorAll('[aria-current="page"]')]).toEqual([item]);
+  expect(host.querySelector("main .page-header h1")?.textContent).toBe(pageTitles[label] ?? label);
+  return host.querySelector("main")!;
+}
 
 describe("PRD-011 / AID-037 workspace accessibility", () => {
-  it("links the skip control to the results and exposes workspace landmarks", async () => {
+  it.each(sections)("names the controls in %s and its tabs", async section => {
     await mount();
-    const main = host.querySelector("main")!;
-    expect(main).toBeTruthy();
-    const skip = host.querySelector("a.skip-link");
-    expect(skip?.getAttribute("href")).toBe("#" + main.id);
-    expect(skip?.textContent?.trim()).toBeTruthy();
-    expect(host.querySelector("header")).toBeTruthy();
-    expect(host.querySelector('nav[aria-label="Workspace sections"]')).toBeTruthy();
+    const main = await sectionPage(section);
+    auditControls(host);
+    if (subtabs[section]) {
+      const tabs = [...main.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+      expect(tabs.map(tab => tab.textContent)).toEqual(subtabs[section]);
+      for (const tab of tabs) {
+        await act(async () => tab.click());
+        expect(tab.getAttribute("aria-selected")).toBe("true");
+        expect(main.querySelector('[role="tabpanel"]')?.getAttribute("aria-labelledby")).toBe(tab.id);
+        auditControls(host);
+        expect(host.textContent).not.toContain("schmoozeNET");
+      }
+    }
+    expect(host.textContent).not.toContain("schmoozeNET");
   });
 
-  it.each(sections)("names the controls in %s", async section => {
+  it.each(librarySections)("names the controls in the %s library and labels its results region", async section => {
     await mount();
-    const nav = host.querySelector('nav[aria-label="Workspace sections"]')!;
-    const button = [...nav.querySelectorAll("button")].find(el => el.textContent === section)!;
-    await act(async () => button.click());
-    expect(button.getAttribute("aria-current")).toBe("page");
-    const view = section === "Browse" ? host.querySelector(".browse-view")
-      : host.querySelector('[role="region"][aria-label="' + section + '"]');
-    expect(view?.closest("[hidden]")).toBeNull();
-    auditControls(view!);
-    auditControls(nav);
-    auditControls(host.querySelector("header")!);
+    const main = await sectionPage(section);
+    auditControls(host);
+    expect(main.querySelector('[role="tablist"]')).toBeNull();
+    expect(main.querySelector(`[role="region"][aria-label="${section} results"]`)).toBeTruthy();
+  });
+
+  it("keeps the persistent shell and brand across all five skins", async () => {
+    await mount();
+    const main = await sectionPage("Settings");
+    const selector = "nav, nav button, header, header button, header select, main, footer";
+    const original = [...host.querySelectorAll(selector)];
+    const headerNames = () => [...host.querySelectorAll("header button, header select")].map(el =>
+      el.getAttribute("aria-label") ?? el.closest("label")?.firstChild?.textContent?.trim() ?? el.textContent?.trim());
+    const names = headerNames();
+    for (const skin of ["modern", "retro-90s", "minimalistic", "retro-futuristic", "futuristic"]) {
+      const card = main.querySelector(`button [data-skin="${skin}"]`)!.closest("button")!;
+      await act(async () => card.click());
+      expect(document.documentElement.dataset.skin).toBe(skin);
+      expect(card.getAttribute("aria-pressed")).toBe("true");
+      expect(headerNames()).toEqual(names);
+      const current = [...host.querySelectorAll(selector)];
+      expect(current).toHaveLength(original.length);
+      current.forEach((node, index) => expect(node).toBe(original[index]));
+      landmarks();
+      expect(host.querySelector('header.top-bar .brand[role="img"]')?.getAttribute("aria-label")).toBe("BinDiggity");
+      expect([...host.querySelectorAll("nav img,header img")].map(img => img.getAttribute("src")))
+        .toEqual(["/branding/logos/horizontal.webp", "/branding/logos/retro-horizontal.webp", "/branding/logos/pixel-mark.png", "/branding/mascot/rail-mascot.webp"]);
+    }
   });
 
   it.each([
@@ -162,13 +226,25 @@ describe("PRD-011 / AID-037 workspace accessibility", () => {
     }
     try {
       await mount();
-      const preview = [...host.querySelectorAll("button")].find(el => el.textContent === "Preview")!;
+      const preview = host.querySelector<HTMLButtonElement>("button.file-title[aria-label^='Preview ']")!;
+      // jsdom lets React autofocus a child before showModal opens its dialog.
+      const focus = HTMLElement.prototype.focus;
+      vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement, options) {
+        if (!this.closest("dialog:not([open])")) focus.call(this, options);
+      });
+      act(() => preview.focus());
       await act(async () => preview.click());
       const dialog = host.querySelector('dialog[open][role="dialog"][aria-modal="true"]')!;
       const title = document.getElementById(dialog.getAttribute("aria-labelledby")!);
       expect(title?.textContent).toBe("sample.jpg");
       auditControls(dialog);
       await act(async () => dialog.querySelector("button")!.click());
+      expect(host.querySelector("dialog")).toBeNull();
+      expect(document.activeElement).toBe(preview);
+      await act(async () => preview.click());
+      await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape"})));
+      expect(host.querySelector("dialog")).toBeNull();
+      expect(document.activeElement).toBe(preview);
     } finally {
       if (host?.querySelector("dialog")) act(() => root.render(null));
       if (needsShim) {
@@ -187,7 +263,8 @@ describe("authentication and configuration accessibility", () => {
     root = createRoot(host);
     await act(async () => root.render(<App />));
     const main = host.querySelector("main")!;
-    expect(main.querySelector("h1")?.textContent).toBe("schmoozeNET");
+    expect(main.querySelector("h1")?.textContent).toBe("BinDiggity");
+    expect(main.textContent).not.toContain("schmoozeNET");
     auditControls(main);
     const field = main.querySelector("input")!;
     expect(field.labels?.[0].textContent).toBe(mode === "docker" ? "Admin Password" : "Bootstrap Nonce");
@@ -198,13 +275,12 @@ describe("authentication and configuration accessibility", () => {
 
   it("names the provider and follow forms and their fields", async () => {
     await mount();
-    const settings = [...host.querySelectorAll("nav button")].find(el => el.textContent === "Settings & Activity") as HTMLButtonElement;
-    await act(async () => settings.click());
-    const panel = host.querySelector('[aria-labelledby="provider-heading"]')!;
-    expect(panel.querySelector("h2")?.textContent).toBe("Providers & Newsgroups");
-    expect([...panel.querySelectorAll("form")].map(form =>
-      document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent
-    )).toEqual(["Add Provider", "Follow Newsgroup & Queue Crawl"]);
-    auditControls(panel);
+    const main = await sectionPage("Settings");
+    await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Providers")!.click());
+    const form = main.querySelector("form")!;
+    expect(document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent).toBe("Add Provider");
+    auditControls(form);
+    await sectionPage("Groups");
+    auditControls(main.querySelector('form[aria-label="Add and follow a group"]')!);
   });
 });

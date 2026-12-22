@@ -1,4 +1,4 @@
-# cargo-deny policy for schmoozeNET (ADR-001)
+# cargo-deny policy for BinDiggity (ADR-001)
 [advisories]
 version = 2
 yanked = "warn"

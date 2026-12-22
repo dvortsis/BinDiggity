@@ -5,7 +5,7 @@ use crate::{
     catalog::{ProviderEndpointRow, SqliteCatalog},
     nntp::{Endpoint, Pool, default_root_cert_store},
 };
-use schmooze_contracts::{ContractError, ProviderEndpointId};
+use bindiggity_contracts::{ContractError, ProviderEndpointId};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},

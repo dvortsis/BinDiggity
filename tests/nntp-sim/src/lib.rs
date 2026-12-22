@@ -245,7 +245,8 @@ impl SessionStream {
 
 async fn handle_client(tls: TlsStream<TcpStream>, cfg: Arc<SimConfig>) -> std::io::Result<()> {
     let mut sess = SessionStream::new(tls);
-    sess.write_bytes(b"200 schmooze-nntp-sim ready\r\n").await?;
+    sess.write_bytes(b"200 bindiggity-nntp-sim ready\r\n")
+        .await?;
 
     let mut authenticated = !cfg.require_auth;
     let mut pending_user: Option<String> = None;

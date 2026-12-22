@@ -69,7 +69,7 @@ fn profile() -> io::Result<Sid> {
     let _guard = PROFILE_LOCK
         .lock()
         .map_err(|_| io::Error::other("profile lock poisoned"))?;
-    let name = wide(OsStr::new("schmoozeNET.MediaWorker"));
+    let name = wide(OsStr::new("BinDiggity.MediaWorker"));
     for attempt in 0..8 {
         let mut sid = null_mut();
         unsafe {

@@ -1,5 +1,5 @@
 [package]
-name = "schmooze-server"
+name = "bindiggity-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,8 @@ blake3.workspace = true
 bytes.workspace = true
 futures-core.workspace = true
 rustls-pki-types.workspace = true
-schmooze-contracts = { path = "../contracts" }
-schmooze-engine = { path = "../engine" }
+bindiggity-contracts = { path = "../contracts" }
+bindiggity-engine = { path = "../engine" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -20,13 +20,15 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+tokio-rustls.workspace = true
 crc32fast.workspace = true
 image.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
-schmooze-desktop = { path = "../desktop" }
-schmooze-nntp-sim = { path = "../../tests/nntp-sim" }
-schmooze-oracle = { path = "../../tests/oracle" }
+bindiggity-desktop = { path = "../desktop" }
+bindiggity-nntp-sim = { path = "../../tests/nntp-sim" }
+bindiggity-oracle = { path = "../../tests/oracle" }
 
 [lints]
 workspace = true

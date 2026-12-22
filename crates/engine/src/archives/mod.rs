@@ -6,8 +6,8 @@
 
 use crate::catalog::SqliteCatalog;
 use crate::policies::{bump_catalog_revision, persistence};
+use bindiggity_contracts::{ContractError, FileId};
 use rusqlite::{Connection, TransactionBehavior, params};
-use schmooze_contracts::{ContractError, FileId};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;

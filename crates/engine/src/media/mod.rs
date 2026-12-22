@@ -3,7 +3,7 @@ use crate::catalog::SqliteCatalog;
 use crate::nntp::Pool;
 use crate::retrieval::retrieve_verified_file;
 use crate::storage::PrivateRootManager;
-use schmooze_contracts::{ContractError, FileId};
+use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -220,6 +220,25 @@ impl MediaCoordinator {
 
     pub fn storage_root(&self) -> Option<Arc<PrivateRootManager>> {
         self.sources.lock().unwrap().root.clone()
+    }
+
+    pub fn pool_for_endpoint(&self, endpoint_id: ProviderEndpointId) -> Option<Arc<Pool>> {
+        self.sources
+            .lock()
+            .unwrap()
+            .pools
+            .iter()
+            .find(|p| p.endpoint_id() == endpoint_id)
+            .cloned()
+    }
+
+    pub fn purge_files(&self, file_ids: &[FileId]) {
+        let ids: std::collections::HashSet<_> = file_ids.iter().copied().collect();
+        self.payloads.lock().unwrap().purge(|id| ids.contains(&id));
+        self.thumbnails
+            .lock()
+            .unwrap()
+            .purge(|(id, _)| ids.contains(&id));
     }
 
     pub fn pools(&self) -> Vec<Arc<Pool>> {
@@ -474,7 +493,7 @@ mod tests {
     use crate::catalog::test_support::{seed_epoch, unique_temp_dir};
     use crate::retrieval::retrieve_verified_range;
     use crate::storage::{DestinationRoot, FilesystemIntentManager};
-    use schmooze_contracts::{ContentType, EpochId, ProviderEndpointId};
+    use bindiggity_contracts::{ContentType, EpochId, ProviderEndpointId};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Decoder(AtomicUsize);
@@ -626,7 +645,7 @@ mod tests {
     #[tokio::test]
     async fn verified_range_skips_absent_nonoverlapping_article_and_handles_fallbacks() {
         use crate::nntp::Endpoint;
-        use schmooze_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+        use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
         let dir = unique_temp_dir("range");
         let catalog = SqliteCatalog::open(&dir).unwrap();
         seed_epoch(&catalog);

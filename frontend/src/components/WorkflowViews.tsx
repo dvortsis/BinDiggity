@@ -1,26 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import { type ApiClient, arrayField, errorText } from "../api";
 import type {
   ArchiveEntryDto,
-  BookmarkDto,
   DecimalId,
   NzbPreviewDto,
-  Presentation,
-  QueryAst,
-  SavedSearchDto,
-  VirtualScopeDto,
 } from "../contracts";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./StorageBackupPanel";
 
-const PRESENTATION_IDS: readonly Presentation[] = ["grid", "details", "threaded", "gallery"];
-
-function parseStoredQuery(json: string): QueryAst | null {
-  try {
-    const parsed = JSON.parse(json) as QueryAst;
-    return parsed && typeof parsed === "object" && typeof parsed.content_type === "string" ? parsed : null;
-  } catch {
-    return null;
-  }
+export function validTargetId(value: string) {
+  const digits = value.trim().replace(/^0+/, "");
+  return /^[1-9]\d{0,18}$/.test(digits) && BigInt(digits) <= 9223372036854775807n;
 }
 
 function readFileText(file: File): Promise<string> {
@@ -33,160 +22,6 @@ function readFileText(file: File): Promise<string> {
   });
 }
 
-function asPresentation(value: string): Presentation {
-  return (PRESENTATION_IDS as readonly string[]).includes(value) ? (value as Presentation) : "grid";
-}
-
-export interface SavedScopesViewProps {
-  client: ApiClient;
-  currentAst: QueryAst;
-  presentation: Presentation;
-  onOpenQuery: (ast: QueryAst, presentation: Presentation) => void;
-  onJumpBookmark: (bookmark: BookmarkDto) => void;
-}
-
-/** Saved searches, bookmarks ("saved for later"), and virtual scopes with review tracking. */
-export function SavedScopesView({ client, currentAst, presentation, onOpenQuery, onJumpBookmark }: SavedScopesViewProps) {
-  const [searches, setSearches] = useState<SavedSearchDto[]>([]);
-  const [bookmarks, setBookmarks] = useState<BookmarkDto[]>([]);
-  const [scopes, setScopes] = useState<VirtualScopeDto[]>([]);
-  const [searchName, setSearchName] = useState("");
-  const [scopeName, setScopeName] = useState("");
-  const [message, setMessage] = useState("");
-
-  const reload = useCallback(async () => {
-    const [s, b, v] = await Promise.allSettled([
-      client.listSavedSearches(),
-      client.listBookmarks(),
-      client.listVirtualScopes(),
-    ]);
-    if (s.status === "fulfilled") setSearches(arrayField<SavedSearchDto>(s.value, "searches"));
-    if (b.status === "fulfilled") setBookmarks(arrayField<BookmarkDto>(b.value, "bookmarks"));
-    if (v.status === "fulfilled") setScopes(arrayField<VirtualScopeDto>(v.value, "scopes"));
-  }, [client]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
-
-  const run = async (action: () => Promise<unknown>, success: string, failure: string) => {
-    try {
-      await action();
-      setMessage(success);
-      await reload();
-    } catch (err) {
-      setMessage(`Error: ${errorText(err, failure)}`);
-    }
-  };
-
-  const openStored = (json: string, storedPresentation: string) => {
-    const ast = parseStoredQuery(json);
-    if (!ast) {
-      setMessage("Error: stored query is not a valid QueryAst");
-      return;
-    }
-    onOpenQuery(ast, asPresentation(storedPresentation));
-  };
-
-  return (
-    <div className="section-columns">
-      <p className="status-banner section-message" aria-live="polite">{message}</p>
-
-      <section className="panel" aria-labelledby="saved-searches-heading">
-        <h2 id="saved-searches-heading">Saved Searches</h2>
-        <form className="row-inline" onSubmit={(e) => {
-          e.preventDefault();
-          const name = searchName.trim();
-          if (!name) return;
-          void run(() => client.createSavedSearch(name, currentAst, presentation), `Saved search "${name}"`, "Save search failed")
-            .then(() => setSearchName(""));
-        }}>
-          <input aria-label="Saved search name" type="text" value={searchName}
-            onChange={(e) => setSearchName(e.target.value)} placeholder="Name for current query..." />
-          <button type="submit" className="primary-btn" disabled={!searchName.trim()}>Save Current Search</button>
-        </form>
-        {searches.length === 0 ? <p className="status-banner">No saved searches.</p> : (
-          <ul className="member-list">
-            {searches.map((s) => (
-              <li key={s.search_id} className="row-inline">
-                <span className="grow">{s.name} <small className="status-banner">({s.presentation})</small></span>
-                <button type="button" aria-label={`Load saved search ${s.name}`}
-                  onClick={() => openStored(s.query_ast_json, s.presentation)}>Load</button>
-                <button type="button" className="danger-btn" aria-label={`Delete saved search ${s.name}`}
-                  onClick={() => void run(() => client.deleteSavedSearch(s.search_id), `Deleted "${s.name}"`, "Delete failed")}>
-                  Delete
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section className="panel" aria-labelledby="bookmarks-heading">
-        <h2 id="bookmarks-heading">Bookmarks / Saved for Later</h2>
-        {bookmarks.length === 0 ? (
-          <p className="status-banner">No bookmarks. Use Bookmark on a file or set card.</p>
-        ) : (
-          <ul className="member-list">
-            {bookmarks.map((b) => (
-              <li key={b.bookmark_id} className="row-inline">
-                <span className="grow">
-                  <span className="badge">{b.target_kind}</span> {b.label}
-                  {b.note ? <small className="status-banner"> — {b.note}</small> : null}
-                </span>
-                <button type="button" aria-label={`Jump to bookmark ${b.label}`} onClick={() => onJumpBookmark(b)}>
-                  Jump
-                </button>
-                <button type="button" className="danger-btn" aria-label={`Delete bookmark ${b.label}`}
-                  onClick={() => void run(() => client.deleteBookmark(b.bookmark_id), `Removed bookmark "${b.label}"`, "Delete failed")}>
-                  Delete
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section className="panel" aria-labelledby="virtual-scopes-heading">
-        <h2 id="virtual-scopes-heading">Virtual Scopes</h2>
-        <form className="row-inline" onSubmit={(e) => {
-          e.preventDefault();
-          const name = scopeName.trim();
-          if (!name) return;
-          void run(() => client.createVirtualScope(name, currentAst), `Created scope "${name}"`, "Create scope failed")
-            .then(() => setScopeName(""));
-        }}>
-          <input aria-label="Virtual scope name" type="text" value={scopeName}
-            onChange={(e) => setScopeName(e.target.value)} placeholder="Scope name..." />
-          <button type="submit" className="primary-btn" disabled={!scopeName.trim()}>Create Scope from Current Query</button>
-        </form>
-        {scopes.length === 0 ? <p className="status-banner">No virtual scopes.</p> : (
-          <ul className="member-list">
-            {scopes.map((v) => (
-              <li key={v.scope_id} className="row-inline">
-                <span className="grow">
-                  {v.name}{" "}
-                  {v.new_since_reviewed_count > 0 && (
-                    <span className="badge badge-accent" aria-label={`${v.new_since_reviewed_count} new since reviewed`}>
-                      {v.new_since_reviewed_count} new
-                    </span>
-                  )}
-                </span>
-                <button type="button" aria-label={`Open virtual scope ${v.name}`}
-                  onClick={() => openStored(v.query_ast_json, presentation)}>Open</button>
-                <button type="button" disabled={v.new_since_reviewed_count === 0}
-                  onClick={() => void run(() => client.markVirtualScopeReviewed(v.scope_id), `Marked "${v.name}" reviewed`, "Mark reviewed failed")}>
-                  Mark Reviewed
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-    </div>
-  );
-}
-
 export function ArchiveEntriesTable({ entries }: { entries: ArchiveEntryDto[] }) {
   if (entries.length === 0) return <p className="status-banner">No archive members recorded.</p>;
   return (
@@ -197,7 +32,9 @@ export function ArchiveEntriesTable({ entries }: { entries: ArchiveEntryDto[] })
       <tbody>
         {entries.map((e) => (
           <tr key={e.entry_id}>
-            <td>{e.member_path}</td>
+            <td>{e.member_path}<details><summary>Member details</summary>
+              <small>Entry {e.entry_id} · File {e.file_id} · Observed {formatUtc(e.observed_at_utc)}</small>
+            </details></td>
             <td>{e.format}</td>
             <td>{e.uncompressed_bytes === null ? "Unknown" : formatBytes(e.uncompressed_bytes)}</td>
             <td>{e.compressed_bytes === null ? "Unknown" : formatBytes(e.compressed_bytes)}</td>
@@ -222,10 +59,11 @@ export interface NzbArchivesViewProps {
   client: ApiClient;
   selectedFileIds: DecimalId[];
   onCatalogChanged: () => void;
+  onTransfersChanged?: () => void;
 }
 
 /** NZB intake (preview/import), export, supplemental attach, and archive member inspection. */
-export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged }: NzbArchivesViewProps) {
+export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onTransfersChanged }: NzbArchivesViewProps) {
   const [xml, setXml] = useState("");
   const [groupName, setGroupName] = useState("");
   const [preview, setPreview] = useState<NzbPreviewDto | null>(null);
@@ -235,14 +73,36 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged }: N
   const [entries, setEntries] = useState<ArchiveEntryDto[] | null>(null);
   const [message, setMessage] = useState("");
 
-  const guard = async (action: () => Promise<void>, failure: string) => {
+  const xmlRevision = useRef(0);
+  const archiveRevision = useRef(0);
+  const [writing, setWriting] = useState(false);
+  const writeLock = useRef(false);
+  const [previewPending, setPreviewPending] = useState(false);
+  const [inspectPending, setInspectPending] = useState(false);
+  const [exportPending, setExportPending] = useState(false);
+  const selection = selectedFileIds.join(",");
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const feedbackRevision = useRef(0);
+  type Report = (message: string) => void;
+  const guard = async (action: (report: Report) => Promise<void>, failure: string, current = () => true) => {
+    const revision = ++feedbackRevision.current;
+    const report: Report = text => {
+      if (current() && revision === feedbackRevision.current) setMessage(text);
+    };
     try {
-      await action();
+      await action(report);
     } catch (err) {
-      setMessage(`Error: ${errorText(err, failure)}`);
+      report(`Error: ${errorText(err, failure)}`);
     }
   };
 
+  async function write(action: (report: Report) => Promise<void>, failure: string) {
+    if (writeLock.current) return;
+    writeLock.current = true; setWriting(true);
+    try { await guard(action, failure); }
+    finally { writeLock.current = false; setWriting(false); }
+  }
   const hasXml = xml.trim().length > 0;
 
   return (
@@ -253,33 +113,42 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged }: N
         <h2 id="nzb-intake-heading">NZB Intake</h2>
         <label className="stacked-label">
           NZB file
-          <input aria-label="NZB file" type="file" accept=".nzb" onChange={(e) => {
+          <input aria-label="NZB file" type="file" disabled={writing} accept=".nzb" onChange={(e) => {
             const file = e.target.files?.[0];
             if (!file) return;
-            void guard(async () => {
-              setXml(await readFileText(file));
-              setPreview(null);
-              setMessage(`Loaded ${file.name}`);
-            }, "Could not read NZB file");
+            const revision = ++xmlRevision.current;
+            setXml(""); setPreview(null);
+            void guard(async report => {
+              const text = await readFileText(file);
+              if (revision !== xmlRevision.current) return;
+              setXml(text);
+              report(`Loaded ${file.name}`);
+            }, "Could not read NZB file", () => revision === xmlRevision.current);
           }} />
         </label>
         <label className="stacked-label">
           NZB XML
-          <textarea aria-label="NZB XML" rows={8} value={xml}
-            onChange={(e) => { setXml(e.target.value); setPreview(null); }} placeholder="<nzb>...</nzb>" />
+          <textarea aria-label="NZB XML" rows={8} disabled={writing} value={xml}
+            onChange={(e) => { xmlRevision.current++; setXml(e.target.value); setPreview(null); }} placeholder="<nzb>...</nzb>" />
         </label>
         <div className="row-inline">
-          <input aria-label="Target group (optional)" type="text" value={groupName}
-            onChange={(e) => setGroupName(e.target.value)} placeholder="Target group (optional)" />
-          <button type="button" disabled={!hasXml} onClick={() => void guard(async () => {
+          <label>Target group (optional)<input disabled={writing} aria-label="Target group (optional)" type="text" value={groupName}
+            onChange={(e) => setGroupName(e.target.value)} placeholder="Target group (optional)" /></label>
+          <button type="button" disabled={!hasXml || previewPending || writing} onClick={() => {
+            const revision = ++xmlRevision.current;
+            setPreviewPending(true);
+            void guard(async report => {
             const res = await client.previewNzb(xml);
+            if (revision !== xmlRevision.current) return;
             setPreview(res);
-            setMessage(`Previewed ${res.file_count} file(s)`);
-          }, "NZB preview failed")}>Preview NZB</button>
-          <button type="button" className="primary-btn" disabled={!hasXml} onClick={() => void guard(async () => {
+            report(`Previewed ${res.file_count} file(s)`);
+          }, "NZB preview failed", () => revision === xmlRevision.current).finally(() => setPreviewPending(false));
+          }}>Preview NZB</button>
+          <button type="button" className="primary-btn" disabled={!hasXml || writing} onClick={() => void write(async report => {
             const res = await client.importNzb(xml, groupName.trim() || undefined);
-            setMessage(`Imported ${res.imported_files ?? 0} file(s), ${res.imported_articles ?? 0} article(s)`);
+            report(`Imported ${res.imported_files ?? 0} file(s), ${res.imported_articles ?? 0} article(s)`);
             onCatalogChanged();
+            onTransfersChanged?.();
           }, "NZB import failed")}>Import NZB</button>
         </div>
         {preview && (
@@ -296,7 +165,7 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged }: N
               <tbody>
                 {(preview.files ?? []).map((f, idx) => (
                   <tr key={`${idx}:${f.subject}`}>
-                    <td>{f.filename ?? f.subject}</td>
+                    <td>{f.filename ?? f.subject}{f.filename && f.filename !== f.subject && <small className="stacked-label">{f.subject}</small>}</td>
                     <td>{f.content_type}</td>
                     <td>{f.groups.join(", ")}</td>
                     <td>{f.segment_count}</td>
@@ -312,47 +181,61 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged }: N
       <section className="panel" aria-labelledby="nzb-export-heading">
         <h2 id="nzb-export-heading">Export &amp; Supplemental NZB</h2>
         <p className="status-banner">Selected files in Browse: {selectedFileIds.length}</p>
-        <button type="button" disabled={selectedFileIds.length === 0} onClick={() => void guard(async () => {
+        <button type="button" disabled={selectedFileIds.length === 0 || exportPending} onClick={() => {
+          setExportPending(true);
+          void guard(async report => {
           const res = await client.exportNzb(selectedFileIds);
+          if (selectionRef.current !== selection) return;
           setExportedXml(typeof res.xml === "string" ? res.xml : "");
-          setMessage(`Exported ${res.file_count ?? selectedFileIds.length} file(s) to NZB`);
-        }, "NZB export failed")}>Export Selected NZB</button>
+          report(`Exported ${res.file_count} file(s) to NZB`);
+        }, "NZB export failed", () => selectionRef.current === selection).finally(() => setExportPending(false));
+        }}>Export Selected NZB</button>
         {exportedXml !== null && (
           <>
             <textarea aria-label="Exported NZB" rows={6} readOnly value={exportedXml} />
-            <a className="link-btn" download="schmoozenet-export.nzb"
+            <a className="link-btn" download="bindiggity-export.nzb"
               href={`data:application/x-nzb;charset=utf-8,${encodeURIComponent(exportedXml)}`}>Save .nzb file</a>
           </>
         )}
         <h3>Attach to download job</h3>
         <div className="row-inline">
-          <input aria-label="Supplemental job ID" type="text" inputMode="numeric" value={jobId}
-            onChange={(e) => setJobId(e.target.value)} placeholder="Job ID" />
-          <button type="button" disabled={!hasXml || !/^\d+$/.test(jobId.trim())} onClick={() => void guard(async () => {
+          <label>Supplemental job ID<input disabled={writing} aria-invalid={!!jobId && !validTargetId(jobId)}
+            aria-describedby={jobId && !validTargetId(jobId) ? "job-id-error" : undefined} aria-label="Supplemental job ID" type="text" inputMode="numeric" value={jobId}
+            onChange={(e) => setJobId(e.target.value)} placeholder="Job ID" /></label>
+          {jobId && !validTargetId(jobId) && <small id="job-id-error">Enter a job ID from 1 through 9223372036854775807.</small>}
+          <button type="button" disabled={!hasXml || writing || !validTargetId(jobId)} onClick={() => void write(async report => {
             const res = await client.supplementalNzb(jobId.trim(), xml);
-            setMessage(`Attached supplemental NZB to job ${jobId.trim()} (+${res.added_segments ?? 0} segments)`);
+            onTransfersChanged?.();
+            report(`Attached supplemental NZB to job ${jobId.trim()} (+${res.added_segments} segments)`);
           }, "Supplemental NZB failed")}>Attach Supplemental NZB</button>
         </div>
       </section>
 
-      <section className="panel" aria-labelledby="archive-inspector-heading">
-        <h2 id="archive-inspector-heading">Archive Member Inspector</h2>
+      <details className="panel"><summary>Advanced archive lookup</summary>
+        <h2>Archive Member Inspector</h2>
         <div className="row-inline">
-          <input aria-label="Archive file ID" type="text" inputMode="numeric" value={archiveFileId}
-            onChange={(e) => setArchiveFileId(e.target.value)} placeholder="File ID" />
+          <label>Archive file ID<input aria-invalid={!!archiveFileId && !validTargetId(archiveFileId)}
+            aria-describedby={archiveFileId && !validTargetId(archiveFileId) ? "archive-id-error" : undefined} aria-label="Archive file ID" type="text" inputMode="numeric" value={archiveFileId}
+            onChange={e => { archiveRevision.current++; setArchiveFileId(e.target.value); setEntries(null); }} placeholder="File ID" /></label>
+          {archiveFileId && !validTargetId(archiveFileId) && <small id="archive-id-error">Enter a file ID from 1 through 9223372036854775807.</small>}
           {([false, true] as const).map((force) => (
-            <button key={String(force)} type="button" disabled={!/^\d+$/.test(archiveFileId.trim())}
-              onClick={() => void guard(async () => {
+            <button key={String(force)} type="button" disabled={inspectPending || !validTargetId(archiveFileId)}
+              onClick={() => {
+                const revision = ++archiveRevision.current;
+                setInspectPending(true);
+                void guard(async report => {
                 const list = await loadArchiveEntries(client, archiveFileId.trim(), force);
+                if (revision !== archiveRevision.current) return;
                 setEntries(list);
-                setMessage(`Archive ${archiveFileId.trim()}: ${list.length} member(s)`);
-              }, "Archive inspection failed")}>
+                report(`Archive ${archiveFileId.trim()}: ${list.length} member(s)`);
+              }, "Archive inspection failed", () => revision === archiveRevision.current).finally(() => setInspectPending(false));
+              }}>
               {force ? "Re-inspect Archive" : "List Members"}
             </button>
           ))}
         </div>
         {entries && <ArchiveEntriesTable entries={entries} />}
-      </section>
+      </details>
     </div>
   );
 }

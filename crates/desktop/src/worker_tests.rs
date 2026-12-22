@@ -11,7 +11,7 @@ use uuid::Uuid;
 fn executable() -> PathBuf {
     let test = std::env::current_exe().unwrap();
     test.parent().unwrap().parent().unwrap().join(format!(
-        "schmooze-media-worker{}",
+        "bindiggity-media-worker{}",
         std::env::consts::EXE_SUFFIX
     ))
 }
@@ -19,7 +19,7 @@ fn executable() -> PathBuf {
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("schmooze-worker-test-{}", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("bindiggity-worker-test-{}", Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -154,10 +154,10 @@ impl Drop for BrokerChild {
 
 #[test]
 fn killing_broker_reaps_workers() {
-    const MARKER: &str = "SCHMOOZE_TEST_BROKER_MARKER";
+    const MARKER: &str = "BINDIGGITY_TEST_BROKER_MARKER";
     if let Some(path) = std::env::var_os(MARKER) {
         broker_fixture(
-            &std::env::var("SCHMOOZE_TEST_STALL").unwrap(),
+            &std::env::var("BINDIGGITY_TEST_STALL").unwrap(),
             Path::new(&path),
         )
         .unwrap();
@@ -178,7 +178,7 @@ fn killing_broker_reaps_workers() {
                     "--nocapture",
                 ])
                 .env(MARKER, &marker)
-                .env("SCHMOOZE_TEST_STALL", mode)
+                .env("BINDIGGITY_TEST_STALL", mode)
                 .spawn()
                 .unwrap(),
         );

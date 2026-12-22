@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "schmoozeNET Worker Task Report",
+  "title": "BinDiggity Worker Task Report",
   "type": "object",
   "required": [
     "task_id",

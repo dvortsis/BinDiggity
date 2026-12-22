@@ -1,13 +1,13 @@
 use super::*;
 use crate::catalog::SqliteCatalog;
-use schmooze_contracts::FileId;
+use bindiggity_contracts::FileId;
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!(
-        "schmoozenet_storage_{label}_{}_{}",
+        "bindiggity_storage_{label}_{}_{}",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
@@ -36,7 +36,7 @@ fn private_root_creates_uuid_sentinel_and_rejects_second_instance_lock() {
     let mgr1 = PrivateRootManager::open(&root_path).unwrap();
     let uuid1 = mgr1.root_uuid().to_string();
     assert_eq!(uuid1.len(), 36);
-    assert!(root_path.join(".schmoozenet-root.json").exists());
+    assert!(root_path.join(".bindiggity-root.json").exists());
     for sub in [
         "config",
         "credentials",
@@ -65,7 +65,7 @@ fn private_root_creates_uuid_sentinel_and_rejects_second_instance_lock() {
 
     // Reopen after drop preserves exact root UUID even if a crash left a hard-linked `.root-*.tmp`
     std::fs::hard_link(
-        root_path.join(".schmoozenet-root.json"),
+        root_path.join(".bindiggity-root.json"),
         root_path.join(".root-stale-crash.tmp"),
     )
     .unwrap();
@@ -74,6 +74,26 @@ fn private_root_creates_uuid_sentinel_and_rejects_second_instance_lock() {
     assert!(!root_path.join(".root-stale-crash.tmp").exists());
     drop(mgr2);
     let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn private_root_reopens_legacy_marker_with_original_uuid() {
+    let parent = unique_temp_dir("legacy_marker");
+    let root_path = parent.join("UsenetData");
+    let original_uuid = PrivateRootManager::open(&root_path)
+        .unwrap()
+        .root_uuid()
+        .to_owned();
+    fs::rename(
+        root_path.join(PrivateRootManager::MARKER),
+        root_path.join(".schmoozenet-root.json"),
+    )
+    .unwrap();
+
+    let reopened = PrivateRootManager::open(&root_path).unwrap();
+    assert_eq!(reopened.root_uuid(), original_uuid);
+    drop(reopened);
+    fs::remove_dir_all(parent).unwrap();
 }
 
 #[test]

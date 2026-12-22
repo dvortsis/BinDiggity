@@ -4,13 +4,13 @@ mod binary_fill;
 #[path = "support/phase6_http.rs"]
 mod http;
 
-use http::{Client, HttpResponse, TempDir, send_http};
-use image::{ImageBuffer, ImageFormat, Rgb};
-use schmooze_engine::{catalog::SqliteCatalog, storage::PrivateRootManager};
-use schmooze_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimHandle, SimServer};
-use schmooze_server::{
+use bindiggity_engine::{catalog::SqliteCatalog, storage::PrivateRootManager};
+use bindiggity_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimHandle, SimServer};
+use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router,
 };
+use http::{Client, HttpResponse, TempDir, send_http};
+use image::{ImageBuffer, ImageFormat, Rgb};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -64,25 +64,25 @@ impl RunningApp {
         let dist = dir.join("dist");
         fs::create_dir_all(&dist).unwrap();
         fs::write(dist.join("index.html"), "qualification UI").unwrap();
-        let mut cmd = Command::new(binary("schmooze-app"));
-        cmd.env("SCHMOOZE_MODE", "loopback")
-            .env("SCHMOOZE_BIND", bind)
-            .env("SCHMOOZE_DATA_ROOT", &root)
-            .env("SCHMOOZE_STATIC_DIR", &dist)
-            .env("SCHMOOZE_MEDIA_WORKER", binary("schmooze-media-worker"))
-            .env_remove("SCHMOOZE_PROVIDER_CREDENTIALS_FILE")
-            .env_remove("SCHMOOZE_CA_CERT_FILE");
+        let mut cmd = Command::new(binary("bindiggity-app"));
+        cmd.env("BINDIGGITY_MODE", "loopback")
+            .env("BINDIGGITY_BIND", bind)
+            .env("BINDIGGITY_DATA_ROOT", &root)
+            .env("BINDIGGITY_STATIC_DIR", &dist)
+            .env("BINDIGGITY_MEDIA_WORKER", binary("bindiggity-media-worker"))
+            .env_remove("BINDIGGITY_PROVIDER_CREDENTIALS_FILE")
+            .env_remove("BINDIGGITY_CA_CERT_FILE");
         if let Some(ca) = ca {
-            cmd.env("SCHMOOZE_CA_CERT_FILE", ca);
+            cmd.env("BINDIGGITY_CA_CERT_FILE", ca);
         }
         if let Some(secret) = secret {
-            cmd.env("SCHMOOZE_PROVIDER_CREDENTIALS_FILE", secret);
+            cmd.env("BINDIGGITY_PROVIDER_CREDENTIALS_FILE", secret);
         }
         let mut app = Self(cmd.spawn().unwrap());
         let addr: SocketAddr = timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(status) = app.0.try_wait().unwrap() {
-                    panic!("schmooze-app exited during startup: {status}");
+                    panic!("bindiggity-app exited during startup: {status}");
                 }
                 if let Ok(url) = fs::read_to_string(root.join("runtime/bootstrap.url")) {
                     break url.trim().strip_prefix("http://").unwrap().parse().unwrap();
@@ -91,7 +91,7 @@ impl RunningApp {
             }
         })
         .await
-        .expect("schmooze-app did not publish the bound address");
+        .expect("bindiggity-app did not publish the bound address");
         assert!(addr.ip().is_loopback() && addr.port() != 0);
         let client = Client {
             addr,
@@ -128,7 +128,7 @@ impl RunningApp {
             }
         })
         .await
-        .expect("schmooze-app failed to exit");
+        .expect("bindiggity-app failed to exit");
     }
 }
 
@@ -181,10 +181,10 @@ async fn loopback_binary_bootstrap_and_healthcheck() {
     let (app, mut client) = RunningApp::start(&tmp.0, "127.0.0.1:0", None, None).await;
     assert_eq!(client.get("/").await.body, b"qualification UI");
     unlock(&mut client, &tmp.0.join("root")).await;
-    let status = Command::new(binary("schmooze-app"))
+    let status = Command::new(binary("bindiggity-app"))
         .arg("--healthcheck")
-        .env("SCHMOOZE_MODE", "loopback")
-        .env("SCHMOOZE_BIND", client.addr.to_string())
+        .env("BINDIGGITY_MODE", "loopback")
+        .env("BINDIGGITY_BIND", client.addr.to_string())
         .status()
         .unwrap();
     assert!(status.success(), "healthcheck failed: {status}");
@@ -199,10 +199,10 @@ async fn ipv6_healthcheck_uses_bracketed_loopback_authority() {
         client.addr.to_string(),
         format!("[::]:{}", client.addr.port()),
     ] {
-        let status = Command::new(binary("schmooze-app"))
+        let status = Command::new(binary("bindiggity-app"))
             .arg("--healthcheck")
-            .env("SCHMOOZE_MODE", "loopback")
-            .env("SCHMOOZE_BIND", bind)
+            .env("BINDIGGITY_MODE", "loopback")
+            .env("BINDIGGITY_BIND", bind)
             .status()
             .unwrap();
         assert!(status.success());
@@ -577,14 +577,14 @@ async fn provider_api(
     let catalog = Arc::new(SqliteCatalog::open(&root.path().join("catalog")).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let nonce = schmooze_server::random_256bit_hex();
+    let nonce = bindiggity_server::random_256bit_hex();
     let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
         expected_host: addr.to_string(),
         expected_origin: format!("http://{addr}"),
         bootstrap_nonce: nonce.clone(),
     });
     let state = AppState::new(catalog, auth, EventBus::new(32), MediaRegistry::new()).unwrap();
-    state.attach_storage_and_pools(root, vec![]);
+    state.attach_storage_and_pools(root, vec![]).unwrap();
     state.configure_provider_runtime(ca, secret);
     state.reload_provider_pools().unwrap();
     let app = build_router(state.clone());

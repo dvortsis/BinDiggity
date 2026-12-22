@@ -1,5 +1,5 @@
 services:
-  schmooze:
+  bindiggity:
     build: .
     user: "10001:10001"
     read_only: true
@@ -9,20 +9,29 @@ services:
     # The TLS reverse proxy on this machine forwards the original public Host.
     ports: ["127.0.0.1:8080:8080"]
     environment:
-      SCHMOOZE_DEDICATED_HOSTNAME: ${SCHMOOZE_DEDICATED_HOSTNAME:?Set the dedicated HTTPS hostname}
-      SCHMOOZE_HOSTNAME_IS_DEDICATED: ${SCHMOOZE_HOSTNAME_IS_DEDICATED:-false}
+      BINDIGGITY_DEDICATED_HOSTNAME: ${BINDIGGITY_DEDICATED_HOSTNAME:-${SCHMOOZE_DEDICATED_HOSTNAME:?Set the dedicated HTTPS hostname}}
+      BINDIGGITY_HOSTNAME_IS_DEDICATED: ${BINDIGGITY_HOSTNAME_IS_DEDICATED:-${SCHMOOZE_HOSTNAME_IS_DEDICATED:-false}}
       # Leave unset for HTTPS on port 443. Export the public port for other listeners.
+      BINDIGGITY_PUBLIC_PORT:
       SCHMOOZE_PUBLIC_PORT:
-      SCHMOOZE_ADMIN_PASSWORD_HASH_FILE: /run/secrets/schmooze_admin_hash
+      BINDIGGITY_ADMIN_PASSWORD_HASH_FILE: /run/secrets/bindiggity_admin_hash
+      # Optional separate RocksDB cold root. Leave unset or empty to use UsenetData/cold.
+      # To use it, set this to /var/lib/bindiggity/UsenetCold and enable the cold mount below.
+      BINDIGGITY_COLD_ROOT:
     secrets:
-      - schmooze_admin_hash
+      - bindiggity_admin_hash
     volumes:
       # Use local storage supporting SQLite WAL and owner-only permissions.
-      - data:/var/lib/schmoozenet/UsenetData
+      - data:/var/lib/bindiggity/UsenetData
+      # Optional cold root on a separate (spanned) volume. Startup rejects it unless it is owned by
+      # UID 10001 with mode 0700. An empty named volume inherits the image's 10001:10001 0700 mount
+      # point; a bind mount must be precreated with that owner and mode (see packaging/docker/compose.yml).
+      # - cold:/var/lib/bindiggity/UsenetCold
 
 volumes:
   data:
+  # cold:
 
 secrets:
-  schmooze_admin_hash:
-    file: ${SCHMOOZE_ADMIN_HASH_PATH:-/etc/schmoozenet/admin.hash}
+  bindiggity_admin_hash:
+    file: ${BINDIGGITY_ADMIN_HASH_PATH:-${SCHMOOZE_ADMIN_HASH_PATH:-/etc/bindiggity/admin.hash}}

@@ -1,5 +1,6 @@
 pub mod credentials;
 mod directory;
+pub mod hybrid_backup;
 mod intents;
 pub mod lifecycle;
 pub use intents::{DestinationRoot, FilesystemIntentManager, ReconcileCounts};
@@ -18,10 +19,13 @@ pub use ntfs_hardlink::{
     FileObjectIdentity, publish_anchored_to_dir_handle, publish_no_clobber_hardlink,
     query_file_object_identity, validate_dir_no_reparse,
 };
-pub use private_root::PrivateRootManager;
+pub use private_root::{
+    ColdBackupMode, DEFAULT_COLD_LEAF, DualRootConfig, PathSlot, PrivateRootManager,
+    validate_cold_root,
+};
 
+use bindiggity_contracts::ContractError;
 pub(crate) use directory::{Directory, OpenMode};
-use schmooze_contracts::ContractError;
 
 fn persist(err: impl std::fmt::Display) -> ContractError {
     ContractError::Persistence(err.to_string())

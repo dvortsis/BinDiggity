@@ -2,11 +2,12 @@
 //! can be reused in multiple clauses without depending on traversal order.
 
 use crate::catalog::interface::{CompiledQueryRequest, SqlParam};
+use bindiggity_contracts::*;
 use rusqlite::{Connection, Row, params_from_iter, types::ToSql};
-use schmooze_contracts::*;
 use std::collections::BTreeMap;
 
 mod expr;
+pub(crate) use expr::scalar as group_scalar;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,8 @@ pub struct QueryInputs<'a> {
     /// `None` keeps the fail-closed behavior: any enabled predicate denial hides every file.
     /// `Some` also enables rule-scoped `policy_rule_exceptions` (schema 0004) on every denial.
     pub resolved_predicate_denials: Option<Vec<FileId>>,
+    /// Canonical hide/block predicates from the read snapshot, keyed by rule ID.
+    pub inline_predicate_rules: Option<Vec<(i64, String)>>,
 }
 
 #[derive(Default)]
@@ -84,35 +87,57 @@ fn exempt(honor: bool, kind: &str, target: &str) -> String {
 
 /// Logical files matching a personal predicate rule across the whole catalog, independent of
 /// content type, follow state, or query scope (imported NZB files have no group sources).
-/// Facts that the schema cannot persist (tags, not-applicable, conflicts) stay unknown.
-pub(crate) fn predicate_matching_file_ids(
-    db: &Connection,
-    expr: &MemberExpr,
-    only: Option<FileId>,
-) -> rusqlite::Result<Vec<FileId>> {
-    let mut c = Compiler::default();
-    let selector = c.member(expr);
-    let restrict = only
-        .map(|id| format!("WHERE raw.file_id={}", c.integer(id.get())))
-        .unwrap_or_default();
-    let sql = format!(
-        "WITH candidates AS (
-          SELECT raw.*,NULL AS tags_json,0 AS na,0 AS conflict,
+/// Release-set tags come from visible memberships. Non-persisted conflict and applicability facts remain unknown.
+const PREDICATE_CANDIDATES: &str = "SELECT raw.*,(SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT s.set_tag) END
+                FROM set_members m JOIN sets s USING(set_id) WHERE m.file_id=raw.file_id AND s.set_tag IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM policy_rules d WHERE d.enabled AND d.axis IN ('hide','block')
+                  AND ((d.target_kind='membership' AND d.target_id=m.membership_id) OR (d.target_kind='real_set' AND d.target_id=s.set_id))
+                  AND NOT EXISTS(SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=d.rule_id AND ex.target_kind=d.target_kind AND ex.target_id=d.target_id))) AS tags_json,0 AS na,0 AS conflict,
             (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END
              FROM file_segments seg
              JOIN article_locations loc ON loc.article_id=seg.article_id
              JOIN numbering_epochs ep ON ep.epoch_id=loc.epoch_id
              JOIN newsgroups ng ON ng.group_id=ep.group_id
              WHERE seg.file_id=raw.file_id) AS groups_json
-          FROM files raw {restrict}
-        ) SELECT f.file_id FROM candidates f WHERE ({selector}) IS TRUE ORDER BY f.file_id"
-    );
-    let values = c.params.iter().map(|p| -> &dyn ToSql {
+          FROM files raw";
+
+fn predicate_selection(c: &mut Compiler, expr: &MemberExpr, only: Option<FileId>) -> String {
+    let selector = c.member(expr);
+    let restrict = only
+        .map(|id| format!("WHERE raw.file_id={}", c.integer(id.get())))
+        .unwrap_or_default();
+    format!(
+        "WITH candidates AS ({PREDICATE_CANDIDATES} {restrict}) SELECT f.file_id FROM candidates f WHERE ({selector}) IS TRUE"
+    )
+}
+
+fn sql_values(params: &[SqlParam]) -> impl Iterator<Item = &dyn ToSql> {
+    params.iter().map(|p| -> &dyn ToSql {
         match p {
             SqlParam::I64(v) => v,
             SqlParam::Text(v) => v,
         }
-    });
+    })
+}
+
+pub(crate) fn predicate_match_count(db: &Connection, expr: &MemberExpr) -> rusqlite::Result<u64> {
+    let mut c = Compiler::default();
+    let selection = predicate_selection(&mut c, expr, None);
+    db.query_row(
+        &format!("SELECT count(*) FROM ({selection})"),
+        params_from_iter(sql_values(&c.params)),
+        |r| Ok(r.get::<_, i64>(0)? as u64),
+    )
+}
+
+pub(crate) fn predicate_matching_file_ids(
+    db: &Connection,
+    expr: &MemberExpr,
+    only: Option<FileId>,
+) -> rusqlite::Result<Vec<FileId>> {
+    let mut c = Compiler::default();
+    let sql = predicate_selection(&mut c, expr, only) + " ORDER BY f.file_id";
+    let values = sql_values(&c.params);
     let mut stmt = db.prepare(&sql)?;
     let mut out = Vec::new();
     for row in stmt.query_map(params_from_iter(values), |r| r.get::<_, i64>(0))? {
@@ -121,9 +146,9 @@ pub(crate) fn predicate_matching_file_ids(
     Ok(out)
 }
 
-fn ordering(ast: &QueryAst, sets: bool) -> String {
+fn ordering(sort_keys: &[SortKey], sets: bool, tie_breaker: &str) -> String {
     let mut keys = Vec::new();
-    for key in &ast.sort_keys {
+    for key in sort_keys {
         let col = if sets && key.field == AttributeKey::SetTag {
             "s.set_tag".into()
         } else if sets {
@@ -142,7 +167,7 @@ fn ordering(ast: &QueryAst, sets: bool) -> String {
         };
         keys.push(format!("{col} {dir} NULLS {nulls}"));
     }
-    keys.push(if sets { "s.set_id" } else { "f.file_id" }.into());
+    keys.push(tie_breaker.into());
     keys.join(", ")
 }
 
@@ -154,26 +179,46 @@ pub fn compile_with_inputs(
     ast: &QueryAst,
     inputs: &QueryInputs<'_>,
 ) -> Result<CompiledQueryRequest, ContractError> {
-    if ast.semantic_version != CURRENT_SEMANTIC_VERSION {
-        return Err(ContractError::InvalidQuery(format!(
-            "unsupported semantic version {}",
-            ast.semantic_version
-        )));
-    }
-    let mut c = Compiler::default();
-    let ty = c.text(content_name(ast.content_type));
-    let honor = inputs.resolved_predicate_denials.is_some();
+    compile(ast, inputs, false)
+}
+
+/// Browse results can include a tagged file for a singleton. Repository/oracle set queries
+/// keep their original real-set-only row contract.
+pub fn compile_browse(
+    ast: &QueryAst,
+    inputs: &QueryInputs<'_>,
+) -> Result<CompiledQueryRequest, ContractError> {
+    compile(ast, inputs, true)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PopulationMode {
+    QueryV1,
+    GroupedBrowse,
+    CategoryDelete,
+}
+
+fn scoped_ctes(
+    c: &mut Compiler,
+    scope: &QueryScope,
+    content_type: Option<&str>,
+    hide_known_incomplete: bool,
+    inputs: &QueryInputs<'_>,
+    mode: PopulationMode,
+) -> Result<String, ContractError> {
+    let type_filter = content_type
+        .map(|t| format!("raw.content_type={t}"))
+        .unwrap_or_else(|| "1".into());
+    let honor =
+        inputs.resolved_predicate_denials.is_some() || inputs.inline_predicate_rules.is_some();
     let group_sources = format!(
         "{GROUP_SOURCES}{})",
         exempt(honor, "source_observation", "loc.location_id")
     );
-    let mut set_scope = String::from("1");
-    let scope = match &ast.scope {
+    let scope = match scope {
         QueryScope::Set(id) => {
             let id = c.integer(id.get());
-            set_scope = format!("s.set_id={id}");
             format!(
-                "EXISTS (SELECT 1 FROM set_members m WHERE m.file_id=raw.file_id AND m.set_id={id})"
+                "EXISTS (SELECT 1 FROM visible_members m WHERE m.file_id=raw.file_id AND m.set_id={id} AND m.content_type=raw.content_type)"
             )
         }
         QueryScope::FollowedGroups => {
@@ -192,7 +237,28 @@ pub fn compile_with_inputs(
             format!("EXISTS (SELECT 1 {group_sources} AND ng.group_id IN ({ids}))")
         }
     };
-    let file_denial = match &inputs.resolved_predicate_denials {
+    let file_denial = if mode == PopulationMode::CategoryDelete {
+        // Hide/block controls presentation and retrieval. Explicit category cleanup
+        // also applies to hidden files in the requested scope.
+        String::new()
+    } else if let Some(rules) = &inputs.inline_predicate_rules {
+        let mut tests = Vec::new();
+        for (id, body) in rules {
+            let expr = crate::policies::parse_predicate_rule(body)?;
+            let predicate = c.member(&expr);
+            let rule = c.integer(*id);
+            tests.push(format!("(({predicate}) IS TRUE AND NOT EXISTS(SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id={rule} AND ex.target_kind='logical_file' AND ex.target_id=f.file_id))"));
+        }
+        let direct = exempt(true, "logical_file", "raw.file_id");
+        let mut denial = format!(
+            "AND NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='logical_file' AND d.target_id=raw.file_id{direct})"
+        );
+        if !tests.is_empty() {
+            denial.push_str(&format!(" AND raw.file_id NOT IN(SELECT f.file_id FROM ({PREDICATE_CANDIDATES}) f WHERE {})",tests.join(" OR ")));
+        }
+        denial
+    } else {
+        match &inputs.resolved_predicate_denials {
         None => "AND NOT EXISTS (SELECT 1 FROM denied d WHERE (d.target_kind='logical_file' AND d.target_id=raw.file_id)
           OR d.target_kind='predicate')"
             .to_owned(),
@@ -205,6 +271,7 @@ pub fn compile_with_inputs(
                 exempt(honor, "logical_file", "raw.file_id")
             )
         }
+    }
     };
     let membership_exempt = exempt(honor, "membership", "m.membership_id");
     let set_exempt = exempt(honor, "real_set", "s.set_id");
@@ -223,7 +290,7 @@ pub fn compile_with_inputs(
         })
         .collect();
     let facts = c.text(&serde_json::Value::Array(observations).to_string());
-    let complete = if ast.hide_known_incomplete {
+    let complete = if hide_known_incomplete {
         "raw.completeness <> 'known_incomplete'"
     } else {
         "1"
@@ -237,6 +304,100 @@ pub fn compile_with_inputs(
     } else {
         "1".into()
     };
+    // V1 queries carry independent member tag observations in FileFacts.
+    // Grouped browsing explicitly projects the tags of visible release sets.
+    let tags = if mode != PopulationMode::QueryV1 {
+        "(SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT v.set_tag) END FROM visible_members v
+        WHERE v.file_id=raw.file_id AND v.set_tag IS NOT NULL)"
+    } else {
+        "facts.tags"
+    };
+    Ok(format!("WITH denied AS (
+        SELECT rule_id,axis,target_kind,target_id FROM policy_rules WHERE enabled=1 AND axis IN ('hide','block')
+      ), visible_members AS (
+        SELECT m.file_id,m.set_id,m.ordinal,s.title,s.set_tag,s.content_type FROM set_members m JOIN sets s USING(set_id)
+        WHERE NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='membership' AND d.target_id=m.membership_id{membership_exempt})
+          AND NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='real_set' AND d.target_id=s.set_id{set_exempt})
+      ), facts AS (
+        SELECT value->>0 AS id,value->>1 AS tags,value->>2 AS na,value->>3 AS conflict FROM json_each({facts})
+      ), scoped AS (
+        SELECT raw.*,{tags} AS tags_json,coalesce(facts.na,0) AS na,coalesce(facts.conflict,0) AS conflict,
+          (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources}) AS groups_json
+        FROM files raw LEFT JOIN facts ON facts.id=raw.file_id
+        WHERE {type_filter} AND {scope} AND {complete} AND {search}
+        {file_denial}
+      )"))
+}
+
+/// Base CTEs for grouped readers. Each matching file appears exactly once.
+pub(crate) fn grouped_population(
+    scope: &QueryScope,
+    content_type: Option<ContentType>,
+    selector: Option<&MemberExpr>,
+    hide_known_incomplete: bool,
+    inputs: &QueryInputs<'_>,
+    mode: PopulationMode,
+) -> Result<(String, Vec<rusqlite::types::Value>), ContractError> {
+    let mut c = Compiler::default();
+    let ty = content_type.map(|t| c.text(content_name(t)));
+    let mut sql = scoped_ctes(
+        &mut c,
+        scope,
+        ty.as_deref(),
+        hide_known_incomplete,
+        inputs,
+        mode,
+    )?;
+    let filter = selector
+        .map(|expr| c.member(expr))
+        .unwrap_or_else(|| "1".to_owned());
+    sql.push_str(&format!(
+        ", matching AS (SELECT f.* FROM scoped f WHERE ({filter}) IS TRUE)"
+    ));
+    Ok((
+        sql,
+        c.params
+            .into_iter()
+            .map(|p| match p {
+                SqlParam::I64(v) => v.into(),
+                SqlParam::Text(v) => v.into(),
+            })
+            .collect(),
+    ))
+}
+
+pub(crate) fn file_order(keys: &[SortKey], tie_breaker: &str) -> String {
+    ordering(keys, false, tie_breaker)
+}
+fn compile(
+    ast: &QueryAst,
+    inputs: &QueryInputs<'_>,
+    browse: bool,
+) -> Result<CompiledQueryRequest, ContractError> {
+    if ast.semantic_version != CURRENT_SEMANTIC_VERSION {
+        return Err(ContractError::InvalidQuery(format!(
+            "unsupported semantic version {}",
+            ast.semantic_version
+        )));
+    }
+    let mut c = Compiler::default();
+    let ty = c.text(content_name(ast.content_type));
+    let mut sql = scoped_ctes(
+        &mut c,
+        &ast.scope,
+        Some(&ty),
+        ast.hide_known_incomplete,
+        inputs,
+        PopulationMode::QueryV1,
+    )?;
+    let set_scope = match ast.scope {
+        QueryScope::Set(id) => format!("s.set_id={}", c.integer(id.get())),
+        _ => "1".to_owned(),
+    };
+    let honor =
+        inputs.resolved_predicate_denials.is_some() || inputs.inline_predicate_rules.is_some();
+    let membership_exempt = exempt(honor, "membership", "m.membership_id");
+    let set_exempt = exempt(honor, "real_set", "s.set_id");
     let selector = ast
         .member_selector
         .as_ref()
@@ -261,36 +422,70 @@ pub fn compile_with_inputs(
     } else {
         format!(" LIMIT {}", c.integer(i64::from(ast.page_size)))
     };
-    let mut sql = format!("WITH denied AS (
-        SELECT rule_id,axis,target_kind,target_id FROM policy_rules WHERE enabled=1 AND axis IN ('hide','block')
-      ), facts AS (
-        SELECT value->>0 AS id,value->>1 AS tags,value->>2 AS na,value->>3 AS conflict FROM json_each({facts})
-      ), scoped AS (
-        SELECT raw.*,facts.tags AS tags_json,coalesce(facts.na,0) AS na,coalesce(facts.conflict,0) AS conflict,
-          (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources}) AS groups_json
-        FROM files raw LEFT JOIN facts ON facts.id=raw.file_id
-        WHERE raw.content_type={ty} AND {scope} AND {complete} AND {search}
-        {file_denial}
-      ), population AS (
+    sql.push_str(&format!(", population AS (
         SELECT f.*,(({selector}) AND ({witness})) IS TRUE AS selected FROM scoped f
       ), eligible AS (
         SELECT f.*,m.set_id,m.ordinal FROM population f JOIN set_members m ON m.file_id=f.file_id
         WHERE NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='membership' AND d.target_id=m.membership_id{membership_exempt})
-      )");
+      )"));
+    let mixed = browse
+        && ast.projection == Projection::Sets
+        && ast.include_singletons_in_sets
+        && !matches!(ast.scope, QueryScope::Set(_));
+    let (set_join, group_by) = if mixed {
+        sql.push_str(&format!(", singletons AS (
+            SELECT f.* FROM population f WHERE f.selected AND NOT EXISTS (
+                SELECT 1 FROM eligible e JOIN sets s ON s.set_id=e.set_id WHERE e.file_id=f.file_id
+                AND NOT EXISTS(SELECT 1 FROM denied d WHERE d.target_kind='real_set' AND d.target_id=s.set_id{set_exempt}))),
+            browse_sets AS (SELECT set_id AS result_id,0 AS is_singleton,set_id,title,content_type,set_tag,user_confirmed,membership_locked,sequence_locked FROM sets
+                UNION ALL SELECT file_id,1,NULL,NULL,content_type,NULL,0,0,0 FROM singletons),
+            browse_members AS (SELECT e.*,e.set_id AS result_id,0 AS is_singleton FROM eligible e
+                UNION ALL SELECT f.*,NULL,0,f.file_id,1 FROM singletons f)"));
+        (
+            "browse_sets s JOIN browse_members f USING(is_singleton,result_id)",
+            "s.is_singleton,s.result_id",
+        )
+    } else {
+        ("sets s JOIN eligible f ON f.set_id=s.set_id", "s.set_id")
+    };
     let from_sets = format!(
-        "FROM sets s JOIN eligible f ON f.set_id=s.set_id
+        "FROM {set_join}
         WHERE s.content_type={ty} AND {set_scope} AND NOT EXISTS
           (SELECT 1 FROM denied d WHERE d.target_kind='real_set' AND d.target_id=s.set_id{set_exempt})
-        GROUP BY s.set_id HAVING ({gate}) IS TRUE {branch_having}"
+        GROUP BY {group_by} HAVING ({gate}) IS TRUE {branch_having}"
     );
     match ast.projection {
         Projection::Sets => {
-            let order = ordering(ast, true);
+            let order = ordering(
+                &ast.sort_keys,
+                true,
+                if mixed { "s.result_id" } else { "s.set_id" },
+            );
+            let flags = if browse {
+                ",s.user_confirmed,s.membership_locked,s.sequence_locked"
+            } else {
+                ""
+            };
+            let file_columns = if mixed {
+                ",f.display_filename,f.extension,f.normalized_sender,f.normalized_subject,f.post_date_utc,f.known_bytes,f.completeness,f.availability,0 AS is_personally_hidden,0 AS is_personally_blocked,f.file_id AS file_id,s.is_singleton,s.result_id"
+            } else {
+                ""
+            };
+            let real_key = if browse && !mixed {
+                ",0 AS is_singleton,s.set_id AS result_id"
+            } else {
+                ""
+            };
+            let order = if mixed {
+                format!("s.is_singleton,{order}")
+            } else {
+                order
+            };
             sql.push_str(&format!(" SELECT s.set_id,s.title,s.content_type,s.set_tag,
                 (SELECT count(*) FROM set_members m WHERE m.set_id=s.set_id) AS total_authorized_count,
                 count(*) AS eligible_count,sum(f.selected) AS matching_count,
                 group_concat(f.file_id,',' ORDER BY f.ordinal,f.file_id) AS eligible_ids,
-                group_concat(f.file_id,',' ORDER BY f.ordinal,f.file_id) FILTER (WHERE f.selected) AS matching_ids
+                group_concat(f.file_id,',' ORDER BY f.ordinal,f.file_id) FILTER (WHERE f.selected) AS matching_ids{flags}{file_columns}{real_key}
                 {from_sets} ORDER BY {order}{limit_clause}"));
         }
         Projection::Files => {
@@ -300,7 +495,7 @@ pub fn compile_with_inputs(
             } else {
                 ""
             };
-            let order = ordering(ast, false);
+            let order = ordering(&ast.sort_keys, false, "f.file_id");
             sql.push_str(&format!(" SELECT f.file_id,f.content_type,f.display_filename,f.extension,
                 f.normalized_sender,f.normalized_subject,f.post_date_utc,f.known_bytes,f.completeness,f.availability,
                 0 AS is_personally_hidden,0 AS is_personally_blocked FROM population f WHERE f.selected {in_set}
@@ -326,12 +521,7 @@ pub fn execute<T>(
     request: &CompiledQueryRequest,
     map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<Vec<T>> {
-    let values = request.params.iter().map(|p| -> &dyn ToSql {
-        match p {
-            SqlParam::I64(v) => v,
-            SqlParam::Text(v) => v,
-        }
-    });
+    let values = sql_values(&request.params);
     db.prepare(&request.sql)?
         .query_map(params_from_iter(values), map)?
         .collect()

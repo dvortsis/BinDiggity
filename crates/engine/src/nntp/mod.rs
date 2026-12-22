@@ -3,9 +3,12 @@
 #[cfg(test)]
 mod tests;
 mod wire;
+use bindiggity_contracts::{
+    EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
+};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
-use schmooze_contracts::{EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
@@ -20,6 +23,8 @@ use wire::{IO_TIMEOUT, Wire};
 
 const MAX_OVERVIEW_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OVERVIEW_UNRESOLVED: usize = 1024;
+const MAX_OVERVIEW_SAMPLES: usize = 16;
+const MAX_PREVIEW_BYTES: usize = 160;
 const OVERVIEW_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -113,6 +118,10 @@ struct PoolInner {
 pub struct Pool(Arc<PoolInner>);
 
 impl Pool {
+    pub fn endpoint_id(&self) -> ProviderEndpointId {
+        self.0.endpoint.id
+    }
+
     pub fn new(endpoint: Endpoint, max_connections: NonZeroUsize) -> Result<Self> {
         Self::new_with_tls_mode(endpoint, max_connections, false)
     }
@@ -244,6 +253,15 @@ fn status_code(line: &[u8]) -> Result<u16> {
         return Err(Error::Protocol);
     }
     Ok(code as u16)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveGroupEntry {
+    pub group_name: String,
+    pub high: u64,
+    pub low: u64,
+    pub estimated_articles: u64,
+    pub status: String,
 }
 
 pub struct Client {
@@ -398,6 +416,89 @@ impl Client {
         }
     }
 
+    async fn list<T>(
+        &mut self,
+        verb: &str,
+        wildmat: Option<&str>,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<Vec<T>> {
+        const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_LIST_ENTRIES: usize = 500_000;
+        const LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+        let command = match wildmat {
+            Some(w)
+                if w.is_empty()
+                    || w.len() > 256
+                    || w.chars().any(|c| c.is_ascii_control() || c.is_whitespace()) =>
+            {
+                return Err(Error::Configuration);
+            }
+            Some(w) => format!("LIST {verb} {w}"),
+            None => format!("LIST {verb}"),
+        };
+        self.command(&command, &[215]).await?;
+        timeout(LIST_DEADLINE, async {
+            let mut block = Block::new(self);
+            let mut entries = Vec::new();
+            let (mut bytes, mut lines) = (0, 0);
+            while let Some(line) = block.next_line().await? {
+                bytes += line.len() + 2;
+                lines += 1;
+                if bytes > MAX_LIST_BYTES || lines > MAX_LIST_ENTRIES {
+                    return Err(Error::Limit);
+                }
+                if let Some(entry) = std::str::from_utf8(&line).ok().and_then(&parse) {
+                    entries.push(entry);
+                }
+            }
+            Ok(entries)
+        })
+        .await
+        .map_err(|_| Error::Interrupted)?
+    }
+
+    pub async fn list_active(&mut self, wildmat: Option<&str>) -> Result<Vec<ActiveGroupEntry>> {
+        self.list("ACTIVE", wildmat, |line| {
+            let mut fields = line.split_ascii_whitespace();
+            let group_name = fields.next()?.to_owned();
+            let high = decimal(fields.next()?.as_bytes())?;
+            let low = decimal(fields.next()?.as_bytes())?;
+            let status = fields.next()?.to_owned();
+            if fields.next().is_some() || !atom(&group_name) || !atom(&status) {
+                return None;
+            }
+            let estimated_articles = if high >= low && high > 0 {
+                (high - low).saturating_add(1)
+            } else {
+                0
+            };
+            Some(ActiveGroupEntry {
+                group_name,
+                high,
+                low,
+                estimated_articles,
+                status,
+            })
+        })
+        .await
+    }
+
+    pub async fn list_newsgroups(
+        &mut self,
+        wildmat: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        match self
+            .list("NEWSGROUPS", wildmat, |line| {
+                let (group, description) = line.split_once(char::is_whitespace)?;
+                atom(group).then(|| (group.to_owned(), description.trim().to_owned()))
+            })
+            .await
+        {
+            Err(Error::Status(500 | 501 | 503)) => Ok(Vec::new()),
+            result => result,
+        }
+    }
+
     pub async fn group(&mut self, name: &str, group: GroupId, epoch: EpochId) -> Result<GroupInfo> {
         if !atom(name) || group.get() <= 0 || epoch.get() <= 0 {
             return Err(Error::Configuration);
@@ -441,6 +542,93 @@ impl Client {
         first: ScopedArticleNumber,
         last: ScopedArticleNumber,
     ) -> Result<Overview> {
+        let mut overview = Overview::default();
+        self.overview_stream(first, last, usize::MAX, |chunk| {
+            overview = chunk;
+            Ok(())
+        })
+        .await?;
+        Ok(overview)
+    }
+
+    /// Delivers nonempty chunks in wire order. Only a successful summary confirms
+    /// that the entire response was received and all callbacks succeeded.
+    pub async fn overview_stream<F>(
+        &mut self,
+        first: ScopedArticleNumber,
+        last: ScopedArticleNumber,
+        chunk_size: usize,
+        mut on_chunk: F,
+    ) -> Result<OverviewStreamSummary>
+    where
+        F: FnMut(Overview) -> Result<()>,
+    {
+        use tokio::time::{Instant, timeout_at};
+
+        let deadline = Instant::now() + OVERVIEW_DEADLINE;
+        let mut summary = OverviewStreamSummary::default();
+        let Some(mut block) = timeout_at(deadline, self.overview_block(first, last))
+            .await
+            .map_err(|_| Error::Interrupted)??
+        else {
+            return Ok(summary);
+        };
+        let range = first.article_number..=last.article_number;
+        let max_rows = (last.article_number - first.article_number + 1)
+            .saturating_add(MAX_OVERVIEW_UNRESOLVED as u64);
+        let mut chunk = Overview::default();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(Error::Interrupted);
+            }
+            let Some(line) = timeout_at(deadline, block.next_line())
+                .await
+                .map_err(|_| Error::Interrupted)??
+            else {
+                break;
+            };
+            summary.total_bytes += line.len() as u64;
+            if summary.total_bytes > MAX_OVERVIEW_BYTES as u64
+                || summary.total_records + summary.total_unresolved >= max_rows
+            {
+                return Err(Error::Limit);
+            }
+            match parse_overview(&line, first, &range) {
+                Ok(row) => {
+                    chunk.records.push(row);
+                    summary.total_records += 1;
+                }
+                Err(reason) => {
+                    summary.total_unresolved += 1;
+                    if summary.total_unresolved > MAX_OVERVIEW_UNRESOLVED as u64 {
+                        return Err(Error::Limit);
+                    }
+                    chunk.record_unresolved(line, reason, &range);
+                }
+            }
+            if chunk.records.len() + chunk.unresolved.len() >= chunk_size.max(1) {
+                summary.deliver(std::mem::take(&mut chunk), &mut on_chunk)?;
+            }
+        }
+        // next_line consumed the dot. Guard the lease during the final callback too.
+        block.client.ready = false;
+        if !chunk.records.is_empty() || !chunk.unresolved.is_empty() {
+            summary.deliver(chunk, &mut on_chunk)?;
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Interrupted);
+        }
+        summary.unresolved_numbers.sort_unstable();
+        summary.unresolved_numbers.dedup();
+        block.client.ready = true;
+        Ok(summary)
+    }
+
+    async fn overview_block(
+        &mut self,
+        first: ScopedArticleNumber,
+        last: ScopedArticleNumber,
+    ) -> Result<Option<Block<'_>>> {
         if self.number(first.article_number)? != first || self.number(last.article_number)? != last
         {
             return Err(Error::EpochConflict);
@@ -449,7 +637,7 @@ impl Client {
         if (first.article_number == 0 && last.article_number == 0)
             || first.article_number.checked_sub(1) == Some(last.article_number)
         {
-            return Ok(Overview::default());
+            return Ok(None);
         }
         let (lo, hi) = (self.check(first)?, self.check(last)?);
         if lo > hi {
@@ -461,49 +649,22 @@ impl Client {
         } else {
             Err(Error::Status(500))
         };
+        // RFC 2980 §2.8 specifies 420 for an empty XOVER range. Some servers use it for OVER too.
         match result {
             Err(Error::Status(500 | 501)) => {
                 match self.command(&format!("XOVER {range}"), &[224]).await {
-                    Err(Error::Status(423)) => return Ok(Overview::default()),
+                    Err(Error::Status(420 | 423)) => return Ok(None),
                     res => {
                         res?;
                     }
                 }
             }
-            Err(Error::Status(423)) => return Ok(Overview::default()),
+            Err(Error::Status(420 | 423)) => return Ok(None),
             res => {
                 res?;
             }
         }
-        let max_records = usize::try_from(hi - lo + 1)
-            .unwrap_or(usize::MAX)
-            .saturating_add(MAX_OVERVIEW_UNRESOLVED);
-        let mut total_bytes: usize = 0;
-        let mut overview = Overview::default();
-        let mut block = Block::new(self);
-        timeout(OVERVIEW_DEADLINE, async {
-            while let Some(line) = block.next_line().await? {
-                total_bytes = total_bytes.checked_add(line.len()).ok_or(Error::Limit)?;
-                if total_bytes > MAX_OVERVIEW_BYTES
-                    || overview.records.len() + overview.unresolved.len() >= max_records
-                {
-                    return Err(Error::Limit);
-                }
-                match parse_overview(&line, first, lo..=hi) {
-                    Some(row) => overview.records.push(row),
-                    None => {
-                        if overview.unresolved.len() >= MAX_OVERVIEW_UNRESOLVED {
-                            return Err(Error::Limit);
-                        }
-                        overview.unresolved.push(line);
-                    }
-                }
-            }
-            Ok::<_, Error>(())
-        })
-        .await
-        .map_err(|_| Error::Interrupted)??;
-        Ok(overview)
+        Ok(Some(Block::new(self)))
     }
 
     async fn article_command(
@@ -574,7 +735,124 @@ pub struct GroupInfo {
 #[derive(Debug, Default)]
 pub struct Overview {
     pub records: Vec<OverviewRow>,
+    /// Original malformed rows. May contain sensitive headers.
     pub unresolved: Vec<Vec<u8>>,
+    pub unresolved_stats: OverviewUnresolvedStats,
+    /// Sorted, distinct article numbers from malformed rows inside the requested range.
+    pub unresolved_numbers: Vec<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OverviewUnresolvedReason {
+    MissingColumns,
+    InvalidArticleNumber,
+    OutOfRangeArticleNumber,
+    InvalidMessageId,
+    InvalidBytes,
+    InvalidLines,
+    InvalidUtf8,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OverviewUnresolvedSample {
+    pub reason: OverviewUnresolvedReason,
+    pub article_number: Option<u64>,
+    pub preview: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+pub struct OverviewUnresolvedStats {
+    pub total: u64,
+    pub by_reason: BTreeMap<OverviewUnresolvedReason, u64>,
+    pub samples: Vec<OverviewUnresolvedSample>,
+}
+
+#[derive(Debug, Default)]
+pub struct OverviewStreamSummary {
+    pub total_records: u64,
+    /// Sum of unstuffed row lengths, excluding CRLF and the terminator.
+    pub total_bytes: u64,
+    pub total_unresolved: u64,
+    pub unresolved_stats: OverviewUnresolvedStats,
+    pub unresolved_numbers: Vec<u64>,
+}
+
+impl OverviewStreamSummary {
+    fn deliver(
+        &mut self,
+        mut chunk: Overview,
+        on_chunk: &mut impl FnMut(Overview) -> Result<()>,
+    ) -> Result<()> {
+        chunk.unresolved_numbers.sort_unstable();
+        chunk.unresolved_numbers.dedup();
+        self.unresolved_numbers
+            .extend_from_slice(&chunk.unresolved_numbers);
+        let stats = &mut self.unresolved_stats;
+        stats.total += chunk.unresolved_stats.total;
+        for (&reason, count) in &chunk.unresolved_stats.by_reason {
+            *stats.by_reason.entry(reason).or_default() += count;
+        }
+        let remaining = MAX_OVERVIEW_SAMPLES - stats.samples.len();
+        stats.samples.extend(
+            chunk
+                .unresolved_stats
+                .samples
+                .iter()
+                .take(remaining)
+                .cloned(),
+        );
+        on_chunk(chunk)
+    }
+}
+
+impl Overview {
+    fn record_unresolved(
+        &mut self,
+        line: Vec<u8>,
+        reason: OverviewUnresolvedReason,
+        range: &RangeInclusive<u64>,
+    ) {
+        let article_number = line
+            .split(|&b| b == b'\t')
+            .next()
+            .and_then(decimal)
+            .filter(|n| range.contains(n));
+        self.unresolved_numbers.extend(article_number);
+        let stats = &mut self.unresolved_stats;
+        stats.total += 1;
+        *stats.by_reason.entry(reason).or_default() += 1;
+        if stats.samples.len() < MAX_OVERVIEW_SAMPLES {
+            stats.samples.push(OverviewUnresolvedSample {
+                reason,
+                article_number,
+                preview: overview_preview(&line),
+            });
+        }
+        self.unresolved.push(line);
+    }
+}
+
+// Mask every run of field content: credentials can occur in any column.
+fn overview_preview(line: &[u8]) -> String {
+    let mut preview = String::new();
+    let mut masked = false;
+    for &byte in line {
+        if byte.is_ascii_control() {
+            let escape = std::ascii::escape_default(byte);
+            if preview.len() + escape.len() > MAX_PREVIEW_BYTES {
+                break;
+            }
+            preview.extend(escape.map(char::from));
+            masked = false;
+        } else if !masked {
+            preview.push('*');
+            masked = true;
+        }
+        if preview.len() == MAX_PREVIEW_BYTES {
+            break;
+        }
+    }
+    preview
 }
 
 #[derive(Debug)]
@@ -606,30 +884,38 @@ fn decimal(s: &[u8]) -> Option<u64> {
 fn parse_overview(
     line: &[u8],
     scope: ScopedArticleNumber,
-    range: RangeInclusive<u64>,
-) -> Option<OverviewRow> {
+    range: &RangeInclusive<u64>,
+) -> std::result::Result<OverviewRow, OverviewUnresolvedReason> {
+    use OverviewUnresolvedReason::*;
+
     let mut f = line.split(|&b| b == b'\t');
-    let n = decimal(f.next()?)?;
+    let n = f.next().and_then(decimal).ok_or(InvalidArticleNumber)?;
     if !range.contains(&n) {
-        return None;
+        return Err(OutOfRangeArticleNumber);
     }
-    let (subject, from, date) = (f.next()?.to_vec(), f.next()?.to_vec(), f.next()?.to_vec());
-    let id = std::str::from_utf8(f.next()?).ok()?;
+    let mut column = || f.next().ok_or(MissingColumns);
+    let subject = column()?;
+    let from = column()?;
+    let date = column()?;
+    let id = std::str::from_utf8(column()?).map_err(|_| InvalidUtf8)?;
     if !message_id(id) {
-        return None;
+        return Err(InvalidMessageId);
     }
-    Some(OverviewRow {
+    let references = column()?;
+    let bytes = decimal(column()?).ok_or(InvalidBytes)?;
+    let lines = decimal(column()?).ok_or(InvalidLines)?;
+    Ok(OverviewRow {
         number: ScopedArticleNumber {
             article_number: n,
             ..scope
         },
-        subject,
-        from,
-        date,
+        subject: subject.to_vec(),
+        from: from.to_vec(),
+        date: date.to_vec(),
         message_id: id.to_owned(),
-        references: f.next()?.to_vec(),
-        bytes: decimal(f.next()?)?,
-        lines: decimal(f.next()?)?,
+        references: references.to_vec(),
+        bytes,
+        lines,
     })
 }
 

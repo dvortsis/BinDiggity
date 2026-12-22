@@ -1,4 +1,4 @@
-use schmooze_engine::storage::PrivateRootManager;
+use bindiggity_engine::storage::PrivateRootManager;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString, c_void},
@@ -107,16 +107,19 @@ impl RootLocator {
 pub fn open_configured_root(
     pick_root: bool,
 ) -> Result<Option<PrivateRootManager>, Box<dyn std::error::Error>> {
-    let config_dir = PathBuf::from(
+    let app_data = PathBuf::from(
         std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is required for the root locator")?,
-    )
-    .join("schmoozeNET");
-    let marker = ".schmoozenet-root.json";
+    );
+    let config_dir = app_data.join("BinDiggity");
+    let has_marker = |path: &Path| -> io::Result<bool> {
+        Ok(path.join(PrivateRootManager::MARKER).try_exists()?
+            || path.join(PrivateRootManager::LEGACY_MARKER).try_exists()?)
+    };
     if pick_root {
         let selected = Win32RootFolderPicker
             .pick_root()?
             .ok_or("data folder selection cancelled")?;
-        let path = if selected.join(marker).try_exists()? {
+        let path = if has_marker(&selected)? {
             selected
         } else {
             selected.join("UsenetData")
@@ -127,13 +130,17 @@ pub fn open_configured_root(
         locator.save(&config_dir)?;
         return Ok(Some(root));
     }
-    let locator = match RootLocator::load(&config_dir) {
+    let locator = RootLocator::load(&config_dir).or_else(|err| match err.kind() {
+        io::ErrorKind::NotFound => RootLocator::load(&app_data.join("schmoozeNET")),
+        _ => Err(err),
+    });
+    let locator = match locator {
         Ok(locator) => locator,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let actual = RootLocator::from_directory(&locator.root_path, locator.root_uuid)?;
-    if actual != locator || !actual.root_path.join(marker).try_exists()? {
+    if actual != locator || !has_marker(&actual.root_path)? {
         return Err("saved data root moved or its marker is missing; use --pick-root".into());
     }
     let root = PrivateRootManager::open(&actual.root_path)?;
@@ -236,7 +243,7 @@ unsafe extern "system" {
 impl RootFolderPicker for Win32RootFolderPicker {
     fn pick_root(&self) -> io::Result<Option<PathBuf>> {
         let title = wide(OsStr::new(
-            "Select an existing schmoozeNET data folder or a parent for UsenetData",
+            "Select an existing BinDiggity data folder or a parent for UsenetData",
         ));
         let mut display = [0u16; 260];
         let mut path = vec![0u16; 32768];

@@ -1,0 +1,39 @@
+.category-panel, .threaded-browser {
+  padding: var(--panel-pad);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--panel-radius);
+  color: var(--text);
+  min-inline-size: 0;
+}
+.facet-dimensions, .category-actions, .category-bar, .facet-list > li, .thread-line,
+.thread-pipeline, .thread-pipeline ol, .thread-pipeline li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.facet-dimensions, .category-bar, .threaded-browser [role="tree"] { margin-block-start: .625rem; }
+.facet-dimensions [aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+  border-color: var(--accent);
+}
+.thread-line[aria-selected="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.category-bar, .thread-pipeline li { background: var(--surface-alt); padding: .5rem; border-radius: .4rem; }
+.facet-list, .thread-pipeline ol { margin: 0; padding: 0; list-style: none; }
+.facet-list > li, .thread-line { padding-block: .4rem; border-block-end: 1px solid var(--border-soft); }
+.category-actions { margin-inline-start: auto; }
+.facet-list .item-count, .thread-line > span, .tab-count { color: var(--muted); }
+.content-tabs [role="tab"][aria-selected="true"] .tab-count { color: inherit; }
+.category-delete-dialog { background: var(--surface); color: var(--text); border: 1px solid var(--border-soft); max-inline-size: min(36rem, 95vw); }
+.category-delete-dialog label { display: block; }
+.category-delete-dialog .danger-btn { color: var(--danger); background: var(--danger-soft); }
+.thread-pipeline { margin-block-end: .625rem; }
+.thread-pipeline ol { flex-basis: 100%; }
+.thread-pipeline li { border: 1px solid var(--border-soft); cursor: grab; }
+.threaded-browser [role="group"] { margin-inline-start: clamp(.35rem, 2vw, 1.5rem); padding-inline-start: .375rem; border-inline-start: 1px solid var(--border-soft); }
+.thread-line .photo-thumbnail { inline-size: 2.5rem; block-size: 2.5rem; object-fit: cover; }

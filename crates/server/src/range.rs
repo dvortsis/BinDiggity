@@ -5,9 +5,9 @@ use crate::auth::AuthManager;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bindiggity_contracts::FileId;
 use bytes::Bytes;
 use futures_core::Stream;
-use schmooze_contracts::FileId;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -16,6 +16,24 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 pub const STREAM_CHUNK_BYTES: usize = 16 * 1024; // 16 KiB <= 64 KiB revocation budget
+/// A synchronous catalog authorization that has not answered by then denies.
+pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_millis(250);
+
+type Authorizer = Arc<dyn Fn(FileId) -> bool + Send + Sync>;
+
+/// Run a blocking point authorization on the blocking pool, never on a
+/// runtime worker. A panic, cancellation or timeout fails closed.
+async fn authorize_off_runtime(authorize: &Authorizer, file_id: FileId) -> bool {
+    let check = Arc::clone(authorize);
+    matches!(
+        tokio::time::timeout(
+            AUTHORIZE_TIMEOUT,
+            tokio::task::spawn_blocking(move || check(file_id)),
+        )
+        .await,
+        Ok(Ok(true))
+    )
+}
 
 #[derive(Clone, Debug)]
 pub enum MediaEntry {
@@ -236,6 +254,53 @@ pub fn serve_bytes_with_range(
     if auth.is_file_blocked(file_id) {
         return security_error_response(StatusCode::FORBIDDEN, "file is personally blocked");
     }
+    stream_range(
+        auth,
+        session_token,
+        file_id,
+        bytes,
+        chunk_delay,
+        headers,
+        None,
+    )
+}
+
+/// Hybrid callers pass `coordinator.stream_authorizer()`. Recheck after
+/// backpressure and artificial delays, when the chunk can actually be sent.
+/// Each check runs on the blocking pool, bounded by [`AUTHORIZE_TIMEOUT`].
+pub async fn serve_bytes_with_range_checked(
+    auth: Arc<AuthManager>,
+    session_token: String,
+    file_id: FileId,
+    bytes: Arc<Vec<u8>>,
+    chunk_delay: Option<Duration>,
+    headers: &HeaderMap,
+    authorize_now: impl Fn(FileId) -> bool + Send + Sync + 'static,
+) -> Response {
+    let authorize_now: Authorizer = Arc::new(authorize_now);
+    if auth.is_file_blocked(file_id) || !authorize_off_runtime(&authorize_now, file_id).await {
+        return security_error_response(StatusCode::FORBIDDEN, "file is personally blocked");
+    }
+    stream_range(
+        auth,
+        session_token,
+        file_id,
+        bytes,
+        chunk_delay,
+        headers,
+        Some(authorize_now),
+    )
+}
+
+fn stream_range(
+    auth: Arc<AuthManager>,
+    session_token: String,
+    file_id: FileId,
+    bytes: Arc<Vec<u8>>,
+    chunk_delay: Option<Duration>,
+    headers: &HeaderMap,
+    authorize_now: Option<Authorizer>,
+) -> Response {
     let total = bytes.len() as u64;
     let parsed = match parse_single_range(headers, total) {
         Ok(r) => r,
@@ -323,6 +388,17 @@ pub fn serve_bytes_with_range(
                         let Ok(permit) = permit else {
                             return;
                         };
+                        let authorized = match &authorize_now {
+                            Some(check) => authorize_off_runtime(check, file_id).await,
+                            None => true,
+                        };
+                        if !authorized
+                            || !auth.is_session_active(&session_token)
+                            || auth.is_file_blocked(file_id)
+                        {
+                            permit.send(Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "revoked")));
+                            return;
+                        }
                         permit.send(Ok(chunk));
                         offset = next_end;
                         break;
@@ -345,4 +421,79 @@ pub fn serve_bytes_with_range(
         resp_headers.insert(header::CONTENT_RANGE, cr);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::DeploymentMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn canonical_revocation_without_watch_notification_stops_chunk_delivery() {
+        let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+            expected_host: "127.0.0.1:1234".into(),
+            expected_origin: "http://127.0.0.1:1234".into(),
+            bootstrap_nonce: "once".into(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:1234"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:1234"),
+        );
+        let session = auth.bootstrap_windows(&headers, "once").unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&checks);
+        let response = serve_bytes_with_range_checked(
+            auth,
+            session.token,
+            FileId(1),
+            Arc::new(vec![0; STREAM_CHUNK_BYTES * 3]),
+            None,
+            &headers,
+            move |_| count.fetch_add(1, Ordering::SeqCst) < 2,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(response.into_body(), STREAM_CHUNK_BYTES * 3)
+                .await
+                .is_err()
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn stalled_authorizer_fails_closed_off_the_runtime_thread() {
+        let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+            expected_host: "127.0.0.1:1234".into(),
+            expected_origin: "http://127.0.0.1:1234".into(),
+            bootstrap_nonce: "once".into(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:1234"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:1234"),
+        );
+        let session = auth.bootstrap_windows(&headers, "once").unwrap();
+        let started = std::time::Instant::now();
+        // The current-thread runtime would be stalled if the check ran inline.
+        let response = serve_bytes_with_range_checked(
+            auth,
+            session.token,
+            FileId(1),
+            Arc::new(vec![0; 8]),
+            None,
+            &headers,
+            |_| {
+                std::thread::sleep(AUTHORIZE_TIMEOUT * 4);
+                true
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(started.elapsed() < AUTHORIZE_TIMEOUT * 4);
+    }
 }

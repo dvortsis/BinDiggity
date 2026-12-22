@@ -5,7 +5,7 @@
 use super::containment::MIN_SQLITE_VERSION_NUMBER;
 use super::test_support::{count, seed_epoch, unique_temp_dir};
 use super::*;
-use schmooze_contracts::{
+use bindiggity_contracts::{
     CURRENT_SEMANTIC_VERSION, ContentType, ContractError, EpochId, FileId, Projection, QueryAst,
     QueryScope, SetId,
 };
@@ -47,6 +47,403 @@ impl Fixture {
         drop(catalog);
         let _ = std::fs::remove_dir_all(base);
     }
+}
+
+#[test]
+fn directory_search_aggregates_servers_and_uses_only_local_observations() {
+    use crate::nntp::ActiveGroupEntry;
+    use bindiggity_contracts::{GroupId, ProviderEndpointId};
+    let fx = Fixture::new("directory");
+    let cat = &fx.catalog;
+    let entry = |name: &str, low, high| ActiveGroupEntry {
+        group_name: name.into(),
+        low,
+        high,
+        estimated_articles: high - low + 1,
+        status: "y".into(),
+    };
+    let a = ProviderEndpointId(1);
+    let b = cat
+        .upsert_provider_endpoint(
+            None,
+            &ProviderEndpointInput {
+                name: "fill".into(),
+                host: "localhost".into(),
+                role: "fill".into(),
+                tls_mode: "implicit_tls".into(),
+                port: 563,
+                max_connections: 1,
+            },
+        )
+        .unwrap()
+        .endpoint_id;
+    let name = "alt.binaries.test";
+    cat.upsert_directory_entries(
+        a,
+        &[entry(name, 5, 10), entry("alt.empty", 1, 1)],
+        &HashMap::from([(name.into(), "Family Photos".into())]),
+        true,
+    )
+    .unwrap();
+    cat.upsert_directory_entries(b, &[entry(name, 2, 20)], &HashMap::new(), true)
+        .unwrap();
+    let empty = cat.list_newsgroups_enriched().unwrap();
+    assert!(empty[0].catalog_stats.is_none());
+    assert_eq!(empty[0].endpoint_ids, [a, b]);
+    let mut q = DirectorySearchQuery {
+        q: Some("TEST photoS".into()),
+        min_articles: Some(18),
+        followed_only: true,
+        crawled_only: true,
+        ..Default::default()
+    };
+    assert_eq!(cat.search_group_directory(&q).unwrap().total, 0);
+    cat.ingest_batch(&generate_synthetic_corpus(1, 2)).unwrap();
+    let result = cat.search_group_directory(&q).unwrap();
+    assert_eq!(result.total, 1);
+    let g = &result.items[0];
+    assert_eq!(
+        (g.low_water, g.high_water, g.estimated_articles),
+        (2, 20, 19)
+    );
+    assert_eq!(
+        g.catalog_stats,
+        Some(GroupCatalogStats {
+            observed_articles: 2,
+            total_files: 2,
+            photos: 2,
+            videos: 0,
+            archives: 0,
+            unidentified: 0
+        })
+    );
+    assert_eq!(g.endpoint_ids, [a, b]);
+    q.endpoint_id = Some(b);
+    assert_eq!(cat.search_group_directory(&q).unwrap().total, 0);
+    let rev = fx.revision();
+    cat.set_group_followed(GroupId(1), false).unwrap();
+    assert_eq!(fx.revision(), rev + 1);
+    cat.upsert_directory_entries(a, &[entry(name, 1, 3)], &HashMap::new(), false)
+        .unwrap();
+    let page = cat
+        .search_group_directory(&DirectorySearchQuery {
+            sort: DirectorySort::IndexedFilesDesc,
+            limit: 1,
+            offset: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].group_name, "alt.empty");
+    assert!(page.items[0].catalog_stats.is_none());
+    cat.upsert_directory_entries(a, &[entry(name, 22, 31)], &HashMap::new(), true)
+        .unwrap();
+    let rows = cat
+        .search_group_directory(&DirectorySearchQuery {
+            endpoint_id: Some(a),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.total, 1);
+    assert_eq!(rows.items[0].description.as_deref(), Some("Family Photos"));
+    assert_eq!(rows.items[0].high_water, 31);
+    cat.upsert_directory_entries(a, &[], &HashMap::new(), true)
+        .unwrap();
+    assert_eq!(
+        cat.search_group_directory(&Default::default())
+            .unwrap()
+            .total,
+        1
+    );
+    fx.cleanup();
+}
+
+#[test]
+fn group_removal_preserves_crossposts_unlocated_files_and_protections() {
+    use bindiggity_contracts::GroupId;
+    for force in [false, true] {
+        let fx = Fixture::new("removal");
+        let cat = &fx.catalog;
+        cat.ingest_batch(&generate_synthetic_corpus(1, 5)).unwrap();
+        cat.lock().unwrap().conn.execute_batch("INSERT INTO newsgroups VALUES(2,'alt.other',1);
+            INSERT INTO numbering_epochs VALUES(2,1,2,1,'active',0);
+            INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc) VALUES(2,2,2,0);
+            DELETE FROM article_locations WHERE article_id=5;
+            INSERT INTO bookmarks(target_kind,target_id,label,created_at_utc) VALUES('file',3,'keep',0);
+            INSERT INTO sets(set_id,content_type,created_revision) VALUES(1,'photos',0),(2,'photos',0),(3,'photos',0);
+            INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(1,1,0,'inferred'),(2,1,0,'inferred'),(2,2,1,'inferred');
+            INSERT INTO local_copies(file_id,managed_rel_path,blake3_hex,byte_size,state,verified_at_utc) VALUES(4,'downloads/a','00',10,'finalized',0);
+            INSERT INTO policy_rules(axis,target_kind,target_id) VALUES('hide','source_observation',1),('hide','membership',1),('block','real_set',1);
+            INSERT INTO policy_rule_exceptions(rule_id,target_kind,target_id,created_at_utc) VALUES(1,'logical_file',1,0);
+            INSERT INTO crawl_ranges(epoch_id,range_start,range_end,state,updated_at_utc) VALUES(1,1,5,'processed',0);").unwrap();
+        cat.lock().unwrap().conn.execute_batch(r#"INSERT INTO articles(article_id,message_id,raw_subject) VALUES(9,'<supplement@test>','part two');
+            INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end) VALUES(1,9,2,0,3);
+            INSERT INTO durable_jobs(kind,state,payload_json,created_at_utc,updated_at_utc) VALUES
+            ('file_download','queued','{"file_id":"1"}',0,0),('file_retrieve','paused','{"file_id":2}',0,0),
+            ('file_download','running','{"file_id":3}',0,0),('header_crawl','queued','{"group_id":"1"}',0,0),
+            ('header_crawl','queued','{"epoch_id":"2"}',0,0)"#).unwrap();
+        let id = GroupId(1);
+        let plan = cat.plan_group_removal(id).unwrap();
+        assert_eq!(
+            (
+                plan.exclusive_files,
+                plan.shared_files_preserved,
+                plan.exclusive_articles,
+                plan.emptied_sets
+            ),
+            (3, 1, 4, 1)
+        );
+        assert_eq!(
+            (
+                plan.protected_files,
+                plan.bookmarked_files,
+                plan.local_copies_count,
+                plan.local_copies_bytes
+            ),
+            (2, 1, 1, 10)
+        );
+        let (_, epochs, files) = cat.group_removal_scope(id).unwrap();
+        assert_eq!(epochs, [EpochId(1)]);
+        assert_eq!(files, [FileId(1), FileId(2), FileId(3), FileId(4)]);
+        let meta = cat.current_publication_meta().unwrap();
+        assert!(cat.execute_group_removal(id, true, false).is_err());
+        assert_eq!(cat.current_publication_meta().unwrap(), meta);
+        // A failed filesystem operation rolls back metadata and durable cancellations together.
+        assert!(
+            cat.execute_group_removal_checked(id, true, true, |_| Err(ContractError::Persistence(
+                "unlink failed".into()
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            count(
+                cat,
+                "SELECT count(*) FROM durable_jobs WHERE state='cancelled'"
+            ),
+            0
+        );
+        assert_eq!(count(cat, "SELECT count(*) FROM local_copies"), 1);
+        let result = cat.execute_group_removal(id, force, force).unwrap();
+        assert_eq!(
+            count(
+                cat,
+                "SELECT count(*) FROM durable_jobs WHERE job_id IN (1,4) AND state='cancelled'"
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                cat,
+                "SELECT count(*) FROM durable_jobs WHERE job_id=2 AND state='paused'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                cat,
+                "SELECT count(*) FROM durable_jobs WHERE job_id=3 AND state='running'"
+            ),
+            i64::from(!force)
+        );
+        assert_eq!(
+            count(
+                cat,
+                "SELECT count(*) FROM durable_jobs WHERE job_id=5 AND state='queued'"
+            ),
+            1
+        );
+        for job in [1, 4] {
+            assert!(matches!(
+                crate::jobs::JobStore(cat).retry(bindiggity_contracts::JobId(job)),
+                Err(ContractError::InvalidQuery(_))
+            ));
+        }
+        assert_eq!(
+            count(cat, "SELECT count(*) FROM articles WHERE article_id=9"),
+            0
+        );
+        let expected = if force {
+            vec![FileId(1), FileId(3), FileId(4)]
+        } else {
+            vec![FileId(1)]
+        };
+        assert_eq!(result.deleted_file_ids, expected);
+        assert_eq!(result.deleted_articles, expected.len() + 1);
+        assert_eq!(result.deleted_sets, 1);
+        assert_eq!(result.deleted_local_paths.len(), usize::from(force));
+        assert_eq!(result.meta.policy_generation, meta.policy_generation + 1);
+        assert_eq!(
+            count(cat, "SELECT count(*) FROM files WHERE file_id IN (2,5)"),
+            2
+        );
+        assert_eq!(
+            count(cat, "SELECT count(*) FROM sets WHERE set_id IN (2,3)"),
+            2
+        );
+        assert_eq!(
+            count(cat, "SELECT count(*) FROM pragma_foreign_key_check"),
+            0
+        );
+        assert_eq!(count(cat, "SELECT count(*) FROM crawl_ranges"), 0);
+        fx.cleanup();
+    }
+}
+
+#[test]
+fn singleton_gate_and_branch_are_evaluated_on_one_eligible_file() {
+    use crate::query::{QueryInputs, compile_browse};
+    use bindiggity_contracts::{
+        AttributeKey, FieldPredicate, MemberExpr, MembershipId, SetGateExpr,
+    };
+    let fx = Fixture::new("singleton_gate");
+    let cat = &fx.catalog;
+    let mut corpus = generate_synthetic_corpus(4, 3);
+    for (i, r) in corpus.iter_mut().enumerate() {
+        r.known_bytes = Some((i + 1) as i64);
+    }
+    cat.ingest_batch(&corpus).unwrap();
+    cat.upsert_set_with_members(
+        SetId(1),
+        "album",
+        ContentType::Photos,
+        &[(MembershipId(1), FileId(1), 0)],
+    )
+    .unwrap();
+    cat.lock()
+        .unwrap()
+        .conn
+        .execute(
+            "INSERT INTO policy_rules(axis,target_kind,target_id) VALUES('hide','real_set',1)",
+            [],
+        )
+        .unwrap();
+    let threshold = |n| {
+        MemberExpr::Leaf(FieldPredicate::GteI64 {
+            field: AttributeKey::SizeBytes,
+            value: n,
+        })
+    };
+    let branch = threshold(2);
+    let mut query = ast(Projection::Sets, 10);
+    query.include_singletons_in_sets = true;
+    query.set_gate = Some(SetGateExpr::AllMembersNonEmpty(threshold(3)));
+    let inputs = QueryInputs {
+        branch: Some(&branch),
+        unbounded: true,
+        ..Default::default()
+    };
+    let request = compile_browse(&query, &inputs).unwrap();
+    let result = cat.execute_browse_sets(&request, 0, None).unwrap();
+    assert_eq!(result.total_distinct, 1);
+    assert!(matches!(&result.items[0],BrowseSetItem::Singleton(f) if f.file_id==FileId(3)));
+    query.set_gate = None;
+    let result = cat
+        .execute_browse_sets(
+            &compile_browse(&query, &QueryInputs::default()).unwrap(),
+            0,
+            None,
+        )
+        .unwrap();
+    assert_eq!(result.total_distinct, 3);
+    query.scope = QueryScope::Set(SetId(1));
+    assert_eq!(
+        cat.execute_browse_sets(&compile_browse(&query, &inputs).unwrap(), 0, None)
+            .unwrap()
+            .total_distinct,
+        0
+    );
+    fx.cleanup();
+}
+
+#[test]
+fn schema_five_upgrades_existing_searches_in_place() {
+    let base = unique_temp_dir("schema_five_upgrade");
+    let path = base.join("catalog");
+    let handle = open_contained_catalog(&path).unwrap();
+    for (i, sql) in [
+        include_str!("../../../../migrations/0001_init.sql"),
+        include_str!("../../../../migrations/0002_durable_jobs.sql"),
+        include_str!("../../../../migrations/0003_grouping_and_browsing.sql"),
+        include_str!("../../../../migrations/0004_complete_product.sql"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        handle.conn.execute_batch(sql).unwrap();
+        handle
+            .conn
+            .execute(
+                "INSERT INTO schema_migrations VALUES(?,'old',0)",
+                [(i + 1) as i64],
+            )
+            .unwrap();
+    }
+    let query = serde_json::to_string(&ast(Projection::Files, 3)).unwrap();
+    handle
+        .conn
+        .execute(
+            "INSERT INTO saved_searches VALUES(9,'original',?,'list',0,0)",
+            [&query],
+        )
+        .unwrap();
+    drop(handle);
+    let catalog = SqliteCatalog::open(&path).unwrap();
+    let searches = catalog.list_saved_searches().unwrap();
+    assert_eq!(searches[0].search_id, 9);
+    assert_eq!(searches[0].thread_config_json, None);
+    catalog
+        .upsert_saved_search_with_thread_config(Some(9), "original", &query, "list", Some("{}"))
+        .unwrap();
+    assert_eq!(
+        catalog.list_saved_searches().unwrap()[0]
+            .thread_config_json
+            .as_deref(),
+        Some("{}")
+    );
+    assert_eq!(
+        count(&catalog, "SELECT max(version) FROM schema_migrations"),
+        9
+    );
+    drop(catalog);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn removal_protects_predicates_locked_members_manifests_and_pending_writes() {
+    use bindiggity_contracts::GroupId;
+    let fx = Fixture::new("protected_removal");
+    let cat = &fx.catalog;
+    cat.ingest_batch(&generate_synthetic_corpus(2, 5)).unwrap();
+    let (rule, _) = crate::policies::PolicyEngine(cat)
+        .create_rule(
+            "protect",
+            "predicate",
+            None,
+            Some(r#"{"node":"leaf","value":{"op":"eq","field":"content_type","value":"photos"}}"#),
+        )
+        .unwrap();
+    for id in 2..=5 {
+        crate::policies::PolicyEngine(cat)
+            .add_exception(rule, "logical_file", id)
+            .unwrap();
+    }
+    cat.create_selection_manifest("download", &[FileId(2)])
+        .unwrap();
+    cat.record_publishing_intent("pending", FileId(3), "pending.jpg", b"x", "vol", "ino")
+        .unwrap();
+    cat.lock().unwrap().conn.execute_batch("INSERT INTO sets(set_id,content_type,sequence_locked,created_revision) VALUES(1,'photos',1,0);
+        INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(1,4,0,'inferred');").unwrap();
+    assert_eq!(
+        cat.plan_group_removal(GroupId(1)).unwrap().protected_files,
+        4
+    );
+    assert_eq!(
+        cat.execute_group_removal(GroupId(1), false, false)
+            .unwrap()
+            .deleted_file_ids,
+        [FileId(5)]
+    );
+    fx.cleanup();
 }
 
 fn pragma_i64(catalog: &SqliteCatalog, name: &str) -> i64 {
@@ -179,9 +576,10 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     // Ordered migrations are applied exactly once and the initial publication is revision 1.
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM schema_migrations"),
-        4
+        9
     );
     for table in [
+        "newsgroup_directory",
         "saved_searches",
         "bookmarks",
         "virtual_scopes",
@@ -200,7 +598,7 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
                 ),
             ),
             1,
-            "schema 4 table {table} missing"
+            "schema 5 table {table} missing"
         );
     }
     // Destructive and connectivity-affecting automation is seeded off.
@@ -251,7 +649,7 @@ fn sqlite_catalog_reopen_preserves_schema_and_revision() {
     let reopened = SqliteCatalog::open(&base.join("catalog")).unwrap();
     assert_eq!(
         count(&reopened, "SELECT count(*) FROM schema_migrations"),
-        4
+        9
     );
     assert_eq!(
         reopened
@@ -677,11 +1075,11 @@ fn catalog_read_repository_pages_files_sets_and_eligible_members() {
 
     assert!(
         fx.catalog
-            .evaluate_tri_predicate_sql_check(schmooze_contracts::TriBool::True)
+            .evaluate_tri_predicate_sql_check(bindiggity_contracts::TriBool::True)
     );
     assert!(
         !fx.catalog
-            .evaluate_tri_predicate_sql_check(schmooze_contracts::TriBool::Unknown)
+            .evaluate_tri_predicate_sql_check(bindiggity_contracts::TriBool::Unknown)
     );
 
     // Distinct deduplication MUST preserve caller `ORDER BY` (even when inner query starts with CTE + emits duplicate rows).
@@ -705,5 +1103,516 @@ fn catalog_read_repository_pages_files_sets_and_eligible_members() {
     let desc_ids: Vec<i64> = dup_ordered.items.iter().map(|r| r.file_id.get()).collect();
     assert_eq!(desc_ids, [5, 4, 3]);
     assert_eq!(dup_ordered.total_distinct, 5);
+    fx.cleanup();
+}
+
+#[path = "stage2_tests.rs"]
+mod stage2;
+
+#[test]
+fn ingest_crawl_batch_replay_ignores_advisory_byte_drift_and_rejects_message_id_change() {
+    let fx = Fixture::new("crawl_replay");
+    let mut candidate = CrawlCandidate {
+        message_id: Some("<first@example.test>".into()),
+        raw_subject: "photo.jpg (1/2)".into(),
+        base_subject: "photo.jpg".into(),
+        sender: None,
+        post_date_utc: None,
+        declared_bytes: Some(100),
+        article_number: 1,
+        observed_at_utc: 1700000000,
+        filename: Some("photo.jpg".into()),
+        content_type: ContentType::Photos,
+        part_number: 1,
+        total_parts: 2,
+        range_start: 0,
+        range_end: 100,
+    };
+    let ingest = |candidate: &CrawlCandidate| {
+        fx.catalog.ingest_crawl_batch(
+            EpochId(1),
+            1,
+            1,
+            "processed",
+            std::slice::from_ref(candidate),
+        )
+    };
+    assert_eq!(ingest(&candidate).unwrap().inserted, 1);
+    candidate.declared_bytes = Some(108);
+    candidate.range_end = 108;
+    assert_eq!(
+        ingest(&candidate).unwrap(),
+        IngestCounts {
+            inserted: 0,
+            ignored: 1
+        }
+    );
+    assert_eq!(
+        count(&fx.catalog, "SELECT range_end FROM file_segments"),
+        100
+    );
+    candidate.message_id = Some("<other@example.test>".into());
+    assert!(
+        matches!(ingest(&candidate), Err(ContractError::Persistence(msg))
+        if msg == "article number belongs to another message in this epoch")
+    );
+    fx.cleanup();
+}
+
+#[test]
+fn crawl_multipart_lookup_uses_partial_indexes_without_epoch_scan() {
+    use super::repository::{MATCH_MULTIPART_FILENAME, MATCH_MULTIPART_SUBJECT};
+    let fx = Fixture::new("crawl_match_plan");
+    let handle = fx.catalog.lock().unwrap();
+    for (query, key, sender, index) in [
+        (
+            MATCH_MULTIPART_FILENAME,
+            "photo.jpg",
+            Some("poster"),
+            "idx_files_match_filename",
+        ),
+        (
+            MATCH_MULTIPART_FILENAME,
+            "photo.jpg",
+            None,
+            "idx_files_match_filename",
+        ),
+        (
+            MATCH_MULTIPART_SUBJECT,
+            "photo",
+            Some("poster"),
+            "idx_files_match_subject",
+        ),
+    ] {
+        let mut stmt = handle
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap();
+        let details = stmt
+            .query_map(rusqlite::params![1, key, sender, 2], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(details.iter().any(|d| d.contains(index)), "{details:?}");
+        let segments = details.iter().position(|d| d.starts_with("SEARCH s "));
+        let locations = details.iter().position(|d| d.starts_with("SEARCH l "));
+        assert!(
+            matches!((segments, locations), (Some(s), Some(l)) if s < l),
+            "{details:?}"
+        );
+        for forbidden in ["(epoch_id=?)", "SCAN", "USE TEMP B-TREE"] {
+            assert!(
+                details.iter().all(|d| !d.contains(forbidden)),
+                "{details:?}"
+            );
+        }
+    }
+    drop(handle);
+    fx.cleanup();
+}
+
+#[test]
+fn runtime_page_size_cache_and_disk_admission() {
+    for size in [4096, 8192] {
+        let dir = unique_temp_dir("runtime_config");
+        let config = CatalogRuntimeConfig {
+            page_size: size,
+            reader_cache_kib: 2048,
+            writer_cache_kib: 4096,
+            min_free_bytes: u64::MAX,
+            ..Default::default()
+        };
+        let cat = SqliteCatalog::open_with_config(&dir, config).unwrap();
+        assert_eq!(pragma_i64(&cat, "page_size"), i64::from(size));
+        assert_eq!(pragma_i64(&cat, "cache_size"), -4096);
+        assert_eq!(pragma_i64(&cat, "temp_store"), 1);
+        let reader = cat.checkout_reader().unwrap();
+        for (name, value) in [
+            ("page_size", i64::from(size)),
+            ("cache_size", -2048),
+            ("query_only", 1),
+            ("foreign_keys", 1),
+            ("trusted_schema", 0),
+            ("read_uncommitted", 0),
+            ("temp_store", 1),
+        ] {
+            assert_eq!(
+                reader
+                    .pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                value
+            );
+        }
+        drop(reader);
+        assert!(matches!(
+            cat.check_ingest_disk_reserve(u64::MAX, 4096),
+            Err(ContractError::Persistence(_))
+        ));
+        assert!(matches!(
+            cat.ingest_batch(&[]),
+            Err(ContractError::Persistence(_))
+        ));
+        assert!(
+            cat.passive_checkpoint_if_needed(i64::MAX)
+                .unwrap()
+                .is_none()
+        );
+        assert!(cat.passive_checkpoint_if_needed(0).unwrap().is_some());
+        drop(cat);
+        let reopened = SqliteCatalog::open_with_config(
+            &dir,
+            CatalogRuntimeConfig {
+                page_size: if size == 8192 { 4096 } else { 8192 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pragma_i64(&reopened, "page_size"), i64::from(size));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let dir = unique_temp_dir("bad_page_size");
+    assert!(
+        SqliteCatalog::open_with_config(
+            &dir,
+            CatalogRuntimeConfig {
+                page_size: 16384,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(!dir.join("catalog.db").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn browse_threads_and_facets_see_committed_data_while_writer_is_active() {
+    use super::facets::{FacetDimension, FacetQueryRequest};
+    use super::threaded::{ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadSortBy};
+    use crate::query::{QueryInputs, compile_browse};
+    use bindiggity_contracts::{AttributeKey, SortDirection};
+    use std::{sync::mpsc, time::Duration};
+
+    let fx = Fixture::new("concurrent_browse");
+    let cat = &fx.catalog;
+    cat.ingest_batch(&generate_synthetic_corpus(42, 2)).unwrap();
+    let expected_meta = cat.current_publication_meta().unwrap();
+    let ast = ast(Projection::Files, 1);
+    let browse = compile_browse(
+        &ast,
+        &QueryInputs {
+            unbounded: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let threads = ThreadNodesRequest {
+        scope: ast.scope.clone(),
+        content_type: Some(ast.content_type),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: vec![ThreadLevelSpec {
+            key: ThreadGroupKey::Extension,
+            sort_by: ThreadSortBy::Label,
+            direction: SortDirection::Asc,
+        }],
+        path: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(1),
+    };
+    let facets = FacetQueryRequest {
+        scope: ast.scope,
+        content_type: Some(ast.content_type),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        dimensions: vec![FacetDimension::Extension],
+        limit: None,
+    };
+    std::thread::scope(|scope| {
+        let mut writer = cat.lock().unwrap();
+        let tx = writer
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute("UPDATE newsgroups SET followed=0", []).unwrap();
+        tx.execute(
+            "UPDATE catalog_meta SET catalog_revision=catalog_revision+1",
+            [],
+        )
+        .unwrap();
+
+        let (done, finished) = mpsc::channel();
+        let query = scope.spawn(move || {
+            let files = cat
+                .execute_file_query_page_with_hierarchy(
+                    &browse,
+                    0,
+                    None,
+                    &[AttributeKey::Extension],
+                    4,
+                )
+                .unwrap();
+            assert_eq!(files.page.meta, expected_meta);
+            assert_eq!(files.page.total_distinct, 2);
+            assert_eq!(files.page.items.len(), 1);
+            assert_eq!(files.hierarchy[0].1[0].count, 2);
+            done.send(()).unwrap();
+            let counts = cat.compute_facets(&facets, &[]).unwrap();
+            assert_eq!(counts.meta, expected_meta);
+            assert_eq!(counts.total_matching, 2);
+            assert_eq!(counts.facets[0].buckets[0].file_count, 2);
+            done.send(()).unwrap();
+            let tree = cat.query_thread_nodes(&threads, &[]).unwrap();
+            assert_eq!(tree.meta, expected_meta);
+            assert_eq!(tree.branches[0].file_count, 2);
+            done.send(()).unwrap();
+        });
+        let result = ["browse", "facets", "threads"]
+            .into_iter()
+            .try_for_each(|api| {
+                finished
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|err| (api, err))
+            });
+        // Release both locks before the scope joins a regressed, blocked reader.
+        tx.rollback().unwrap();
+        drop(writer);
+        query.join().unwrap();
+        result.expect("reads must finish while the writer is active");
+    });
+    fx.cleanup();
+}
+
+#[test]
+fn independent_readers_bound_checkout_and_interrupt_one_query() {
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+    let fx = Fixture::new("reader_pool");
+    let cat = &fx.catalog;
+    let writer = cat.lock().unwrap();
+    let reader = cat.checkout_reader().unwrap();
+    let other = cat.checkout_reader().unwrap();
+    assert_eq!(
+        reader
+            .execute("DELETE FROM newsgroups", [])
+            .unwrap_err()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly)
+    );
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let interrupt = reader.interrupt_handle();
+    let (start, started) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.send(()).unwrap();
+            cat.with_reader(|c| {
+                assert!(c.is_autocommit());
+                done.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        started.recv().unwrap();
+        assert!(matches!(
+            finished.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        other.execute_batch("BEGIN DEFERRED").unwrap();
+        drop(other);
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let gate = Arc::clone(&entered);
+        let release = Arc::clone(&resume);
+        reader
+            .create_scalar_function(
+                "pause_scan",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    gate.wait();
+                    release.wait();
+                    Ok(1)
+                },
+            )
+            .unwrap();
+        scope.spawn(move || {
+            entered.wait();
+            interrupt.interrupt();
+            resume.wait();
+        });
+        let err = reader.query_row("WITH RECURSIVE n(x) AS (SELECT pause_scan() UNION ALL SELECT x+1 FROM n WHERE x<1000) SELECT sum(x) FROM n", [], |r| r.get::<_,i64>(0)).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+    });
+    drop(reader);
+    drop(writer);
+    fx.cleanup();
+}
+
+#[test]
+fn crawl_plans_fill_crash_gaps_and_respect_owned_leases() {
+    let fx = Fixture::new("range_planning");
+    let cat = &fx.catalog;
+    let epoch = EpochId(1);
+    assert_eq!(
+        cat.plan_backward_ranges(epoch, 1, 100, 7, 3).unwrap(),
+        [(98, 100), (95, 97), (94, 94)]
+    );
+    assert!(cat.claim_crawl_lease(epoch, 30, 39, "crashed", 60).unwrap());
+    assert!(!cat.claim_crawl_lease(epoch, 39, 40, "other", 60).unwrap());
+    assert!(!cat.release_crawl_lease(epoch, 30, 39, "other").unwrap());
+    cat.ingest_crawl_batch(epoch, 40, 49, "processed", &[])
+        .unwrap();
+    cat.ingest_crawl_batch(epoch, 52, 54, "pruned", &[])
+        .unwrap();
+    assert_eq!(
+        cat.covered_ranges(epoch, 41, 53).unwrap(),
+        [(41, 49), (52, 53)]
+    );
+    assert_eq!(
+        cat.plan_missing_forward_ranges(epoch, 30, 56, 10, 4)
+            .unwrap(),
+        [(50, 51), (55, 56)]
+    );
+    assert_eq!(
+        cat.plan_backward_ranges(epoch, 20, 90, 13, 4).unwrap(),
+        [(26, 29), (22, 25), (20, 21)]
+    );
+    cat.lock()
+        .unwrap()
+        .conn
+        .execute(
+            "UPDATE crawl_range_leases SET expires_at_utc=unixepoch()",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        cat.plan_missing_forward_ranges(epoch, 30, 56, 6, 2)
+            .unwrap(),
+        [(30, 35), (36, 39)]
+    );
+    assert!(
+        cat.claim_crawl_lease(epoch, 30, 39, "replacement", 60)
+            .unwrap()
+    );
+    assert!(!cat.release_crawl_lease(epoch, 30, 39, "crashed").unwrap());
+    assert!(
+        cat.release_crawl_lease(epoch, 30, 39, "replacement")
+            .unwrap()
+    );
+    assert_eq!(
+        cat.plan_backward_ranges(epoch, 36, 90, 50, 3).unwrap(),
+        [(37, 39), (36, 36)]
+    );
+    assert!(cat.plan_missing_forward_ranges(epoch, 1, 10, 0, 1).is_err());
+    fx.cleanup();
+}
+
+#[test]
+fn exact_subrange_states_sender_dictionary_and_atomic_replay() {
+    let fx = Fixture::new("subrange_batch");
+    let cat = &fx.catalog;
+    let epoch = EpochId(1);
+    let ranges = [
+        (100, 149, "processed"),
+        (150, 150, "unresolved"),
+        (151, 199, "processed"),
+    ];
+    let first = CrawlCandidate {
+        message_id: Some("<one@test>".into()),
+        raw_subject: "s".into(),
+        base_subject: "s".into(),
+        sender: Some("POSTER".into()),
+        post_date_utc: None,
+        declared_bytes: Some(12),
+        article_number: 100,
+        observed_at_utc: 1,
+        filename: None,
+        content_type: ContentType::Unidentified,
+        part_number: 1,
+        total_parts: 1,
+        range_start: 0,
+        range_end: 11,
+    };
+    let second = CrawlCandidate {
+        article_number: 151,
+        message_id: Some("<two@test>".into()),
+        sender: Some("poster".into()),
+        ..first.clone()
+    };
+    let replay = CrawlCandidate {
+        range_end: 30,
+        ..first.clone()
+    };
+    let conflict = CrawlCandidate {
+        message_id: Some("<wrong@test>".into()),
+        ..replay.clone()
+    };
+    assert!(
+        cat.ingest_crawl_subranges(epoch, &ranges, &[first.clone(), conflict])
+            .is_err()
+    );
+    assert_eq!(fx.row_counts(), [0; 4]);
+    assert_eq!(count(cat, "SELECT count(*) FROM senders"), 0);
+    assert!(cat.covered_ranges(epoch, 1, 200).unwrap().is_empty());
+
+    cat.ingest_crawl_batch(epoch, 95, 205, "unresolved", &[])
+        .unwrap();
+    assert_eq!(
+        cat.ingest_crawl_subranges(epoch, &ranges, &[first, replay, second])
+            .unwrap(),
+        IngestCounts {
+            inserted: 2,
+            ignored: 1
+        }
+    );
+    assert_eq!(count(cat, "SELECT count(*) FROM senders"), 1);
+    assert_eq!(
+        count(
+            cat,
+            "SELECT count(*) FROM articles JOIN senders USING(sender_id) WHERE normalized_sender='poster'"
+        ),
+        2
+    );
+    assert_eq!(count(cat, "SELECT max(range_end) FROM file_segments"), 11);
+    let mut unresolved = cat.list_unresolved_ranges(epoch, 10).unwrap();
+    unresolved.sort_unstable();
+    assert_eq!(unresolved, [(95, 99), (150, 150), (200, 205)]);
+    assert_eq!(cat.covered_ranges(epoch, 90, 210).unwrap(), [(95, 205)]);
+    cat.ingest_crawl_batch(epoch, 150, 150, "processed", &[])
+        .unwrap();
+    // Add legacy overlapping and nested intervals to the adjacent processed runs.
+    cat.lock()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "INSERT INTO crawl_ranges(epoch_id,range_start,range_end,state,updated_at_utc)
+        VALUES(1,125,160,'processed',0),(1,130,135,'processed',0)",
+        )
+        .unwrap();
+    assert_eq!(cat.coalesce_adjacent_crawl_ranges(epoch).unwrap(), 4);
+    assert_eq!(cat.coalesce_adjacent_crawl_ranges(epoch).unwrap(), 0);
+    assert_eq!(
+        count(
+            cat,
+            "SELECT count(*) FROM crawl_ranges WHERE state='processed' AND range_start=100 AND range_end=199"
+        ),
+        1
+    );
+    assert_eq!(count(cat, "SELECT count(*) FROM crawl_ranges"), 3);
     fx.cleanup();
 }

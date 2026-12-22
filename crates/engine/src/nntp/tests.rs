@@ -1,9 +1,377 @@
 use super::*;
 use crate::reconstruction::{ExtentMap, YencDecoder, encode_line};
+use bindiggity_contracts::ProviderEndpointId;
+use bindiggity_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimServer};
 use rustls_pki_types::CertificateDer;
-use schmooze_contracts::ProviderEndpointId;
-use schmooze_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimServer};
 use std::collections::{BTreeMap, HashMap};
+
+#[test]
+fn overview_reasons_preserve_in_range_numbers_and_opaque_columns() {
+    use OverviewUnresolvedReason::*;
+
+    let scope = ScopedArticleNumber {
+        endpoint_id: ProviderEndpointId::new(1).unwrap(),
+        group_id: GroupId::new(1).unwrap(),
+        epoch_id: EpochId::new(1).unwrap(),
+        article_number: 1,
+    };
+    let range = 1..=9;
+    let cases: &[(&[u8], _, _)] = &[
+        (b"4\tshort", MissingColumns, Some(4)),
+        (b"+1", InvalidArticleNumber, None),
+        (b"18446744073709551616", InvalidArticleNumber, None),
+        (b"10", OutOfRangeArticleNumber, None),
+        (b"5\ts\tf\td\t<bad id>\t\t0\t0", InvalidMessageId, Some(5)),
+        (b"6\ts\tf\td\t<id>\t\t-1\t0", InvalidBytes, Some(6)),
+        (b"7\ts\tf\td\t<id>\t\t1\t", InvalidLines, Some(7)),
+        (b"8\ts\tf\td\t<\xff>\t\t1\t0", InvalidUtf8, Some(8)),
+    ];
+    let mut chunk = Overview::default();
+    for &(line, reason, number) in cases {
+        let err = parse_overview(line, scope, &range).unwrap_err();
+        assert_eq!(err, reason);
+        chunk.record_unresolved(line.to_vec(), err, &range);
+        let sample = chunk.unresolved_stats.samples.last().unwrap();
+        assert_eq!((sample.reason, sample.article_number), (reason, number));
+    }
+    assert_eq!(chunk.unresolved_numbers, [4, 5, 6, 7, 8]);
+    let row = parse_overview(b"3\t\xff\tf\td\t<id>\t\t0\t1\tXref: extra", scope, &range).unwrap();
+    assert_eq!(row.subject, [0xff]);
+    assert_eq!((row.bytes, row.lines), (0, 1));
+}
+
+#[test]
+fn overview_samples_bound_and_redact_field_contents() {
+    let line = b"1\tAUTHINFO PASS hunter2\tAuthorization: Bearer token\x01".repeat(120);
+    let mut chunk = Overview::default();
+    for _ in 0..20 {
+        chunk.record_unresolved(
+            line.clone(),
+            OverviewUnresolvedReason::InvalidMessageId,
+            &(1..=9),
+        );
+    }
+    let stats = &chunk.unresolved_stats;
+    assert_eq!(stats.total, 20);
+    assert_eq!(stats.samples.len(), 16);
+    let preview = &stats.samples[0].preview;
+    assert!(preview.starts_with(r"*\t*\t*\x01"));
+    assert!(preview.len() <= 160);
+    assert!(preview.bytes().all(|b| b.is_ascii_graphic()));
+    for secret in [
+        "AUTHINFO",
+        "PASS",
+        "hunter2",
+        "Authorization",
+        "Bearer",
+        "token",
+    ] {
+        assert!(!preview.contains(secret));
+    }
+}
+
+// A missing final dot lets the test hold a real TLS read pending until cancellation.
+async fn scripted_overview(rows: String) -> (Client, GroupInfo, tokio::task::JoinHandle<()>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), false);
+    endpoint.credentials = None;
+    let acceptor = tls_acceptor(&cert);
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut wire = acceptor.accept(tcp).await.unwrap();
+        wire.write_all(b"200 ready\r\n").await.unwrap();
+        for (command, reply) in [
+            (
+                "CAPABILITIES\r\n",
+                "101 capabilities\r\nVERSION 2\r\nOVER\r\n.\r\n",
+            ),
+            ("GROUP alt.test\r\n", "211 9 1 9 alt.test\r\n"),
+            ("OVER 1-9\r\n", "224 overview\r\n"),
+        ] {
+            let mut buf = vec![0; command.len()];
+            wire.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, command.as_bytes());
+            wire.write_all(reply.as_bytes()).await.unwrap();
+        }
+        wire.write_all(rows.as_bytes()).await.unwrap();
+        wire.flush().await.unwrap();
+        let _ = wire.read_u8().await;
+    });
+    let pool = Pool::new(endpoint, NonZeroUsize::MIN).unwrap();
+    let mut client = pool.acquire().await.unwrap();
+    let info = client
+        .group(
+            "alt.test",
+            GroupId::new(1).unwrap(),
+            EpochId::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    (client, info, server)
+}
+
+#[tokio::test]
+async fn overview_stream_reports_chunk_and_stream_totals() {
+    let rows = [
+        "1\ts\tf\td\t<one>\t\t1\t2",
+        "4\ts\tf\td\tbad\t\t1\t2",
+        "2\ts\tf\td\t<two>\t\tx\t2",
+        "4\ts\tf\td\tbad\t\t1\t2",
+        "3\ts\tf\td\t<three>\t\t1\t2\textra",
+    ];
+    let (mut client, info, server) =
+        scripted_overview(format!("{}\r\n.\r\n", rows.join("\r\n"))).await;
+    let mut chunks = Vec::new();
+    let summary = client
+        .overview_stream(info.low, info.high, 2, |chunk| {
+            assert_eq!(
+                chunk.unresolved_stats.total as usize,
+                chunk.unresolved.len()
+            );
+            chunks.push((
+                chunk.records.len(),
+                chunk.unresolved.len(),
+                chunk.unresolved_numbers,
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        chunks,
+        [(1, 1, vec![4]), (0, 2, vec![2, 4]), (1, 0, vec![])]
+    );
+    assert_eq!(
+        summary.total_bytes,
+        rows.iter().map(|s| s.len() as u64).sum::<u64>()
+    );
+    assert_eq!((summary.total_records, summary.total_unresolved), (2, 3));
+    assert_eq!(summary.unresolved_numbers, [2, 4]);
+    let stats = summary.unresolved_stats;
+    assert_eq!(stats.total, 3);
+    assert_eq!(
+        stats.by_reason[&OverviewUnresolvedReason::InvalidMessageId],
+        2
+    );
+    assert_eq!(stats.by_reason[&OverviewUnresolvedReason::InvalidBytes], 1);
+    assert_eq!(
+        stats
+            .samples
+            .iter()
+            .map(|s| s.article_number)
+            .collect::<Vec<_>>(),
+        [Some(4), Some(2), Some(4)]
+    );
+    assert!(client.ready);
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn overview_callback_errors_retire_mid_block_and_after_the_dot() {
+    for chunk_size in [0, 10] {
+        let (mut client, info, server) =
+            scripted_overview("1\tshort\r\n2\tshort\r\n.\r\n".into()).await;
+        let error = client
+            .overview_stream(info.low, info.high, chunk_size, |chunk| {
+                assert_eq!(chunk.unresolved.len(), if chunk_size == 0 { 1 } else { 2 });
+                Err(Error::Configuration)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Configuration));
+        assert!(!client.ready);
+        drop(client);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelling_pending_overview_read_retires_session() {
+    let (mut client, info, server) = scripted_overview("1\tshort\r\n".into()).await;
+    let delivered = tokio::sync::Notify::new();
+    tokio::select! {
+        result = client.overview_stream(info.low, info.high, 1, |_| {
+            delivered.notify_one();
+            Ok(())
+        }) => panic!("unexpected stream completion: {result:?}"),
+        () = delivered.notified() => {}
+    }
+    assert!(!client.ready);
+    let pool = client.pool.clone();
+    drop(client);
+    assert!(pool.0.idle.lock().unwrap().is_empty());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn unresolved_limit_spans_chunks() {
+    let (mut client, info, server) =
+        scripted_overview("1\tshort\r\n".repeat(MAX_OVERVIEW_UNRESOLVED + 1) + ".\r\n").await;
+    let mut delivered = 0;
+    let result = client
+        .overview_stream(info.low, info.high, 64, |chunk| {
+            assert_eq!(chunk.unresolved_stats.samples.len(), 16);
+            delivered += chunk.unresolved.len();
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(Error::Limit)));
+    assert_eq!(delivered, MAX_OVERVIEW_UNRESOLVED);
+    assert!(!client.ready);
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn directory_commands_validate_wildmats_and_reuse_the_session() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), false);
+    endpoint.credentials = None;
+    let acceptor = tls_acceptor(&cert);
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut wire = acceptor.accept(tcp).await.unwrap();
+        wire.write_all(b"200 ready\r\n").await.unwrap();
+        for (command, reply) in [
+            ("CAPABILITIES", "101 capabilities\r\nVERSION 2\r\n.\r\n"),
+            (
+                "LIST ACTIVE alt.*",
+                "215 listing\r\nalt.test 14 9 y\r\nmalformed\r\nalt.empty 0 0 n\r\nalt.expired 99 100 m\r\n.\r\n",
+            ),
+            (
+                "LIST NEWSGROUPS",
+                "215 listing\r\nalt.test\t  A test group  \r\n.\r\n",
+            ),
+            ("LIST NEWSGROUPS alt.*", "501 unsupported\r\n"),
+            ("LIST ACTIVE", "215 listing\r\n.\r\n"),
+        ] {
+            let expected = format!("{command}\r\n");
+            let mut bytes = vec![0; expected.len()];
+            wire.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, expected.as_bytes());
+            wire.write_all(reply.as_bytes()).await.unwrap();
+            wire.flush().await.unwrap();
+        }
+    });
+    let pool = Pool::new(endpoint, NonZeroUsize::MIN).unwrap();
+    let mut client = pool.acquire().await.unwrap();
+    for invalid in ["", "a b", "a\r\nQUIT", &"a".repeat(257)] {
+        assert!(matches!(
+            client.list_active(Some(invalid)).await,
+            Err(Error::Configuration)
+        ));
+        assert!(matches!(
+            client.list_newsgroups(Some(invalid)).await,
+            Err(Error::Configuration)
+        ));
+    }
+    let rows = client.list_active(Some("alt.*")).await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (
+                &*r.group_name,
+                r.high,
+                r.low,
+                r.estimated_articles,
+                &*r.status
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("alt.test", 14, 9, 6, "y"),
+            ("alt.empty", 0, 0, 0, "n"),
+            ("alt.expired", 99, 100, 0, "m")
+        ]
+    );
+    assert_eq!(
+        client.list_newsgroups(None).await.unwrap(),
+        [("alt.test".into(), "A test group".into())]
+    );
+    assert!(
+        client
+            .list_newsgroups(Some("alt.*"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(client);
+    assert!(
+        pool.acquire()
+            .await
+            .unwrap()
+            .list_active(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn xover_420_returns_empty_and_reuses_the_session() {
+    check_empty_overview_reply("XOVER", "VERSION 2\r\n").await;
+}
+
+#[tokio::test]
+async fn over_420_returns_empty_and_reuses_the_session() {
+    check_empty_overview_reply("OVER", "VERSION 2\r\nOVER\r\n").await;
+}
+
+async fn check_empty_overview_reply(verb: &'static str, capabilities: &'static str) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), false);
+    endpoint.credentials = None;
+    let acceptor = tls_acceptor(&cert);
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut wire = acceptor.accept(tcp).await.unwrap();
+        wire.write_all(b"200 ready\r\n").await.unwrap();
+        let caps = format!("101 capabilities\r\n{capabilities}.\r\n");
+        let empty_range = format!("{verb} 10-11");
+        let next_range = format!("{verb} 12-12");
+        for (command, reply) in [
+            ("CAPABILITIES", caps.as_str()),
+            ("GROUP alt.test", "211 1 10 12 alt.test\r\n"),
+            (empty_range.as_str(), "420 No article(s) selected\r\n"),
+            (
+                next_range.as_str(),
+                "224 overview follows\r\n12\tSubject\tposter@example.org\tFri, 1 May 2026 12:00:00 +0000\t<12@example.org>\t\t100\t2\r\n.\r\n",
+            ),
+            ("QUIT", "205 closing connection\r\n"),
+        ] {
+            let expected = format!("{command}\r\n");
+            let mut bytes = vec![0; expected.len()];
+            wire.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, expected.as_bytes());
+            wire.write_all(reply.as_bytes()).await.unwrap();
+            wire.flush().await.unwrap();
+        }
+    });
+
+    let pool = Pool::new(endpoint, NonZeroUsize::MIN).unwrap();
+    let mut client = pool.acquire().await.unwrap();
+    let group = GroupId::new(1).unwrap();
+    let epoch = EpochId::new(1).unwrap();
+    let info = client.group("alt.test", group, epoch).await.unwrap();
+    let gap_end = ScopedArticleNumber {
+        article_number: 11,
+        ..info.low
+    };
+    let empty = client.overview(info.low, gap_end).await.unwrap();
+    assert!(empty.records.is_empty());
+    assert!(empty.unresolved.is_empty());
+
+    let next = client.overview(info.high, info.high).await.unwrap();
+    assert_eq!(next.records.len(), 1);
+    assert_eq!(next.records[0].number, info.high);
+    assert_eq!(next.records[0].message_id, "<12@example.org>");
+    assert!(next.unresolved.is_empty());
+    client.quit().await.unwrap();
+    server.await.unwrap();
+}
 
 #[test]
 fn mozilla_roots_and_custom_pem() {

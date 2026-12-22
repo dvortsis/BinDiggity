@@ -1,16 +1,16 @@
 //! Phase 5 HTTP integration gate with a TLS NNTP server and private storage.
-use rustls::RootCertStore;
-use rustls_pki_types::CertificateDer;
-use schmooze_contracts::{FileId, ProviderEndpointId};
-use schmooze_engine::{
+use bindiggity_contracts::{FileId, ProviderEndpointId};
+use bindiggity_engine::{
     catalog::SqliteCatalog,
     nntp::{Endpoint, Pool},
     storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager},
 };
-use schmooze_nntp_sim::{SimArticle, SimConfig, SimGroup, SimHandle, SimServer};
-use schmooze_server::{
+use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimHandle, SimServer};
+use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router, random_256bit_hex,
 };
+use rustls::RootCertStore;
+use rustls_pki_types::CertificateDer;
 use serde_json::{Value, json};
 use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -24,7 +24,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "schmooze_phase5_gate_{label}_{}_{}",
+            "bindiggity_phase5_gate_{label}_{}_{}",
             std::process::id(),
             Uuid::new_v4()
         ));
@@ -329,7 +329,9 @@ async fn fixture() -> Fixture {
         csrf: boot.json()["csrf_token"].as_str().unwrap().into(),
     };
 
-    state.attach_storage_and_pools(root.clone(), vec![pool(endpoint, &sim, sim.addr.port())]);
+    state
+        .attach_storage_and_pools(root.clone(), vec![pool(endpoint, &sim, sim.addr.port())])
+        .unwrap();
     let runner = state.start_job_runner();
     let crawl = json!({"kind":"header_crawl","payload":{"group_name":group_name,"group_id":group_id,"epoch_id":epoch_id,"chunk_size":3}});
     Fixture {
@@ -342,6 +344,436 @@ async fn fixture() -> Fixture {
         runner,
         _temp: tmp,
     }
+}
+
+#[tokio::test]
+async fn sync_directory_over_tls_preserves_other_groups_on_wildmat_update() {
+    let f = fixture().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            .accept(stream)
+            .await
+            .unwrap();
+        tls.write_all(b"200 ready\r\n").await.unwrap();
+        for (command, reply) in [
+            ("CAPABILITIES", "101 ok\r\nVERSION 2\r\n.\r\n"),
+            (
+                "LIST ACTIVE",
+                "215 ok\r\nalt.first 5 1 y\r\nalt.second 2 1 n\r\n.\r\n",
+            ),
+            (
+                "LIST ACTIVE alt.first",
+                "215 ok\r\nalt.first 9 1 m\r\n.\r\n",
+            ),
+            (
+                "LIST NEWSGROUPS alt.first",
+                "215 ok\r\nalt.first  Example Description\r\n.\r\n",
+            ),
+        ] {
+            let expected = format!("{command}\r\n");
+            let mut input = vec![0; expected.len()];
+            tls.read_exact(&mut input).await.unwrap();
+            assert_eq!(input, expected.as_bytes());
+            tls.write_all(reply.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+        }
+    });
+    let endpoint = Endpoint {
+        id: ProviderEndpointId(1),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        server_name: "localhost".into(),
+        roots,
+        credentials: None,
+        compress: false,
+    };
+    f.state
+        .attach_storage_and_pools(
+            f.root.clone(),
+            vec![Arc::new(
+                Pool::new(endpoint, 1.try_into().unwrap()).unwrap(),
+            )],
+        )
+        .unwrap();
+    let c = &f.client;
+    let full = c
+        .api("POST", "groups/directory/sync", Some(json!({})), 200)
+        .await;
+    assert_eq!(full["endpoints"][0]["total_groups"], 2);
+    let partial = c
+        .api(
+            "POST",
+            "groups/directory/sync",
+            Some(json!({"endpoint_id":"1","wildmat":"alt.first","include_descriptions":true})),
+            200,
+        )
+        .await;
+    assert_eq!(partial["endpoints"][0]["descriptions_count"], 1);
+    server.await.unwrap();
+    let result = c
+        .api("GET", "groups/directory?sort=name_asc", None, 200)
+        .await;
+    assert_eq!(result["total"], 2);
+    assert_eq!(result["items"][0]["estimated_articles"], 9);
+    assert_eq!(result["items"][0]["description"], "Example Description");
+}
+
+#[tokio::test]
+async fn directory_offline_unfollow_retry_and_remove_group() {
+    let f = fixture().await;
+    let c = &f.client;
+    let id = f.crawl["payload"]["group_id"].as_str().unwrap();
+    let group = format!("groups/{id}");
+    set_switch(c, "offline_mode", true).await;
+    c.api(
+        "POST",
+        "groups/directory/sync",
+        Some(json!({"endpoint_id":"1"})),
+        503,
+    )
+    .await;
+    let page = c
+        .api(
+            "GET",
+            "groups/directory?endpoint_id=1&crawled_only=true",
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(page["total"], 0);
+    let listed = c.api("GET", "groups", None, 200).await;
+    assert_eq!(listed["groups"][0]["endpoint_ids"], json!(["1"]));
+    assert!(listed["groups"][0]["catalog_stats"].is_null());
+    assert_eq!(
+        c.api("PATCH", &group, Some(json!({"followed":false})), 200)
+            .await["followed"],
+        false
+    );
+    let job = c.api("POST", "jobs", Some(f.crawl.clone()), 201).await["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.api("POST", &format!("jobs/{job}/cancel"), Some(json!({})), 200)
+        .await;
+    let retried = c
+        .api("POST", &format!("jobs/{job}/retry"), Some(json!({})), 200)
+        .await;
+    assert_eq!(retried["job"]["state"], "queued");
+    assert!(retried["job"]["failure_class"].is_null());
+    assert_eq!(
+        c.api(
+            "POST",
+            &format!("{group}/remove/plan"),
+            Some(json!({})),
+            200
+        )
+        .await["active_jobs"],
+        1
+    );
+    c.api(
+        "DELETE",
+        &group,
+        Some(json!({"confirmed":false,"delete_local_copies":false})),
+        400,
+    )
+    .await;
+    c.api(
+        "DELETE",
+        &group,
+        Some(json!({"confirmed":true,"delete_local_copies":false})),
+        200,
+    )
+    .await;
+    assert_eq!(
+        c.api("GET", &format!("jobs/{job}"), None, 200).await["state"],
+        "cancelled"
+    );
+    assert_eq!(c.api("GET", "groups", None, 200).await["groups"], json!([]));
+    let replacement = c
+        .api(
+            "POST",
+            "groups",
+            Some(json!({"endpoint_id":"1","group_name":"alt.replacement","followed":true})),
+            200,
+        )
+        .await;
+    assert_ne!(
+        replacement["group"]["group_id"],
+        f.crawl["payload"]["group_id"]
+    );
+    assert_ne!(replacement["epoch_id"], f.crawl["payload"]["epoch_id"]);
+    c.api("POST", &format!("jobs/{job}/retry"), Some(json!({})), 400)
+        .await;
+    assert_eq!(
+        c.api("GET", &format!("jobs/{job}"), None, 200).await["state"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn confirmed_group_removal_evicts_media_and_deletes_managed_copies() {
+    let f = fixture().await;
+    let c = &f.client;
+    let job = c.api("POST", "jobs", Some(f.crawl.clone()), 201).await;
+    c.succeeded(&job["job_id"]).await;
+    let rows = files(c).await;
+    let file = &rows[0]["file_id"];
+    let id = FileId(file.as_str().unwrap().parse().unwrap());
+    let download = c
+        .api(
+            "POST",
+            "downloads",
+            Some(json!({"file_id":file,"dest_rel_path":"album/local.jpg"})),
+            201,
+        )
+        .await;
+    c.succeeded(&download["jobs"][0]["job_id"]).await;
+    let path = f.root.path().join("downloads/album/local.jpg");
+    assert!(path.is_file());
+    assert_eq!(c.get(&format!("/api/v1/media/{id}")).await.status, 200);
+    f.state.media.insert_bytes(id, vec![1, 2, 3]);
+    let group = format!(
+        "groups/{}",
+        f.crawl["payload"]["group_id"].as_str().unwrap()
+    );
+    let plan = c
+        .api(
+            "POST",
+            &format!("{group}/remove/plan"),
+            Some(json!({})),
+            200,
+        )
+        .await;
+    assert_eq!(plan["local_copies_count"], 1);
+    let removed = c
+        .api(
+            "DELETE",
+            &group,
+            Some(json!({"confirmed":true,"delete_local_copies":true,"override_protections":true})),
+            200,
+        )
+        .await;
+    assert_eq!(removed["deleted_files"], 4);
+    assert!(removed["failed_local_paths"].as_array().unwrap().is_empty());
+    assert!(!path.exists());
+    assert!(f.state.media.get(id).is_none());
+    assert_eq!(f.state.media_coordinator.cache_stats().payload_entries, 0);
+    c.api("GET", &format!("files/{id}"), None, 404).await;
+}
+
+#[tokio::test]
+async fn partial_group_removal_preserves_replaced_copy_and_retry_group() {
+    let f = fixture().await;
+    let c = &f.client;
+    let crawl = c.api("POST", "jobs", Some(f.crawl.clone()), 201).await;
+    c.succeeded(&crawl["job_id"]).await;
+    let files = files(c).await;
+    let id = &files[0]["file_id"];
+    for dest in ["changed.jpg", "verified.jpg"] {
+        let download = c
+            .api(
+                "POST",
+                "downloads",
+                Some(json!({"file_id":id,"dest_rel_path":dest})),
+                201,
+            )
+            .await;
+        c.succeeded(&download["jobs"][0]["job_id"]).await;
+    }
+    let path = f.root.path().join("downloads/changed.jpg");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"new").unwrap();
+    let group = format!(
+        "groups/{}",
+        f.crawl["payload"]["group_id"].as_str().unwrap()
+    );
+    let request = json!({"confirmed":true,"override_protections":true,"delete_local_copies":true});
+    let partial = c.api("DELETE", &group, Some(request.clone()), 200).await;
+    assert_eq!(partial["deleted_files"], 3);
+    assert_eq!(
+        partial["failed_local_paths"],
+        json!(["downloads/changed.jpg"])
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert!(!f.root.path().join("downloads/verified.jpg").exists());
+    let copies = f.state.catalog.list_local_copies().unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].managed_rel_path, "downloads/changed.jpg");
+    let plan = c
+        .api(
+            "POST",
+            &format!("{group}/remove/plan"),
+            Some(json!({})),
+            200,
+        )
+        .await;
+    assert_eq!(plan["exclusive_files"], 1);
+    std::fs::write(&path, original).unwrap();
+    let completed = c.api("DELETE", &group, Some(request), 200).await;
+    assert_eq!(completed["failed_local_paths"], json!([]));
+    assert_eq!(completed["deleted_files"], 1);
+    assert!(!path.exists());
+    assert!(f.state.catalog.list_local_copies().unwrap().is_empty());
+    assert_eq!(c.api("GET", "groups", None, 200).await["groups"], json!([]));
+}
+
+#[tokio::test]
+async fn browse_singletons_permissions_and_execute_manifest() {
+    use bindiggity_contracts::{ContentType, MembershipId, SetId};
+    let f = fixture().await;
+    let c = &f.client;
+    let job = c.api("POST", "jobs", Some(f.crawl.clone()), 201).await;
+    c.succeeded(&job["job_id"]).await;
+    let rows = files(c).await;
+    assert_eq!(rows.len(), 3);
+    let raw = rows[0]["file_id"].as_str().unwrap();
+    let id = FileId(raw.parse().unwrap());
+    f.state
+        .catalog
+        .upsert_set_with_members(
+            SetId(77),
+            "Test",
+            ContentType::Photos,
+            &[(MembershipId(101), id, 0)],
+        )
+        .unwrap();
+    let mut query = ast();
+    query["projection"] = json!("sets");
+    query["page_size"] = json!(1);
+    let first = c.api("POST", "query", Some(query.clone()), 200).await;
+    assert_eq!(first["total_distinct"], 3);
+    assert_eq!(first["items"][0]["set_id"], "77");
+    for key in ["user_confirmed", "sequence_locked", "membership_locked"] {
+        assert!(first["items"][0][key].is_boolean());
+    }
+    let second = c
+        .api(
+            "POST",
+            "query",
+            Some(json!({"ast":query,"cursor":first["next_cursor"]})),
+            200,
+        )
+        .await;
+    assert_eq!(second["items"][0]["is_singleton"], true);
+    assert_ne!(second["items"][0]["file_id"], id.to_string());
+    let path = format!("files/{raw}");
+    assert_eq!(c.api("GET", &path, None, 200).await["file_id"], raw);
+    c.api("GET", "files/999999", None, 404).await;
+    let hidden = rows[1]["file_id"].as_str().unwrap();
+    let blocked = rows[2]["file_id"].as_str().unwrap();
+    for (axis, target) in [("hide", hidden), ("block", blocked)] {
+        c.api(
+            "POST",
+            "policies",
+            Some(json!({"axis":axis,"target_kind":"logical_file","target_id":target})),
+            200,
+        )
+        .await;
+        c.api("GET", &format!("files/{target}"), None, 403).await;
+    }
+    let selection = c
+        .api(
+            "POST",
+            "selections",
+            Some(json!({"action_kind":"remove_from_set","file_ids":[raw,hidden,blocked,raw]})),
+            201,
+        )
+        .await;
+    assert_eq!(selection["excluded_hidden_count"], 1);
+    assert_eq!(selection["excluded_blocked_count"], 1);
+    assert_eq!(selection["known_bytes"], rows[0]["known_bytes"]);
+    assert_eq!(selection["unknown_size_count"], 0);
+    let execute = format!(
+        "selections/{}/execute",
+        selection["manifest_id"].as_str().unwrap()
+    );
+    c.api("POST", &execute, Some(json!({"confirmed":false})), 400)
+        .await;
+    assert_eq!(
+        c.api("POST", &execute, Some(json!({"confirmed":true})), 200)
+            .await["changed"],
+        1
+    );
+    let set_page = c.api("POST", "query", Some(query), 200).await;
+    assert_eq!(set_page["items"][0]["file_id"], raw);
+    let rules = c.api("GET", "policies", None, 200).await;
+    for rule in rules["rules"].as_array().unwrap() {
+        c.api(
+            "DELETE",
+            &format!("policies/{}", rule["rule_id"]),
+            None,
+            200,
+        )
+        .await;
+    }
+    assert_eq!(files(c).await.len(), 3);
+    let scope = c
+        .api(
+            "POST",
+            "virtual-scopes",
+            Some(json!({"name":"browse","query_ast":ast()})),
+            201,
+        )
+        .await;
+    let scope = &scope["scope"]["scope_id"];
+    c.api("DELETE", &format!("virtual-scopes/{scope}"), None, 200)
+        .await;
+    assert_eq!(
+        c.api("GET", "virtual-scopes", None, 200).await["scopes"],
+        json!([])
+    );
+    for (limit, status) in [(1, 200), (16, 200), (17, 400), (0, 400)] {
+        c.api("POST","settings/profile",Some(json!({"profile_name":"custom","custom_limits":{"max_connections_per_provider":2,"prefetch_window":2,"batch_size":100,"max_concurrent_downloads":limit}})),status).await;
+    }
+    assert_eq!(
+        c.api("GET", "settings/profile", None, 200).await["effective_limits"]["max_concurrent_downloads"],
+        16
+    );
+    let job = c
+        .api(
+            "POST",
+            "downloads",
+            Some(json!({"file_id":raw,"dest_rel_path":"manifest.jpg"})),
+            201,
+        )
+        .await;
+    c.succeeded(&job["jobs"][0]["job_id"]).await;
+    let manifest = c
+        .api(
+            "POST",
+            "selections",
+            Some(json!({"file_ids":[raw],"action_kind":"delete_local_copy"})),
+            201,
+        )
+        .await;
+    c.api(
+        "POST",
+        &format!(
+            "selections/{}/execute",
+            manifest["manifest_id"].as_str().unwrap()
+        ),
+        Some(json!({"confirmed":true})),
+        200,
+    )
+    .await;
+    assert!(!f.root.path().join("downloads/manifest.jpg").exists());
 }
 
 #[tokio::test]
@@ -362,6 +794,13 @@ async fn authenticates_before_extracting_phase_five_requests() {
         ("POST", "jobs/invalid/supplemental-nzb"),
         ("GET", "archives/invalid/entries"),
         ("POST", "archives/invalid/inspect"),
+        ("POST", "query/facets"),
+        ("POST", "query/thread-nodes"),
+        ("POST", "categories/policy"),
+        ("POST", "categories/delete/plan"),
+        ("POST", "categories/delete/execute"),
+        ("GET", "settings/ui-preferences"),
+        ("POST", "settings/ui-preferences"),
         ("GET", "saved-searches"),
         ("POST", "saved-searches"),
         ("DELETE", "saved-searches/invalid"),
@@ -926,7 +1365,7 @@ async fn effective_blocks_revoke_live_ranges_and_release_both_caches() {
     let raw = row["file_id"].as_str().unwrap();
     let file = FileId(raw.parse().unwrap());
     let location: i64 = {
-        let db = schmooze_engine::catalog::open_contained_catalog(&f.root.path().join("catalog"))
+        let db = bindiggity_engine::catalog::open_contained_catalog(&f.root.path().join("catalog"))
             .unwrap();
         db.conn
             .execute_batch(
@@ -985,7 +1424,7 @@ async fn effective_blocks_revoke_live_ranges_and_release_both_caches() {
         assert_eq!(f.state.media_coordinator.cache_stats().payload_entries, 0);
         assert_eq!(c.get(&path).await.status, 403);
         assert!(matches!(
-            schmooze_engine::downloads::download_and_publish(
+            bindiggity_engine::downloads::download_and_publish(
                 &f.root,
                 &f.state.catalog,
                 &[],
@@ -994,7 +1433,7 @@ async fn effective_blocks_revoke_live_ranges_and_release_both_caches() {
                 "denied.jpg"
             )
             .await,
-            Err(schmooze_contracts::ContractError::Unauthorized(_))
+            Err(bindiggity_contracts::ContractError::Unauthorized(_))
         ));
         let toggle = format!("policies/{rule}/toggle");
         c.api("POST", &toggle, Some(json!({"enabled":false})), 200)
@@ -1051,4 +1490,193 @@ async fn bulk_route_body_limits_and_unknown_switch_status() {
         .status,
         413
     );
+}
+
+#[tokio::test]
+async fn contextual_facets_thread_pages_and_bulk_category_actions() {
+    let f = fixture().await;
+    let c = &f.client;
+    let job = c.api("POST", "jobs", Some(f.crawl.clone()), 201).await;
+    c.succeeded(&job["job_id"]).await;
+
+    let scope = json!({"scope":"followed_groups"});
+    let base = json!({"scope":scope,"hide_known_incomplete":false,"evaluated_at_utc_secs":1797163200,"timezone_offset_secs":3600});
+    let mut facets = base.clone();
+    facets["dimensions"] = json!(["content_type", "extension", "group_name"]);
+    facets["content_type"] = json!("photos");
+    let grouped = c.api("POST", "query/facets", Some(facets), 200).await;
+    assert_eq!(grouped["total_matching"], 3);
+    let types = grouped["facets"][0]["buckets"].as_array().unwrap();
+    let archive = &types.iter().find(|b| b["value"] == "archives").unwrap()["predicate"];
+    assert_eq!(grouped["facets"][1]["buckets"][0]["file_count"], 3);
+    assert_eq!(
+        grouped["facets"][2]["buckets"][0]["value"],
+        "alt.binaries.photos"
+    );
+    let levels = json!([{"key":"content_type","sort_by":"count","direction":"desc"},{"key":"extension","sort_by":"label","direction":"asc"}]);
+    let mut thread = base.clone();
+    thread["levels"] = levels.clone();
+    thread["path"] = json!([]);
+    thread["leaf_sort_keys"] = json!([]);
+    thread["page_size"] = json!(1);
+    let page = c
+        .api("POST", "query/thread-nodes", Some(thread.clone()), 200)
+        .await;
+    assert_eq!(page["branches"][0]["value"], "photos");
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    thread["cursor"] = json!(cursor);
+    let page = c
+        .api("POST", "query/thread-nodes", Some(thread.clone()), 200)
+        .await;
+    assert_eq!(page["branches"][0]["value"], "archives");
+    let group = json!({"group_name":"alt.binaries.photos","endpoint_id":"1","followed":false});
+    c.api("POST", "groups", Some(group.clone()), 200).await;
+    assert_eq!(
+        c.api("POST", "query/thread-nodes", Some(thread.clone()), 409)
+            .await["error"],
+        "stale_revision"
+    );
+    let mut group = group;
+    group["followed"] = json!(true);
+    c.api("POST", "groups", Some(group.clone()), 200).await;
+    thread["cursor"] = Value::Null;
+    let page = c
+        .api("POST", "query/thread-nodes", Some(thread.clone()), 200)
+        .await;
+    thread["cursor"] = page["next_cursor"].clone();
+    // An idempotent follow preserves the current snapshot.
+    c.api("POST", "groups", Some(group), 200).await;
+    c.api("POST", "query/thread-nodes", Some(thread.clone()), 200)
+        .await;
+    let stale = thread.clone();
+    thread["cursor"] = Value::Null;
+    thread["path"] =
+        json!([{"key":"content_type","value":"photos"},{"key":"extension","value":"jpg"}]);
+    let leaf = c.api("POST", "query/thread-nodes", Some(thread), 200).await;
+    assert_eq!(leaf["total_distinct"], 3);
+    let file = &leaf["files"][0];
+    assert_eq!(file["group_names"], json!(["alt.binaries.photos"]));
+    let name = file["display_filename"].as_str().unwrap();
+    let id = FileId(file["file_id"].as_str().unwrap().parse().unwrap());
+    let prefs = json!({"threaded_view_levels":levels,"show_sizes":true});
+    assert_eq!(
+        c.api("GET", "settings/ui-preferences", None, 200).await,
+        json!({})
+    );
+    c.api("POST", "settings/ui-preferences", Some(prefs.clone()), 200)
+        .await;
+    assert_eq!(
+        c.api("GET", "settings/ui-preferences", None, 200).await,
+        prefs
+    );
+    let config = levels.to_string();
+    let saved=c.api("POST","saved-searches",Some(json!({"name":"Releases","presentation":"threaded","query_ast":ast(),"thread_config_json":config})),201).await;
+    assert_eq!(saved["search"]["thread_config_json"], config);
+    assert_eq!(
+        c.api("GET", "saved-searches", None, 200).await["searches"][0]["thread_config_json"],
+        config
+    );
+
+    let mut archive_query = ast();
+    archive_query["content_type"] = json!("archives");
+    let archive_rows = c.api("POST", "query", Some(archive_query), 200).await;
+    let archive_id = FileId(
+        archive_rows["items"][0]["file_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    f.state.media.insert_bytes(archive_id, vec![1, 2, 3]);
+    let blocked = c
+        .api(
+            "POST",
+            "categories/policy",
+            Some(json!({"action":"block","predicates":[archive,archive],"mode":"combined"})),
+            200,
+        )
+        .await;
+    assert!(f.state.media.get(archive_id).is_none());
+    assert_eq!(
+        c.get(&format!("/api/v1/media/{archive_id}")).await.status,
+        403
+    );
+    assert_eq!(blocked["affected_files"], 1);
+    assert_eq!(blocked["rule_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        c.api("POST", "query/thread-nodes", Some(stale), 409).await["error"],
+        "stale_revision"
+    );
+    c.api(
+        "POST",
+        "categories/policy",
+        Some(json!({"action":"protect","predicates":[archive]})),
+        400,
+    )
+    .await;
+    c.api(
+        "POST",
+        "categories/policy",
+        Some(json!({"action":"hide","predicates":[]})),
+        400,
+    )
+    .await;
+
+    let download = c
+        .api(
+            "POST",
+            "downloads",
+            Some(json!({"file_id":file["file_id"],"dest_rel_path":"category/one.jpg"})),
+            201,
+        )
+        .await;
+    c.succeeded(&download["jobs"][0]["job_id"]).await;
+    assert_eq!(c.get(&format!("/api/v1/media/{id}")).await.status, 200);
+    f.state.media.insert_bytes(id, vec![1, 2, 3]);
+    let mut delete = json!({"scope":scope,"content_type":"photos","predicates":[{"node":"leaf","value":{"op":"eq","field":"filename","value":name}}]});
+    let plan = c
+        .api("POST", "categories/delete/plan", Some(delete.clone()), 200)
+        .await;
+    assert_eq!(plan["matching_files"], 1);
+    assert_eq!(plan["eligible_files"], 0);
+    assert_eq!(plan["local_copies_count"], 1);
+    assert_eq!(plan["local_copies_bytes"], 3);
+    c.api(
+        "POST",
+        "categories/delete/execute",
+        Some(delete.clone()),
+        400,
+    )
+    .await;
+    assert!(f.root.path().join("downloads/category/one.jpg").is_file());
+    delete["confirmed"] = json!(true);
+    delete["delete_local_copies"] = json!(true);
+    let path = f.root.path().join("downloads/category/one.jpg");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"new").unwrap();
+    let partial = c
+        .api(
+            "POST",
+            "categories/delete/execute",
+            Some(delete.clone()),
+            200,
+        )
+        .await;
+    assert_eq!(partial["deleted_files"], 0);
+    assert_eq!(
+        partial["failed_local_paths"],
+        json!(["downloads/category/one.jpg"])
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!(f.state.catalog.list_local_copies().unwrap().len(), 1);
+    assert!(f.state.media.get(id).is_some());
+    std::fs::write(&path, original).unwrap();
+    let result = c
+        .api("POST", "categories/delete/execute", Some(delete), 200)
+        .await;
+    assert_eq!(result["deleted_files"], 1);
+    assert_eq!(result["skipped_protected_files"], 0);
+    assert!(f.state.media.get(id).is_none());
+    assert!(!f.root.path().join("downloads/category/one.jpg").exists());
+    c.api("GET", &format!("files/{id}"), None, 404).await;
 }

@@ -2,6 +2,21 @@ export const CURRENT_SEMANTIC_VERSION = 1 as const;
 
 export type DecimalId = string;
 
+export type CrawlDirection = "forward" | "backward";
+
+export interface HeaderCrawlPayload {
+  group_name: string;
+  group_id: DecimalId;
+  epoch_id: DecimalId;
+  chunk_size?: number;
+  initial_window?: number;
+  backfill?: boolean;
+  direction?: CrawlDirection;
+  range_start?: number;
+  range_end?: number;
+  backfill_count?: number;
+}
+
 export type ContentType = "photos" | "videos" | "archives" | "unidentified";
 export type Projection = "files" | "sets";
 export type Presentation = "grid" | "details" | "threaded" | "gallery";
@@ -82,6 +97,7 @@ export interface QueryPublicationMeta {
 
 export interface FileRowDto {
   file_id: DecimalId;
+  is_singleton?: boolean;
   content_type: ContentType;
   display_filename: string | null;
   extension: string | null;
@@ -95,6 +111,9 @@ export interface FileRowDto {
 
 export interface SetRowDto {
   set_id: DecimalId;
+  user_confirmed?: boolean;
+  membership_locked?: boolean;
+  sequence_locked?: boolean;
   title: string | null;
   content_type: ContentType;
   set_tag: string | null;
@@ -137,6 +156,10 @@ export type ActionKind =
 
 export interface SelectionResponse {
   manifest_id: DecimalId;
+  known_bytes?: number;
+  unknown_size_count?: number;
+  excluded_blocked_count?: number;
+  excluded_hidden_count?: number;
   digest_hex: string;
   meta: QueryPublicationMeta;
 }
@@ -145,6 +168,191 @@ export interface NewsgroupDto {
   group_id: DecimalId;
   group_name: string;
   followed: boolean;
+  endpoint_ids?: DecimalId[];
+  estimated_articles?: number | null;
+  description?: string | null;
+  catalog_stats?: GroupCatalogStatsDto | null;
+}
+
+export interface GroupCatalogStatsDto {
+  observed_articles: number;
+  total_files: number;
+  photos: number;
+  videos: number;
+  archives: number;
+  unidentified: number;
+}
+
+export interface DirectoryGroupEntryDto {
+  group_name: string;
+  group_id: DecimalId | null;
+  followed: boolean;
+  endpoint_ids: DecimalId[];
+  low_water: number;
+  high_water: number;
+  estimated_articles: number;
+  posting_status: string;
+  description: string | null;
+  synced_at_utc: number;
+  catalog_stats: GroupCatalogStatsDto | null;
+}
+
+export interface DirectorySearchPageDto {
+  items: DirectoryGroupEntryDto[];
+  total: number;
+  last_synced_utc: number | null;
+}
+
+export interface DirectorySyncResponseDto {
+  endpoints: {
+    endpoint_id: DecimalId;
+    total_groups: number;
+    descriptions_count: number;
+    synced_at_utc: number;
+  }[];
+}
+
+export interface GroupRemovalPlanDto {
+  group_id: DecimalId;
+  group_name: string;
+  exclusive_files: number;
+  shared_files_preserved: number;
+  exclusive_articles: number;
+  emptied_sets: number;
+  protected_files: number;
+  bookmarked_files: number;
+  local_copies_count: number;
+  local_copies_bytes: number;
+  active_jobs: number;
+}
+
+export interface GroupRemovalOutcomeDto {
+  group_id: DecimalId;
+  group_name: string;
+  deleted_files: number;
+  shared_files_preserved: number;
+  deleted_articles: number;
+  deleted_sets: number;
+  deleted_file_ids: DecimalId[];
+  deleted_local_paths: string[];
+  failed_local_paths?: string[];
+  meta: QueryPublicationMeta;
+}
+
+export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "date_day" |
+  "age_bucket" | "size_bucket" | "completeness" | "availability" | "set_status" | "set_tag";
+
+export interface FacetBucketDto {
+  value: string | null;
+  label: string;
+  file_count: number;
+  total_known_bytes: number;
+  unknown_size_count: number;
+  predicate: MemberExpr | null;
+}
+
+export interface FacetGroupDto {
+  dimension: FacetDimension;
+  buckets: FacetBucketDto[];
+}
+
+interface GroupedQueryFilter {
+  scope: QueryScope;
+  content_type: ContentType | null;
+  member_selector: MemberExpr | null;
+  search_phrase: string | null;
+  hide_known_incomplete: boolean;
+  evaluated_at_utc_secs: number;
+  timezone_offset_secs: number;
+}
+
+export interface FacetQueryRequest extends GroupedQueryFilter {
+  dimensions: FacetDimension[];
+  limit?: number;
+}
+
+export interface FacetQueryResponse {
+  meta: QueryPublicationMeta;
+  total_matching: number;
+  facets: FacetGroupDto[];
+}
+
+export interface CategoryPolicyResponse {
+  rule_ids: DecimalId[];
+  affected_files: number;
+  meta: QueryPublicationMeta;
+}
+
+export interface CategoryDeletePlanDto {
+  matching_files: number;
+  eligible_files: number;
+  skipped_protected_files: number;
+  local_copies_count: number;
+  local_copies_bytes: number;
+  affected_sets: number;
+  orphan_articles: number;
+}
+
+export interface CategoryDeleteOutcomeDto {
+  deleted_files: number;
+  deleted_articles: number;
+  deleted_sets: number;
+  skipped_protected_files: number;
+  deleted_file_ids?: DecimalId[];
+  deleted_local_paths?: string[];
+  failed_local_paths?: string[];
+  meta: QueryPublicationMeta;
+}
+
+export const THREAD_GROUP_KEYS = ["group_name", "content_type", "extension", "sender", "release_set",
+  "subject_pattern", "date_day", "date_month", "age_bucket", "size_bucket", "completeness", "availability", "set_tag"] as const;
+export type ThreadGroupKey = typeof THREAD_GROUP_KEYS[number];
+export type ThreadSortBy = "count" | "label" | "latest_date" | "total_bytes";
+
+export interface ThreadLevelSpec {
+  key: ThreadGroupKey;
+  sort_by: ThreadSortBy;
+  direction: SortDirection;
+}
+
+export const DEFAULT_THREAD_LEVELS: ThreadLevelSpec[] = [
+  { key: "group_name", sort_by: "count", direction: "desc" },
+  { key: "sender", sort_by: "count", direction: "desc" },
+  { key: "release_set", sort_by: "latest_date", direction: "desc" },
+  { key: "extension", sort_by: "label", direction: "asc" },
+];
+
+export interface ThreadPathSegment {
+  key: ThreadGroupKey;
+  value: string | null;
+  set_id: DecimalId | null;
+}
+
+export interface ThreadBranchNodeDto extends ThreadPathSegment, FacetBucketDto {
+  latest_post_date_utc: number | null;
+}
+
+export interface ThreadFileItemDto extends FileRowDto {
+  set_id: DecimalId | null;
+  set_title: string | null;
+  group_names: string[];
+}
+
+export interface ThreadNodesRequest extends GroupedQueryFilter {
+  levels: ThreadLevelSpec[];
+  path: ThreadPathSegment[];
+  leaf_sort_keys: SortKey[];
+  cursor?: string | null;
+  page_size?: number | null;
+}
+
+export interface ThreadNodesResponse {
+  meta: QueryPublicationMeta;
+  total_distinct: number;
+  next_cursor: string | null;
+  kind: "branches" | "files";
+  branches: ThreadBranchNodeDto[];
+  files: ThreadFileItemDto[];
 }
 
 export interface AuthStatusDto {
@@ -234,7 +442,7 @@ export interface DurableJobDto {
 
 // ---- Phase 5: policies, NZB/archives, workflow, storage/backups, settings ----
 
-export type PolicyAxis = "hide" | "block" | "protect";
+export type PolicyAxis = "hide" | "block" | "protect" | "auto_delete";
 
 export interface PolicyRuleDto {
   rule_id: number;
@@ -283,6 +491,7 @@ export interface ArchiveEntryDto {
 
 export interface SavedSearchDto {
   search_id: number;
+  thread_config_json?: string | null;
   name: string;
   query_ast_json: string;
   presentation: string;

@@ -1,11 +1,11 @@
 use super::SqliteCatalog;
 use super::interface::*;
 use super::repository::{persistence, publication};
-use rusqlite::{Row, params, params_from_iter, types::Value};
-use schmooze_contracts::{
+use bindiggity_contracts::{
     AttributeKey, CURRENT_SEMANTIC_VERSION, ContentType, ContractError, FileId, MembershipId,
     Projection, QueryPublicationMeta, SetId,
 };
+use rusqlite::{OptionalExtension, Row, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +29,7 @@ pub(super) fn content_type_name(kind: ContentType) -> &'static str {
     }
 }
 
-fn content_type(row: &Row<'_>) -> rusqlite::Result<ContentType> {
+pub(super) fn content_type(row: &Row<'_>) -> rusqlite::Result<ContentType> {
     match row.get::<_, String>("content_type")?.as_str() {
         "photos" => Ok(ContentType::Photos),
         "videos" => Ok(ContentType::Videos),
@@ -94,10 +94,70 @@ fn hierarchy_column(key: AttributeKey) -> Result<&'static str, ContractError> {
     }
 }
 
+// CompiledQueryRequest also accepts hand-written SQL and arbitrary bindings.
+// Recognize the common compiler output by exact equality. Its population reads
+// files by primary key, with an empty facts join and EXISTS membership filters.
+// The string checks only choose a candidate to compare, never establish uniqueness.
+pub(super) fn unique_file_query(request: &CompiledQueryRequest) -> bool {
+    use crate::query::{QueryInputs, compile_browse};
+
+    if request.ast.projection != Projection::Files {
+        return false;
+    }
+    let inputs = QueryInputs {
+        unbounded: !request.sql.contains(" LIMIT "),
+        inline_predicate_rules: request
+            .sql
+            .contains("policy_rule_exceptions")
+            .then(Vec::new),
+        ..Default::default()
+    };
+    compile_browse(&request.ast, &inputs)
+        .is_ok_and(|canonical| request.sql == canonical.sql && request.params == canonical.params)
+}
+
+fn distinct_cte(select: &str, key_columns: &str) -> String {
+    format!(
+        "WITH __src AS MATERIALIZED ({select}),
+         __numbered AS (SELECT *, row_number() OVER () AS __bindiggity_ord FROM __src),
+         __distinct AS MATERIALIZED (SELECT *, min(__bindiggity_ord) AS __first_ord FROM __numbered GROUP BY {key_columns} ORDER BY __first_ord)"
+    )
+}
+
+fn ordered_file_page(request: &CompiledQueryRequest, offset: i64) -> Option<String> {
+    if !unique_file_query(request) {
+        return None;
+    }
+    // Page the compiler's outer SELECT directly. Its ORDER BY expressions may
+    // reference population columns (such as f.conflict) absent from the result.
+    let (select, tail) = request.sql.rsplit_once(" ORDER BY ")?;
+    let (order, limit) = match tail.split_once(" LIMIT ") {
+        Some((order, param)) if param == format!("?{}", request.params.len()) => {
+            // A bounded query exposes only its original first LIMIT rows.
+            (order, format!("max(0, {param} - {offset})"))
+        }
+        Some(_) => return None,
+        None => (tail, request.ast.page_size.to_string()),
+    };
+    if order != crate::query::file_order(&request.ast.sort_keys, "f.file_id") {
+        return None;
+    }
+    let size = request.ast.page_size;
+    Some(format!(
+        "{select} ORDER BY {order} LIMIT min({size}, {limit}) OFFSET {offset}"
+    ))
+}
+
+fn read_count(row: &Row<'_>) -> rusqlite::Result<u64> {
+    let count: i64 = row.get(0)?;
+    u64::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
+}
+
 fn run_paged_query<T>(
     tx: &rusqlite::Transaction<'_>,
     request: &CompiledQueryRequest,
     projection: Projection,
+    key_columns: &str,
     offset: u64,
     expected_snapshot: Option<(i64, i64)>,
     read: fn(&Row<'_>) -> rusqlite::Result<T>,
@@ -118,29 +178,44 @@ fn run_paged_query<T>(
     }
     let args = sql_args(request);
     let select = request.sql.trim().trim_end_matches(';');
-    let pk = match projection {
-        Projection::Files => "file_id",
-        Projection::Sets => "set_id",
-    };
-    let cte = format!(
-        "WITH __src AS MATERIALIZED ({select}),
-         __numbered AS (SELECT *, row_number() OVER () AS __schmooze_ord FROM __src),
-         __distinct AS (SELECT *, min(__schmooze_ord) AS __first_ord FROM __numbered GROUP BY {pk} ORDER BY __first_ord)"
-    );
-    let total_distinct: u64 = tx
-        .query_row(
-            &format!("{cte} SELECT count(*) FROM __distinct"),
-            params_from_iter(&args),
-            |r| r.get::<_, i64>(0),
-        )
-        .map_err(persistence)? as u64;
     let size = request.ast.page_size;
-    let items: Vec<T> = tx
-        .prepare(&format!(
-            "{cte} SELECT * FROM __distinct ORDER BY __first_ord LIMIT {size} OFFSET {offset}"
-        ))
-        .and_then(|mut q| q.query_map(params_from_iter(&args), read)?.collect())
-        .map_err(persistence)?;
+    // SQLite OFFSET and count(*) are signed. Any larger offset is past the end.
+    let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    let (total_distinct, items) = if key_columns == "file_id"
+        && let Some(page_sql) = ordered_file_page(request, sql_offset)
+    {
+        let total = tx
+            .query_row(
+                &format!("SELECT count(*) FROM ({select})"),
+                params_from_iter(&args),
+                read_count,
+            )
+            .map_err(persistence)?;
+        let items = tx
+            .prepare(&page_sql)
+            .and_then(|mut q| q.query_map(params_from_iter(&args), read)?.collect())
+            .map_err(persistence)?;
+        (total, items)
+    } else {
+        let cte = distinct_cte(select, key_columns);
+        // Anchor the result on the count so an empty or past-end page still
+        // returns its total. Both consumers share the same materialized rows.
+        let sql = format!("{cte},
+            __page AS (SELECT * FROM __distinct ORDER BY __first_ord LIMIT {size} OFFSET {sql_offset})
+            SELECT totals.n, p.* FROM (SELECT count(*) AS n FROM __distinct) totals
+            LEFT JOIN __page p ON 1 ORDER BY p.__first_ord");
+        let mut stmt = tx.prepare(&sql).map_err(persistence)?;
+        let mut rows = stmt.query(params_from_iter(&args)).map_err(persistence)?;
+        let mut total = 0;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(persistence)? {
+            total = read_count(row).map_err(persistence)?;
+            if offset < total {
+                items.push(read(row).map_err(persistence)?);
+            }
+        }
+        (total, items)
+    };
     let end = offset.saturating_add(items.len() as u64);
     Ok(QueryResultPage {
         meta,
@@ -167,12 +242,17 @@ fn run_hierarchy_buckets(
     let capped = limit.clamp(1, 256);
     let args = sql_args(compiled);
     let select = compiled.sql.trim().trim_end_matches(';');
+    let source = if unique_file_query(compiled) {
+        format!("({select})")
+    } else {
+        format!(
+            "({} SELECT * FROM __distinct)",
+            distinct_cte(select, "file_id")
+        )
+    };
     let sql = format!(
-        "WITH __src AS MATERIALIZED ({select}),
-         __numbered AS (SELECT *, row_number() OVER () AS __schmooze_ord FROM __src),
-         __distinct AS (SELECT *, min(__schmooze_ord) AS __first_ord FROM __numbered GROUP BY file_id ORDER BY __first_ord)
-         SELECT {col} AS bucket_val, count(*) AS bucket_cnt
-         FROM __distinct
+        "SELECT {col} AS bucket_val, count(*) AS bucket_cnt
+         FROM {source}
          GROUP BY {col}
          ORDER BY bucket_cnt DESC, bucket_val ASC NULLS LAST
          LIMIT {capped}"
@@ -190,20 +270,73 @@ fn run_hierarchy_buckets(
         .map_err(persistence)
 }
 
+pub enum BrowseSetItem {
+    Set {
+        row: CatalogSetRow,
+        user_confirmed: bool,
+        membership_locked: bool,
+        sequence_locked: bool,
+    },
+    Singleton(CatalogFileRow),
+}
 impl SqliteCatalog {
+    pub fn visible_file(&self, id: FileId) -> Result<Option<CatalogFileRow>, ContractError> {
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let row=tx.query_row("SELECT *,0 is_personally_hidden,0 is_personally_blocked FROM files WHERE file_id=?",[id.get()],file_row).optional().map_err(persistence)?;
+        if row.is_some() && !crate::policies::evaluate_permissions(&tx, id)?.visible {
+            return Err(ContractError::Unauthorized("file unavailable".into()));
+        }
+        Ok(row)
+    }
+    pub fn execute_browse_sets(
+        &self,
+        request: &CompiledQueryRequest,
+        offset: u64,
+        expected: Option<(i64, i64)>,
+    ) -> Result<QueryResultPage<BrowseSetItem>, ContractError> {
+        self.page(
+            request,
+            Projection::Sets,
+            "is_singleton,result_id",
+            offset,
+            expected,
+            |r| {
+                if r.get::<_, bool>("is_singleton")? {
+                    return Ok(BrowseSetItem::Singleton(file_row(r)?));
+                }
+                Ok(BrowseSetItem::Set {
+                    row: read_set_row(r)?,
+                    user_confirmed: r.get("user_confirmed")?,
+                    membership_locked: r.get("membership_locked")?,
+                    sequence_locked: r.get("sequence_locked")?,
+                })
+            },
+        )
+    }
+
     // The query compiler supplies an ordered SELECT with one projected row per
     // logical result. Count and page observe the same SQLite read snapshot.
     fn page<T>(
         &self,
         request: &CompiledQueryRequest,
         projection: Projection,
+        key_columns: &str,
         offset: u64,
         expected_snapshot: Option<(i64, i64)>,
         read: fn(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<QueryResultPage<T>, ContractError> {
-        let mut handle = self.lock()?;
-        let tx = handle.conn.transaction().map_err(persistence)?;
-        let result = run_paged_query(&tx, request, projection, offset, expected_snapshot, read)?;
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let result = run_paged_query(
+            &tx,
+            request,
+            projection,
+            key_columns,
+            offset,
+            expected_snapshot,
+            read,
+        )?;
         tx.commit().map_err(persistence)?;
         Ok(result)
     }
@@ -213,7 +346,14 @@ impl SqliteCatalog {
         compiled: &CompiledQueryRequest,
         offset: u64,
     ) -> Result<QueryResultPage<CatalogFileRow>, ContractError> {
-        self.page(compiled, Projection::Files, offset, None, file_row)
+        self.page(
+            compiled,
+            Projection::Files,
+            "file_id",
+            offset,
+            None,
+            file_row,
+        )
     }
 
     pub fn execute_file_query_page_with_hierarchy(
@@ -224,12 +364,13 @@ impl SqliteCatalog {
         hierarchy_keys: &[AttributeKey],
         bucket_limit: usize,
     ) -> Result<FilePageWithHierarchy, ContractError> {
-        let mut handle = self.lock()?;
-        let tx = handle.conn.transaction().map_err(persistence)?;
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
         let page = run_paged_query(
             &tx,
             compiled,
             Projection::Files,
+            "file_id",
             offset,
             expected_snapshot,
             file_row,
@@ -250,7 +391,14 @@ impl SqliteCatalog {
         compiled: &CompiledQueryRequest,
         offset: u64,
     ) -> Result<QueryResultPage<CatalogSetRow>, ContractError> {
-        self.page(compiled, Projection::Sets, offset, None, read_set_row)
+        self.page(
+            compiled,
+            Projection::Sets,
+            "set_id",
+            offset,
+            None,
+            read_set_row,
+        )
     }
 
     pub fn execute_set_query_page_checked(
@@ -262,6 +410,7 @@ impl SqliteCatalog {
         self.page(
             compiled,
             Projection::Sets,
+            "set_id",
             offset,
             expected_snapshot,
             read_set_row,
@@ -274,8 +423,8 @@ impl SqliteCatalog {
         key: AttributeKey,
         limit: usize,
     ) -> Result<Vec<HierarchyBucket>, ContractError> {
-        let mut handle = self.lock()?;
-        let tx = handle.conn.transaction().map_err(persistence)?;
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
         let buckets = run_hierarchy_buckets(&tx, compiled, key, limit)?;
         tx.commit().map_err(persistence)?;
         Ok(buckets)
@@ -284,7 +433,7 @@ impl SqliteCatalog {
 
 impl CatalogReadRepository for SqliteCatalog {
     fn current_publication_meta(&self) -> Result<QueryPublicationMeta, ContractError> {
-        publication(&self.lock()?.conn).map_err(persistence)
+        self.with_reader(|db| publication(db).map_err(persistence))
     }
 
     fn execute_file_query(
@@ -306,8 +455,8 @@ impl CatalogReadRepository for SqliteCatalog {
         set_id: SetId,
         content_type: ContentType,
     ) -> Result<Vec<(CatalogMembershipRow, CatalogFileRow)>, ContractError> {
-        let handle = self.lock()?;
-        handle.conn.prepare(
+        let reader = self.checkout_reader()?;
+        reader.prepare(
             "SELECT f.*,m.membership_id,m.set_id,m.ordinal,0 AS is_personally_hidden,0 AS is_personally_blocked
              FROM set_members m JOIN files f USING(file_id)
              WHERE m.set_id=? AND f.content_type=? AND NOT EXISTS (

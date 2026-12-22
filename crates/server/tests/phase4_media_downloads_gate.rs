@@ -1,19 +1,19 @@
 //! Phase 4 HTTP/SSE gate with live TLS providers, private storage and an OS-sandboxed decoder.
-use image::{ImageBuffer, ImageFormat, Rgb};
-use rustls::RootCertStore;
-use rustls_pki_types::CertificateDer;
-use schmooze_contracts::{EpochId, FileId, GroupId, ProviderEndpointId};
-use schmooze_desktop::worker_broker::WorkerBroker;
-use schmooze_engine::{
+use bindiggity_contracts::{EpochId, FileId, GroupId, ProviderEndpointId};
+use bindiggity_desktop::worker_broker::WorkerBroker;
+use bindiggity_engine::{
     catalog::SqliteCatalog,
     nntp::{Endpoint, Pool, Selector},
     reconstruction::{MimePayload, decode_mime},
     storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager},
 };
-use schmooze_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimHandle, SimServer};
-use schmooze_server::{
+use bindiggity_nntp_sim::{SimArticle, SimConfig, SimFault, SimGroup, SimHandle, SimServer};
+use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router, random_256bit_hex,
 };
+use image::{ImageBuffer, ImageFormat, Rgb};
+use rustls::RootCertStore;
+use rustls_pki_types::CertificateDer;
 use serde_json::{Value, json};
 use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -27,7 +27,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "schmooze_phase4_gate_{label}_{}_{}",
+            "bindiggity_phase4_gate_{label}_{}_{}",
             std::process::id(),
             Uuid::new_v4()
         ));
@@ -349,13 +349,15 @@ async fn fixture() -> Fixture {
         client.get("/api/v1/media/1/thumbnail?edge=64").await.status,
         503
     );
-    state.attach_storage_and_pools(
-        root.clone(),
-        vec![
-            pool(endpoint, &primary, primary.addr.port()),
-            fill_pool.clone(),
-        ],
-    );
+    state
+        .attach_storage_and_pools(
+            root.clone(),
+            vec![
+                pool(endpoint, &primary, primary.addr.port()),
+                fill_pool.clone(),
+            ],
+        )
+        .unwrap();
     let runner = state.start_job_runner();
     let crawl = client.post("/api/v1/jobs",json!({"kind":"header_crawl","payload":{"group_name":group_name,"group_id":group_id,"epoch_id":epoch_id,"chunk_size":2}})).await;
     assert_eq!(crawl.status, 201);
@@ -452,7 +454,7 @@ async fn sandboxed_thumbnail_range_and_cache_gate() {
         .parent()
         .unwrap()
         .join(format!(
-            "schmooze-media-worker{}",
+            "bindiggity-media-worker{}",
             std::env::consts::EXE_SUFFIX
         ));
     state.attach_thumbnail_decoder(Arc::new(WorkerBroker::new(&worker).unwrap()));
@@ -661,14 +663,16 @@ async fn primary_fill_download_and_events_gate() {
 async fn cancelled_download_and_crawl_do_not_publish_or_finish() {
     let f = fixture().await;
     let hold = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    f.state.attach_storage_and_pools(
-        f.root.clone(),
-        vec![pool(
-            f.endpoint,
-            &f.primary,
-            hold.local_addr().unwrap().port(),
-        )],
-    );
+    f.state
+        .attach_storage_and_pools(
+            f.root.clone(),
+            vec![pool(
+                f.endpoint,
+                &f.primary,
+                hold.local_addr().unwrap().port(),
+            )],
+        )
+        .unwrap();
     let downloads = "/api/v1/downloads";
     for (path, request) in [
         (downloads, json!({"file_id": f.download})),

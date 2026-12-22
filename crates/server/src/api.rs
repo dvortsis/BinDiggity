@@ -10,24 +10,27 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use schmooze_contracts::{
+use bindiggity_contracts::GroupId;
+use bindiggity_contracts::{
     ContentType, ContractError, FileId, HealthResponse, JobId, ManifestId, MemberExpr, Projection,
     ProviderEndpointId, QueryAst, QueryPublicationMeta, SetId,
 };
-use schmooze_engine::catalog::{
-    CatalogFileRow, CatalogReadRepository, ProviderDeleteOutcome, ProviderEndpointInput,
-    ProviderEndpointRow, SqliteCatalog,
+use bindiggity_engine::catalog::{
+    CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest, DirectorySearchQuery,
+    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
+    facets::FacetQueryRequest, threaded::ThreadNodesRequest,
 };
-use schmooze_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
-use schmooze_engine::jobs::{JobKind, JobStore};
-use schmooze_engine::media::{MediaCoordinator, ThumbnailDecoder};
-use schmooze_engine::nntp::Pool;
-use schmooze_engine::query::{QueryInputs, compile_with_inputs};
-use schmooze_engine::storage::{
+use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
+use bindiggity_engine::jobs::{JobKind, JobStore};
+use bindiggity_engine::media::{MediaCoordinator, ThumbnailDecoder};
+use bindiggity_engine::nntp::Pool;
+use bindiggity_engine::policies::{PolicySyncCursor, PolicySyncDelta};
+use bindiggity_engine::query::QueryInputs;
+use bindiggity_engine::storage::{
     PrivateRootManager, ProviderPoolBuildResult, build_provider_pools, remove_endpoint_credentials,
     set_endpoint_credentials,
 };
-use schmooze_engine::{archives, nzb, policies::PolicyEngine, storage::lifecycle};
+use bindiggity_engine::{archives, nzb, policies::PolicyEngine, storage::lifecycle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -44,6 +47,12 @@ struct ProviderRuntimeState {
     endpoints_with_credentials: HashSet<ProviderEndpointId>,
 }
 
+#[derive(Default)]
+struct PolicySyncState {
+    policy_cursor: Option<PolicySyncCursor>,
+    blocked: HashSet<FileId>,
+}
+
 pub struct AppState {
     pub catalog: Arc<SqliteCatalog>,
     pub auth: Arc<AuthManager>,
@@ -51,7 +60,7 @@ pub struct AppState {
     pub media: Arc<MediaRegistry>,
     pub media_coordinator: Arc<MediaCoordinator>,
     pub jobs_runner: Arc<JobRunner>,
-    policy_sync: std::sync::Mutex<()>,
+    policy_sync: std::sync::Mutex<PolicySyncState>,
     providers: RwLock<ProviderRuntimeState>,
 }
 
@@ -86,9 +95,22 @@ impl AppState {
         }))
     }
 
-    pub fn attach_storage_and_pools(&self, root: Arc<PrivateRootManager>, pools: Vec<Arc<Pool>>) {
-        self.media_coordinator.attach_storage_and_pools(root, pools);
+    pub fn attach_storage_and_pools(
+        &self,
+        root: Arc<PrivateRootManager>,
+        pools: Vec<Arc<Pool>>,
+    ) -> Result<(), ContractError> {
+        let _claims = self.jobs_runner.lock_claims();
+        self.media_coordinator
+            .attach_storage_and_pools(root.clone(), pools);
+        let recovered = PolicyEngine(&self.catalog).recover_pending_local_deletions(&root)?;
+        for id in &recovered.deleted_file_ids {
+            self.media.evict(*id);
+        }
+        self.media_coordinator
+            .purge_files(&recovered.deleted_file_ids);
         self.jobs_runner.notify();
+        Ok(())
     }
 
     pub fn attach_thumbnail_decoder(&self, decoder: Arc<dyn ThumbnailDecoder>) {
@@ -210,6 +232,30 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/providers/{id}",
             axum::routing::put(update_provider).delete(delete_provider),
         )
+        .route("/api/v1/query/facets", post(query_facets))
+        .route("/api/v1/query/thread-nodes", post(thread_nodes))
+        .route("/api/v1/categories/policy", post(category_policy))
+        .route("/api/v1/categories/delete/plan", post(category_delete_plan))
+        .route(
+            "/api/v1/categories/delete/execute",
+            post(category_delete_execute),
+        )
+        .route(
+            "/api/v1/settings/ui-preferences",
+            get(ui_preferences).post(save_ui_preferences),
+        )
+        .route("/api/v1/groups/directory", get(group_directory))
+        .route("/api/v1/groups/directory/sync", post(sync_directory))
+        .route(
+            "/api/v1/groups/{id}",
+            axum::routing::patch(update_group).delete(remove_group),
+        )
+        .route("/api/v1/groups/{id}/remove/plan", post(plan_group))
+        .route("/api/v1/policies/{id}", delete(delete_rule))
+        .route("/api/v1/virtual-scopes/{id}", delete(delete_scope))
+        .route("/api/v1/files/{id}", get(single_file))
+        .route("/api/v1/jobs/{id}/retry", post(retry_job))
+        .route("/api/v1/selections/{id}/execute", post(execute_selection))
         .route("/api/v1/groups", get(groups_handler).post(create_group))
         .route("/api/v1/policies", get(policies).post(create_policy))
         .route("/api/v1/policies/{id}/toggle", post(toggle_policy))
@@ -465,13 +511,13 @@ async fn block_file_handler(
             "invalid file id",
         );
     };
-    let _guard = match state.policy_sync.lock() {
+    let mut guard = match lock_policy_sync(&state) {
         Ok(guard) => guard,
-        Err(_) => {
+        Err(err) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "block_failed",
-                "policy sync lock poisoned",
+                err.to_string(),
             );
         }
     };
@@ -482,7 +528,7 @@ async fn block_file_handler(
     state.auth.block_file(file_id);
     state.media.evict(file_id);
     state.media_coordinator.purge_file(file_id);
-    if let Err(err) = sync_policy_locked(&state) {
+    if let Err(err) = sync_policy_locked(&state, &mut guard) {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "block_failed",
@@ -591,18 +637,26 @@ async fn query_handler(
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    let denials = match PolicyEngine(&state.catalog).resolve_predicate_denied_files() {
+    let (policy_snapshot, rules) = match PolicyEngine(&state.catalog).query_predicate_rules() {
         Ok(ids) => ids,
         Err(err) => return contract_err_response(err),
     };
+    let snapshot = (
+        policy_snapshot.catalog_revision,
+        policy_snapshot.policy_generation,
+    );
+    if expected_snapshot.is_some_and(|s| s != snapshot) {
+        return contract_err_response(ContractError::StaleRevision);
+    }
+    let expected_snapshot = Some(snapshot);
     let inputs = QueryInputs {
-        resolved_predicate_denials: Some(denials),
+        inline_predicate_rules: Some(rules),
         search_phrase: search_phrase.as_deref(),
         branch: branch.as_ref(),
         unbounded: true,
         ..Default::default()
     };
-    let compiled = match compile_with_inputs(&ast, &inputs) {
+    let compiled = match bindiggity_engine::query::compile_browse(&ast, &inputs) {
         Ok(c) => c,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, "invalid_query", err.to_string()),
     };
@@ -636,15 +690,19 @@ async fn query_handler(
         Projection::Sets => {
             match state
                 .catalog
-                .execute_set_query_page_checked(&compiled, offset, expected_snapshot)
+                .execute_browse_sets(&compiled, offset, expected_snapshot)
             {
                 Ok(page) => {
                     let next_cursor = format_cursor(&page.meta, page.next_cursor);
                     let items: Vec<Value> = page
                         .items
                         .into_iter()
-                        .map(|r| {
-                            json!({
+                        .map(|item| match item {
+                            bindiggity_engine::catalog::BrowseSetItem::Singleton(file)=>{
+                                let mut dto=serialize_file_row(&file);dto["is_singleton"]=json!(true);dto
+                            }
+                            bindiggity_engine::catalog::BrowseSetItem::Set{row:r,user_confirmed,membership_locked,sequence_locked}=>json!({
+                                "user_confirmed":user_confirmed,"membership_locked":membership_locked,"sequence_locked":sequence_locked,
                                 "set_id": r.set_id,
                                 "title": r.title,
                                 "content_type": r.content_type,
@@ -677,9 +735,9 @@ async fn create_selection_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
-    let (manifest_id, digest_hex, meta) = match state
+    let (manifest_id, digest_hex, meta, stats) = match state
         .catalog
-        .create_selection_manifest(&req.action_kind, &req.file_ids)
+        .create_selection_summary(&req.action_kind, &req.file_ids)
     {
         Ok(res) => res,
         Err(err) => {
@@ -695,10 +753,58 @@ async fn create_selection_handler(
         Json(json!({
             "manifest_id": manifest_id.to_string(),
             "digest_hex": digest_hex,
+            "known_bytes":stats.known_bytes,"unknown_size_count":stats.unknown_size_count,
+            "excluded_blocked_count":stats.excluded_blocked_count,"excluded_hidden_count":stats.excluded_hidden_count,
             "meta": meta,
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct ExecuteSelection {
+    confirmed: bool,
+    set_id: Option<SetId>,
+}
+async fn execute_selection(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<ManifestId>,
+    Json(req): Json<ExecuteSelection>,
+) -> ApiResult {
+    if !req.confirmed {
+        return Err(invalid("confirmation required").into());
+    }
+    let action = s
+        .catalog
+        .selection_action(id.get())?
+        .ok_or(ApiError::Missing("unknown selection"))?;
+    let mut failed_local_paths = Vec::new();
+    let changed = match action.as_str() {
+        "delete_local_copy" => {
+            let result = PolicyEngine(&s.catalog)
+                .delete_selection_local_copies(root(&s)?.as_ref(), id.get())?;
+            let ids = result.deleted_file_ids;
+            failed_local_paths = result.failed_local_paths;
+            for id in &ids {
+                s.media.evict(*id);
+            }
+            s.media_coordinator.purge_files(&ids);
+            ids.len()
+        }
+        "delete_set_relationship" | "remove_from_set" => {
+            let count = s
+                .catalog
+                .remove_selection_relationships(id.get(), req.set_id)?;
+            sync_policy(&s)?;
+            count
+        }
+        _ => return Err(invalid("unsupported selection action").into()),
+    };
+    let meta = s.catalog.current_publication_meta()?;
+    s.events.publish("catalog_updated", json!(&meta));
+    Ok(json_ok(
+        json!({"manifest_id":id,"changed":changed,"failed_local_paths":failed_local_paths,"meta":meta}),
+    ))
 }
 
 async fn events_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -920,46 +1026,54 @@ async fn downloads_enqueue_handler(
             "download storage and providers are required",
         );
     }
-    let requests = match req {
-        DownloadsRequest::File(r) => vec![r],
-        DownloadsRequest::Manifest { manifest_id } => match state
-            .catalog
-            .list_selection_manifest_items(manifest_id.get())
-        {
-            Ok(ids) if ids.is_empty() => {
-                return json_error(
-                    StatusCode::NOT_FOUND,
-                    "manifest_not_found",
-                    "empty or unknown manifest",
-                );
+    let payloads = {
+        let _claims = state.jobs_runner.lock_claims();
+        let requests = match req {
+            DownloadsRequest::File(r) => vec![r],
+            DownloadsRequest::Manifest { manifest_id } => match state
+                .catalog
+                .list_selection_manifest_items(manifest_id.get())
+            {
+                Ok(ids) if ids.is_empty() => {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        "manifest_not_found",
+                        "empty or unknown manifest",
+                    );
+                }
+                Ok(ids) => ids
+                    .into_iter()
+                    .map(|file_id| DownloadRequest {
+                        file_id,
+                        dest_rel_path: None,
+                    })
+                    .collect(),
+                Err(e) => return contract_err_response(e),
+            },
+        };
+        let mut payloads = Vec::new();
+        for mut req in requests {
+            if let Err(err) = require_retrieval(&state, req.file_id) {
+                return contract_err_response(err);
             }
-            Ok(ids) => ids
-                .into_iter()
-                .map(|file_id| DownloadRequest {
-                    file_id,
-                    dest_rel_path: None,
-                })
-                .collect(),
-            Err(e) => return contract_err_response(e),
-        },
-    };
-    let mut payloads = Vec::new();
-    for mut req in requests {
-        if let Err(err) = require_retrieval(&state, req.file_id) {
-            return contract_err_response(err);
+            req.dest_rel_path = match req.destination(&state.catalog) {
+                Ok(path) => Some(path),
+                Err(e) => return contract_err_response(e),
+            };
+            payloads.push(req);
         }
-        req.dest_rel_path = match req.destination(&state.catalog) {
-            Ok(path) => Some(path),
-            Err(e) => return contract_err_response(e),
-        };
-        payloads.push(req);
+        if !offline {
+            return enqueue_downloads(&state, payloads);
+        }
+        payloads
+    };
+    match publish_offline_downloads(&state, payloads).await {
+        Ok(response) => response,
+        Err(err) => err.into_response(),
     }
-    if offline {
-        return match publish_offline_downloads(&state, payloads).await {
-            Ok(response) => response,
-            Err(err) => err.into_response(),
-        };
-    }
+}
+
+fn enqueue_downloads(state: &AppState, payloads: Vec<DownloadRequest>) -> Response {
     let store = JobStore(&state.catalog);
     let mut jobs = Vec::new();
     for payload in payloads {
@@ -1233,25 +1347,194 @@ async fn create_group(
     ))
 }
 
-async fn groups_handler(State(state): State<Arc<AppState>>) -> Response {
-    let Ok(rows) = state.catalog.list_newsgroups() else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "catalog_error",
-            "unable to list newsgroups",
-        );
+async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
+    Ok(json_ok(
+        json!({"groups":s.catalog.list_newsgroups_enriched()?}),
+    ))
+}
+async fn group_directory(
+    State(s): State<Arc<AppState>>,
+    Query(query): Query<DirectorySearchQuery>,
+) -> ApiResult {
+    Ok(json_ok(json!(s.catalog.search_group_directory(&query)?)))
+}
+#[derive(Deserialize)]
+struct SyncDirectoryRequest {
+    endpoint_id: Option<ProviderEndpointId>,
+    wildmat: Option<String>,
+    #[serde(default)]
+    include_descriptions: bool,
+}
+async fn sync_directory(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<SyncDirectoryRequest>,
+) -> ApiResult {
+    let offline = || -> Result<(), ApiError> {
+        if Coordinator(&s.catalog).is_offline()? {
+            Err(ApiError::Unavailable("offline mode is enabled"))
+        } else {
+            Ok(())
+        }
     };
-    let groups: Vec<Value> = rows
-        .into_iter()
-        .map(|g| {
-            json!({
-                "group_id": g.group_id,
-                "group_name": g.group_name,
-                "followed": g.followed,
-            })
-        })
-        .collect();
-    json_ok(json!({ "groups": groups }))
+    offline()?;
+    let pools = match req.endpoint_id {
+        Some(id) => vec![
+            s.media_coordinator
+                .pool_for_endpoint(id)
+                .ok_or(ApiError::Missing("endpoint has no active pool"))?,
+        ],
+        None => s.media_coordinator.pools(),
+    };
+    let mut results = Vec::new();
+    for pool in pools {
+        offline()?;
+        let remote = |e: bindiggity_engine::nntp::Error| match e {
+            bindiggity_engine::nntp::Error::Configuration => {
+                ApiError::Contract(invalid("invalid directory request"))
+            }
+            _ => ApiError::Unavailable("provider directory unavailable"),
+        };
+        let mut client = pool.acquire().await.map_err(remote)?;
+        offline()?;
+        let entries = client
+            .list_active(req.wildmat.as_deref())
+            .await
+            .map_err(remote)?;
+        let descriptions = if req.include_descriptions {
+            offline()?;
+            client
+                .list_newsgroups(req.wildmat.as_deref())
+                .await
+                .map_err(remote)?
+                .into_iter()
+                .collect()
+        } else {
+            Default::default()
+        };
+        let stats = s.catalog.upsert_directory_entries(
+            pool.endpoint_id(),
+            &entries,
+            &descriptions,
+            req.wildmat.is_none(),
+        )?;
+        s.events.publish("groups_updated", json!(&stats));
+        results.push(stats);
+    }
+    Ok(json_ok(json!({"endpoints":results})))
+}
+#[derive(Deserialize)]
+struct FollowRequest {
+    followed: bool,
+}
+async fn update_group(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<GroupId>,
+    Json(req): Json<FollowRequest>,
+) -> ApiResult {
+    let group = s.catalog.set_group_followed(id, req.followed)?;
+    let result =
+        json!({"group_id":group.group_id,"group_name":group.group_name,"followed":group.followed});
+    s.events.publish("groups_updated", result.clone());
+    s.events.publish(
+        "catalog_updated",
+        json!(s.catalog.current_publication_meta()?),
+    );
+    Ok(json_ok(result))
+}
+async fn plan_group(State(s): State<Arc<AppState>>, Path(id): Path<GroupId>) -> ApiResult {
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        let (name, epochs, files) = s.catalog.group_removal_scope(id)?;
+        let mut plan = json!(s.catalog.plan_group_removal(id)?);
+        plan["active_jobs"] = json!(
+            s.jobs_runner
+                .count_active_jobs_for_group(id, &name, &epochs, &files)?
+        );
+        Ok(json_ok(plan))
+    })
+    .await
+    .map_err(|err| ContractError::Persistence(format!("group removal plan task failed: {err}")))?
+}
+#[derive(Deserialize)]
+struct RemoveGroupRequest {
+    confirmed: bool,
+    delete_local_copies: bool,
+    #[serde(default)]
+    override_protections: bool,
+}
+async fn remove_group(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<GroupId>,
+    Json(req): Json<RemoveGroupRequest>,
+) -> ApiResult {
+    if !req.confirmed {
+        return Err(invalid("confirmation required").into());
+    }
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        let _claims = s.jobs_runner.lock_claims();
+        let storage = if req.delete_local_copies {
+            Some(root(&s)?)
+        } else {
+            None
+        };
+        let outcome = s.jobs_runner.remove_group(
+            id,
+            req.override_protections,
+            req.override_protections || req.delete_local_copies,
+            storage.as_deref(),
+        )?;
+        for id in &outcome.deleted_file_ids {
+            s.media.evict(*id);
+        }
+        s.media_coordinator.purge_files(&outcome.deleted_file_ids);
+        sync_policy(&s)?;
+        s.events.publish("catalog_updated", json!(&outcome.meta));
+        s.events.publish("groups_updated", json!({"group_id":id}));
+        Ok(json_ok(json!(outcome)))
+    })
+    .await
+    .map_err(|err| ContractError::Persistence(format!("group removal task failed: {err}")))?
+}
+
+async fn delete_rule(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let changed = PolicyEngine(&s.catalog).delete_rule(decimal_id(&id)?)?;
+    sync_policy(&s)?;
+    if changed {
+        s.events.publish(
+            "policy_updated",
+            json!(s.catalog.current_publication_meta()?),
+        );
+    }
+    Ok(json_ok(json!({"deleted":changed})))
+}
+async fn delete_scope(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    Ok(json_ok(
+        json!({"deleted":s.catalog.delete_virtual_scope(decimal_id(&id)?)?}),
+    ))
+}
+async fn single_file(State(s): State<Arc<AppState>>, Path(id): Path<FileId>) -> ApiResult {
+    if s.auth.is_file_blocked(id) {
+        return Ok(blocked_file_response());
+    }
+    let file = s
+        .catalog
+        .visible_file(id)?
+        .ok_or(ApiError::Missing("file unavailable"))?;
+    let mut row = serialize_file_row(&file);
+    row["is_personally_hidden"] = json!(file.is_personally_hidden);
+    row["is_personally_blocked"] = json!(file.is_personally_blocked);
+    Ok(json_ok(row))
+}
+async fn retry_job(State(s): State<Arc<AppState>>, Path(id): Path<JobId>) -> ApiResult {
+    let _claims = s.jobs_runner.lock_claims();
+    let store = JobStore(&s.catalog);
+    let changed = store.retry(id)?;
+    let job = store.get(id)?.ok_or(ApiError::Missing("unknown job"))?;
+    if changed {
+        s.events
+            .publish("job_updated", json!({"job_id":id,"state":job.state}));
+        s.jobs_runner.notify();
+    }
+    Ok(json_ok(json!({"changed":changed,"job":job})))
 }
 
 async fn jobs_list_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1393,6 +1676,16 @@ async fn jobs_enqueue_handler(
             "unsupported_job_kind",
             "job kind is unavailable with the current configuration",
         );
+    }
+    let _claims = state.jobs_runner.lock_claims();
+    if req.kind == JobKind::FileDownload {
+        let download: DownloadRequest = match serde_json::from_value(req.payload.clone()) {
+            Ok(r) => r,
+            Err(e) => return contract_err_response(invalid(e.to_string())),
+        };
+        if let Err(e) = require_retrieval(&state, download.file_id) {
+            return contract_err_response(e);
+        }
     }
     let payload_json = match req.payload {
         Value::Null => "{}".to_string(),
@@ -1857,21 +2150,144 @@ fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError> {
 }
 
 pub(crate) fn sync_policy(state: &AppState) -> Result<(), ContractError> {
-    let _guard = state
-        .policy_sync
-        .lock()
-        .map_err(|_| ContractError::Persistence("policy sync lock poisoned".into()))?;
-    sync_policy_locked(state)
+    let mut guard = lock_policy_sync(state)?;
+    sync_policy_locked(state, &mut guard)
 }
 
-fn sync_policy_locked(state: &AppState) -> Result<(), ContractError> {
-    let ids = state.catalog.list_blocked_file_ids()?;
-    for &id in &ids {
-        state.media.evict(id);
-        state.media_coordinator.purge_file(id);
-    }
-    state.auth.replace_blocked_files(ids);
+fn invalidate_policy(state: &AppState, cache: &mut PolicySyncState) {
+    state.auth.mark_policy_sync_failed();
+    cache.policy_cursor = None;
+    cache.blocked.clear();
+}
+
+fn lock_policy_sync(
+    state: &AppState,
+) -> Result<std::sync::MutexGuard<'_, PolicySyncState>, ContractError> {
+    state.policy_sync.lock().map_err(|err| {
+        let mut cache = err.into_inner();
+        invalidate_policy(state, &mut cache);
+        state.policy_sync.clear_poison();
+        ContractError::Persistence("policy sync lock poisoned".into())
+    })
+}
+
+fn sync_policy_locked(state: &AppState, cache: &mut PolicySyncState) -> Result<(), ContractError> {
+    let delta = PolicyEngine(&state.catalog)
+        .sync_blocked_file_ids(cache.policy_cursor.take())
+        .inspect_err(|_| invalidate_policy(state, cache))?;
+    let cursor = match delta {
+        PolicySyncDelta::Unchanged { cursor } => cursor,
+        PolicySyncDelta::Incremental {
+            cursor,
+            newly_blocked_file_ids,
+            unblocked_file_ids,
+        } => {
+            state
+                .auth
+                .apply_blocked_file_delta(&newly_blocked_file_ids, &unblocked_file_ids);
+            for &id in &newly_blocked_file_ids {
+                state.media.evict(id);
+            }
+            state.media_coordinator.purge_files(&newly_blocked_file_ids);
+            cache.blocked.extend(newly_blocked_file_ids);
+            for id in unblocked_file_ids {
+                cache.blocked.remove(&id);
+            }
+            cursor
+        }
+        PolicySyncDelta::FullRebuild {
+            cursor,
+            blocked_file_ids,
+        } => {
+            state
+                .auth
+                .replace_blocked_files(blocked_file_ids.iter().copied());
+            for &id in &blocked_file_ids {
+                state.media.evict(id);
+            }
+            state.media_coordinator.purge_files(&blocked_file_ids);
+            cache.blocked = blocked_file_ids.into_iter().collect();
+            cursor
+        }
+    };
+    cache.policy_cursor = Some(cursor);
     Ok(())
+}
+
+async fn query_facets(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<FacetQueryRequest>,
+) -> ApiResult {
+    let (snapshot, rules) = PolicyEngine(&s.catalog).query_predicate_rules()?;
+    let result = s.catalog.compute_facets(&req, &rules)?;
+    if snapshot != result.meta {
+        return Err(ContractError::StaleRevision.into());
+    }
+    Ok(json_ok(json!(result)))
+}
+async fn thread_nodes(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<ThreadNodesRequest>,
+) -> ApiResult {
+    let (snapshot, rules) = PolicyEngine(&s.catalog).query_predicate_rules()?;
+    let result = s.catalog.query_thread_nodes(&req, &rules)?;
+    if snapshot != result.meta {
+        return Err(ContractError::StaleRevision.into());
+    }
+    Ok(json_ok(json!(result)))
+}
+
+async fn category_policy(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<bindiggity_engine::policies::CategoryPolicyRequest>,
+) -> ApiResult {
+    let result = PolicyEngine(&s.catalog).apply_category_policy(&req)?;
+    sync_policy(&s)?;
+    s.events.publish("policy_updated", json!(&result.meta));
+    Ok(json_ok(json!(result)))
+}
+
+async fn category_delete_plan(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<CategoryDeleteRequest>,
+) -> ApiResult {
+    Ok(json_ok(json!(s.catalog.plan_category_delete(&req)?)))
+}
+
+async fn category_delete_execute(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<CategoryDeleteRequest>,
+) -> ApiResult {
+    let _claims = s.jobs_runner.lock_claims();
+    let storage = s.media_coordinator.storage_root();
+    let outcome = s.jobs_runner.cancel_jobs_for_files(&req, |copies| {
+        if copies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = storage
+            .as_deref()
+            .ok_or_else(|| invalid("private storage is not attached"))?;
+        Ok(bindiggity_engine::policies::unlink_verified_copies(
+            root, copies,
+        ))
+    })?;
+    for &id in &outcome.deleted_file_ids {
+        s.media.evict(id);
+    }
+    s.media_coordinator.purge_files(&outcome.deleted_file_ids);
+    sync_policy(&s)?;
+    s.events.publish("catalog_updated", json!(&outcome.meta));
+    Ok(json_ok(json!(outcome)))
+}
+async fn ui_preferences(State(s): State<Arc<AppState>>) -> ApiResult {
+    Ok(json_ok(s.catalog.ui_preferences()?))
+}
+async fn save_ui_preferences(
+    State(s): State<Arc<AppState>>,
+    Json(prefs): Json<Value>,
+) -> ApiResult {
+    s.catalog.save_ui_preferences(&prefs)?;
+    Ok(json_ok(prefs))
 }
 
 async fn policies(State(s): State<Arc<AppState>>) -> ApiResult {
@@ -2144,6 +2560,7 @@ struct SearchRequest {
     name: String,
     query_ast: QueryAst,
     presentation: String,
+    thread_config_json: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2153,16 +2570,17 @@ struct ScopeRequest {
 }
 
 fn ast_json(ast: &QueryAst) -> Result<String, ContractError> {
-    schmooze_engine::query::compile_query(ast)?;
+    bindiggity_engine::query::compile_query(ast)?;
     serde_json::to_string(ast).map_err(|err| invalid(err.to_string()))
 }
 
 async fn save_search(State(s): State<Arc<AppState>>, Json(req): Json<SearchRequest>) -> ApiResult {
-    let search = s.catalog.upsert_saved_search(
+    let search = s.catalog.upsert_saved_search_with_thread_config(
         None,
         &req.name,
         &ast_json(&req.query_ast)?,
         &req.presentation,
+        req.thread_config_json.as_deref(),
     )?;
     Ok(json_with_status(
         StatusCode::CREATED,
@@ -2194,7 +2612,7 @@ struct BookmarkRequest {
     note: Option<String>,
 }
 
-fn bookmark_json(row: schmooze_engine::catalog::maintenance::BookmarkRow) -> Value {
+fn bookmark_json(row: bindiggity_engine::catalog::maintenance::BookmarkRow) -> Value {
     let mut dto = json!(row);
     dto["target_id"] = json!(row.target_id.to_string());
     dto
@@ -2238,7 +2656,7 @@ async fn diagnostics(State(s): State<Arc<AppState>>) -> ApiResult {
 #[derive(Deserialize)]
 struct PruneRequest {
     older_than_utc: Option<i64>,
-    group_id: Option<schmooze_contracts::GroupId>,
+    group_id: Option<bindiggity_contracts::GroupId>,
     #[serde(default)]
     confirmed: bool,
 }
@@ -2351,17 +2769,19 @@ async fn update_profile(
         .map_err(|_| invalid("unknown resource profile"))?
         .base_limits();
     let l = req.custom_limits.as_ref();
-    if l.is_some_and(|limits| limits.max_concurrent_downloads != defaults.max_concurrent_downloads)
-    {
-        return Err(
-            invalid("the coordinator currently fixes concurrent downloads per profile").into(),
-        );
+    if l.is_some_and(|limits| {
+        !(1..=16).contains(&limits.max_concurrent_downloads)
+            || (req.profile_name != "custom"
+                && limits.max_concurrent_downloads != defaults.max_concurrent_downloads)
+    }) {
+        return Err(invalid("invalid concurrent download limit for profile").into());
     }
-    let (name, limits) = Coordinator(&s.catalog).set_profile(
+    let (name, limits) = Coordinator(&s.catalog).set_profile_with_downloads(
         &req.profile_name,
         l.map(|l| l.max_connections_per_provider),
         l.map(|l| l.prefetch_window),
         l.map(|l| l.batch_size),
+        l.map(|l| l.max_concurrent_downloads),
     )?;
     profile_dto(name, limits)
 }
@@ -2410,7 +2830,7 @@ async fn decision_evidence(
 }
 
 async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadRequest>) -> ApiResult {
-    use schmooze_engine::storage::{DestinationRoot, FilesystemIntentManager};
+    use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager};
     let root = root(state)?;
     for request in requests {
         let id = request.file_id;
@@ -2422,6 +2842,7 @@ async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadReque
                 Err(err) => return Ok(media_error(err, false)),
             },
         };
+        let _claims = state.jobs_runner.lock_claims();
         require_retrieval(state, id)?;
         let destination = request.destination(&state.catalog)?;
         let managed = format!("downloads/{destination}");
@@ -2429,7 +2850,7 @@ async fn publish_offline_downloads(state: &AppState, requests: Vec<DownloadReque
             .catalog
             .get_local_copy_for_path(id, &managed)?
             .is_some()
-            && let Some(file) = schmooze_engine::storage::open_managed_file(&root, &managed)?
+            && let Some(file) = bindiggity_engine::storage::open_managed_file(&root, &managed)?
             && file
                 .metadata()
                 .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
@@ -2461,7 +2882,7 @@ fn read_archive_header(
         .into_iter()
         .filter(|r| r.file_id == id && r.state == "finalized")
     {
-        if let Some(header) = schmooze_engine::storage::read_managed_file_prefix_checked(
+        if let Some(header) = bindiggity_engine::storage::read_managed_file_prefix_checked(
             root,
             &row.managed_rel_path,
             limit,

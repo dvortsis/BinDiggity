@@ -1,9 +1,9 @@
 use super::*;
-use proptest::prelude::*;
-use rusqlite::params;
-use schmooze_oracle::{
+use bindiggity_oracle::{
     AttrValue, OracleCatalog, OracleFile, OracleSet, OracleSetMatch, evaluate_sets_oracle,
 };
+use proptest::prelude::*;
+use rusqlite::params;
 
 fn ast() -> QueryAst {
     QueryAst {

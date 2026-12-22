@@ -16,10 +16,17 @@ export interface ThemeDefinition {
     accent: string;
     accentText: string;
     danger: string;
+    success: string;
+    warning: string;
   };
 }
 
 type Tokens = ThemeDefinition["tokens"];
+
+export const THEME_STATUS_FALLBACKS = {
+  light: { success: "#17653C", warning: "#794900" },
+  dark: { success: "#81DCAA", warning: "#FFC573" },
+} as const;
 
 function theme(
   id: string,
@@ -27,7 +34,8 @@ function theme(
   scheme: "light" | "dark",
   [bg, surface, surfaceAlt, border, text, muted, accent, accentText, danger]: string[],
 ): ThemeDefinition {
-  const tokens: Tokens = { bg, surface, surfaceAlt, border, text, muted, accent, accentText, danger };
+  const tokens: Tokens = { bg, surface, surfaceAlt, border, text, muted, accent, accentText, danger,
+    ...THEME_STATUS_FALLBACKS[scheme] };
   return { id, name, scheme, tokens };
 }
 
@@ -85,25 +93,31 @@ export function isDensityMode(value: unknown): value is DensityMode {
   return value === "compact" || value === "comfortable" || value === "spacious";
 }
 
-export function applyThemeToDocument(themeId: string, density: DensityMode): void {
-  const def = findTheme(themeId);
+export function applyPaletteToDocument(tokens: Tokens, scheme: ThemeDefinition["scheme"],
+  paletteId: string, density: DensityMode): void {
   const root = document.documentElement;
-  const { tokens } = def;
   root.style.setProperty("--bg", tokens.bg);
   root.style.setProperty("--surface", tokens.surface);
   root.style.setProperty("--surface-alt", tokens.surfaceAlt);
   root.style.setProperty("--border", tokens.border);
+  root.style.setProperty("--control-border", contrastRatio(tokens.border, tokens.surface) >= 3 ? tokens.border : tokens.muted);
   root.style.setProperty("--text", tokens.text);
   root.style.setProperty("--muted", tokens.muted);
   root.style.setProperty("--accent", tokens.accent);
   root.style.setProperty("--accent-text", tokens.accentText);
   root.style.setProperty("--danger", tokens.danger);
-  root.style.setProperty("--density-pad", DENSITY_PADDING[isDensityMode(density) ? density : DEFAULT_DENSITY]);
-  root.style.setProperty("color-scheme", def.scheme);
-  root.style.colorScheme = def.scheme;
-  root.dataset.theme = def.id;
-  root.dataset.scheme = def.scheme;
-  root.dataset.density = isDensityMode(density) ? density : DEFAULT_DENSITY;
+  root.style.setProperty("--success", tokens.success);
+  root.style.setProperty("--warning", tokens.warning);
+  root.style.setProperty("--density-pad", DENSITY_PADDING[density]);
+  root.style.colorScheme = scheme;
+  root.dataset.theme = paletteId;
+  root.dataset.scheme = scheme;
+  root.dataset.density = density;
+}
+
+export function applyThemeToDocument(themeId: string, density: DensityMode): void {
+  const def = findTheme(themeId);
+  applyPaletteToDocument(def.tokens, def.scheme, def.id, isDensityMode(density) ? density : DEFAULT_DENSITY);
 }
 
 function channel(value: number): number {

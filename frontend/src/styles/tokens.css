@@ -1,0 +1,139 @@
+:root {
+  color-scheme: dark;
+  --bg: #101820;
+  --surface: #19242e;
+  --surface-alt: #233342;
+  --border: #718294;
+  --text: #f1f5fa;
+  --muted: #b2c2d2;
+  --accent: #86bfff;
+  --accent-text: #102030;
+  --danger: #ff949b;
+  --success: #81dcaa;
+  --warning: #ffc573;
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --font-scale: 1;
+  --density-pad: 0.35rem;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --control-radius: 8px;
+  --panel-radius: 12px;
+  --panel-pad: max(var(--space-3), calc(2 * var(--density-pad)));
+  --panel-shadow: none;
+  /* Derived tokens. Skins may override the chrome group; colors still come from the palette. */
+  --border-soft: color-mix(in srgb, var(--border) 34%, var(--surface));
+  --accent-soft: color-mix(in srgb, var(--accent) 11%, var(--surface));
+  --accent-soft-text: color-mix(in srgb, var(--accent) 72%, var(--text));
+  --accent-fill: var(--accent);
+  --success-soft: color-mix(in srgb, var(--success) 12%, var(--surface));
+  --warning-soft: color-mix(in srgb, var(--warning) 13%, var(--surface));
+  --danger-soft: color-mix(in srgb, var(--danger) 11%, var(--surface));
+  --card-shadow: var(--panel-shadow);
+  --card-shadow-hover: var(--panel-shadow);
+  --chrome-bg: var(--surface);
+  --chrome-surface: var(--surface-alt);
+  --chrome-text: var(--text);
+  --chrome-muted: var(--muted);
+  --chrome-border: var(--border-soft);
+  --chrome-hover: var(--surface-alt);
+  --rail-active-bg: var(--accent-fill);
+  --rail-active-text: var(--accent-text);
+  --rail-active-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 30%, transparent);
+  --footer-bg: var(--surface);
+  --footer-text: var(--text);
+  --footer-muted: var(--muted);
+  --footer-border: var(--border-soft);
+  --brand-logo-height: 58px;
+  --search-bg: var(--surface-alt);
+  --search-text: var(--text);
+  --search-muted: var(--muted);
+  --search-border: var(--border);
+  --canvas-radius: 0px;
+  --heading-style: normal;
+  --heading-weight: 750;
+  --header-height: 68px;
+  --z-chrome: 1;
+  --z-drawer: 10;
+  --z-modal: 20;
+  --z-toast: 30;
+  --z-skip: 40;
+  font-family: var(--font-sans);
+  font-size: calc(100% * var(--font-scale));
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --surface-alt: #eaf0f6;
+    --border: #738397;
+    --text: #182535;
+    --muted: #4d6074;
+    --accent: #185aa6;
+    --accent-text: #ffffff;
+    --danger: #a82736;
+    --success: #17653c;
+    --warning: #794900;
+  }
+}
+
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+h1, h2, h3 { line-height: 1.25; }
+h2 { font-size: 1.375rem; }
+code, kbd, pre { font-family: var(--font-mono); }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+[data-file-type-icons="false"] .file-type-icon,
+[data-item-counts="false"] .item-count { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --bg: Canvas !important;
+    --surface: Canvas !important;
+    --surface-alt: ButtonFace !important;
+    --border: ButtonText !important;
+    --text: CanvasText !important;
+    --muted: CanvasText !important;
+    --accent: Highlight !important;
+    --accent-text: HighlightText !important;
+    --danger: CanvasText !important;
+    --success: CanvasText !important;
+    --warning: CanvasText !important;
+  }
+  :focus-visible { outline-color: Highlight; }
+  [aria-selected="true"], [aria-pressed="true"], [aria-current="page"] {
+    outline: 2px solid Highlight;
+  }
+  *, *::before, *::after {
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+  }
+}

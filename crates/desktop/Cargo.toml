@@ -1,18 +1,18 @@
 [package]
-name = "schmooze-desktop"
+name = "bindiggity-desktop"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "schmooze-app"
+name = "bindiggity-app"
 path = "src/main.rs"
 
 [dependencies]
 blake3.workspace = true
-schmooze-contracts = { path = "../contracts" }
-schmooze-engine = { path = "../engine" }
-schmooze-server = { path = "../server" }
+bindiggity-contracts = { path = "../contracts" }
+bindiggity-engine = { path = "../engine" }
+bindiggity-server = { path = "../server" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

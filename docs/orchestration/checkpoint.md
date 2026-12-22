@@ -1,20 +1,61 @@
 # Orchestration Checkpoint
 
-- **Phase:** **Phase 6 Production Qualification Complete (`REVIEW_VERDICT: APPROVED`)** on integrated code commit `35c87b2` (with final report/checkpoint commit on top).
-- **Locked-In Orchestration Policy:** **Codex CLI** (`--agent codex --mode write --auto-switch` in isolated worktrees) is always the primary builder; Antigravity acts strictly as orchestrator (planning, merging, verifying, checkpointing); **Claude Code CLI** (`--agent claude --mode readonly`) performs independent reviews. When Codex Switch profiles (`dvortsis`, `salomemetreveli1995`) exhaust quota, pause until usage resets before continuing builds.
-- **Prior Verified Commits Preserved:**
-  - Phase 0–5: `11ac732` (Phase 1), `7d46381` (Phase 2), `69fa1d2` (Phase 3), `0865087` / `f8b0e09` (Phase 4), `876e012` / `bc13594` / `4723728` (Phase 5).
-  - Phase 6 Tracks & Remediation: `a80b745` (6A `schmooze-app`, `static_ui.rs`, `Dockerfile`), `3e440a5` (6B fuzz/oracle/scale/revocation/race gates), `fa121fb` (6C `a11y.test.tsx`, `Home`/`End`, docs), `0c94945` (Unix `0700` `.inflight` fix), `6d43bfa` / `941f126` (R1 `webpki-roots` + custom CA + `STARTTLS` + provider/group CRUD + DPAPI/`0600`/secret-file vault + SPDX lockfile audit), `8956d73` / `6f374d3` (R2 `AuthGate` + `#bootstrap` handoff + `Sign Out` + `ProvidersPanel`), `ef1a697` / `cd5f250` (R3 `/api/v1/auth/status`, provider HTTP CRUD + live pool reload, `SCHMOOZE_PUBLIC_PORT`, secret-file-only Docker auth, `--healthcheck`, `phase6_e2e_provider_auth_gate`), `35c87b2` / `8fec5fc` (R4 target-pinned `(host, port, tls_mode)` credentials resolving `B1'`/`W-A`, partial-update `400` guard `N3`, IPv6 loopback healthcheck `N2`, `bootstrap_consumed` restart notice `N1`, STARTTLS untrusted-cert test `N5`).
-- **Independent Claude Code Phase 6 Reviews:**
-  - Review 1 (`ab37fd16-2c32-4ac2-9a52-e93cb0ab42d2`): identified `B1`, `B2`, `W1`–`W9`, `N1`–`N11` (all blockers and high-priority warnings resolved in R1–R3).
-  - Review 2 (`7a5293d1-9efe-4726-b531-ca97ac3a87eb`): identified `B1'` (`PUT` host change & SQLite rowid reuse), `W-A` (`name_entries` pin), `N1`–`N3`, `N5` (all resolved in R4).
-  - Review 3 (`205e5d78-e09c-4fc7-b711-13ee473a7dd6`): **`REVIEW_VERDICT: APPROVED`** (0 blockers, 0 warnings).
-- **Verified Phase 6 Qualification Evidence (`35c87b2`):**
-  - **Windows Rust:** `cargo build --workspace --bins`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` -> **143 passed, 0 failed, 0 skipped** (`contracts=3`, `desktop=6`, `engine=97`, `phase6_qualification_suite=7`, `media_worker=1`, `nntp_sim=2`, `oracle=1`, `phase1=2`, `phase2=4`, `phase3=1`, `phase4=3`, `phase5=5`, `phase6_e2e_provider_auth_gate=7`, `phase6_revocation_and_race_gate=2`, `phase6_static_ui_gate=2`).
-  - **`PHASE6_BENCH_JSON` (10k local scale, security on):** `db_bytes=5267456`, `ingest_articles=10000`, `ingest_ms=1301`, `policy_scan_ms=3`, `query_p95_ms=2.5277`, `replay_added=0`.
-  - **Linux Docker (`rust:1.99.1-bookworm`, `--mount type=tmpfs,destination=/tmp`):** `cargo build --locked --workspace --bins`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace` -> **141 passed, 0 failed, 0 skipped** (`engine=95`, all integration suites identical).
-  - **Frontend (`frontend/`):** `tsc -b && vite build` clean (37 modules); Vitest **70 passed, 0 failed** (`App.test.ts=1`, `a11y.test.tsx=48`, `App.test.tsx=21`).
-  - **Traceability & Supply-Chain Audits:** `validate_traceability.py` -> `401` unique requirements, `411` matrix checks, `0` errors; `audit_lockfiles.py` -> `200` Cargo packages, `191` npm entries, `0` banned AI/copyleft deps.
-  - **Hardened Production Docker + W1 Landlock Smoke Test:** `--read-only --cap-drop=ALL --security-opt no-new-privileges:true`, UID `10001:10001`, `/app/dist` root-owned, `SCHMOOZE_ADMIN_PASSWORD_HASH_FILE=/run/secrets/admin_hash`, reverse-proxy `Host: usenet.example.org`: `HEALTH=200`, `CLI_HEALTHCHECK=0`, `INDEX=200` (`base-uri 'none'; form-action 'self'`), `FOREIGN_HOST_INDEX=403`, `WRONG_PORT_443_CHECK=403`, `AUTH_STATUS` + `LOGIN=200` (`__Host-schmoozenet_session`), `PROVIDER_CREATE/LIST=200`, `/app/schmooze-media-worker --broker-pid $$` exit `0` (`SANDBOX_READY`, `OK`, `64x48` PNG).
-  - **Frozen Phase 0 Diff (`11ac732..35c87b2`):** empty (`crates/contracts/`, `migrations/0001_init.sql`, `crates/engine/src/catalog/interface.rs`, `tests/`).
-- **Documented Conditional / Deferred Items (Master Plan §17):** Standalone Tauri 2 `WebView2` wrapper shell & Authenticode signing; `MRC-025`, `CFW-006`, `CFW-018`, `CFW-020`, `QA-019`; live Chromium `Playwright` + `axe-core`; 100k/1M/1B endurance & 7-day NVMe SMART hardware tests (`blocked_external_env`). See [QUALIFICATION_REPORT.md](../acceptance/QUALIFICATION_REPORT.md).
+- **Active Milestone:** **Comprehensive Strategy: Unlimited Articles for BinDiggity — Stages 1–4 Complete (`REVIEW_VERDICT: APPROVED`)** on working tree atop commit `c3b0e99` (uncommitted, preserving all pre-existing workspace changes).
+- **Active Orchestration Policy:** **Claude Code CLI** (`--agent claude --mode write`) is the active builder per explicit user direction (*"Continue with Claude Code, rather than Codex"* — do **not** use Codex or Codex Switch). Antigravity acts as orchestrator (planning, running `cargo`/frontend/Docker verification directly, checkpointing); fresh-context **Claude Code CLI** (`--agent claude --mode readonly`) performs independent reviews.
+- **Prior Baseline Preserved:** Phase 6 Production Qualification (`35c87b2`, review `205e5d78-e09c-4fc7-b711-13ee473a7dd6` `APPROVED`) and earlier Phase 0–5 commits (`11ac732`, `7d46381`, `69fa1d2`, `0865087`, `f8b0e09`, `876e012`, `bc13594`, `4723728`).
+
+## Unlimited Articles Strategy — Independent Claude Code Reviews
+- **Stage 1 (Phase 1 — Decouple Ingest & Fix SQLite Bottlenecks):**
+  - Review 1 (`32f9fc1b-50ed-4f7f-beb8-08648aca2320`): `CHANGES_REQUESTED` (`B1`, `B2`, `W1`–`W4`).
+  - Re-review (`66646b4e-c017-4e9f-9c19-404fefeed227`): **`REVIEW_VERDICT: APPROVED`**.
+- **Stage 2 (`crates/cold-store` — Shared RocksDB 11.8.1 + C++ `FileSystemWrapper` Proof-1 Shim):**
+  - Review (`79d96aea-27fb-4dac-b433-561d6f701590`): **`REVIEW_VERDICT: APPROVED`** (0 blockers; `W2`/`W4`/`W5` resolved; `W1`/`W3` residual risks documented in [SECURITY_MODEL.md](../SECURITY_MODEL.md)).
+- **Stage 3 (Phase 2B — Hybrid SQLite Hot + Authoritative RocksDB Cold + Round 4 Protocols 1–6):**
+  - Review 1 (`354426d6-59ef-4886-a38a-13d71240d03a`): `CHANGES_REQUESTED` (`B1`–`B4`, `W1`–`W6`).
+  - Re-review (`b6133865-4fb6-4dd1-bb8f-0ed467ede9ce`): **`REVIEW_VERDICT: APPROVED`** (0 blockers; `B1`–`B4` closed; Protocol 6 sound).
+- **Stage 4 (Phase 3 — Multi-Volume `BINDIGGITY_COLD_ROOT`, Packaging/Docs, Fault Suite, Revocation Gate, Benchmarks):**
+  - Final Audit (`5e41648d-3171-4898-bc09-500aee33c653`): **`REVIEW_VERDICT: APPROVED`** (0 blockers; 1 non-blocking doc warning `W-1` in `docker-compose.yml:26-28`, resolved).
+
+## Verified Evidence (Stages 1–4)
+- **Windows 11 Rust & Workspace Checks:**
+  - `cargo fmt --all -- --check`: exit `0`
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit `0` (all 8 crates)
+  - `cargo test --workspace`: exit `0` (including Windows DPAPI, AppContainer, Phase 1–7 gates):
+    - `bindiggity-cold-store`: `14/14` passed
+    - `phase1_unlimited_gate.rs`: `4/4` passed (`schema_migrations == 9`)
+    - `unlimited_articles_fault_suite.rs`: `9/9` passed (all 8 mandatory fault-injection gates)
+    - `phase7_unlimited_revocation_gate.rs`: `4/4` passed
+- **Linux Docker (`rust:1.99.1-bookworm`):**
+  - `cargo test --locked -p bindiggity-cold-store -- --nocapture`: **`14 passed; 0 failed; 0 ignored`** (`0.09s`, `LINUX_CS_TEST_RC=0`), including unconditional Unix file-symlink rejection tests (`recursive_scan_rejects_database_file_symlink`, `recursive_scan_rejects_junction_or_link_at_manifest_name`, `redirected_root_and_internal_current_fail_before_open`, `checkpoint_and_native_file_creation_reject_redirects_after_open`).
+- **Frontend (`frontend/`):**
+  - `npm test -- --run`: 6 files, `158/158` passed
+  - `tsc -b && vite build`: clean
+- **Supply-Chain & Traceability Audits:**
+  - `python scripts/audit_lockfiles.py`: `221` Cargo packages, `193` npm entries; `0` banned AI/copyleft deps
+  - `python scripts/validate_traceability.py`: `401` unique requirements, `411` matrix checks, `0` errors
+- **Hardened Production Docker Build & Smoke Test:**
+  - `docker build -t bindiggity-unlimited:qual .`: exit `0` (`8m50s`; RocksDB 11.8.1 + C++ shim + `bindiggity-app` + `bindiggity-media-worker` + `frontend/dist`; precreated `UsenetData` and `UsenetCold` owned by `10001:10001` mode `0700`).
+  - Runtime smoke test (`--read-only --cap-drop=ALL --security-opt no-new-privileges:true`, dual tmpfs roots, read-only Argon2 secret file, `BINDIGGITY_DEDICATED_HOSTNAME=usenet.example.org`, `BINDIGGITY_HOSTNAME_IS_DEDICATED=true`, `BINDIGGITY_COLD_ROOT=/var/lib/bindiggity/UsenetCold`): `HEALTHCHECK_RC=0`.
+- **Frozen Phase 0 Contracts:** `crates/contracts/`, `migrations/0001_init.sql`, `crates/engine/src/catalog/interface.rs` — zero new edits beyond pre-existing `schmooze` → `bindiggity` rename.
+
+## Windows 11 `--release` 1M `mixed` Benchmark (8 GiB Budget, 10K Batch)
+| Metric | Phase 1 SQLite (`w=1`) | Phase 2B Hybrid (`w=1`) | Phase 2B Hybrid (`w=4`) |
+| --- | --- | --- | --- |
+| Sustained ingest | `2,635.4 art/s` | `20,624.1 art/s` (`18,532.4 art/s` w/ drain) | `17,428.1 art/s` (`15,563.6 art/s` w/ drain) |
+| Storage total | `542.8 MB` (`542.8 B/art`, peak `1,145.2 MB`) | `269.6 MB` pre-drain (`174.5 MB` / `174.5 B/art` settled cold, peak `408.2 MB`) | `269.6 MB` pre-drain (`174.5 MB` settled cold, peak `424.2 MB`) |
+| Hot SQLite | `475.2 MB` | `13.6 MB` | — |
+| Browse p95 | `736.9 ms` | `1.93 ms` | `1.92 ms` |
+| Thread expand p95 | `1,434.5 ms` | `1.86 ms` | `6.26 ms` |
+| Cancel ack p95 | `0.0156 ms` | `0.0239 ms` | `0.1327 ms` |
+| Duplicate replay | `723.5 ms` (`0 B` WAL growth) | `85.1 ms` (`2,152 B` cold growth) | `59.4 ms` |
+| Lookup round p95 (`2.12M` keys) | — | `144.9 ms` | `59.3 ms` |
+| Logical group removal | `24,346.9 ms` | `10.5 ms` (`DeleteRange` `1,273 ms`, reusable `340,727.5 ms`) | `15.0 ms` (`DeleteRange` `702 ms`, reusable `145,617.7 ms`) |
+| Compaction drain / pending | passive ckpt `0.0255 ms` (`77,364` frames) | `5,472.7 ms` (`0`/`0`) | `6,873.7 ms` (`0`/`0`) |
+| Block-cache hit rates (Filter / Index / Data) | — | `99.0%` / `99.3%` / `84.9%` | `99.0%` / `99.3%` / `84.8%` |
+
+## Documented Conditional / Deferred Items
+- **Live runtime cutover:** `DualRootConfig` validates `BINDIGGITY_COLD_ROOT` at startup (`crates/server/src/lib.rs`, `crates/desktop/src/main.rs`), while the live server binary still opens the SQLite-only catalog by default until follow-up runtime cutover wires `ColdStore` / `HybridCoordinator` as the default server store and connects the UI Tier B backup button to `hybrid_backup.rs`.
+- **Multi-slot `db_paths`:** Descriptor validation supports multiple slots; `ColdStore` opens slot 0 only (OS pool spanning such as Unraid Btrfs/ZFS or Windows Storage Spaces is recommended so RocksDB stays single-directory with online `Checkpoint`).
+- **Stage 2 Residual Security Risks (`W1`/`W3`):** Path check-then-use race (`W1`) and hard-link detection (`W3`) are explicitly documented with mitigations in [SECURITY_MODEL.md](../SECURITY_MODEL.md).
+- **Hardware / Endurance Gates (`blocked_external_env`):** Multi-hour 100M / 500M / 1B endurance runs and 7-day NVMe SMART TBW hardware tests require dedicated hardware run time.
+- **Prior Phase 6 Deferred Items (Master Plan §17):** Standalone Tauri 2 `WebView2` wrapper shell & Authenticode signing; `MRC-025`, `CFW-006`, `CFW-018`, `CFW-020`, `QA-019`; live Chromium `Playwright` + `axe-core`. See [QUALIFICATION_REPORT.md](../acceptance/QUALIFICATION_REPORT.md).

@@ -1,8 +1,24 @@
 pub mod containment;
+pub mod directory;
+pub mod facets;
+mod grouped;
+pub mod threaded;
+pub use directory::*;
+mod group_removal;
+pub use group_removal::{
+    CategoryDeleteOutcome, CategoryDeletePlan, CategoryDeleteRequest, GroupRemovalDbOutcome,
+    GroupRemovalPlan,
+};
 mod grouping_ops;
+pub mod hybrid_coordinator;
+pub mod hybrid_policy;
+pub mod hybrid_removal;
 mod ingest;
 pub mod interface;
+pub mod lazy_singleton;
+pub mod lookup_tickets;
 pub mod maintenance;
+pub mod published_cut;
 mod read;
 mod repository;
 #[cfg(test)]
@@ -11,14 +27,19 @@ pub(crate) mod test_support;
 mod tests;
 
 pub use containment::{
-    ContainedCatalogHandle, SqliteRuntimeInfo, open_contained_catalog, verify_sqlite_runtime,
+    CatalogRuntimeConfig, ContainedCatalogHandle, DEFAULT_MIN_FREE_BYTES, SqliteRuntimeInfo,
+    open_contained_catalog, open_contained_read_connection, verify_sqlite_runtime,
 };
 pub use grouping_ops::GroupingRefreshSummary;
 pub use ingest::*;
 pub use interface::*;
 use read::content_type_name;
-pub use read::{FilePageWithHierarchy, HierarchyBucket};
+pub use read::{BrowseSetItem, FilePageWithHierarchy, HierarchyBucket};
 pub use repository::{
-    CheckpointMetrics, CrawlCandidate, LocalCopyRow, NewsgroupRow, ProviderDeleteOutcome,
-    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
+    CheckpointMetrics, CrawlCandidate, LocalCopyRow, NewsgroupRow, PooledReader,
+    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SelectionStats,
+    SqliteCatalog,
+};
+pub(crate) use repository::{
+    allocate_file_id, current_manifest_action, file_id_floor, preserve_file_id_floor,
 };

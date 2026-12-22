@@ -4,8 +4,8 @@
 
 use super::persistence;
 use crate::catalog::SqliteCatalog;
+use bindiggity_contracts::ContractError;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use schmooze_contracts::ContractError;
 use serde::{Deserialize, Serialize};
 
 const PROFILE_KEY: &str = "resource_profile";
@@ -122,6 +122,7 @@ struct ProfileOverrides {
     max_connections: Option<u32>,
     prefetch_window: Option<u32>,
     batch_size: Option<u32>,
+    max_concurrent_downloads: Option<u32>,
 }
 
 fn record_evidence(
@@ -203,6 +204,23 @@ impl Coordinator<'_> {
         prefetch_window: Option<u32>,
         batch_size: Option<u32>,
     ) -> Result<(String, EffectiveLimits), ContractError> {
+        self.set_profile_with_downloads(
+            profile_name,
+            max_connections,
+            prefetch_window,
+            batch_size,
+            None,
+        )
+    }
+
+    pub fn set_profile_with_downloads(
+        &self,
+        profile_name: &str,
+        max_connections: Option<u32>,
+        prefetch_window: Option<u32>,
+        batch_size: Option<u32>,
+        max_concurrent_downloads: Option<u32>,
+    ) -> Result<(String, EffectiveLimits), ContractError> {
         let profile = ResourceProfile::parse(profile_name)?;
         let base = profile.base_limits();
         let limits = EffectiveLimits {
@@ -210,13 +228,15 @@ impl Coordinator<'_> {
                 .unwrap_or(base.max_connections_per_provider),
             prefetch_window: prefetch_window.unwrap_or(base.prefetch_window),
             batch_size: batch_size.unwrap_or(base.batch_size),
-            max_concurrent_downloads: base.max_concurrent_downloads,
+            max_concurrent_downloads: max_concurrent_downloads
+                .unwrap_or(base.max_concurrent_downloads),
         }
         .clamped();
         let overrides = serde_json::to_string(&ProfileOverrides {
             max_connections,
             prefetch_window,
             batch_size,
+            max_concurrent_downloads,
         })
         .map_err(persistence)?;
         let effective = serde_json::to_string(&limits).map_err(persistence)?;

@@ -1,12 +1,12 @@
 //! Phase 3 Browsing, Grouping, Corrections, Background Job Runner, and Pagination Gate.
 
-use schmooze_contracts::{
+use bindiggity_contracts::{
     AttributeKey, CURRENT_SEMANTIC_VERSION, ContentType, EpochId, FileId, MemberExpr, NullOrdering,
     Projection, QueryAst, QueryScope, SetGateExpr, SortDirection, SortKey,
 };
-use schmooze_engine::catalog::{IngestRecord, SqliteCatalog};
-use schmooze_engine::storage::PrivateRootManager;
-use schmooze_server::{
+use bindiggity_engine::catalog::{IngestRecord, SqliteCatalog};
+use bindiggity_engine::storage::PrivateRootManager;
+use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router, random_256bit_hex,
 };
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "schmooze_phase3_gate_{label}_{}_{}",
+            "bindiggity_phase3_gate_{label}_{}_{}",
             std::process::id(),
             Uuid::new_v4()
         ));
@@ -383,12 +383,12 @@ async fn phase3_pagination_hierarchy_grouping_corrections_hide_and_job_runner_ga
     // Even with branch restricting displayed witness to Bob, Alpine remains qualified on full E!
     let mut set_ast = base_ast(Projection::Sets, 10);
     set_ast.set_gate = Some(SetGateExpr::AllMembersNonEmpty(MemberExpr::Leaf(
-        schmooze_contracts::FieldPredicate::Eq {
+        bindiggity_contracts::FieldPredicate::Eq {
             field: AttributeKey::Extension,
             value: "jpg".into(),
         },
     )));
-    let branch_bob = MemberExpr::Leaf(schmooze_contracts::FieldPredicate::Eq {
+    let branch_bob = MemberExpr::Leaf(bindiggity_contracts::FieldPredicate::Eq {
         field: AttributeKey::Sender,
         value: "bob@example.test".into(),
     });

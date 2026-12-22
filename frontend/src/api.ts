@@ -9,12 +9,21 @@ import type {
   BackupTier,
   BookmarkDto,
   CacheStatsDto,
+  CategoryDeleteOutcomeDto,
+  CategoryDeletePlanDto,
+  CategoryPolicyResponse,
   ContentType,
   DecimalId,
   DecisionEvidenceDto,
+  DirectorySearchPageDto,
+  DirectorySyncResponseDto,
   DurableJobDto,
   EffectiveLimitsDto,
+  FacetQueryRequest,
+  FacetQueryResponse,
   FileRowDto,
+  GroupRemovalOutcomeDto,
+  GroupRemovalPlanDto,
   JobKind,
   LocalCopyDto,
   MemberExpr,
@@ -33,16 +42,27 @@ import type {
   QueryAst,
   QueryPublicationMeta,
   QueryResponse,
+  QueryScope,
   ResourceProfile,
   SavedSearchDto,
   SelectionResponse,
   SetMemberDto,
   StorageDiagnosticsDto,
+  ThreadNodesRequest,
+  ThreadNodesResponse,
   VirtualScopeDto,
 } from "./contracts";
 
 export interface ApiClientConfig {
   csrfToken?: string;
+}
+
+interface CategoryDeleteRequest {
+  scope: QueryScope;
+  content_type: ContentType | null;
+  predicates: MemberExpr[];
+  delete_local_copies?: boolean;
+  include_protected?: boolean;
 }
 
 export class ApiError extends Error {
@@ -78,7 +98,7 @@ export class ApiClient {
     this.csrfToken = token ?? "";
   }
 
-  private async request<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = {};
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -155,6 +175,19 @@ export class ApiClient {
 
   createSelection(action_kind: ActionKind, file_ids: DecimalId[]): Promise<SelectionResponse> {
     return this.request("POST", "/api/v1/selections", { action_kind, file_ids });
+  }
+
+  executeSelectionManifest(manifestId: DecimalId, options: { confirmed: boolean; set_id?: DecimalId }):
+    Promise<{ manifest_id: DecimalId; changed: number; failed_local_paths?: string[]; meta: QueryPublicationMeta }> {
+    return this.request("POST", `/api/v1/selections/${encodeURIComponent(manifestId)}/execute`, options);
+  }
+
+  queryFacets(req: FacetQueryRequest): Promise<FacetQueryResponse> {
+    return this.request("POST", "/api/v1/query/facets", req);
+  }
+
+  queryThreadNodes(req: ThreadNodesRequest): Promise<ThreadNodesResponse> {
+    return this.request("POST", "/api/v1/query/thread-nodes", req);
   }
 
   refreshGrouping(
@@ -270,6 +303,45 @@ export class ApiClient {
     return this.request("GET", "/api/v1/groups");
   }
 
+  syncGroupDirectory(req: { endpoint_id?: DecimalId; wildmat?: string | null; include_descriptions?: boolean }):
+    Promise<DirectorySyncResponseDto> {
+    return this.request("POST", "/api/v1/groups/directory/sync", req);
+  }
+
+  searchGroupDirectory(params: {
+    q?: string;
+    endpoint_id?: DecimalId;
+    followed_only?: boolean;
+    crawled_only?: boolean;
+    min_articles?: number;
+    sort?: "estimated_articles_desc" | "name_asc" | "indexed_files_desc";
+    limit?: number;
+    offset?: number;
+  }): Promise<DirectorySearchPageDto> {
+    const search = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined) search.set(key, String(value));
+    }
+    return this.request("GET", "/api/v1/groups/directory" + (search.size ? "?" + search : ""));
+  }
+
+  setGroupFollowed(groupId: DecimalId, followed: boolean): Promise<NewsgroupDto> {
+    return this.request("PATCH", `/api/v1/groups/${encodeURIComponent(groupId)}`, { followed });
+  }
+
+  planGroupRemoval(groupId: DecimalId): Promise<GroupRemovalPlanDto> {
+    return this.request("POST", `/api/v1/groups/${encodeURIComponent(groupId)}/remove/plan`);
+  }
+
+  removeGroup(groupId: DecimalId, options: { confirmed: boolean; delete_local_copies: boolean; override_protections?: boolean }):
+    Promise<GroupRemovalOutcomeDto> {
+    return this.request("DELETE", `/api/v1/groups/${encodeURIComponent(groupId)}`, options);
+  }
+
+  getFile(fileId: DecimalId): Promise<FileRowDto> {
+    return this.request("GET", `/api/v1/files/${encodeURIComponent(fileId)}`);
+  }
+
   mediaUrl(fileId: DecimalId): string {
     return `/api/v1/media/${encodeURIComponent(fileId)}`;
   }
@@ -327,10 +399,31 @@ export class ApiClient {
     return this.request("POST", `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {});
   }
 
+  retryJob(jobId: DecimalId): Promise<{ changed: boolean; job: DurableJobDto }> {
+    return this.request("POST", `/api/v1/jobs/${encodeURIComponent(jobId)}/retry`);
+  }
+
   // ---- Phase 5: policies ----
 
   listPolicies(): Promise<{ rules: PolicyRuleDto[]; exceptions: PolicyExceptionDto[] }> {
     return this.request("GET", "/api/v1/policies");
+  }
+
+  deletePolicy(ruleId: number): Promise<{ deleted: boolean }> {
+    return this.request("DELETE", `/api/v1/policies/${encodeURIComponent(ruleId)}`);
+  }
+
+  applyCategoryPolicy(req: { action: "hide" | "block"; predicates: MemberExpr[]; mode?: "per_category" | "combined" }):
+    Promise<CategoryPolicyResponse> {
+    return this.request("POST", "/api/v1/categories/policy", req);
+  }
+
+  planCategoryDelete(req: CategoryDeleteRequest): Promise<CategoryDeletePlanDto> {
+    return this.request("POST", "/api/v1/categories/delete/plan", req);
+  }
+
+  executeCategoryDelete(req: CategoryDeleteRequest & { confirmed: boolean }): Promise<CategoryDeleteOutcomeDto> {
+    return this.request("POST", "/api/v1/categories/delete/execute", req);
   }
 
   createPolicy(rule: {
@@ -407,8 +500,20 @@ export class ApiClient {
     return this.request("GET", "/api/v1/saved-searches");
   }
 
-  createSavedSearch(name: string, ast: QueryAst, presentation: Presentation): Promise<{ search: SavedSearchDto }> {
-    return this.request("POST", "/api/v1/saved-searches", { name, query_ast: ast, presentation });
+  createSavedSearch(name: string, ast: QueryAst, presentation: Presentation, threadConfigJson?: string | null): Promise<{ search: SavedSearchDto }> {
+    return this.request("POST", "/api/v1/saved-searches", { name, query_ast: ast, presentation, thread_config_json: threadConfigJson });
+  }
+
+  deleteVirtualScope(scopeId: number): Promise<{ deleted: boolean }> {
+    return this.request("DELETE", `/api/v1/virtual-scopes/${encodeURIComponent(scopeId)}`);
+  }
+
+  getUiPreferences(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/api/v1/settings/ui-preferences");
+  }
+
+  saveUiPreferences(prefs: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/api/v1/settings/ui-preferences", prefs);
   }
 
   deleteSavedSearch(searchId: number): Promise<{ deleted: boolean }> {

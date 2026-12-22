@@ -1,5 +1,5 @@
 [package]
-name = "schmooze-media-worker"
+name = "bindiggity-media-worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ blake3.workspace = true
 fast_image_resize.workspace = true
 image.workspace = true
 libc.workspace = true
-schmooze-contracts = { path = "../contracts" }
+bindiggity-contracts = { path = "../contracts" }
 serde.workspace = true
 serde_json.workspace = true
 

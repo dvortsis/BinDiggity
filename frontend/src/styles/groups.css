@@ -1,0 +1,75 @@
+.groups-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.group-directory,
+.group-removal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.group-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.group-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.group-description {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.group-count {
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+  border: 1px solid var(--border-soft);
+}
+
+.group-removal .danger-btn {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.group-removal .danger-btn:hover:not(:disabled) {
+  background: var(--danger);
+  color: var(--surface);
+}
+
+.group-removal dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--control-radius);
+}
+
+.group-removal dl > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.group-removal dt {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.group-removal dd {
+  margin: 0;
+  font-weight: 600;
+}

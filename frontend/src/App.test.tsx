@@ -9,7 +9,6 @@ import {
   type MemberExpr,
   type ProviderDto,
   type QueryAst,
-  type SetGateExpr,
 } from "./contracts";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -59,6 +58,9 @@ afterEach(() => {
   }
   container?.remove();
   container = null;
+  vi.useRealTimers();
+  window.localStorage.clear();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -67,47 +69,6 @@ async function flushAsync(): Promise<void> {
     await new Promise((r) => setTimeout(r, 0));
   });
 }
-
-describe("contracts adjacent-tagging serialization", () => {
-  it("emits canonical adjacent-tagged MemberExpr, SetGateExpr, and QueryScope JSON", () => {
-    const ast: QueryAst = {
-      ...buildDefaultQueryAst("photos"),
-      scope: { scope: "group", value: "7" },
-      member_selector: {
-        node: "not",
-        value: {
-          node: "leaf",
-          value: { op: "eq", field: "extension", value: "tmp" },
-        },
-      } satisfies MemberExpr,
-      set_gate: {
-        node: "all_members_non_empty",
-        value: {
-          node: "leaf",
-          value: { op: "eq", field: "completeness", value: "structurally_complete" },
-        },
-      } satisfies SetGateExpr,
-    };
-
-    const parsed = JSON.parse(JSON.stringify(ast)) as Record<string, unknown>;
-    expect(parsed.semantic_version).toBe(1);
-    expect(parsed.scope).toEqual({ scope: "group", value: "7" });
-    expect(parsed.member_selector).toEqual({
-      node: "not",
-      value: {
-        node: "leaf",
-        value: { op: "eq", field: "extension", value: "tmp" },
-      },
-    });
-    expect(parsed.set_gate).toEqual({
-      node: "all_members_non_empty",
-      value: {
-        node: "leaf",
-        value: { op: "eq", field: "completeness", value: "structurally_complete" },
-      },
-    });
-  });
-});
 
 const cacheStats = {
   payload_entries: 1, payload_bytes: 2_000_000, payload_budget_bytes: 10_000_000,
@@ -245,6 +206,28 @@ async function setupWorkspace() {
           { status: 200 },
         );
       }
+      if (url === "/api/v1/query/facets") {
+        return new Response(
+          JSON.stringify({
+            meta: { semantic_version: 1, catalog_revision: 3, policy_generation: 1 },
+            facets: [
+              {
+                dimension: "sender",
+                buckets: [
+                  {
+                    value: "alice@example.test",
+                    label: "alice@example.test",
+                    file_count: 2,
+                    total_known_bytes: 2048,
+                    predicate: { node: "leaf", value: { op: "eq", field: "sender", value: "alice@example.test" } },
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
       if (url === "/api/v1/selections") {
         return new Response(
           JSON.stringify({
@@ -345,18 +328,18 @@ async function setupWorkspace() {
 }
 
 function button(root: ParentNode, label: string) {
-  const match = Array.from(root.querySelectorAll("button")).find((b) => b.textContent === label);
+  const match = Array.from(root.querySelectorAll("button")).find((b) => b.textContent?.trim() === label);
   if (!match) throw new Error(`Missing button: ${label}`);
   return match;
 }
 
-describe("schmoozeNET browsing & grouping workspace", () => {
+describe("BinDiggity browsing & grouping workspace", () => {
   it("switches projections/presentations, refines hierarchy branch without altering set_gate, creates manifests, and runs set corrections with CSRF", async () => {
     const { root, calls } = await setupWorkspace();
 
     // Accessibility landmarks, tabpanel link, & skip link.
     expect(root.querySelector("a.skip-link")?.getAttribute("href")).toBe("#main-results");
-    const mainPanel = root.querySelector("main#main-results");
+    const mainPanel = root.querySelector("main#main-results [role=tabpanel]");
     expect(mainPanel?.getAttribute("role")).toBe("tabpanel");
     expect(mainPanel?.getAttribute("aria-labelledby")).toBe("tab-photos");
     expect(root.querySelector('[role="tablist"]')).not.toBeNull();
@@ -365,6 +348,7 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
 
     // Hidden Files section renders and Unhide calls /api/v1/files/199/unhide with CSRF.
+    await openSection(root, "Rules", "Hidden files");
     expect(root.textContent).toContain("hidden_sample.jpg");
     const unhideBtn = Array.from(root.querySelectorAll("button")).find(
       (b) => b.textContent === "Unhide",
@@ -377,18 +361,17 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     expect(unhideCall.csrf).toBe("csrf-test-token");
 
     // Failed Hide error is surfaced cleanly in the live status region instead of swallowed.
-    const hideButtons = Array.from(root.querySelectorAll("button")).filter(
-      (b) => b.textContent === "Hide",
-    );
-    act(() => {
-      hideButtons[1].click();
-    });
-    await flushAsync();
-    expect(root.querySelector('[role="status"]')?.textContent).toContain("simulated hide failure");
+    await openSection(root, "Discover");
+    await clickAndFlush(byLabel(root, "Details for alpine_02.jpg"));
+    await clickAndFlush(button(root, "Hide"));
+    expect(byLabel(root, "Details and Set Inspector").querySelector('[role="alert"]')?.textContent).toContain("simulated hide failure");
 
-    // Hierarchy branch click sends `branch` without altering `set_gate`.
-    const bucketBtn = Array.from(root.querySelectorAll("aside button")).find((b) =>
-      b.textContent?.includes("alice@example.test (2)"),
+    await clickAndFlush(button(root, "Close Details"));
+    const categories = byLabel(root, "Categories");
+    await clickAndFlush(button(categories, "Categories"));
+    await clickAndFlush(button(byLabel(categories, "Category dimension"), "Sender"));
+    const bucketBtn = Array.from(categories.querySelectorAll(".facet-list button")).find((b) =>
+      b.textContent?.includes("alice@example.test"),
     )!;
     act(() => {
       bucketBtn.click();
@@ -427,12 +410,8 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     expect(root.textContent).toContain("Manifest 55");
 
     // Switch Presentation to Details (table rendered) then Projection to Sets.
-    const detailsBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Details",
-    )!;
-    act(() => {
-      detailsBtn.click();
-    });
+    await clickAndFlush(byLabel(root, "Details view"));
+    expect(byLabel(root, "Details view").getAttribute("aria-pressed")).toBe("true");
     expect(root.querySelector("table.data-table")).not.toBeNull();
 
     const setsBtn = Array.from(root.querySelectorAll("button")).find(
@@ -452,6 +431,16 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     });
     await flushAsync();
 
+    await disclose(root, "Set properties");
+    const drawer = root.querySelector(".inspector-drawer")!;
+    await clickAndFlush(drawer.querySelector<HTMLButtonElement>('[aria-label="Next set photo"]')!);
+    expect(drawer.querySelector(".slide-position")?.textContent).toBe("2 / 2");
+    await clickAndFlush(drawer.querySelector<HTMLButtonElement>(".set-retrieval button")!);
+    await clickAndFlush(button(drawer, "Confirm Queue set download"));
+    expect(calls.filter(c => c.url === "/api/v1/selections").at(-1)?.body).toEqual({
+      action_kind: "download_entire_set", file_ids: ["101", "102"],
+    });
+    expect(calls.filter(c => c.url === "/api/v1/downloads" && c.method === "POST").at(-1)?.body).toEqual({ manifest_id: "55" });
     const lockBtn = Array.from(root.querySelectorAll("button")).find(
       (b) => b.textContent === "Lock Membership",
     )!;
@@ -462,6 +451,8 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     const lockCall = calls.find((c) => c.url === "/api/v1/sets/10/lock")!;
     expect(lockCall.csrf).toBe("csrf-test-token");
 
+    await clickAndFlush(button(root.querySelector(".inspector-drawer")!, "Sequence"));
+    await disclose(root, "Set Curation");
     const upButtons = Array.from(root.querySelectorAll("button")).filter(
       (b) => b.textContent === "Up",
     );
@@ -479,9 +470,7 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     expect(reorderCall.csrf).toBe("csrf-test-token");
     expect(reorderCall.body).toEqual({ file_ids: ["102", "101"] });
 
-    const splitCheckbox = root.querySelector(
-      'input[aria-label="Split select alpine_01.jpg"]',
-    ) as HTMLInputElement;
+    const splitCheckbox = byLabel<HTMLInputElement>(root, "alpine_01.jpg");
     act(() => {
       splitCheckbox.click();
     });
@@ -492,10 +481,14 @@ describe("schmoozeNET browsing & grouping workspace", () => {
       splitBtn.click();
     });
     await flushAsync();
+    expect(calls.some(c => c.url.endsWith("/split"))).toBe(false);
+    await clickAndFlush(button(root, "Confirm Split Set"));
     const splitCall = calls.find((c) => c.url === "/api/v1/sets/10/split")!;
     expect(splitCall.csrf).toBe("csrf-test-token");
     expect(splitCall.body).toEqual({ file_ids: ["101"], title: undefined });
 
+    await clickAndFlush(button(root.querySelector(".inspector-drawer")!, "Sequence"));
+    await disclose(root, "Set Curation");
     const rejectBtn = Array.from(root.querySelectorAll("button")).find(
       (b) => b.textContent === "Reject",
     )!;
@@ -503,7 +496,9 @@ describe("schmoozeNET browsing & grouping workspace", () => {
       rejectBtn.click();
     });
     await flushAsync();
-    expect(calls.some((c) => c.url.endsWith("/reject-member"))).toBe(true);
+    expect(calls.some(c => c.url.endsWith("/reject-member"))).toBe(false);
+    await clickAndFlush(button(root, "Confirm Reject Member"));
+    expect(lastCall(calls, "POST", "/api/v1/sets/11/reject-member").csrf).toBe("csrf-test-token");
   });
 
   it("loads thumbnails lazily, replaces failed images, and closes the full preview on Escape", async () => {
@@ -519,13 +514,13 @@ describe("schmoozeNET browsing & grouping workspace", () => {
       });
     }
     const card = root.querySelector("article")!;
-    const image = card.querySelector("img")!;
+    const image = card.querySelector("img.photo-thumbnail")!;
     expect(image.getAttribute("src")).toBe("/api/v1/media/101/thumbnail?edge=256");
     expect(image.getAttribute("loading")).toBe("lazy");
     act(() => image.dispatchEvent(new Event("error")));
-    expect(card.querySelector("img")).toBeNull();
+    expect(card.querySelector("img.photo-thumbnail")).toBeNull();
     expect(card.textContent).toContain("Thumbnail unavailable");
-    act(() => button(card, "Preview").click());
+    act(() => card.click());
     const dialog = root.querySelector('[role="dialog"][aria-modal="true"]')!;
     expect(dialog.hasAttribute("open")).toBe(true);
     expect(dialog.querySelector("img")?.getAttribute("src")).toBe("/api/v1/media/101");
@@ -535,6 +530,7 @@ describe("schmoozeNET browsing & grouping workspace", () => {
 
   it("queues file and manifest downloads with CSRF", async () => {
     const { root, calls } = await setupWorkspace();
+    await clickAndFlush(byLabel(root, "Details for alpine_01.jpg"));
     act(() => button(root, "Download").click());
     await flushAsync();
     act(() => root.querySelector<HTMLInputElement>('input[aria-label="Select file alpine_01.jpg"]')!.click());
@@ -551,15 +547,17 @@ describe("schmoozeNET browsing & grouping workspace", () => {
 
   it("purges the cache with CSRF and displays the returned usage", async () => {
     const { root, calls } = await setupWorkspace();
-    expect(root.textContent).toContain("Payload: 2 / 10 MB");
-    act(() => button(root, "Purge Cache").click());
-    await flushAsync();
+    await openSection(root, "Downloads", "Cache");
+    const rows = () => [...byLabel(root, "Cache statistics").querySelectorAll("tbody tr")].map(row =>
+      [...row.children].map(cell => cell.textContent));
+    expect(rows()[0]).toEqual(["Payload", "1", "2000000", "10000000"]);
+    await clickAndFlush(button(root, "Purge Cache"));
+    expect(calls.some(c => c.url.endsWith("/cache/purge"))).toBe(false);
+    await clickAndFlush(button(root, "Confirm Purge Cache"));
     expect(calls).toContainEqual(expect.objectContaining({
       method: "POST", url: "/api/v1/cache/purge", csrf: "csrf-test-token",
     }));
-    expect(root.textContent).toContain("Payload: 0 / 10 MB");
-    expect(root.textContent).toContain("Thumbnails: 0 / 1 MB");
-    expect(root.querySelector('[role="status"]')?.textContent).toContain("Cache purged");
+    expect(rows()).toEqual([["Payload", "1", "0", "10000000"], ["Thumbnail", "1", "0", "1000000"]]);
   });
 
   it("recovers cleanly to page 1 with no error when hiding a file from page 2 triggers 409 stale_revision", async () => {
@@ -669,6 +667,7 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     expect(root.textContent).toContain("page2_photo.jpg");
 
     // Hide file on page 2 -> re-query with stale cursor gets 409 and reloads page 1 cleanly.
+    await clickAndFlush(byLabel(root, "Details for page2_photo.jpg"));
     const hideBtn = Array.from(root.querySelectorAll("button")).find(
       (b) => b.textContent === "Hide",
     )!;
@@ -680,7 +679,7 @@ describe("schmoozeNET browsing & grouping workspace", () => {
     expect(root.textContent).toContain("page1_photo.jpg");
     const statusText = root.querySelector('[role="status"]')?.textContent ?? "";
     expect(statusText).not.toContain("Error:");
-    expect(statusText).toContain("Catalog updated; reloaded page 1");
+    expect(statusText).toContain("Catalog updated. Reloaded page 1.");
     expect(recoveredPageRequests).toBe(1);
   });
 });
@@ -722,6 +721,10 @@ type Call = { method: string; url: string; csrf?: string; body?: unknown };
 async function setupPhase5Workspace() {
   const calls: Call[] = [];
   let nextId = 100;
+  let hidden = false;
+  const job = {job_id: "88", kind: "header_crawl", state: "queued", attempts: 0, max_attempts: 3,
+    progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1};
+
   const savedSearches: Record<string, unknown>[] = [
     {
       search_id: 1,
@@ -744,7 +747,7 @@ async function setupPhase5Workspace() {
       updated_at_utc: 1700000000,
     },
   ];
-  const rules: Record<string, unknown>[] = [];
+  const rules: Record<string, unknown>[] = [{rule_id: 90, axis: "auto_delete", target_kind: "logical_file", target_id: 301, enabled: true, rule_revision: 1}];
   const exceptions: Record<string, unknown>[] = [];
   const switches = [
     { switch_key: "offline_mode", enabled: false, updated_at_utc: 1 },
@@ -771,15 +774,27 @@ async function setupPhase5Workspace() {
 
       if (url === "/api/v1/query") {
         const ast = body.ast as QueryAst;
-        const items = ast.content_type === "archives"
+        const items = ast.projection === "sets" ? ["10", "11"].map(set_id => ({
+          set_id, content_type: "photos", title: "Set " + set_id, matching_count: 1, eligible_count: 1,
+        })) : ast.content_type === "archives"
           ? [fileRow("401", "bundle.rar", "archives")]
-          : [fileRow("301", "p1.jpg"), fileRow("302", "p2.jpg"), fileRow("303", "p3.jpg")];
+          : [fileRow("301", "p1.jpg"), fileRow("302", "p2.jpg"), fileRow("303", "p3.jpg")].filter(f => !(hidden && f.file_id === "301"));
         return Response.json({ meta: META, total_distinct: items.length, next_cursor: null, items, hierarchy: [] });
       }
       if (url === "/api/v1/groups") return Response.json({ groups: [] });
       if (url === "/api/v1/providers") return Response.json({ providers: [] });
-      if (url === "/api/v1/jobs") return Response.json({ jobs: [] });
-      if (url === "/api/v1/files/hidden") return Response.json({ files: [] });
+      if (url === "/api/v1/jobs") return Response.json({jobs: [job]});
+      if (url === "/api/v1/jobs/88/cancel") {
+        job.state = "cancelled";
+        return Response.json({changed: true, job});
+      }
+      if (url === "/api/v1/sets/merge") return Response.json({target_set_id: body.target_set_id, meta: META});
+      if (url.startsWith("/api/v1/sets/10/members")) return Response.json({set_id: "10", members: []});
+      if (url === "/api/v1/files/301/hide" || url === "/api/v1/files/301/unhide") {
+        hidden = url.endsWith("/hide");
+        return Response.json({file_id: "301", hidden});
+      }
+      if (url === "/api/v1/files/hidden") return Response.json({files: hidden ? [fileRow("301", "p1.jpg")] : []});
       if (url === "/api/v1/cache/stats") return Response.json(cacheStats);
       if (url === "/api/v1/downloads" && method === "GET") {
         return Response.json({
@@ -791,7 +806,7 @@ async function setupPhase5Workspace() {
         });
       }
       if (url === "/api/v1/downloads" && method === "POST") return Response.json({ jobs: [] }, { status: 201 });
-      if (url === "/api/v1/downloads/71" && method === "DELETE") return new Response(null, { status: 204 });
+      if (url === "/api/v1/downloads/71" && method === "DELETE") return Response.json({ deleted: true });
       if ((m = url.match(/^\/api\/v1\/files\/(\d+)\/metadata$/)) && method === "DELETE") {
         return Response.json({ file_id: m[1], meta: META });
       }
@@ -900,6 +915,11 @@ async function setupPhase5Workspace() {
         rules.push(rule);
         return Response.json({ rule, meta: META }, { status: 201 });
       }
+      if ((m = url.match(/^\/api\/v1\/policies\/(\d+)$/)) && method === "DELETE") {
+        const index = rules.findIndex((r) => String(r.rule_id) === m![1]);
+        if (index >= 0) rules.splice(index, 1);
+        return Response.json({ removed: index >= 0, meta: META });
+      }
       if ((m = url.match(/^\/api\/v1\/policies\/(\d+)\/toggle$/))) {
         const rule = rules.find((r) => String(r.rule_id) === m![1])!;
         rule.enabled = body.enabled;
@@ -918,7 +938,7 @@ async function setupPhase5Workspace() {
       // Storage & backups.
       if (url === "/api/v1/storage/diagnostics") {
         return Response.json({
-          root_path: "D:/schmooze", root_uuid: "uuid-1", volume_total_bytes: 1_000_000_000_000,
+          root_path: "D:/bindiggity", root_uuid: "uuid-1", volume_total_bytes: 1_000_000_000_000,
           volume_free_bytes: 400_000_000_000, catalog_db_bytes: 5_000_000, catalog_wal_bytes: 123_000,
           catalog_shm_bytes: 32_768, downloads_bytes: 7_000_000, cache_dir_bytes: 2_000_000,
           media_memory_cache_bytes: 1_000, staging_bytes: 0, backups_bytes: 3_000_000, scratch_bytes: 0,
@@ -968,7 +988,9 @@ function stubDialog() {
 }
 
 function byLabel<T extends Element = HTMLElement>(root: ParentNode, label: string): T {
-  const match = root.querySelector<Element>(`[aria-label="${label}"]`);
+  const match = root.querySelector<Element>(`[aria-label="${label}"]`) ??
+    [...root.querySelectorAll("label")].find(el => [...el.childNodes]
+      .filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join("").trim() === label)?.control;
   if (!match) throw new Error(`Missing element labelled: ${label}`);
   return match as T;
 }
@@ -981,10 +1003,27 @@ function setFieldValue(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectEl
   });
 }
 
-async function openSection(root: HTMLElement, label: string): Promise<HTMLElement> {
-  act(() => button(byLabel(root, "Workspace sections"), label).click());
-  await flushAsync();
-  return root.querySelector<HTMLElement>(`[role="region"][aria-label="${label}"]`) ?? root;
+const PAGE_TITLES: Record<string, string> = { Discover: "Browse Usenet", Rules: "Rules & review" };
+
+function pageTitle(root: ParentNode) {
+  return root.querySelector("main .page-header h1")?.textContent;
+}
+
+async function openSection(root: HTMLElement, label: string, tab?: string): Promise<HTMLElement> {
+  await clickAndFlush(byLabel(byLabel(root, "Workspace sections"), label));
+  const main = root.querySelector("main")!;
+  if (tab) await clickAndFlush(button(main, tab));
+  expect(pageTitle(root)).toBe(PAGE_TITLES[label] ?? label);
+  return main;
+}
+
+async function disclose(root: ParentNode, label: string) {
+  const summary = [...root.querySelectorAll("summary")].find(el => el.textContent === label)!;
+  if (!summary.parentElement!.hasAttribute("open")) await clickAndFlush(summary);
+}
+
+function keypress(key: string, target: EventTarget = document, options: KeyboardEventInit = {}) {
+  act(() => { target.dispatchEvent(new KeyboardEvent("keydown", {key, bubbles: true, cancelable: true, ...options})); });
 }
 
 async function clickAndFlush(el: HTMLElement) {
@@ -1054,38 +1093,53 @@ describe("Phase 5 complete-product workspace", () => {
     window.localStorage.clear();
   });
 
+  it("applies two appearance changes in one batch and persists their combined values", async () => {
+    const { root } = await setupPhase5Workspace();
+    const settings = await openSection(root, "Settings");
+    const density = byLabel<HTMLSelectElement>(settings, "Density");
+    act(() => {
+      button(settings, "Forest Ink").click();
+      density.value = "compact";
+      density.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.documentElement.dataset).toMatchObject({ palette: "forest-ink", density: "compact" });
+    expect(window.localStorage.getItem("bindiggity.palette")).toBe("forest-ink");
+    expect(window.localStorage.getItem("bindiggity.density")).toBe("compact");
+  });
+
   it("switches themes, density and resource profile, and drives Offline Mode / Pause All switches", async () => {
     const { root, calls } = await setupPhase5Workspace();
     const nav = byLabel(root, "Workspace sections");
     expect(nav.tagName).toBe("NAV");
-    expect(button(nav, "Browse").getAttribute("aria-current")).toBe("page");
+    expect(button(nav, "Discover").getAttribute("aria-current")).toBe("page");
 
+    await clickAndFlush(byLabel(root, "Local session"));
     const themeSelect = byLabel<HTMLSelectElement>(root, "Theme");
-    expect(themeSelect.querySelectorAll("option")).toHaveLength(30);
+    expect(themeSelect.querySelectorAll("option")).toHaveLength(32);
     expect(Array.from(themeSelect.querySelectorAll("optgroup")).map((g) => g.label)).toEqual(["Light (15)", "Dark (15)"]);
     setFieldValue(themeSelect, "paper-light");
     expect(document.documentElement.dataset.theme).toBe("paper-light");
     expect(document.documentElement.dataset.scheme).toBe("light");
-    expect(window.localStorage.getItem("schmoozenet.theme")).toBe("paper-light");
+    expect(window.localStorage.getItem("bindiggity.theme")).toBe("paper-light");
 
     const offline = button(root, "Offline Mode");
     expect(offline.getAttribute("aria-pressed")).toBe("false");
     await clickAndFlush(offline);
     expect(lastCall(calls, "POST", "/api/v1/automation/switches/offline_mode")).toMatchObject({
-      csrf: "csrf-p5", body: { enabled: true, reason: "header_toggle" },
+      csrf: "csrf-p5", body: { enabled: true, reason: "Workspace control" },
     });
     expect(offline.getAttribute("aria-pressed")).toBe("true");
 
     const pause = button(root, "Pause All");
     await clickAndFlush(pause);
     expect(lastCall(calls, "POST", "/api/v1/automation/switches/pause_all")).toMatchObject({
-      csrf: "csrf-p5", body: { enabled: true, reason: "header_toggle" },
+      csrf: "csrf-p5", body: { enabled: true, reason: "Workspace control" },
     });
     expect(pause.getAttribute("aria-pressed")).toBe("true");
 
-    const settings = await openSection(root, "Settings & Activity");
+    const settings = await openSection(root, "Settings");
     await flushAsync();
-    expect(root.querySelector("main#main-results")?.closest("[hidden]")).not.toBeNull();
+    expect(root.querySelector("main#main-results")?.closest("[hidden]")).toBeNull();
     expect(settings.querySelectorAll(".theme-swatch")).toHaveLength(30);
     act(() => button(settings, "Forest Ink").click());
     expect(document.documentElement.dataset.theme).toBe("forest-ink");
@@ -1093,21 +1147,32 @@ describe("Phase 5 complete-product workspace", () => {
     setFieldValue(byLabel<HTMLSelectElement>(settings, "Density"), "compact");
     expect(document.documentElement.dataset.density).toBe("compact");
 
-    expect(settings.textContent).toContain("Primary Feed");
+    await clickAndFlush(button(settings, "Providers"));
+    expect([...byLabel(settings, "Provider contribution").querySelectorAll("tbody tr > *")].map(cell => cell.textContent))
+      .toEqual(["Primary Feed", "news.example.test:563", "primary", "20", "2", "12345", "1", "0", "4"]);
+    await openSection(root, "Rules", "Decision evidence");
     expect(settings.textContent).toContain("Switched to download profile");
+    await openSection(root, "Settings", "Automation");
     setFieldValue(byLabel<HTMLSelectElement>(settings, "Resource profile"), "download");
+    await clickAndFlush(button(settings, "Apply Profile"));
     await flushAsync();
     await flushAsync();
     expect(lastCall(calls, "POST", "/api/v1/settings/profile")).toMatchObject({
       csrf: "csrf-p5", body: { profile_name: "download", custom_limits: null },
     });
-    expect(byLabel(settings, "Effective limits").textContent).toContain("Concurrent downloads6");
+    expect(settings.querySelector("dl")?.textContent).toContain("Concurrent downloads6");
 
-    // Automation panel reflects the header toggles and can flip other switches.
+    for (const [label, footer] of [["Offline Mode", offline], ["Pause All", pause]] as const) {
+      const checkbox = byLabel<HTMLInputElement>(settings, label);
+      expect(checkbox.checked).toBe(true);
+      await clickAndFlush(checkbox);
+      expect(footer.getAttribute("aria-pressed")).toBe("false");
+      expect(checkbox.checked).toBe(false);
+    }
     const autoBackup = Array.from(settings.querySelectorAll("label")).find((l) => l.textContent === "Auto Backup")!;
     await clickAndFlush(autoBackup.querySelector("input")!);
     expect(lastCall(calls, "POST", "/api/v1/automation/switches/auto_backup").body).toEqual({
-      enabled: true, reason: "settings_panel",
+      enabled: true, reason: "Workspace control",
     });
   });
 
@@ -1116,13 +1181,13 @@ describe("Phase 5 complete-product workspace", () => {
     const { root, calls } = await setupPhase5Workspace();
 
     // Bookmark a file card from Browse.
-    const card = root.querySelector("article")!;
-    await clickAndFlush(button(card, "Bookmark"));
+    await clickAndFlush(byLabel(root, "Details for p1.jpg"));
+    await clickAndFlush(button(root, "Bookmark"));
     expect(lastCall(calls, "POST", "/api/v1/bookmarks")).toMatchObject({
       csrf: "csrf-p5", body: { target_kind: "file", target_id: "301", label: "p1.jpg", note: null },
     });
 
-    let view = await openSection(root, "Saved & Scopes");
+    let view = await openSection(root, "Saved views");
     await flushAsync();
     setFieldValue(byLabel<HTMLInputElement>(view, "Saved search name"), "My photos");
     await clickAndFlush(button(view, "Save Current Search"));
@@ -1132,6 +1197,7 @@ describe("Phase 5 complete-product workspace", () => {
     expect(view.textContent).toContain("My photos");
 
     await clickAndFlush(byLabel(view, "Delete saved search My photos"));
+    await clickAndFlush(button(view, "Confirm Delete Saved Search"));
     expect(calls.some((c) => c.method === "DELETE" && /\/api\/v1\/saved-searches\/\d+$/.test(c.url) && c.csrf === "csrf-p5")).toBe(true);
     expect(view.querySelector('[aria-label="Load saved search My photos"]')).toBeNull();
 
@@ -1148,7 +1214,7 @@ describe("Phase 5 complete-product workspace", () => {
 
     // Load a saved search: returns to Browse with the stored AST and presentation.
     await clickAndFlush(byLabel(view, "Load saved search Holiday videos"));
-    expect(button(byLabel(root, "Workspace sections"), "Browse").getAttribute("aria-current")).toBe("page");
+    expect(button(byLabel(root, "Workspace sections"), "Discover").getAttribute("aria-current")).toBe("page");
     const loaded = lastCall(calls, "POST", "/api/v1/query").body as { ast: QueryAst };
     expect(loaded.ast.content_type).toBe("videos");
     expect(loaded.ast.page_size).toBe(50);
@@ -1156,15 +1222,16 @@ describe("Phase 5 complete-product workspace", () => {
     expect(root.querySelector("table.data-table")).not.toBeNull();
 
     // Bookmarks list: jump opens the preview, delete removes.
-    view = await openSection(root, "Saved & Scopes");
+    view = await openSection(root, "Saved views");
     await flushAsync();
     expect(view.textContent).toContain("p1.jpg");
     await clickAndFlush(byLabel(view, "Jump to bookmark p1.jpg"));
     expect(root.querySelector('[role="dialog"]')?.textContent).toContain("p1.jpg");
     act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
-    view = await openSection(root, "Saved & Scopes");
+    view = await openSection(root, "Saved views");
     await flushAsync();
     await clickAndFlush(byLabel(view, "Delete bookmark p1.jpg"));
+    await clickAndFlush(button(view, "Confirm Remove Bookmark"));
     expect(calls.some((c) => c.method === "DELETE" && /\/api\/v1\/bookmarks\/\d+$/.test(c.url))).toBe(true);
     expect(view.textContent).toContain("No bookmarks");
   });
@@ -1176,7 +1243,7 @@ describe("Phase 5 complete-product workspace", () => {
     // Select a file in Browse for export.
     act(() => root.querySelector<HTMLInputElement>('input[aria-label="Select file p1.jpg"]')!.click());
 
-    const view = await openSection(root, "NZB & Archives");
+    const view = await openSection(root, "Downloads", "NZB");
     const fileInput = byLabel<HTMLInputElement>(view, "NZB file");
     expect(fileInput.getAttribute("accept")).toBe(".nzb");
     const nzbXml = "<nzb><file subject=\"set [1/2]\"/></nzb>";
@@ -1204,6 +1271,7 @@ describe("Phase 5 complete-product workspace", () => {
     await clickAndFlush(button(view, "Attach Supplemental NZB"));
     expect(lastCall(calls, "POST", "/api/v1/jobs/88/supplemental-nzb").body).toEqual({ xml: nzbXml });
 
+    await disclose(view, "Advanced archive lookup");
     setFieldValue(byLabel<HTMLInputElement>(view, "Archive file ID"), "401");
     await clickAndFlush(button(view, "List Members"));
     expect(calls.some((c) => c.method === "GET" && c.url === "/api/v1/archives/401/entries")).toBe(true);
@@ -1211,11 +1279,11 @@ describe("Phase 5 complete-product workspace", () => {
     expect(byLabel(view, "Archive members").textContent).toContain("docs/readme.txt");
 
     // Inspect Archive inside the preview dialog for an archives file.
-    await openSection(root, "Browse");
+    await openSection(root, "Discover");
     await clickAndFlush(root.querySelector<HTMLButtonElement>("#tab-archives")!);
-    act(() => button(root.querySelector("article")!, "Preview").click());
+    act(() => root.querySelector("article")!.click());
     const dialog = root.querySelector('[role="dialog"]')!;
-    await clickAndFlush(button(dialog, "Inspect Archive"));
+    await clickAndFlush(button(dialog, "Inspect Archive Members"));
     expect(dialog.textContent).toContain("docs/readme.txt");
   });
 
@@ -1223,70 +1291,74 @@ describe("Phase 5 complete-product workspace", () => {
     const { root, calls } = await setupPhase5Workspace();
 
     // Protect from a file card goes through the policy engine; Hide/Block stay on the file routes.
-    await clickAndFlush(button(root.querySelector("article")!, "Protect"));
+    await clickAndFlush(byLabel(root, "Details for p1.jpg"));
+    await clickAndFlush(button(root, "Protect"));
+    await clickAndFlush(button(root, "Create Rule"));
     expect(lastCall(calls, "POST", "/api/v1/policies")).toMatchObject({
       csrf: "csrf-p5", body: { axis: "protect", target_kind: "logical_file", target_id: "301", enabled: true },
     });
 
     // Delete Local Copy requires an explicit confirmation.
-    const inspector = root.querySelector(".download-inspector") as HTMLElement;
+    const inspector = await openSection(root, "Downloads", "Local copies");
     act(() => button(inspector, "Delete Local Copy").click());
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
     await clickAndFlush(button(inspector, "Confirm Delete Local Copy"));
     expect(lastCall(calls, "DELETE", "/api/v1/downloads/71").csrf).toBe("csrf-p5");
 
     act(() => button(inspector, "Purge Metadata").click());
+    expect(calls.some(c => c.url.endsWith("/301/metadata"))).toBe(false);
     await clickAndFlush(button(inspector, "Confirm Purge Metadata"));
     expect(lastCall(calls, "DELETE", "/api/v1/files/301/metadata").csrf).toBe("csrf-p5");
-    expect(root.querySelector('[role="status"]')?.textContent).toContain("Purged metadata for file 301");
-
-    const view = await openSection(root, "Policies");
-    const axis = byLabel(view, "Policy axis");
-    for (const [label, kind, target, predicate] of [
-      ["Hide", "sender", "", "{\"op\":\"contains\",\"field\":\"sender\",\"value\":\"spam\"}"],
-      ["Block", "logical_file", "302", ""],
-      ["Protect", "real_set", "10", ""],
+    expect(root.textContent).toContain("Purged metadata for");
+    const view = await openSection(root, "Rules");
+    for (const [axis, kind, field, value, summary, predicate] of [
+      ["hide", "sender", "Sender substring", "spam", "normalized sender contains “spam”", {op: "contains", field: "sender", value: "spam"}],
+      ["block", "group", "Exact group name", "alt.test", "group name is exactly “alt.test”", {op: "eq", field: "group_name", value: "alt.test"}],
+      ["block", "logical_file", "Target ID", "302", "file 302", null],
+      ["protect", "real_set", "Target ID", "10", "set 10", null],
     ] as const) {
-      act(() => button(axis, label).click());
-      expect(button(axis, label).getAttribute("aria-pressed")).toBe("true");
-      setFieldValue(byLabel<HTMLSelectElement>(view, "Rule target kind"), kind);
-      setFieldValue(byLabel<HTMLInputElement>(view, "Rule target ID"), target);
-      setFieldValue(byLabel<HTMLTextAreaElement>(view, "Rule predicate JSON"), predicate);
+      setFieldValue(byLabel<HTMLSelectElement>(view, "Action"), axis);
+      setFieldValue(byLabel<HTMLSelectElement>(view, "Target"), kind);
+      setFieldValue(byLabel<HTMLInputElement>(view, field), value);
+      expect(view.querySelector(".rule-author [aria-live]")?.textContent).toContain(summary);
       await clickAndFlush(button(view, "Create Rule"));
+      expect(lastCall(calls, "POST", "/api/v1/policies")).toMatchObject({csrf: "csrf-p5", body: {
+        axis, target_kind: predicate ? "predicate" : kind, target_id: predicate ? null : value,
+        enabled: true, predicate_json: predicate ? JSON.stringify({node: "leaf", value: predicate}) : null,
+      }});
     }
-    const created = calls.filter((c) => c.method === "POST" && c.url === "/api/v1/policies").slice(1).map((c) => c.body);
-    expect(created).toEqual([
-      { axis: "hide", target_kind: "sender", target_id: null, predicate_json: "{\"op\":\"contains\",\"field\":\"sender\",\"value\":\"spam\"}", enabled: true },
-      { axis: "block", target_kind: "logical_file", target_id: "302", predicate_json: null, enabled: true },
-      { axis: "protect", target_kind: "real_set", target_id: "10", predicate_json: null, enabled: true },
-    ]);
-
-    // Invalid predicate JSON is rejected client-side.
-    setFieldValue(byLabel<HTMLTextAreaElement>(view, "Rule predicate JSON"), "{nope");
+    setFieldValue(byLabel<HTMLSelectElement>(view, "Target"), "predicate");
+    setFieldValue(view.querySelector("textarea")!, "{nope");
     const before = calls.length;
-    act(() => button(view, "Create Rule").click());
+    await clickAndFlush(button(view, "Create Rule"));
     expect(calls.length).toBe(before);
-    expect(view.textContent).toContain("predicate must be valid JSON");
+    expect(view.textContent).toContain("Enter valid MemberExpr JSON");
 
-    // Toggle the Hide rule (created second, after the card's Protect rule) and add an exception.
-    const hideRuleId = 101; // The mock allocates ids from 100; the card's Protect rule took 100.
-    await clickAndFlush(byLabel(view, `Rule ${hideRuleId} enabled`));
-    expect(lastCall(calls, "POST", `/api/v1/policies/${hideRuleId}/toggle`).body).toEqual({ enabled: false });
-    expect(byLabel(view, `Rule ${hideRuleId} enabled`).getAttribute("aria-pressed")).toBe("false");
-
-    setFieldValue(byLabel<HTMLSelectElement>(view, `Exception target kind for rule ${hideRuleId}`), "logical_file");
-    setFieldValue(byLabel<HTMLInputElement>(view, `Exception target ID for rule ${hideRuleId}`), "303");
-    const ruleCard = byLabel(view, `Rule ${hideRuleId} enabled`).closest("li")!;
-    await clickAndFlush(button(ruleCard, "Add Exception"));
-    expect(lastCall(calls, "POST", `/api/v1/policies/${hideRuleId}/exceptions`)).toMatchObject({
+    const rule = byLabel(view, "Disable rule 101").closest("li")!;
+    await clickAndFlush(byLabel(rule, "Disable rule 101"));
+    expect(lastCall(calls, "POST", "/api/v1/policies/101/toggle").body).toEqual({enabled: false});
+    await clickAndFlush(byLabel(rule, "Enable rule 101"));
+    expect(lastCall(calls, "POST", "/api/v1/policies/101/toggle").body).toEqual({enabled: true});
+    setFieldValue(byLabel<HTMLInputElement>(rule, "Exception target ID"), "303");
+    await clickAndFlush(button(rule, "Add Exception"));
+    await clickAndFlush(button(rule, "Confirm Add Exception"));
+    expect(lastCall(calls, "POST", "/api/v1/policies/101/exceptions")).toMatchObject({
       csrf: "csrf-p5", body: { target_kind: "logical_file", target_id: "303" },
     });
-    expect(ruleCard.textContent).toContain("Except Logical File 303");
+    expect(rule.textContent).toContain("Logical File 303");
+    const autoDeleteRule = [...view.querySelectorAll(".rule-card")].find(el => el.textContent?.includes("auto_delete"))!;
+    expect(autoDeleteRule.textContent).not.toContain("Read-only");
+    await clickAndFlush(byLabel(autoDeleteRule, "Disable rule 90"));
+    expect(lastCall(calls, "POST", "/api/v1/policies/90/toggle").body).toEqual({ enabled: false });
+    await clickAndFlush(button(autoDeleteRule, "Delete Rule"));
+    await clickAndFlush(button(autoDeleteRule, "Confirm Delete Rule"));
+    expect(lastCall(calls, "DELETE", "/api/v1/policies/90").csrf).toBe("csrf-p5");
+    expect([...view.querySelectorAll(".rule-card")].some(el => el.textContent?.includes("Rule 90"))).toBe(false);
   });
 
   it("shows storage diagnostics, plans then executes prunes, runs maintenance, and manages Tier A/B backups", async () => {
     const { root, calls } = await setupPhase5Workspace();
-    const view = await openSection(root, "Storage & Backups");
+    const view = await openSection(root, "Settings", "Storage");
     await flushAsync();
 
     const diag = byLabel(view, "Storage diagnostics");
@@ -1295,13 +1367,17 @@ describe("Phase 5 complete-product workspace", () => {
     expect(diag.textContent).toContain("400 GB / 1 TB");
     expect(diag.textContent).toContain("Bytes per article512 B");
 
-    expect(view.textContent).not.toContain("Execute Confirmed Prune");
+    expect(view.textContent).not.toContain("Execute Prune");
     setFieldValue(byLabel<HTMLInputElement>(view, "Prune older than days"), "30");
     await clickAndFlush(button(view, "Plan Prune"));
     const planBody = lastCall(calls, "POST", "/api/v1/storage/prune/plan").body as { older_than_utc: number };
     expect(Math.abs(planBody.older_than_utc - (Math.floor(Date.now() / 1000) - 30 * 86_400))).toBeLessThan(5);
     expect(byLabel(view, "Prune plan").textContent).toContain("Skipped (protected)2");
-    await clickAndFlush(button(view, "Execute Confirmed Prune"));
+    await clickAndFlush(button(view, "Execute Prune"));
+    keypress("Escape");
+    expect(calls.some(c => c.url.endsWith("/prune/execute"))).toBe(false);
+    await clickAndFlush(button(view, "Execute Prune"));
+    await clickAndFlush(button(view, "Confirm Execute Prune"));
     expect(lastCall(calls, "POST", "/api/v1/storage/prune/execute")).toMatchObject({
       csrf: "csrf-p5", body: { older_than_utc: planBody.older_than_utc, group_id: null, confirmed: true },
     });
@@ -1327,6 +1403,13 @@ describe("Phase 5 complete-product workspace", () => {
     setFieldValue(restore, bundle);
     act(() => button(view, "Restore Tier A").click());
     expect(calls.some((c) => c.url === "/api/v1/backups/restore-tier-a")).toBe(false);
+    await clickAndFlush(button(view, "Cancel"));
+    await clickAndFlush(button(view, "Restore Tier A"));
+    setFieldValue(restore, bundle + " ");
+    expect(view.textContent).not.toContain("Confirm Restore Tier A");
+    expect(calls.some(c => c.url.endsWith("/restore-tier-a"))).toBe(false);
+    setFieldValue(restore, bundle);
+    await clickAndFlush(button(view, "Restore Tier A"));
     await clickAndFlush(button(view, "Confirm Restore Tier A"));
     expect(lastCall(calls, "POST", "/api/v1/backups/restore-tier-a")).toMatchObject({
       csrf: "csrf-p5", body: { bundle_json: bundle },
@@ -1337,12 +1420,12 @@ describe("Phase 5 complete-product workspace", () => {
   it("steps the preview with keyboard and buttons, runs a pausable slideshow, and downloads current media", async () => {
     stubDialog();
     const { root, calls } = await setupPhase5Workspace();
-    act(() => button(root.querySelector("article")!, "Preview").click());
+    act(() => root.querySelector<HTMLImageElement>("article .photo-thumbnail")!.click());
     const dialog = () => root.querySelector('[role="dialog"]')!;
     const mediaSrc = () => dialog().querySelector("img")?.getAttribute("src");
-    const key = (k: string) => act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: k })));
+    const key = (k: string) => keypress(k, dialog());
     expect(mediaSrc()).toBe("/api/v1/media/301");
-    expect(dialog().textContent).toContain("1 / 3");
+    expect(dialog().textContent).toContain("1 of 3");
 
     key("ArrowRight");
     expect(mediaSrc()).toBe("/api/v1/media/302");
@@ -1350,22 +1433,22 @@ describe("Phase 5 complete-product workspace", () => {
     expect(mediaSrc()).toBe("/api/v1/media/301");
     key("ArrowLeft");
     expect(mediaSrc()).toBe("/api/v1/media/301");
-    act(() => byLabel<HTMLButtonElement>(dialog(), "Next file").click());
+    act(() => button(dialog(), "Next").click());
     expect(mediaSrc()).toBe("/api/v1/media/302");
-    act(() => byLabel<HTMLButtonElement>(dialog(), "Previous file").click());
+    act(() => button(dialog(), "Previous").click());
     expect(mediaSrc()).toBe("/api/v1/media/301");
 
     // Slideshow: off by default, advances on a timer, pauses on manual navigation.
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    const slideshow = () => button(dialog(), "Slideshow");
-    expect(slideshow().getAttribute("aria-pressed")).toBe("false");
+    const slideshow = () => button(dialog(), "Start Slideshow");
+    expect(slideshow().disabled).toBe(false);
     act(() => slideshow().click());
-    expect(slideshow().getAttribute("aria-pressed")).toBe("true");
+    expect(button(dialog(), "Stop").disabled).toBe(false);
     act(() => vi.advanceTimersByTime(SLIDESHOW_INTERVAL_MS));
     expect(mediaSrc()).toBe("/api/v1/media/302");
     key("ArrowRight");
     expect(mediaSrc()).toBe("/api/v1/media/303");
-    expect(slideshow().getAttribute("aria-pressed")).toBe("false");
+    expect(slideshow().disabled).toBe(false);
     act(() => vi.advanceTimersByTime(SLIDESHOW_INTERVAL_MS * 2));
     expect(mediaSrc()).toBe("/api/v1/media/303");
 
@@ -1373,12 +1456,12 @@ describe("Phase 5 complete-product workspace", () => {
     act(() => slideshow().click());
     act(() => vi.advanceTimersByTime(SLIDESHOW_INTERVAL_MS));
     expect(mediaSrc()).toBe("/api/v1/media/303");
-    expect(slideshow().getAttribute("aria-pressed")).toBe("false");
-    setFieldValue(byLabel<HTMLSelectElement>(dialog(), "End of set behavior"), "loop");
+    expect(slideshow().disabled).toBe(false);
+    setFieldValue(byLabel<HTMLSelectElement>(dialog(), "At end"), "loop");
     act(() => slideshow().click());
     act(() => vi.advanceTimersByTime(SLIDESHOW_INTERVAL_MS));
     expect(mediaSrc()).toBe("/api/v1/media/301");
-    expect(slideshow().getAttribute("aria-pressed")).toBe("true");
+    expect(button(dialog(), "Stop").disabled).toBe(false);
     vi.useRealTimers();
 
     await clickAndFlush(button(dialog(), "Download current media"));
@@ -1389,7 +1472,160 @@ describe("Phase 5 complete-product workspace", () => {
     expect(button(dialog(), "Confirm Purge Metadata")).toBeTruthy();
 
     key("Escape");
+    expect(dialog().textContent).not.toContain("Confirm Purge Metadata");
+    key("Escape");
     expect(root.querySelector('[role="dialog"]')).toBeNull();
+  });
+});
+describe("keyboard-first workspace", () => {
+  it("navigates by Alt+number and palette, changes skins, and dismisses with Escape", async () => {
+    stubDialog();
+    const {root} = await setupPhase5Workspace();
+    for (const [i, label] of ["Home", "Discover", "Groups", "Saved views", "Queue", "Downloads", "Rules", "Settings"].entries()) {
+      keypress(String(i + 1), document, {altKey: true});
+      await flushAsync();
+      expect(root.querySelector('nav [aria-current="page"]')?.getAttribute("aria-label")).toBe(label);
+    }
+    const palette = () => {
+      keypress("k", document, {ctrlKey: true});
+      return byLabel<HTMLInputElement>(root.querySelector("dialog[open]")!, "Search commands or catalog");
+    };
+    keypress("Escape", palette());
+    expect(root.querySelector("dialog")).toBeNull();
+    for (const command of ["Groups", "Skin · Futuristic"]) {
+      const search = palette();
+      setFieldValue(search, command);
+      keypress("Enter", search);
+      await flushAsync();
+      expect(root.querySelector("dialog")).toBeNull();
+      expect(pageTitle(root)).toBe("Groups");
+    }
+    expect(document.documentElement.dataset.skin).toBe("futuristic");
+  });
+
+  it("respects typing, AltGr and the single-character shortcut preference", async () => {
+    stubDialog();
+    const {root} = await setupPhase5Workspace();
+    const shell = root.querySelector<HTMLElement>(".app-shell")!;
+    const search = byLabel(root, "Search");
+    keypress("[", search);
+    expect(shell.dataset.railCollapsed).toBe("false");
+    keypress("[");
+    expect(shell.dataset.railCollapsed).toBe("true");
+    keypress("i", search);
+    expect(shell.dataset.inspectorOpen).toBe("false");
+    keypress("i");
+    expect(shell.dataset.inspectorOpen).toBe("true");
+    keypress("i");
+    expect(shell.dataset.inspectorOpen).toBe("false");
+    for (const key of ["6", "k", "?"]) keypress(key, document, {altKey: true, ctrlKey: true});
+    expect(root.querySelector("dialog")).toBeNull();
+    expect(pageTitle(root)).toBe("Browse Usenet");
+    await openSection(root, "Saved views");
+    keypress("?", root.querySelector("textarea")!);
+    expect(root.querySelector("dialog")).toBeNull();
+    keypress("?");
+    const shortcuts = root.querySelector("dialog[open]")!;
+    expect(shortcuts.querySelector("h2")?.textContent).toBe("Keyboard shortcuts");
+    await clickAndFlush(byLabel(shortcuts, "Single-character shortcuts"));
+    keypress("Escape", shortcuts);
+    keypress("?");
+    keypress("[");
+    expect(shell.dataset.railCollapsed).toBe("true");
+    expect(root.querySelector("dialog")).toBeNull();
+    keypress("2", document, {altKey: true});
+    await flushAsync();
+    expect(pageTitle(root)).toBe("Browse Usenet");
+    keypress("i");
+    expect(shell.dataset.inspectorOpen).toBe("false");
+    const row = root.querySelector<HTMLElement>("[data-result]")!;
+    act(() => row.focus());
+    keypress("j", row);
+    keypress("x", row);
+    expect(document.activeElement).toBe(row);
+    expect(row.querySelector("input")?.checked).toBe(false);
+  });
+
+  it("moves result focus, toggles selection, restores a cleared selection, and previews the focused file", async () => {
+    stubDialog();
+    const {root} = await setupPhase5Workspace();
+    const [first, second, third] = root.querySelectorAll<HTMLElement>("[data-result]");
+    act(() => first.focus());
+    for (const [key, expected] of [["j", second], ["k", first], ["ArrowRight", second], ["ArrowLeft", first]] as const) {
+      keypress(key, document.activeElement!);
+      expect(document.activeElement).toBe(expected);
+    }
+    keypress(" ", first);
+    keypress("j", first);
+    keypress("x", second);
+    const selected = () => [...root.querySelectorAll<HTMLInputElement>("[data-result] input:checked")].map(el => el.closest<HTMLElement>("[data-result]")!.dataset.result);
+    expect(selected()).toEqual(["301", "302"]);
+    keypress("Escape", second);
+    expect(selected()).toEqual([]);
+    await clickAndFlush(button(root, "Undo clear selection"));
+    expect(selected()).toEqual(["301", "302"]);
+    expect(document.activeElement).toBe(second);
+    keypress("ArrowRight", second);
+    keypress("Enter", third);
+    expect(root.querySelector("dialog[open] h2")?.textContent).toBe("p3.jpg");
+    keypress("Escape");
+  });
+});
+
+describe("reversible and confirmed workspace actions", () => {
+  it("applies a disclosed filter to the wire query and removes its chip", async () => {
+    const {root, calls} = await setupPhase5Workspace();
+    const trigger = button(root, "Filters");
+    await clickAndFlush(trigger);
+    const filters = byLabel(root, "Filters");
+    expect(trigger.getAttribute("popovertarget")).toBe(filters.id);
+    setFieldValue(byLabel<HTMLSelectElement>(filters, "Filter Field"), "sender");
+    setFieldValue(byLabel<HTMLInputElement>(filters, "Contains"), "alice");
+    await clickAndFlush(button(filters, "Apply filter"));
+    const ast = () => (lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast;
+    expect(ast().member_selector).toEqual({node: "leaf", value: {op: "contains", field: "sender", value: "alice"}});
+    await clickAndFlush(root.querySelector(".filter-chips button")!);
+    expect(ast().member_selector).toBeNull();
+  });
+
+  it("undoes a hide and restores a hidden file from review", async () => {
+    const {root, calls} = await setupPhase5Workspace();
+    async function hide() {
+      await clickAndFlush(byLabel(root, "Details for p1.jpg"));
+      await clickAndFlush(button(root, "Hide"));
+      expect(root.querySelector('[data-result="301"]')).toBeNull();
+      expect(lastCall(calls, "POST", "/api/v1/files/301/hide").csrf).toBe("csrf-p5");
+    }
+    await hide();
+    const toast = root.querySelector(".undo-toast")!;
+    expect(toast.textContent).toContain("Hidden p1.jpg");
+    await clickAndFlush(button(toast, "Undo"));
+    expect(root.querySelector('[data-result="301"]')).toBeTruthy();
+    await hide();
+    const main = await openSection(root, "Rules", "Hidden files");
+    await clickAndFlush(byLabel(main, "Unhide p1.jpg"));
+    expect(main.textContent).toContain("No personally hidden files");
+    expect(calls.filter(c => c.url.endsWith("/301/unhide")).map(c => [c.method, c.csrf])).toEqual([
+      ["POST", "csrf-p5"], ["POST", "csrf-p5"],
+    ]);
+  });
+
+  it("requires confirmation before blocking a file, merging sets, or cancelling a job", async () => {
+    const {root, calls} = await setupPhase5Workspace();
+    async function confirm(label: string, confirmation: string, path: string, body: unknown) {
+      await clickAndFlush(button(root, label));
+      expect(calls.filter(c => c.url === path)).toHaveLength(0);
+      await clickAndFlush(button(root, confirmation));
+      expect(calls.filter(c => c.url === path)).toEqual([{url: path, method: "POST", csrf: "csrf-p5", body}]);
+    }
+    await clickAndFlush(byLabel(root, "Details for p1.jpg"));
+    await confirm("Block", "Confirm Block File", "/api/v1/files/301/block", {});
+    await clickAndFlush(button(root, "Sets"));
+    for (const id of ["10", "11"]) await clickAndFlush(byLabel(root, "Select set Set " + id));
+    await confirm("Merge Selected Sets", "Confirm Merge Sets", "/api/v1/sets/merge", {target_set_id: "10", source_set_ids: ["11"]});
+    await openSection(root, "Queue");
+    await confirm("Cancel", "Confirm Cancel Job", "/api/v1/jobs/88/cancel", {});
+    expect(root.querySelector(".job-list")?.textContent).toContain("cancelled");
   });
 });
 type SessionRoute = (url: string, init: RequestInit) => Response | undefined;
@@ -1460,11 +1696,12 @@ describe("session lifecycle", () => {
     const query = requests.find(([url]) => url.endsWith("/query"));
     expect(query?.[1]).toMatchObject({ credentials: "same-origin", headers: { "X-CSRF-Token": "session-token" } });
     const clear = vi.spyOn(client, "setCsrfToken");
+    await clickAndFlush(byLabel(root, "Docker session"));
     await clickAndFlush(button(root, "Sign Out"));
     expect(requests.at(-1)).toMatchObject(["/api/v1/auth/logout", { method: "POST", headers: { "X-CSRF-Token": "session-token" } }]);
     expect(clear).toHaveBeenCalledWith(null);
     expect(root.querySelector("input")?.autocomplete).toBe("current-password");
-    expect(root.querySelector(".browse-view")).toBeNull();
+    expect(root.querySelector(".browse-workspace")).toBeNull();
   });
 
   it("consumes the bootstrap fragment once under StrictMode and preserves the query string", async () => {
@@ -1495,8 +1732,38 @@ describe("session lifecycle", () => {
     const root = mountApp(new ApiClient());
     await flushAsync();
     expect(root.querySelector('[role="alert"]')?.textContent).toBe(
-      "This single-use bootstrap nonce has already been used. Restart schmooze-app to generate a new nonce in runtime/bootstrap.nonce."
+      "This single-use bootstrap nonce has already been used. Restart bindiggity-app to generate a new nonce in runtime/bootstrap.nonce."
     );
+  });
+
+  it("unmounts a viewer and its armed confirmation on 401 and never replays the request after login", async () => {
+    stubDialog();
+    const fetchMock = sessionServer((url, init) => {
+      if (url.endsWith("/auth/status")) return Response.json({authenticated: true, mode: "docker", csrf_token: "revoked"});
+      if (url.endsWith("/query")) return Response.json({meta: META, items: [fileRow("301", "p1.jpg")], hierarchy: [], total_distinct: 1, next_cursor: null});
+      if (url.endsWith("/downloads") && init.method === "POST") return new Response(null, {status: 401});
+      if (url.endsWith("/auth/login")) return Response.json({csrf_token: "replacement"});
+    });
+    const client = new ApiClient();
+    const tokens = vi.spyOn(client, "setCsrfToken");
+    const root = mountApp(client);
+    await flushAsync();
+    await clickAndFlush(root.querySelector<HTMLButtonElement>("button.file-title")!);
+    const dialog = root.querySelector("dialog[open]")!;
+    await clickAndFlush(button(dialog, "Purge Metadata"));
+    expect(button(dialog, "Confirm Purge Metadata")).toBeTruthy();
+    await clickAndFlush(button(dialog, "Download current media"));
+    expect(tokens).toHaveBeenLastCalledWith(null);
+    expect(root.querySelector("dialog,.confirm-box,.app-shell")).toBeNull();
+    expect(root.querySelector("main h1")?.textContent).toBe("BinDiggity");
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain("Session expired");
+    setFieldValue(input(root, "secret"), "again");
+    await clickAndFlush(button(root, "Sign In"));
+    expect(pageTitle(root)).toBe("Browse Usenet");
+    expect(root.querySelector("dialog,.confirm-box")).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url, init]) => url.endsWith("/downloads") && init.method === "POST"))
+      .toEqual([["/api/v1/downloads", expect.objectContaining({headers: expect.objectContaining({"X-CSRF-Token": "revoked"})})]]);
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/metadata"))).toBe(false);
   });
 
   it("unlocks manually and clears a revoked session on a protected auxiliary request", async () => {
@@ -1521,9 +1788,35 @@ describe("session lifecycle", () => {
 });
 
 describe("provider and newsgroup configuration", () => {
+  it("retries a listed group's crawl with the confirmed provider epoch", async () => {
+    const group = { group_id: "7", group_name: "alt.test.photos", followed: true };
+    let attempts = 0;
+    const requests = sessionServer((url, init) => {
+      if (url.endsWith("/status")) return Response.json({ authenticated: true, mode: "docker" });
+      if (url.endsWith("/providers")) return Response.json({ providers: [{ endpoint_id: "5", name: "Local", role: "primary" }] });
+      if (url.endsWith("/groups")) return Response.json(init.method === "POST" ? { group, epoch_id: "91" } : { groups: [group] });
+      if (url.endsWith("/jobs") && init.method === "POST") {
+        return ++attempts === 1 ? Response.json({ message: "Retry crawl" }, { status: 503 }) : Response.json({ job_id: "88" });
+      }
+    });
+    const root = mountApp(new ApiClient());
+    await flushAsync();
+    const view = await openSection(root, "Groups");
+    await clickAndFlush(button(view, "Crawl options"));
+    await clickAndFlush(button(view, "Crawl Now"));
+    expect(view.textContent).toContain("Retry crawl");
+    await clickAndFlush(button(view, "Crawl Now"));
+    expect(view.textContent).toContain("View job 88 in Queue");
+    const posts = requests.mock.calls.filter(([, init]) => init.method === "POST");
+    expect(posts.filter(([url]) => url.endsWith("/groups"))).toHaveLength(1);
+    const payload = { group_id: "7", group_name: "alt.test.photos", epoch_id: "91", initial_window: 50000 };
+    expect(posts.filter(([url]) => url.endsWith("/jobs")).map(([, init]) => JSON.parse(String(init.body)).payload))
+      .toEqual([payload, payload]);
+  });
   it("manages write-only credentials, follows a group, queues its epoch, and handles both removal outcomes", async () => {
     const client = new ApiClient();
     let providers: ProviderDto[] = [];
+    const groups: {group_name: string; group_id: string; followed: boolean}[] = [];
     const fetchMock = sessionServer((url, init) => {
       if (url.endsWith("/auth/status")) return Response.json({ authenticated: true, mode: "docker", csrf_token: "active" });
       if (url.endsWith("/providers") && init.method === "GET") return Response.json({ providers });
@@ -1532,9 +1825,12 @@ describe("provider and newsgroup configuration", () => {
         providers = [{ ...data, endpoint_id: "5", credentials_locked: init.method === "POST", has_credentials: !clear_credentials }];
         return Response.json({ provider: providers[0], credentials_locked: providers[0].credentials_locked });
       }
+      if (url.endsWith("/groups") && init.method === "GET") return Response.json({groups});
       if (url.endsWith("/groups") && init.method === "POST") {
-        return Response.json({ group: { group_name: "alt.test", group_id: "7", followed: true }, epoch_id: "8" });
+        groups.push({group_name: JSON.parse(String(init.body)).group_name, group_id: "7", followed: true});
+        return Response.json({group: groups[0], epoch_id: "8"});
       }
+      if (url.endsWith("/jobs") && init.method === "POST") return Response.json({job_id: "88"});
       if (init.method === "DELETE") {
         const inUse = providers[0].role !== "disabled";
         providers = inUse ? [{ ...providers[0], role: "disabled" }] : [];
@@ -1543,7 +1839,7 @@ describe("provider and newsgroup configuration", () => {
     });
     const root = mountApp(client);
     await flushAsync();
-    const view = await openSection(root, "Settings & Activity");
+    const view = await openSection(root, "Settings", "Providers");
     setFieldValue(input(view, "name"), "News");
     setFieldValue(input(view, "host"), "news.example.org");
     setFieldValue(input(view, "username"), "reader");
@@ -1557,24 +1853,42 @@ describe("provider and newsgroup configuration", () => {
     expect(input(view, "password").value).toBe("");
     expect(input(view, "username").value).toBe("");
     await clickAndFlush(button(view, "Save Changes"));
+    expect(fetchMock.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(0);
+    await clickAndFlush(button(view, "Confirm Update Provider"));
     const update = fetchMock.mock.calls.find(([url, init]) => url.endsWith("/providers/5") && init.method === "PUT")!;
     expect(JSON.parse(String(update[1].body))).toEqual({ name: "News", host: "news.example.org", port: 563,
       tls_mode: "implicit_tls", role: "primary", max_connections: 4 });
     expect(view.textContent).toContain("Stored");
     await clickAndFlush(button(view, "Edit"));
+    setFieldValue(input(view, "host"), "new.example.org");
     await clickAndFlush(view.querySelector<HTMLInputElement>('.provider-fields input[type="checkbox"]')!);
     await clickAndFlush(button(view, "Save Changes"));
+    const review = view.querySelector(".confirm-box")!;
+    expect(review.textContent).toContain("Clear stored credentials.");
+    expect(review.textContent).toContain("host news.example.org → new.example.org");
+    expect(fetchMock.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(1);
+    await clickAndFlush(button(view, "Confirm Update Provider"));
+    const confirmed = fetchMock.mock.calls.filter(([, init]) => init.method === "PUT").at(-1)![1];
+    expect(JSON.parse(String(confirmed.body))).toMatchObject({host: "new.example.org", clear_credentials: true});
+    expect(confirmed.headers).toMatchObject({"X-CSRF-Token": "active"});
     expect(view.textContent).toContain("None");
-    setFieldValue(input(view, "group_name"), "alt.test");
+    await openSection(root, "Groups");
+    setFieldValue(input(view, "group"), "alt.test");
     await clickAndFlush(button(view, "Add & Follow Group"));
-    await clickAndFlush(button(view, "Crawl Now · alt.test"));
+    await clickAndFlush(button(view, "Crawl Now"));
     const bodyFor = (path: string) => JSON.parse(String(fetchMock.mock.calls.find(([url, init]) =>
       url === path && init.method === "POST")![1].body));
     expect(bodyFor("/api/v1/groups")).toEqual({ endpoint_id: "5", group_name: "alt.test", followed: true });
+    await clickAndFlush(button(view, "Browse Group"));
+    expect(JSON.parse(String(fetchMock.mock.calls.filter(([url]) => url.endsWith("/query")).at(-1)![1].body)).ast.scope).toEqual({scope: "group", value: "7"});
+    await openSection(root, "Settings", "Providers");
     expect(bodyFor("/api/v1/jobs")).toEqual({ kind: "header_crawl", payload: { group_name: "alt.test", group_id: "7", epoch_id: "8" } });
     await clickAndFlush(button(view, "Remove / Disable"));
+    expect(fetchMock.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(0);
+    await clickAndFlush(button(view, "Confirm Remove / Disable Provider"));
     expect(view.textContent).toContain("was disabled");
     await clickAndFlush(button(view, "Remove / Disable"));
+    await clickAndFlush(button(view, "Confirm Remove / Disable Provider"));
     expect(view.textContent).toContain("Provider removed");
     expect(view.querySelector(".provider-table")).toBeNull();
   });

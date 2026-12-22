@@ -1,8 +1,8 @@
 //! Phase 0 Proof 1: Bundled SQLite version gate (`>= 3051003`) and
 //! containment of `catalog.db`, `-wal`, and `-shm` against symlink/junction redirection.
 
+use bindiggity_contracts::ContractError;
 use rusqlite::{Connection, OpenFlags, ffi};
-use schmooze_contracts::ContractError;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const MIN_SQLITE_VERSION_NUMBER: i32 = 3_051_003; // 3.51.3 WAL-reset fix
-const CONTAINED_VFS_NAME: &CStr = c"schmoozenet_contained";
+const CONTAINED_VFS_NAME: &CStr = c"bindiggity_contained";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SqliteRuntimeInfo {
@@ -606,9 +606,60 @@ fn ensure_contained_vfs_registered() -> Result<(), ContractError> {
     res.clone().map_err(ContractError::Persistence)
 }
 
+#[derive(Clone, Debug)]
+pub struct CatalogRuntimeConfig {
+    pub page_size: u32,
+    pub reader_cache_kib: u32,
+    pub writer_cache_kib: u32,
+    pub read_pool_size: usize,
+    pub min_free_bytes: u64,
+}
+
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
+
+impl Default for CatalogRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            page_size: 4096,
+            reader_cache_kib: 32768,
+            writer_cache_kib: 65536,
+            read_pool_size: 2,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+        }
+    }
+}
+
+impl CatalogRuntimeConfig {
+    fn validate(&self) -> Result<(), ContractError> {
+        if !matches!(self.page_size, 4096 | 8192) {
+            return Err(super::repository::persistence(
+                "catalog page size must be 4096 or 8192",
+            ));
+        }
+        if !(1..=4).contains(&self.read_pool_size)
+            || [self.reader_cache_kib, self.writer_cache_kib]
+                .iter()
+                .any(|&size| size == 0 || size > i32::MAX as u32)
+        {
+            return Err(super::repository::persistence(
+                "invalid reader pool or SQLite cache size",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Opens `catalog_dir/catalog.db` through the contained VFS, verifies SQLite >= 3.51.3
 /// and mandatory durability PRAGMAs (`WAL`, `synchronous=FULL`, `foreign_keys=ON`, `trusted_schema=OFF`).
 pub fn open_contained_catalog(catalog_dir: &Path) -> Result<ContainedCatalogHandle, ContractError> {
+    open_configured_catalog(catalog_dir, &CatalogRuntimeConfig::default())
+}
+
+pub(super) fn open_configured_catalog(
+    catalog_dir: &Path,
+    config: &CatalogRuntimeConfig,
+) -> Result<ContainedCatalogHandle, ContractError> {
+    config.validate()?;
     std::fs::create_dir_all(catalog_dir)
         .map_err(|e| ContractError::PrivateRootInvalid(format!("create catalog dir: {e}")))?;
 
@@ -620,6 +671,65 @@ pub fn open_contained_catalog(catalog_dir: &Path) -> Result<ContainedCatalogHand
         )?;
     }
 
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let (conn, db_path) = open_connection(catalog_dir, flags)?;
+    // Set the creation default before entering WAL. Never rewrite an existing database.
+    if std::fs::metadata(&db_path)
+        .map_err(super::repository::persistence)?
+        .len()
+        == 0
+    {
+        conn.pragma_update(None, "page_size", config.page_size)
+            .map_err(super::repository::persistence)?;
+    }
+    conn.pragma_update(None, "cache_size", -i64::from(config.writer_cache_kib))
+        .map_err(super::repository::persistence)?;
+    let runtime = verify_sqlite_runtime(&conn)?;
+    super::grouped::register_functions(&conn).map_err(super::repository::persistence)?;
+
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA trusted_schema = OFF;
+         PRAGMA read_uncommitted = OFF;
+         PRAGMA temp_store = FILE;",
+    )
+    .map_err(|e| ContractError::Persistence(format!("set mandatory pragmas: {e}")))?;
+
+    // Verify journal_mode actually entered WAL.
+    let jm: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .map_err(|e| ContractError::Persistence(e.to_string()))?;
+    if !jm.eq_ignore_ascii_case("wal") {
+        return Err(ContractError::Persistence(format!(
+            "catalog failed to enter WAL mode (got {jm})"
+        )));
+    }
+
+    // Verify the durability and trust PRAGMAs actually took effect; fail closed otherwise.
+    verify_settings(
+        &conn,
+        &[
+            ("synchronous", 2),
+            ("foreign_keys", 1),
+            ("trusted_schema", 0),
+        ],
+    )?;
+    Ok(ContainedCatalogHandle {
+        conn,
+        catalog_dir: catalog_dir.to_path_buf(),
+        db_path,
+        runtime,
+    })
+}
+
+fn open_connection(
+    catalog_dir: &Path,
+    flags: OpenFlags,
+) -> Result<(Connection, PathBuf), ContractError> {
     let db_path = catalog_dir.join("catalog.db");
     assert_path_contained_no_reparse(catalog_dir, &db_path)
         .map_err(ContractError::UnsafePathRedirection)?;
@@ -635,42 +745,16 @@ pub fn open_contained_catalog(catalog_dir: &Path) -> Result<ContainedCatalogHand
 
     ensure_contained_vfs_registered()?;
 
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags_and_vfs(&db_path, flags, "schmoozenet_contained")
+    let conn = Connection::open_with_flags_and_vfs(&db_path, flags, "bindiggity_contained")
         .map_err(|e| {
             ContractError::UnsafePathRedirection(format!("open contained catalog: {e}"))
         })?;
 
-    let runtime = verify_sqlite_runtime(&conn)?;
+    Ok((conn, db_path))
+}
 
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA trusted_schema = OFF;
-         PRAGMA read_uncommitted = OFF;
-         PRAGMA temp_store = MEMORY;",
-    )
-    .map_err(|e| ContractError::Persistence(format!("set mandatory pragmas: {e}")))?;
-
-    // Verify journal_mode actually entered WAL.
-    let jm: String = conn
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .map_err(|e| ContractError::Persistence(e.to_string()))?;
-    if !jm.eq_ignore_ascii_case("wal") {
-        return Err(ContractError::Persistence(format!(
-            "catalog failed to enter WAL mode (got {jm})"
-        )));
-    }
-
-    // Verify the durability and trust PRAGMAs actually took effect; fail closed otherwise.
-    for (pragma, expected) in [
-        ("synchronous", 2_i64),
-        ("foreign_keys", 1),
-        ("trusted_schema", 0),
-    ] {
+fn verify_settings(conn: &Connection, settings: &[(&str, i64)]) -> Result<(), ContractError> {
+    for &(pragma, expected) in settings {
         let actual: i64 = conn
             .query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))
             .map_err(|e| ContractError::Persistence(e.to_string()))?;
@@ -681,12 +765,33 @@ pub fn open_contained_catalog(catalog_dir: &Path) -> Result<ContainedCatalogHand
         }
     }
 
-    Ok(ContainedCatalogHandle {
-        conn,
-        catalog_dir: catalog_dir.to_path_buf(),
-        db_path,
-        runtime,
-    })
+    Ok(())
+}
+
+pub fn open_contained_read_connection(
+    catalog_dir: &Path,
+    config: &CatalogRuntimeConfig,
+) -> Result<Connection, ContractError> {
+    config.validate()?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let (conn, _) = open_connection(catalog_dir, flags)?;
+    conn.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
+                        PRAGMA read_uncommitted=OFF; PRAGMA temp_store=FILE;",
+    )
+    .map_err(super::repository::persistence)?;
+    conn.pragma_update(None, "cache_size", -i64::from(config.reader_cache_kib))
+        .map_err(super::repository::persistence)?;
+    super::grouped::register_functions(&conn).map_err(super::repository::persistence)?;
+    verify_settings(
+        &conn,
+        &[
+            ("query_only", 1),
+            ("foreign_keys", 1),
+            ("trusted_schema", 0),
+        ],
+    )?;
+    Ok(conn)
 }
 
 #[cfg(test)]
@@ -696,7 +801,7 @@ mod tests {
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
-            "schmoozenet_proof1_{label}_{}_{}",
+            "bindiggity_proof1_{label}_{}_{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));

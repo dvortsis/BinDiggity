@@ -1,7 +1,7 @@
 //! Lead-owned independent in-memory brute-force Query Oracle (`FIC-032`, `FIC-053`).
 //! Evaluates §9.7 & §9.8 semantics without touching SQL or production query code.
 
-use schmooze_contracts::{
+use bindiggity_contracts::{
     AttributeKey, ContentType, FieldPredicate, FileId, MemberExpr, QueryAst, SetGateExpr, SetId,
     TriBool,
 };
@@ -269,7 +269,7 @@ pub fn union_dedup_file_ids(lists: &[Vec<FileId>]) -> Vec<FileId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use schmooze_contracts::{CURRENT_SEMANTIC_VERSION, Projection, QueryScope};
+    use bindiggity_contracts::{CURRENT_SEMANTIC_VERSION, Projection, QueryScope};
 
     fn base_ast(gate: Option<SetGateExpr>, selector: Option<MemberExpr>) -> QueryAst {
         QueryAst {

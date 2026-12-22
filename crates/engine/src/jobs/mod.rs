@@ -7,8 +7,8 @@ pub use crawl::{parse_binary_subject, parse_rfc5322_date_utc as parse_rfc5322_da
 mod tests;
 
 use crate::catalog::SqliteCatalog;
+use bindiggity_contracts::{ContractError, FailureClass, JobId};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use schmooze_contracts::{ContractError, FailureClass, JobId};
 use serde::{Deserialize, Serialize};
 
 fn persistence(err: impl std::fmt::Display) -> ContractError {
@@ -171,6 +171,40 @@ const JOB_SELECT_COLS: &str = "job_id,kind,state,payload_json,dedupe_key,attempt
 
 pub struct JobStore<'a>(pub &'a SqliteCatalog);
 
+fn validate_job_target(
+    db: &rusqlite::Connection,
+    kind: JobKind,
+    payload: &str,
+) -> Result<(), ContractError> {
+    let (key, sql) = match kind {
+        JobKind::FileRetrieve | JobKind::FileDownload => (
+            "file_id",
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id=?)",
+        ),
+        JobKind::HeaderCrawl => (
+            "group_id",
+            "SELECT EXISTS(SELECT 1 FROM newsgroups WHERE group_id=?)",
+        ),
+        JobKind::GroupingRefresh => return Ok(()),
+    };
+    let data: serde_json::Value =
+        serde_json::from_str(payload).map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+    if kind == JobKind::HeaderCrawl && data.get(key).is_none() {
+        return Ok(());
+    }
+    let id = data[key]
+        .as_i64()
+        .or_else(|| data[key].as_str()?.parse().ok())
+        .ok_or_else(|| ContractError::InvalidQuery(format!("missing or invalid {key}")))?;
+    if !db
+        .query_row(sql, [id], |r| r.get::<_, bool>(0))
+        .map_err(persistence)?
+    {
+        return Err(ContractError::InvalidQuery(format!("unknown {key} {id}")));
+    }
+    Ok(())
+}
+
 impl<'a> JobStore<'a> {
     pub fn enqueue(
         &self,
@@ -187,6 +221,7 @@ impl<'a> JobStore<'a> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
+        validate_job_target(&tx, kind, payload_json)?;
         if let Some(key) = dedupe_key
             && let Some(existing) = tx
                 .query_row(
@@ -355,6 +390,67 @@ impl<'a> JobStore<'a> {
         Ok(changed > 0)
     }
 
+    pub fn retry(&self, job_id: JobId) -> Result<bool, ContractError> {
+        let mut h = self.0.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let target:Option<(String,String)>=tx.query_row("SELECT kind,payload_json FROM durable_jobs WHERE job_id=? AND state IN ('failed','cancelled')",[job_id.get()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(persistence)?;
+        let Some((kind, payload)) = target else {
+            return Ok(false);
+        };
+        let kind = JobKind::parse(&kind)?;
+        if matches!(kind, JobKind::FileDownload | JobKind::FileRetrieve) {
+            let floor: String = tx.query_row(
+                "SELECT effective_value_json FROM settings WHERE key='legacy_file_job_retry_floor'",[],|r| r.get(0)
+            ).map_err(persistence)?;
+            if job_id.get() <= floor.parse::<i64>().map_err(persistence)? {
+                return Err(ContractError::InvalidQuery(
+                    "legacy download job cannot be retried after upgrade; re-queue from Browse"
+                        .into(),
+                ));
+            }
+        }
+        if kind == JobKind::HeaderCrawl {
+            let data: serde_json::Value = serde_json::from_str(&payload)
+                .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+            let id = |key: &str| {
+                data[key]
+                    .as_i64()
+                    .or_else(|| data[key].as_str()?.parse().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| ContractError::InvalidQuery(format!("missing or invalid {key}")))
+            };
+            let group = id("group_id")?;
+            let name = data["group_name"]
+                .as_str()
+                .ok_or_else(|| ContractError::InvalidQuery("missing group_name".into()))?;
+            let epoch = data
+                .get("epoch_id")
+                .filter(|v| !v.is_null())
+                .map(|_| id("epoch_id"))
+                .transpose()?;
+            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM newsgroups WHERE group_id=?1 AND group_name=?2
+                AND (?3 IS NULL OR EXISTS(SELECT 1 FROM numbering_epochs WHERE epoch_id=?3 AND group_id=?1 AND status='active')))",
+                rusqlite::params![group,name,epoch],|r|r.get(0)).map_err(persistence)?;
+            if !valid {
+                return Err(ContractError::InvalidQuery(
+                    "crawl target is no longer active".into(),
+                ));
+            }
+        } else {
+            validate_job_target(&tx, kind, &payload)?;
+        }
+        let changed=tx.execute("UPDATE durable_jobs SET state='queued', attempts=0, failure_class=NULL,
+            last_error=NULL, progress_done=0, updated_at_utc=unixepoch()
+            WHERE job_id=? AND NOT EXISTS (
+                SELECT 1 FROM durable_jobs active WHERE active.dedupe_key=durable_jobs.dedupe_key AND active.state IN ('queued','running','paused'))",
+            [job_id.get()]).map_err(persistence)?;
+        tx.commit().map_err(persistence)?;
+        Ok(changed > 0)
+    }
+
     pub fn cancel(&self, job_id: JobId) -> Result<bool, ContractError> {
         let changed = self
             .0
@@ -473,9 +569,17 @@ fn multi_kind_claim_preserves_queue_order_and_ignores_other_kinds() {
     let dir = crate::catalog::test_support::unique_temp_dir("multi_claim");
     let catalog = SqliteCatalog::open(&dir).unwrap();
     let store = JobStore(&catalog);
+    crate::catalog::test_support::seed_epoch(&catalog);
+    catalog
+        .ingest_batch(&crate::catalog::generate_synthetic_corpus(1, 1))
+        .unwrap();
     let crawl = store.enqueue(JobKind::HeaderCrawl, "{}", None, 1).unwrap();
-    let download = store.enqueue(JobKind::FileDownload, "{}", None, 1).unwrap();
-    let retrieve = store.enqueue(JobKind::FileRetrieve, "{}", None, 1).unwrap();
+    let download = store
+        .enqueue(JobKind::FileDownload, r#"{"file_id":1}"#, None, 1)
+        .unwrap();
+    let retrieve = store
+        .enqueue(JobKind::FileRetrieve, r#"{"file_id":1}"#, None, 1)
+        .unwrap();
     let kinds = [
         JobKind::FileRetrieve,
         JobKind::FileDownload,

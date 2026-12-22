@@ -1,10 +1,10 @@
 use axum::http::{HeaderMap, header};
-use schmooze_contracts::{ContentType, FileId};
-use schmooze_engine::{
+use bindiggity_contracts::{ContentType, FileId};
+use bindiggity_engine::{
     catalog::{IngestRecord, SqliteCatalog},
     jobs::{JobKind, JobState, JobStore},
 };
-use schmooze_server::{
+use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router_with_static_ui,
 };
 use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};

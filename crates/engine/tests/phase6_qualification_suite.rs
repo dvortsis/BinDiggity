@@ -1,6 +1,5 @@
-use proptest::prelude::*;
-use schmooze_contracts::{FileId, QueryAst};
-use schmooze_engine::{
+use bindiggity_contracts::{FileId, QueryAst};
+use bindiggity_engine::{
     archives::inspect_archive_bytes,
     catalog::{
         CatalogReadRepository, SqliteCatalog, generate_synthetic_corpus, open_contained_catalog,
@@ -23,7 +22,8 @@ use schmooze_engine::{
         query_file_object_identity,
     },
 };
-use schmooze_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+use proptest::prelude::*;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,7 +35,7 @@ use std::{
 struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("schmooze-6b-{}", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("bindiggity-6b-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -177,7 +177,7 @@ async fn overlapping_multipart_range_oracle() {
         .unwrap();
     let pool = Pool::new(
         Endpoint {
-            id: schmooze_contracts::ProviderEndpointId(1),
+            id: bindiggity_contracts::ProviderEndpointId(1),
             host: "127.0.0.1".into(),
             port: sim.addr.port(),
             server_name: "localhost".into(),

@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
-import { type ApiClient, arrayField, errorText } from "../api";
+import { useState } from "react";
+import { type ApiClient, errorText } from "../api";
+import { ConfirmButton } from "./ConfirmButton";
 import type {
-  BackupReceiptDto,
+  NewsgroupDto,
   BackupTier,
   PruneCriteria,
   PruneOutcomeDto,
   PrunePlanDto,
   StorageDiagnosticsDto,
 } from "../contracts";
+
+import { inventoryResponse, useResource } from "./WorkspacePanels";
 
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 
@@ -23,7 +26,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatUtc(secs: number): string {
-  return new Date(secs * 1000).toLocaleString();
+  return Number.isFinite(secs) ? new Date(secs * 1000).toLocaleString() : "Unknown";
 }
 
 function isDiagnostics(value: unknown): value is StorageDiagnosticsDto {
@@ -38,26 +41,26 @@ function isPlan(value: unknown): value is PrunePlanDto {
 const FORECAST_ARTICLES = 1_000_000;
 
 /** Storage diagnostics, reference-safe pruning, DB maintenance, and Tier A/B backups. */
-export function StorageBackupPanel({ client }: { client: ApiClient }) {
-  const [diag, setDiag] = useState<StorageDiagnosticsDto | null>(null);
-  const [receipts, setReceipts] = useState<BackupReceiptDto[]>([]);
+export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogChanged }: {
+  client: ApiClient; groups: NewsgroupDto[]; catalogRevision?: number; onCatalogChanged: () => void;
+}) {
+  const diagnostics = useResource(async () => {
+    const result = await client.getStorageDiagnostics();
+    if (!isDiagnostics(result)) throw new Error("Diagnostics unavailable.");
+    return result;
+  });
+  const backups = useResource(() => inventoryResponse(client.listBackups(), "receipts"));
+  const diag = diagnostics.data;
+  const receipts = backups.data?.receipts;
   const [olderThanDays, setOlderThanDays] = useState("90");
-  const [plan, setPlan] = useState<{ criteria: PruneCriteria; result: PrunePlanDto } | null>(null);
+  const [groupId, setGroupId] = useState("");
+  const [plan, setPlan] = useState<{ criteria: PruneCriteria; result: PrunePlanDto; revision?: number } | null>(null);
   const [outcome, setOutcome] = useState<PruneOutcomeDto | null>(null);
   const [restoreJson, setRestoreJson] = useState("");
-  const [restoreArmed, setRestoreArmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
-  const reload = useCallback(async () => {
-    const [d, b] = await Promise.allSettled([client.getStorageDiagnostics(), client.listBackups()]);
-    if (d.status === "fulfilled" && isDiagnostics(d.value)) setDiag(d.value);
-    if (b.status === "fulfilled") setReceipts(arrayField<BackupReceiptDto>(b.value, "receipts"));
-  }, [client]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
+  const reload = () => Promise.all([diagnostics.refresh(), backups.refresh()]);
 
   const run = async (action: () => Promise<string>, failure: string) => {
     setBusy(true);
@@ -72,7 +75,9 @@ export function StorageBackupPanel({ client }: { client: ApiClient }) {
   };
 
   const days = Number(olderThanDays);
-  const daysValid = olderThanDays.trim() !== "" && Number.isInteger(days) && days >= 0;
+  const cutoff = Math.floor(Date.now() / 1000) - days * 86_400;
+  const daysValid = olderThanDays.trim() !== "" && Number.isInteger(days) && days >= 0 && days <= 36_500 &&
+    Number.isSafeInteger(cutoff) && Number.isFinite(new Date(cutoff * 1000).getTime());
 
   const rows: [string, string][] = diag ? [
     ["Volume free / total", `${formatBytes(diag.volume_free_bytes)} / ${formatBytes(diag.volume_total_bytes)}`],
@@ -80,7 +85,7 @@ export function StorageBackupPanel({ client }: { client: ApiClient }) {
     ["Catalog WAL", formatBytes(diag.catalog_wal_bytes)],
     ["Catalog SHM", formatBytes(diag.catalog_shm_bytes)],
     ["SQLite allocated (dbstat)", formatBytes(diag.dbstat_allocated_bytes)],
-    ["SQLite pages (free)", `${diag.sqlite_page_count.toLocaleString()} × ${diag.sqlite_page_size} B (${diag.sqlite_freelist_count.toLocaleString()} free)`],
+    ["SQLite pages (free)", `${(diag.sqlite_page_count?.toLocaleString() ?? "Unknown")} × ${diag.sqlite_page_size ?? "Unknown"} B (${(diag.sqlite_freelist_count?.toLocaleString() ?? "Unknown")} free)`],
     ["Downloads", formatBytes(diag.downloads_bytes)],
     ["Cache directory", formatBytes(diag.cache_dir_bytes)],
     ["Media memory cache", formatBytes(diag.media_memory_cache_bytes)],
@@ -88,9 +93,9 @@ export function StorageBackupPanel({ client }: { client: ApiClient }) {
     ["Backups", formatBytes(diag.backups_bytes)],
     ["Scratch", formatBytes(diag.scratch_bytes)],
     ["Logs", formatBytes(diag.logs_bytes)],
-    ["Articles / files", `${diag.article_count.toLocaleString()} / ${diag.file_count.toLocaleString()}`],
+    ["Articles / files", `${(diag.article_count?.toLocaleString() ?? "Unknown")} / ${(diag.file_count?.toLocaleString() ?? "Unknown")}`],
     ["Bytes per article", formatBytes(diag.estimated_bytes_per_article)],
-    [`Forecast per ${FORECAST_ARTICLES.toLocaleString()} articles`, formatBytes(diag.estimated_bytes_per_article * FORECAST_ARTICLES)],
+    [`Forecast per ${FORECAST_ARTICLES.toLocaleString()} articles`, Number.isFinite(diag.estimated_bytes_per_article) ? formatBytes(diag.estimated_bytes_per_article * FORECAST_ARTICLES) : "Unknown"],
   ] : [];
 
   return (
@@ -102,7 +107,8 @@ export function StorageBackupPanel({ client }: { client: ApiClient }) {
           <h2 id="storage-diag-heading" className="grow">Storage Diagnostics</h2>
           <button type="button" onClick={() => void reload()}>Refresh Diagnostics</button>
         </div>
-        {diag ? (
+        {diagnostics.error && <p role="alert">{diagnostics.error} {diag && "Showing last successful reading."}</p>}
+        {diag && (
           <>
             <p className="status-banner">Root {diag.root_path} · {diag.root_uuid}</p>
             <table className="data-table" aria-label="Storage diagnostics">
@@ -113,12 +119,11 @@ export function StorageBackupPanel({ client }: { client: ApiClient }) {
               </tbody>
             </table>
           </>
-        ) : (
-          <p className="status-banner">Diagnostics unavailable.</p>
         )}
+        {!diag && !diagnostics.error && <p role="status">Loading diagnostics…</p>}
         <button type="button" disabled={busy} onClick={() => void run(async () => {
           const res = await client.runMaintenance();
-          return `Maintenance complete${typeof res.freed_bytes === "number" ? ` (freed ${formatBytes(res.freed_bytes)})` : ""}`;
+          return `Maintenance freed ${formatBytes(res.freed_bytes)}. Integrity check ${res.integrity_ok ? "passed" : "failed"}.`;
         }, "Maintenance failed")}>Run DB Maintenance</button>
       </section>
 
@@ -128,35 +133,46 @@ export function StorageBackupPanel({ client }: { client: ApiClient }) {
         <div className="row-inline">
           <label>
             Older than (days){" "}
-            <input aria-label="Prune older than days" type="number" min={0} value={olderThanDays}
+            <input aria-label="Prune older than days" type="number" min={0} max={36500} step={1} aria-invalid={!daysValid}
+              aria-describedby={daysValid ? undefined : "prune-days-error"} disabled={busy} value={olderThanDays}
               onChange={(e) => { setOlderThanDays(e.target.value); setPlan(null); }} />
           </label>
+          {!daysValid && <small id="prune-days-error">Enter a whole number from 0 through 36,500 days.</small>}
+          <label>Group <select value={groupId} disabled={busy} onChange={e => { setGroupId(e.target.value); setPlan(null); }}>
+            <option value="">All groups</option>{groups.map(g => <option key={g.group_id} value={g.group_id}>{g.group_name}</option>)}
+          </select></label>
           <button type="button" disabled={busy || !daysValid} onClick={() => void run(async () => {
             const criteria: PruneCriteria = {
-              older_than_utc: Math.floor(Date.now() / 1000) - days * 86_400,
-              group_id: null,
+              older_than_utc: cutoff,
+              group_id: groupId || null,
             };
             const result = await client.planPrune(criteria);
             if (!isPlan(result)) throw new Error("Malformed prune plan");
-            setPlan({ criteria, result });
+            setPlan({ criteria, result, revision: catalogRevision });
             setOutcome(null);
             return `Prune plan: ${result.eligible_files} file(s) eligible`;
           }, "Prune planning failed")}>Plan Prune</button>
         </div>
-        {plan && (
-          <div className="confirm-box">
+        {plan && plan.revision === catalogRevision && (
+          <div>
             <dl className="stat-grid" aria-label="Prune plan">
+              <dt>Older than</dt><dd>{formatUtc(plan.criteria.older_than_utc!)}</dd>
+              <dt>Group</dt><dd>{plan.criteria.group_id ?? "All groups"}</dd>
               <dt>Eligible files</dt><dd>{plan.result.eligible_files}</dd>
               <dt>Eligible articles</dt><dd>{plan.result.eligible_articles}</dd>
               <dt>Affected ranges</dt><dd>{plan.result.affected_ranges}</dd>
               <dt>Skipped (protected)</dt><dd>{plan.result.skipped_protected_files}</dd>
             </dl>
-            <button type="button" className="danger-btn" disabled={busy} onClick={() => void run(async () => {
-              const res = await client.executePrune(plan.criteria);
-              setOutcome(res);
-              setPlan(null);
-              return `Pruned ${res.deleted_files ?? 0} file(s)`;
-            }, "Prune failed")}>Execute Confirmed Prune</button>
+            <ConfirmButton label="Execute Prune" confirmLabel="Execute Prune"
+              target={JSON.stringify([plan.criteria, plan.revision])}
+              description={`Execute prune for ${plan.result.eligible_files} eligible file(s), ${plan.result.eligible_articles} article(s), ${plan.result.affected_ranges} range(s) (${plan.result.skipped_protected_files} protected skipped)?`}
+              disabled={busy} onConfirm={() => run(async () => {
+                const res = await client.executePrune(plan.criteria);
+                setOutcome(res);
+                onCatalogChanged();
+                setPlan(null);
+                return `Pruned ${res.deleted_files ?? 0} file(s)`;
+              }, "Prune failed")} />
           </div>
         )}
         {outcome && (
@@ -179,7 +195,9 @@ export function StorageBackupPanel({ client }: { client: ApiClient }) {
           ))}
         </div>
         <h3>Backup Receipts</h3>
-        {receipts.length === 0 ? <p className="status-banner">No backup receipts.</p> : (
+        {backups.error && <p role="alert">{backups.error} {receipts && "Showing last successful reading."}</p>}
+        {!receipts && !backups.error && <p role="status">Loading backup receipts…</p>}
+        {receipts && (receipts.length === 0 ? <p className="status-banner">No backup receipts.</p> : (
           <table className="data-table" aria-label="Backup receipts">
             <thead><tr><th>#</th><th>Tier</th><th>Path</th><th>Size</th><th>BLAKE3</th><th>Schema</th><th>Created</th></tr></thead>
             <tbody>
@@ -189,40 +207,39 @@ export function StorageBackupPanel({ client }: { client: ApiClient }) {
                   <td>{r.tier === "tier_a" ? "Tier A" : "Tier B"}</td>
                   <td>{r.rel_path}</td>
                   <td>{formatBytes(r.byte_size)}</td>
-                  <td><code title={r.blake3_hex}>{r.blake3_hex.slice(0, 12)}…</code></td>
+                  <td><details><summary>Show digest</summary><code>{r.blake3_hex}</code></details></td>
                   <td>v{r.schema_version}</td>
                   <td>{formatUtc(r.created_at_utc)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
-        )}
+        ))}
         <h3>Restore Tier A</h3>
         <textarea aria-label="Tier A bundle JSON" rows={5} value={restoreJson}
-          onChange={(e) => { setRestoreJson(e.target.value); setRestoreArmed(false); }}
+          onChange={(e) => setRestoreJson(e.target.value)}
           placeholder='{"schema_version": 4, ...}' />
         <div className="row-inline">
-          {!restoreArmed ? (
-            <button type="button" disabled={busy || !restoreJson.trim()} onClick={() => {
+          <ConfirmButton label="Restore Tier A" confirmLabel="Restore Tier A" target={restoreJson}
+            description="Merge saved searches, bookmarks, rules, settings, and automation switches from this Tier A bundle into the current catalog?"
+            disabled={busy || !restoreJson.trim()}
+            onReview={() => {
               try {
                 JSON.parse(restoreJson);
-                setRestoreArmed(true);
-                setMessage("Restoring replaces user state (saved searches, bookmarks, policies). Confirm to continue.");
+                setMessage("");
+                return true;
               } catch {
                 setMessage("Error: Tier A bundle is not valid JSON");
+                return false;
               }
-            }}>Restore Tier A</button>
-          ) : (
-            <>
-              <button type="button" className="danger-btn" disabled={busy} onClick={() => void run(async () => {
-                setRestoreArmed(false);
-                const res = await client.restoreTierA(restoreJson);
-                setRestoreJson("");
-                return `Restored ${res.restored_rows ?? 0} row(s) from Tier A bundle`;
-              }, "Restore failed")}>Confirm Restore Tier A</button>
-              <button type="button" onClick={() => setRestoreArmed(false)}>Cancel Restore</button>
-            </>
-          )}
+            }}
+            onConfirm={() => run(async () => {
+              const res = await client.restoreTierA(restoreJson);
+              setRestoreJson("");
+              setPlan(null);
+              onCatalogChanged();
+              return `Restored ${res.restored_rows ?? 0} row(s) from Tier A bundle`;
+            }, "Restore failed")} />
         </div>
       </section>
     </div>

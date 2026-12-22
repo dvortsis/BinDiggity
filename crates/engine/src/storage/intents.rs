@@ -5,8 +5,8 @@ use super::{
     validate_leaf,
 };
 use crate::catalog::SqliteCatalog;
+use bindiggity_contracts::{ContractError, FileId};
 use rusqlite::{OptionalExtension, Row, params};
-use schmooze_contracts::{ContractError, FileId};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::Arc;

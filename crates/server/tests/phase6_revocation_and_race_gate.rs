@@ -1,14 +1,14 @@
-use image::{ImageBuffer, ImageFormat, Rgb};
-use schmooze_contracts::FileId;
-use schmooze_desktop::worker_broker::WorkerBroker;
-use schmooze_engine::{
+use bindiggity_contracts::FileId;
+use bindiggity_desktop::worker_broker::WorkerBroker;
+use bindiggity_engine::{
     catalog::{SqliteCatalog, generate_synthetic_corpus},
     jobs::coordinator::Coordinator,
     storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager},
 };
-use schmooze_server::{
+use bindiggity_server::{
     AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router, random_256bit_hex,
 };
+use image::{ImageBuffer, ImageFormat, Rgb};
 use serde_json::json;
 use std::{fs, sync::Arc, time::Duration};
 use tokio::{
@@ -80,7 +80,9 @@ async fn fixture() -> Fixture {
         csrf: boot.json()["csrf_token"].as_str().unwrap().into(),
     };
 
-    state.attach_storage_and_pools(root.clone(), Vec::new());
+    state
+        .attach_storage_and_pools(root.clone(), Vec::new())
+        .unwrap();
     Fixture {
         client,
         state,
@@ -172,7 +174,7 @@ async fn concurrent_png_preview_thumbnail_download_and_purge() {
         .unwrap();
     let exe = std::env::current_exe().unwrap();
     let worker = exe.parent().unwrap().parent().unwrap().join(format!(
-        "schmooze-media-worker{}",
+        "bindiggity-media-worker{}",
         std::env::consts::EXE_SUFFIX
     ));
     assert!(

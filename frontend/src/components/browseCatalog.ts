@@ -1,0 +1,107 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, errorText, type ApiClient } from "../api";
+import type { ActionKind, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
+import { CURRENT_SEMANTIC_VERSION } from "../contracts";
+import type { BrowseQuery } from "./BrowseQueryControls";
+
+export interface BrowsePage {
+  result: QueryResponse | null;
+  loading: boolean;
+  error: string | null;
+  previous: (() => void) | null;
+  next: (() => void) | null;
+  retry: () => void;
+}
+
+// Keep one owner of the catalog page so the shell, inspector and viewer see the same publication.
+export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (message: string) => void, autoLoad = true): BrowsePage {
+  const identity = JSON.stringify(query);
+  const [page, setPage] = useState({ identity, history: [null] as (string | null)[], index: 0 });
+  const sameQuery = page.identity === identity;
+  const cursor = sameQuery ? page.history[page.index] : null;
+  const [revision, setRevision] = useState(0);
+  const [read, setRead] = useState<{ identity: string; result: QueryResponse | null; loading: boolean; error: string | null }>({
+    identity, result: null, loading: true, error: null,
+  });
+  const recovery = useRef<string | null>(null);
+  const latest = useRef({ query, onStatus });
+  latest.current = { query, onStatus };
+  const retry = useCallback(() => setRevision(n => n + 1), []);
+  useEffect(() => {
+    if (!autoLoad && revision === 0) return;
+    let active = true;
+    const { ast, phrase, branch } = latest.current.query;
+    const request = (token: string | null) => client.queryCatalog({ ast, search_phrase: phrase, branch, cursor: token });
+    if (!sameQuery) setPage({ identity, history: [null], index: 0 });
+    setRead(prev => ({ identity, result: prev.identity === identity ? prev.result : null, loading: true, error: null }));
+    async function load() {
+      try {
+        if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
+        const result = await request(cursor);
+        if (!active) return;
+        setRead({ identity, result, loading: false, error: null });
+        latest.current.onStatus(recovery.current === identity ? "Catalog updated. Reloaded page 1." :
+          `Loaded ${result.items.length} of ${result.total_distinct} results (revision ${result.meta.catalog_revision}).`);
+        recovery.current = null;
+      } catch (err) {
+        if (!active) return;
+        if (cursor !== null && err instanceof ApiError && err.status === 409) {
+          // Resetting the cursor schedules exactly one first-page request, with the same query.
+          setRead({ identity, result: null, loading: true, error: null });
+          recovery.current = identity;
+          setPage({ identity, history: [null], index: 0 });
+        } else {
+          recovery.current = null;
+          setRead(prev => ({ ...prev, loading: false, error: errorText(err, "Catalog query failed.") }));
+        }
+      }
+    }
+    void load();
+    return () => { active = false; };
+  }, [client, identity, cursor, revision, autoLoad]);
+  if (read.identity !== identity) return { result: null, loading: true, error: null, previous: null, next: null, retry };
+  return { ...read, retry,
+    previous: sameQuery && page.index > 0 && !read.loading ? () => setPage(p => ({ ...p, index: p.index - 1 })) : null,
+    next: read.result?.next_cursor && sameQuery && !read.loading ? () => {
+      const history = [...page.history.slice(0, page.index + 1), read.result!.next_cursor];
+      setPage({ identity, history, index: history.length - 1 });
+    } : null };
+}
+
+export function publicationKey(meta: QueryPublicationMeta | undefined) {
+  return meta && [meta.semantic_version, meta.catalog_revision, meta.policy_generation].join("/");
+}
+
+export async function resolveSelectionFiles(client: ApiClient, query: BrowseQuery, meta: QueryPublicationMeta,
+  selected: readonly DecimalId[], action: ActionKind, stillCurrent: () => boolean): Promise<DecimalId[]> {
+  if (query.ast.projection === "files") return [...selected];
+  const eligible = new Set<DecimalId>();
+  const verify = (page: QueryResponse) => {
+    if (!stillCurrent() || publicationKey(page.meta) !== publicationKey(meta))
+      throw new Error("Catalog changed. Review the selection again.");
+  };
+  for (const id of selected) {
+    if (!stillCurrent()) throw new Error("Selection changed.");
+    const { members } = await client.listSetMembers(id, query.ast.content_type);
+    for (const member of members) eligible.add(member.file_id);
+  }
+  if (action === "download_entire_set") {
+    verify(await client.queryCatalog({ ast: query.ast, branch: query.branch, search_phrase: query.phrase }));
+    return [...eligible];
+  }
+  // A set gate cannot be evaluated in Files projection. Ask for an explicit file selection.
+  if (query.ast.set_gate) throw new Error("Use Browse Set Files and select explicit files for this set filter.");
+  const matches = new Set<DecimalId>();
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page: QueryResponse = await client.queryCatalog({ ast: { ...query.ast, projection: "files" },
+      branch: query.branch, search_phrase: query.phrase, cursor });
+    verify(page);
+    for (const row of page.items) if ("file_id" in row && eligible.has(row.file_id)) matches.add(row.file_id);
+    cursor = page.next_cursor;
+    if (cursor && seen.has(cursor)) throw new Error("Catalog returned a repeated cursor. Retry the selection.");
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  return [...matches];
+}

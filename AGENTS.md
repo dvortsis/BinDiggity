@@ -1,9 +1,9 @@
-# schmoozeNET Agent & Development Guide
+# BinDiggity Agent & Development Guide
 
 ## Authority & Scope
 - **Authoritative Prose Spec:** [USENET_BROWSER_MASTER_PLAN_v21.md](docs/specifications/USENET_BROWSER_MASTER_PLAN_v21.md) (401 unique requirements across 13 families).
 - **Traceability Authority:** [registry.yaml](docs/requirements/registry.yaml) and [test_matrix.yaml](docs/acceptance/test_matrix.yaml), validated by `python scripts/validate_traceability.py`.
-- **Dev-Time AI Override:** Per explicit user direction, Codex subagents (up to 4 concurrent) and Antigravity are used strictly as **development tools**. The shipped **schmoozeNET** runtime MUST contain **zero** AI/LLM/ML libraries, models, or external AI services (PRD-013, DEP-013).
+- **Dev-Time AI Override:** Per explicit user direction, Codex subagents (up to 4 concurrent) and Antigravity are used strictly as **development tools**. The shipped **BinDiggity** runtime MUST contain **zero** AI/LLM/ML libraries, models, or external AI services (PRD-013, DEP-013).
 
 ## Canonical Repository Layout
 - `crates/contracts/` — Frozen shared IDs (64-bit decimal-string serialized), wire DTOs, error taxonomy, `semantic_version: 1` `QueryAst`, worker report schema.

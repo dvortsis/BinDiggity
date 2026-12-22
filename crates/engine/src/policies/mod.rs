@@ -5,13 +5,13 @@
 //! retention (`protect`, `auto_delete`) axes (`FIC-024..028`, `FIC-050..051`). Predicate rules
 //! accept only the frozen `MemberExpr` grammar, never category or spam labels (`EFM-029`, `SEC-019`).
 
-use crate::catalog::SqliteCatalog;
+use crate::catalog::{LocalCopyRow, SqliteCatalog};
 use crate::query::predicate_matching_file_ids;
 use crate::storage::{Directory, OpenMode, PrivateRootManager};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use schmooze_contracts::{
+use bindiggity_contracts::{
     CURRENT_SEMANTIC_VERSION, ContractError, FileId, MemberExpr, QueryPublicationMeta,
 };
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -56,6 +56,11 @@ pub(crate) fn publication_meta(conn: &Connection) -> Result<QueryPublicationMeta
     .map_err(persistence)
 }
 
+fn inline_rules(conn: &Connection) -> Result<Vec<(i64, String)>, ContractError> {
+    conn.prepare("SELECT rule_id,predicate_json FROM policy_rules WHERE enabled AND axis IN ('hide','block') AND target_kind='predicate' ORDER BY rule_id")
+            .and_then(|mut s|s.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect()).map_err(persistence)
+}
+
 pub(crate) fn bump_catalog_revision(conn: &Connection) -> Result<(), ContractError> {
     conn.execute(
         "UPDATE catalog_meta SET catalog_revision=catalog_revision+1 WHERE id=1",
@@ -65,7 +70,7 @@ pub(crate) fn bump_catalog_revision(conn: &Connection) -> Result<(), ContractErr
     .map_err(persistence)
 }
 
-fn bump_policy_generation(conn: &Connection) -> Result<(), ContractError> {
+pub(crate) fn bump_policy_generation(conn: &Connection) -> Result<(), ContractError> {
     conn.execute(
         "UPDATE catalog_meta SET policy_generation=policy_generation+1 WHERE id=1",
         [],
@@ -102,6 +107,31 @@ pub struct FilePermissions {
     pub protected: bool,
     pub auto_delete_allowed: bool,
     pub group_excluded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicySyncCursor {
+    pub catalog_revision: i64,
+    pub policy_generation: i64,
+    pub max_file_id: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicySyncDelta {
+    /// The cache already represents this snapshot.
+    Unchanged { cursor: PolicySyncCursor },
+    /// Insert currently blocked candidates and remove currently unblocked touched IDs.
+    /// Both operations are idempotent, including removal of deleted files.
+    Incremental {
+        cursor: PolicySyncCursor,
+        newly_blocked_file_ids: Vec<FileId>,
+        unblocked_file_ids: Vec<FileId>,
+    },
+    /// Replace the entire cache with the blocked IDs in this snapshot.
+    FullRebuild {
+        cursor: PolicySyncCursor,
+        blocked_file_ids: Vec<FileId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,7 +218,7 @@ fn structural_axes(conn: &Connection, file_id: i64) -> Result<BTreeSet<String>, 
     Ok(axes)
 }
 
-fn evaluate_permissions(
+pub(crate) fn evaluate_permissions(
     conn: &Connection,
     file_id: FileId,
 ) -> Result<FilePermissions, ContractError> {
@@ -272,6 +302,221 @@ fn managed_download_components(rel: &str) -> Result<Vec<&str>, ContractError> {
     Ok(parts)
 }
 
+fn managed_download_leaf<'a>(
+    root: &PrivateRootManager,
+    rel_path: &'a str,
+) -> Result<(Arc<Directory>, &'a str), ContractError> {
+    let parts = managed_download_components(rel_path)?;
+    let (leaf, dirs) = parts
+        .split_last()
+        .ok_or_else(|| invalid("missing download name"))?;
+    let mut parent = root.downloads_dir()?;
+    for dir in dirs {
+        parent = parent.child(dir, false)?;
+    }
+    Ok((parent, leaf))
+}
+
+/// Preserve the submitted JSON until canonical validation. Serde normally
+/// discards unrecognized fields when deserializing the frozen MemberExpr.
+pub fn deserialize_category_predicates<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<MemberExpr>, D::Error> {
+    let raw = Vec::<serde_json::Value>::deserialize(d)?;
+    raw.into_iter()
+        .map(|v| parse_predicate_rule(&v.to_string()).map_err(serde::de::Error::custom))
+        .collect()
+}
+
+pub(crate) fn category_union(predicates: &[MemberExpr]) -> Result<MemberExpr, ContractError> {
+    if predicates.is_empty() {
+        return Err(invalid("at least one category predicate is required"));
+    }
+    for p in predicates {
+        parse_predicate_rule(&serde_json::to_string(p).map_err(persistence)?)?;
+    }
+    Ok(if predicates.len() == 1 {
+        predicates[0].clone()
+    } else {
+        MemberExpr::Or(predicates.to_vec())
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CategoryPolicyMode {
+    #[default]
+    PerCategory,
+    Combined,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CategoryPolicyRequest {
+    pub action: String,
+    #[serde(deserialize_with = "deserialize_category_predicates")]
+    pub predicates: Vec<MemberExpr>,
+    #[serde(default)]
+    pub mode: CategoryPolicyMode,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CategoryPolicyOutcome {
+    pub rule_ids: Vec<bindiggity_contracts::PolicyRuleId>,
+    pub affected_files: u64,
+    pub meta: QueryPublicationMeta,
+}
+
+struct ManagedDownloadRemoval {
+    parent: Arc<Directory>,
+    leaf: String,
+    opened: Option<std::fs::File>,
+    #[cfg(unix)]
+    expected: (u64, String),
+}
+
+fn verify_copy(file: &std::fs::File, size: u64, digest: &str) -> Result<(), ContractError> {
+    if file.metadata().map_err(persistence)?.len() == size {
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(file).map_err(persistence)?;
+        if hash.finalize().to_hex().as_str() == digest {
+            return Ok(());
+        }
+    }
+    Err(ContractError::ExternalFileConflict(
+        "managed download content has changed".into(),
+    ))
+}
+
+impl ManagedDownloadRemoval {
+    fn prepare(
+        root: &PrivateRootManager,
+        path: &str,
+        size: u64,
+        digest: &str,
+    ) -> Result<Self, ContractError> {
+        let (parent, leaf) = managed_download_leaf(root, path)?;
+        let opened = parent.leaf(leaf, OpenMode::Remove)?;
+        if let Some(file) = &opened {
+            verify_copy(file, size, digest)?;
+        }
+        Ok(Self {
+            parent,
+            leaf: leaf.to_owned(),
+            opened,
+            #[cfg(unix)]
+            expected: (size, digest.to_owned()),
+        })
+    }
+
+    fn remove(self) -> Result<bool, ContractError> {
+        if let Some(file) = self.opened {
+            // Windows denies write/delete sharing for the lifetime of this handle.
+            #[cfg(unix)]
+            {
+                std::io::Seek::rewind(&mut &file).map_err(persistence)?;
+                verify_copy(&file, self.expected.0, &self.expected.1)?;
+            }
+            self.parent.remove_opened(&self.leaf, file)?;
+            return Ok(true);
+        }
+        if self.parent.leaf(&self.leaf, OpenMode::Read)?.is_some() {
+            return Err(ContractError::ExternalFileConflict(
+                "download appeared before removal".into(),
+            ));
+        }
+        Ok(false)
+    }
+}
+
+// Resolve deferred constraints before performing an irreversible unlink. The
+// SQLite transaction retains the durable retry records if any unlink fails.
+pub(crate) fn check_before_unlink(tx: &Connection) -> Result<(), ContractError> {
+    if tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(persistence)?
+    {
+        return Err(persistence("local removal would violate a foreign key"));
+    }
+    Ok(())
+}
+
+/// Prepare every handle before unlinking. Both verification and unlink errors
+/// leave that individual copy available for inspection and retry.
+pub fn unlink_verified_copies(root: &PrivateRootManager, copies: &[LocalCopyRow]) -> Vec<i64> {
+    let pending: Vec<_> = copies
+        .iter()
+        .map(|copy| {
+            ManagedDownloadRemoval::prepare(
+                root,
+                &copy.managed_rel_path,
+                copy.byte_size,
+                &copy.blake3_hex,
+            )
+        })
+        .collect();
+    copies
+        .iter()
+        .zip(pending)
+        .filter_map(|(copy, removal)| {
+            removal
+                .and_then(ManagedDownloadRemoval::remove)
+                .err()
+                .map(|_| copy.local_copy_id)
+        })
+        .collect()
+}
+
+fn authorize_copy_deletion(tx: &Connection, file_id: FileId) -> Result<(), ContractError> {
+    if evaluate_permissions(tx, file_id)?.protected {
+        return Err(ContractError::Unauthorized(format!(
+            "file {file_id} is protected from deletion"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn record_pending_deletions(
+    db: &Connection,
+    copies: &[LocalCopyRow],
+) -> Result<(), ContractError> {
+    let mut insert = db
+        .prepare(
+            "INSERT OR REPLACE INTO pending_local_deletions
+        (managed_rel_path,local_copy_id,expected_blake3_hex,expected_size,created_at_utc)
+        VALUES(?,?,?,?,unixepoch())",
+        )
+        .map_err(persistence)?;
+    for copy in copies {
+        insert
+            .execute(params![
+                copy.managed_rel_path,
+                copy.local_copy_id,
+                copy.blake3_hex,
+                i64::try_from(copy.byte_size).map_err(persistence)?
+            ])
+            .map_err(persistence)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_pending_deletion(db: &Connection, path: &str) -> Result<(), ContractError> {
+    db.execute(
+        "DELETE FROM pending_local_deletions WHERE managed_rel_path=?",
+        [path],
+    )
+    .map_err(persistence)?;
+    Ok(())
+}
+
+pub struct SelectionCopyDeletion {
+    pub deleted_file_ids: Vec<FileId>,
+    pub failed_local_paths: Vec<String>,
+}
+
 pub struct PolicyEngine<'a>(pub &'a SqliteCatalog);
 
 impl PolicyEngine<'_> {
@@ -321,6 +566,42 @@ impl PolicyEngine<'_> {
         .map_err(persistence)?
         .collect::<rusqlite::Result<_>>()
         .map_err(persistence)
+    }
+
+    pub fn apply_category_policy(
+        &self,
+        req: &CategoryPolicyRequest,
+    ) -> Result<CategoryPolicyOutcome, ContractError> {
+        if !matches!(req.action.as_str(), "hide" | "block") {
+            return Err(invalid("category action must be hide or block"));
+        }
+        let union = category_union(&req.predicates)?;
+        let predicates = match req.mode {
+            CategoryPolicyMode::Combined => std::slice::from_ref(&union),
+            CategoryPolicyMode::PerCategory => &req.predicates,
+        };
+        let mut handle = self.0.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let affected_files =
+            crate::query::predicate_match_count(&tx, &union).map_err(persistence)?;
+        let mut rule_ids = Vec::new();
+        for p in predicates {
+            let json = serde_json::to_string(p).map_err(persistence)?;
+            parse_predicate_rule(&json)?;
+            tx.execute("INSERT INTO policy_rules(axis,target_kind,predicate_json,enabled,rule_revision) VALUES(?1,'predicate',?2,1,1)",params![req.action,json]).map_err(persistence)?;
+            rule_ids.push(bindiggity_contracts::PolicyRuleId(tx.last_insert_rowid()));
+        }
+        bump_policy_generation(&tx)?;
+        let meta = publication_meta(&tx)?;
+        tx.commit().map_err(persistence)?;
+        Ok(CategoryPolicyOutcome {
+            rule_ids,
+            affected_files,
+            meta,
+        })
     }
 
     pub fn create_rule(
@@ -376,6 +657,23 @@ impl PolicyEngine<'_> {
     }
 
     /// Returns whether the enabled state changed; unchanged toggles keep `policy_generation`.
+    pub fn delete_rule(&self, rule_id: i64) -> Result<bool, ContractError> {
+        let mut h = self.0.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let changed = tx
+            .execute("DELETE FROM policy_rules WHERE rule_id=?", [rule_id])
+            .map_err(persistence)?
+            > 0;
+        if changed {
+            bump_policy_generation(&tx)?;
+        }
+        tx.commit().map_err(persistence)?;
+        Ok(changed)
+    }
+
     pub fn toggle_rule(
         &self,
         rule_id: i64,
@@ -463,34 +761,131 @@ impl PolicyEngine<'_> {
     /// (including unfollowed groups and NZB imports), minus rule-scoped `logical_file`
     /// exceptions. Feed into `QueryInputs::resolved_predicate_denials`. An unreadable
     /// predicate is an error so callers keep the fail-closed `None` path.
+    pub fn query_predicate_rules(
+        &self,
+    ) -> Result<(QueryPublicationMeta, Vec<(i64, String)>), ContractError> {
+        let mut h = self.0.lock()?;
+        let tx = h.conn.transaction().map_err(persistence)?;
+        let meta = publication_meta(&tx)?;
+        let rules = inline_rules(&tx)?;
+        Ok((meta, rules))
+    }
+
     pub fn resolve_predicate_denied_files(&self) -> Result<Vec<FileId>, ContractError> {
         let handle = self.0.lock()?;
-        Self::predicate_denials(&handle.conn, true)
+        Ok(Self::predicate_denials(&handle.conn, true, None)?
+            .into_iter()
+            .collect())
     }
 
     pub fn list_effective_blocked_file_ids(&self) -> Result<Vec<FileId>, ContractError> {
-        let handle = self.0.lock()?;
-        let conn = &handle.conn;
-        let mut ids: BTreeSet<_> = Self::predicate_denials(conn, false)?.into_iter().collect();
-        let mut stmt = conn
-            .prepare_cached(&format!(
-                "SELECT f.file_id FROM files f WHERE EXISTS
-            (SELECT 1 FROM policy_rules r WHERE r.axis='block' AND {STRUCTURAL_MATCH})"
-            ))
-            .map_err(persistence)?;
-        for row in stmt
-            .query_map([], |r| Ok(FileId(r.get(0)?)))
-            .map_err(persistence)?
-        {
-            ids.insert(row.map_err(persistence)?);
+        let mut handle = self.0.lock()?;
+        let tx = handle.conn.transaction().map_err(persistence)?;
+        Ok(Self::effective_blocked_ids(&tx, None)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Synchronize without assuming anything about mutations to existing files.
+    pub fn sync_blocked_file_ids(
+        &self,
+        previous: Option<PolicySyncCursor>,
+    ) -> Result<PolicySyncDelta, ContractError> {
+        self.sync_blocked_file_ids_for_appended_only(previous, None)
+    }
+
+    /// `Some(ids)` certifies the complete set of existing files whose policy inputs
+    /// changed in the revision immediately following `previous`, including indirect
+    /// changes to memberships or sources, deletions, and inserts below the watermark.
+    /// Pass an empty slice for a known append-only batch, or `None` if coverage is unknown.
+    pub fn sync_blocked_file_ids_for_appended_only(
+        &self,
+        previous: Option<PolicySyncCursor>,
+        modified_existing_file_ids: Option<&[FileId]>,
+    ) -> Result<PolicySyncDelta, ContractError> {
+        let mut handle = self.0.lock()?;
+        let tx = handle.conn.transaction().map_err(persistence)?;
+        let cursor = tx.query_row(
+            "SELECT catalog_revision,policy_generation,(SELECT COALESCE(MAX(file_id),0) FROM files)
+             FROM catalog_meta WHERE id=1", [], |r| Ok(PolicySyncCursor {
+                catalog_revision: r.get(0)?,
+                policy_generation: r.get(1)?,
+                max_file_id: r.get(2)?,
+            })
+        ).map_err(persistence)?;
+        if previous == Some(cursor) && cursor.max_file_id >= 0 {
+            return Ok(PolicySyncDelta::Unchanged { cursor });
         }
-        Ok(ids.into_iter().collect())
+        if let (Some(prev), Some(touched)) = (previous, modified_existing_file_ids)
+            && prev.policy_generation == cursor.policy_generation
+            && prev.catalog_revision.checked_add(1) == Some(cursor.catalog_revision)
+            && (0..=cursor.max_file_id).contains(&prev.max_file_id)
+        {
+            let existing: BTreeSet<_> = touched
+                .iter()
+                .copied()
+                .filter(|id| id.get() <= prev.max_file_id)
+                .collect();
+            let mut candidates = existing.clone();
+            let mut stmt = tx
+                .prepare_cached("SELECT file_id FROM files WHERE file_id>?1")
+                .map_err(persistence)?;
+            for row in stmt
+                .query_map([prev.max_file_id], |r| Ok(FileId(r.get(0)?)))
+                .map_err(persistence)?
+            {
+                candidates.insert(row.map_err(persistence)?);
+            }
+            let blocked = Self::effective_blocked_ids(&tx, Some(&candidates))?;
+            return Ok(PolicySyncDelta::Incremental {
+                cursor,
+                unblocked_file_ids: existing.difference(&blocked).copied().collect(),
+                newly_blocked_file_ids: blocked.into_iter().collect(),
+            });
+        }
+        Ok(PolicySyncDelta::FullRebuild {
+            cursor,
+            blocked_file_ids: Self::effective_blocked_ids(&tx, None)?
+                .into_iter()
+                .collect(),
+        })
+    }
+
+    fn effective_blocked_ids(
+        conn: &Connection,
+        candidates: Option<&BTreeSet<FileId>>,
+    ) -> Result<BTreeSet<FileId>, ContractError> {
+        let mut ids = Self::predicate_denials(conn, false, candidates)?;
+        let sql = format!(
+            "SELECT f.file_id FROM files f WHERE EXISTS
+            (SELECT 1 FROM policy_rules r WHERE r.axis='block' AND {STRUCTURAL_MATCH})"
+        );
+        if let Some(candidates) = candidates {
+            let mut stmt = conn
+                .prepare_cached(&(sql + " AND f.file_id=?1"))
+                .map_err(persistence)?;
+            for &id in candidates {
+                if stmt.exists([id.get()]).map_err(persistence)? {
+                    ids.insert(id);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(&sql).map_err(persistence)?;
+            for row in stmt
+                .query_map([], |r| Ok(FileId(r.get(0)?)))
+                .map_err(persistence)?
+            {
+                ids.insert(row.map_err(persistence)?);
+            }
+        }
+        Ok(ids)
     }
 
     fn predicate_denials(
         conn: &Connection,
         include_hide: bool,
-    ) -> Result<Vec<FileId>, ContractError> {
+        candidates: Option<&BTreeSet<FileId>>,
+    ) -> Result<BTreeSet<FileId>, ContractError> {
         let mut stmt = conn
             .prepare(
                 "SELECT rule_id,predicate_json FROM policy_rules
@@ -506,28 +901,34 @@ impl PolicyEngine<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(persistence)?;
         let mut denied = BTreeSet::new();
+        let mut exception = conn
+            .prepare_cached(
+                "SELECT 1 FROM policy_rule_exceptions WHERE rule_id=?1
+             AND target_kind='logical_file' AND target_id=?2",
+            )
+            .map_err(persistence)?;
         for (rule_id, json) in rules {
             let json =
                 json.ok_or_else(|| invalid(format!("predicate rule {rule_id} has no body")))?;
             let expr = parse_predicate_rule(&json)?;
-            let mut exceptions = conn
-                .prepare_cached(
-                    "SELECT target_id FROM policy_rule_exceptions
-                     WHERE rule_id=?1 AND target_kind='logical_file'",
-                )
-                .map_err(persistence)?;
-            let excepted = exceptions
-                .query_map([rule_id], |r| r.get::<_, i64>(0))
-                .map_err(persistence)?
-                .collect::<rusqlite::Result<BTreeSet<_>>>()
-                .map_err(persistence)?;
-            for id in predicate_matching_file_ids(conn, &expr, None).map_err(persistence)? {
-                if !excepted.contains(&id.get()) {
+            let matches = if let Some(candidates) = candidates {
+                let mut matches = Vec::new();
+                for &id in candidates {
+                    matches.extend(
+                        predicate_matching_file_ids(conn, &expr, Some(id)).map_err(persistence)?,
+                    );
+                }
+                matches
+            } else {
+                predicate_matching_file_ids(conn, &expr, None).map_err(persistence)?
+            };
+            for id in matches {
+                if !exception.exists([rule_id, id.get()]).map_err(persistence)? {
                     denied.insert(id);
                 }
             }
         }
-        Ok(denied.into_iter().collect())
+        Ok(denied)
     }
 
     pub fn evaluate_file_permissions(
@@ -536,6 +937,80 @@ impl PolicyEngine<'_> {
     ) -> Result<FilePermissions, ContractError> {
         let handle = self.0.lock()?;
         evaluate_permissions(&handle.conn, file_id)
+    }
+
+    /// Finish durable unlink intents before workers begin publishing downloads.
+    pub fn recover_pending_local_deletions(
+        &self,
+        root: &PrivateRootManager,
+    ) -> Result<SelectionCopyDeletion, ContractError> {
+        let mut handle = self.0.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let pending = tx
+            .prepare(
+                "SELECT managed_rel_path,local_copy_id,expected_blake3_hex,expected_size
+            FROM pending_local_deletions ORDER BY managed_rel_path",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(persistence)?;
+        let mut deleted_file_ids = Vec::new();
+        let mut failed_local_paths = Vec::new();
+        for (path, copy_id, digest, size) in pending {
+            let current = tx
+                .query_row(
+                    "SELECT * FROM local_copies WHERE managed_rel_path=?",
+                    [&path],
+                    LocalCopyRow::from_row,
+                )
+                .optional()
+                .map_err(persistence)?;
+            let size = u64::try_from(size).map_err(persistence)?;
+            // A newer publication at this path supersedes the old intent.
+            let superseded = current.as_ref().is_some_and(|c| {
+                copy_id.is_some_and(|id| id != c.local_copy_id)
+                    || c.blake3_hex != digest
+                    || c.byte_size != size
+            });
+            if !superseded {
+                match ManagedDownloadRemoval::prepare(root, &path, size, &digest)
+                    .and_then(ManagedDownloadRemoval::remove)
+                {
+                    Ok(_) => {
+                        if let Some(row) = current {
+                            tx.execute(
+                                "DELETE FROM local_copies WHERE local_copy_id=?",
+                                [row.local_copy_id],
+                            )
+                            .map_err(persistence)?;
+                            deleted_file_ids.push(row.file_id);
+                        }
+                    }
+                    Err(_) => failed_local_paths.push(path.clone()),
+                }
+            }
+            clear_pending_deletion(&tx, &path)?;
+        }
+        if !deleted_file_ids.is_empty() {
+            bump_catalog_revision(&tx)?;
+        }
+        tx.commit().map_err(persistence)?;
+        Ok(SelectionCopyDeletion {
+            deleted_file_ids,
+            failed_local_paths,
+        })
     }
 
     /// Deletes one managed download copy. Protected files are refused; the path must stay
@@ -550,43 +1025,54 @@ impl PolicyEngine<'_> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let row: Option<(i64, String)> = tx
+        let row = tx
             .query_row(
-                "SELECT file_id,managed_rel_path FROM local_copies WHERE local_copy_id=?1",
+                "SELECT * FROM local_copies WHERE local_copy_id=?",
                 [local_copy_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                LocalCopyRow::from_row,
             )
             .optional()
+            .map_err(persistence)?
+            .ok_or_else(|| invalid(format!("unknown local copy {local_copy_id}")))?;
+        let file_id = row.file_id;
+        authorize_copy_deletion(&tx, file_id)?;
+        let removal = ManagedDownloadRemoval::prepare(
+            root,
+            &row.managed_rel_path,
+            row.byte_size,
+            &row.blake3_hex,
+        )?;
+        // Check deferred references before making deletion recoverable.
+        tx.execute_batch("SAVEPOINT copy_preflight")
             .map_err(persistence)?;
-        let Some((raw_file_id, rel_path)) = row else {
-            return Err(invalid(format!("unknown local copy {local_copy_id}")));
-        };
-        let file_id = FileId::new(raw_file_id).ok_or_else(|| persistence("invalid file_id"))?;
-        if evaluate_permissions(&tx, file_id)?.protected {
-            return Err(ContractError::Unauthorized(format!(
-                "file {file_id} is protected from deletion"
-            )));
-        }
-        let parts = managed_download_components(&rel_path)?;
-        let (leaf, dirs) = parts
-            .split_last()
-            .ok_or_else(|| invalid("missing download name"))?;
-        let mut parent = Arc::new(Directory::open(root.path())?).child("downloads", false)?;
-        for dir in dirs {
-            parent = parent.child(dir, false)?;
-        }
-        let deleted_file = parent.leaf(leaf, OpenMode::Read)?.is_some();
         tx.execute(
-            "DELETE FROM local_copies WHERE local_copy_id=?1",
+            "DELETE FROM local_copies WHERE local_copy_id=?",
             [local_copy_id],
         )
         .map_err(persistence)?;
-        bump_catalog_revision(&tx)?;
+        check_before_unlink(&tx)?;
+        tx.execute_batch("ROLLBACK TO copy_preflight; RELEASE copy_preflight")
+            .map_err(persistence)?;
+        record_pending_deletions(&tx, std::slice::from_ref(&row))?;
+        tx.commit().map_err(persistence)?;
+
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let removed = removal.remove();
+        if removed.is_ok() {
+            tx.execute(
+                "DELETE FROM local_copies WHERE local_copy_id=?",
+                [local_copy_id],
+            )
+            .map_err(persistence)?;
+            bump_catalog_revision(&tx)?;
+        }
+        clear_pending_deletion(&tx, &row.managed_rel_path)?;
         let meta = publication_meta(&tx)?;
         tx.commit().map_err(persistence)?;
-        if deleted_file {
-            parent.remove(leaf)?;
-        }
+        let deleted_file = removed?;
         Ok(DeleteLocalCopyOutcome {
             local_copy_id,
             file_id,
@@ -595,6 +1081,66 @@ impl PolicyEngine<'_> {
         })
     }
 
+    pub fn delete_selection_local_copies(
+        &self,
+        root: &PrivateRootManager,
+        manifest_id: i64,
+    ) -> Result<SelectionCopyDeletion, ContractError> {
+        let mut h = self.0.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        if crate::catalog::current_manifest_action(&tx, manifest_id)? != "delete_local_copy" {
+            return Err(invalid("not a local copy selection"));
+        }
+        let copies=tx.prepare("SELECT c.* FROM local_copies c JOIN selection_manifest_items USING(file_id) WHERE manifest_id=? ORDER BY local_copy_id")
+            .and_then(|mut s|s.query_map([manifest_id],LocalCopyRow::from_row)?.collect::<rusqlite::Result<Vec<_>>>()).map_err(persistence)?;
+        for copy in &copies {
+            authorize_copy_deletion(&tx, copy.file_id)?;
+        }
+        // Preflight all row deletions, including deferred constraints, before touching disk.
+        tx.execute_batch("SAVEPOINT copy_preflight")
+            .map_err(persistence)?;
+        tx.execute("DELETE FROM local_copies WHERE file_id IN (SELECT file_id FROM selection_manifest_items WHERE manifest_id=?)",[manifest_id]).map_err(persistence)?;
+        check_before_unlink(&tx)?;
+        tx.execute_batch("ROLLBACK TO copy_preflight; RELEASE copy_preflight")
+            .map_err(persistence)?;
+        record_pending_deletions(&tx, &copies)?;
+        tx.commit().map_err(persistence)?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let failures: BTreeSet<_> = unlink_verified_copies(root, &copies).into_iter().collect();
+        let mut deleted_file_ids = Vec::new();
+        let mut failed_local_paths = Vec::new();
+        for row in copies {
+            clear_pending_deletion(&tx, &row.managed_rel_path)?;
+            if failures.contains(&row.local_copy_id) {
+                failed_local_paths.push(row.managed_rel_path);
+            } else {
+                tx.execute(
+                    "DELETE FROM local_copies WHERE local_copy_id=?",
+                    [row.local_copy_id],
+                )
+                .map_err(persistence)?;
+                deleted_file_ids.push(row.file_id);
+            }
+        }
+        if !deleted_file_ids.is_empty() {
+            bump_catalog_revision(&tx)?;
+            if !failed_local_paths.is_empty() {
+                // Only this manifest may resume at the revision its partial execution published.
+                tx.execute("UPDATE selection_manifests SET catalog_revision=(SELECT catalog_revision FROM catalog_meta WHERE id=1) WHERE manifest_id=?", [manifest_id]).map_err(persistence)?;
+            }
+        }
+        tx.commit().map_err(persistence)?;
+        Ok(SelectionCopyDeletion {
+            deleted_file_ids,
+            failed_local_paths,
+        })
+    }
     /// Reference-safe metadata purge (`EFM-031`, `FIC-027`). Refuses protected files, files with
     /// managed local copies or in-flight publication, and user-confirmed or locked memberships.
     /// Shared `articles` rows are kept because other logical files may reference them.
@@ -668,6 +1214,7 @@ impl PolicyEngine<'_> {
             params![id, fts.0, fts.1, fts.2],
         )
         .map_err(persistence)?;
+        crate::catalog::preserve_file_id_floor(&tx)?;
         tx.execute("DELETE FROM files WHERE file_id=?1", [id])
             .map_err(persistence)?;
         // File IDs may be reallocated after purge; drop file-targeted rules so they never
@@ -704,7 +1251,7 @@ mod tests {
     use crate::catalog::test_support::{count, seed_epoch, unique_temp_dir};
     use crate::catalog::{CatalogReadRepository, generate_synthetic_corpus};
     use crate::query::{QueryInputs, compile_with_inputs, execute};
-    use schmooze_contracts::{
+    use bindiggity_contracts::{
         AttributeKey, ContentType, FieldPredicate, Projection, QueryAst, QueryScope,
     };
 
@@ -726,6 +1273,206 @@ mod tests {
         .unwrap()
     }
 
+    fn assert_rebuild(engine: &PolicyEngine<'_>, delta: PolicySyncDelta) -> PolicySyncCursor {
+        let PolicySyncDelta::FullRebuild {
+            cursor,
+            blocked_file_ids,
+        } = delta
+        else {
+            panic!("expected full rebuild, got {delta:?}");
+        };
+        assert_eq!(
+            blocked_file_ids,
+            engine.list_effective_blocked_file_ids().unwrap()
+        );
+        cursor
+    }
+
+    #[test]
+    fn sync_initial_unchanged_and_append_only() {
+        let (catalog, _dir) = catalog_with_files("policy_sync_append", 1);
+        let engine = PolicyEngine(&catalog);
+        engine
+            .create_rule("block", "logical_file", Some(1), None)
+            .unwrap();
+        let (rule, _) = engine
+            .create_rule(
+                "block",
+                "predicate",
+                None,
+                Some(&filename_eq("blocked.jpg")),
+            )
+            .unwrap();
+        engine.add_exception(rule, "logical_file", 3).unwrap();
+        let mut cache: BTreeSet<_> = engine
+            .list_effective_blocked_file_ids()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(cache, BTreeSet::from([FileId(1)]));
+        let cursor = assert_rebuild(&engine, engine.sync_blocked_file_ids(None).unwrap());
+        assert_eq!(cursor.max_file_id, 1);
+        assert_eq!(
+            engine.sync_blocked_file_ids(Some(cursor)).unwrap(),
+            PolicySyncDelta::Unchanged { cursor }
+        );
+
+        let mut rows = generate_synthetic_corpus(7, 4);
+        rows[1].filename = Some("blocked.jpg".into());
+        rows[2].filename = Some("blocked.jpg".into());
+        catalog.ingest_batch(&rows[1..]).unwrap();
+        let delta = engine
+            .sync_blocked_file_ids_for_appended_only(Some(cursor), Some(&[]))
+            .unwrap();
+        let PolicySyncDelta::Incremental {
+            cursor: next,
+            newly_blocked_file_ids,
+            unblocked_file_ids,
+        } = delta
+        else {
+            panic!("expected append delta, got {delta:?}");
+        };
+        assert_eq!(next.max_file_id, 4);
+        assert_eq!(next.catalog_revision, cursor.catalog_revision + 1);
+        assert_eq!(newly_blocked_file_ids, [FileId(2)]);
+        assert!(unblocked_file_ids.is_empty());
+        cache.extend(newly_blocked_file_ids);
+        assert_eq!(
+            Vec::from_iter(cache),
+            engine.list_effective_blocked_file_ids().unwrap()
+        );
+        assert_eq!(
+            engine.sync_blocked_file_ids(Some(next)).unwrap(),
+            PolicySyncDelta::Unchanged { cursor: next }
+        );
+    }
+
+    #[test]
+    fn sync_touched_files_reconciles_membership_and_enrichment() {
+        let (catalog, _dir) = catalog_with_files("policy_sync_touched", 4);
+        let engine = PolicyEngine(&catalog);
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "INSERT INTO sets(set_id,content_type,created_revision) VALUES(1,'photos',1);
+             INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(1,1,0,'inferred');",
+            )
+            .unwrap();
+        engine
+            .create_rule("block", "real_set", Some(1), None)
+            .unwrap();
+        let name = catalog
+            .get_file_display_filename(FileId(2))
+            .unwrap()
+            .unwrap();
+        engine
+            .create_rule("block", "predicate", None, Some(&filename_eq(&name)))
+            .unwrap();
+        let cursor = assert_rebuild(&engine, engine.sync_blocked_file_ids(None).unwrap());
+        let mut cache = BTreeSet::from([FileId(1), FileId(2)]);
+        assert_eq!(
+            Vec::from_iter(cache.iter().copied()),
+            engine.list_effective_blocked_file_ids().unwrap()
+        );
+        {
+            let mut handle = catalog.lock().unwrap();
+            let tx = handle.conn.transaction().unwrap();
+            tx.execute("UPDATE set_members SET file_id=3 WHERE file_id=1", [])
+                .unwrap();
+            tx.execute(
+                "UPDATE files SET display_filename=?1 WHERE file_id=4",
+                [&name],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE files SET display_filename='renamed.jpg' WHERE file_id=2",
+                [],
+            )
+            .unwrap();
+            bump_catalog_revision(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+        let touched = [FileId(4), FileId(2), FileId(1), FileId(3), FileId(1)];
+        let delta = engine
+            .sync_blocked_file_ids_for_appended_only(Some(cursor), Some(&touched))
+            .unwrap();
+        let PolicySyncDelta::Incremental {
+            newly_blocked_file_ids,
+            unblocked_file_ids,
+            ..
+        } = delta
+        else {
+            panic!("expected touched delta, got {delta:?}");
+        };
+        assert_eq!(newly_blocked_file_ids, [FileId(3), FileId(4)]);
+        assert_eq!(unblocked_file_ids, [FileId(1), FileId(2)]);
+        cache.extend(newly_blocked_file_ids);
+        for id in unblocked_file_ids {
+            cache.remove(&id);
+        }
+        assert_eq!(
+            Vec::from_iter(cache),
+            engine.list_effective_blocked_file_ids().unwrap()
+        );
+        assert_rebuild(&engine, engine.sync_blocked_file_ids(Some(cursor)).unwrap());
+    }
+
+    #[test]
+    fn sync_generation_changes_override_touched_ids() {
+        let (catalog, _dir) = catalog_with_files("policy_sync_generation", 1);
+        let engine = PolicyEngine(&catalog);
+        let cursor = assert_rebuild(&engine, engine.sync_blocked_file_ids(None).unwrap());
+        let (rule, _) = engine
+            .create_rule("block", "logical_file", Some(1), None)
+            .unwrap();
+        let rebuild = |previous| {
+            assert_rebuild(
+                &engine,
+                engine
+                    .sync_blocked_file_ids_for_appended_only(Some(previous), Some(&[]))
+                    .unwrap(),
+            )
+        };
+        let next = rebuild(cursor);
+        assert!(next.policy_generation > cursor.policy_generation);
+        assert_eq!(
+            engine.list_effective_blocked_file_ids().unwrap(),
+            [FileId(1)]
+        );
+        engine.add_exception(rule, "logical_file", 1).unwrap();
+        assert!(rebuild(next).policy_generation > next.policy_generation);
+        assert!(engine.list_effective_blocked_file_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_revision_gaps_and_invalid_watermarks_rebuild() {
+        let (catalog, _dir) = catalog_with_files("policy_sync_gap", 2);
+        let engine = PolicyEngine(&catalog);
+        engine
+            .create_rule("block", "logical_file", Some(2), None)
+            .unwrap();
+        let cursor = assert_rebuild(&engine, engine.sync_blocked_file_ids(None).unwrap());
+        for (revision, max_file_id) in [
+            (cursor.catalog_revision + 1, 2),
+            (cursor.catalog_revision - 2, 1),
+            (cursor.catalog_revision - 1, 3),
+            (cursor.catalog_revision - 1, -1),
+            (cursor.catalog_revision, 1),
+        ] {
+            let previous = PolicySyncCursor {
+                catalog_revision: revision,
+                max_file_id,
+                ..cursor
+            };
+            let delta = engine
+                .sync_blocked_file_ids_for_appended_only(Some(previous), Some(&[]))
+                .unwrap();
+            assert_eq!(assert_rebuild(&engine, delta), cursor);
+        }
+    }
+
     fn visible_photo_ids(catalog: &SqliteCatalog, denials: Option<Vec<FileId>>) -> Vec<i64> {
         let ast = QueryAst {
             semantic_version: CURRENT_SEMANTIC_VERSION,
@@ -742,23 +1489,41 @@ mod tests {
             timezone_offset_secs: 0,
             page_size: 100,
         };
+        let inline = denials
+            .as_ref()
+            .map(|_| PolicyEngine(catalog).query_predicate_rules().unwrap().1);
         let inputs = QueryInputs {
             resolved_predicate_denials: denials,
             ..Default::default()
         };
         let request = compile_with_inputs(&ast, &inputs).unwrap();
         let handle = catalog.lock().unwrap();
-        execute(&handle.conn, &request, |r| r.get::<_, i64>("file_id")).unwrap()
+        let expected = execute(&handle.conn, &request, |r| r.get::<_, i64>("file_id")).unwrap();
+        if let Some(rules) = inline {
+            let sql = compile_with_inputs(
+                &ast,
+                &QueryInputs {
+                    inline_predicate_rules: Some(rules),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                expected,
+                execute(&handle.conn, &sql, |r| r.get::<_, i64>("file_id")).unwrap()
+            );
+        }
+        expected
     }
 
-    fn add_local_copy(catalog: &SqliteCatalog, file_id: i64, rel: &str) -> i64 {
+    fn add_local_copy(catalog: &SqliteCatalog, file_id: i64, rel: &str, content: &[u8]) -> i64 {
         let handle = catalog.lock().unwrap();
         handle
             .conn
             .execute(
                 "INSERT INTO local_copies(file_id,managed_rel_path,blake3_hex,byte_size,state,verified_at_utc)
-                 VALUES(?1,?2,'00',1,'finalized',0)",
-                params![file_id, rel],
+                 VALUES(?1,?2,?3,?4,'finalized',0)",
+                params![file_id, rel,blake3::hash(content).to_hex().as_str(),content.len() as i64],
             )
             .unwrap();
         handle.conn.last_insert_rowid()
@@ -880,7 +1645,7 @@ mod tests {
         let perms = engine.evaluate_file_permissions(FileId(1)).unwrap();
         assert!(perms.protected && !perms.auto_delete_allowed);
 
-        let copy = add_local_copy(&catalog, 1, "downloads/kept.jpg");
+        let copy = add_local_copy(&catalog, 1, "downloads/kept.jpg", b"x");
         std::fs::write(root.path().join("downloads").join("kept.jpg"), b"x").unwrap();
         assert!(matches!(
             engine.delete_local_copy(&root, copy),
@@ -904,7 +1669,20 @@ mod tests {
         let downloads = root.path().join("downloads");
         std::fs::create_dir_all(downloads.join("sub")).unwrap();
         std::fs::write(downloads.join("sub").join("b.jpg"), b"data").unwrap();
-        let copy = add_local_copy(&catalog, 2, "downloads/sub/b.jpg");
+        let copy = add_local_copy(&catalog, 2, "downloads/sub/b.jpg", b"data");
+        for replacement in [b"same".as_slice(), b"longer"] {
+            std::fs::write(downloads.join("sub/b.jpg"), replacement).unwrap();
+            assert!(matches!(
+                engine.delete_local_copy(&root, copy),
+                Err(ContractError::ExternalFileConflict(_))
+            ));
+            assert_eq!(
+                std::fs::read(downloads.join("sub/b.jpg")).unwrap(),
+                replacement
+            );
+            assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 1);
+        }
+        std::fs::write(downloads.join("sub/b.jpg"), b"data").unwrap();
         let before = catalog.current_publication_meta().unwrap().catalog_revision;
         let outcome = engine.delete_local_copy(&root, copy).unwrap();
         assert!(outcome.deleted_file);
@@ -914,7 +1692,7 @@ mod tests {
         assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 0);
 
         // Already-missing files still drop the stale row.
-        let gone = add_local_copy(&catalog, 2, "downloads/missing.jpg");
+        let gone = add_local_copy(&catalog, 2, "downloads/missing.jpg", b"x");
         assert!(!engine.delete_local_copy(&root, gone).unwrap().deleted_file);
 
         std::fs::write(root.path().join("cache").join("c.jpg"), b"c").unwrap();
@@ -925,7 +1703,7 @@ mod tests {
             "downloads/C:/c.jpg",
             "downloads/",
         ] {
-            let copy = add_local_copy(&catalog, 1, rel);
+            let copy = add_local_copy(&catalog, 1, rel, b"x");
             assert!(
                 matches!(
                     engine.delete_local_copy(&root, copy),
@@ -992,13 +1770,13 @@ mod tests {
                 .status
                 .success()
         );
-        let copy = add_local_copy(&catalog, 1, "downloads/redirect/keep");
+        let copy = add_local_copy(&catalog, 1, "downloads/redirect/keep", b"x");
         assert!(matches!(
             engine.delete_local_copy(&root, copy),
             Err(ContractError::UnsafePathRedirection(_))
         ));
         assert_eq!(std::fs::read(external.join("keep")).unwrap(), b"outside");
-        let copy = add_local_copy(&catalog, 1, "downloads/local");
+        let copy = add_local_copy(&catalog, 1, "downloads/local", b"original");
         std::fs::write(downloads.join("local"), b"original").unwrap();
         catalog.lock().unwrap().conn.execute_batch("CREATE TABLE hold_copy(id INTEGER REFERENCES local_copies(local_copy_id) DEFERRABLE INITIALLY DEFERRED);
             INSERT INTO hold_copy SELECT local_copy_id FROM local_copies WHERE managed_rel_path='downloads/local';").unwrap();
@@ -1008,6 +1786,165 @@ mod tests {
         ));
         assert_eq!(std::fs::read(downloads.join("local")).unwrap(), b"original");
         assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 2);
+    }
+
+    #[test]
+    fn recovery_finishes_interrupted_local_deletions_without_touching_replacements() {
+        let (db, dir) = catalog_with_files("pending_unlinks", 4);
+        let root = PrivateRootManager::open(&dir.join("root")).unwrap();
+        for (id, name) in [
+            (1, "gone"),
+            (2, "present"),
+            (3, "changed"),
+            (4, "republished"),
+        ] {
+            let path = format!("downloads/{name}");
+            add_local_copy(&db, id, &path, b"old");
+            std::fs::write(root.path().join(path), b"old").unwrap();
+        }
+        let copies = db.list_local_copies().unwrap();
+        {
+            let mut handle = db.lock().unwrap();
+            let tx = handle
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            record_pending_deletions(&tx, &copies).unwrap();
+            tx.execute("UPDATE pending_local_deletions SET local_copy_id=NULL WHERE managed_rel_path='downloads/present'",[]).unwrap();
+            tx.commit().unwrap();
+        }
+        std::fs::remove_file(root.path().join("downloads/gone")).unwrap();
+        std::fs::write(root.path().join("downloads/changed"), b"new").unwrap();
+        db.lock().unwrap().conn.execute("UPDATE local_copies SET local_copy_id=99 WHERE managed_rel_path='downloads/republished'",[]).unwrap();
+        let before = db.current_publication_meta().unwrap().catalog_revision;
+        drop(db);
+        let db = SqliteCatalog::open(&dir.join("catalog")).unwrap();
+        let recovered = PolicyEngine(&db)
+            .recover_pending_local_deletions(&root)
+            .unwrap();
+        assert_eq!(recovered.deleted_file_ids, [FileId(1), FileId(2)]);
+        assert_eq!(recovered.failed_local_paths, ["downloads/changed"]);
+        assert_eq!(db.list_local_copies().unwrap().len(), 2);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM local_copies WHERE file_id IN (1,2)"
+            ),
+            0
+        );
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM pending_local_deletions"),
+            0
+        );
+        assert!(!root.path().join("downloads/present").exists());
+        assert_eq!(
+            std::fs::read(root.path().join("downloads/changed")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("downloads/republished")).unwrap(),
+            b"old"
+        );
+        assert!(
+            PolicyEngine(&db)
+                .recover_pending_local_deletions(&root)
+                .unwrap()
+                .deleted_file_ids
+                .is_empty()
+        );
+        assert_eq!(
+            db.current_publication_meta().unwrap().catalog_revision,
+            before + 1
+        );
+        drop(root);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prepared_removal_keeps_its_file_identity() {
+        let dir = unique_temp_dir("managed_identity");
+        let root = PrivateRootManager::open(&dir.join("root")).unwrap();
+        let path = root.path().join("downloads/leaf");
+        std::fs::write(&path, b"original").unwrap();
+        let removal = ManagedDownloadRemoval::prepare(
+            &root,
+            "downloads/leaf",
+            8,
+            blake3::hash(b"original").to_hex().as_str(),
+        )
+        .unwrap();
+        let rename = std::fs::rename(&path, path.with_extension("old"));
+        #[cfg(windows)]
+        {
+            assert!(rename.is_err());
+            assert!(removal.remove().unwrap());
+        }
+        #[cfg(unix)]
+        {
+            rename.unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+            assert!(removal.remove().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+            std::fs::rename(root.path(), dir.join("moved")).unwrap();
+            assert!(
+                ManagedDownloadRemoval::prepare(
+                    &root,
+                    "downloads/leaf",
+                    11,
+                    blake3::hash(b"replacement").to_hex().as_str()
+                )
+                .unwrap()
+                .remove()
+                .unwrap()
+            );
+        }
+        drop(root);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_unlink_retains_retryable_copy_and_manifest() {
+        let (catalog, dir) = catalog_with_files("readonly_delete", 2);
+        let engine = PolicyEngine(&catalog);
+        let root = PrivateRootManager::open(&dir.join("root")).unwrap();
+        let path = root.path().join("downloads/readonly");
+        std::fs::write(&path, b"keep").unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        let copy = add_local_copy(&catalog, 1, "downloads/readonly", b"keep");
+        add_local_copy(&catalog, 2, "downloads/other", b"other");
+        let other = root.path().join("downloads/other");
+        std::fs::write(&other, b"other").unwrap();
+        assert!(engine.delete_local_copy(&root, copy).is_err());
+        assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 2);
+        let (manifest, _, _) = catalog
+            .create_selection_manifest("delete_local_copy", &[FileId(1), FileId(2)])
+            .unwrap();
+        let partial = engine
+            .delete_selection_local_copies(&root, manifest)
+            .unwrap();
+        assert_eq!(partial.failed_local_paths, ["downloads/readonly"]);
+        assert_eq!(partial.deleted_file_ids, [FileId(2)]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        assert!(!other.exists());
+        assert_eq!(
+            catalog
+                .list_local_copies()
+                .unwrap()
+                .iter()
+                .map(|c| c.local_copy_id)
+                .collect::<Vec<_>>(),
+            [copy]
+        );
+        std::fs::set_permissions(&path, original).unwrap();
+        engine
+            .delete_selection_local_copies(&root, manifest)
+            .unwrap();
+        assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 0);
     }
 
     #[test]
@@ -1028,7 +1965,7 @@ mod tests {
             engine.purge_file_metadata(FileId(3)),
             Err(ContractError::Unauthorized(_))
         ));
-        add_local_copy(&catalog, 2, "downloads/two.jpg");
+        add_local_copy(&catalog, 2, "downloads/two.jpg", b"x");
         assert!(matches!(
             engine.purge_file_metadata(FileId(2)),
             Err(ContractError::ExternalFileConflict(_))

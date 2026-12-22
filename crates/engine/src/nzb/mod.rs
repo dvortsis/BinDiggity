@@ -7,10 +7,10 @@
 use crate::catalog::SqliteCatalog;
 use crate::jobs::crawl::parse_binary_subject;
 use crate::policies::{persistence, publication_meta};
+use bindiggity_contracts::{ContentType, ContractError, FileId, QueryPublicationMeta};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use schmooze_contracts::{ContentType, ContractError, FileId, QueryPublicationMeta};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -537,11 +537,7 @@ pub fn import_nzb_into_catalog(
         .catalog_revision
         .checked_add(1)
         .ok_or_else(|| persistence("catalog revision overflow"))?;
-    let mut next_file_id: i64 = tx
-        .query_row("SELECT COALESCE(MAX(file_id), 0) + 1 FROM files", [], |r| {
-            r.get(0)
-        })
-        .map_err(persistence)?;
+    let mut next_file_id = crate::catalog::file_id_floor(&tx)?;
     let mut imported_segments = 0;
     let mut skipped_duplicates = 0;
     let mut file_ids = Vec::new();
@@ -552,8 +548,7 @@ pub fn import_nzb_into_catalog(
         }
         let preview = preview_file(file);
         let parsed = parse_binary_subject(&file.subject);
-        let file_id = next_file_id;
-        next_file_id += 1;
+        let file_id = crate::catalog::allocate_file_id(&mut next_file_id)?.get();
         let extension = preview
             .filename
             .as_deref()
@@ -596,6 +591,7 @@ pub fn import_nzb_into_catalog(
         file_ids.push(FileId::new(file_id).ok_or_else(|| persistence("invalid file_id"))?);
     }
     if !file_ids.is_empty() {
+        crate::catalog::preserve_file_id_floor(&tx)?;
         tx.execute(
             "UPDATE catalog_meta SET catalog_revision=?1 WHERE id=1",
             [revision],
@@ -857,6 +853,65 @@ mod tests {
         let dir = unique_temp_dir(label);
         let catalog = SqliteCatalog::open(&dir.join("catalog")).unwrap();
         (catalog, dir)
+    }
+
+    #[test]
+    fn deleted_ids_stay_retired_across_reopen_crawl_and_import() {
+        let (db, dir) = catalog("file_id_floor");
+        let (_, _, epoch) = db
+            .ensure_provider_group_epoch("primary", "news.example", 563, "alt.test")
+            .unwrap();
+        let first = nzb(&[("first.jpg", &[(1, "first@test")])]);
+        assert_eq!(
+            import_nzb_into_catalog(&db, first.as_bytes())
+                .unwrap()
+                .file_ids,
+            [FileId(1)]
+        );
+        // Existing catalogs can predate the persisted allocator.
+        db.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "DELETE FROM settings WHERE key='monotonic_file_id_floor'",
+                [],
+            )
+            .unwrap();
+        crate::policies::PolicyEngine(&db)
+            .purge_file_metadata(FileId(1))
+            .unwrap();
+        drop(db);
+        let db = SqliteCatalog::open(&dir.join("catalog")).unwrap();
+        let post = crate::catalog::CrawlCandidate {
+            message_id: Some("<next@test>".into()),
+            raw_subject: "next.jpg".into(),
+            base_subject: "next.jpg".into(),
+            sender: None,
+            post_date_utc: None,
+            declared_bytes: Some(3),
+            article_number: 1,
+            observed_at_utc: 0,
+            filename: Some("next.jpg".into()),
+            content_type: ContentType::Photos,
+            part_number: 1,
+            total_parts: 1,
+            range_start: 0,
+            range_end: 2,
+        };
+        db.ingest_crawl_batch(epoch, 1, 1, "processed", &[post])
+            .unwrap();
+        assert_eq!(count(&db, "SELECT max(file_id) FROM files"), 2);
+        crate::policies::PolicyEngine(&db)
+            .purge_file_metadata(FileId(2))
+            .unwrap();
+        assert_eq!(
+            import_nzb_into_catalog(&db, first.as_bytes())
+                .unwrap()
+                .file_ids,
+            [FileId(3)]
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -51,21 +51,21 @@ impl WorkerBroker {
     }
 }
 
-impl schmooze_engine::media::ThumbnailDecoder for WorkerBroker {
+impl bindiggity_engine::media::ThumbnailDecoder for WorkerBroker {
     fn decode_thumbnail(
         &self,
         raw_bytes: &[u8],
         edge: u32,
         timeout: Duration,
-    ) -> Result<Vec<u8>, schmooze_contracts::ContractError> {
+    ) -> Result<Vec<u8>, bindiggity_contracts::ContractError> {
         self.thumbnail(raw_bytes, edge, timeout)
             .map_err(|err| match err.kind() {
                 io::ErrorKind::InvalidInput => {
-                    schmooze_contracts::ContractError::InvalidQuery(err.to_string())
+                    bindiggity_contracts::ContractError::InvalidQuery(err.to_string())
                 }
-                _ => {
-                    schmooze_contracts::ContractError::MandatorySandboxUnavailable(err.to_string())
-                }
+                _ => bindiggity_contracts::ContractError::MandatorySandboxUnavailable(
+                    err.to_string(),
+                ),
             })
     }
 }

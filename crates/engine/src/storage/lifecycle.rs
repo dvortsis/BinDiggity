@@ -10,9 +10,9 @@ use super::{PrivateRootManager, persist, random_uuid};
 use crate::catalog::SqliteCatalog;
 use crate::catalog::maintenance::{BookmarkRow, SavedSearchRow, parse_query_ast};
 use crate::jobs::coordinator::{AutomationSwitchRow, KNOWN_SWITCHES, ResourceProfile};
+use bindiggity_contracts::ContractError;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use schmooze_contracts::ContractError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 const BACKUPS_DIR: &str = "backups";
 const TIER_A_FORMAT_VERSION: u32 = 1;
-const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 4;
+const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 9;
 const BACKUP_PAGES_PER_STEP: i32 = 256;
 const MAX_BACKUP_BUSY_RETRIES: u32 = 2_000;
 const MAX_TIER_A_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
@@ -124,7 +124,7 @@ fn regular_file_bytes(path: &Path) -> u64 {
 
 /// `(total_bytes, free_bytes_available_to_caller)` of the volume holding `path`.
 #[cfg(windows)]
-fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
+pub(crate) fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -143,7 +143,7 @@ fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
 // Field widths differ across Unix targets (e.g. `fsblkcnt_t` is 32-bit on macOS), so the
 // widening casts are required on some targets and no-ops on others.
 #[allow(clippy::unnecessary_cast)]
-fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
+pub(crate) fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(persist)?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -339,6 +339,21 @@ fn hash_sync_publish(
 // ---------------------------------------------------------------------------------------------
 
 fn snapshot_into(catalog: &SqliteCatalog, dst_path: &Path) -> Result<(), ContractError> {
+    let mut reader = catalog.open_dedicated_read_connection()?;
+    let snapshot = reader
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(persist)?;
+    snapshot
+        .query_row("SELECT 1 FROM catalog_meta WHERE id=1", [], |_| Ok(()))
+        .map_err(persist)?;
+    copy_pinned_snapshot(&snapshot, dst_path)?;
+    snapshot.commit().map_err(persist)
+}
+
+pub(super) fn copy_pinned_snapshot(
+    snapshot: &Connection,
+    dst_path: &Path,
+) -> Result<(), ContractError> {
     let mut dst = Connection::open_with_flags(
         dst_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -347,8 +362,7 @@ fn snapshot_into(catalog: &SqliteCatalog, dst_path: &Path) -> Result<(), Contrac
     dst.execute_batch("PRAGMA synchronous=FULL;")
         .map_err(persist)?;
     {
-        let handle = catalog.lock()?;
-        let backup = Backup::new(&handle.conn, &mut dst).map_err(persist)?;
+        let backup = Backup::new(snapshot, &mut dst).map_err(persist)?;
         let mut retries = 0u32;
         loop {
             match backup.step(BACKUP_PAGES_PER_STEP).map_err(persist)? {
@@ -567,7 +581,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
         exported_at_utc: unix_now(),
         saved_searches: select_json(
             conn,
-            "SELECT search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc
+            "SELECT search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json
              FROM saved_searches ORDER BY search_id",
             &[],
         )?,
@@ -598,7 +612,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
         settings: select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings ORDER BY key",
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor') ORDER BY key",
             &[],
         )?,
         automation_switches: select_json(
@@ -840,11 +854,11 @@ pub fn restore_tier_a_bundle(
     for s in &bundle.saved_searches {
         result.restored_searches += tx
             .execute(
-                "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc)
-                 VALUES(?1,?2,?3,?4,?5)
+                "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json)
+                 VALUES(?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
-                     presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc",
-                params![s.name, s.query_ast_json, s.presentation, s.created_at_utc, s.updated_at_utc],
+                     presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc,thread_config_json=excluded.thread_config_json",
+                params![s.name, s.query_ast_json, s.presentation, s.created_at_utc, s.updated_at_utc,s.thread_config_json],
             )
             .map_err(persist)?;
     }
@@ -923,6 +937,15 @@ pub fn restore_tier_a_bundle(
         }
     }
     for s in &bundle.settings {
+        if matches!(
+            s.key.as_str(),
+            "monotonic_file_id_floor"
+                | "monotonic_group_id_floor"
+                | "monotonic_epoch_id_floor"
+                | "legacy_file_job_retry_floor"
+        ) {
+            continue;
+        }
         result.restored_settings += tx
             .execute(
                 "INSERT INTO settings(key,user_value_json,profile_name,effective_value_json,updated_at_utc)
@@ -959,7 +982,7 @@ mod tests {
     use super::*;
     use crate::catalog::test_support::{count, seed_epoch, unique_temp_dir};
     use crate::jobs::coordinator::Coordinator;
-    use schmooze_contracts::{
+    use bindiggity_contracts::{
         CURRENT_SEMANTIC_VERSION, ContentType, FileId, Projection, QueryAst, QueryScope,
     };
 
@@ -1060,7 +1083,7 @@ mod tests {
         let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_b");
         assert_eq!(receipt.rel_path, rel_path);
-        assert_eq!(receipt.schema_version, 4);
+        assert_eq!(receipt.schema_version, 9);
         assert!(rel_path.starts_with("catalog-tier-b-") && rel_path.ends_with(".sqlite"));
 
         let backups = root.path().join("backups");
@@ -1096,7 +1119,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, receipt.schema_version);
         let files: i64 = snapshot
             .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
             .unwrap();
@@ -1110,11 +1133,69 @@ mod tests {
     }
 
     #[test]
+    fn tier_b_publishes_consistent_snapshot_while_writer_keeps_committing() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (root, catalog) = open_root("lifecycle_live_backup");
+        let backups = root.path().join("backups");
+        let (ready, started) = mpsc::channel();
+        let ((receipt, leaf), commits) = std::thread::scope(|scope| {
+            let catalog_ref = &catalog;
+            let writer = scope.spawn(move || {
+                let mut handle = catalog_ref.lock().unwrap();
+                let mut commits = 0;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                // Hold the writer mutex until the standalone snapshot is visible.
+                // Recording the receipt can then acquire the writer normally.
+                loop {
+                    commits += 1;
+                    let tx = handle.conn.transaction().unwrap();
+                    for key in ["backup_test_a", "backup_test_b"] {
+                        tx.execute("INSERT OR REPLACE INTO settings(key,effective_value_json,updated_at_utc) VALUES(?,?,0)",
+                            params![key,commits.to_string()]).unwrap();
+                    }
+                    tx.commit().unwrap();
+                    if commits == 1 { ready.send(()).unwrap(); }
+                    if std::fs::read_dir(&backups).unwrap().flatten().any(|e| e.path().extension().is_some_and(|s| s=="sqlite")) {
+                        break;
+                    }
+                    assert!(Instant::now()<deadline,"backup did not publish while the writer held its mutex");
+                    std::thread::yield_now();
+                }
+                commits
+            });
+            started.recv().unwrap();
+            let published = create_tier_b_backup(&root, &catalog).unwrap();
+            (published, writer.join().unwrap())
+        });
+        let path = root.path().join("backups").join(leaf);
+        assert_eq!(file_hash(&path), (receipt.blake3_hex, receipt.byte_size));
+        let snap = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (count,min,max): (i64,i64,i64) = snap.query_row("SELECT count(*),min(CAST(effective_value_json AS INTEGER)),
+            max(CAST(effective_value_json AS INTEGER)) FROM settings WHERE key IN ('backup_test_a','backup_test_b')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(min, max);
+        assert!((1..=commits).contains(&min));
+        assert_eq!(
+            snap.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
     fn tier_a_export_restore_round_trip() {
         let (root, catalog) = open_root("lifecycle_tiera");
         seed_files(&catalog, 3);
         catalog
-            .upsert_saved_search(None, "cats", &ast_json(), "grid")
+            .upsert_saved_search_with_thread_config(
+                None,
+                "cats",
+                &ast_json(),
+                "grid",
+                Some(r#"{"field":"sender"}"#),
+            )
             .unwrap();
         catalog
             .upsert_bookmark("file", 2, "keep", Some("n"))
@@ -1161,7 +1242,7 @@ mod tests {
 
         let value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
         assert_eq!(value["format_version"], 1);
-        assert_eq!(value["schema_version"], 4);
+        assert_eq!(value["schema_version"], 9);
         let endpoint = &value["provider_endpoints"][0];
         assert_eq!(endpoint["host"], "127.0.0.1");
         let mut keys: Vec<_> = endpoint.as_object().unwrap().keys().cloned().collect();
@@ -1210,6 +1291,12 @@ mod tests {
             before + 1
         );
         assert_eq!(other.list_saved_searches().unwrap()[0].name, "cats");
+        assert_eq!(
+            other.list_saved_searches().unwrap()[0]
+                .thread_config_json
+                .as_deref(),
+            Some(r#"{"field":"sender"}"#)
+        );
         assert_eq!(other.list_bookmarks().unwrap()[0].target_id, 2);
         assert_eq!(other.list_virtual_scopes().unwrap()[0].name, "inbox");
         assert_eq!(
@@ -1314,7 +1401,7 @@ mod tests {
             "not json".to_owned(),
             "{}".to_owned(),
             mutate(&|v| v["format_version"] = 2.into()),
-            mutate(&|v| v["schema_version"] = 5.into()),
+            mutate(&|v| v["schema_version"] = (MAX_RESTORABLE_SCHEMA_VERSION + 1).into()),
             mutate(&|v| v["saved_searches"][0]["query_ast_json"] = "{\"x\":1}".into()),
             mutate(&|v| {
                 v["automation_switches"].as_array_mut().unwrap().push(

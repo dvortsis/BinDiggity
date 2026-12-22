@@ -1,0 +1,250 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ApiClient } from "../api";
+import type { DirectoryGroupEntryDto, NewsgroupDto, ProviderDto } from "../contracts";
+import { NewsgroupsView } from "./NewsgroupsView";
+
+const group: NewsgroupDto = { group_id: "7", group_name: "alt.photos", followed: true };
+const provider: ProviderDto = { endpoint_id: "3", name: "Primary", role: "primary", host: "news.test",
+  port: 563, tls_mode: "implicit_tls", max_connections: 2 };
+const entry: DirectoryGroupEntryDto = { ...group, followed: false, endpoint_ids: ["3"], estimated_articles: 120,
+  catalog_stats: null, description: null, posting_status: "y", synced_at_utc: 1, low_water: 1, high_water: 120 };
+let host: HTMLDivElement;
+let root: Root;
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+function mount(client: ApiClient, catalogGroup = group) {
+  const callbacks = { refresh: vi.fn(), onJobChanged: vi.fn(), onGroupRemoved: vi.fn(), onStatus: vi.fn(),
+    onBrowse: vi.fn(), onProviders: vi.fn(), onTransfers: vi.fn() };
+  act(() => root.render(<NewsgroupsView {...callbacks} client={client} groups={[catalogGroup]} providers={[provider]} error="" />));
+  return callbacks;
+}
+function button(name: string) {
+  const element = Array.from(host.querySelectorAll("button")).find(b => b.textContent === name);
+  if (!element) throw new Error("Missing button " + name);
+  return element;
+}
+async function click(name: string) { await act(async () => button(name).click()); }
+function checkbox(name: string) {
+  const label = Array.from(host.querySelectorAll("label")).find(l => l.textContent?.trim() === name);
+  if (!(label?.control instanceof HTMLInputElement)) throw new Error("Missing checkbox " + name);
+  return label.control;
+}
+
+function changeCrawlOption(labelText: string, value: string) {
+  const label = Array.from(host.querySelectorAll("label")).find(l => l.firstChild?.textContent?.trim() === labelText);
+  const control = label?.control;
+  if (!(control instanceof HTMLSelectElement || control instanceof HTMLInputElement)) throw new Error("Missing field " + labelText);
+  act(() => {
+    if (control instanceof HTMLSelectElement) {
+      control.value = value;
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(control, value);
+      control.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+}
+
+const crawlIds = { group_name: group.group_name, group_id: "7", epoch_id: "18" };
+
+async function openCrawlOptions(followed = true) {
+  const client = new ApiClient();
+  const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: crawlIds.epoch_id });
+  const enqueue = vi.spyOn(client, "enqueueJob").mockResolvedValue({ job_id: "19", kind: "header_crawl",
+    state: "queued", payload_json: "{}", dedupe_key: null, attempts: 0, max_attempts: 3,
+    failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
+  const callbacks = mount(client, { ...group, followed });
+  await click("Crawl options");
+  return { create, enqueue, callbacks };
+}
+
+it("queues the selected recent window and full group on the confirmed epoch", async () => {
+  const { create, enqueue } = await openCrawlOptions();
+  changeCrawlOption("Window preset", "250000");
+  await click("Crawl Now");
+  expect(button("Crawl Now").disabled).toBe(true);
+  changeCrawlOption("Window preset", "full");
+  expect(host.textContent).not.toContain("View job 19 in Queue");
+  await click("Crawl Now");
+  expect(enqueue.mock.calls).toEqual([
+    [{ kind: "header_crawl", payload: { ...crawlIds, initial_window: 250000 } }],
+    [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0 } }],
+  ]);
+  expect(create).toHaveBeenCalledOnce();
+});
+
+it("blocks invalid custom ranges before following and queues inclusive bounds", async () => {
+  const { create, enqueue } = await openCrawlOptions(false);
+  changeCrawlOption("Window preset", "custom");
+  changeCrawlOption("Range start", "0");
+  changeCrawlOption("Range end", "8");
+  expect(button("Follow and Crawl").disabled).toBe(true);
+  changeCrawlOption("Range start", "9");
+  expect(button("Follow and Crawl").disabled).toBe(true);
+  expect(host.textContent).toContain("Range end must be at least range start");
+  await click("Follow and Crawl");
+  expect(create).not.toHaveBeenCalled();
+  expect(enqueue).not.toHaveBeenCalled();
+  changeCrawlOption("Range end", "9");
+  await click("Follow and Crawl");
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, range_start: 9, range_end: 9 } }]]);
+});
+
+it("queues older headers directly for a followed group with the selected count", async () => {
+  const { create, enqueue } = await openCrawlOptions();
+  changeCrawlOption("Older header count", "1000000");
+  await click("Crawl older headers");
+  expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: group.group_name, followed: true });
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, direction: "backward", backfill_count: 1000000 } }]]);
+});
+
+it("allows a default backfill immediately after following and queuing a forward crawl", async () => {
+  const { create, enqueue, callbacks } = await openCrawlOptions(false);
+  expect(host.textContent).not.toContain("Crawl older headers");
+  await click("Follow and Crawl");
+  await click("Crawl older headers");
+  expect(enqueue.mock.calls).toEqual([
+    [{ kind: "header_crawl", payload: { ...crawlIds, initial_window: 50000 } }],
+    [{ kind: "header_crawl", payload: { ...crawlIds, direction: "backward", backfill_count: 50000 } }],
+  ]);
+  expect(create).toHaveBeenCalledOnce();
+  expect(callbacks.onJobChanged).toHaveBeenCalledTimes(2);
+  await click("View job 19 in Queue");
+  expect(callbacks.onTransfers).toHaveBeenCalledWith("19");
+});
+
+it("syncs descriptions only after the user opts in", async () => {
+  const client = new ApiClient();
+  vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [], total: 0, last_synced_utc: 1 });
+  const sync = vi.spyOn(client, "syncGroupDirectory").mockResolvedValue({ endpoints: [] });
+  mount(client);
+  await click("Group Directory");
+  const descriptions = checkbox("Fetch group descriptions (slower)");
+  expect(descriptions.checked).toBe(false);
+  await click("Sync Directory");
+  expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ include_descriptions: false }));
+  act(() => descriptions.click());
+  await click("Sync Directory");
+  expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ include_descriptions: true }));
+  expect(host.textContent).toContain("Last synced");
+});
+
+it("debounces directory searches and shows only available metadata for each group", async () => {
+  vi.useFakeTimers();
+  const client = new ApiClient();
+  const search = vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [entry, { ...entry,
+    group_name: "alt.indexed", description: "Indexed photos", catalog_stats: {
+      photos: 4, videos: 0, archives: 1, unidentified: 0, total_files: 5, observed_articles: 6 } }],
+    total: 2, last_synced_utc: null });
+  mount(client);
+  await click("Group Directory");
+  const panel = host.querySelector('[role="tabpanel"]:not([hidden])')!;
+  const input = panel.querySelector<HTMLInputElement>('input[type="search"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "photos");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(search).toHaveBeenCalledTimes(1);
+  await act(async () => { vi.advanceTimersByTime(250); });
+  expect(search).toHaveBeenLastCalledWith(expect.objectContaining({ q: "photos", offset: 0 }));
+  const [unknown, indexed] = panel.querySelectorAll("li");
+  expect(unknown.textContent).toContain("120 headers");
+  expect(unknown.textContent).not.toMatch(/Photos|Videos|Archives|Unidentified/);
+  expect(indexed.textContent).toContain("Indexed photos");
+  expect(indexed.textContent).toContain("Photos 4");
+  expect(indexed.textContent).toContain("Archives 1");
+});
+
+it("pages directory results and returns to the first page when filtering", async () => {
+  const client = new ApiClient();
+  const search = vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [entry], total: 26, last_synced_utc: null });
+  mount(client);
+  await click("Group Directory");
+  await click("Next");
+  expect(search).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 25, limit: 25 }));
+  expect(button("Next").disabled).toBe(true);
+  await act(async () => checkbox("Indexed only").click());
+  expect(search).toHaveBeenLastCalledWith(expect.objectContaining({ crawled_only: true, offset: 0 }));
+  expect(button("Prev").disabled).toBe(true);
+});
+
+it("follows and crawls using the epoch returned for the group's available provider", async () => {
+  const client = new ApiClient();
+  vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [{ ...entry, group_id: null, endpoint_ids: ["4", "3"] }],
+    total: 1, last_synced_utc: null });
+  const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: "18" });
+  const enqueue = vi.spyOn(client, "enqueueJob").mockResolvedValue({ job_id: "19", kind: "header_crawl",
+    state: "queued", payload_json: "{}", dedupe_key: null, attempts: 0, max_attempts: 3,
+    failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
+  const callbacks = mount(client);
+  await click("Group Directory");
+  await click("Follow & Crawl");
+  expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: group.group_name, followed: true });
+  expect(enqueue).toHaveBeenCalledWith({ kind: "header_crawl", payload: { group_name: group.group_name, group_id: "7", epoch_id: "18" } });
+  expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
+  await click("View job 19 in Queue");
+  expect(callbacks.onTransfers).toHaveBeenCalledWith("19");
+});
+
+it("unfollows a group and offers a working standalone Undo", async () => {
+  const client = new ApiClient();
+  const follow = vi.spyOn(client, "setGroupFollowed").mockResolvedValue(group);
+  const { refresh } = mount(client);
+  await click("Unfollow");
+  expect(follow).toHaveBeenLastCalledWith("7", false);
+  expect(host.textContent).toContain("Unfollowed alt.photos");
+  await click("Undo");
+  expect(follow).toHaveBeenLastCalledWith("7", true);
+  expect(refresh).toHaveBeenCalledTimes(2);
+});
+
+it("reviews exact removal metrics and confirms with both deletion options off by default", async () => {
+  const proto = HTMLDialogElement.prototype;
+  const shim = !proto.showModal;
+  if (shim) {
+    proto.showModal = function () { this.open = true; };
+    proto.close = function () { this.open = false; };
+  }
+  try {
+    const client = new ApiClient();
+    const plan = vi.spyOn(client, "planGroupRemoval").mockResolvedValue({ ...group, exclusive_files: 11,
+      exclusive_articles: 22, emptied_sets: 3, shared_files_preserved: 4, active_jobs: 5,
+      protected_files: 6, bookmarked_files: 7, local_copies_count: 8, local_copies_bytes: 9000 });
+    const remove = vi.spyOn(client, "removeGroup").mockResolvedValue({ ...group, deleted_files: 11, deleted_articles: 22,
+      deleted_sets: 3, shared_files_preserved: 4, deleted_file_ids: [], deleted_local_paths: [],
+      meta: { semantic_version: 1, catalog_revision: 2, policy_generation: 1 } });
+    const callbacks = mount(client);
+    await click("Remove & Delete…");
+    expect(plan).toHaveBeenCalledWith("7");
+    expect(remove).not.toHaveBeenCalled();
+    expect(Array.from(host.querySelectorAll("dialog dd"), dd => dd.textContent)).toEqual(["11","22","3","4","5","6","7","8 (9 KB)"]);
+    expect(checkbox("Also delete downloaded files on disk").checked).toBe(false);
+    expect(checkbox("Include protected & bookmarked files in group deletion").checked).toBe(false);
+    await click("Cancel");
+    expect(document.activeElement).toBe(button("Remove & Delete…"));
+    await click("Remove & Delete…");
+    await click("Confirm removal");
+    expect(remove).toHaveBeenCalledWith("7", { confirmed: true, delete_local_copies: false, override_protections: false });
+    expect(callbacks.refresh).toHaveBeenCalledOnce();
+    expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
+    expect(callbacks.onGroupRemoved).toHaveBeenCalledOnce();
+    expect(callbacks.onStatus).toHaveBeenCalledWith("Removed alt.photos.");
+  } finally {
+    if (shim) {
+      Reflect.deleteProperty(proto, "showModal");
+      Reflect.deleteProperty(proto, "close");
+    }
+  }
+});

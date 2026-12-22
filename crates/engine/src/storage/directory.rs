@@ -1,5 +1,5 @@
 use super::{persist, validate_leaf};
-use schmooze_contracts::ContractError;
+use bindiggity_contracts::ContractError;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -19,6 +19,7 @@ pub(crate) struct Directory {
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
     Read,
+    Remove,
     New,
     Lock,
 }
@@ -108,6 +109,14 @@ impl Directory {
                 .custom_flags(0x00200000 | 0x02000000);
             match mode {
                 OpenMode::Read => {}
+                OpenMode::Remove => {
+                    // Hold the name against replacement until disposition on this handle.
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        DELETE, FILE_GENERIC_READ, FILE_SHARE_READ,
+                    };
+                    opts.access_mode(DELETE | FILE_GENERIC_READ)
+                        .share_mode(FILE_SHARE_READ);
+                }
                 OpenMode::New => {
                     opts.write(true).create_new(true);
                 }
@@ -122,7 +131,7 @@ impl Directory {
             use std::os::fd::{AsRawFd, FromRawFd};
             let name = std::ffi::CString::new(name).map_err(unsafe_path)?;
             let flags = match mode {
-                OpenMode::Read => libc::O_RDONLY,
+                OpenMode::Read | OpenMode::Remove => libc::O_RDONLY,
                 OpenMode::New => libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
                 OpenMode::Lock => libc::O_RDWR | libc::O_CREAT,
             };
@@ -145,12 +154,71 @@ impl Directory {
                 check_type(&file, false)?;
                 Ok(Some(file))
             }
-            Err(err) if matches!(mode, OpenMode::Read) && err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(mode, OpenMode::Read | OpenMode::Remove)
+                    && err.kind() == io::ErrorKind::NotFound =>
+            {
                 Ok(None)
             }
             #[cfg(unix)]
             Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(unsafe_path(err)),
             Err(err) => Err(persist(err)),
+        }
+    }
+
+    pub fn remove_opened(&self, name: &str, file: File) -> Result<(), ContractError> {
+        validate_leaf(name)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            };
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                    std::mem::size_of_val(&disposition) as u32,
+                )
+            } == 0
+            {
+                return Err(persist(io::Error::last_os_error()));
+            }
+            drop(file);
+            self.sync()
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata().map_err(persist)?;
+            use std::os::fd::AsRawFd;
+            let dirfd = self.file.as_raw_fd();
+            let name = std::ffi::CString::new(name).map_err(unsafe_path)?;
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // POSIX has no funlink(fd). Inside our private 0700 root, openat(O_NOFOLLOW),
+            // size/BLAKE3 verification and this no-follow (dev, ino) check immediately
+            // before unlinkat provide the strongest portable identity check.
+            if unsafe {
+                libc::fstatat(
+                    dirfd,
+                    name.as_ptr(),
+                    stat.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(unsafe_path(io::Error::last_os_error()));
+            }
+            let stat = unsafe { stat.assume_init() };
+            if stat.st_dev as u64 != opened.dev() || stat.st_ino as u64 != opened.ino() {
+                return Err(unsafe_path("download replaced before removal"));
+            }
+            if unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) } != 0 {
+                return Err(persist(io::Error::last_os_error()));
+            }
+            self.sync()
         }
     }
 

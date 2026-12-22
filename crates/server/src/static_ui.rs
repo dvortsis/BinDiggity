@@ -98,6 +98,8 @@ fn read_asset(root: &Path, path: &str) -> Option<(&'static str, Vec<u8>)> {
         Some("css") => "text/css; charset=utf-8",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("jpg" | "jpeg") => "image/jpeg",
         Some("json") => "application/json",
         Some("ico") => "image/x-icon",
         Some("txt") => "text/plain; charset=utf-8",

@@ -2,15 +2,15 @@
 
 use argon2::{Algorithm, Argon2, PasswordHash, PasswordVerifier};
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use schmooze_contracts::FileId;
+use bindiggity_contracts::FileId;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
-pub const LOOPBACK_COOKIE_NAME: &str = "schmoozenet_session";
-pub const DOCKER_COOKIE_NAME: &str = "__Host-schmoozenet_session";
+pub const LOOPBACK_COOKIE_NAME: &str = "bindiggity_session";
+pub const DOCKER_COOKIE_NAME: &str = "__Host-bindiggity_session";
 const MAX_CONCURRENT_LOGINS: usize = 4;
 
 #[derive(Clone, Debug)]
@@ -46,6 +46,7 @@ struct AuthInner {
     bootstrap_nonce_consumed: bool,
     sessions: HashMap<String, SessionInfo>,
     blocked_files: HashSet<FileId>,
+    policy_sync_failed: bool,
 }
 
 pub struct AuthManager {
@@ -140,12 +141,36 @@ impl AuthManager {
         }
     }
 
+    pub fn mark_policy_sync_failed(&self) {
+        let mut inner = self.inner.write().unwrap_or_else(|err| err.into_inner());
+        if !inner.policy_sync_failed {
+            inner.policy_sync_failed = true;
+            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    pub fn apply_blocked_file_delta(&self, added: &[FileId], removed: &[FileId]) {
+        if let Ok(mut inner) = self.inner.write() {
+            let mut changed = false;
+            for id in added {
+                changed |= inner.blocked_files.insert(*id);
+            }
+            for id in removed {
+                changed |= inner.blocked_files.remove(id);
+            }
+            if changed {
+                self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
+        }
+    }
+
     pub fn replace_blocked_files(&self, blocked: impl IntoIterator<Item = FileId>) {
         let blocked = blocked.into_iter().collect();
         if let Ok(mut inner) = self.inner.write()
-            && inner.blocked_files != blocked
+            && (inner.policy_sync_failed || inner.blocked_files != blocked)
         {
             inner.blocked_files = blocked;
+            inner.policy_sync_failed = false;
             self.revocation_tx
                 .send_modify(|seq| *seq = seq.wrapping_add(1));
         }
@@ -455,7 +480,7 @@ impl AuthManager {
     pub fn is_file_blocked(&self, file_id: FileId) -> bool {
         self.inner
             .read()
-            .map(|inner| inner.blocked_files.contains(&file_id))
+            .map(|inner| inner.policy_sync_failed || inner.blocked_files.contains(&file_id))
             .unwrap_or(true)
     }
 
@@ -473,10 +498,10 @@ impl AuthManager {
     pub fn clear_cookie_header(&self) -> &'static str {
         match self.mode {
             DeploymentMode::WindowsLoopback { .. } => {
-                "schmoozenet_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"
+                "bindiggity_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"
             }
             DeploymentMode::DockerRemote { .. } => {
-                "__Host-schmoozenet_session=; Max-Age=0; Secure; HttpOnly; SameSite=Strict; Path=/"
+                "__Host-bindiggity_session=; Max-Age=0; Secure; HttpOnly; SameSite=Strict; Path=/"
             }
         }
     }
@@ -503,4 +528,31 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         }
     }
     matched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_sync_failure_blocks_every_file_until_full_rebuild() {
+        let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+            expected_host: "localhost".into(),
+            expected_origin: "http://localhost".into(),
+            bootstrap_nonce: "test".into(),
+        });
+        auth.replace_blocked_files([FileId(1)]);
+        let revocation = auth.subscribe_revocation();
+        auth.mark_policy_sync_failed();
+        assert!(revocation.has_changed().unwrap());
+        assert!(auth.is_file_blocked(FileId(1)));
+        assert!(auth.is_file_blocked(FileId(2)));
+        auth.apply_blocked_file_delta(&[FileId(2)], &[FileId(1)]);
+        assert!(auth.is_file_blocked(FileId(1)));
+        assert!(auth.is_file_blocked(FileId(3)));
+        auth.replace_blocked_files([FileId(2)]);
+        assert!(!auth.is_file_blocked(FileId(1)));
+        assert!(auth.is_file_blocked(FileId(2)));
+        assert!(!auth.is_file_blocked(FileId(3)));
+    }
 }

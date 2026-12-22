@@ -9,20 +9,37 @@ pub mod worker;
 
 pub use api::{AppState, build_router};
 pub use auth::{AuthError, AuthManager, DeploymentMode, SessionInfo, random_256bit_hex};
+pub use bindiggity_engine::media::{MediaCoordinator, ThumbnailDecoder};
 pub use range::MediaRegistry;
-pub use schmooze_engine::media::{MediaCoordinator, ThumbnailDecoder};
 pub use sse::EventBus;
 pub use static_ui::build_router_with_static_ui;
 pub use worker::JobRunner;
 
-pub fn health_status() -> schmooze_contracts::HealthResponse {
-    schmooze_contracts::HealthResponse {
+pub fn health_status() -> bindiggity_contracts::HealthResponse {
+    bindiggity_contracts::HealthResponse {
         status: "ok".to_string(),
-        sqlite_version_number: schmooze_engine::catalog::containment::MIN_SQLITE_VERSION_NUMBER,
+        sqlite_version_number: bindiggity_engine::catalog::containment::MIN_SQLITE_VERSION_NUMBER,
         sqlite_version_string: "phase1-server".to_string(),
         catalog_revision: 0,
     }
 }
+pub use bindiggity_engine::storage::DualRootConfig;
+
+/// Resolve the cold root from the `BINDIGGITY_COLD_ROOT` value. Unset or empty (as Unraid passes
+/// an unfilled variable) selects `<hot_root>/cold` without touching the filesystem.
+pub fn resolve_dual_roots(
+    hot_root: &std::path::Path,
+    cold_root: Option<std::ffi::OsString>,
+) -> Result<DualRootConfig, bindiggity_contracts::ContractError> {
+    match cold_root.filter(|value| !value.is_empty()) {
+        Some(cold) => bindiggity_engine::storage::validate_cold_root(
+            hot_root,
+            Some(std::path::Path::new(&cold)),
+        ),
+        None => Ok(DualRootConfig::default_for(hot_root)),
+    }
+}
+
 /// Hash a configured Docker password with a fresh salt and the login verifier's algorithm.
 pub fn hash_admin_password(password: &str) -> Result<String, &'static str> {
     use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
@@ -97,4 +114,19 @@ pub async fn serve_application(
     state.jobs_runner.notify();
     runner.await?;
     Ok(result?)
+}
+
+#[cfg(test)]
+mod dual_root_tests {
+    use super::*;
+
+    #[test]
+    fn unset_or_empty_cold_root_selects_the_default() {
+        let hot = std::env::temp_dir().join(format!("bindiggity_hot_{}", uuid::Uuid::new_v4()));
+        let default = DualRootConfig::default_for(&hot);
+        assert_eq!(resolve_dual_roots(&hot, None).unwrap(), default);
+        assert_eq!(resolve_dual_roots(&hot, Some("".into())).unwrap(), default);
+        assert!(default.cold_is_default && default.cold_root == hot.join("cold"));
+        assert!(resolve_dual_roots(&hot, Some(hot.clone().into_os_string())).is_err());
+    }
 }

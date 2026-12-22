@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn scalar(field: AttributeKey) -> String {
+pub(crate) fn scalar(field: AttributeKey) -> String {
     use AttributeKey::*;
     let raw = match field {
         Sender => "f.normalized_sender",
