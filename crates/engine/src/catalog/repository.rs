@@ -609,8 +609,8 @@ impl SqliteCatalog {
             ),
             (
                 12,
-                "0012_download_partials",
-                include_str!("../../../../migrations/0012_download_partials.sql"),
+                "0012_downloads",
+                include_str!("../../../../migrations/0012_downloads.sql"),
             ),
         ];
         const MAX_SCHEMA_VERSION: i64 = 12;

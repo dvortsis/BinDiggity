@@ -22,3 +22,11 @@ CREATE TABLE download_partial_extents (
 
 -- Opening a file looks up its local copies, which had no index by file.
 CREATE INDEX IF NOT EXISTS idx_local_copies_file ON local_copies(file_id);
+
+-- Newsgroups named by an imported NZB. Crawled files get theirs from article_locations;
+-- a file known only from an NZB has no locations, so its groups are kept here.
+CREATE TABLE nzb_file_groups (
+    file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    group_name TEXT NOT NULL,
+    PRIMARY KEY (file_id, group_name)
+) STRICT, WITHOUT ROWID;

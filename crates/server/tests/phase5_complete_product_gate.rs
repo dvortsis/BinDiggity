@@ -1281,6 +1281,16 @@ async fn nzb_reconciliation_and_archive_headers() {
     let exported = c
         .api("POST", "nzb/export", Some(json!({"file_ids":[id]})), 200)
         .await;
+    assert!(exported["xml"].is_null());
+    assert_eq!(exported["report"]["missing_parts"], 1);
+    let exported = c
+        .api(
+            "POST",
+            "nzb/export",
+            Some(json!({"file_ids":[id],"allow_incomplete":true})),
+            200,
+        )
+        .await;
     assert!(exported["xml"].as_str().unwrap().contains("archive@test"));
     set_switch(c, "pause_all", true).await;
     let job = c
@@ -1292,6 +1302,16 @@ async fn nzb_reconciliation_and_archive_headers() {
         )
         .await["job_id"]
         .clone();
+    let proposal = c
+        .api(
+            "POST",
+            &format!("jobs/{}/supplemental-nzb/preview", job.as_str().unwrap()),
+            Some(json!({"xml":xml(true)})),
+            200,
+        )
+        .await;
+    assert_eq!(proposal["matches"][0]["new_parts"], json!([2]));
+    assert_eq!(proposal["missing_parts_after"], 0);
     let added = c
         .api(
             "POST",
