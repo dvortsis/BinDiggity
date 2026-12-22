@@ -73,6 +73,8 @@ import type {
   ThroughputTestPayload,
   WatchDto,
   WatchPayload,
+  CrawlEstimateDto,
+  HeaderCrawlPayload,
 } from "./contracts";
 
 export interface ApiClientConfig {
@@ -413,6 +415,10 @@ export class ApiClient {
 
   listHiddenFiles(): Promise<{ files: FileRowDto[] }> {
     return this.request("GET", "/api/v1/files/hidden");
+  }
+
+  estimateCrawl(payload: HeaderCrawlPayload): Promise<CrawlEstimateDto> {
+    return this.request("POST", "/api/v1/crawls/estimate", payload);
   }
 
   enqueueJob(req: {

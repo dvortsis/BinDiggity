@@ -438,13 +438,23 @@ async fn crawl_sim(
     invalid_ids: &[u64],
     fault: Option<bindiggity_nntp_sim::SimFault>,
 ) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
+    crawl_sim_of(1..=last, connections, invalid_ids, fault).await
+}
+
+async fn crawl_sim_of(
+    numbers: impl IntoIterator<Item = u64>,
+    connections: usize,
+    invalid_ids: &[u64],
+    fault: Option<bindiggity_nntp_sim::SimFault>,
+) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
     use crate::nntp::{Endpoint, Pool};
     use bindiggity_contracts::ProviderEndpointId;
     use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
     let name = "alt.binaries.test";
     let group = SimGroup {
         name: name.into(),
-        articles: (1..=last)
+        articles: numbers
+            .into_iter()
             .map(|n| {
                 let article = SimArticle {
                     article_number: n,
@@ -957,6 +967,129 @@ async fn crawl_does_not_succeed_while_part_of_its_range_is_leased_elsewhere() {
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[tokio::test]
+async fn catching_up_continues_from_the_newest_article_and_leaves_older_gaps_to_backfill() {
+    use super::crawl::{CrawlDirection, CrawlOptions};
+    let (_sim, pool) = crawl_sim(120, 4, &[], None).await;
+    let dir = unique_temp_dir("catch_up");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let catch_up = CrawlOptions {
+        initial_window: Some(8),
+        catch_up: true,
+        ..Default::default()
+    };
+    let scan = CrawlOptions {
+        max_articles: Some(10),
+        ..catch_up
+    };
+    let backward = CrawlOptions {
+        direction: CrawlDirection::Backward,
+        backfill_count: Some(50),
+        ..Default::default()
+    };
+    let covered = |ranges: &[(u64, u64)]| {
+        assert_eq!(db.covered_ranges(epoch, 1, 120).unwrap(), ranges);
+    };
+    // Old articles, then some newer ones: catching up must not fill between them.
+    for (lo, hi) in [(1, 4), (61, 64)] {
+        let range = CrawlOptions {
+            range_start: Some(lo),
+            range_end: Some(hi),
+            ..Default::default()
+        };
+        crawl_options(&db, &pool, range).await.unwrap();
+    }
+    // A capped scan reads the oldest new articles, and the next one carries on.
+    crawl_options(&db, &pool, scan).await.unwrap();
+    covered(&[(1, 4), (61, 74)]);
+    crawl_options(&db, &pool, scan).await.unwrap();
+    covered(&[(1, 4), (61, 84)]);
+    // An explicit window means the newest articles and nothing else.
+    let newest = CrawlOptions {
+        catch_up: false,
+        ..catch_up
+    };
+    crawl_options(&db, &pool, newest).await.unwrap();
+    covered(&[(1, 4), (61, 84), (113, 120)]);
+    let idle = crawl_options(&db, &pool, catch_up).await.unwrap();
+    assert_eq!(idle.scanned_articles, 0);
+    // Older headers fill the gaps, newest first.
+    crawl_options(&db, &pool, backward).await.unwrap();
+    covered(&[(1, 4), (39, 120)]);
+    crawl_options(&db, &pool, backward).await.unwrap();
+    covered(&[(1, 120)]);
+    drop(db);
+
+    // With nothing on record, only the newest articles are read.
+    for options in [catch_up, scan] {
+        let dir = dir.join(if options == scan { "scan" } else { "manual" });
+        let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+        crate::catalog::test_support::seed_epoch(&db);
+        crawl_options(&db, &pool, options).await.unwrap();
+        assert_eq!(db.covered_ranges(epoch, 1, 120).unwrap(), [(113, 120)]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn oversized_crawls_are_refused_before_reading_and_scans_skip_a_huge_backlog() {
+    use super::crawl::{CrawlOptions, UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl};
+    use bindiggity_contracts::{EpochId, GroupId};
+    // Few articles, but numbered like a group far over the limit.
+    let last = UNCONFIRMED_CRAWL_LIMIT * 2;
+    let (_sim, pool) = crawl_sim_of((1..=4).chain(last - 19..=last), 2, &[], None).await;
+    let dir = unique_temp_dir("oversized");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = EpochId(1);
+    let guarded = CrawlOptions {
+        refuse_above: Some(UNCONFIRMED_CRAWL_LIMIT),
+        ..Default::default()
+    };
+    let estimate = |options| {
+        let (db, pool) = (&db, &pool);
+        async move {
+            estimate_header_crawl(db, pool, "alt.binaries.test", GroupId(1), epoch, options)
+                .await
+                .unwrap()
+        }
+    };
+    let full = estimate(guarded).await;
+    assert_eq!((full.headers, full.confirmation_required), (last, true));
+    let refused = crawl_options(&db, &pool, guarded).await.unwrap_err();
+    assert!(matches!(&refused, ContractError::InvalidQuery(m) if m.contains("20000000 headers")));
+    assert_eq!(db.covered_ranges(epoch, 1, last).unwrap(), []);
+
+    // A custom range of very old articles leaves a backlog over the limit.
+    let old = CrawlOptions {
+        range_start: Some(1),
+        range_end: Some(4),
+        ..guarded
+    };
+    assert!(!estimate(old).await.confirmation_required);
+    crawl_options(&db, &pool, old).await.unwrap();
+    let catch_up = CrawlOptions {
+        initial_window: Some(8),
+        catch_up: true,
+        ..guarded
+    };
+    assert_eq!(estimate(catch_up).await.headers, last - 4);
+    assert!(crawl_options(&db, &pool, catch_up).await.is_err());
+    let scan = CrawlOptions {
+        max_articles: Some(10),
+        ..catch_up
+    };
+    crawl_options(&db, &pool, scan).await.unwrap();
+    assert_eq!(
+        db.covered_ranges(epoch, 1, last).unwrap(),
+        [(1, 4), (last - 7, last)]
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
