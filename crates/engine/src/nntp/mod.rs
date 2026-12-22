@@ -5,6 +5,7 @@ mod governor;
 #[cfg(test)]
 mod tests;
 mod wire;
+use crate::jobs::date_search::DateSearch;
 use bindiggity_contracts::{
     EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
 };
@@ -129,6 +130,10 @@ struct PoolInner {
     tap: Mutex<Tap>,
     idle: Mutex<Vec<(Instant, Session)>>,
     counters: Counters,
+    /// How often long-running work went on without a connection it could have used.
+    shortages: AtomicU64,
+    /// The last search for a date window in each group, to continue or reuse.
+    date_searches: Mutex<BTreeMap<String, (Instant, DateSearch)>>,
 }
 
 #[derive(Default)]
@@ -152,6 +157,9 @@ pub struct PoolLoad {
     /// Bytes this provider account transferred while the application has been running.
     pub bytes_received: u64,
 }
+
+/// Long enough to size a crawl and then start it, short enough to notice renumbering.
+const DATE_SEARCH_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The right to hold one connection of a pool.
 pub(crate) struct ReservedSlot(Slot);
@@ -204,7 +212,9 @@ impl Pool {
             connection_cap: max_connections.get(),
             tap: Mutex::new(tap),
             counters: Counters::default(),
+            shortages: AtomicU64::new(0),
             idle: Mutex::default(),
+            date_searches: Mutex::default(),
         })))
     }
 
@@ -276,6 +286,17 @@ impl Pool {
         self.0.slots.set_hard(limit);
     }
 
+    pub(crate) fn take_date_search(&self, group: &str) -> Option<(Instant, DateSearch)> {
+        let mut searches = self.0.date_searches.lock().expect("date searches lock");
+        searches.retain(|_, (started, _)| started.elapsed() < DATE_SEARCH_TTL);
+        searches.remove(group)
+    }
+
+    pub(crate) fn keep_date_search(&self, group: &str, started: Instant, search: DateSearch) {
+        let mut searches = self.0.date_searches.lock().expect("date searches lock");
+        searches.insert(group.to_owned(), (started, search));
+    }
+
     /// Connections nobody has leased right now.
     pub fn spare(&self) -> usize {
         self.0.slots.spare()
@@ -285,6 +306,17 @@ impl Pool {
     /// crawls check this between requests and hand theirs over.
     pub fn contended(&self) -> bool {
         self.0.slots.load().1 > 0
+    }
+
+    /// Running count of the times a crawl had a request ready and no connection to
+    /// send it on. Crawls do not wait for connections, so `contended` stays false;
+    /// whoever tunes the connection limit has to look at this as well.
+    pub fn shortages(&self) -> u64 {
+        self.0.shortages.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_shortage(&self) {
+        self.0.shortages.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Reserve a connection only when at least one more stays free for others.
