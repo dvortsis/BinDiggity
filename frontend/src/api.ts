@@ -470,8 +470,16 @@ export class ApiClient {
   }
 
   /** IDs may be left out for a group that is not followed yet. */
-  estimateCrawl(payload: Omit<HeaderCrawlPayload, "group_id" | "epoch_id"> & Partial<HeaderCrawlPayload>): Promise<CrawlEstimateDto> {
-    return this.request("POST", "/api/v1/crawls/estimate", payload);
+  async estimateCrawl(payload: Omit<HeaderCrawlPayload, "group_id" | "epoch_id"> & Partial<HeaderCrawlPayload>,
+    { onSearching, signal }: { onSearching?: (share: number) => void; signal?: AbortSignal } = {}): Promise<CrawlEstimateDto> {
+    // Finding a date can take a while, so the server reports how far it is and
+    // carries on with the next request.
+    for (let turn = 0; turn < 30 && !signal?.aborted; turn++) {
+      const answer = await this.request<CrawlEstimateDto | { searching: number }>("POST", "/api/v1/crawls/estimate", payload);
+      if (!("searching" in answer)) return answer;
+      onSearching?.(answer.searching);
+    }
+    throw new Error("The provider did not answer in time.");
   }
 
   enqueueJob(req: {

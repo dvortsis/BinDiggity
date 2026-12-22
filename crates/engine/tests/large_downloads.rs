@@ -260,6 +260,45 @@ async fn a_cancelled_download_keeps_its_parts_and_reports_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_running_download_asks_for_and_uses_a_higher_connection_limit() {
+    let fx = Fixture::new("dl_grow");
+    let file = Synthetic::new("g.bin", 400 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let server = Server::start(Duration::from_millis(5), serve(&file, [])).await;
+    let pool = server.pool(1, 8);
+    pool.set_active_limit(2);
+    let cancel = AtomicBool::new(false);
+    let (mut before, mut after) = (0, 0);
+    download_and_publish_cancellable(
+        &fx.root,
+        &fx.catalog,
+        &[&pool],
+        id,
+        DestinationRoot::Downloads,
+        "g.bin",
+        DownloadControl {
+            cancel: &cancel,
+            report: &mut |p| {
+                let load = pool.load();
+                if p.parts_done < 60 {
+                    before = before.max(load.active);
+                } else if load.active_limit == 2 {
+                    assert!(load.shortages > 0, "it never said that it needs more");
+                    pool.set_active_limit(6);
+                } else {
+                    after = after.max(load.active);
+                }
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(before <= 2, "{before} connections under a limit of 2");
+    assert!(after > 2, "the raised limit was not used");
+    file.assert_file(&fx.dir.join("downloads/g.bin"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_outage_stops_early_as_transient_and_discard_frees_the_space() {
     let fx = Fixture::new("dl_outage");
     let file = Synthetic::new("c.bin", 400 * PART as u64, PART);

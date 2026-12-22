@@ -218,7 +218,9 @@ impl Scheduler {
                         connection_limit_errors: load
                             .connect_limit_errors
                             .saturating_sub(last.connect_limit_errors),
-                        waiting: load.waiting as u32,
+                        // Crawls and downloads make do with the connections there are, so they
+                        // report a shortage instead of waiting.
+                        waiting: load.waiting as u32 + u32::from(load.shortages > last.shortages),
                         foreground_p95_ms: latency,
                         downstream_pressure: pressure,
                     },
@@ -839,5 +841,144 @@ mod tests {
         pool.set_connection_limit(4);
         f.pass(10);
         assert_eq!(pool.load().active_limit, 4);
+    }
+
+    /// Passes traffic on to `target`, holding every request for `delay`. With `shared` the
+    /// connections take turns, as if one slow link carried them all.
+    async fn slow_proxy(target: std::net::SocketAddr, delay: Duration, shared: bool) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let link = Arc::new(tokio::sync::Mutex::new(()));
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let link = link.clone();
+                tokio::spawn(async move {
+                    let server = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_server, mut to_server) = server.into_split();
+                    let up = async {
+                        let mut buf = vec![0; 16 * 1024];
+                        while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+                            let turn = if shared {
+                                Some(link.lock().await)
+                            } else {
+                                None
+                            };
+                            tokio::time::sleep(delay).await;
+                            drop(turn);
+                            if to_server.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let down = tokio::io::copy(&mut from_server, &mut to_client);
+                    tokio::select! { _ = up => {}, _ = down => {} }
+                });
+            }
+        });
+        port
+    }
+
+    /// Runs a real header crawl under the tuner and returns every limit it chose.
+    async fn limits_during_a_crawl(shared: bool, samples: u64) -> Vec<usize> {
+        use bindiggity_engine::jobs::crawl::{CrawlOptions, run_header_crawl_with_progress};
+        use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+        let f = fixture();
+        let name = "alt.binaries.test";
+        let articles = (1..=40_000)
+            .map(|n| {
+                let article = SimArticle {
+                    article_number: n,
+                    message_id: format!("<{n}@example.org>"),
+                    subject: format!("photo-{n}.jpg"),
+                    from: "poster".into(),
+                    date: "Sun, 13 Dec 2026 12:00:00 +0000".into(),
+                    declared_bytes: 100,
+                    raw_body_lines: Vec::new(),
+                };
+                (n, article)
+            })
+            .collect();
+        let group = SimGroup {
+            name: name.into(),
+            articles,
+        };
+        let sim = SimServer::start(SimConfig {
+            groups: [(name.to_owned(), group)].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(sim.cert_der.clone().into()).unwrap();
+        let pool = Pool::new(
+            Endpoint {
+                id: f.endpoint,
+                host: "127.0.0.1".into(),
+                port: slow_proxy(sim.addr, Duration::from_millis(40), shared).await,
+                server_name: "localhost".into(),
+                roots,
+                credentials: None,
+                compress: false,
+            },
+            NonZeroUsize::new(5).unwrap(),
+        )
+        .unwrap();
+        f.state()
+            .media_coordinator
+            .replace_pools(vec![Arc::new(pool.clone())]);
+        let catalog = f.state().catalog.clone();
+        let epoch = catalog
+            .ensure_followed_newsgroup(f.endpoint, name, true)
+            .unwrap()
+            .1;
+        let stop = Arc::new(AtomicBool::new(false));
+        let crawl = tokio::spawn({
+            let (stop, group) = (stop.clone(), f.group);
+            async move {
+                run_header_crawl_with_progress(
+                    &catalog,
+                    &pool,
+                    name,
+                    group,
+                    epoch,
+                    10,
+                    Some(&stop),
+                    CrawlOptions {
+                        max_fetch_workers: Some(16),
+                        ..Default::default()
+                    },
+                    |_| {},
+                )
+                .await
+            }
+        });
+        let mut limits = Vec::new();
+        // The tuner's clock runs ahead of the real one, so three samples take 1.5 seconds.
+        for sample in 0..=samples {
+            f.pass(sample * 30);
+            limits.push(f.state().media_coordinator.pools()[0].load().active_limit);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(!crawl.is_finished(), "the crawl ended before the tuner did");
+        stop.store(true, Ordering::Release);
+        let _ = crawl.await;
+        limits
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crawl_on_a_slow_provider_raises_the_limit_to_the_cap() {
+        let limits = limits_during_a_crawl(false, 16).await;
+        assert_eq!(limits[0], 2);
+        assert!(limits.is_sorted(), "{limits:?}");
+        assert_eq!(limits.last(), Some(&5), "{limits:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn more_connections_that_do_not_help_a_crawl_are_given_back() {
+        let limits = limits_during_a_crawl(true, 13).await;
+        // A second busy connection may fill the pauses of the first. After that nothing is won.
+        assert!(!limits.is_sorted(), "nothing was given back: {limits:?}");
     }
 }
