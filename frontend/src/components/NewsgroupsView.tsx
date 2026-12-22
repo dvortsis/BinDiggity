@@ -140,7 +140,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
   }
   return <div className="groups-view">
     <ReadStatus error={error} retry={refresh} loading={!providers || !groups} />
-    <div role="tablist" aria-label="Newsgroups" className="content-tabs" onKeyDown={event => {
+    <div role="tablist" aria-label="Newsgroups" className="tablist section-tabs" onKeyDown={event => {
       if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();

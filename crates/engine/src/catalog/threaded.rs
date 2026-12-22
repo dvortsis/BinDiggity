@@ -26,6 +26,14 @@ pub enum ThreadGroupKey {
     Completeness,
     Availability,
     SetTag,
+    ResolutionBucket,
+    DurationBucket,
+    AspectRatio,
+    VideoCodec,
+    AudioCodec,
+    FrameRate,
+    AudioSampleRate,
+    AudioChannels,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,6 +225,14 @@ impl From<ThreadGroupKey> for Grouping {
             Completeness => Self::Attribute(AttributeKey::Completeness),
             Availability => Self::Attribute(AttributeKey::Availability),
             SetTag => Self::Attribute(AttributeKey::SetTag),
+            ResolutionBucket => Self::Resolution,
+            DurationBucket => Self::Duration,
+            AspectRatio => Self::Attribute(AttributeKey::AspectRatioMilli),
+            VideoCodec => Self::Attribute(AttributeKey::VideoCodec),
+            AudioCodec => Self::Attribute(AttributeKey::AudioCodec),
+            FrameRate => Self::Attribute(AttributeKey::FrameRateMilli),
+            AudioSampleRate => Self::Attribute(AttributeKey::AudioSampleRate),
+            AudioChannels => Self::Attribute(AttributeKey::AudioChannels),
         }
     }
 }

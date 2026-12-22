@@ -516,6 +516,19 @@ async fn provider_crawl_thumbnail_download_and_revocation() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["display_filename"], "picture.png");
     let file_id = items[0]["file_id"].as_str().unwrap();
+    // Previews spend a fill account's data only after the user allows it (CFW-002).
+    let refused = client
+        .get(&format!("/api/v1/media/{file_id}/thumbnail?edge=128"))
+        .await;
+    assert_eq!(refused.status, 503);
+    let allowance = json!({"allowance_bytes":null,"reset_at_utc":null,"reset_timezone":null,
+        "allow_optional":true,"reported_remaining_bytes":null});
+    let usage_path = fill_path.replace("/providers/", "/provider-usage/");
+    success_json(
+        &client
+            .request("PUT", &usage_path, Some(allowance), None)
+            .await,
+    );
     let thumbnail = client
         .get(&format!("/api/v1/media/{file_id}/thumbnail?edge=128"))
         .await;

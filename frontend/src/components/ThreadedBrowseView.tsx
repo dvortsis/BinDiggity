@@ -4,8 +4,9 @@ import { DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type DecimalId, type FileRowD
   type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesRequest, type ThreadNodesResponse,
   type ThreadPathSegment, type ThreadSortBy } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
-import { CategoryActions, groupedFilter } from "./CategoryFacetsPanel";
+import { bucketLabel, CategoryActions, groupedFilter } from "./CategoryFacetsPanel";
 import { CompletenessBadge, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } from "./FileDetails";
+import { MEDIA_GROUP_LABELS } from "./mediaFields";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { editableTarget, ignoreKey } from "./interaction";
 import { formatBytes } from "./StorageBackupPanel";
@@ -13,7 +14,8 @@ import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File Type", extension: "Extension",
   sender: "Sender", release_set: "Release / Set", subject_pattern: "Subject Pattern", date_day: "Date", date_month: "Month",
-  age_bucket: "Age", size_bucket: "Size", completeness: "Completeness", availability: "Availability", set_tag: "Set Tag" };
+  age_bucket: "Age", size_bucket: "Size", completeness: "Completeness", availability: "Availability", set_tag: "Set Tag",
+  ...MEDIA_GROUP_LABELS };
 const sorts: Record<ThreadSortBy, string> = { count: "Count", label: "Label", latest_date: "Newest", total_bytes: "Total Size" };
 const presets: [string, ThreadGroupKey[]][] = [
   ["Group › Sender › Set › Extension", DEFAULT_THREAD_LEVELS.map(l => l.key)],
@@ -210,23 +212,24 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       {data?.branches.map((node, index) => {
         const next = [...path, { key: node.key, value: node.value, set_id: node.set_id }];
         const id = JSON.stringify(next);
+        const label = bucketLabel(node.key, node);
         const open = expanded.has(id);
         const predicates = node.predicate ? [...ancestors, node.predicate] : ancestors;
         const predicate: MemberExpr = predicates.length === 1 ? predicates[0] : { node: "and", value: predicates };
         const setId = next.find(segment => segment.set_id !== null)?.set_id;
-        return <div role="treeitem" aria-label={node.label} aria-level={next.length} aria-expanded={open}
+        return <div role="treeitem" aria-label={label} aria-level={next.length} aria-expanded={open}
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !index) ? 0 : -1} key={id}
           onFocus={e => { if (e.target.closest('[role="treeitem"]') === e.currentTarget) setFocused(id); }}
           onKeyDown={e => navigate(e, next)}>
           <div className="thread-line">
-            <button aria-label={(open ? "Collapse " : "Expand ") + node.label} onClick={() => toggle(next)}>{open ? "▾" : "▸"} {node.label}</button>
+            <button aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>{open ? "▾" : "▸"} {label}</button>
             <span className="item-count">{node.file_count.toLocaleString()} files</span><span>{formatBytes(node.total_known_bytes)}</span>
             <span>{node.latest_post_date_utc === null ? "Unknown date" : new Date(node.latest_post_date_utc * 1000).toLocaleDateString()}</span>
             {node.predicate && <CategoryActions {...props} scope={setId ? { scope: "set", value: setId } : request.scope}
               extraScope={next.filter(s => !s.set_id).length > predicates.length ? "thread levels without a file predicate" :
                 setId && request.scope.scope !== "followed_groups" ? "the outer browse scope beyond this set" : undefined}
               policyScopeNote={setId ? "The rule also includes matching files outside this set." : undefined}
-              contentType={request.content_type} predicates={[predicate]} label={node.label} />}
+              contentType={request.content_type} predicates={[predicate]} label={label} />}
             {node.set_id && <button onClick={() => props.onInspectSet(node.set_id!)}>Inspect Set</button>}
           </div>
           {open && <div role="group">{renderPage(next, predicates)}</div>}

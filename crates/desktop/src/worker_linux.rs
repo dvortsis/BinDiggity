@@ -1,13 +1,13 @@
 use super::Worker;
 use std::{
     io,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
     thread,
 };
 
-pub(super) struct Process(pub Child);
+pub(crate) struct Process(pub Child);
 impl Drop for Process {
     fn drop(&mut self) {
         // Child retains its PID until reaped.
@@ -16,35 +16,34 @@ impl Drop for Process {
     }
 }
 
-type Spawn = (bool, mpsc::SyncSender<io::Result<Worker>>);
-pub(super) struct Launcher {
+struct Spawn {
+    args: Vec<String>,
+    input: Stdio,
+    reply: mpsc::SyncSender<io::Result<Child>>,
+}
+
+pub(crate) struct Launcher {
     requests: Option<mpsc::Sender<Spawn>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Launcher {
-    pub(super) fn new(executable: PathBuf) -> io::Result<Self> {
+    /// Every worker is started from one thread that lives as long as the launcher: the kernel
+    /// ends a worker when the thread that started it exits.
+    pub(crate) fn new(executable: PathBuf) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel::<Spawn>();
         let broker_pid = std::process::id().to_string();
         let thread = thread::Builder::new()
             .name("worker-spawner".into())
             .spawn(move || {
-                for (self_test, reply) in rx {
-                    let mut cmd = Command::new(&executable);
-                    cmd.env_clear()
-                        .args(["--require-sandbox", "--broker-pid", &broker_pid]);
-                    if self_test {
-                        cmd.arg("--self-test");
-                    }
-                    let result = cmd
-                        .stdin(Stdio::piped())
+                for Spawn { args, input, reply } in rx {
+                    let result = Command::new(&executable)
+                        .env_clear()
+                        .args(["--require-sandbox", "--broker-pid", &broker_pid])
+                        .args(args)
+                        .stdin(input)
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null())
-                        .spawn()
-                        .map(|mut child| Worker {
-                            input: Box::new(child.stdin.take().expect("piped stdin")),
-                            output: Box::new(child.stdout.take().expect("piped stdout")),
-                            process: Process(child),
-                        });
+                        .spawn();
                     let _ = reply.send(result);
                 }
             })?;
@@ -54,14 +53,48 @@ impl Launcher {
         })
     }
 
-    pub(super) fn spawn(&self, self_test: bool) -> io::Result<Worker> {
-        let (tx, rx) = mpsc::sync_channel(1);
+    fn start(
+        &self,
+        args: Vec<String>,
+        input: Stdio,
+    ) -> io::Result<(Process, Option<ChildStdin>, ChildStdout)> {
+        let (reply, rx) = mpsc::sync_channel(1);
         self.requests
             .as_ref()
             .unwrap()
-            .send((self_test, tx))
+            .send(Spawn { args, input, reply })
             .map_err(|_| io::Error::other("spawner stopped"))?;
-        rx.recv().map_err(|_| io::Error::other("spawner stopped"))?
+        let mut child = rx
+            .recv()
+            .map_err(|_| io::Error::other("spawner stopped"))??;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        Ok((Process(child), stdin, stdout))
+    }
+
+    pub(super) fn spawn(&self, self_test: bool) -> io::Result<Worker> {
+        let args = self_test.then(|| "--self-test".to_owned());
+        let (process, input, output) = self.start(args.into_iter().collect(), Stdio::piped())?;
+        Ok(Worker {
+            input: Box::new(input.expect("piped stdin")),
+            output: Box::new(output),
+            process,
+        })
+    }
+
+    /// Runs `tool` confined, with `input` as its standard input.
+    pub(crate) fn tool(
+        &self,
+        tool: &Path,
+        job: &serde_json::Value,
+        input: Stdio,
+    ) -> io::Result<(Process, ChildStdout)> {
+        let tool = tool
+            .to_str()
+            .ok_or_else(|| io::Error::other("the tool's path is not valid text"))?;
+        let args = ["--tool", tool, "--job", &job.to_string()].map(str::to_owned);
+        let (process, _, output) = self.start(args.into(), input)?;
+        Ok((process, output))
     }
 }
 impl Drop for Launcher {

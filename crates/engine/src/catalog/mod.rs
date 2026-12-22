@@ -23,6 +23,8 @@ pub mod interface;
 pub mod lazy_singleton;
 pub mod lookup_tickets;
 pub mod maintenance;
+#[cfg(test)]
+mod media_fields_tests;
 pub(crate) mod message_index;
 pub mod published_cut;
 mod read;

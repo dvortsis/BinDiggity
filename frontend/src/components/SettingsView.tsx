@@ -2,7 +2,10 @@ import { useId, useState, type CSSProperties } from "react";
 import type { ApiClient } from "../api";
 import type { AutomationSwitchDto, EffectiveLimitsDto, NewsgroupDto, ProfileSettingsDto, ProviderDto, ProviderStatsDto, ResourceProfile } from "../contracts";
 import { defaultAppearancePreferences, FONT_SCALES, resolvePaletteTokens, SKINS, type AppearancePreferences, type FontScale } from "../skins";
+import { AccountsPanel } from "./AccountsPanel";
 import { ProvidersPanel } from "./ProvidersPanel";
+import { PlaybackPanel } from "./PlaybackPanel";
+import { SchedulePanel } from "./SchedulePanel";
 import { ShortcutReference } from "./ShortcutsDialog";
 import { formatUtc, StorageBackupPanel } from "./StorageBackupPanel";
 import { DARK_THEMES, LIGHT_THEMES, LIMIT_FIELDS, RESOURCE_PROFILES, ThemeSwatch, humanizeKey } from "./ThemesSettings";
@@ -47,7 +50,7 @@ function Appearance({ appearance, onAppearanceChange: change }: AppearanceProps)
 const LIMIT_BOUNDS: Record<keyof EffectiveLimitsDto, readonly [number, number]> = {
   max_connections_per_provider: [1, 16],
   prefetch_window: [0, 32],
-  batch_size: [1, 2000],
+  batch_size: [1, 25000],
   max_concurrent_downloads: [1, 16],
 };
 
@@ -95,12 +98,22 @@ function ProfileForm({ confirmed, save }: {
     {op.error && <p role="alert">{op.error}</p>}</>;
 }
 
-/** Switches the job runner actually reads. The rest are stored for features that are not built yet. */
-const ACTIVE_SWITCHES = new Set(["offline_mode", "pause_all"]);
+/** What each switch does. */
+const SWITCH_EFFECTS: Record<string, string> = {
+  offline_mode: "Stops all contact with providers.",
+  pause_all: "Pauses all jobs and watch checks.",
+  optional_automation: "Master switch for the automatic work below. Off stops all of it.",
+  auto_crawl: "Scans the groups you follow for new posts, more often where more is posted.",
+  auto_prefetch: "Loads the next few files while you browse, when nothing you asked for is waiting.",
+  auto_backup: "Backs up your settings, rules and saved searches once a day. Old backups are never deleted for you.",
+  auto_maintenance: "Tidies the catalog database once a day while no job is running.",
+  auto_delete_on_block: "Deletes the downloaded copy when you block a file.",
+  auto_extract: "Lists the contents of each downloaded archive. Nothing is unpacked.",
+};
 
 type Switches = ReturnType<typeof useResource<{switches: AutomationSwitchDto[]}>>;
-function Automation({ client, switches, pendingSwitch, onSwitch }: {
-  client: ApiClient; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
+function Automation({ client, providers, switches, pendingSwitch, onSwitch }: {
+  client: ApiClient; providers: Providers; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
 }) {
   const profile = useResource(async () => {
     const result = await client.getProfileSettings();
@@ -120,12 +133,16 @@ function Automation({ client, switches, pendingSwitch, onSwitch }: {
     <ul className="member-list">{switches.data?.switches.map(s => <li key={s.switch_key} className="inventory-row">
       <label><input type="checkbox" checked={s.enabled} disabled={pendingSwitch !== null} onChange={e => onSwitch(s.switch_key, e.target.checked)} />
         {humanizeKey(s.switch_key)}</label>
-      {!ACTIVE_SWITCHES.has(s.switch_key) && <span className="badge badge-info status-badge" title="This setting is saved but the engine does not act on it yet.">Not yet active</span>}
-      <small>Updated {formatUtc(s.updated_at_utc)}</small></li>)}</ul></section></div>;
+      <small className="muted grow">{SWITCH_EFFECTS[s.switch_key]}</small>
+      <small>Updated {formatUtc(s.updated_at_utc)}</small></li>)}</ul></section>
+    <SchedulePanel client={client} providers={providers.data?.providers ?? []} onSwitchesChanged={() => void switches.refresh()}/>
+    <PlaybackPanel client={client}/></div>;
 }
 
 type Providers = ReturnType<typeof useResource<{providers: ProviderDto[]}>>;
-function Providers({ client, providers, onProviderCreated }: { client: ApiClient; providers: Providers; onProviderCreated?: (id: string) => void }) {
+function Providers({ client, providers, onProviderCreated, usageRevision }: {
+  client: ApiClient; providers: Providers; onProviderCreated?: (id: string) => void; usageRevision?: number;
+}) {
   const stats = useResource(() => inventoryResponse(client.listProviderStats(), "providers"));
   const records = new Map(stats.data?.providers.map(row => [row.endpoint_id, row]));
   const endpoints = new Map<string, ProviderDto | ProviderStatsDto>(records);
@@ -134,6 +151,7 @@ function Providers({ client, providers, onProviderCreated }: { client: ApiClient
     <ProvidersPanel client={client} providers={providers.data?.providers ?? []} onCreated={onProviderCreated} onChanged={async () => {
       await Promise.all([providers.refresh(), stats.refresh()]);
     }}/>
+    <AccountsPanel client={client} revision={JSON.stringify([usageRevision, providers.data?.providers])} />
     <section className="panel"><h2>Provider Contribution</h2><button disabled={stats.pending} onClick={stats.refresh}>Refresh Activity</button>
       <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
       {!endpoints.size && (stats.data || stats.error) && <p>Statistics unavailable.</p>}
@@ -150,6 +168,8 @@ function Providers({ client, providers, onProviderCreated }: { client: ApiClient
 
 interface SettingsProps extends AppearanceProps {
   onProviderCreated?: (id: string) => void;
+  /** Changes when the server reports new usage. */
+  usageRevision?: number;
   client: ApiClient; tab: SettingsTab; setTab: (tab: SettingsTab) => void; providers: Providers; switches: Switches;
   pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
   groups: NewsgroupDto[]; catalogRevision?: number; onCatalogChanged: () => void;

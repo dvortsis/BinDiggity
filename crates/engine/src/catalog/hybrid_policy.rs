@@ -468,7 +468,8 @@ impl Facts {
             AttributeKey::ContentType => Some(content_type_name(r.content_type)),
             AttributeKey::SetTag => return self.tags.iter().map(String::as_str).collect(),
             AttributeKey::GroupName => return self.groups.iter().map(String::as_str).collect(),
-            AttributeKey::PostDateUtc | AttributeKey::SizeBytes => None,
+            // Media facts come from downloaded bytes, so a header-only row never has them.
+            _ => None,
         };
         value.into_iter().collect()
     }
@@ -491,10 +492,13 @@ impl Facts {
                 result
             }
             MemberExpr::Leaf(p) => match p {
-                IsUnknown { field } => {
-                    Some(self.number(*field).is_none() && self.strings(*field).is_empty())
-                }
-                IsNotApplicable { .. } | HasConflict { .. } => Some(false),
+                IsUnknown { field } => Some(
+                    !field.never_applies_to(self.row.content_type)
+                        && self.number(*field).is_none()
+                        && self.strings(*field).is_empty(),
+                ),
+                IsNotApplicable { field } => Some(field.never_applies_to(self.row.content_type)),
+                HasConflict { .. } => Some(false),
                 GteI64 { field, value } => self.number(*field).map(|n| n >= *value),
                 LteI64 { field, value } => self.number(*field).map(|n| n <= *value),
                 Eq { field, value }

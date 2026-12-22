@@ -31,7 +31,12 @@ jobs:
       # Several suites launch bindiggity-app and bindiggity-media-worker, which
       # `cargo test` does not build on its own.
       - run: cargo build --workspace --bins --locked
-      - run: cargo test --workspace --locked
+      # Makes the sample videos, and plays the part of the converter in the sandbox tests.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          echo "BINDIGGITY_TEST_FFMPEG=/usr/bin/ffmpeg" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --locked --no-fail-fast
 
   traceability-and-frontend:
     runs-on: ubuntu-24.04
@@ -72,4 +77,6 @@ jobs:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
       - run: docker build -f packaging/docker/Dockerfile -t bindiggity:ci .
       - run: docker run --rm --read-only --cap-drop=ALL bindiggity:ci --version
-      - run: docker run --rm --entrypoint /bin/ls bindiggity:ci /app/bindiggity-media-worker /app/dist/index.html /app/third-party/THIRD_PARTY_NOTICES.txt /app/third-party/sbom.cdx.json
+      - run: docker run --rm --entrypoint /bin/ls bindiggity:ci /app/bindiggity-media-worker /app/dist/index.html /app/third-party/THIRD_PARTY_NOTICES.txt /app/third-party/sbom.cdx.json /app/third-party/ffmpeg/COPYING.LGPLv2.1
+      # Videos can be converted, by a build that the licence allows to ship.
+      - run: docker run --rm --entrypoint /app/ffmpeg bindiggity:ci -hide_banner -L | grep "GNU Lesser General Public"

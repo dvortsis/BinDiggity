@@ -50,7 +50,7 @@ const GROUPS_OF_SEGMENT: &str = "INSERT INTO file_groups(group_id,kind,file_id,p
     FROM article_locations l CROSS JOIN numbering_epochs ep ON ep.epoch_id=l.epoch_id
     WHERE l.article_id=?2 AND NOT EXISTS (
         SELECT 1 FROM file_groups g WHERE g.file_id=?1 AND g.group_id=ep.group_id)
-    RETURNING group_id,kind";
+    RETURNING group_id,kind,file_id";
 /// The same for a new location of a stored article, as the location trigger writes them.
 const GROUPS_OF_LOCATION: &str = "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
     SELECT DISTINCT ?2,
@@ -59,7 +59,7 @@ const GROUPS_OF_LOCATION: &str = "INSERT INTO file_groups(group_id,kind,file_id,
     FROM file_segments s CROSS JOIN files f ON f.file_id=s.file_id
     WHERE s.article_id=?1 AND NOT EXISTS (
         SELECT 1 FROM file_groups g WHERE g.file_id=f.file_id AND g.group_id=?2)
-    RETURNING group_id,kind";
+    RETURNING group_id,kind,file_id";
 
 /// Files that share a name and sender, newest first, loaded as far as needed.
 struct Family {
@@ -81,6 +81,8 @@ struct Batch<'a> {
     senders: HashMap<String, i64>,
     families: HashMap<FamilyKey, Family>,
     group_counts: HashMap<(i64, i64), i64>,
+    /// Files that reached another newsgroup.
+    joined: HashSet<i64>,
     segment_of: Statement<'a>,
     match_filename: Statement<'a>,
     match_subject: Statement<'a>,
@@ -117,6 +119,7 @@ impl<'a> Batch<'a> {
             senders: HashMap::new(),
             families: HashMap::new(),
             group_counts: HashMap::new(),
+            joined: HashSet::new(),
             segment_of: db.prepare(
                 "SELECT 1 FROM file_segments s CROSS JOIN files f ON f.file_id=s.file_id
                  WHERE s.article_id=?1 AND s.variant_id=1 AND s.part_number=?2
@@ -265,15 +268,18 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn add_groups(&mut self, rows: Vec<(i64, i64)>) {
-        for key in rows {
-            *self.group_counts.entry(key).or_default() += 1;
+    fn add_groups(&mut self, rows: Vec<(i64, i64, i64)>) {
+        for (group, kind, file) in rows {
+            *self.group_counts.entry((group, kind)).or_default() += 1;
+            if file < self.first_new_file {
+                self.joined.insert(file);
+            }
         }
     }
 
     /// Store one observation. Returns whether it added anything.
     fn store(&mut self, c: &CrawlCandidate, next_file: &mut u64) -> Result<bool, ContractError> {
-        let pair = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        let added_group = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
         let sender = c.sender.as_deref().map(str::to_lowercase);
         let subject = c.base_subject.to_lowercase();
         let mut stored_article = true;
@@ -329,7 +335,7 @@ impl<'a> Batch<'a> {
             if !located {
                 let added = self
                     .groups_of_location
-                    .query_map([article, self.group], pair)
+                    .query_map([article, self.group], added_group)
                     .and_then(Iterator::collect)
                     .map_err(persistence)?;
                 self.add_groups(added);
@@ -407,7 +413,7 @@ impl<'a> Batch<'a> {
             let date: Option<i64> = c.post_date_utc;
             let added = self
                 .groups_of_segment
-                .query_map(params![file, article, kind, date], pair)
+                .query_map(params![file, article, kind, date], added_group)
                 .and_then(Iterator::collect)
                 .map_err(persistence)?;
             self.add_groups(added);
@@ -416,7 +422,7 @@ impl<'a> Batch<'a> {
             self.insert_group
                 .execute(params![self.group, kind, file, c.post_date_utc])
                 .map_err(persistence)?;
-            self.add_groups(vec![(self.group, kind)]);
+            self.add_groups(vec![(self.group, kind, file)]);
         }
         Ok(true)
     }
@@ -433,6 +439,21 @@ impl<'a> Batch<'a> {
             "INSERT INTO files_fts(rowid,display_filename,normalized_subject,normalized_sender)
              SELECT file_id,display_filename,normalized_subject,normalized_sender
              FROM files WHERE file_id>=? ORDER BY file_id",
+            [self.first_new_file],
+        )?;
+        // What the watch triggers record: files that a watch has already passed.
+        let mut changed = db.prepare(
+            "INSERT INTO watch_dirty_files(file_id,is_new)
+             SELECT ?1,coalesce((SELECT is_new FROM watch_dirty_files WHERE file_id=?1),0)
+             WHERE EXISTS (SELECT 1 FROM watches WHERE enabled=1 AND cursor_file_id>=?1)",
+        )?;
+        for file in &self.joined {
+            changed.execute([file])?;
+        }
+        db.execute(
+            "INSERT INTO watch_dirty_files(file_id,is_new)
+             SELECT file_id,1 FROM files WHERE file_id>=?1
+               AND file_id<=(SELECT max(cursor_file_id) FROM watches WHERE enabled=1)",
             [self.first_new_file],
         )?;
         Ok(())

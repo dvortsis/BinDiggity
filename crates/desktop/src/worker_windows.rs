@@ -61,14 +61,51 @@ static PROFILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Serializes the inheritable-handle window so concurrent spawns never inherit each other's pipes.
 static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Errors seen while another process is registering the same profile: the
+/// registry key was deleted, "unexpected", and ERROR_BAD_ENVIRONMENT.
 fn is_transient_profile_race(hr: i32) -> bool {
-    hr == 0x8007_03FA_u32 as i32 || hr == 0x8000_FFFF_u32 as i32
+    [0x8007_03FA_u32, 0x8000_FFFF, 0x8007_000A].contains(&(hr as u32))
+}
+
+/// Held while this process reads or registers the AppContainer profile.
+/// `PROFILE_LOCK` only covers threads; the profile belongs to the whole user
+/// session, so two brokers starting together need a named mutex.
+struct ProfileMutex(OwnedHandle);
+impl ProfileMutex {
+    fn acquire() -> io::Result<Self> {
+        let name = wide(OsStr::new("Local\\BinDiggity.MediaWorker.Profile"));
+        unsafe {
+            let raw = CreateMutexW(null(), 0, name.as_ptr());
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let handle = OwnedHandle::from_raw_handle(raw);
+            // An abandoned mutex is still acquired: its owner died, and
+            // registering the profile again is harmless.
+            match WaitForSingleObject(raw, 10_000) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+                WAIT_FAILED => Err(io::Error::last_os_error()),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "AppContainer profile is locked by another process",
+                )),
+            }
+        }
+    }
+}
+impl Drop for ProfileMutex {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0.as_raw_handle());
+        }
+    }
 }
 
 fn profile() -> io::Result<Sid> {
     let _guard = PROFILE_LOCK
         .lock()
         .map_err(|_| io::Error::other("profile lock poisoned"))?;
+    let _shared = ProfileMutex::acquire()?;
     let name = wide(OsStr::new("BinDiggity.MediaWorker"));
     for attempt in 0..8 {
         let mut sid = null_mut();

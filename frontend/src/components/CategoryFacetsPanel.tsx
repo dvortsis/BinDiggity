@@ -1,19 +1,27 @@
 /// <reference types="vite/client" />
 import { useEffect, useState } from "react";
 import { errorText, type ApiClient } from "../api";
-import type { CategoryDeletePlanDto, ContentType, FacetBucketDto, FacetDimension, MemberExpr, QueryScope } from "../contracts";
+import { MEDIA_GROUP_KEYS } from "../contracts";
+import type { CategoryDeletePlanDto, ContentType, FacetBucketDto, FacetDimension, MediaGroupKey, MemberExpr, QueryScope } from "../contracts";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { Modal } from "./interaction";
+import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
 import { formatBytes } from "./StorageBackupPanel";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const dimensions: Record<FacetDimension, string> = {
   content_type: "File Type", extension: "Extension", group_name: "Group", sender: "Sender",
   age_bucket: "Age", date_day: "Date", size_bucket: "Size", completeness: "Completeness",
-  availability: "Availability", set_tag: "Set Tag", set_status: "Set Status",
+  availability: "Availability", set_tag: "Set Tag", set_status: "Set Status", ...MEDIA_GROUP_LABELS,
 };
+
+const mediaKeys: readonly string[] = MEDIA_GROUP_KEYS;
+/** Media categories hold raw numbers, such as 23976 for 23.976 fps. */
+export function bucketLabel(key: string, bucket: { value: string | null; label: string }): string {
+  return bucket.value !== null && mediaKeys.includes(key) ? formatMediaValue(key as FacetDimension & MediaGroupKey, bucket.label) : bucket.label;
+}
 
 export function groupedFilter({ ast, phrase, branch }: BrowseQuery, content_type: ContentType | null) {
   const member_selector: MemberExpr | null = branch && ast.member_selector
@@ -150,12 +158,17 @@ export function CategoryFacetsPanel(props: FacetProps) {
   const [dimension, setDimension] = useState<FacetDimension>("content_type");
   const [revision, refresh] = useState(0);
   const undo = useUndoNotice();
+  const currentType = props.query.ast.content_type;
+  useEffect(() => {
+    setDimension(old => mediaKeys.includes(old) && !mediaGroupsFor(currentType).includes(old as MediaGroupKey) ? "content_type" : old);
+  }, [currentType]);
   const contentType = dimension === "content_type" ? null : props.query.ast.content_type;
   const request = JSON.stringify({ ...groupedFilter(props.query, contentType), dimensions: [dimension] });
   return <section className="category-panel panel" aria-label="Categories">
     <button className="pill" aria-expanded={open} onClick={() => setOpen(!open)}>Categories</button>
     {open && <>
-      <div className="facet-dimensions" role="group" aria-label="Category dimension">{Object.entries(dimensions).map(([key, text]) =>
+      <div className="facet-dimensions" role="group" aria-label="Category dimension">{Object.entries(dimensions).filter(([key]) => !mediaKeys.includes(key) ||
+        mediaGroupsFor(props.query.ast.content_type).includes(key as MediaGroupKey)).map(([key, text]) =>
         <button key={key} aria-pressed={key === dimension} onClick={() => setDimension(key as FacetDimension)}>{text}</button>)}</div>
       <FacetBuckets key={JSON.stringify([request, props.snapshot, revision])} {...props} dimension={dimension}
         request={request} contentType={contentType} scope={props.query.ast.scope}
@@ -181,7 +194,8 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
       return result;
     };
     read().then(result => {
-      if (active) setBuckets(result.facets.find(group => group.dimension === dimension)?.buckets ?? []);
+      if (active) setBuckets((result.facets.find(group => group.dimension === dimension)?.buckets ?? [])
+        .map(bucket => ({ ...bucket, label: bucketLabel(dimension, bucket) })));
     }).catch(err => { if (active) setError(errorText(err, "Could not load categories.")); });
     return () => { active = false; };
   }, [client, request, dimension, attempt]);

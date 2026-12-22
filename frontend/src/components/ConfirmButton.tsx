@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { errorText } from "../api";
-import { openPopover, restoreFocus } from "./interaction";
+import { openPopover, restoreFocus, MODAL_SELECTOR } from "./interaction";
 
 export interface ConfirmButtonProps {
   label: string;
@@ -50,7 +50,7 @@ function Confirmation({
     if (!armed) return;
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || pending || inFlight.current) return;
-      const modal = document.querySelector("dialog[open]");
+      const modal = document.querySelector(MODAL_SELECTOR);
       const popover = openPopover();
       if ((modal && !modal.contains(cancelBtn.current)) ||
         (popover && !popover.contains(cancelBtn.current))) return;

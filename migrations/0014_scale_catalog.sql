@@ -184,3 +184,11 @@ WHEN NEW.article_id <> OLD.article_id OR NEW.epoch_id <> OLD.epoch_id BEGIN
     WHERE f.file_id IN (
         SELECT s2.file_id FROM file_segments s2 WHERE s2.article_id IN (OLD.article_id, NEW.article_id));
 END;
+
+-- A file that reaches another newsgroup can match a watch that has already passed it.
+CREATE TRIGGER trg_watch_file_joined_group AFTER INSERT ON file_groups
+WHEN EXISTS (SELECT 1 FROM watches WHERE enabled = 1 AND cursor_file_id >= NEW.file_id)
+BEGIN
+    INSERT INTO watch_dirty_files(file_id, is_new) VALUES (NEW.file_id,
+        coalesce((SELECT is_new FROM watch_dirty_files WHERE file_id = NEW.file_id), 0));
+END;

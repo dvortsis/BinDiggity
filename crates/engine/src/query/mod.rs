@@ -7,7 +7,7 @@ use rusqlite::{Connection, Row, params_from_iter, types::ToSql};
 use std::collections::BTreeMap;
 
 mod expr;
-pub(crate) use expr::scalar as group_scalar;
+pub(crate) use expr::{scalar, text_scalar as group_scalar};
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +36,8 @@ pub struct QueryInputs<'a> {
     pub resolved_predicate_denials: Option<Vec<FileId>>,
     /// Canonical hide/block predicates from the read snapshot, keyed by rule ID.
     pub inline_predicate_rules: Option<Vec<(i64, String)>>,
+    /// Look only at these files, by primary key, instead of the whole scope.
+    pub candidates: Option<&'a [FileId]>,
     /// Which table leads the scan. This never changes the result, only its cost.
     #[doc(hidden)]
     pub drive: Drive,
@@ -374,7 +376,7 @@ fn scoped_ctes(
     let search = if let Some(phrase) = inputs.search_phrase {
         let literal = format!("\"{}\"", phrase.replace('"', "\"\""));
         let literal = c.text(&literal);
-        if inputs.drive == Drive::Ids {
+        if inputs.drive == Drive::Ids || inputs.candidates.is_some() {
             // One index probe per candidate, not the full match list per batch.
             format!(
                 "EXISTS (SELECT 1 FROM files_fts WHERE files_fts MATCH {literal} AND files_fts.rowid=raw.file_id)"
@@ -384,6 +386,17 @@ fn scoped_ctes(
         }
     } else {
         "1".into()
+    };
+    // CROSS JOIN fixes the join order, so a short candidate list never scans the catalog.
+    let files = match inputs.candidates {
+        Some(ids) => {
+            let ids = serde_json::Value::from(ids.iter().map(|id| id.get()).collect::<Vec<_>>());
+            format!(
+                "json_each({}) candidate CROSS JOIN files raw ON raw.file_id=candidate.value",
+                c.text(&ids.to_string())
+            )
+        }
+        None => "files raw".into(),
     };
     // V1 queries carry independent member tag observations in FileFacts.
     // Grouped browsing explicitly projects the tags of visible release sets.
@@ -416,7 +429,7 @@ fn scoped_ctes(
       ), scoped AS (
         SELECT raw.*,{tags} AS tags_json,coalesce(facts.na,0) AS na,coalesce(facts.conflict,0) AS conflict,
           {groups} AS groups_json
-        FROM files raw LEFT JOIN facts ON facts.id=raw.file_id
+        FROM {files} LEFT JOIN facts ON facts.id=raw.file_id
         WHERE {type_filter}{leading} AND {scope} AND {complete} AND {search}
         {file_denial}
       )"))

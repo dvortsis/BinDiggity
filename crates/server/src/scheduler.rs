@@ -1,0 +1,811 @@
+//! Work the application starts by itself: scans of followed groups, connection tuning and the
+//! end of timed pauses (`AID-013` to `AID-015`, `AID-018`).
+//!
+//! It runs inside the server process, so it continues when the browser or window is closed and
+//! ends with the process. Scans are ordinary durable jobs, at most one per group; one that was
+//! missed while the application was off runs once, however many were missed.
+
+use crate::api::AppState;
+use crate::automation::now as utc_now;
+use bindiggity_contracts::{ContractError, EpochId, GroupId, JobId, ProviderEndpointId};
+use bindiggity_engine::jobs::adaptive::{
+    ConnectionEnvelope, EnvelopeSample, SAMPLE_INTERVAL, ScanCadence, ScanOutcome,
+};
+use bindiggity_engine::jobs::coordinator::Coordinator;
+use bindiggity_engine::jobs::schedule::{FollowedGroup, HoldReason, ScheduleStore, WorkSchedule};
+use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
+use bindiggity_engine::nntp::PoolLoad;
+use bindiggity_engine::storage::lifecycle::disk_is_low;
+use serde::Serialize;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_secs(5);
+/// Automatic scans at once per provider. One while history is being fetched, so that both move.
+const SCANS_PER_PROVIDER: usize = 2;
+/// Files wait to be grouped faster than they are grouped: stop adding headers.
+const MAX_WAITING_GROUPING: u64 = 4;
+const SCAN_ATTEMPTS: i64 = 3;
+
+/// Why automatic scans are not starting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanHold {
+    PauseAll,
+    Offline,
+    SwitchedOff,
+    OptionalPaused,
+    QuietHours,
+    NoProvider,
+    LowDisk,
+    Backlog,
+}
+
+struct Tracked {
+    job_id: JobId,
+    epoch_id: EpochId,
+    /// The first unscanned article number when the scan was queued.
+    next_article: Option<u64>,
+}
+
+struct Tuned {
+    envelope: ConnectionEnvelope,
+    last: PoolLoad,
+}
+
+struct Inner {
+    started: Instant,
+    started_utc: i64,
+    scans: HashMap<GroupId, Tracked>,
+    tuned: HashMap<ProviderEndpointId, Tuned>,
+    next_sample: Duration,
+}
+
+pub struct Scheduler {
+    state: Arc<AppState>,
+    inner: Mutex<Inner>,
+}
+
+impl Scheduler {
+    pub fn new(state: Arc<AppState>) -> Self {
+        Self {
+            state,
+            inner: Mutex::new(Inner {
+                started: Instant::now(),
+                started_utc: utc_now(),
+                scans: HashMap::new(),
+                tuned: HashMap::new(),
+                next_sample: Duration::ZERO,
+            }),
+        }
+    }
+
+    pub(crate) async fn run(self, stopping: Arc<AtomicBool>) {
+        let scheduler = Arc::new(self);
+        let mut last_error = String::new();
+        while !stopping.load(Ordering::Acquire) {
+            let tick = Arc::clone(&scheduler);
+            let result = tokio::task::spawn_blocking(move || tick.tick()).await;
+            let error = match result {
+                Ok(Ok(())) => String::new(),
+                Ok(Err(err)) => err.to_string(),
+                Err(err) => err.to_string(),
+            };
+            if !error.is_empty() && error != last_error {
+                tracing::warn!(error, "scheduler pass failed");
+            }
+            last_error = error;
+            let wake = tokio::time::Instant::now() + TICK;
+            while !stopping.load(Ordering::Acquire) && tokio::time::Instant::now() < wake {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    fn tick(&self) -> Result<(), ContractError> {
+        let elapsed = self.inner.lock().expect("scheduler lock").started.elapsed();
+        self.pass(elapsed, utc_now())
+    }
+
+    /// `elapsed` is monotonic time since the start and `wall_utc` the system clock. Pauses and
+    /// scan intervals follow the first, so changing the clock does not cut them short; quiet
+    /// hours follow the second.
+    fn pass(&self, elapsed: Duration, wall_utc: i64) -> Result<(), ContractError> {
+        let mut inner = self.inner.lock().expect("scheduler lock");
+        let now_utc = inner.started_utc + elapsed.as_secs() as i64;
+        self.end_pauses(now_utc)?;
+        self.tune(&mut inner, elapsed)?;
+        self.scan(&mut inner, now_utc, wall_utc)
+    }
+
+    fn end_pauses(&self, now_utc: i64) -> Result<(), ContractError> {
+        let state = &self.state;
+        let _changing = state.schedule_changes.lock().expect("schedule lock");
+        let store = ScheduleStore(&state.catalog);
+        let mut schedule = store.load()?;
+        let coordinator = Coordinator(&state.catalog);
+        let mut changed = false;
+        if schedule.pause_all_until_utc.is_some() && !coordinator.is_paused_all()? {
+            // Resumed by hand before the time was up.
+            schedule.pause_all_until_utc = None;
+            changed = true;
+        }
+        let expired = schedule.expire(now_utc);
+        if !changed && !expired.any {
+            return Ok(());
+        }
+        if expired.pause_all {
+            coordinator.set_switch("pause_all", false, Some("the timed pause ended"))?;
+        }
+        store.save(&schedule)?;
+        resume_jobs(state, &expired.resume_jobs)?;
+        state.events.publish("automation_updated", json!({}));
+        state.jobs_runner.notify();
+        Ok(())
+    }
+
+    fn tune(&self, inner: &mut Inner, elapsed: Duration) -> Result<(), ContractError> {
+        let state = &self.state;
+        let pools = state.media_coordinator.pools();
+        let store = ScheduleStore(&state.catalog);
+        let schedule = store.load()?;
+        if schedule.fixed_connections {
+            for pool in &pools {
+                pool.set_active_limit(pool.load().hard_cap);
+            }
+            inner.tuned.clear();
+            return Ok(());
+        }
+        let known: HashSet<_> = pools.iter().map(|pool| pool.endpoint_id()).collect();
+        inner.tuned.retain(|id, _| known.contains(id));
+        let sample_due = elapsed >= inner.next_sample;
+        if sample_due {
+            inner.next_sample = elapsed + SAMPLE_INTERVAL;
+        }
+        let mut settled = None;
+        let latency = if sample_due {
+            state.media_coordinator.take_latency()
+        } else {
+            None
+        };
+        let pressure = sample_due && self.storage_hold()?.is_some();
+        let mut changes = Vec::new();
+        for pool in &pools {
+            let id = pool.endpoint_id();
+            let load = pool.load();
+            let cap = load.hard_cap as u32;
+            let Some(tuned) = inner.tuned.get_mut(&id) else {
+                let settled = match &settled {
+                    Some(settled) => settled,
+                    None => settled.insert(store.load_envelopes()?),
+                };
+                let envelope = match settled.get(&id) {
+                    Some((limit, saved_cap)) if *saved_cap == cap => {
+                        ConnectionEnvelope::resume(cap, *limit)
+                    }
+                    _ => ConnectionEnvelope::new(cap),
+                };
+                pool.set_active_limit(envelope.limit() as usize);
+                inner.tuned.insert(
+                    id,
+                    Tuned {
+                        envelope,
+                        last: load,
+                    },
+                );
+                continue;
+            };
+            let mut change = tuned.envelope.set_hard_cap(cap);
+            if sample_due && change.is_none() {
+                let last = std::mem::replace(&mut tuned.last, load);
+                change = tuned.envelope.observe(
+                    elapsed,
+                    EnvelopeSample {
+                        useful_bytes: load.bytes_received.saturating_sub(last.bytes_received),
+                        completed: load
+                            .completed_commands
+                            .saturating_sub(last.completed_commands),
+                        transient_errors: load
+                            .transient_errors
+                            .saturating_sub(last.transient_errors),
+                        connection_limit_errors: load
+                            .connect_limit_errors
+                            .saturating_sub(last.connect_limit_errors),
+                        waiting: load.waiting as u32,
+                        foreground_p95_ms: latency,
+                        downstream_pressure: pressure,
+                    },
+                );
+            }
+            // Also restores the limit after the pool was rebuilt.
+            pool.set_active_limit(tuned.envelope.limit() as usize);
+            changes.extend(change.map(|change| (id, change)));
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        store.save_envelopes(
+            &inner
+                .tuned
+                .iter()
+                .map(|(id, t)| (*id, (t.envelope.limit(), t.envelope.hard_cap())))
+                .collect::<BTreeMap<_, _>>(),
+        )?;
+        for (id, change) in changes {
+            Coordinator(&state.catalog).record_connection_change(id, change)?;
+        }
+        Ok(())
+    }
+
+    fn storage_hold(&self) -> Result<Option<ScanHold>, ContractError> {
+        if self
+            .state
+            .media_coordinator
+            .storage_root()
+            .is_some_and(|root| disk_is_low(root.path()))
+        {
+            return Ok(Some(ScanHold::LowDisk));
+        }
+        let waiting = ScheduleStore(&self.state.catalog).waiting_grouping_jobs()?;
+        Ok((waiting > MAX_WAITING_GROUPING).then_some(ScanHold::Backlog))
+    }
+
+    fn scan_hold(
+        &self,
+        schedule: &WorkSchedule,
+        wall_utc: i64,
+    ) -> Result<Option<ScanHold>, ContractError> {
+        if let Some(hold) = scan_policy_hold(&self.state, schedule, wall_utc)? {
+            return Ok(Some(hold));
+        }
+        self.storage_hold()
+    }
+
+    fn scan(&self, inner: &mut Inner, now_utc: i64, wall_utc: i64) -> Result<(), ContractError> {
+        let state = &self.state;
+        let store = ScheduleStore(&state.catalog);
+        let mut cadence = store.load_cadence()?;
+        let before = cadence.clone();
+        self.record_finished(inner, &mut cadence, now_utc)?;
+
+        let groups = store.followed_groups()?;
+        let followed: HashSet<_> = groups.iter().map(|g| g.group_id).collect();
+        cadence.retain(|id, _| followed.contains(id));
+        for group in &groups {
+            cadence
+                .entry(group.group_id)
+                .or_insert_with(|| ScanCadence::new(now_utc));
+        }
+
+        let schedule = store.load()?;
+        let hold = self.scan_hold(&schedule, wall_utc)?;
+        let started = if hold.is_none() {
+            self.start_due(inner, &groups, &cadence, &schedule, now_utc)?
+        } else {
+            0
+        };
+        if cadence != before {
+            store.save_cadence(&cadence)?;
+        }
+        if started > 0 {
+            state.jobs_runner.notify();
+        }
+        *state.scan_hold.lock().expect("scan hold lock") = hold;
+        Ok(())
+    }
+
+    fn record_finished(
+        &self,
+        inner: &mut Inner,
+        cadence: &mut BTreeMap<GroupId, ScanCadence>,
+        now_utc: i64,
+    ) -> Result<(), ContractError> {
+        let catalog = &self.state.catalog;
+        let mut finished = Vec::new();
+        for (group_id, scan) in &inner.scans {
+            let outcome = match JobStore(catalog).get(scan.job_id)?.map(|job| job.state) {
+                Some(JobState::Queued | JobState::Running | JobState::Paused) => continue,
+                Some(JobState::Succeeded) => {
+                    let next = catalog.next_new_crawl_start(scan.epoch_id)?;
+                    ScanOutcome::Completed {
+                        new_articles: match (scan.next_article, next) {
+                            (Some(before), Some(after)) => after.saturating_sub(before),
+                            // The first scan of a group: something arrived if anything was read.
+                            (None, Some(_)) => 1,
+                            (_, None) => 0,
+                        },
+                    }
+                }
+                Some(JobState::Failed) => ScanOutcome::Failed,
+                Some(JobState::Cancelled) | None => ScanOutcome::Interrupted,
+            };
+            finished.push((*group_id, outcome));
+        }
+        for (group_id, outcome) in finished {
+            inner.scans.remove(&group_id);
+            if let Some(cadence) = cadence.get_mut(&group_id) {
+                cadence.record(now_utc, outcome);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_due(
+        &self,
+        inner: &mut Inner,
+        groups: &[FollowedGroup],
+        cadence: &BTreeMap<GroupId, ScanCadence>,
+        schedule: &WorkSchedule,
+        now_utc: i64,
+    ) -> Result<usize, ContractError> {
+        let state = &self.state;
+        let mut due: Vec<_> = groups
+            .iter()
+            .filter(|group| {
+                !inner.scans.contains_key(&group.group_id)
+                    && !schedule.group_paused(group.group_id, now_utc)
+                    && cadence
+                        .get(&group.group_id)
+                        .is_some_and(|c| c.is_due(now_utc))
+            })
+            .collect();
+        if due.is_empty() {
+            return Ok(0);
+        }
+        due.sort_by_key(|group| cadence[&group.group_id].next_due_utc);
+
+        let store = ScheduleStore(&state.catalog);
+        let mut automatic: HashMap<ProviderEndpointId, usize> = HashMap::new();
+        let mut history = HashSet::new();
+        let mut scanning = HashSet::new();
+        for scan in store.open_scans()? {
+            if scan.paused {
+                continue;
+            }
+            if let Some(endpoint) = scan.endpoint_id {
+                if scan.automatic {
+                    *automatic.entry(endpoint).or_default() += 1;
+                } else if scan.history {
+                    history.insert(endpoint);
+                }
+            }
+            // A scan someone started covers the same new articles.
+            if !scan.history && !scan.automatic {
+                scanning.extend(scan.group_id);
+            }
+        }
+        let pools: Vec<_> = state
+            .media_coordinator
+            .background_pools()
+            .iter()
+            .map(|pool| pool.endpoint_id())
+            .collect();
+        let mut started = 0;
+        for group in due {
+            if scanning.contains(&group.group_id) {
+                continue;
+            }
+            let Some(&endpoint) = pools.iter().find(|id| group.endpoint_ids.contains(id)) else {
+                continue;
+            };
+            let running = automatic.entry(endpoint).or_default();
+            let allowed = if history.contains(&endpoint) {
+                1
+            } else {
+                SCANS_PER_PROVIDER
+            };
+            if *running >= allowed {
+                continue;
+            }
+            let (group_id, epoch_id) =
+                state
+                    .catalog
+                    .ensure_followed_newsgroup(endpoint, &group.group_name, true)?;
+            let next_article = state.catalog.next_new_crawl_start(epoch_id)?;
+            let job_id = JobStore(&state.catalog).enqueue(
+                JobKind::HeaderCrawl,
+                &json!({
+                    "group_id": group_id,
+                    "epoch_id": epoch_id,
+                    "group_name": group.group_name,
+                    "direction": "forward",
+                })
+                .to_string(),
+                Some(&ScheduleStore::auto_scan_key(group_id)),
+                SCAN_ATTEMPTS,
+            )?;
+            inner.scans.insert(
+                group_id,
+                Tracked {
+                    job_id,
+                    epoch_id,
+                    next_article,
+                },
+            );
+            *running += 1;
+            started += 1;
+            state
+                .events
+                .publish("job_updated", json!({"job_id":job_id,"state":"queued"}));
+        }
+        Ok(started)
+    }
+}
+
+/// The settings that stop automatic scans, without looking at the disk or the backlog.
+fn scan_policy_hold(
+    state: &AppState,
+    schedule: &WorkSchedule,
+    wall_utc: i64,
+) -> Result<Option<ScanHold>, ContractError> {
+    let coordinator = Coordinator(&state.catalog);
+    Ok(if coordinator.is_paused_all()? {
+        Some(ScanHold::PauseAll)
+    } else if coordinator.is_offline()? {
+        Some(ScanHold::Offline)
+    } else if !coordinator.is_switch_enabled("optional_automation")?
+        || !coordinator.is_switch_enabled("auto_crawl")?
+    {
+        Some(ScanHold::SwitchedOff)
+    } else if let Some(hold) = schedule.optional_hold(wall_utc) {
+        Some(match hold {
+            HoldReason::OptionalPaused => ScanHold::OptionalPaused,
+            HoldReason::QuietHours => ScanHold::QuietHours,
+        })
+    } else if state.media_coordinator.background_pools().is_empty() {
+        Some(ScanHold::NoProvider)
+    } else {
+        None
+    })
+}
+
+/// What stops automatic scans now, for display. A full disk or a backlog comes from the last pass.
+pub(crate) fn current_scan_hold(state: &AppState) -> Result<Option<ScanHold>, ContractError> {
+    let schedule = ScheduleStore(&state.catalog).load()?;
+    Ok(scan_policy_hold(state, &schedule, utc_now())?.or_else(|| {
+        state
+            .scan_hold
+            .lock()
+            .expect("scan hold lock")
+            .filter(|hold| matches!(hold, ScanHold::LowDisk | ScanHold::Backlog))
+    }))
+}
+
+/// Pauses every unfinished scan that `matches` and returns those that were not paused already.
+pub(crate) fn pause_scans(
+    state: &AppState,
+    matches: impl Fn(&bindiggity_engine::jobs::schedule::OpenScan) -> bool,
+) -> Result<Vec<JobId>, ContractError> {
+    let mut paused = Vec::new();
+    for scan in ScheduleStore(&state.catalog).open_scans()? {
+        if !scan.paused && matches(&scan) && state.jobs_runner.pause_job(scan.job_id)? {
+            paused.push(scan.job_id);
+            state.events.publish(
+                "job_updated",
+                json!({"job_id":scan.job_id,"state":"paused"}),
+            );
+        }
+    }
+    Ok(paused)
+}
+
+pub(crate) fn resume_jobs(state: &AppState, jobs: &[JobId]) -> Result<(), ContractError> {
+    for &id in jobs {
+        if JobStore(&state.catalog).resume(id)? {
+            state
+                .events
+                .publish("job_updated", json!({"job_id":id,"state":"queued"}));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AuthManager, DeploymentMode, EventBus, MediaRegistry};
+    use bindiggity_engine::catalog::SqliteCatalog;
+    use bindiggity_engine::jobs::adaptive::CADENCE_START_SECS;
+    use bindiggity_engine::jobs::schedule::{Pause, QuietHours};
+    use bindiggity_engine::nntp::{Endpoint, Pool};
+    use std::num::NonZeroUsize;
+
+    struct Fixture {
+        scheduler: Scheduler,
+        group: GroupId,
+        endpoint: ProviderEndpointId,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn pool(id: ProviderEndpointId, connections: usize) -> Arc<Pool> {
+        let endpoint = Endpoint {
+            id,
+            host: "127.0.0.1".into(),
+            port: 9,
+            server_name: "localhost".into(),
+            roots: rustls::RootCertStore::empty(),
+            credentials: None,
+            compress: false,
+        };
+        Arc::new(Pool::new(endpoint, NonZeroUsize::new(connections).unwrap()).unwrap())
+    }
+
+    fn fixture() -> Fixture {
+        let dir = std::env::temp_dir().join(format!("bindiggity_sched_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = Arc::new(SqliteCatalog::open(&dir.join("catalog.sqlite")).unwrap());
+        let (endpoint, group, _) = catalog
+            .ensure_provider_group_epoch("Example", "news.example.com", 563, "alt.binaries.test")
+            .unwrap();
+        catalog
+            .ensure_followed_newsgroup(endpoint, "alt.binaries.test", true)
+            .unwrap();
+        let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+            expected_host: "127.0.0.1:1".into(),
+            expected_origin: "http://127.0.0.1:1".into(),
+            bootstrap_nonce: crate::random_256bit_hex(),
+        });
+        let state = AppState::new(catalog, auth, EventBus::new(16), MediaRegistry::new()).unwrap();
+        state
+            .media_coordinator
+            .replace_pools(vec![pool(endpoint, 4)]);
+        Fixture {
+            scheduler: Scheduler::new(state),
+            group,
+            endpoint,
+            dir,
+        }
+    }
+
+    impl Fixture {
+        fn state(&self) -> &AppState {
+            &self.scheduler.state
+        }
+        fn store(&self) -> ScheduleStore<'_> {
+            ScheduleStore(&self.state().catalog)
+        }
+        fn pass(&self, seconds: u64) {
+            self.pass_at(seconds, self.base() + seconds as i64);
+        }
+        fn pass_at(&self, seconds: u64, wall: i64) {
+            self.scheduler
+                .pass(Duration::from_secs(seconds), wall)
+                .unwrap();
+        }
+        fn base(&self) -> i64 {
+            self.scheduler.inner.lock().unwrap().started_utc
+        }
+        fn scans(&self) -> Vec<bindiggity_engine::jobs::DurableJob> {
+            JobStore(&self.state().catalog).list().unwrap()
+        }
+        fn finish(&self, end: u64) {
+            let job = JobStore(&self.state().catalog)
+                .claim_next()
+                .unwrap()
+                .unwrap();
+            let epoch = serde_json::from_str::<serde_json::Value>(&job.payload_json).unwrap();
+            let epoch: EpochId = serde_json::from_value(epoch["epoch_id"].clone()).unwrap();
+            if end > 0 {
+                self.state()
+                    .catalog
+                    .ingest_crawl_batch(epoch, 1, end, "processed", &[])
+                    .unwrap();
+            }
+            assert!(
+                JobStore(&self.state().catalog)
+                    .complete(job.job_id)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_followed_group_is_scanned_once_per_interval() {
+        let f = fixture();
+        f.pass(0);
+        f.pass(5);
+        assert_eq!(f.scans().len(), 1, "one scan while the first is unfinished");
+        f.finish(100);
+        f.pass(10);
+        assert_eq!(f.scans().len(), 1);
+        let cadence = f.store().load_cadence().unwrap()[&f.group].clone();
+        assert_eq!(cadence.last_new_articles, Some(1));
+        f.pass(10 + CADENCE_START_SECS as u64 - 1);
+        assert_eq!(f.scans().len(), 1);
+        f.pass(10 + CADENCE_START_SECS as u64);
+        assert_eq!(f.scans().len(), 2);
+        f.finish(140);
+        f.pass(20 + CADENCE_START_SECS as u64);
+        let cadence = f.store().load_cadence().unwrap()[&f.group].clone();
+        assert_eq!(cadence.last_new_articles, Some(40));
+    }
+
+    #[test]
+    fn downtime_leads_to_one_scan_and_a_restart_adopts_the_open_one() {
+        let f = fixture();
+        f.pass(0);
+        let restarted = Scheduler::new(f.scheduler.state.clone());
+        restarted
+            .pass(Duration::from_secs(1), utc_now() + 86_400)
+            .unwrap();
+        assert_eq!(f.scans().len(), 1);
+        f.finish(10);
+        restarted
+            .pass(Duration::from_secs(90_000), utc_now())
+            .unwrap();
+        let cadence = f.store().load_cadence().unwrap()[&f.group].clone();
+        assert!(cadence.last_completed_utc.is_some());
+    }
+
+    #[test]
+    fn every_pause_level_holds_automatic_scans() {
+        let f = fixture();
+        let coordinator = Coordinator(&f.state().catalog);
+        for (key, blocked) in [
+            ("pause_all", true),
+            ("offline_mode", true),
+            ("optional_automation", false),
+            ("auto_crawl", false),
+        ] {
+            coordinator.set_switch(key, blocked, None).unwrap();
+            f.pass(0);
+            assert!(f.scans().is_empty(), "{key}");
+            assert!(current_scan_hold(f.state()).unwrap().is_some(), "{key}");
+            coordinator.set_switch(key, !blocked, None).unwrap();
+        }
+        let pause = Pause {
+            until_utc: None,
+            job_ids: Vec::new(),
+        };
+        let mut levels = vec![WorkSchedule {
+            optional: Some(pause.clone()),
+            ..Default::default()
+        }];
+        levels.push(WorkSchedule {
+            groups: [(f.group, pause.clone())].into(),
+            ..Default::default()
+        });
+        levels.push(WorkSchedule {
+            providers: [(f.endpoint, pause)].into(),
+            ..Default::default()
+        });
+        for level in levels {
+            f.store().save(&level).unwrap();
+            f.pass(0);
+            assert!(f.scans().is_empty(), "{level:?}");
+        }
+        f.store().save(&WorkSchedule::default()).unwrap();
+        f.pass(0);
+        assert_eq!(f.scans().len(), 1);
+    }
+
+    #[test]
+    fn quiet_hours_follow_the_wall_clock() {
+        let f = fixture();
+        f.store()
+            .save(&WorkSchedule {
+                quiet_hours: QuietHours {
+                    enabled: true,
+                    start_minute: 60,
+                    end_minute: 120,
+                    timezone: "UTC".into(),
+                    hold_queue: false,
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let midnight = f.base() / 86_400 * 86_400;
+        f.pass_at(0, midnight + 90 * 60);
+        assert!(f.scans().is_empty());
+        f.pass_at(1, midnight + 120 * 60);
+        assert_eq!(f.scans().len(), 1);
+    }
+
+    #[test]
+    fn a_timed_pause_ends_by_itself_and_resumes_what_it_paused() {
+        let f = fixture();
+        f.pass(0);
+        let paused = pause_scans(f.state(), |scan| scan.group_id == Some(f.group)).unwrap();
+        assert_eq!(paused.len(), 1);
+        Coordinator(&f.state().catalog)
+            .set_switch("pause_all", true, None)
+            .unwrap();
+        let until = Some(f.base() + 600);
+        f.store()
+            .save(&WorkSchedule {
+                pause_all_until_utc: until,
+                groups: [(
+                    f.group,
+                    Pause {
+                        until_utc: until,
+                        job_ids: paused,
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // The system clock jumping ahead does not shorten the pause.
+        f.pass_at(599, f.base() + 90_000);
+        assert!(Coordinator(&f.state().catalog).is_paused_all().unwrap());
+        assert_eq!(f.scans()[0].state, JobState::Paused);
+        f.pass(600);
+        assert!(!Coordinator(&f.state().catalog).is_paused_all().unwrap());
+        assert_eq!(f.scans()[0].state, JobState::Queued);
+        assert_eq!(f.store().load().unwrap(), WorkSchedule::default());
+    }
+
+    #[test]
+    fn history_keeps_its_share_of_a_provider() {
+        let f = fixture();
+        let catalog = &f.state().catalog;
+        for name in ["alt.binaries.two", "alt.binaries.three"] {
+            catalog
+                .ensure_followed_newsgroup(f.endpoint, name, true)
+                .unwrap();
+        }
+        let (group, epoch) = catalog
+            .ensure_followed_newsgroup(f.endpoint, "alt.binaries.test", true)
+            .unwrap();
+        JobStore(catalog)
+            .enqueue(
+                JobKind::HeaderCrawl,
+                &json!({"group_id":group,"epoch_id":epoch,"group_name":"alt.binaries.test","direction":"backward"}).to_string(),
+                None,
+                1,
+            )
+            .unwrap();
+        f.pass(0);
+        let automatic = |f: &Fixture| {
+            f.store()
+                .open_scans()
+                .unwrap()
+                .iter()
+                .filter(|scan| scan.automatic)
+                .count()
+        };
+        assert_eq!(automatic(&f), 1);
+        // Without history two groups are scanned at once.
+        f.finish(0);
+        f.pass(5);
+        assert_eq!(automatic(&f), 2);
+    }
+
+    #[test]
+    fn connections_start_low_and_the_learned_limit_survives_a_restart() {
+        let f = fixture();
+        let pool = f.state().media_coordinator.pools()[0].clone();
+        assert_eq!(pool.load().active_limit, 4);
+        f.pass(0);
+        assert_eq!(pool.load().active_limit, 2);
+        f.store()
+            .save_envelopes(&[(f.endpoint, (3, 4))].into())
+            .unwrap();
+        Scheduler::new(f.scheduler.state.clone())
+            .pass(Duration::ZERO, utc_now())
+            .unwrap();
+        assert_eq!(pool.load().active_limit, 3);
+        // The user's own limit always wins, and is remembered as a new environment.
+        pool.set_connection_limit(1);
+        f.pass(5);
+        assert_eq!(pool.load().active_limit, 1);
+        f.store()
+            .save(&WorkSchedule {
+                fixed_connections: true,
+                ..Default::default()
+            })
+            .unwrap();
+        pool.set_connection_limit(4);
+        f.pass(10);
+        assert_eq!(pool.load().active_limit, 4);
+    }
+}

@@ -22,7 +22,6 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   color: var(--accent-text); background: var(--accent); border-color: var(--accent);
 }
 .nav-rail button[aria-current="page"]:hover { background: var(--rail-active-bg); color: var(--rail-active-text); }
-.content-tabs [role="tab"][aria-selected="true"]:hover { background: var(--accent-fill); color: var(--accent-text); }
 .data-table .card-actions button:not(:disabled):hover {
   background: var(--accent-soft); color: var(--text); border-color: var(--accent);
 }
@@ -162,4 +161,4 @@ h1[tabindex="-1"]:focus:not(:focus-visible) { outline: none; box-shadow: none; }
   background: var(--surface);
   border: 1px solid var(--border-soft);
 }
-dialog.group-removal { max-width: min(34rem, calc(100vw - 2rem)); border-radius: var(--panel-radius); padding: calc(var(--panel-pad) + 10px); }
+dialog.group-removal { border: 1px solid var(--border-soft); background: var(--surface); color: var(--text); max-width: min(34rem, calc(100vw - 2rem)); border-radius: var(--panel-radius); padding: calc(var(--panel-pad) + 10px); }

@@ -13,6 +13,17 @@ export interface BrowsePage {
   retry: () => void;
 }
 
+/** A crawl or download can commit while a first page is read. The page has no position to lose, so read it again. */
+async function firstPageRetries<T>(read: () => Promise<T>, firstPage: boolean, stillCurrent: () => boolean): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try { return await read(); }
+    catch (err) {
+      if (!firstPage || attempt === 4 || !(err instanceof ApiError) || err.status !== 409 || !stillCurrent()) throw err;
+      await new Promise(resolve => setTimeout(resolve, attempt * 100));
+    }
+  }
+}
+
 // Keep one owner of the catalog page so the shell, inspector and viewer see the same publication.
 export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (message: string) => void, autoLoad = true): BrowsePage {
   const identity = JSON.stringify(query);
@@ -37,7 +48,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     async function load() {
       try {
         if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
-        let result = await request(cursor);
+        let result = await firstPageRetries(() => request(cursor), cursor === null, () => active);
         // A selective filter over a huge newsgroup can examine many files before the first match.
         while (active && !result.items.length && result.next_cursor) {
           latest.current.onStatus("Still searching…");

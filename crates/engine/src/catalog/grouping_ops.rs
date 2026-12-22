@@ -10,6 +10,7 @@ use bindiggity_contracts::{ContentType, ContractError, FileId, QueryPublicationM
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupingRefreshSummary {
@@ -192,6 +193,24 @@ impl SqliteCatalog {
         content_type: ContentType,
         block_cap: usize,
     ) -> Result<GroupingRefreshSummary, ContractError> {
+        self.refresh_grouping_cancellable(content_type, block_cap, &AtomicBool::new(false))
+    }
+
+    /// Everything happens in one transaction, so a refresh that sees `cancel`
+    /// rolls back and leaves the published sets untouched.
+    pub fn refresh_grouping_cancellable(
+        &self,
+        content_type: ContentType,
+        block_cap: usize,
+        cancel: &AtomicBool,
+    ) -> Result<GroupingRefreshSummary, ContractError> {
+        let check_cancel = || {
+            if cancel.load(Ordering::Acquire) {
+                Err(persistence("cancelled by user"))
+            } else {
+                Ok(())
+            }
+        };
         let clamped_cap = block_cap.clamp(2, 10_000);
         let ct_name = content_type_name(content_type);
         let mut handle = self.lock()?;
@@ -239,6 +258,7 @@ impl SqliteCatalog {
         for (raw_set_id, user_confirmed, membership_locked, sequence_locked, raw_key) in
             existing_sets
         {
+            check_cancel()?;
             let set_id = SetId(raw_set_id);
             let mut members = Vec::new();
             {
@@ -323,7 +343,10 @@ impl SqliteCatalog {
                     ))
                 })
                 .map_err(persistence)?;
-            for row in frows {
+            for (index, row) in frows.enumerate() {
+                if index.is_multiple_of(1024) {
+                    check_cancel()?;
+                }
                 let (raw_fid, filename, subject, sender) = row.map_err(persistence)?;
                 let fid = FileId(raw_fid);
                 if non_keyed_members.contains(&fid) {
@@ -348,6 +371,7 @@ impl SqliteCatalog {
         let mut seen_keys = HashSet::new();
 
         for (gk, members) in &grouped.groups {
+            check_cancel()?;
             let encoded = gk.encode();
             seen_keys.insert(encoded.clone());
             if let Some((set_id, membership_locked, _user_confirmed, old_members)) =
@@ -432,6 +456,7 @@ impl SqliteCatalog {
         }
 
         for (encoded, (set_id, membership_locked, user_confirmed, _)) in &existing_by_key {
+            check_cancel()?;
             if !*membership_locked && !*user_confirmed && !seen_keys.contains(encoded) {
                 cleanup_deleted_set_policies(&tx, set_id.get())?;
                 tx.execute("DELETE FROM set_members WHERE set_id = ?1", [set_id.get()])

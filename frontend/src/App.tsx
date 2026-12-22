@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ApiClient, ApiError, errorText } from "./api";
+import { ApiClient, ApiError, arrayField, errorText } from "./api";
 import {
   buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type BookmarkDto, type ContentType,
-  type DecimalId, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec,
+  type DecimalId, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec, type WatchNoticeDto,
 } from "./contracts";
 import { type AppearancePreferences, applyAppearanceToDocument, loadAppearancePreferences, saveAppearancePreferences } from "./skins";
 import { AppShell, isBrowseSection, LIBRARY_SECTIONS, type WorkspaceSection } from "./components/AppShell";
@@ -13,6 +13,9 @@ import { BrowseView, useBrowsePage, type BrowseQuery } from "./components/Browse
 import { publicationKey } from "./components/browseCatalog";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
 import { MediaViewerDialog } from "./components/MediaViewerDialog";
+import { DetachedViewer } from "./viewer/DetachedViewer";
+import { viewerIdFromLocation, type ViewerState } from "./viewer/handoff";
+import { useDetachedWindows } from "./viewer/useDetachedWindows";
 import { NewsgroupsView } from "./components/NewsgroupsView";
 import { RulesReviewView } from "./components/RulesReviewView";
 import { SavedViewsPanel } from "./components/SavedViewsPanel";
@@ -78,6 +81,11 @@ function useThreadLevels(client: ApiClient, autoLoad: boolean, onStatus: (messag
   return { threadLevels, onThreadLevelsChange };
 }
 
+/** The payload of a server event, or an empty object when it cannot be read. */
+function eventData(event: Event): unknown {
+  try { return JSON.parse((event as MessageEvent<string>).data) ?? {}; } catch { return {}; }
+}
+
 function onlyContentType(expr: MemberExpr): boolean {
   if (expr.node === "leaf") return expr.value.field === "content_type";
   if (expr.node === "not") return onlyContentType(expr.value);
@@ -140,6 +148,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const signingOut = useRef(false);
+  const [detachedId] = useState(() => viewerIdFromLocation(window.location));
   const [attempt, setAttempt] = useState(0);
 
   const [appearance, setAppearance] = useState(loadAppearancePreferences);
@@ -238,6 +247,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
     errorMessage={authError ?? "Unable to determine the session mode."} onRetryStatus={() => setAttempt(n => n + 1)} />;
   if (authState === "unauthenticated" && authMode) return <AuthGate mode={authMode} busy={authBusy} errorMessage={authError}
     onLogin={authenticate} onBootstrap={authenticate} onRetryStatus={() => setAttempt(n => n + 1)} />;
+  if (detachedId !== null) return <DetachedViewer id={detachedId} client={client} onExpired={expire} />;
   return <Workspace source={client} autoLoad={autoLoad} onExpired={expire} sessionMode={authMode}
     appearance={appearance} onAppearanceChange={changeAppearance}
     signOut={typeof client.logout === "function" ? signOut : undefined} signingOut={authBusy} />;
@@ -298,9 +308,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     setFacetRevision(revision => revision + 1);
   }, []);
   const sectionRef = useRef(section);
+  const resultStatus = useRef("");
   sectionRef.current = section;
   const setBrowseStatus = useCallback((msg: string) => {
-    if (isBrowseSection(sectionRef.current)) setStatus(msg);
+    if (isBrowseSection(sectionRef.current)) { setStatus(msg); resultStatus.current = msg; }
   }, []);
   const page = useBrowsePage(client, query, setBrowseStatus, autoLoad);
   const snapshot = JSON.stringify(query) + "/" + publicationKey(page.result?.meta);
@@ -308,7 +319,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const selected = selection?.snapshot === snapshot ? selection.ids : [];
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [item, setItem] = useState<InspectorItem | null>(null);
-  const [viewer, setViewer] = useState<{file: FileRowDto; sequence?: readonly FileRowDto[]; setId?: DecimalId} | null>(null);
+  const [viewer, setViewer] = useState<{file: FileRowDto; sequence?: readonly FileRowDto[]; setId?: DecimalId; resume?: ViewerState} | null>(null);
+  const [viewerDocked, setViewerDocked] = useState(false);
   const [protect, setProtect] = useState<FileRowDto | null>(null);
   const jumpRequest = useRef(0);
   const { toast, onUndoNotice } = useUndoNotice();
@@ -323,10 +335,15 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const groups = useResource(() => inventoryResponse(client.listGroups(), "groups"), autoLoad);
   const switches = useResource(() => inventoryResponse(client.listAutomationSwitches(), "switches"), autoLoad);
   const hidden = useResource(() => inventoryResponse(client.listHiddenFiles(), "files"), autoLoad);
+  const watches = useResource(() => inventoryResponse(client.listWatches(), "watches"), autoLoad && typeof client.listWatches === "function");
+  const [watchRevision, setWatchRevision] = useState(0);
+  const [usageRevision, setUsageRevision] = useState(0);
+  const reviewCount = watches.data?.watches.reduce((sum, watch) => sum + watch.new_items, 0) || null;
   const refreshTransfers = useRef(transfers.refresh);
   refreshTransfers.current = transfers.refresh;
   const { refresh: refreshGroups } = groups;
   const { refresh: refreshSwitches } = switches;
+  const { refresh: refreshWatches } = watches;
   useEffect(() => {
     if (!liveUpdates) return;
     const events = new EventSource("/api/v1/events", { withCredentials: true });
@@ -336,7 +353,21 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     events.addEventListener("automation_updated", refreshSwitches);
     events.addEventListener("catalog_updated", markCatalogUpdated);
     events.addEventListener("policy_updated", markCatalogUpdated);
+    events.addEventListener("provider_usage_updated", () => setUsageRevision(n => n + 1));
+    const watchesChanged = () => { setWatchRevision(n => n + 1); void refreshWatches(); };
+    events.addEventListener("watch_matches", event => {
+      watchesChanged();
+      const notices = arrayField<WatchNoticeDto>(eventData(event), "watches");
+      if (notices.length) setStatus(notices.map(n => `${n.name}: ${n.new_items.toLocaleString()} new ${n.new_items === 1 ? "file" : "files"} to review`).join(". ") + ".");
+    });
+    events.addEventListener("backup_created", () => setStatus("The daily backup was created."));
+    events.addEventListener("blocked_copies_deleted", event => {
+      const { deleted_files, kept_files } = eventData(event) as { deleted_files?: number; kept_files?: number };
+      setStatus(`Deleted ${deleted_files ?? 0} downloaded copies of blocked files.` + (kept_files ? ` ${kept_files} could not be deleted.` : ""));
+      refreshJobs();
+    });
     events.addEventListener("resync_required", () => {
+      watchesChanged(); setUsageRevision(n => n + 1);
       refreshJobs(); void refreshGroups(); void refreshSwitches(); markCatalogUpdated();
     });
     events.addEventListener("revoked", onExpired);
@@ -347,7 +378,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       }
     });
     return () => events.close();
-  }, [liveUpdates, client, refreshGroups, refreshSwitches, markCatalogUpdated, onExpired]);
+  }, [liveUpdates, client, refreshGroups, refreshSwitches, refreshWatches, markCatalogUpdated, onExpired]);
 
   const scope = query.ast.scope;
   useEffect(() => {
@@ -372,8 +403,11 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   function leave(next: WorkspaceSection) {
     if (next === section) return;
     jumpRequest.current++;
-    setFocusJob(null); setViewer(null); setProtect(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
-    if (!isBrowseSection(next)) setInspectorOpen(false);
+    setFocusJob(null); if (!viewerDocked) setViewer(null); setProtect(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
+    if (!isBrowseSection(next)) {
+      setInspectorOpen(false);
+      setStatus(shown => shown === resultStatus.current ? "" : shown);
+    }
   }
   function navigate(next: WorkspaceSection) {
     leave(next);
@@ -425,10 +459,25 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       if (version === jumpRequest.current && mounted.current) setStatus(errorText(err, "Bookmarked file is unavailable."));
     }
   }
+  /** Opens a review item over the inbox, so that closing it returns there. */
+  async function openFile(id: DecimalId) {
+    const version = ++jumpRequest.current;
+    try {
+      const file = await client.getFile(id);
+      if (version === jumpRequest.current && mounted.current) openViewer(file);
+    } catch (err) {
+      if (version === jumpRequest.current && mounted.current) setStatus(errorText(err, "This file is no longer in the catalog."));
+    }
+  }
   const actions = { client, onStatus: setStatus, onRefresh: workChanged, onUndoNotice, onViewJob: viewJob,
     onProtect: (file: FileRowDto) => { navigate("rules"); setProtect(file); },
     onUnavailable: (id: DecimalId) => { setItem(current => current && "file_id" in current && current.file_id === id ? null : current); },
   };
+  const detach = useDetachedWindows({
+    onAdopted: () => setViewer(null),
+    onReturned: state => { setViewerDocked(false); setViewer({ file: state.sequence[state.index], resume: state }); },
+    onProtect: actions.onProtect, onViewJob: viewJob, onRefresh: workChanged,
+  });
   const offline = switches.data?.switches.find(s => s.switch_key === "offline_mode");
   const paused = switches.data?.switches.find(s => s.switch_key === "pause_all");
   // Set mutations can return an identity before the next catalog page contains its metadata.
@@ -439,8 +488,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const activeCrawls = jobsError ? null : transfers.summary?.filter(j => j.kind === "header_crawl" && j.state === "running").length ?? null;
   const followedCount = groups.data?.groups.filter(g => g.followed).length ?? null;
   return <AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
-    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} hiddenCount={hidden.data?.files.length ?? null}
-    catalogCount={page.result?.total_distinct ?? null} offlineMode={offline?.enabled} pauseAll={paused?.enabled}
+    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
+    catalogCount={isBrowseSection(section) ? page.result?.total_distinct ?? null : null} offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")}
     onProviders={() => settings("Providers")} sessionMode={sessionMode}
     transfersStale={!!jobsError} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
@@ -449,6 +498,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       matching={page.result?.total_distinct ?? null} projection={query.ast.projection} /> : undefined}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
+        docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
         onClose={() => setViewer(null)} onSessionCheck={checkMediaSession} />}
       {toast}
     </>}
@@ -469,7 +519,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         navigate("groups");
         const scope = query.ast.scope;
         if (scope.scope === "group") setGroupDraft(groups.data?.groups.find(g => g.group_id === scope.value)?.group_name ?? "");
-      }} onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")}
+      }} onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} onManagePresets={() => showTransfers("Presets")}
       initialSelection={selected} onSelectionChange={(_, ids) => setSelection({ snapshot, ids })} />}
     {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null}
       error={[groups.error, providers.error].filter(Boolean).join(" ")} refresh={() => { void groups.refresh(); void providers.refresh(); }}
@@ -478,13 +528,14 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       const levels = readThreadLevels(threadConfig);
       if (levels) threadPreferences.onThreadLevelsChange(levels);
       changeQuery({ ast, phrase: "", branch: null }); setPresentation(layout); navigate("discover");
-    }} onJump={jump} />}
+    }} onJump={jump} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
+      onOpenFile={id => void openFile(id)} />}
     {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}
       setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} focusJob={focusJob}
       {...{ downloadFilter, setDownloadFilter }} selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} />}
     {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} />}
-    {section === "settings" && <SettingsView {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
+    {section === "settings" && <SettingsView usageRevision={usageRevision} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       catalogRevision={page.result?.meta.catalog_revision} onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}

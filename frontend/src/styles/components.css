@@ -183,7 +183,7 @@ button.link-button:not(:disabled):hover { background: transparent; text-decorati
 .confirm-inline { display: contents; }
 .confirm-box {
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2);
-  border: 1px solid var(--danger); border-radius: var(--control-radius); padding: var(--space-2) var(--space-3); margin-top: var(--space-2);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); border-radius: var(--control-radius); padding: var(--space-2) var(--space-3); margin-top: var(--space-2);
   background: var(--danger-soft);
 }
 .confirm-box > span:first-child { flex: 1 1 14rem; }

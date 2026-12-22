@@ -15,6 +15,8 @@ pub(super) enum Grouping {
     Month,
     Age,
     Size,
+    Resolution,
+    Duration,
     SetStatus,
     ReleaseSet,
     SubjectPattern,
@@ -85,6 +87,8 @@ impl Grouping {
             Self::Attribute(field) => Some(field),
             Self::Day | Self::Month | Self::Age => Some(AttributeKey::PostDateUtc),
             Self::Size => Some(AttributeKey::SizeBytes),
+            Self::Resolution => Some(AttributeKey::PixelCount),
+            Self::Duration => Some(AttributeKey::DurationMs),
             _ => None,
         }
     }
@@ -97,6 +101,22 @@ impl Grouping {
                 ("10-100MB", (Some(10_000_000), Some(99_999_999))),
                 ("100MB-1GB", (Some(100_000_000), Some(999_999_999))),
                 (">=1GB", (Some(1_000_000_000), None)),
+            ];
+        }
+        if self == Self::Resolution {
+            return vec![
+                ("<0.5 MP", (Some(0), Some(499_999))),
+                ("0.5-2 MP", (Some(500_000), Some(1_999_999))),
+                ("2-8 MP", (Some(2_000_000), Some(7_999_999))),
+                (">=8 MP", (Some(8_000_000), None)),
+            ];
+        }
+        if self == Self::Duration {
+            return vec![
+                ("<1 min", (Some(0), Some(59_999))),
+                ("1-10 min", (Some(60_000), Some(599_999))),
+                ("10-60 min", (Some(600_000), Some(3_599_999))),
+                (">=60 min", (Some(3_600_000), None)),
             ];
         }
         // Future posts belong to the youngest bucket. Skip intervals preceding i64::MIN.
@@ -119,6 +139,7 @@ impl Grouping {
             Self::Attribute(AttributeKey::GroupName) => "Unknown / NZB",
             Self::Attribute(AttributeKey::SetTag) => "Untagged / Ungrouped",
             Self::ReleaseSet => "Ungrouped",
+            _ if self.field().is_some_and(AttributeKey::is_media) => "No value read",
             _ => "Unknown",
         }
     }
@@ -132,10 +153,18 @@ impl Grouping {
     ) -> Option<MemberExpr> {
         let field = self.field()?;
         let Some(value) = value else {
+            if field.is_media() {
+                // This bucket also holds files the attribute cannot apply to.
+                return Some(MemberExpr::Or(vec![
+                    MemberExpr::Leaf(FieldPredicate::IsUnknown { field }),
+                    MemberExpr::Leaf(FieldPredicate::IsNotApplicable { field }),
+                    MemberExpr::Leaf(FieldPredicate::HasConflict { field }),
+                ]));
+            }
             return Some(MemberExpr::Leaf(FieldPredicate::IsUnknown { field }));
         };
         let bounds = match self {
-            Self::Age | Self::Size => {
+            Self::Age | Self::Size | Self::Resolution | Self::Duration => {
                 self.ranges(now)
                     .into_iter()
                     .find(|(label, _)| *label == value)?
@@ -241,10 +270,10 @@ impl Population {
     }
 
     fn range_expression(&mut self, key: Grouping) -> String {
-        let col = if key == Grouping::Age {
-            "f.post_date_utc"
-        } else {
-            "f.known_bytes"
+        let col = match key {
+            Grouping::Age => "f.post_date_utc".to_owned(),
+            Grouping::Size => "f.known_bytes".to_owned(),
+            _ => key.field().map(query::scalar).unwrap_or_default(),
         };
         let mut case = String::from("CASE");
         for (label, (lower, upper)) in key.ranges(self.now) {
@@ -285,7 +314,7 @@ impl Population {
                 let month_only = i32::from(key == Month);
                 format!("local_calendar_key(f.post_date_utc,{offset},{month_only})")
             }
-            Age | Size => self.range_expression(key),
+            Age | Size | Resolution | Duration => self.range_expression(key),
             SubjectPattern => "subject_stem(f.normalized_subject)".into(),
         }
     }

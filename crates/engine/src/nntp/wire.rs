@@ -1,4 +1,4 @@
-use super::{Error, Result};
+use super::{Error, Result, Tap};
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::DeflateEncoder};
 use std::{io::Write, mem, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,6 +13,9 @@ pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Wire {
     tls: TlsStream<TcpStream>,
+    tap: Tap,
+    /// Received bytes not yet charged to the bandwidth cap.
+    owed: u64,
     encoder: Option<DeflateEncoder<Vec<u8>>>,
     decoder: Option<Decompress>,
     raw: Vec<u8>,
@@ -23,9 +26,11 @@ pub(super) struct Wire {
 }
 
 impl Wire {
-    pub(super) fn new(tls: TlsStream<TcpStream>) -> Self {
+    pub(super) fn new(tls: TlsStream<TcpStream>, tap: Tap) -> Self {
         Self {
             tls,
+            tap,
+            owed: 0,
             encoder: None,
             decoder: None,
             raw: Vec::new(),
@@ -43,7 +48,6 @@ impl Wire {
         self.decoder = Some(Decompress::new(false));
     }
 
-    #[cfg(test)]
     pub(super) fn compressed(&self) -> bool {
         self.encoder.is_some() && self.decoder.is_some()
     }
@@ -56,6 +60,7 @@ impl Wire {
             enc.flush()?;
             data = mem::take(enc.get_mut());
         }
+        self.tap.record(data.len());
         timeout(IO_TIMEOUT, async {
             self.tls.write_all(&data).await?;
             self.tls.flush().await
@@ -99,6 +104,8 @@ impl Wire {
             if n == 0 {
                 return Err(Error::Interrupted);
             }
+            self.tap.record(n);
+            self.owed += n as u64;
             if self.decoder.is_none() {
                 self.plain.extend_from_slice(&chunk[..n]);
                 return Ok(());
@@ -109,7 +116,14 @@ impl Wire {
         }
     }
 
+    /// Waits for the bandwidth cap. Call it before each timed read, not inside one: waiting for
+    /// the cap is not a stalled server.
+    pub(super) async fn settle(&mut self) {
+        self.tap.governor.pay(mem::take(&mut self.owed)).await;
+    }
+
     pub(super) async fn line(&mut self) -> Result<Vec<u8>> {
+        self.settle().await;
         timeout(IO_TIMEOUT, self.read_line())
             .await
             .map_err(|_| Error::Interrupted)?

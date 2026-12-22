@@ -1,9 +1,10 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { type ApiClient, errorText } from "../api";
 import type { ArchiveEntryDto, DecimalId, FileRowDto } from "../contracts";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes } from "./StorageBackupPanel";
+import { PresetDownloadDialog } from "./PresetDownloads";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
 import type { UndoNotice } from "./UndoToast";
 
@@ -52,10 +53,19 @@ export function PhotoThumbnail({ client, file }: { client: ApiClient; file: File
   return <img loading="lazy" className="photo-thumbnail" src={url} alt={fileName(file)} onError={() => setFailedUrl(url)} />;
 }
 
-export function FileMetadata({ file }: { file: FileRowDto }) {
+export function FileMetadata({ client, file }: { client: ApiClient; file: FileRowDto }) {
+  // The list carries the subject folded for matching. The posted one is read for this file alone.
+  const [posted, setPosted] = useState<{ id: DecimalId; subject: string } | null>(null);
+  useEffect(() => {
+    let current = true;
+    client.getFile(file.file_id).then(row => {
+      if (current && row.original_subject) setPosted({ id: file.file_id, subject: row.original_subject });
+    }).catch(() => { /* The folded subject stays. */ });
+    return () => { current = false; };
+  }, [client, file.file_id]);
   const rows = [
-    ["File ID", file.file_id], ["Filename", file.display_filename], ["Subject", file.normalized_subject],
-    ["Sender", file.normalized_sender], ["Type", file.content_type], ["Extension", file.extension],
+    ["File ID", file.file_id], ["Filename", file.display_filename], ["Subject", posted?.id === file.file_id ? posted.subject : file.normalized_subject],
+    ["Sender", file.normalized_sender], ["Type", file.content_type.charAt(0).toUpperCase() + file.content_type.slice(1)], ["Extension", file.extension],
     ["Size", file.known_bytes === null ? null : `${formatBytes(file.known_bytes)} (${file.known_bytes.toLocaleString()} bytes)`],
     ["Posted", file.post_date_utc === null ? null : new Date(file.post_date_utc * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })],
     ["Completeness", COMPLETENESS[file.completeness]?.label ?? file.completeness.replaceAll("_", " ")],
@@ -102,6 +112,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
   const options = useRef<HTMLDetailsElement>(null);
   const [invalidPath, setInvalidPath] = useState(false);
   const [queuedJob, setQueuedJob] = useState<DecimalId | null>(null);
+  const [presetOpen, setPresetOpen] = useState(false);
   const removed = () => { onUnavailable(id); onRefresh(); };
   return <div className="file-actions" aria-busy={busy}>
     <div className="primary-actions"><button type="button" className="primary-btn" disabled={busy} onClick={() => run(async () => {
@@ -122,6 +133,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
         aria-describedby={invalidPath ? pathErrorId : undefined}
         onChange={e => { setDestination(e.target.value); setInvalidPath(false); }} /></label>
       {invalidPath && <p role="alert" id={pathErrorId}>Enter a relative path without a drive prefix or parent directory (..).</p>}
+      {typeof client.previewPreset === "function" && <button type="button" onClick={() => setPresetOpen(true)}>Use a Destination Preset…</button>}
     </details>
     <div className="secondary-actions"><button type="button" disabled={busy} onClick={() => run(async () => {
       await client.createBookmark({ target_kind: "file", target_id: id, label: name }); onStatus("Bookmarked " + name);
@@ -140,6 +152,9 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
     <ConfirmButton label="Purge Metadata" target={id} disabled={busy} description={`Remove catalog metadata for ${name} (file ${id})?`}
       onConfirm={() => run(async () => { await client.purgeFileMetadata(id); onStatus("Purged metadata for " + name); removed(); })} /></div>
     {error && <p role="alert">{error}</p>}
+    {presetOpen && <PresetDownloadDialog client={client} fileIds={[id]} onClose={() => setPresetOpen(false)} onQueued={jobs => {
+      setQueuedJob(jobs[0]?.job_id ?? null); onStatus(`Queued ${jobs.length} download job(s) for ${name}.`); onRefresh();
+    }} />}
   </div>;
 }
 

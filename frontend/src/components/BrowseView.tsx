@@ -8,11 +8,13 @@ import { CompletenessBadge, FileTypeIcon, fileName, PhotoThumbnail, relativeAge,
 import { ConfirmButton } from "./ConfirmButton";
 import { FolderIcon, GroupsIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
   ChevronLeftIcon, ChevronRightIcon, GaugeIcon } from "./Icons";
+import { collapseDuplicates, StatusBadges, useFileStatuses } from "./FileEvidence";
+import { PresetDownloadDialog } from "./PresetDownloads";
 import { formatBytes } from "./StorageBackupPanel";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
-import { editableTarget, ignoreKey, openPopover } from "./interaction";
+import { editableTarget, ignoreKey, openPopover, MODAL_SELECTOR } from "./interaction";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 
 interface BrowsePage extends CatalogPage { pageNumber?: number }
@@ -59,6 +61,7 @@ export interface BrowseViewProps {
   onProviders: () => void;
   initialSelection?: readonly DecimalId[];
   onImportNzb: () => void;
+  onManagePresets?: () => void;
   onSelectionChange?: (projection: "sets" | "files", ids: readonly DecimalId[]) => void;
 }
 
@@ -74,6 +77,7 @@ export function BrowseMetrics({ followedCount, matching, activeCrawls, projectio
 }
 
 interface FrozenManifest extends SelectionResponse { kind: ActionKind; count: number; exportIds?: DecimalId[] }
+const NO_IDS: readonly DecimalId[] = [];
 function rowId(row: Row) { return "file_id" in row ? row.file_id : row.set_id; }
 function rowKey(row: Row) { return ("file_id" in row ? "file:" : "set:") + rowId(row); }
 function rowName(row: Row) { return "file_id" in row ? fileName(row) : row.title ?? "Set " + row.set_id; }
@@ -136,6 +140,7 @@ export function BrowseView(props: BrowseViewProps) {
   useEffect(() => { if (props.threadLevels) setLevels(props.threadLevels); }, [props.threadLevels]);
   const [allTypes, setAllTypes] = useState(false);
   const [size, setSize] = useState(236);
+  const [collapse, setCollapse] = useState(false);
   const [manifest, setManifest] = useState<FrozenManifest | null>(null);
   const merged = useRef<{ key: string; id: DecimalId } | null>(null);
   const { query, page, showContentTabs = true } = props;
@@ -157,12 +162,13 @@ export function BrowseView(props: BrowseViewProps) {
       if (content_type !== query.ast.content_type) props.onQueryChange({ ...query, branch: null, ast: { ...query.ast, content_type } });
     }} />}
     <div {...panel}>
-      <QueryControls {...props} grouping={grouping} onGrouping={setGrouping} hierarchy={page.result?.hierarchy ?? []} thumbnailSize={size} onThumbnailSize={setSize} />
+      <QueryControls {...props} grouping={grouping} onGrouping={setGrouping} hierarchy={page.result?.hierarchy ?? []} thumbnailSize={size} onThumbnailSize={setSize}
+        collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? setCollapse : undefined} />
       <CategoryFacetsPanel {...props} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
       <Results key={snapshot + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice}
-        onSelectionChange={(projection, ids) => { lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids); }} grouping={grouping} size={size} manifest={manifest} onManifest={setManifest}
+        onSelectionChange={(projection, ids) => { lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids); }} grouping={grouping} collapse={collapse} size={size} manifest={manifest} onManifest={setManifest}
         initialSelection={merged.current?.key === snapshot ? [merged.current.id] : lastSelectionScope.current === selectionScope ? [...(props.initialSelection ?? [])] : []}
         onMerged={(id, meta) => { merged.current = { key: queryKey + "/" + publicationKey(meta), id }; }} />
     </div>{undo.toast}
@@ -171,6 +177,7 @@ export function BrowseView(props: BrowseViewProps) {
 
 function Results(props: BrowseViewProps & {
   grouping: PageGrouping;
+  collapse: boolean;
   size: number;
   manifest: FrozenManifest | null;
   onManifest: (manifest: FrozenManifest | null) => void;
@@ -181,10 +188,15 @@ function Results(props: BrowseViewProps & {
 }) {
   const { client, query, page, presentation, manifest } = props;
   const { result } = page;
-  const {items, headings} = useMemo(() => {
-    const rows = result?.items ?? [];
+  const fileIds = useMemo(() => (result?.items ?? []).flatMap(row => "file_id" in row ? [row.file_id] : []), [result]);
+  const statuses = useFileStatuses(client, presentation === "threaded" ? NO_IDS : fileIds);
+  const [unfolded, setUnfolded] = useState<ReadonlySet<DecimalId>>(new Set());
+  const {items, headings, copies} = useMemo(() => {
+    const folded = collapseDuplicates(result?.items ?? [], row => props.collapse && "file_id" in row ? statuses.get(row.file_id) : undefined);
+    const copies = folded.hidden;
+    const rows = folded.rows.flatMap(row => unfolded.has(rowId(row)) ? [row, ...copies.get(row)?.copies ?? []] : [row]);
     const headings = new Map<Row,string>();
-    if (query.ast.projection === "sets" || props.grouping === "None") return {items: rows, headings};
+    if (query.ast.projection === "sets" || props.grouping === "None") return {items: rows, headings, copies};
     const groups = new Map<string, Row[]>();
     for (const row of rows) {
       if (!("file_id" in row)) continue;
@@ -196,8 +208,8 @@ function Results(props: BrowseViewProps & {
       groups.get(label)!.push(row);
     }
     for (const [label, members] of groups) headings.set(members[0], label + " · " + members.length + " on this page");
-    return {items: [...groups.values()].flat(), headings};
-  }, [result, props.grouping, query.ast.projection]);
+    return {items: [...groups.values()].flat(), headings, copies};
+  }, [result, props.grouping, query.ast.projection, props.collapse, statuses, unfolded]);
   const [selected, setSelected] = useState<DecimalId[]>(props.initialSelection);
   const [singletons, setSingletons] = useState<DecimalId[]>([]);
   const totalSelected = selected.length + singletons.length;
@@ -207,6 +219,7 @@ function Results(props: BrowseViewProps & {
   const [notice, setNotice] = useState<UndoNotice | null>(null);
   const [kind, setKind] = useState<ActionKind>("download_matching");
   const [xml, setXml] = useState<string | null>(null);
+  const [presetFiles, setPresetFiles] = useState<DecimalId[] | null>(null);
   const { run, busy, error } = useOperation();
   const singleChar = useSingleCharacterShortcuts();
   const list = useRef<HTMLDivElement>(null);
@@ -248,7 +261,7 @@ function Results(props: BrowseViewProps & {
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
       if (event.key !== "Escape" || ignoreKey(event) || event.altKey || event.ctrlKey || event.shiftKey ||
-        busy || !totalSelected || editableTarget(event.target) || openPopover() || document.querySelector("dialog[open]")) return;
+        busy || !totalSelected || editableTarget(event.target) || openPopover() || document.querySelector(MODAL_SELECTOR)) return;
       const main = list.current?.closest("main");
       if (!main || main.inert || !(event.target === document || event.target === document.body || main === event.target ||
         (event.target instanceof Node && list.current?.contains(event.target)))) return;
@@ -311,6 +324,12 @@ function Results(props: BrowseViewProps & {
     const file = "file_id" in item ? item : null;
     const set = "set_id" in item ? item : null;
     const singleton = file?.is_singleton && query.ast.projection === "sets" ? <span className="badge">Singleton</span> : null;
+    const copyInfo = copies.get(item);
+    const unfoldedHere = unfolded.has(id);
+    const evidenceBadges = file && <><StatusBadges status={statuses.get(file.file_id)} />
+      {copyInfo && <button type="button" className="badge badge-info" aria-expanded={unfoldedHere} title={copyInfo.reason}
+        aria-label={`${unfoldedHere ? "Hide" : "Show"} ${copyInfo.copies.length} more ${copyInfo.copies.length === 1 ? "copy" : "copies"} of ${name}: ${copyInfo.reason}`}
+        onClick={() => setUnfolded(old => { const next = new Set(old); if (!next.delete(id)) next.add(id); return next; })}>+{copyInfo.copies.length} {copyInfo.copies.length === 1 ? "copy" : "copies"}</button>}</>;
     const isSelected = (file && query.ast.projection === "sets" ? singletons : selected).includes(id);
     const check = <input type="checkbox" disabled={busy} aria-label={`Select ${file ? "file" : "set"} ${name}`}
       checked={isSelected} onChange={() => toggleRow(item)} />;
@@ -340,7 +359,7 @@ function Results(props: BrowseViewProps & {
       },
       onFocus: () => { setActive(key); props.onActiveItem(item); },
       onKeyDown: (e: KeyboardEvent<HTMLElement>) => keydown(e, index) };
-    if (presentation === "details") return <tr key={id} {...attrs}><td>{check}</td><th scope="row"><span className="cell-name">{icon} {title} {singleton}</span></th>
+    if (presentation === "details") return <tr key={id} {...attrs}><td>{check}</td><th scope="row"><span className="cell-name">{icon} {title} {singleton}{evidenceBadges}</span></th>
       <td>{source}</td><td>{file ? <span className="cell-status"><CompletenessBadge file={file} />{[file.extension?.toUpperCase(),
         file.known_bytes === null ? null : formatBytes(file.known_bytes), file.availability.replaceAll("_", " ")].filter(Boolean).join(" · ")}</span> : evidence}</td>
       <td>{actions}</td></tr>;
@@ -362,6 +381,7 @@ function Results(props: BrowseViewProps & {
           <span>Sender: <b>{sender ?? (set && sample === null ? "…" : "Unknown")}</b></span>
           {(scopeGroup || set?.set_tag) && <span>{scopeGroup ? "Group" : "Tag"}: <b>{scopeGroup ?? set?.set_tag}</b></span>}
         </div>
+        {evidenceBadges && <div className="card-evidence">{evidenceBadges}</div>}
         <div className="card-facts">{facts.filter(Boolean).map((fact, i) => <span key={i}>{fact}</span>)}</div>
         {file && file.availability !== "available" && <span className="status-banner">Availability: {file.availability.replaceAll("_", " ")}</span>}
       </div>
@@ -421,6 +441,15 @@ function Results(props: BrowseViewProps & {
           props.onMerged(r.target_set_id, r.meta); setSelected([r.target_set_id]); props.onInspectSet(r.target_set_id); props.onRefresh();
         })} />}
       {selectionProjection === "files" && selected.length > 0 && <button type="button" disabled={busy || flatPagePending} onClick={() => run(() => exportNzb(selected))}>Export Selected NZB</button>}
+      {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || flatPagePending}
+        onClick={() => setPresetFiles(selected)}>Download with Preset…</button>}
+      {selectionProjection === "files" && selected.length > 0 && typeof client.exportFilesCsv === "function" && <button type="button" disabled={busy || flatPagePending}
+        onClick={() => run(async () => {
+          const link = document.createElement("a");
+          link.href = "data:text/csv;charset=utf-8," + encodeURIComponent(await client.exportFilesCsv(selected));
+          link.download = "bindiggity-files.csv"; link.click();
+          props.onStatus(`Exported details of ${selected.length} files.`);
+        })}>Export Details (CSV)</button>}
       {manifest && <div className="manifest-receipt"><span>Manifest {manifest.manifest_id} · {manifest.count} files · {manifest.kind} · Digest {manifest.digest_hex}
         {" "}· Revision {manifest.meta.catalog_revision} · Policy {manifest.meta.policy_generation} · Version {manifest.meta.semantic_version}</span>
         {manifest.known_bytes !== undefined && <span>Known size {formatBytes(manifest.known_bytes)}</span>}
@@ -442,6 +471,8 @@ function Results(props: BrowseViewProps & {
         disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>}
     </section>}
     {notice && <UndoToast {...notice} onDismiss={() => setNotice(null)} />}
+    {presetFiles && <PresetDownloadDialog client={client} fileIds={presetFiles} onClose={() => setPresetFiles(null)}
+      onManage={props.onManagePresets} onQueued={jobs => { props.onStatus(`Queued ${jobs.length} download jobs.`); props.onRefresh(); }} />}
   </div>;
 }
 

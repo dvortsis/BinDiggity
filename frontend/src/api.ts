@@ -1,10 +1,17 @@
 import type {
+  PauseScope,
+  QuietHoursDto,
+  WorkScheduleResponse,
   ActionKind,
   AuthStatusDto,
   ProviderUpsertPayload,
   GroupCreatePayload,
   ArchiveEntryDto,
   AutomationSwitchDto,
+  PlaybackPlanDto,
+  PlaybackPolicyDto,
+  PlaybackSeekDto,
+  PlaybackSettingsDto,
   BackupReceiptDto,
   BackupTier,
   BookmarkDto,
@@ -52,6 +59,23 @@ import type {
   ThreadNodesRequest,
   ThreadNodesResponse,
   VirtualScopeDto,
+  AllowancePayload,
+  BandwidthPolicyDto,
+  BandwidthResponse,
+  ConnectionReportDto,
+  DownloadHistoryDto,
+  DuplicateReportDto,
+  FileStatusDto,
+  MediaFactsDto,
+  PlannedDownloadDto,
+  PresetDto,
+  PresetPayload,
+  ProviderUsageResponse,
+  ReviewPageDto,
+  ThroughputReportDto,
+  ThroughputTestPayload,
+  WatchDto,
+  WatchPayload,
 } from "./contracts";
 
 export interface ApiClientConfig {
@@ -99,7 +123,7 @@ export class ApiClient {
     this.csrfToken = token ?? "";
   }
 
-  private async request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = {};
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -112,6 +136,7 @@ export class ApiClient {
       headers,
       credentials: "same-origin",
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
@@ -131,6 +156,7 @@ export class ApiClient {
       return {} as T;
     }
     const text = await resp.text();
+    if (resp.headers?.get("Content-Type")?.startsWith("text/csv")) return text as T;
     return (text ? JSON.parse(text) : {}) as T;
   }
 
@@ -348,7 +374,7 @@ export class ApiClient {
     return this.request("DELETE", `/api/v1/groups/${encodeURIComponent(groupId)}`, options);
   }
 
-  getFile(fileId: DecimalId): Promise<FileRowDto> {
+  getFile(fileId: DecimalId): Promise<FileRowDto & { original_subject?: string | null }> {
     return this.request("GET", `/api/v1/files/${encodeURIComponent(fileId)}`);
   }
 
@@ -358,6 +384,34 @@ export class ApiClient {
 
   thumbnailUrl(fileId: DecimalId, edge = 256): string {
     return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}`;
+  }
+
+  getPlaybackPlan(fileId: DecimalId, codecs: readonly string[], directFailed = false): Promise<PlaybackPlanDto> {
+    const params = new URLSearchParams({ codecs: codecs.join(","), direct_failed: String(directFailed) });
+    return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}?${params}`);
+  }
+
+  planSeek(fileId: DecimalId, codecs: readonly string[], targetMs: number): Promise<PlaybackSeekDto> {
+    const params = new URLSearchParams({ codecs: codecs.join(","), t_ms: String(targetMs) });
+    return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}/seek?${params}`);
+  }
+
+  playbackStreamUrl(fileId: DecimalId, codecs: readonly string[], startMs: number): string {
+    const params = new URLSearchParams({ codecs: codecs.join(","), start_ms: String(startMs) });
+    return `/api/v1/playback/${encodeURIComponent(fileId)}/stream?${params}`;
+  }
+
+  getPlaybackSettings(): Promise<PlaybackSettingsDto> {
+    return this.request("GET", "/api/v1/settings/playback");
+  }
+
+  savePlaybackSettings(policy: PlaybackPolicyDto): Promise<PlaybackSettingsDto> {
+    return this.request("POST", "/api/v1/settings/playback", policy);
+  }
+
+  /** Declares what is on screen, so nearby media can be fetched early. */
+  declareViewerScope(scope: { generation: number; current: DecimalId | null; candidates: readonly DecimalId[] }): Promise<{ accepted: number }> {
+    return this.request("POST", "/api/v1/prefetch", scope);
   }
 
   listDownloads(): Promise<{ local_copies: LocalCopyDto[]; jobs: DurableJobDto[] }> {
@@ -605,6 +659,23 @@ export class ApiClient {
     });
   }
 
+  getWorkSchedule(): Promise<WorkScheduleResponse> {
+    return this.request("GET", "/api/v1/automation/schedule");
+  }
+
+  updateWorkSchedule(settings: { quiet_hours: QuietHoursDto; fixed_connections: boolean }): Promise<WorkScheduleResponse> {
+    return this.request("PUT", "/api/v1/automation/schedule", settings);
+  }
+
+  /** Pauses until resumed by hand when `minutes` is null. */
+  pauseWork(scope: PauseScope, minutes: number | null): Promise<WorkScheduleResponse> {
+    return this.request("POST", "/api/v1/automation/pause", { ...scope, minutes });
+  }
+
+  resumeWork(scope: PauseScope): Promise<WorkScheduleResponse> {
+    return this.request("POST", "/api/v1/automation/resume", scope);
+  }
+
   listAutomationSwitches(): Promise<{ switches: AutomationSwitchDto[] }> {
     return this.request("GET", "/api/v1/automation/switches");
   }
@@ -626,5 +697,133 @@ export class ApiClient {
 
   listDecisionEvidence(limit = 50): Promise<{ events: DecisionEvidenceDto[] }> {
     return this.request("GET", `/api/v1/decision-evidence?limit=${encodeURIComponent(limit)}`);
+  }
+
+  // ---- Accounts ----
+
+  getProviderUsage(): Promise<ProviderUsageResponse> {
+    return this.request("GET", "/api/v1/provider-usage");
+  }
+
+  setProviderAllowance(id: DecimalId, allowance: AllowancePayload): Promise<ProviderUsageResponse> {
+    return this.request("PUT", `/api/v1/provider-usage/${encodeURIComponent(id)}`, allowance);
+  }
+
+  resetProviderUsage(id: DecimalId): Promise<ProviderUsageResponse> {
+    return this.request("POST", `/api/v1/provider-usage/${encodeURIComponent(id)}/reset`, {});
+  }
+
+  /** Aborting the request stops the test. */
+  testProvider(id: DecimalId, signal?: AbortSignal): Promise<{ report: ConnectionReportDto; group_name: string | null }> {
+    return this.request("POST", `/api/v1/providers/${encodeURIComponent(id)}/test`, {}, signal);
+  }
+
+  testProviderThroughput(id: DecimalId, limits: ThroughputTestPayload, signal?: AbortSignal): Promise<{ report: ThroughputReportDto }> {
+    return this.request("POST", `/api/v1/providers/${encodeURIComponent(id)}/test-throughput`, limits, signal);
+  }
+
+  getBandwidth(): Promise<BandwidthResponse> {
+    return this.request("GET", "/api/v1/bandwidth");
+  }
+
+  setBandwidth(policy: BandwidthPolicyDto): Promise<BandwidthResponse> {
+    return this.request("PUT", "/api/v1/bandwidth", policy);
+  }
+
+  // ---- Watches ----
+
+  listWatches(): Promise<{ watches: WatchDto[] }> {
+    return this.request("GET", "/api/v1/watches");
+  }
+
+  createWatch(watch: WatchPayload): Promise<{ watch: WatchDto }> {
+    return this.request("POST", "/api/v1/watches", watch);
+  }
+
+  updateWatch(id: number, watch: WatchPayload): Promise<{ watch: WatchDto }> {
+    return this.request("PUT", `/api/v1/watches/${encodeURIComponent(id)}`, watch);
+  }
+
+  setWatchEnabled(id: number, enabled: boolean): Promise<{ watch: WatchDto }> {
+    return this.request("POST", `/api/v1/watches/${encodeURIComponent(id)}/enabled`, { enabled });
+  }
+
+  deleteWatch(id: number): Promise<{ deleted: boolean }> {
+    return this.request("DELETE", `/api/v1/watches/${encodeURIComponent(id)}`);
+  }
+
+  listReviewItems(options: { watch_id?: number; include_reviewed?: boolean; before?: number } = {}): Promise<ReviewPageDto> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(options)) if (value !== undefined) params.set(key, String(value));
+    return this.request("GET", `/api/v1/review-items?${params}`);
+  }
+
+  /** Without `item_ids`, marks every item, or every item of `watch_id`. */
+  markReviewItems(request: { watch_id?: number; item_ids?: number[] }): Promise<{ reviewed: number }> {
+    return this.request("POST", "/api/v1/review-items/reviewed", request);
+  }
+
+  // ---- Duplicate evidence, history, media facts and export ----
+
+  getFileStatuses(ids: DecimalId[]): Promise<{ files: FileStatusDto[] }> {
+    return this.request("POST", "/api/v1/files/status", { file_ids: ids });
+  }
+
+  getDuplicates(id: DecimalId): Promise<DuplicateReportDto> {
+    return this.request("GET", `/api/v1/files/${encodeURIComponent(id)}/duplicates`);
+  }
+
+  getMediaFacts(id: DecimalId): Promise<{ facts: MediaFactsDto | null }> {
+    return this.request("GET", `/api/v1/files/${encodeURIComponent(id)}/media-facts`);
+  }
+
+  probeMediaFacts(id: DecimalId): Promise<{ facts: MediaFactsDto | null }> {
+    return this.request("POST", `/api/v1/files/${encodeURIComponent(id)}/media-facts`, {});
+  }
+
+  exportFilesCsv(ids: DecimalId[]): Promise<string> {
+    return this.request("POST", "/api/v1/files/export", { file_ids: ids });
+  }
+
+  getDownloadHistory(): Promise<DownloadHistoryDto> {
+    return this.request("GET", "/api/v1/download-history");
+  }
+
+  setDownloadHistory(enabled: boolean): Promise<DownloadHistoryDto> {
+    return this.request("PUT", "/api/v1/download-history", { enabled });
+  }
+
+  clearDownloadHistory(): Promise<DownloadHistoryDto> {
+    return this.request("DELETE", "/api/v1/download-history");
+  }
+
+  // ---- Destination presets and priority ----
+
+  listPresets(): Promise<{ presets: PresetDto[]; tokens: string[] }> {
+    return this.request("GET", "/api/v1/destination-presets");
+  }
+
+  createPreset(preset: PresetPayload): Promise<{ preset: PresetDto }> {
+    return this.request("POST", "/api/v1/destination-presets", preset);
+  }
+
+  updatePreset(id: number, preset: PresetPayload): Promise<{ preset: PresetDto }> {
+    return this.request("PUT", `/api/v1/destination-presets/${encodeURIComponent(id)}`, preset);
+  }
+
+  deletePreset(id: number): Promise<{ deleted: boolean }> {
+    return this.request("DELETE", `/api/v1/destination-presets/${encodeURIComponent(id)}`);
+  }
+
+  previewPreset(presetId: number, ids: DecimalId[]): Promise<{ items: PlannedDownloadDto[] }> {
+    return this.request("POST", "/api/v1/destination-presets/preview", { preset_id: presetId, file_ids: ids });
+  }
+
+  downloadWithPreset(presetId: number, items: { file_id: DecimalId; dest_rel_path: string }[]): Promise<{ jobs: DurableJobDto[] }> {
+    return this.request("POST", "/api/v1/downloads/preset", { preset_id: presetId, items });
+  }
+
+  setJobPriority(id: DecimalId, priority: number): Promise<{ job: DurableJobDto }> {
+    return this.request("POST", `/api/v1/jobs/${encodeURIComponent(id)}/priority`, { priority });
   }
 }

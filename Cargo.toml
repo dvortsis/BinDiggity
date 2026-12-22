@@ -29,6 +29,7 @@ fast_image_resize = "6.2.0"
 flate2 = "1"
 futures-core = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 libc = "0.2"
 mail-parser = "1.0.5"
 proptest = "1.12.0"

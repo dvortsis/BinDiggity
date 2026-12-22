@@ -231,11 +231,36 @@ fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
         }
     };
     if let Some(worker) = worker {
+        #[cfg(target_os = "linux")]
+        attach_video_tools(&state, &worker)?;
         state.attach_thumbnail_decoder(Arc::new(
             bindiggity_desktop::worker_broker::WorkerBroker::new(&worker)?,
         ));
     }
     Ok(state)
+}
+
+/// FFmpeg from `BINDIGGITY_FFMPEG`, or else next to the application, with `ffprobe` beside it.
+/// Without it the browser still plays what it supports by itself.
+#[cfg(target_os = "linux")]
+fn attach_video_tools(state: &AppState, worker: &std::path::Path) -> AppResult<()> {
+    let ffmpeg = match env::var_os("BINDIGGITY_FFMPEG").filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let bundled = env::current_exe()?.with_file_name("ffmpeg");
+            if !bundled.is_file() {
+                return Ok(());
+            }
+            bundled
+        }
+    };
+    match bindiggity_desktop::video_tools::VideoTools::new(worker, &ffmpeg) {
+        Ok(tools) => state
+            .media_coordinator
+            .attach_playback_engine(Arc::new(tools)),
+        Err(err) => tracing::warn!(error = %err, "video conversion is not available"),
+    }
+    Ok(())
 }
 
 /// Reads a password from standard input and prints its Argon2id PHC hash, the

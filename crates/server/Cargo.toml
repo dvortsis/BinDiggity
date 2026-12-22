@@ -21,6 +21,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 tokio-rustls.workspace = true
 crc32fast.workspace = true

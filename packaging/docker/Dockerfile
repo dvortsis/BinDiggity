@@ -22,12 +22,22 @@ COPY --from=ui /build/frontend/package-lock.json frontend/
 COPY --from=ui /build/frontend/node_modules/ frontend/node_modules/
 RUN python3 scripts/generate_third_party.py --out /build/third-party
 
+# Repackages and converts videos for the browser. Only the parts that are needed, LGPL only.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS ffmpeg
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev nasm pkg-config libvpx-dev libopus-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY packaging/ffmpeg/ /build/
+RUN apt-get update && /build/build.sh /out
+
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN groupadd --gid 10001 bindiggity && useradd --uid 10001 --gid 10001 --no-create-home bindiggity \
     && install -d -o 10001 -g 10001 -m 0700 /var/lib/bindiggity/UsenetData /var/lib/bindiggity/UsenetCold
 COPY --from=rust /build/target/release/bindiggity-app /build/target/release/bindiggity-media-worker /app/
 COPY --from=ui --chown=0:0 /build/frontend/dist/ /app/dist/
 COPY --from=rust /build/third-party/ /app/third-party/
+COPY --from=ffmpeg /out/ffmpeg /out/ffprobe /app/
+COPY --from=ffmpeg /out/licences/ /app/third-party/ffmpeg/
 RUN find /app/dist -type d -exec chmod 0755 {} + \
     && find /app/dist -type f -exec chmod 0644 {} +
 USER 10001:10001

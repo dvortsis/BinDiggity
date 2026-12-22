@@ -24,6 +24,14 @@ pub enum FacetDimension {
     Availability,
     SetStatus,
     SetTag,
+    ResolutionBucket,
+    DurationBucket,
+    AspectRatio,
+    VideoCodec,
+    AudioCodec,
+    FrameRate,
+    AudioSampleRate,
+    AudioChannels,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,6 +85,14 @@ impl From<FacetDimension> for Grouping {
             Availability => Self::Attribute(AttributeKey::Availability),
             SetStatus => Self::SetStatus,
             SetTag => Self::Attribute(AttributeKey::SetTag),
+            ResolutionBucket => Self::Resolution,
+            DurationBucket => Self::Duration,
+            AspectRatio => Self::Attribute(AttributeKey::AspectRatioMilli),
+            VideoCodec => Self::Attribute(AttributeKey::VideoCodec),
+            AudioCodec => Self::Attribute(AttributeKey::AudioCodec),
+            FrameRate => Self::Attribute(AttributeKey::FrameRateMilli),
+            AudioSampleRate => Self::Attribute(AttributeKey::AudioSampleRate),
+            AudioChannels => Self::Attribute(AttributeKey::AudioChannels),
         }
     }
 }

@@ -1,96 +1,22 @@
 use bindiggity_contracts::FileId;
 use bindiggity_desktop::worker_broker::WorkerBroker;
 use bindiggity_engine::{
-    catalog::{SqliteCatalog, generate_synthetic_corpus},
+    catalog::generate_synthetic_corpus,
     jobs::coordinator::Coordinator,
-    storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager},
-};
-use bindiggity_server::{
-    AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, build_router, random_256bit_hex,
+    storage::{DestinationRoot, FilesystemIntentManager},
 };
 use image::{ImageBuffer, ImageFormat, Rgb};
 use serde_json::json;
 use std::{fs, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
 };
 #[path = "support/phase6_http.rs"]
 mod http;
-use http::{Client, TempDir, send_http};
-
-struct Fixture {
-    client: Client,
-    state: Arc<AppState>,
-    root: Arc<PrivateRootManager>,
-    server: tokio::task::JoinHandle<()>,
-    _temp: TempDir,
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
-async fn fixture() -> Fixture {
-    let tmp = TempDir::new("transport");
-    let root = Arc::new(PrivateRootManager::open(&tmp.0.join("root")).unwrap());
-    let catalog = Arc::new(SqliteCatalog::open(&root.path().join("catalog")).unwrap());
-    catalog
-        .ensure_provider_group_epoch("sim", "localhost", 563, "alt.test")
-        .unwrap();
-    catalog
-        .ingest_batch(&generate_synthetic_corpus(6, 1))
-        .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let host = addr.to_string();
-    let origin = format!("http://{host}");
-    let nonce = random_256bit_hex();
-    let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
-        expected_host: host.clone(),
-        expected_origin: origin.clone(),
-        bootstrap_nonce: nonce.clone(),
-    });
-    let state = AppState::new(
-        catalog.clone(),
-        auth,
-        EventBus::new(64),
-        MediaRegistry::new(),
-    )
-    .unwrap();
-    let router = build_router(state.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let boot = send_http(
-        addr,
-        "POST",
-        "/api/v1/auth/bootstrap",
-        &[("Host", &host), ("Origin", &origin)],
-        Some(json!({"nonce":nonce}).to_string().as_bytes()),
-    )
-    .await;
-    let client = Client {
-        addr,
-        cookie: boot
-            .header("set-cookie")
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .into(),
-        csrf: boot.json()["csrf_token"].as_str().unwrap().into(),
-    };
-
-    state
-        .attach_storage_and_pools(root.clone(), Vec::new())
-        .unwrap();
-    Fixture {
-        client,
-        state,
-        root,
-        server,
-        _temp: tmp,
-    }
-}
+#[path = "support/signed_in.rs"]
+mod signed_in;
+use signed_in::fixture;
 
 #[tokio::test]
 async fn live_transport_revocation_bound() {
