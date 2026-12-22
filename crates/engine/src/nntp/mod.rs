@@ -112,6 +112,7 @@ struct Session {
 struct PoolInner {
     endpoint: Endpoint,
     starttls: bool,
+    max_connections: NonZeroUsize,
     connector: TlsConnector,
     name: ServerName<'static>,
     permits: Arc<Semaphore>,
@@ -124,6 +125,10 @@ pub struct Pool(Arc<PoolInner>);
 impl Pool {
     pub fn endpoint_id(&self) -> ProviderEndpointId {
         self.0.endpoint.id
+    }
+
+    pub fn max_connections(&self) -> usize {
+        self.0.max_connections.get()
     }
 
     pub fn new(endpoint: Endpoint, max_connections: NonZeroUsize) -> Result<Self> {
@@ -150,6 +155,7 @@ impl Pool {
         Ok(Self(Arc::new(PoolInner {
             endpoint,
             starttls,
+            max_connections,
             connector: TlsConnector::from(Arc::new(config)),
             name,
             permits: Arc::new(Semaphore::new(max_connections.get())),
@@ -689,7 +695,11 @@ impl Client {
             _ => return Err(Error::Configuration),
         };
         let (_, detail) = self.command(&format!("{verb} {arg}"), &[expected]).await?;
-        let mut fields = std::str::from_utf8(&detail)
+        Self::check_article_reply(&detail, selector)
+    }
+
+    fn check_article_reply(detail: &[u8], selector: Selector<'_>) -> Result<String> {
+        let mut fields = std::str::from_utf8(detail)
             .map_err(|_| Error::Protocol)?
             .split_ascii_whitespace();
         let number = fields
@@ -716,6 +726,61 @@ impl Client {
     pub async fn body(&mut self, selector: Selector<'_>) -> Result<Block<'_>> {
         self.article_command("BODY", selector, 222).await?;
         Ok(Block::new(self))
+    }
+
+    /// Fetches several article bodies over this lease with pipelined `BODY`
+    /// commands (RFC 3977 section 3.5), so only the first one pays a round trip.
+    ///
+    /// Bodies are still dot-stuffed and arrive in request order. `each` receives
+    /// one outcome per answered command: an absent article is an `Err` outcome
+    /// and the others continue. An `Err` return means the session broke, and
+    /// commands without an outcome were not answered. Cancelling retires the
+    /// session, because later responses are still on the wire.
+    pub async fn bodies<F, Fut>(
+        &mut self,
+        message_ids: &[&str],
+        max_body_bytes: usize,
+        mut each: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, Result<Vec<u8>>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        if !self.ready {
+            return Err(Error::Interrupted);
+        }
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut commands = String::new();
+        for (i, id) in message_ids.iter().enumerate() {
+            if !message_id(id) || id.len() > 500 {
+                return Err(Error::Configuration);
+            }
+            if i > 0 {
+                commands.push_str("\r\n");
+            }
+            commands.push_str("BODY ");
+            commands.push_str(id);
+        }
+        self.ready = false;
+        self.session().wire.command(&commands).await?;
+        for (i, id) in message_ids.iter().enumerate() {
+            let (code, detail) = self.status().await?;
+            let outcome = if code == 222 {
+                Self::check_article_reply(&detail, Selector::MessageId(id))?;
+                Ok(self.session().wire.body(max_body_bytes).await?)
+            } else if code > 400 {
+                Err(Error::Status(code))
+            } else {
+                return Err(Error::Status(code));
+            };
+            if i + 1 == message_ids.len() {
+                self.ready = true;
+            }
+            each(i, outcome).await;
+        }
+        Ok(())
     }
 
     pub async fn article(&mut self, selector: Selector<'_>) -> Result<Block<'_>> {

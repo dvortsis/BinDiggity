@@ -5,7 +5,7 @@ mod yenc;
 
 pub use extent::{Extent, ExtentMap, VariantId};
 pub use legacy::{MimeLeaf, MimePayload, decode_mime, decode_uuencode};
-pub use yenc::{Part, YencDecoder};
+pub use yenc::{Part, YencDecoder, decode_yenc_body};
 
 #[cfg(test)]
 pub(crate) use yenc::encode_line;
