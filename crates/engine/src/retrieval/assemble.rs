@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 const CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 /// Free space a download never uses up.
-const FREE_RESERVE: u64 = 256 * 1024 * 1024;
+pub(crate) const FREE_RESERVE: u64 = 256 * 1024 * 1024;
 /// Articles in a row that fail on the network before the attempt stops. Finished
 /// parts stay on disk, so the retry continues from there.
 const MAX_CONSECUTIVE_TRANSIENT: usize = 24;

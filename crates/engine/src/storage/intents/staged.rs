@@ -35,6 +35,48 @@ impl Drop for LiveStage {
     }
 }
 
+/// A private scratch file next to the stages. It is deleted when dropped, and startup
+/// removes one that a crash left behind.
+pub struct Scratch {
+    file: Option<Arc<File>>,
+    staging: Arc<Directory>,
+    live: LiveStage,
+}
+
+impl Scratch {
+    pub fn file(&self) -> &Arc<File> {
+        self.file.as_ref().expect("scratch file is open until drop")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Windows cannot delete a file that is still open.
+        self.file = None;
+        if let Err(err) = self.staging.remove(&self.live.id) {
+            tracing::warn!(error = %err, "unable to remove a scratch file");
+        }
+    }
+}
+
+/// What an interrupted download has on disk, read without opening it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialDownload {
+    pub size: u64,
+    /// Verified ranges in order.
+    pub ranges: Vec<std::ops::Range<u64>>,
+}
+
+/// An interrupted download as shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PartialSummary {
+    pub file_id: FileId,
+    pub dest_rel_path: String,
+    pub bytes_done: u64,
+    pub byte_size: Option<u64>,
+    pub updated_at_utc: i64,
+}
+
 pub struct StagedFile {
     op: Intent,
     file: Arc<File>,
@@ -60,6 +102,10 @@ pub struct StageDigest {
 impl StagedFile {
     pub fn file(&self) -> Arc<File> {
         self.file.clone()
+    }
+    /// Path below the destination folder that this stage will be published at.
+    pub fn destination(&self) -> &str {
+        &self.op.dest
     }
     pub fn size(&self) -> Option<u64> {
         self.size
@@ -198,12 +244,112 @@ impl FilesystemIntentManager<'_> {
             .intents
             .lock()
             .map_err(|_| persist("intent lock poisoned"))?;
+        match self.resume(file, kind, Some(dest))? {
+            Some(stage) => Ok(stage),
+            None => self.create(file, kind, dest),
+        }
+    }
+
+    /// Resumes the newest interrupted download of `file`, keeping its destination.
+    pub fn resume_stage(&self, file: FileId) -> Result<Option<StagedFile>, ContractError> {
+        let _serial = self
+            .root
+            .intents
+            .lock()
+            .map_err(|_| persist("intent lock poisoned"))?;
+        self.resume(file, DestinationRoot::Downloads, None)
+    }
+
+    /// The newest interrupted download of `file` whose size is known.
+    pub fn partial_download(&self, file: FileId) -> Result<Option<PartialDownload>, ContractError> {
+        let handle = self.catalog.lock()?;
+        let found: Option<(String, i64)> = handle
+            .conn
+            .query_row(
+                "SELECT p.op_id,p.file_size FROM download_partials p
+                 JOIN filesystem_operations o ON o.op_id=p.op_id
+                 WHERE o.file_id=? AND o.state='staging' AND p.file_size IS NOT NULL
+                 ORDER BY p.updated_at_utc DESC LIMIT 1",
+                [file.get()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(persist)?;
+        let Some((op, size)) = found else {
+            return Ok(None);
+        };
+        let ranges = handle
+            .conn
+            .prepare("SELECT range_start,range_end FROM download_partial_extents WHERE op_id=? ORDER BY range_start")
+            .map_err(persist)?
+            .query_map([op], |r| Ok(offset_from_sql(r.get(0)?)?..offset_from_sql(r.get(1)?)?))
+            .map_err(persist)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(persist)?;
+        Ok(Some(PartialDownload {
+            size: offset_from_sql(size).map_err(persist)?,
+            ranges,
+        }))
+    }
+
+    /// Every interrupted download, newest first, including those a job is working on.
+    pub fn list_partials(&self) -> Result<Vec<PartialSummary>, ContractError> {
+        let handle = self.catalog.lock()?;
+        let mut stmt = handle
+            .conn
+            .prepare(
+                "SELECT o.file_id,o.dest_rel_path,p.file_size,p.updated_at_utc,
+                        (SELECT COALESCE(SUM(e.range_end-e.range_start),0)
+                         FROM download_partial_extents e WHERE e.op_id=p.op_id)
+                 FROM download_partials p JOIN filesystem_operations o ON o.op_id=p.op_id
+                 WHERE o.state='staging' ORDER BY p.updated_at_utc DESC,o.op_id",
+            )
+            .map_err(persist)?;
+        stmt.query_map([], |r| {
+            Ok(PartialSummary {
+                file_id: FileId(r.get(0)?),
+                dest_rel_path: r.get(1)?,
+                byte_size: r
+                    .get::<_, Option<i64>>(2)?
+                    .map(offset_from_sql)
+                    .transpose()?,
+                updated_at_utc: r.get(3)?,
+                bytes_done: offset_from_sql(r.get(4)?)?,
+            })
+        })
+        .map_err(persist)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(persist)
+    }
+
+    pub fn create_scratch(&self) -> Result<Scratch, ContractError> {
+        let root = self.root.directory.child("downloads", false)?;
+        verify_private(&root.file)?;
+        let staging = root.child(".inflight", true)?;
+        verify_private(&staging.file)?;
+        let live = self.mark_live(&uuid::Uuid::new_v4().to_string())?;
+        let file = staging
+            .leaf(&live.id, OpenMode::New)?
+            .ok_or_else(|| persist("missing newly created scratch file"))?;
+        Ok(Scratch {
+            file: Some(Arc::new(file)),
+            staging,
+            live,
+        })
+    }
+
+    fn resume(
+        &self,
+        file: FileId,
+        kind: DestinationRoot,
+        dest: Option<&str>,
+    ) -> Result<Option<StagedFile>, ContractError> {
         for op in self.resumable(file, kind)? {
             if self.is_live(&op.id)? {
                 continue;
             }
-            match self.reopen(&op, dest) {
-                Ok(Some(stage)) => return Ok(stage),
+            match self.reopen(&op, dest.unwrap_or(&op.dest)) {
+                Ok(Some(stage)) => return Ok(Some(stage)),
                 // Lost or replaced on disk: retire the record and start again.
                 Ok(None) | Err(ContractError::UnsafePathRedirection(_)) => {
                     self.state(&op, "abandoned")?;
@@ -211,7 +357,7 @@ impl FilesystemIntentManager<'_> {
                 Err(err) => return Err(err),
             }
         }
-        self.create(file, kind, dest)
+        Ok(None)
     }
 
     fn resumable(&self, file: FileId, kind: DestinationRoot) -> Result<Vec<Intent>, ContractError> {

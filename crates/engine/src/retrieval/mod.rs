@@ -9,6 +9,7 @@ mod fetch;
 pub mod reader;
 
 pub use assemble::DownloadProgress;
+pub(crate) use assemble::FREE_RESERVE;
 pub use fetch::MAX_ARTICLE_BYTES;
 
 use crate::catalog::SqliteCatalog;

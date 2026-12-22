@@ -23,6 +23,9 @@ CREATE TABLE download_partial_extents (
 -- Opening a file looks up its local copies, which had no index by file.
 CREATE INDEX IF NOT EXISTS idx_local_copies_file ON local_copies(file_id);
 
+-- Finding the recovery files of a post is a lookup by exact name prefix.
+CREATE INDEX idx_files_par2 ON files(display_filename) WHERE extension='par2';
+
 -- Newsgroups named by an imported NZB. Crawled files get theirs from article_locations;
 -- a file known only from an NZB has no locations, so its groups are kept here.
 CREATE TABLE nzb_file_groups (

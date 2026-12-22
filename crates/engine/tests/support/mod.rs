@@ -320,3 +320,74 @@ pub fn register_synthetic(root: &Path, file_id: i64, file: &Synthetic) -> FileId
 pub fn temp_root(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("bindiggity_{label}_{}", uuid::Uuid::new_v4()))
 }
+
+/// A posted file held in memory, split into yEnc articles.
+pub struct Posted {
+    pub name: String,
+    pub data: Vec<u8>,
+    pub part_size: usize,
+}
+
+impl Posted {
+    pub fn new(name: &str, data: Vec<u8>, part_size: usize) -> Self {
+        Self {
+            name: name.into(),
+            data,
+            part_size,
+        }
+    }
+
+    pub fn id(&self, index: usize) -> String {
+        format!("<{}.{index}@posted.test>", self.name)
+    }
+
+    /// Message-ID and body of every article.
+    pub fn articles(&self) -> Vec<(String, Vec<u8>)> {
+        let total = self.data.len().div_ceil(self.part_size);
+        self.data
+            .chunks(self.part_size)
+            .enumerate()
+            .map(|(index, data)| {
+                let start = index * self.part_size;
+                let mut body = format!(
+                    "=ybegin part={} total={total} line=128 size={} name={}\r\n=ypart begin={} end={}\r\n",
+                    index + 1,
+                    self.data.len(),
+                    self.name,
+                    start + 1,
+                    start + data.len()
+                )
+                .into_bytes();
+                body.extend_from_slice(&encode(data));
+                body.extend_from_slice(
+                    format!(
+                        "=yend size={} part={} pcrc32={:08x}\r\n",
+                        data.len(),
+                        index + 1,
+                        crc32fast::hash(data)
+                    )
+                    .as_bytes(),
+                );
+                (self.id(index), body)
+            })
+            .collect()
+    }
+
+    pub fn register(&self, root: &Path, file_id: i64) -> FileId {
+        let ids: Vec<_> = self
+            .data
+            .chunks(self.part_size)
+            .enumerate()
+            .map(|(i, data)| (self.id(i), data.len() as u64))
+            .collect();
+        let id = register(root, file_id, &self.name, &ids);
+        let extension = self.name.rsplit('.').next().unwrap().to_lowercase();
+        open_db(root)
+            .execute(
+                "UPDATE files SET extension=?1 WHERE file_id=?2",
+                rusqlite::params![extension, file_id],
+            )
+            .unwrap();
+        id
+    }
+}

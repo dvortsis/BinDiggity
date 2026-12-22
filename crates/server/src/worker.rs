@@ -12,6 +12,7 @@ use bindiggity_engine::jobs::crawl::{
 };
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use bindiggity_engine::media::MediaCoordinator;
+use bindiggity_engine::repair::repair_and_publish;
 use bindiggity_engine::retrieval::DownloadProgress;
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,9 @@ fn default_block_cap() -> usize {
 pub(crate) struct DownloadRequest {
     pub file_id: FileId,
     pub dest_rel_path: Option<String>,
+    /// Rebuild the file from PAR2 recovery data instead of fetching its missing articles.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair: bool,
 }
 
 impl DownloadRequest {
@@ -518,6 +522,9 @@ impl JobRunner {
             .filter(|_| !pools.is_empty())
             .ok_or_else(|| ContractError::Persistence("download sources unavailable".into()))?;
         ensure_parents(&root, &dest)?;
+        if req.repair {
+            return self.execute_repair(job.job_id, &req, &dest, signal).await;
+        }
         let refs = pools.iter().map(Arc::as_ref).collect::<Vec<_>>();
         let job_id = job.job_id;
         let started_with = std::sync::OnceLock::new();
@@ -564,11 +571,45 @@ impl JobRunner {
         }))
     }
 
+    async fn execute_repair(
+        &self,
+        job_id: JobId,
+        req: &DownloadRequest,
+        dest: &str,
+        signal: &CancelSignal,
+    ) -> Result<serde_json::Value, ContractError> {
+        let mut last_emit: Option<Instant> = None;
+        let outcome = repair_and_publish(
+            &self.media_coordinator,
+            req.file_id,
+            dest,
+            &signal.0,
+            &mut |progress| {
+                if last_emit.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    last_emit = Some(Instant::now());
+                    self.report_download(job_id, progress);
+                }
+            },
+        )
+        .await?;
+        Ok(json!({
+            "file_id": req.file_id,
+            "op_id": outcome.op_id,
+            "managed_rel_path": outcome.managed_rel_path,
+            "blake3_hex": outcome.blake3_hex,
+            "byte_size": outcome.byte_size,
+        }))
+    }
+
     /// Reclaims the staged parts of a download that is not going to continue.
     fn discard_partial(&self, job: &DurableJob) {
         let Ok(req) = serde_json::from_str::<DownloadRequest>(&job.payload_json) else {
             return;
         };
+        // Cancelling a repair leaves the download it was meant to complete as it was.
+        if req.repair {
+            return;
+        }
         if let Some(root) = self.media_coordinator.storage_root()
             && let Err(err) =
                 FilesystemIntentManager::new(&root, &self.catalog).discard_partials(req.file_id)

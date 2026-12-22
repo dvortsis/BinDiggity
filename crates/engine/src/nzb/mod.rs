@@ -208,11 +208,16 @@ fn bounded_text(raw: &str, what: &str) -> Result<String, ContractError> {
 }
 
 /// Older indexers wrote Latin-1, with or without declaring it, and others declare Latin-1 but
-/// write UTF-8. So the bytes decide: whatever is not valid UTF-8 is read as Latin-1.
+/// write UTF-8. So the bytes decide: whatever is not valid UTF-8 is read as Windows-1252,
+/// which extends Latin-1.
 fn decode_document(bytes: &[u8]) -> Cow<'_, str> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     std::str::from_utf8(bytes).map_or_else(
-        |_| Cow::Owned(bytes.iter().copied().map(char::from).collect()),
+        |_| {
+            encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(bytes)
+                .0
+        },
         Cow::Borrowed,
     )
 }

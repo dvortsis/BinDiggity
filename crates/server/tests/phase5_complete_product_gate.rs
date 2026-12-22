@@ -1292,6 +1292,12 @@ async fn nzb_reconciliation_and_archive_headers() {
         )
         .await;
     assert!(exported["xml"].as_str().unwrap().contains("archive@test"));
+    let plan = c
+        .api("GET", &format!("files/{id}/repair-plan"), None, 200)
+        .await;
+    assert_eq!(plan["verdict"], "no_recovery_files");
+    c.api("DELETE", &format!("downloads/partials/{id}"), None, 404)
+        .await;
     set_switch(c, "pause_all", true).await;
     let job = c
         .api(

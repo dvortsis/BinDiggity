@@ -13,9 +13,11 @@ encoding_rs.workspace = true
 flate2.workspace = true
 libc.workspace = true
 mail-parser.workspace = true
+md-5.workspace = true
 memchr.workspace = true
 quick-xml.workspace = true
 rusqlite = { workspace = true, features = ["functions"] }
+rust-par2.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 webpki-roots.workspace = true

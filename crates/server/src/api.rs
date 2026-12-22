@@ -276,6 +276,8 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/policies/{id}/exceptions", post(policy_exception))
         .route("/api/v1/downloads/{id}", delete(delete_copy))
         .route("/api/v1/files/{id}/metadata", delete(purge_metadata))
+        .route("/api/v1/files/{id}/repair-plan", get(repair_plan))
+        .route("/api/v1/downloads/partials/{id}", delete(discard_partial))
         .route(
             "/api/v1/nzb/preview",
             post(preview_nzb).layer(axum::extract::DefaultBodyLimit::max(MAX_NZB_BODY)),
@@ -1003,9 +1005,16 @@ async fn downloads_list_handler(
             .collect::<Vec<_>>(),
         Err(err) => return contract_err_response(err),
     };
+    let partials = match state.media_coordinator.storage_root() {
+        Some(root) => match FilesystemIntentManager::new(&root, &state.catalog).list_partials() {
+            Ok(partials) => partials,
+            Err(err) => return contract_err_response(err),
+        },
+        None => Vec::new(),
+    };
     match JobStore(&state.catalog).list() {
         Ok(jobs) => json_ok(
-            json!({"local_copies":copies, "jobs":jobs.into_iter().filter(|j| j.kind == JobKind::FileDownload).collect::<Vec<_>>()}),
+            json!({"local_copies":copies, "partials":partials, "jobs":jobs.into_iter().filter(|j| j.kind == JobKind::FileDownload).collect::<Vec<_>>()}),
         ),
         Err(err) => contract_err_response(err),
     }
@@ -1059,6 +1068,7 @@ async fn downloads_enqueue_handler(
                     .map(|file_id| DownloadRequest {
                         file_id,
                         dest_rel_path: None,
+                        repair: false,
                     })
                     .collect(),
                 Err(e) => return contract_err_response(e),
@@ -1077,6 +1087,9 @@ async fn downloads_enqueue_handler(
         }
         if !offline {
             return enqueue_downloads(&state, payloads);
+        }
+        if payloads.iter().any(|p| p.repair) {
+            return contract_err_response(invalid("repair is not available in offline mode"));
         }
         payloads
     };
@@ -2581,6 +2594,26 @@ async fn supplement_nzb(
         })))
     })
     .await
+}
+
+/// Estimates whether PAR2 data can complete or repair a file. Starting the repair is a
+/// download request with `repair` set.
+async fn repair_plan(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let id = file_id(&id)?;
+    require_retrieval(&s, id)?;
+    let plan = bindiggity_engine::repair::plan_repair(&s.media_coordinator, id).await?;
+    Ok(json_ok(json!(plan)))
+}
+
+/// Gives back the disk space of an interrupted download.
+async fn discard_partial(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let id = file_id(&id)?;
+    let discarded =
+        FilesystemIntentManager::new(root(&s)?.as_ref(), &s.catalog).discard_partials(id)?;
+    if discarded == 0 {
+        return Err(ApiError::Missing("no interrupted download to discard"));
+    }
+    Ok(json_ok(json!({"file_id":id,"discarded":true})))
 }
 
 async fn archive_entries(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {

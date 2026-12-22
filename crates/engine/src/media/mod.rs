@@ -1,7 +1,8 @@
 //! Shared verified payload and sandboxed thumbnail retrieval.
 use crate::catalog::SqliteCatalog;
 use crate::nntp::Pool;
-use crate::retrieval::reader::{ArticleCache, MediaReader};
+use crate::retrieval::reader::ArticleCache;
+pub use crate::retrieval::reader::MediaReader;
 use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, retrieve_verified_file};
 use crate::storage::PrivateRootManager;
 use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
@@ -347,6 +348,26 @@ impl MediaCoordinator {
             .map(MediaReader::from_bytes)
     }
 
+    /// Opens a file for article-by-article reading even when it is small, so that one
+    /// missing article costs only the bytes it held.
+    pub(crate) async fn open_articles(
+        &self,
+        file_id: FileId,
+    ) -> Result<MediaReader, ContractError> {
+        self.check_access(file_id)?;
+        if let Some(root) = self.storage_root()
+            && let Some((file, size)) = open_local(&self.catalog, &root, file_id, 0)?
+        {
+            return Ok(MediaReader::from_file(file, size));
+        }
+        let pools = self.pools().iter().map(|p| p.as_ref().clone()).collect();
+        MediaReader::open_remote(self.catalog.clone(), pools, self.articles.clone(), file_id).await
+    }
+
+    pub(crate) fn catalog(&self) -> &Arc<SqliteCatalog> {
+        &self.catalog
+    }
+
     pub async fn get_or_create_thumbnail(&self, file_id: FileId, edge: u32) -> Reply {
         if !(16..=512).contains(&edge) {
             return Err(ContractError::InvalidQuery("invalid thumbnail edge".into()));
@@ -407,7 +428,7 @@ impl MediaCoordinator {
 }
 
 /// Finalized local copies of `file_id` that still have their recorded size.
-fn local_files(
+pub(crate) fn local_files(
     catalog: &SqliteCatalog,
     root: &PrivateRootManager,
     file_id: FileId,

@@ -4,6 +4,7 @@ import type { ContentType, DecimalId, FileRowDto, SetMemberDto, SetRowDto } from
 import { openPopover } from "./interaction";
 import { ConfirmButton } from "./ConfirmButton";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
+import { exportWarnings, saveNzb } from "./NzbExchange";
 import { formatBytes } from "./StorageBackupPanel";
 import { ArchiveMembers, CompletenessBadge, FileActions, FileMetadata, FileTypeIcon, PhotoThumbnail, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, ExternalIcon,
@@ -125,6 +126,7 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
   const [version, setVersion] = useState(0);
   const [tab,setTab] = useState<"Details"|"Sequence"|"Files"|"Notes">("Details");
   const [slide,setSlide] = useState(0);
+  const [incompleteExport, setIncompleteExport] = useState<string | null>(null);
   const [queuedJob,setQueuedJob] = useState<DecimalId | null>(null);
   const mounted = useRef(false);
   const { run, busy, error } = useOperation();
@@ -200,13 +202,19 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
       <button type="button" ref={menuTrigger} className="split-toggle" popoverTarget={menuId} aria-label="More download options"><ChevronDownIcon size={16} /></button>
       <div id={menuId} popover="auto" className="panel browse-popover menu-popover" aria-label="Set download options">
         <button type="button" disabled={busy || !members?.length} onClick={() => run(async () => {
-          const r = await client.exportNzb([...new Set(members!.map(m => m.file_id))]);
-          const link = document.createElement("a");
-          link.href = `data:application/x-nzb;charset=utf-8,${encodeURIComponent(r.xml)}`; link.download = `${name}.nzb`; link.click();
+          const ids = [...new Set(members!.map(m => m.file_id))];
+          const r = await client.exportNzb(ids, incompleteExport === name);
+          if (r.xml === null) {
+            setIncompleteExport(name);
+            onStatus(`${exportWarnings(r.report).join(" ")} Export again to save the incomplete NZB.`);
+            return;
+          }
+          setIncompleteExport(null);
+          saveNzb(r.xml, name);
           document.getElementById(menuId)?.hidePopover?.();
           menuTrigger.current?.focus();
           onStatus(`Exported ${r.file_count} files from ${name} to NZB.`);
-        })}><FileIcon size={16} />Export set as NZB</button>
+        })}><FileIcon size={16} />{incompleteExport === name ? "Export incomplete set as NZB" : "Export set as NZB"}</button>
         <button type="button" onClick={() => onBrowseSet(id)}><FolderIcon size={16} />Open set as files</button>
       </div></div>
       <button className="queue-button" onClick={() => queuedJob ? onTransfers(queuedJob) : onOpenQueue()}><QueueIcon size={16} />{queuedJob ? "View job " + queuedJob : "Queue"}</button></div>
