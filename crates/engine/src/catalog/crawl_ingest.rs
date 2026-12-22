@@ -25,6 +25,7 @@ WHERE ",
             "
   AND f.normalized_sender IS ?3
   AND f.completeness != 'structurally_complete'
+  AND f.single_part = 0
   AND EXISTS (
       SELECT 1
       FROM file_segments s
@@ -142,8 +143,8 @@ impl<'a> Batch<'a> {
             )?,
             insert_file: db.prepare(
                 "INSERT INTO files(file_id,content_type,display_filename,extension,normalized_subject,normalized_sender,
-                                   post_date_utc,known_bytes,completeness,availability,created_revision)
-                 VALUES(?,?,?,?,?,?,?,?,'unknown','unknown',?)",
+                                   post_date_utc,known_bytes,completeness,availability,created_revision,single_part)
+                 VALUES(?,?,?,?,?,?,?,?,'unknown','unknown',?,?)",
             )?,
             insert_segment: db.prepare(
                 "INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end) VALUES(?,?,?,?,?)",
@@ -389,7 +390,8 @@ impl<'a> Batch<'a> {
                         sender,
                         c.post_date_utc,
                         c.declared_bytes.filter(|_| c.total_parts == 1),
-                        self.revision
+                        self.revision,
+                        c.total_parts <= 1
                     ])
                     .map_err(persistence)?;
                 if let Some(family) = family.and_then(|key| self.families.get_mut(&key)) {

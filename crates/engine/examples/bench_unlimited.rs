@@ -5,8 +5,8 @@
 //! the cold-store directory) after commits and maintenance operations.
 #![recursion_limit = "256"]
 use bindiggity_contracts::{
-    AttributeKey, ContentType, EpochId, FieldPredicate, GroupId, MemberExpr, Projection, QueryAst,
-    QueryScope, SortDirection,
+    AttributeKey, ContentType, EpochId, FieldPredicate, GroupId, MemberExpr, NullOrdering,
+    Projection, QueryAst, QueryScope, SortDirection, SortKey,
 };
 use bindiggity_engine::{
     catalog::{
@@ -48,6 +48,9 @@ struct Options {
     workers: usize,
     dir: PathBuf,
     keep_dir: bool,
+    /// Print read and disk figures each time the catalog reaches 1, 2 or 5 times a power of ten.
+    growth: bool,
+    skip_removal: bool,
 }
 
 impl Options {
@@ -62,11 +65,21 @@ impl Options {
             workers: 1,
             dir: env::temp_dir(),
             keep_dir: false,
+            growth: false,
+            skip_removal: false,
         };
         let mut args = env::args().skip(1);
         while let Some(flag) = args.next() {
             if flag == "--keep-dir" {
                 options.keep_dir = true;
+                continue;
+            }
+            if flag == "--growth" {
+                options.growth = true;
+                continue;
+            }
+            if flag == "--skip-removal" {
+                options.skip_removal = true;
                 continue;
             }
             let value = args
@@ -473,6 +486,123 @@ fn read_under_ingest(
     })
 }
 
+fn is_growth_step(articles: u64) -> bool {
+    let mut step = 1_000_000;
+    while step < articles {
+        step *= 10;
+    }
+    [1, 2, 5].iter().any(|n| articles == step / 10 * n) || articles == step
+}
+
+fn directory_bytes(dir: &Path) -> io::Result<u64> {
+    fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.metadata()?.len()))
+        .sum()
+}
+
+/// Page times for the ways a person reads a newsgroup, with no crawl running.
+fn growth_reads(cat: &SqliteCatalog, group: GroupId) -> Result<Value> {
+    let base = |content_type, sort: Option<AttributeKey>| QueryAst {
+        semantic_version: 1,
+        content_type,
+        projection: Projection::Files,
+        scope: QueryScope::Group(group),
+        set_gate: None,
+        member_selector: None,
+        hierarchy_keys: vec![],
+        sort_keys: sort
+            .map(|field| SortKey {
+                field,
+                direction: SortDirection::Desc,
+                null_ordering: NullOrdering::UnknownLast,
+            })
+            .into_iter()
+            .collect(),
+        include_singletons_in_sets: false,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 1_700_000_000,
+        timezone_offset_secs: 0,
+        page_size: 50,
+    };
+    let newest = Some(AttributeKey::PostDateUtc);
+    let mut one_sender = base(ContentType::Photos, newest);
+    one_sender.member_selector = Some(MemberExpr::Leaf(FieldPredicate::Eq {
+        field: AttributeKey::Sender,
+        value: "poster-50@bench.invalid".into(),
+    }));
+    let cases = [
+        ("photos_newest", base(ContentType::Photos, newest), None),
+        (
+            "photos_largest",
+            base(ContentType::Photos, Some(AttributeKey::SizeBytes)),
+            None,
+        ),
+        (
+            "unidentified_newest",
+            base(ContentType::Unidentified, newest),
+            None,
+        ),
+        ("one_sender", one_sender, None),
+        (
+            "search_common_word",
+            base(ContentType::Photos, newest),
+            Some("survey"),
+        ),
+        (
+            "search_one_file",
+            base(ContentType::Photos, newest),
+            Some("000100000"),
+        ),
+    ];
+    let mut out = json!({});
+    for (name, ast, search_phrase) in &cases {
+        let mut pages = Vec::with_capacity(SAMPLES);
+        let mut cursor = None;
+        let mut empty = 0;
+        let request = FileBrowseRequest {
+            ast,
+            search_phrase: *search_phrase,
+            branch: None,
+            cursor: None,
+        };
+        // From the first request to its exact count, which the page does not wait for.
+        let counting = Instant::now();
+        cat.browse_files(request, AggregateWait::default())?;
+        out[format!("{name}_first_ms")] = json!(ms(counting.elapsed()));
+        let long = Duration::from_secs(3600);
+        cat.browse_summary(
+            request,
+            AggregateWait {
+                small: long,
+                large: long,
+            },
+        )?;
+        out[format!("{name}_count_ms")] = json!(ms(counting.elapsed()));
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            // A page can come back empty with a cursor. The interface then asks again.
+            loop {
+                let page = cat.browse_files(
+                    FileBrowseRequest {
+                        cursor: cursor.as_deref(),
+                        ..request
+                    },
+                    AggregateWait::default(),
+                )?;
+                empty += usize::from(page.items.is_empty());
+                cursor = page.next_cursor;
+                if !page.items.is_empty() || cursor.is_none() {
+                    break;
+                }
+            }
+            pages.push(started.elapsed());
+        }
+        out[format!("{name}_p95_ms")] = json!(percentile(&pages, 95));
+        out[format!("{name}_empty_replies")] = json!(empty);
+    }
+    Ok(out)
+}
+
 fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
     let config = CatalogRuntimeConfig {
         page_size: options.page_size,
@@ -498,15 +628,34 @@ fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
         )?;
     }
     let mut stats = CorpusStats::default();
-    let start = Instant::now();
+    let mut start = Instant::now();
+    let mut generating = Duration::ZERO;
+    let mut last_growth = (0, Duration::ZERO);
     let mut offset = 0;
     let last = loop {
         let end = (offset + options.batch_size as u64).min(options.scale);
+        let generate = Instant::now();
         let batch = Batch::new(&options.profile, offset, end);
+        generating += generate.elapsed();
         batch.ingest(&cat, primary, second, offset, &mut stats)?;
         stats.peak = stats.peak.max(Footprint::measure(dir)?.total());
         if end / 1_000_000 != offset / 1_000_000 {
             eprintln!("{end} articles after {:.0?}", start.elapsed());
+        }
+        if options.growth && end >= 1_000_000 && is_growth_step(end) {
+            let probing = Instant::now();
+            let stored = start.elapsed() - generating;
+            let rate = (end - last_growth.0) as f64 / (stored - last_growth.1).as_secs_f64();
+            last_growth = (end, stored);
+            let mut row = growth_reads(&cat, group)?;
+            row["articles"] = json!(end);
+            row["store_rate_since_last"] = json!(rate.round());
+            row["bytes_per_article"] = json!(Footprint::measure(dir)?.total() as f64 / end as f64);
+            row["message_index_bytes_per_article"] =
+                json!(directory_bytes(&dir.join("message-index"))? as f64 / end as f64);
+            println!("BENCH_GROWTH_JSON:{row}");
+            // The clock covers storing, not these reads.
+            start += probing.elapsed();
         }
         if end == options.scale {
             break batch;
@@ -542,6 +691,16 @@ fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
         cancel.push(cancel_ack(&cat)?);
     }
 
+    if options.skip_removal {
+        return Ok(
+            json!({"scale": options.scale, "ingest_elapsed_ms": ms(ingest_elapsed),
+            "generate_ms": ms(generating), "peak_bytes": stats.peak,
+            "warm_browse_p95_ms": percentile(&reads.browse, 95),
+            "next_page_p95_ms": percentile(&reads.next_page, 95),
+            "thread_expand_p95_ms": percentile(&reads.expand, 95),
+            "background_count_ms": ms(reads.count)}),
+        );
+    }
     // Remove the fixed primary corpus. Cross-posts must survive in the other group.
     let start = Instant::now();
     let removal = cat.execute_group_removal(group, false, false)?;
@@ -560,7 +719,7 @@ fn benchmark(options: &Options, dir: &Path) -> Result<Value> {
         "net_new_articles":article_count, "duplicate_observations":stats.duplicates,
         "crosspost_observations":stats.crossposts, "nzb_first_arrivals":stats.nzb_first,
         "malformed_overview_rows":stats.malformed, "article_holes":article_number(options.scale-1)-options.scale-stats.malformed as u64,
-        "ingest_elapsed_ms":ms(ingest_elapsed), "sustained_articles_per_sec":article_count as f64 / ingest_elapsed.as_secs_f64(),
+        "ingest_elapsed_ms":ms(ingest_elapsed), "generate_ms":ms(generating), "sustained_articles_per_sec":article_count as f64 / ingest_elapsed.as_secs_f64(),
         "db_bytes":sizes.db, "wal_bytes":sizes.wal, "shm_bytes":sizes.shm, "total_bytes":sizes.total(),
         "bytes_per_article":sizes.total() as f64 / article_count as f64, "peak_bytes":stats.peak,
         "file_count":file_count, "article_count":article_count, "dbstat_allocated_bytes":dbstat_bytes,

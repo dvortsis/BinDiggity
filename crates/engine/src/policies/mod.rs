@@ -444,14 +444,20 @@ impl ManagedDownloadRemoval {
 // Resolve deferred constraints before performing an irreversible unlink. The
 // SQLite transaction retains the durable retry records if any unlink fails.
 pub(crate) fn check_before_unlink(tx: &Connection) -> Result<(), ContractError> {
-    if tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-            [],
-            |r| r.get::<_, bool>(0),
+    // Immediate constraints fail at their own statement, so only deferred ones can be
+    // open here. SQLite counts those; `foreign_key_check` would read the whole catalog.
+    let (mut open, mut highest) = (0, 0);
+    // SAFETY: the handle belongs to the borrowed connection and both outputs are live locals.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_db_status(
+            tx.handle(),
+            rusqlite::ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
+            &mut open,
+            &mut highest,
+            0,
         )
-        .map_err(persistence)?
-    {
+    };
+    if rc != rusqlite::ffi::SQLITE_OK || open != 0 {
         return Err(persistence("local removal would violate a foreign key"));
     }
     Ok(())

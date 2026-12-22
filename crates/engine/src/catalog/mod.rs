@@ -11,8 +11,8 @@ pub mod threaded;
 pub use directory::*;
 mod group_removal;
 pub use group_removal::{
-    CategoryDeleteOutcome, CategoryDeletePlan, CategoryDeleteRequest, GroupRemovalDbOutcome,
-    GroupRemovalPlan,
+    CategoryDeleteOutcome, CategoryDeletePlan, CategoryDeleteRequest, GroupRemovalCursor,
+    GroupRemovalDbOutcome, GroupRemovalPlan, GroupRemovalStep,
 };
 mod grouping_ops;
 pub mod hybrid_coordinator;

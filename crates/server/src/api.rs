@@ -1634,11 +1634,11 @@ async fn update_group(
 }
 async fn plan_group(State(s): State<Arc<AppState>>, Path(id): Path<GroupId>) -> ApiResult {
     tokio::task::spawn_blocking(move || -> ApiResult {
-        let (name, epochs, files) = s.catalog.group_removal_scope(id)?;
+        let (name, epochs) = s.catalog.group_epochs(id)?;
         let mut plan = json!(s.catalog.plan_group_removal(id)?);
         plan["active_jobs"] = json!(
             s.jobs_runner
-                .count_active_jobs_for_group(id, &name, &epochs, &files)?
+                .count_active_jobs_for_group(id, &name, &epochs)?
         );
         Ok(json_ok(plan))
     })
@@ -1661,22 +1661,29 @@ async fn remove_group(
         return Err(invalid("confirmation required").into());
     }
     tokio::task::spawn_blocking(move || -> ApiResult {
+        let evict = |ids: &[FileId]| {
+            for id in ids {
+                s.media.evict(*id);
+            }
+            s.media_coordinator.purge_files(ids);
+        };
+        let (files, articles, sets) = s.jobs_runner.remove_group_in_steps(id, evict)?;
         let _claims = s.jobs_runner.lock_claims();
         let storage = if req.delete_local_copies {
             Some(root(&s)?)
         } else {
             None
         };
-        let outcome = s.jobs_runner.remove_group(
+        let mut outcome = s.jobs_runner.remove_group(
             id,
             req.override_protections,
             req.override_protections || req.delete_local_copies,
             storage.as_deref(),
         )?;
-        for id in &outcome.deleted_file_ids {
-            s.media.evict(*id);
-        }
-        s.media_coordinator.purge_files(&outcome.deleted_file_ids);
+        evict(&outcome.deleted_file_ids);
+        outcome.deleted_files += files;
+        outcome.deleted_articles += articles;
+        outcome.deleted_sets += sets;
         sync_policy(&s)?;
         s.events.publish("catalog_updated", json!(&outcome.meta));
         s.events.publish("groups_updated", json!({"group_id":id}));
@@ -2870,18 +2877,22 @@ async fn execute_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequ
 }
 
 async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
-    let root = root(&s)?;
-    let catalog = &s.catalog;
-    let disk_bytes = || -> Result<u64, ContractError> {
-        let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
-        Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
-    };
-    let before = disk_bytes()?;
-    catalog.run_maintenance()?;
-    catalog.quick_check()?;
-    Ok(json_ok(
-        json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
-    ))
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        let root = root(&s)?;
+        let catalog = &s.catalog;
+        let disk_bytes = || -> Result<u64, ContractError> {
+            let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
+            Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
+        };
+        let before = disk_bytes()?;
+        catalog.run_maintenance()?;
+        catalog.quick_check()?;
+        Ok(json_ok(
+            json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
+        ))
+    })
+    .await
+    .map_err(|err| ContractError::Persistence(format!("maintenance task failed: {err}")))?
 }
 
 async fn backups(State(s): State<Arc<AppState>>) -> ApiResult {

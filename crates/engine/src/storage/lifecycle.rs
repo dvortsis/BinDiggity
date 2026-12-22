@@ -99,7 +99,7 @@ fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
 
 /// Sum of regular-file sizes below `path` without following symlinks, junctions or reparse points.
 /// Entries that vanish or cannot be read mid-walk are skipped; diagnostics are best-effort.
-fn tree_bytes(path: &Path) -> u64 {
+pub(crate) fn tree_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -175,6 +175,37 @@ pub fn disk_is_low(path: &Path) -> bool {
     volume_space(path).is_ok_and(|(_, free)| free < LOW_DISK_BYTES)
 }
 
+/// Tables whose IDs span more than this are counted from a sample.
+const EXACT_COUNT_IDS: i64 = 5_000_000;
+
+/// Number of rows: exact for ordinary catalogs, and for huge ones an estimate from 1,000
+/// evenly spaced runs of 200 IDs, because an exact count reads the whole table.
+fn count_rows(db: &rusqlite::Connection, table: &str, id: &str) -> Result<u64, ContractError> {
+    let get = |sql: String, args: &[i64]| -> Result<i64, ContractError> {
+        db.query_row(&sql, rusqlite::params_from_iter(args), |r| {
+            r.get::<_, Option<i64>>(0)
+        })
+        .map(Option::unwrap_or_default)
+        .map_err(persist)
+    };
+    let min = get(format!("SELECT min({id}) FROM {table}"), &[])?;
+    let max = get(format!("SELECT max({id}) FROM {table}"), &[])?;
+    let span = max - min + 1;
+    if span <= EXACT_COUNT_IDS {
+        return get(format!("SELECT count(*) FROM {table}"), &[]).map(to_u64);
+    }
+    let sampled = get(
+        format!(
+            "WITH RECURSIVE run(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM run WHERE n<999)
+             SELECT sum((SELECT count(*) FROM {table} WHERE {id} BETWEEN ?1+n*?2 AND ?1+n*?2+199)) FROM run"
+        ),
+        &[min, span / 1000],
+    )?;
+    Ok(to_u64(
+        (i128::from(span) * i128::from(sampled) / 200_000) as i64,
+    ))
+}
+
 pub fn collect_storage_diagnostics(
     root: &PrivateRootManager,
     catalog: &SqliteCatalog,
@@ -182,29 +213,27 @@ pub fn collect_storage_diagnostics(
 ) -> Result<StorageDiagnostics, ContractError> {
     let base = root.path();
     let (volume_total_bytes, volume_free_bytes) = volume_space(base)?;
-    // `dbstat_bytes` takes the catalog lock itself, so it must run before we hold the guard.
-    let dbstat_allocated_bytes = catalog
-        .dbstat_bytes()?
-        .iter()
-        .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
-    let (db_path, page_size, page_count, freelist_count, article_count, file_count) = {
-        let handle = catalog.lock()?;
-        let pragma = |sql: &str| -> Result<u64, ContractError> {
-            handle
-                .conn
-                .query_row(sql, [], |r| r.get::<_, i64>(0))
-                .map(to_u64)
-                .map_err(persist)
-        };
-        (
-            handle.db_path.clone(),
-            pragma("PRAGMA page_size")?,
-            pragma("PRAGMA page_count")?,
-            pragma("PRAGMA freelist_count")?,
-            pragma("SELECT count(*) FROM articles")?,
-            pragma("SELECT count(*) FROM files")?,
-        )
-    };
+    let db_path = catalog.lock()?.db_path.clone();
+    // On a reader: counting every article of a huge catalog must not hold up the writer.
+    let (page_size, page_count, freelist_count, article_count, file_count) =
+        catalog.with_reader(|db| {
+            let pragma = |sql: &str| -> Result<u64, ContractError> {
+                db.query_row(sql, [], |r| r.get::<_, i64>(0))
+                    .map(to_u64)
+                    .map_err(persist)
+            };
+            Ok((
+                pragma("PRAGMA page_size")?,
+                pragma("PRAGMA page_count")?,
+                pragma("PRAGMA freelist_count")?,
+                count_rows(db, "articles", "article_id")?,
+                count_rows(db, "files", "file_id")?,
+            ))
+        })?;
+    // Every page that is not free belongs to a table or an index.
+    let dbstat_allocated_bytes = page_count
+        .saturating_sub(freelist_count)
+        .saturating_mul(page_size);
     let sidecar = |suffix: &str| {
         let mut name = db_path.as_os_str().to_owned();
         name.push(suffix);
@@ -1322,7 +1351,9 @@ mod tests {
         assert!(d.catalog_db_bytes + d.catalog_wal_bytes > 0);
         assert!(d.sqlite_page_size >= 512);
         assert!(d.sqlite_page_count > 0);
-        assert!(d.dbstat_allocated_bytes > 0);
+        let dbstat: u64 = catalog.dbstat_bytes().unwrap().iter().map(|r| r.1).sum();
+        assert_eq!(d.dbstat_allocated_bytes, dbstat);
+        assert!(catalog.catalog_bytes().unwrap() >= dbstat);
         assert_eq!((d.article_count, d.file_count), (25, 25));
         assert_eq!(d.estimated_bytes_per_article, d.dbstat_allocated_bytes / 25);
     }

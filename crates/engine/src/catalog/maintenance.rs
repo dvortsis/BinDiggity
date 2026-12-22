@@ -321,9 +321,9 @@ impl SqliteCatalog {
     }
 
     pub fn quick_check(&self) -> Result<(), ContractError> {
+        // Reads the whole catalog, so it runs beside the writer rather than in its place.
         let result: String = self
-            .lock()?
-            .conn
+            .open_dedicated_read_connection()?
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .map_err(persistence)?;
         if result != "ok" {

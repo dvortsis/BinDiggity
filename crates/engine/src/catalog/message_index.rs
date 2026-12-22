@@ -43,6 +43,10 @@ impl Messages {
         }
     }
 
+    pub fn disk_bytes(&self) -> u64 {
+        crate::storage::lifecycle::tree_bytes(&self.dir)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Open>> {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }

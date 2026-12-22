@@ -289,9 +289,7 @@ impl JobRunner {
         group_id: GroupId,
         group_name: &str,
         epoch_ids: &[EpochId],
-        file_ids: &[FileId],
     ) -> Result<Vec<JobId>, ContractError> {
-        let files: std::collections::HashSet<_> = file_ids.iter().map(|id| id.get()).collect();
         let epochs: std::collections::HashSet<_> = epoch_ids.iter().map(|id| id.get()).collect();
         let mut jobs = Vec::new();
         for job in JobStore(&self.catalog).list()? {
@@ -315,9 +313,10 @@ impl JobRunner {
                         || payload["group_name"].as_str() == Some(group_name)
                         || id("epoch_id").is_some_and(|id| epochs.contains(&id))
                 }
-                JobKind::FileDownload | JobKind::FileRetrieve => {
-                    id("file_id").is_some_and(|id| files.contains(&id))
-                }
+                JobKind::FileDownload | JobKind::FileRetrieve => match id("file_id") {
+                    Some(id) => self.catalog.file_is_in_group(FileId(id), group_id)?,
+                    None => false,
+                },
                 _ => false,
             };
             if matches {
@@ -332,12 +331,49 @@ impl JobRunner {
         group_id: GroupId,
         group_name: &str,
         epoch_ids: &[EpochId],
-        file_ids: &[FileId],
     ) -> Result<usize, ContractError> {
-        Ok(self
-            .group_jobs(group_id, group_name, epoch_ids, file_ids)?
-            .len())
+        Ok(self.group_jobs(group_id, group_name, epoch_ids)?.len())
     }
+    /// Take the ordinary files out of a huge group in short steps, so downloads and other
+    /// writes go on in between. `remove_group` then decides on what is left. Returns the
+    /// number of files, articles and sets removed.
+    pub(crate) fn remove_group_in_steps(
+        &self,
+        id: GroupId,
+        mut removed: impl FnMut(&[FileId]),
+    ) -> Result<(usize, usize, usize), ContractError> {
+        const STEP_ARTICLES: u32 = 20_000;
+        if !self.catalog.group_removal_needs_steps(id)? {
+            return Ok((0, 0, 0));
+        }
+        let crawls = {
+            let _claims = self.lock_claims();
+            let _guard = self.transition();
+            self.catalog.begin_group_removal(id)?
+        };
+        self.signal_committed_cancellations(&crawls);
+        let mut totals = (0, 0, 0);
+        let mut cursor = Default::default();
+        loop {
+            let step = {
+                let _claims = self.lock_claims();
+                let _guard = self.transition();
+                self.catalog.remove_group_step(id, cursor, STEP_ARTICLES)?
+            };
+            let Some(step) = step else {
+                return Ok(totals);
+            };
+            self.signal_committed_cancellations(&step.cancelled_jobs);
+            removed(&step.deleted_file_ids);
+            totals.0 += step.deleted_file_ids.len();
+            totals.1 += step.deleted_articles;
+            totals.2 += step.deleted_sets;
+            cursor = step.next;
+            // The locks are not fair; give a waiting job or request its turn.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub(crate) fn remove_group(
         &self,
         id: GroupId,

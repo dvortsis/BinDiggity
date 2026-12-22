@@ -795,6 +795,20 @@ impl SqliteCatalog {
         Ok(())
     }
 
+    /// Bytes in use by the catalog: database pages that are not free, plus the Message-ID index.
+    pub fn catalog_bytes(&self) -> Result<u64, ContractError> {
+        let pages = self.with_reader(|db| {
+            db.query_row(
+                "SELECT (page_count-freelist_count)*page_size
+                 FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(persistence)
+        })?;
+        Ok(pages.unsigned_abs() + self.messages.disk_bytes())
+    }
+
     /// Actual allocated B-tree bytes, including indexes and FTS shadow tables.
     pub fn dbstat_bytes(&self) -> Result<Vec<(String, u64)>, ContractError> {
         let handle = self.lock()?;

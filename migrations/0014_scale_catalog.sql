@@ -32,6 +32,16 @@ CREATE TABLE message_index_owner (
 ) STRICT;
 INSERT INTO message_index_owner VALUES (1, lower(hex(randomblob(16))));
 
+-- A post of one part never takes further parts, so matching does not index it.
+-- Most of the random writes into these two indexes were for such posts.
+ALTER TABLE files ADD COLUMN single_part INTEGER NOT NULL DEFAULT 0 CHECK (single_part IN (0, 1));
+DROP INDEX idx_files_match_filename;
+DROP INDEX idx_files_match_subject;
+CREATE INDEX idx_files_match_filename ON files(display_filename, normalized_sender, file_id DESC)
+    WHERE display_filename IS NOT NULL AND completeness != 'structurally_complete' AND single_part = 0;
+CREATE INDEX idx_files_match_subject ON files(normalized_subject, normalized_sender, file_id DESC)
+    WHERE display_filename IS NULL AND completeness != 'structurally_complete' AND single_part = 0;
+
 -- Part 2: browsing.
 --
 -- One row per (newsgroup, logical file). Browsing a newsgroup previously had to
@@ -84,6 +94,10 @@ CREATE INDEX idx_files_browse_sender ON files(content_type, normalized_sender, f
     WHERE content_type <> 'unidentified';
 CREATE INDEX idx_files_browse_ext ON files(content_type, extension, file_id)
     WHERE content_type <> 'unidentified';
+
+-- No query orders the whole catalog by these any more.
+DROP INDEX idx_files_sender;
+DROP INDEX idx_files_ext;
 
 -- Every visible row is checked against direct hide and block rules.
 CREATE INDEX idx_policy_rules_target ON policy_rules(target_kind, target_id);

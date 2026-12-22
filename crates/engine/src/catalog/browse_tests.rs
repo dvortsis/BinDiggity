@@ -728,3 +728,91 @@ fn message_ids_are_found_after_a_crash_a_restore_and_a_foreign_insert() {
     drop(cat);
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn removing_a_group_in_steps_ends_like_removing_it_at_once() {
+    use crate::catalog::{interface::CatalogReadRepository, test_support::unique_temp_dir};
+    let dump = |cat: &SqliteCatalog| -> Vec<String> {
+        let h = cat.lock().unwrap();
+        [
+            "SELECT group_concat(file_id) FROM (SELECT file_id FROM files ORDER BY file_id)",
+            "SELECT group_concat(article_id) FROM (SELECT article_id FROM articles ORDER BY article_id)",
+            "SELECT group_concat(article_id||':'||epoch_id) FROM (SELECT * FROM article_locations ORDER BY article_id,epoch_id)",
+            "SELECT group_concat(file_id||':'||article_id) FROM (SELECT * FROM file_segments ORDER BY file_id,article_id)",
+            "SELECT group_concat(file_id||':'||group_id||':'||kind) FROM (SELECT * FROM file_groups ORDER BY file_id,group_id)",
+            "SELECT group_concat(group_id||':'||kind||':'||file_count) FROM (SELECT * FROM group_file_counts WHERE file_count>0 ORDER BY group_id,kind)",
+            "SELECT group_concat(set_id) FROM (SELECT set_id FROM sets ORDER BY set_id)",
+            "SELECT group_concat(set_id||':'||file_id) FROM (SELECT * FROM set_members ORDER BY set_id,file_id)",
+            "SELECT group_concat(target_kind||':'||target_id) FROM (SELECT * FROM policy_rules ORDER BY rule_id)",
+            "SELECT group_concat(rowid) FROM (SELECT rowid FROM files_fts WHERE files_fts MATCH 'photo* OR synthetic* OR file*' ORDER BY rowid)",
+            "SELECT group_concat(job_id||':'||state) FROM (SELECT * FROM durable_jobs ORDER BY job_id)",
+            "SELECT count(*) FROM pragma_foreign_key_check",
+            "SELECT group_concat(group_id) FROM (SELECT group_id FROM newsgroups ORDER BY group_id)",
+        ]
+        .iter()
+        .map(|sql| {
+            h.conn
+                .query_row(sql, [], |r| {
+                    Ok(format!("{:?}", r.get::<_, rusqlite::types::Value>(0)?))
+                })
+                .unwrap()
+        })
+        .collect()
+    };
+    for force in [false, true] {
+        let mut ends = Vec::new();
+        for steps in [None, Some(1), Some(7), Some(1000)] {
+            let cat = SqliteCatalog::open(&unique_temp_dir("stepwise_removal")).unwrap();
+            crate::catalog::test_support::seed_epoch(&cat);
+            cat.ingest_batch(&generate_synthetic_corpus(1, 60)).unwrap();
+            cat.lock().unwrap().conn.execute_batch(
+                r#"INSERT INTO newsgroups VALUES(2,'alt.other',1);
+                INSERT INTO numbering_epochs VALUES(2,1,2,1,'active',0);
+                -- Cross-posted, unlocated, and an article two files share.
+                INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc)
+                    SELECT article_id,2,article_id,0 FROM articles WHERE article_id IN (2,20,21);
+                DELETE FROM article_locations WHERE article_id=5;
+                INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
+                    VALUES(30,31,2,0,3),(12,50,2,0,3),(9,8,2,0,3),(3,40,2,0,3);
+                INSERT INTO bookmarks(target_kind,target_id,label,created_at_utc) VALUES('file',3,'keep',0),('set',4,'keep',0);
+                INSERT INTO sets(set_id,content_type,created_revision) VALUES(1,'photos',0),(2,'photos',0),(3,'photos',0),(4,'photos',0);
+                INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES
+                    (1,1,0,'inferred'),(1,45,1,'inferred'),(2,10,0,'inferred'),(2,2,1,'inferred'),
+                    (3,11,0,'user_confirmed'),(4,12,0,'inferred');
+                INSERT INTO policy_rules(axis,target_kind,target_id) VALUES
+                    ('hide','source_observation',7),('hide','membership',1),('block','real_set',1),
+                    ('hide','logical_file',15),('protect','logical_file',16),('hide','logical_file',20);
+                INSERT INTO durable_jobs(kind,state,payload_json,created_at_utc,updated_at_utc) VALUES
+                    ('file_download','queued','{"file_id":"1"}',0,0),('file_download','running','{"file_id":3}',0,0),
+                    ('file_retrieve','paused','{"file_id":2}',0,0),('header_crawl','queued','{"group_id":"1"}',0,0),
+                    ('header_crawl','queued','{"epoch_id":"2"}',0,0);"#,
+            )
+            .unwrap();
+            let id = GroupId(1);
+            if let Some(limit) = steps {
+                cat.begin_group_removal(id).unwrap();
+                let mut cursor = Default::default();
+                let mut revision = 0;
+                while let Some(step) = cat.remove_group_step(id, cursor, limit).unwrap() {
+                    let meta = cat.current_publication_meta().unwrap();
+                    assert!(meta.catalog_revision > revision);
+                    revision = meta.catalog_revision;
+                    cursor = step.next;
+                }
+                // Only what the final step has to decide on is left.
+                let left = cat.plan_group_removal(id).unwrap();
+                assert_eq!(left.exclusive_files, left.protected_files);
+            }
+            cat.execute_group_removal(id, force, force).unwrap();
+            ends.push(dump(&cat));
+        }
+        assert!(
+            ends[0][0].len() > 8,
+            "some files must remain: {:?}",
+            ends[0][0]
+        );
+        for end in &ends[1..] {
+            assert_eq!(end, &ends[0], "force {force}");
+        }
+    }
+}
