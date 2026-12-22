@@ -145,7 +145,7 @@ describe("dropping NZB files", () => {
     render(<Harness />);
     await drop(nzb("a.nzb", "<nzb>a</nzb>"), nzb("b.nzb", "<nzb>b</nzb>"));
     await click("Import b.nzb");
-    expect(importNzb.mock.calls).toEqual([["<nzb>b</nzb>", undefined]]);
+    expect(importNzb.mock.calls).toEqual([["<nzb>b</nzb>", undefined, "b.nzb"]]);
     await click("Remove a.nzb");
     expect(rows()).toHaveLength(1);
     expect(document.activeElement?.textContent).toBe("Import NZB files");
@@ -168,7 +168,7 @@ describe("dropping NZB files", () => {
       text.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await click("Preview NZB");
-    expect(previewNzb).toHaveBeenCalledWith("<nzb>p</nzb>");
+    expect(previewNzb).toHaveBeenCalledWith("<nzb>p</nzb>", undefined);
     expect(rows()[0]).toContain("Pasted NZB12 files");
   });
 

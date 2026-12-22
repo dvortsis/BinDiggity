@@ -41,6 +41,7 @@ import type {
   LocalCopyDto,
   MemberExpr,
   NewsgroupDto,
+  FilePasswordsDto,
   NzbDocument,
   NzbExportDto,
   NzbPreviewDto,
@@ -143,8 +144,8 @@ export class ApiClient {
     this.csrfToken = token ?? "";
   }
 
-  private async request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    const headers: Record<string, string> = {};
+  private async request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, signal?: AbortSignal,
+    headers: Record<string, string> = {}): Promise<T> {
     if (body !== undefined) {
       headers["Content-Type"] = body instanceof Blob ? "application/x-nzb" : "application/json";
     }
@@ -584,23 +585,28 @@ export class ApiClient {
 
   // ---- Phase 5: NZB & archives ----
 
-  /** Text goes as JSON. A file goes as it is, with the options in the query. */
-  private sendNzb<T>(path: string, nzb: NzbDocument, options: Record<string, string | boolean | null> = {}): Promise<T> {
-    if (typeof nzb === "string") return this.request("POST", path, { xml: nzb, ...options });
+  /**
+   * Text goes as JSON. A file goes as it is, with the options in the query. Its name can hold the
+   * archive password, so it goes in a header instead: proxies write addresses to their logs.
+   */
+  private sendNzb<T>(path: string, nzb: NzbDocument, options: Record<string, string | boolean | null> = {}, fileName?: string): Promise<T> {
+    if (typeof nzb === "string") return this.request("POST", path, { xml: nzb, ...options, ...(fileName && { file_name: fileName }) });
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) if (value !== null) query.set(key, String(value));
-    return this.request("POST", query.size ? `${path}?${query}` : path, nzb);
+    return this.request("POST", query.size ? `${path}?${query}` : path, nzb, undefined,
+      fileName ? { "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}` } : {});
   }
 
-  previewNzb(nzb: NzbDocument): Promise<NzbPreviewDto> {
-    return this.sendNzb("/api/v1/nzb/preview", nzb);
+  previewNzb(nzb: NzbDocument, fileName?: string): Promise<NzbPreviewDto> {
+    return this.sendNzb("/api/v1/nzb/preview", nzb, {}, fileName);
   }
 
   importNzb(
     nzb: NzbDocument,
     groupName?: string,
-  ): Promise<{ imported_files: number; imported_articles: number; skipped_duplicates?: number; meta: QueryPublicationMeta }> {
-    return this.sendNzb("/api/v1/nzb/import", nzb, { group_name: groupName || null });
+    fileName?: string,
+  ): Promise<{ imported_files: number; imported_articles: number; skipped_duplicates?: number; stored_passwords?: number; meta: QueryPublicationMeta }> {
+    return this.sendNzb("/api/v1/nzb/import", nzb, { group_name: groupName || null }, fileName);
   }
 
   exportNzb(fileIds: DecimalId[], allowIncomplete = false): Promise<NzbExportDto> {
@@ -623,6 +629,23 @@ export class ApiClient {
 
   inspectArchive(fileId: DecimalId): Promise<{ file_id: DecimalId; entries: ArchiveEntryDto[] }> {
     return this.request("POST", `/api/v1/archives/${encodeURIComponent(fileId)}/inspect`, {});
+  }
+
+  listPasswords(fileId: DecimalId): Promise<FilePasswordsDto> {
+    return this.request("GET", `/api/v1/files/${encodeURIComponent(fileId)}/passwords`);
+  }
+
+  addPassword(fileId: DecimalId, value: string): Promise<FilePasswordsDto> {
+    return this.request("POST", `/api/v1/files/${encodeURIComponent(fileId)}/passwords`, { value });
+  }
+
+  removePassword(fileId: DecimalId, passwordId: number): Promise<FilePasswordsDto> {
+    return this.request("DELETE", `/api/v1/files/${encodeURIComponent(fileId)}/passwords/${passwordId}`);
+  }
+
+  /** Reads the small text files posted with the archive. It downloads them from the provider. */
+  searchPasswords(fileId: DecimalId): Promise<FilePasswordsDto> {
+    return this.request("POST", `/api/v1/files/${encodeURIComponent(fileId)}/passwords/search`, {});
   }
 
   // ---- Phase 5: saved searches, bookmarks, virtual scopes ----

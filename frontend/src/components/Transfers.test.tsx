@@ -129,11 +129,12 @@ describe("NZB exchange", () => {
     expect(await readNzbFile(latin)).toBe(latin);
     expect(await readNzbFile(new File(["<nzb/>"], "b.nzb"))).toBe("<nzb/>");
     const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
-    await new ApiClient().importNzb(latin, "alt.b&c");
+    await new ApiClient().importNzb(latin, "alt.b&c", "Straße{{a b}}.nzb");
     const [url, init] = send.mock.calls[0]!;
     expect(url).toBe("/api/v1/nzb/import?group_name=alt.b%26c");
     expect(init!.body).toBe(latin);
-    expect(init!.headers).toMatchObject({ "Content-Type": "application/x-nzb" });
+    expect(init!.headers).toEqual({ "Content-Type": "application/x-nzb",
+      "Content-Disposition": "attachment; filename*=UTF-8''Stra%C3%9Fe%7B%7Ba%20b%7D%7D.nzb" });
     send.mockRestore();
   });
 

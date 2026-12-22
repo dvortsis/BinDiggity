@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod media;
 pub mod nntp;
 pub mod nzb;
+pub mod passwords;
 pub mod policies;
 pub mod presets;
 pub mod query;

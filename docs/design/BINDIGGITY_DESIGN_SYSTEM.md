@@ -40,6 +40,7 @@ Header and Browse indicators show only recorded facts. Provider "online" state, 
 | `WorkflowViews.tsx` → `SavedScopesView` | Saved searches, Bookmarks and Virtual scopes, with contextual save/bookmark actions in Browse. |
 | `WorkflowViews.tsx` → `NzbArchivesView`, `ArchiveEntriesTable`, `loadArchiveEntries` | Downloads → NZB, Job Details and Browse → Archive Details. Contextual inspection and manual ID lookup use the same loader and table. |
 | `NzbIntake.tsx`, `NzbDropTarget.tsx` | The NZB file list in Downloads → NZB and the drop overlay over the canvas. `App.tsx` owns the list. |
+| `ArchivePasswords.tsx` | The Password block in File Details, the Set Inspector and the archive lookup in Downloads → NZB. |
 | `ThemesSettings.tsx` → appearance, profiles, switches, stats and evidence | Settings → Appearance, Automation and Providers → Contribution; Rules & review → Decision evidence. Retain Refresh Activity. |
 | `ThemesSettings.tsx` → `PoliciesPanel` | Rules & review → Rules. File → Protect opens the same authoring preview with its target filled in. |
 | `StorageBackupPanel.tsx` | Settings → Storage → Diagnostics, Maintenance, Prune and Backups. |
@@ -118,6 +119,8 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `supplementalNzb` | `POST /jobs/{jobId}/supplemental-nzb` | Job Details or advanced manual ID entry in NZB. Attach XML and report `added_segments`. |
 | `listArchiveEntries` | `GET /archives/{fileId}/entries` | Viewer or manual archive lookup → List Members. |
 | `inspectArchive` | `POST /archives/{fileId}/inspect` | Sandboxed inspection after an empty successful list, or explicit Re-inspect. |
+| `listPasswords`, `addPassword`, `removePassword` | `GET`, `POST` and `DELETE /files/{fileId}/passwords` | Password block. Removing asks first, because it removes the password from every file it came with. |
+| `searchPasswords` | `POST /files/{fileId}/passwords/search` | **Look in this set’s text files**. Reads at most 3 text files of 64 KiB each, only when asked. |
 
 ### 2.3 Saved views, Rules & review and Settings
 
@@ -493,6 +496,7 @@ Success/surface and warning/surface minima across the ten skin palettes are **6.
 | Slideshow | Start explicitly, step every **4,000 ms**. End modes **Stop**, **Loop**, **Next Set**. Next Set loads the next set in the current loaded set results and starts at its first eligible member. Manual stepping stops autoplay. | Stop on unavailable next set, empty membership or load failure. Avoid overlapping requests. Closing the viewer, switching context or expiring cannot resurrect a stale slideshow. |
 | Viewer actions | Download current file, Bookmark, Hide, Block, Protect and confirmed Purge Metadata. Close/reconcile affected media after policy or purge success. | Respect blocked/protected/unavailable results. For a bookmarked file with no loaded DTO use known label and ID, with unknown metadata. |
 | Archive inspection | List recorded members first. On successful empty list invoke sandboxed inspect. Re-inspect directly calls inspect. Shared contextual/by-ID table displays path, format, uncompressed/packed bytes and encryption. | Failed listing remains a list error. Empty inspected archive reads **“No archive members recorded.”** Null sizes remain Unknown. Raw ID/time details are collapsible. No extraction/execution control. |
+| Archive passwords | One row for each password: the value in the monospace token, its source in muted text, **Copy**, and **Remove** for stored ones. **Encrypted: Yes** in the member table leads to this block. | Passwords from subjects and text files say “not checked”. The app opens no archive, so it never calls a password right. Without clipboard access the value is selected and the button says “Press Ctrl+C”. |
 
 ### 5.3 Newsgroups and Saved views
 

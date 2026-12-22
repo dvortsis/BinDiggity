@@ -34,3 +34,13 @@
   color: var(--text); font-size: 1.15rem; background: var(--surface); border-radius: var(--panel-radius); box-shadow: var(--panel-shadow);
 }
 .nzb-drop svg { color: var(--accent); }
+
+/* Archive passwords: the value is copied, so it is shown exactly as it is and never cut. */
+.archive-passwords { container-type: inline-size; margin-block: var(--space-4); }
+/* In the narrow inspector every row puts its buttons below, however many it has. */
+@container (max-width: 30rem) { .archive-passwords .inventory-row > .grow { flex-basis: 100%; } }
+.archive-passwords > :is(h3, p) { margin-block: 0 var(--space-2); }
+.archive-passwords > .form-actions, .archive-passwords > .field-row { margin-block-start: var(--space-2); }
+.password-value { font-family: var(--font-mono); overflow-wrap: anywhere; white-space: pre-wrap; user-select: all; }
+.archive-passwords > .password-note { margin-block: var(--space-2) 0; color: var(--muted); font-size: .85rem; }
+.archive-passwords > .password-note:empty { display: none; }

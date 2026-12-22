@@ -68,6 +68,13 @@ entries:
   - crates/engine/src/reconstruction/extent.rs::conflicting_payloads_for_one_message_id_are_isolated_variants
   - crates/engine/tests/large_downloads.rs::contradicting_overlap_and_wrong_size_never_publish
   gap: No test changes the evidence after a copy was finished and checks that the copy is kept.
+- id: EFM-011
+  status: partial
+  tests:
+  - crates/engine/src/passwords.rs::reads_subject_patterns_and_ignores_look_alikes
+  - crates/server/tests/phase5_complete_product_gate.rs::nzb_reconciliation_and_archive_headers
+  - crates/engine/src/nzb/mod.rs::rejects_malformed_and_oversized_documents
+  gap: Split and solid archives, and a file whose extension does not match its content, have no test of their own.
 - id: MRC-005
   status: met
   tests:
@@ -112,3 +119,12 @@ entries:
   - crates/engine/tests/large_downloads.rs::an_outage_stops_early_as_transient_and_discard_frees_the_space
   - frontend/src/components/Transfers.test.tsx::resumes or discards an interrupted download, but not a running one
   gap: Crashes are simulated by restarting between attempts, not by killing the process at every durable step.
+- id: PRD-007
+  status: partial
+  tests:
+  - crates/engine/src/nzb/mod.rs::passwords_come_with_an_import_and_go_out_with_an_export
+  - crates/engine/src/passwords.rs::finds_text_files_of_the_same_post_only
+  - crates/engine/src/passwords.rs::shares_passwords_within_a_set_and_removes_them_everywhere
+  - crates/server/tests/phase5_complete_product_gate.rs::archive_passwords_are_kept_found_and_removed
+  - frontend/src/components/ArchivePasswords.test.tsx::shows where each password came from and offers Remove only for stored ones
+  gap: Original names that a post reports for obfuscated files are not collected. A password is never tried, because no archive is opened.

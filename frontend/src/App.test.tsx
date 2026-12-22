@@ -910,6 +910,7 @@ async function setupPhase5Workspace() {
       if ((m = url.match(/^\/api\/v1\/jobs\/(\d+)\/supplemental-nzb$/))) {
         return Response.json({ job_id: m[1], added_segments: 7 });
       }
+      if (url === "/api/v1/files/401/passwords") return Response.json({ passwords: [], encrypted: false });
       if (url === "/api/v1/archives/401/entries") return Response.json({ file_id: "401", entries: [] });
       if (url === "/api/v1/archives/401/inspect") return Response.json({ file_id: "401", entries: [ARCHIVE_ENTRY] });
 
@@ -1264,7 +1265,7 @@ describe("Phase 5 complete-product workspace", () => {
     act(() => fileInput.dispatchEvent(new Event("change", { bubbles: true })));
     await flushAsync();
     await flushAsync();
-    expect(lastCall(calls, "POST", "/api/v1/nzb/preview")).toMatchObject({ csrf: "csrf-p5", body: { xml: nzbXml } });
+    expect(lastCall(calls, "POST", "/api/v1/nzb/preview")).toMatchObject({ csrf: "csrf-p5", body: { xml: nzbXml, file_name: "set.nzb" } });
     expect(view.textContent).toContain("2 files, at least 3 MB");
     expect(calls.some(c => c.url === "/api/v1/nzb/import")).toBe(false);
     const contents = view.querySelector<HTMLDetailsElement>(".nzb-details")!;
@@ -1274,7 +1275,7 @@ describe("Phase 5 complete-product workspace", () => {
 
     setFieldValue(view.querySelector<HTMLInputElement>('input[aria-describedby="nzb-group-help"]')!, "alt.binaries.test");
     await clickAndFlush(button(view, "Import NZB"));
-    expect(lastCall(calls, "POST", "/api/v1/nzb/import").body).toEqual({ xml: nzbXml, group_name: "alt.binaries.test" });
+    expect(lastCall(calls, "POST", "/api/v1/nzb/import").body).toEqual({ xml: nzbXml, group_name: "alt.binaries.test", file_name: "set.nzb" });
     expect(view.textContent).toContain("Imported 2 files, 42 articles.");
 
     await clickAndFlush(button(view, "Export Selected NZB"));

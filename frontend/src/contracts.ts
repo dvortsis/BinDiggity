@@ -543,6 +543,7 @@ export interface NzbExportReportDto {
   without_groups: number;
   unconfirmed_availability: number;
   unavailable_files: number;
+  includes_password?: boolean;
 }
 
 /** `xml` is null when parts are missing and an incomplete export was not allowed. */
@@ -604,6 +605,7 @@ export interface NzbPreviewDto {
   unknown_size_files: number;
   existing_article_overlaps: number;
   existing_files?: number;
+  has_password?: boolean;
   files: {
     subject: string;
     filename: string | null;
@@ -616,6 +618,22 @@ export interface NzbPreviewDto {
     existing_file_id?: DecimalId | null;
     download_active?: boolean;
   }[];
+}
+
+export interface ArchivePasswordDto {
+  /** Null for one read from the subject, which is not stored. */
+  password_id: number | null;
+  value: string;
+  source: "nzb" | "nzb_name" | "subject" | "text_file" | "user";
+  source_name: string | null;
+}
+
+export interface FilePasswordsDto {
+  passwords: ArchivePasswordDto[];
+  /** A listed member of the archive, or of another archive in its set, is encrypted. */
+  encrypted: boolean;
+  /** Only after a search: the text files that were read. */
+  searched?: string[];
 }
 
 export interface ArchiveEntryDto {

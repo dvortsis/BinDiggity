@@ -271,7 +271,8 @@ impl Batch {
     ) -> Result<()> {
         if !self.nzb.is_empty() {
             let xml = format!("<nzb>{}</nzb>", self.nzb);
-            stats.nzb_first += import_nzb_into_catalog(cat, xml.as_bytes())?.imported_segments;
+            stats.nzb_first +=
+                import_nzb_into_catalog(cat, xml.as_bytes(), None)?.imported_segments;
         }
         cat.ingest_crawl_subranges(primary, &self.ranges, &self.rows)?;
         stats.malformed += self.malformed;

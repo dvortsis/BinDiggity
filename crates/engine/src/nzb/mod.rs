@@ -7,6 +7,7 @@
 use crate::catalog::message_index::Messages;
 use crate::catalog::{SqliteCatalog, content_type_name};
 use crate::jobs::crawl::parse_binary_subject;
+use crate::passwords::{self, PasswordSource};
 use crate::policies::{persistence, publication_meta};
 use bindiggity_contracts::{ContentType, ContractError, FileId, QueryPublicationMeta};
 use quick_xml::Reader;
@@ -24,6 +25,7 @@ const MAX_FIELD_BYTES: usize = 4096;
 const MAX_MESSAGE_ID_BYTES: usize = 998;
 const MAX_GROUPS_PER_FILE: usize = 256;
 const MAX_SEGMENT_NUMBER: i64 = 1_000_000;
+const MAX_PASSWORDS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NzbSegmentDto {
@@ -72,6 +74,8 @@ pub struct NzbPreview {
     pub existing_article_overlaps: usize,
     /// Files the import would skip. When this equals `file_count`, the NZB adds nothing new.
     pub existing_files: usize,
+    /// The NZB or its file name holds an archive password, which an import stores.
+    pub has_password: bool,
     pub files: Vec<NzbFilePreviewDto>,
 }
 
@@ -80,6 +84,8 @@ pub struct NzbImportOutcome {
     pub imported_files: usize,
     pub imported_segments: usize,
     pub skipped_duplicates: usize,
+    /// Archive passwords that the catalog did not have yet.
+    pub stored_passwords: usize,
     pub file_ids: Vec<FileId>,
     pub meta: QueryPublicationMeta,
 }
@@ -142,6 +148,8 @@ pub struct NzbExportReport {
     /// Files whose articles were not confirmed to be on a server.
     pub unconfirmed_availability: usize,
     pub unavailable_files: usize,
+    /// Every file has the same stored archive password, so the NZB carries it.
+    pub includes_password: bool,
 }
 
 impl NzbExportReport {
@@ -343,12 +351,40 @@ fn close_file(mut file: ParsedNzbFile) -> Result<ParsedNzbFile, ContractError> {
     Ok(file)
 }
 
-/// Parses and validates an NZB document within the documented bounds.
-pub fn parse_nzb(bytes: &[u8]) -> Result<Vec<ParsedNzbFile>, ContractError> {
-    parse_within(bytes, MAX_NZB_SEGMENTS)
+struct ParsedNzb {
+    files: Vec<ParsedNzbFile>,
+    /// From `<meta type="password">`.
+    passwords: Vec<String>,
 }
 
-fn parse_within(bytes: &[u8], max_segments: usize) -> Result<Vec<ParsedNzbFile>, ContractError> {
+/// Parses and validates an NZB document within the documented bounds.
+pub fn parse_nzb(bytes: &[u8]) -> Result<Vec<ParsedNzbFile>, ContractError> {
+    parse_within(bytes, MAX_NZB_SEGMENTS).map(|nzb| nzb.files)
+}
+
+fn is_password_meta(e: &BytesStart<'_>) -> bool {
+    e.local_name().as_ref() == "meta"
+        && attributes(e).is_ok_and(|attrs| {
+            attr(&attrs, b"type").is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+        })
+}
+
+/// The document's own passwords, then the one in its file name.
+fn named_passwords(
+    nzb: &ParsedNzb,
+    file_name: Option<&str>,
+) -> impl Iterator<Item = (String, PasswordSource)> {
+    let named = file_name
+        .and_then(passwords::from_nzb_name)
+        .filter(|value| !nzb.passwords.contains(value));
+    nzb.passwords
+        .clone()
+        .into_iter()
+        .map(|value| (value, PasswordSource::Nzb))
+        .chain(named.map(|value| (value, PasswordSource::NzbName)))
+}
+
+fn parse_within(bytes: &[u8], max_segments: usize) -> Result<ParsedNzb, ContractError> {
     if bytes.len() > MAX_NZB_BYTES {
         return Err(malformed(format!("document exceeds {MAX_NZB_BYTES} bytes")));
     }
@@ -361,6 +397,9 @@ fn parse_within(bytes: &[u8], max_segments: usize) -> Result<Vec<ParsedNzbFile>,
     let mut root_seen = false;
     let mut current: Option<ParsedNzbFile> = None;
     let mut capture: Option<Capture> = None;
+    // An unusual <head> never makes the document invalid, so its text is captured apart.
+    let mut password: Option<String> = None;
+    let mut found_passwords = Vec::new();
     loop {
         let event = reader.read_event().map_err(malformed)?;
         let (start, empty) = match &event {
@@ -369,6 +408,8 @@ fn parse_within(bytes: &[u8], max_segments: usize) -> Result<Vec<ParsedNzbFile>,
             _ => (None, false),
         };
         if let Some(e) = start {
+            password =
+                (root_open && current.is_none() && !empty && is_password_meta(e)).then(String::new);
             if capture.is_some() {
                 return Err(malformed("unexpected element inside group or segment"));
             }
@@ -412,6 +453,24 @@ fn parse_within(bytes: &[u8], max_segments: usize) -> Result<Vec<ParsedNzbFile>,
                 _ => {}
             }
             continue;
+        }
+        if let Some(text) = password.as_mut() {
+            match &event {
+                Event::Text(t) => text.push_str(&unescape_xml(t.as_ref()).unwrap_or_default()),
+                Event::GeneralRef(name) => {
+                    text.push_str(&unescape_xml(&format!("&{};", &**name)).unwrap_or_default());
+                }
+                Event::CData(t) => text.push_str(t.as_ref()),
+                Event::End(_) => {
+                    let value = password.take().and_then(|text| passwords::clean(&text));
+                    if let Some(value) = value.filter(|v| {
+                        found_passwords.len() < MAX_PASSWORDS && !found_passwords.contains(v)
+                    }) {
+                        found_passwords.push(value);
+                    }
+                }
+                _ => {}
+            }
         }
         match event {
             Event::Text(t) => {
@@ -485,7 +544,10 @@ fn parse_within(bytes: &[u8], max_segments: usize) -> Result<Vec<ParsedNzbFile>,
     if !root_seen || root_open || current.is_some() || capture.is_some() {
         return Err(malformed("truncated document"));
     }
-    Ok(files)
+    Ok(ParsedNzb {
+        files,
+        passwords: found_passwords,
+    })
 }
 
 fn declared_bytes(file: &ParsedNzbFile) -> Option<u64> {
@@ -539,8 +601,11 @@ fn active_download_targets(conn: &Connection) -> Result<HashSet<i64>, ContractEr
 pub fn parse_nzb_preview(
     catalog: &SqliteCatalog,
     bytes: &[u8],
+    file_name: Option<&str>,
 ) -> Result<NzbPreview, ContractError> {
-    let files = parse_nzb(bytes)?;
+    let nzb = parse_within(bytes, MAX_NZB_SEGMENTS)?;
+    let has_password = named_passwords(&nzb, file_name).next().is_some();
+    let files = nzb.files;
     let active = active_download_targets(&catalog.lock()?.conn)?;
     let mut overlaps = 0;
     let mut previews = Vec::with_capacity(files.len());
@@ -573,6 +638,7 @@ pub fn parse_nzb_preview(
             .iter()
             .filter(|f| f.existing_file_id.is_some())
             .count(),
+        has_password,
         files: previews,
     })
 }
@@ -683,11 +749,15 @@ fn add_groups(conn: &Connection, file_id: i64, groups: &[String]) -> Result<(), 
 
 /// Imports NZB files as new logical files. A file whose segments already belong to a catalogued
 /// logical file is skipped as a duplicate (use `reconcile_supplemental_nzb` to extend it).
+/// An archive password in the NZB or in `file_name` is stored for its files, also for those
+/// that a crawl had already found.
 pub fn import_nzb_into_catalog(
     catalog: &SqliteCatalog,
     bytes: &[u8],
+    file_name: Option<&str>,
 ) -> Result<NzbImportOutcome, ContractError> {
-    let files = parse_nzb(bytes)?;
+    let nzb = parse_within(bytes, MAX_NZB_SEGMENTS)?;
+    let files = &nzb.files;
     let mut handle = catalog.lock()?;
     let tx = handle
         .conn
@@ -702,9 +772,12 @@ pub fn import_nzb_into_catalog(
     let mut imported_segments = 0;
     let mut skipped_duplicates = 0;
     let mut file_ids = Vec::new();
-    for file in &files {
-        if !segment_owners(&tx, &catalog.messages, file)?.1.is_empty() {
+    let mut known_ids = Vec::new();
+    for file in files {
+        let owners = segment_owners(&tx, &catalog.messages, file)?.1;
+        if !owners.is_empty() {
             skipped_duplicates += 1;
+            known_ids.extend(owners);
             continue;
         }
         let preview = preview_file(file);
@@ -760,12 +833,18 @@ pub fn import_nzb_into_catalog(
         )
         .map_err(persistence)?;
     }
+    let mut stored_passwords = 0;
+    known_ids.extend(file_ids.iter().map(|id| id.get()));
+    for (value, source) in named_passwords(&nzb, file_name) {
+        stored_passwords += usize::from(passwords::store(&tx, &value, source, None, &known_ids)?);
+    }
     let meta = publication_meta(&tx)?;
     tx.commit().map_err(persistence)?;
     Ok(NzbImportOutcome {
         imported_files: file_ids.len(),
         imported_segments,
         skipped_duplicates,
+        stored_passwords,
         file_ids,
         meta,
     })
@@ -990,6 +1069,7 @@ pub fn nzb_export_report(
         file_count: ids.len(),
         ..NzbExportReport::default()
     };
+    let mut exported = Vec::with_capacity(ids.len());
     for id in ids {
         let reader = catalog.checkout_reader()?;
         let (name, availability, segments, parts, highest, subject, grouped) = reader
@@ -1040,7 +1120,9 @@ pub fn nzb_export_report(
             "available" => {}
             _ => report.unconfirmed_availability += 1,
         }
+        exported.push(id.get());
     }
+    report.includes_password = passwords::shared(&catalog.lock()?.conn, &exported)?.is_some();
     Ok(report)
 }
 
@@ -1066,6 +1148,8 @@ pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String
          <!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\">\n\
          <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
     );
+    let head = xml.len();
+    let mut exported = Vec::with_capacity(ids.len());
     for id in ids {
         let conn = catalog.checkout_reader()?;
         let file: Option<(Option<String>, Option<String>, Option<i64>)> = conn
@@ -1112,6 +1196,7 @@ pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String
         let Some(first) = rows.first() else {
             continue;
         };
+        exported.push(id);
         let subject = Some(first.3.clone())
             .filter(|s| !s.is_empty())
             .or(norm_subject)
@@ -1171,6 +1256,13 @@ pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String
         xml.push_str("    </segments>\n  </file>\n");
     }
     xml.push_str("</nzb>\n");
+    if let Some(password) = passwords::shared(&catalog.lock()?.conn, &exported)? {
+        let value = quick_xml::escape::escape(&password);
+        xml.insert_str(
+            head,
+            &format!("  <head>\n    <meta type=\"password\">{value}</meta>\n  </head>\n"),
+        );
+    }
     Ok(xml)
 }
 
@@ -1223,7 +1315,7 @@ mod tests {
             .unwrap();
         let first = nzb(&[("first.jpg", &[(1, "first@test")])]);
         assert_eq!(
-            import_nzb_into_catalog(&db, first.as_bytes())
+            import_nzb_into_catalog(&db, first.as_bytes(), None)
                 .unwrap()
                 .file_ids,
             [FileId(1)]
@@ -1265,7 +1357,7 @@ mod tests {
             .purge_file_metadata(FileId(2))
             .unwrap();
         assert_eq!(
-            import_nzb_into_catalog(&db, first.as_bytes())
+            import_nzb_into_catalog(&db, first.as_bytes(), None)
                 .unwrap()
                 .file_ids,
             [FileId(3)]
@@ -1296,7 +1388,7 @@ mod tests {
                 &[(1, "b1@test.invalid"), (3, "b3@test.invalid")],
             ),
         ]);
-        let preview = parse_nzb_preview(&catalog, doc.as_bytes()).unwrap();
+        let preview = parse_nzb_preview(&catalog, doc.as_bytes(), None).unwrap();
         assert_eq!(preview.file_count, 2);
         assert_eq!(preview.total_segments, 4);
         assert_eq!(preview.total_declared_bytes, 4000);
@@ -1323,7 +1415,7 @@ mod tests {
         };
         let (db, dir) = catalog("nzb_browse");
         let doc = nzb(&[("\"d.jpg\" yEnc (1/1)", &[(1, "d1@test.invalid")])]);
-        import_nzb_into_catalog(&db, doc.as_bytes()).unwrap();
+        import_nzb_into_catalog(&db, doc.as_bytes(), None).unwrap();
         let shown = |scope: QueryScope| {
             let ast = QueryAst {
                 semantic_version: 1,
@@ -1393,7 +1485,7 @@ mod tests {
             ),
             ("\"d.jpg\" yEnc (1/1)", &[(1, "d1@test.invalid")]),
         ]);
-        let outcome = import_nzb_into_catalog(&catalog, doc.as_bytes()).unwrap();
+        let outcome = import_nzb_into_catalog(&catalog, doc.as_bytes(), None).unwrap();
         assert_eq!(outcome.imported_files, 2);
         assert_eq!(outcome.imported_segments, 3);
         assert_eq!(outcome.skipped_duplicates, 0);
@@ -1419,15 +1511,71 @@ mod tests {
             assert_eq!(a.segments, b.segments);
             assert_eq!(a.groups, b.groups);
         }
-        let preview = parse_nzb_preview(&catalog, exported.as_bytes()).unwrap();
+        let preview = parse_nzb_preview(&catalog, exported.as_bytes(), None).unwrap();
         assert_eq!(preview.existing_article_overlaps, 3);
         assert_eq!(preview.existing_files, 2);
         assert_eq!(preview.files[0].existing_file_id, Some(FileId(1)));
 
-        let again = import_nzb_into_catalog(&catalog, exported.as_bytes()).unwrap();
+        let again = import_nzb_into_catalog(&catalog, exported.as_bytes(), None).unwrap();
         assert_eq!(again.imported_files, 0);
         assert_eq!(again.skipped_duplicates, 2);
         assert_eq!(again.meta.catalog_revision, outcome.meta.catalog_revision);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn passwords_come_with_an_import_and_go_out_with_an_export() {
+        let (catalog, dir) = catalog("nzb_passwords");
+        let doc = nzb(&[
+            ("\"a.rar\" yEnc (1/1)", &[(1, "a1@test.invalid")]),
+            ("\"b.rar\" yEnc (1/1)", &[(1, "b1@test.invalid")]),
+        ])
+        .replace(
+            "<head>",
+            "<head><!-- c --><meta type=\"Password\"> s&amp;<![CDATA[<3>]]> </meta>\
+             <meta type=\"password\"/><meta type=\"password\">&nope;</meta>\
+             <meta type=\"password\"><b>x</b></meta>",
+        );
+        let ask = |name| {
+            parse_nzb_preview(&catalog, doc.as_bytes(), name)
+                .unwrap()
+                .has_password
+        };
+        assert!(ask(None));
+        let plain = nzb(&[("\"a.rar\" yEnc (1/1)", &[(1, "a1@test.invalid")])]);
+        let preview = |name| parse_nzb_preview(&catalog, plain.as_bytes(), name).unwrap();
+        assert!(!preview(Some("a.nzb")).has_password);
+        assert!(preview(Some("a{{pw}}.nzb")).has_password);
+
+        // A crawl or an earlier import found the first file already. It gets the password too.
+        let first = import_nzb_into_catalog(&catalog, plain.as_bytes(), None).unwrap();
+        assert_eq!(first.stored_passwords, 0);
+        let outcome = import_nzb_into_catalog(&catalog, doc.as_bytes(), None).unwrap();
+        assert_eq!((outcome.imported_files, outcome.stored_passwords), (1, 1));
+        let ids = [first.file_ids[0], outcome.file_ids[0]];
+        for id in ids {
+            let known = passwords::list(&catalog, id).unwrap().passwords;
+            assert_eq!(known.len(), 1);
+            assert_eq!(known[0].value, "s&<3>");
+            assert_eq!(known[0].source, PasswordSource::Nzb);
+        }
+        let again = import_nzb_into_catalog(&catalog, doc.as_bytes(), None).unwrap();
+        assert_eq!(again.stored_passwords, 0);
+
+        assert!(nzb_export_report(&catalog, &ids).unwrap().includes_password);
+        let exported = export_nzb(&catalog, &ids).unwrap();
+        assert!(exported.contains("<meta type=\"password\">s&amp;&lt;3&gt;</meta>"));
+        let round = parse_within(exported.as_bytes(), MAX_NZB_SEGMENTS).unwrap();
+        assert_eq!(
+            (round.files.len(), round.passwords),
+            (2, vec!["s&<3>".to_owned()])
+        );
+
+        // A second password makes it unclear which one belongs in the NZB.
+        import_nzb_into_catalog(&catalog, plain.as_bytes(), Some("a{{other}}.nzb")).unwrap();
+        assert!(!nzb_export_report(&catalog, &ids).unwrap().includes_password);
+        assert!(!export_nzb(&catalog, &ids).unwrap().contains("password"));
+        assert!(!nzb_export_report(&catalog, &[]).unwrap().includes_password);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1438,7 +1586,7 @@ mod tests {
             "\"e.rar\" yEnc (1/3)",
             &[(1, "e1@test.invalid"), (3, "e3@test.invalid")],
         )]);
-        let imported = import_nzb_into_catalog(&catalog, partial.as_bytes()).unwrap();
+        let imported = import_nzb_into_catalog(&catalog, partial.as_bytes(), None).unwrap();
         assert_eq!(
             count(
                 &catalog,
@@ -1506,7 +1654,7 @@ mod tests {
             ),
             ("\"g.rar\" yEnc (1/1)", &[(1, "g1@test.invalid")]),
         ]);
-        let ids = import_nzb_into_catalog(&catalog, doc.as_bytes())
+        let ids = import_nzb_into_catalog(&catalog, doc.as_bytes(), None)
             .unwrap()
             .file_ids;
         let report = nzb_export_report(&catalog, &ids).unwrap();

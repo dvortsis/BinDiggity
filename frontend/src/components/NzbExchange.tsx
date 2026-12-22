@@ -63,6 +63,7 @@ export function NzbExportResult({ result, busy, onAllow, onDismiss }: {
   const warnings = exportWarnings(result.report);
   const { xml } = result;
   return <div className="nzb-export">
+    {xml !== null && result.report?.includes_password && <p>Includes the archive password.</p>}
     {warnings.length > 0 && <ul className="export-warnings" role="status">{warnings.map(text => <li key={text}>{text}</li>)}</ul>}
     {xml !== null && (xml.length <= MAX_SHOWN_XML
       ? <label className="stacked-label">Exported NZB<textarea aria-label="Exported NZB" rows={6} readOnly value={xml} /></label>

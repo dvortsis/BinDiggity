@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
 import type { ContentType, DecimalId, FileRowDto, SetMemberDto, SetRowDto } from "../contracts";
 import { openPopover } from "./interaction";
+import { ArchivePasswords } from "./ArchivePasswords";
 import { ConfirmButton } from "./ConfirmButton";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
@@ -219,7 +220,7 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
           saveNzb(r.xml, name);
           document.getElementById(menuId)?.hidePopover?.();
           menuTrigger.current?.focus();
-          onStatus(`Exported ${r.file_count} files from ${name} to NZB.`);
+          onStatus(`Exported ${r.file_count} files from ${name} to NZB.${r.report?.includes_password ? " Includes the archive password." : ""}`);
         })}><FileIcon size={16} />{incompleteExport === name ? "Export incomplete set as NZB" : "Export set as NZB"}</button>
         <button type="button" onClick={() => onBrowseSet(id)}><FolderIcon size={16} />Open set as files</button>
       </div></div>
@@ -251,6 +252,7 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
           <span className="integrity-summary">{complete} of {members.length} eligible files structurally complete</span></div>
         {complete === members.length ? <CheckCircleIcon /> : <AlertIcon />}</div>
     </div>}
+    {set.content_type === "archives" && members?.[0] && <ArchivePasswords client={client} fileId={members[0].file_id} />}
     {set.matching_count != null && <p className="muted">{set.matching_count} matching of {set.eligible_count} eligible · {set.total_authorized_count} authorized</p>}
     {set.eligible_count != null && set.eligible_count > 0 && <progress value={set.matching_count} max={set.eligible_count} aria-label="Share of eligible members matching" />}
     <div className="row-inline"><button type="button" onClick={() => onBrowseSet(id)}><FolderIcon size={16} />Browse Set Files</button>

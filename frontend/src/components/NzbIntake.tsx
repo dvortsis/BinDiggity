@@ -64,13 +64,13 @@ export function useNzbIntake(client: ApiClient, { onStatus, onImported }: {
   }, [update]);
 
   /** Reads and previews one document. They run one at a time, because a large one takes the server seconds. */
-  const read = useCallback((id: number, load: () => Promise<NzbDocument>) => {
+  const read = useCallback((id: number, load: () => Promise<NzbDocument>, name?: string) => {
     reads.current = reads.current.then(async () => {
       if (!listed.current.some(entry => entry.id === id)) return;
       try {
         const nzb = await load();
         patch(id, { nzb });
-        patch(id, { preview: await client.previewNzb(nzb), state: "ready" });
+        patch(id, { preview: await client.previewNzb(nzb, name), state: "ready" });
       } catch (err) {
         patch(id, { state: "ready", error: errorText(err, "This file could not be read.").replace(/^Malformed NZB: /, "This is not a valid NZB file: ") });
       }
@@ -97,7 +97,7 @@ export function useNzbIntake(client: ApiClient, { onStatus, onImported }: {
     for (const file of taken) {
       const id = append({ name: file.name, size: file.size, modified: file.lastModified });
       if (file.size > MAX_NZB_BYTES) patch(id, { state: "ready", error: `Too large. An NZB file can have up to ${formatBytes(MAX_NZB_BYTES)}.` });
-      else read(id, () => readNzbFile(file));
+      else read(id, () => readNzbFile(file), file.name);
     }
   }, [append, patch, read]);
 
@@ -123,10 +123,10 @@ export function useNzbIntake(client: ApiClient, { onStatus, onImported }: {
       if (!entry || !importable(entry) || entry.nzb === null) continue;
       patch(id, { state: "importing", error: "" });
       try {
-        const res = await client.importNzb(entry.nzb, groupName.trim() || undefined);
+        const res = await client.importNzb(entry.nzb, groupName.trim() || undefined, entry.name);
         imported++;
         patch(id, { state: "imported", result: `Imported ${count(res.imported_files ?? 0, "file")}, ${count(res.imported_articles ?? 0, "article")}.`
-          + (res.skipped_duplicates ? ` ${res.skipped_duplicates.toLocaleString()} already in the catalog.` : "") });
+          + (res.skipped_duplicates ? ` ${res.skipped_duplicates.toLocaleString()} already in the catalog.` : "") + (res.stored_passwords ? " Saved the archive password." : "") });
       } catch (err) {
         failed++;
         patch(id, { state: "ready", error: errorText(err, "The import failed.") });
@@ -148,7 +148,7 @@ function contents(preview: NzbPreviewDto) {
   const size = preview.unknown_size_files >= preview.file_count ? "size unknown"
     : (preview.unknown_size_files ? "at least " : "") + formatBytes(preview.total_declared_bytes);
   const known = preview.existing_files ?? 0;
-  return `${count(preview.file_count, "file")}, ${size}` + (known ? `. ${known.toLocaleString()} already in the catalog` : "");
+  return `${count(preview.file_count, "file")}, ${size}` + (known ? `. ${known.toLocaleString()} already in the catalog` : "") + (preview.has_password ? ". Includes the archive password." : "");
 }
 
 function PreviewDetails({ entry, preview }: { entry: NzbEntry; preview: NzbPreviewDto }) {

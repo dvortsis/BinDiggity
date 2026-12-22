@@ -242,6 +242,12 @@ impl Drop for Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(&[]).await
+}
+
+/// `texts` are more articles on the server, with their number, file name and content. The
+/// simulator sends lines of ASCII, so the content cannot have letters after `U`.
+async fn fixture_with(texts: &[(u64, &str, &str)]) -> Fixture {
     let tmp = TempDir::new("product");
     let root = Arc::new(PrivateRootManager::open(&tmp.0.join("root")).unwrap());
     let catalog = Arc::new(SqliteCatalog::open(&root.path().join("catalog")).unwrap());
@@ -281,6 +287,21 @@ async fn fixture() -> Fixture {
             ],
         ),
     );
+    for (number, name, text) in texts {
+        let encoded = text.bytes().map(|b| char::from(b + 42)).collect();
+        let lines = vec![
+            format!("=ybegin line=128 size={} name={name}", text.len()),
+            encoded,
+            format!(
+                "=yend size={} crc32={:08x}",
+                text.len(),
+                crc32fast::hash(text.as_bytes())
+            ),
+        ];
+        group
+            .articles
+            .insert(*number, article(*number, name, text.len(), lines));
+    }
     let sim = SimServer::start(SimConfig {
         groups: [(group_name.into(), group)].into(),
         ..Default::default()
@@ -1378,6 +1399,84 @@ async fn nzb_reconciliation_and_archive_headers() {
     .await;
     c.api("POST", "nzb/export", Some(json!({"file_ids":["1"]})), 403)
         .await;
+}
+
+#[tokio::test]
+async fn archive_passwords_are_kept_found_and_removed() {
+    let f = fixture_with(&[(9, "secret.nfo", "NOTES / PASS: IN-FILE")]).await;
+    let c = &f.client;
+    let file = |name: &str, article: &str| {
+        format!(
+            r#"<file subject="Post - &quot;{name}&quot; yEnc (1/1)" poster="poster@test"><groups><group>alt.binaries.photos</group></groups><segments><segment number="1" bytes="35">{article}</segment></segments></file>"#
+        )
+    };
+    let archive = file("secret.rar", "archive@test");
+    let xml = format!(
+        r#"<nzb><head><meta type="password">from-nzb</meta></head>{archive}{}</nzb>"#,
+        file("secret.nfo", "9@test")
+    );
+    let request = json!({"xml":xml,"file_name":"Post{{from-name}}.nzb"});
+    let preview = c
+        .api("POST", "nzb/preview", Some(request.clone()), 200)
+        .await;
+    assert_eq!(preview["has_password"], true);
+    assert!(!preview.to_string().contains("from-"));
+    let imported = c
+        .api("POST", "nzb/import", Some(request.clone()), 200)
+        .await;
+    assert_eq!(imported["stored_passwords"], 2);
+    let again = c.api("POST", "nzb/import", Some(request), 200).await;
+    assert_eq!(again["stored_passwords"], 0);
+
+    let known = |listing: &Value| -> Vec<(String, String)> {
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        listing["passwords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (text(&p["value"]), text(&p["source"])))
+            .collect()
+    };
+    let pair = |value: &str, source: &str| (value.to_owned(), source.to_owned());
+    let path = "files/1/passwords";
+    let listing = c.api("GET", path, None, 200).await;
+    let from_nzb = [pair("from-nzb", "nzb"), pair("from-name", "nzb_name")];
+    assert_eq!(known(&listing), from_nzb);
+    assert_eq!(listing["encrypted"], false);
+
+    let found = c.api("POST", "files/1/passwords/search", None, 200).await;
+    assert_eq!(found["searched"], json!(["secret.nfo"]));
+    assert_eq!(known(&found)[2], pair("IN-FILE", "text_file"));
+    assert_eq!(found["passwords"][2]["source_name"], "secret.nfo");
+
+    let added = c
+        .api("POST", path, Some(json!({"value":" typed "})), 200)
+        .await;
+    assert_eq!(known(&added)[3], pair("typed", "user"));
+    c.api("POST", path, Some(json!({"value":"  "})), 400).await;
+    c.api("GET", "files/999/passwords", None, 400).await;
+
+    // The NZB carries a password only when the files have exactly one.
+    let export = json!({"file_ids":["1"]});
+    let out = c.api("POST", "nzb/export", Some(export.clone()), 200).await;
+    assert_eq!(out["report"]["includes_password"], false);
+    for password in &added["passwords"].as_array().unwrap()[..3] {
+        let one = format!("{path}/{}", password["password_id"]);
+        c.api("DELETE", &one, None, 200).await;
+        c.api("DELETE", &one, None, 404).await;
+    }
+    let out = c.api("POST", "nzb/export", Some(export), 200).await;
+    assert_eq!(out["report"]["includes_password"], true);
+    assert!(
+        out["xml"]
+            .as_str()
+            .unwrap()
+            .contains(r#"<meta type="password">typed</meta>"#)
+    );
+
+    let block = json!({"axis":"block","target_kind":"logical_file","target_id":"1"});
+    c.api("POST", "policies", Some(block), 200).await;
+    c.api("GET", path, None, 403).await;
 }
 
 #[tokio::test]

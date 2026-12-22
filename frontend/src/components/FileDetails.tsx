@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { type ApiClient, errorText } from "../api";
 import type { ArchiveEntryDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
+import { ArchivePasswords } from "./ArchivePasswords";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes } from "./StorageBackupPanel";
@@ -188,12 +189,14 @@ export function ArchiveMembers({ client, fileId }: { client: ApiClient; fileId: 
 function ArchiveInventory({ client, fileId }: { client: ApiClient; fileId: DecimalId }) {
   const [entries, setEntries] = useState<ArchiveEntryDto[] | null>(null);
   const { run, busy, error } = useOperation();
-  return <section className="archive-members" aria-label="Archive Members" aria-busy={busy}>
+  const passwordsId = useId();
+  return <><section className="archive-members" aria-label="Archive Members" aria-busy={busy}>
     <h3>Archive Members</h3>
     <button disabled={busy} type="button" onClick={() => run(async () => {
       setEntries(await loadArchiveEntries(client, fileId, entries !== null));
     })}>{entries === null ? "Inspect Archive Members" : "Re-inspect Archive"}</button>
     {error && <p role="alert">{error}</p>}
-    {entries && <div className="table-scroll"><ArchiveEntriesTable entries={entries} /></div>}
-  </section>;
+    {entries && <div className="table-scroll"><ArchiveEntriesTable entries={entries} onEncrypted={() => document.getElementById(passwordsId)?.focus()} /></div>}
+  </section>
+  <ArchivePasswords id={passwordsId} client={client} fileId={fileId} encrypted={entries?.some(e => e.encrypted)} /></>;
 }
