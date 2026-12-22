@@ -6,13 +6,14 @@ use bindiggity_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
 };
 use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
-use bindiggity_engine::downloads::download_and_publish_cancellable;
+use bindiggity_engine::downloads::{DownloadControl, download_and_publish_cancellable};
 use bindiggity_engine::jobs::crawl::{
     CrawlDirection, CrawlOptions, DEFAULT_INITIAL_CRAWL_WINDOW, run_header_crawl_with_progress,
 };
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use bindiggity_engine::media::MediaCoordinator;
-use bindiggity_engine::storage::{DestinationRoot, PrivateRootManager};
+use bindiggity_engine::retrieval::DownloadProgress;
+use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -161,14 +162,6 @@ struct CrawlRequest {
 
 type CancelSignal = (AtomicBool, Notify);
 
-async fn cancelled(signal: &CancelSignal) {
-    // Register before reading the flag so notify_waiters cannot pass us by.
-    let notified = signal.1.notified();
-    if !signal.0.load(Ordering::Acquire) {
-        notified.await;
-    }
-}
-
 /// Pause before the next claim after `failures` consecutive transient
 /// failures: 1 s, 2 s, 4 s ... capped at 60 s. Zero when the last job did not
 /// fail transiently.
@@ -229,9 +222,16 @@ impl JobRunner {
             .download_transition
             .lock()
             .expect("download transition lock");
-        let changed = JobStore(&self.catalog).cancel(job_id)?;
+        let store = JobStore(&self.catalog);
+        let changed = store.cancel(job_id)?;
         if changed {
             self.signal_cancel(job_id);
+            // A running download discards its own parts once it has stopped writing.
+            if let Some(job) = store.get(job_id)?
+                && job.kind == JobKind::FileDownload
+            {
+                self.discard_partial(&job);
+            }
         }
         Ok(changed)
     }
@@ -317,6 +317,7 @@ impl JobRunner {
                 .execute_group_removal(id, override_protections, release_copies)?
         };
         self.signal_committed_cancellations(&outcome.cancelled_jobs);
+        self.sweep_orphaned_stages();
         Ok(outcome)
     }
 
@@ -334,7 +335,19 @@ impl JobRunner {
             .expect("download transition lock");
         let outcome = self.catalog.execute_category_delete(req, remove_paths)?;
         self.signal_committed_cancellations(&outcome.cancelled_jobs);
+        self.sweep_orphaned_stages();
         Ok(outcome)
+    }
+
+    /// Deleted files may have left staged parts behind. A running download still holds
+    /// its own, and discards them when it notices the cancellation.
+    fn sweep_orphaned_stages(&self) {
+        if let Some(root) = self.media_coordinator.storage_root()
+            && let Err(err) =
+                FilesystemIntentManager::new(&root, &self.catalog).sweep_orphaned_stages()
+        {
+            tracing::warn!(error = %err, "unable to reclaim staged downloads of deleted files");
+        }
     }
 
     fn signal_committed_cancellations(&self, jobs: &[JobId]) {
@@ -506,19 +519,42 @@ impl JobRunner {
             .ok_or_else(|| ContractError::Persistence("download sources unavailable".into()))?;
         ensure_parents(&root, &dest)?;
         let refs = pools.iter().map(Arc::as_ref).collect::<Vec<_>>();
-        let outcome = tokio::select! {
-            biased;
-            _ = cancelled(signal) => return Err(ContractError::Persistence("cancelled by user".into())),
-            result = download_and_publish_cancellable(
-                &root,
-                &self.catalog,
-                &refs,
-                req.file_id,
-                DestinationRoot::Downloads,
-                &dest,
-                Some(&signal.0),
-            ) => result?,
-        };
+        let job_id = job.job_id;
+        let started_with = std::sync::OnceLock::new();
+        let mut last_emit: Option<Instant> = None;
+        let mut latest = DownloadProgress::default();
+        // The download watches the flag itself, so that a pause or shutdown still
+        // records the parts that are already on disk.
+        let result = download_and_publish_cancellable(
+            &root,
+            &self.catalog,
+            &refs,
+            req.file_id,
+            DestinationRoot::Downloads,
+            &dest,
+            DownloadControl {
+                cancel: &signal.0,
+                report: &mut |progress| {
+                    started_with.get_or_init(|| progress.bytes_done);
+                    latest = progress;
+                    if last_emit.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                        return;
+                    }
+                    last_emit = Some(Instant::now());
+                    self.report_download(job_id, progress);
+                },
+            },
+        )
+        .await;
+        if result.is_err() {
+            self.report_download(job_id, latest);
+            // An attempt that moved the file forward is not a failed attempt, so a
+            // long download survives any number of short outages.
+            if latest.bytes_done > started_with.get().copied().unwrap_or(0) {
+                JobStore(&self.catalog).refund_attempt(job_id)?;
+            }
+        }
+        let outcome = result?;
         Ok(json!({
             "file_id": req.file_id,
             "op_id": outcome.op_id,
@@ -526,6 +562,39 @@ impl JobRunner {
             "blake3_hex": outcome.blake3_hex,
             "byte_size": outcome.byte_size,
         }))
+    }
+
+    /// Reclaims the staged parts of a download that is not going to continue.
+    fn discard_partial(&self, job: &DurableJob) {
+        let Ok(req) = serde_json::from_str::<DownloadRequest>(&job.payload_json) else {
+            return;
+        };
+        if let Some(root) = self.media_coordinator.storage_root()
+            && let Err(err) =
+                FilesystemIntentManager::new(&root, &self.catalog).discard_partials(req.file_id)
+        {
+            tracing::warn!(job_id = %job.job_id, error = %err, "unable to discard partial download");
+        }
+    }
+
+    fn report_download(&self, job_id: JobId, progress: DownloadProgress) {
+        let done = i64::try_from(progress.bytes_done).unwrap_or(i64::MAX);
+        let total = progress.bytes_total.and_then(|n| i64::try_from(n).ok());
+        if let Err(err) = JobStore(&self.catalog).update_progress(job_id, done, total) {
+            tracing::warn!(job_id = %job_id, error = %err, "unable to persist download progress");
+        }
+        self.events.publish(
+            "job_updated",
+            json!({
+                "job_id": job_id,
+                "state": "running",
+                "progress_done": done,
+                "progress_total": total,
+                "parts_done": progress.parts_done,
+                "parts_total": progress.parts_total,
+                "parts_missing": progress.parts_missing,
+            }),
+        );
     }
 
     async fn execute_header_crawl(
@@ -676,7 +745,16 @@ impl JobRunner {
                     self.events.publish(event, payload);
                 }
             }
-            Err(_) if flag.0.load(Ordering::Acquire) => {}
+            Err(_) if flag.0.load(Ordering::Acquire) => {
+                // A pause keeps the finished parts; a cancellation gives the space back.
+                if job.kind == JobKind::FileDownload
+                    && store
+                        .get(id)?
+                        .is_none_or(|j| j.state == JobState::Cancelled)
+                {
+                    self.discard_partial(&job);
+                }
+            }
             Err(err) => {
                 let class = match &err {
                     ContractError::InvalidQuery(m) | ContractError::Persistence(m)
@@ -688,6 +766,9 @@ impl JobRunner {
                     | ContractError::Unauthorized(_)
                     | ContractError::UnsafePathRedirection(_)
                     | ContractError::ExternalFileConflict(_) => FailureClass::UserOrConfigAction,
+                    ContractError::Persistence(m) if m.contains("ResourcePressure") => {
+                        FailureClass::ResourcePressure
+                    }
                     ContractError::Persistence(m) if m.contains("IntegrityOrSecurity") => {
                         FailureClass::IntegrityOrSecurity
                     }

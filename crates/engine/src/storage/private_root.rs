@@ -25,6 +25,8 @@ pub struct PrivateRootManager {
     path: PathBuf,
     uuid: String,
     pub(super) intents: std::sync::Mutex<()>,
+    /// Staged downloads a running job is writing to; reconciliation skips them.
+    pub(super) live_stages: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub(super) directory: Arc<Directory>,
     _lock: File,
     pub(super) runtime: Arc<Directory>,
@@ -139,6 +141,7 @@ impl PrivateRootManager {
             #[cfg(not(windows))]
             vault_key: Default::default(),
             intents: Default::default(),
+            live_stages: Default::default(),
         })
     }
 

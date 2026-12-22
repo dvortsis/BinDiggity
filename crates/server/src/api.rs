@@ -2,7 +2,7 @@
 //! query execution, selection manifest snapshots, personal blocking, SSE, and Range streaming.
 
 use crate::auth::{AuthError, AuthManager};
-use crate::range::{MediaRegistry, serve_bytes_with_range, serve_media};
+use crate::range::{MediaRegistry, serve_media, serve_reader_with_range};
 use crate::sse::{EventBus, stream_events, unauthorized_sse_response};
 use crate::worker::{DownloadRequest, JobRunner};
 use axum::extract::{Path, Query, State};
@@ -875,16 +875,11 @@ async fn media_handler(
         return blocked_file_response();
     }
     // The coordinator checks persisted blocks before and after retrieval, including cache hits.
-    match state.media_coordinator.get_or_retrieve(file_id).await {
+    match state.media_coordinator.open_reader(file_id).await {
         Ok(_) if require_retrieval(&state, file_id).is_err() => blocked_file_response(),
-        Ok(bytes) => serve_bytes_with_range(
-            state.auth.clone(),
-            session.token,
-            file_id,
-            bytes,
-            None,
-            &headers,
-        ),
+        Ok(reader) => {
+            serve_reader_with_range(state.auth.clone(), session.token, file_id, reader, &headers)
+        }
         Err(err) => media_error(err, false),
     }
 }
@@ -2529,8 +2524,9 @@ async fn inspect_archive(State(s): State<Arc<AppState>>, Path(id): Path<String>)
     } else {
         match s.media.get(id) {
             Some(crate::range::MediaEntry::Available { data, .. }) => data,
-            _ => match s.media_coordinator.get_or_retrieve(id).await {
-                Ok(bytes) => bytes,
+            // The header is all that is needed, so a huge archive costs a few articles.
+            _ => match read_prefix(&s, id, MAX_HEADER).await {
+                Ok(bytes) => Arc::new(bytes),
                 Err(err) => return Ok(media_error(err, false)),
             },
         }
@@ -2539,6 +2535,21 @@ async fn inspect_archive(State(s): State<Arc<AppState>>, Path(id): Path<String>)
     require_retrieval(&s, id)?;
     let entries = archives::record_archive_entries(&s.catalog, id, &inspection)?;
     Ok(json_ok(json!({"file_id":id,"entries":entries})))
+}
+
+async fn read_prefix(state: &AppState, id: FileId, limit: usize) -> Result<Vec<u8>, ContractError> {
+    let reader = state.media_coordinator.open_reader(id).await?;
+    let mut prefix = Vec::new();
+    while prefix.len() < limit {
+        let chunk = reader
+            .read_at(prefix.len() as u64, limit - prefix.len())
+            .await?;
+        if chunk.is_empty() {
+            break;
+        }
+        prefix.extend_from_slice(&chunk);
+    }
+    Ok(prefix)
 }
 
 async fn saved_searches(State(s): State<Arc<AppState>>) -> ApiResult {
@@ -2892,9 +2903,9 @@ fn read_archive_header(
     limit: usize,
 ) -> Result<Option<Vec<u8>>, ContractError> {
     for row in catalog
-        .list_local_copies()?
+        .local_copies_of(id)?
         .into_iter()
-        .filter(|r| r.file_id == id && r.state == "finalized")
+        .filter(|r| r.state == "finalized")
     {
         if let Some(header) = bindiggity_engine::storage::read_managed_file_prefix_checked(
             root,

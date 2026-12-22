@@ -90,7 +90,7 @@ fn candidates(db: &Connection, id: GroupId) -> Result<GroupRemovalPlan, Contract
             OR (b.target_kind='set' AND b.target_id IN (SELECT set_id FROM set_members WHERE file_id=c.file_id))) WHERE NOT shared;
         UPDATE removal_files AS c SET protected=bookmarked OR EXISTS(SELECT 1 FROM local_copies WHERE file_id=c.file_id)
             OR EXISTS(SELECT 1 FROM selection_manifest_items WHERE file_id=c.file_id)
-            OR EXISTS(SELECT 1 FROM filesystem_operations WHERE file_id=c.file_id AND state IN ('staging','publishing'))
+            OR EXISTS(SELECT 1 FROM filesystem_operations WHERE file_id=c.file_id AND (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials))))
             OR EXISTS(SELECT 1 FROM set_members m JOIN sets s USING(set_id) WHERE m.file_id=c.file_id AND
             (m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked)) WHERE NOT shared;
         INSERT INTO removal_sets SELECT DISTINCT set_id FROM set_members m JOIN removal_files c USING(file_id) WHERE NOT c.shared;").map_err(persistence)?;
@@ -540,7 +540,7 @@ fn stage_categories(
             UNION ALL SELECT m.file_id FROM set_members m JOIN sets s USING(set_id)
                 WHERE m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked
                 OR EXISTS(SELECT 1 FROM bookmarks b WHERE b.target_kind='set' AND b.target_id=s.set_id)
-            UNION ALL SELECT file_id FROM filesystem_operations WHERE state IN ('staging','publishing')
+            UNION ALL SELECT file_id FROM filesystem_operations WHERE (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials)))
             UNION ALL SELECT i.file_id FROM selection_manifest_items i JOIN selection_manifests m USING(manifest_id)
                 JOIN catalog_meta c ON c.id=1 AND c.catalog_revision=m.catalog_revision AND c.policy_generation=m.policy_generation
         )").map_err(persistence)?;

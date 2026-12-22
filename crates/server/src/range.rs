@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bindiggity_contracts::FileId;
+use bindiggity_engine::retrieval::reader::MediaReader;
 use bytes::Bytes;
 use futures_core::Stream;
 use std::collections::HashMap;
@@ -15,6 +16,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+/// Read from the source at once; delivered in [`STREAM_CHUNK_BYTES`] pieces.
+const READ_BUFFER_BYTES: usize = 256 * 1024;
 pub const STREAM_CHUNK_BYTES: usize = 16 * 1024; // 16 KiB <= 64 KiB revocation budget
 /// A synchronous catalog authorization that has not answered by then denies.
 pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -258,11 +261,25 @@ pub fn serve_bytes_with_range(
         auth,
         session_token,
         file_id,
-        bytes,
+        MediaReader::from_bytes(bytes),
         chunk_delay,
         headers,
         None,
     )
+}
+
+/// Serves a reader of any size. Only a small window is in memory at a time.
+pub fn serve_reader_with_range(
+    auth: Arc<AuthManager>,
+    session_token: String,
+    file_id: FileId,
+    reader: MediaReader,
+    headers: &HeaderMap,
+) -> Response {
+    if auth.is_file_blocked(file_id) {
+        return security_error_response(StatusCode::FORBIDDEN, "file is personally blocked");
+    }
+    stream_range(auth, session_token, file_id, reader, None, headers, None)
 }
 
 /// Hybrid callers pass `coordinator.stream_authorizer()`. Recheck after
@@ -285,7 +302,7 @@ pub async fn serve_bytes_with_range_checked(
         auth,
         session_token,
         file_id,
-        bytes,
+        MediaReader::from_bytes(bytes),
         chunk_delay,
         headers,
         Some(authorize_now),
@@ -296,12 +313,12 @@ fn stream_range(
     auth: Arc<AuthManager>,
     session_token: String,
     file_id: FileId,
-    bytes: Arc<Vec<u8>>,
+    reader: MediaReader,
     chunk_delay: Option<Duration>,
     headers: &HeaderMap,
     authorize_now: Option<Authorizer>,
 ) -> Response {
-    let total = bytes.len() as u64;
+    let total = reader.len();
     let parsed = match parse_single_range(headers, total) {
         Ok(r) => r,
         Err(()) => {
@@ -328,8 +345,9 @@ fn stream_range(
         if content_len == 0 {
             return;
         }
-        let mut offset = start as usize;
-        let stop = (end + 1) as usize;
+        let mut offset = start;
+        let stop = end + 1;
+        let mut buffered = Bytes::new();
         while offset < stop {
             let mut delay_done = chunk_delay.is_none();
             loop {
@@ -365,8 +383,32 @@ fn stream_range(
                         }
                     }
                 }
-                let next_end = (offset + STREAM_CHUNK_BYTES).min(stop);
-                let chunk = Bytes::copy_from_slice(&bytes[offset..next_end]);
+                if buffered.is_empty() {
+                    let want = (stop - offset).min(READ_BUFFER_BYTES as u64) as usize;
+                    // A slow provider must not delay the reaction to a revocation
+                    // or a closed connection.
+                    let read = tokio::select! {
+                        biased;
+                        _ = rev_rx.changed() => continue,
+                        () = tx.closed() => return,
+                        read = reader.read_at(offset, want) => read,
+                    };
+                    match read {
+                        Ok(bytes) if !bytes.is_empty() => buffered = bytes,
+                        // The length was already sent, so the only honest end is an
+                        // aborted body.
+                        failed => {
+                            if let Err(err) = failed {
+                                tracing::warn!(file_id = %file_id, error = %err, "media stream stopped");
+                            }
+                            let _ = tx
+                                .send(Err(std::io::Error::other("media source failed")))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                let chunk = buffered.slice(..buffered.len().min(STREAM_CHUNK_BYTES));
                 tokio::select! {
                     biased;
                     changed = rev_rx.changed() => {
@@ -399,8 +441,9 @@ fn stream_range(
                             permit.send(Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "revoked")));
                             return;
                         }
+                        offset += chunk.len() as u64;
+                        buffered = buffered.slice(chunk.len()..);
                         permit.send(Ok(chunk));
-                        offset = next_end;
                         break;
                     }
                 }

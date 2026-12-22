@@ -233,7 +233,12 @@ pub fn decode_yenc_body(body: &[u8], max_part_bytes: u64) -> Result<(Part, Vec<u
         decoder.push_line(line)?;
         rest = tail;
     }
-    let range = &decoder.header.as_ref().ok_or(DecodeError::Format)?.part.range;
+    let range = &decoder
+        .header
+        .as_ref()
+        .ok_or(DecodeError::Format)?
+        .part
+        .range;
     let expected = range.end - range.start;
     if expected > max_part_bytes {
         return Err(DecodeError::Bounds);
@@ -305,8 +310,11 @@ mod tests {
                 .collect();
             let crc = crc32fast::hash(&data);
             let mut lines = vec![
-                format!("=ybegin part=2 total=3 line=128 size={} name=a b.bin", len * 3)
-                    .into_bytes(),
+                format!(
+                    "=ybegin part=2 total=3 line=128 size={} name=a b.bin",
+                    len * 3
+                )
+                .into_bytes(),
                 format!("=ypart begin={} end={}", len + 1, len * 2).into_bytes(),
             ];
             lines.extend(data.chunks(128).map(encode_line));
@@ -321,8 +329,7 @@ mod tests {
 
             let mut corrupt = lines.clone();
             let last = corrupt.len() - 1;
-            corrupt[last] =
-                format!("=yend size={len} part=2 pcrc32={:08x}", crc ^ 1).into_bytes();
+            corrupt[last] = format!("=yend size={len} part=2 pcrc32={:08x}", crc ^ 1).into_bytes();
             assert!(matches!(
                 decode_yenc_body(&article(&corrupt), u64::MAX),
                 Err(DecodeError::Checksum)
