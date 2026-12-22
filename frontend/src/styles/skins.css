@@ -192,7 +192,8 @@
 }
 :root[data-skin="retro-90s"] .connection-dot.ok { background: #5CFFA0; box-shadow: 0 0 8px #5CFFA0; }
 :root[data-skin="retro-90s"] .switch-button[aria-pressed="true"] .switch-track { background: var(--neon-cyan); box-shadow: 0 0 8px var(--neon-cyan); }
-@media (min-width: 1280px) {
+/* Narrower footers need the whole width for their text. */
+@media (min-width: 1600px) {
   :root[data-skin="retro-90s"] .status-footer { padding-inline-end: 150px; }
   :root[data-skin="retro-90s"] .status-footer::after {
     content: ""; position: absolute; inset: 6px 0 6px auto; width: 130px; pointer-events: none;
@@ -281,7 +282,8 @@
 :root[data-skin="retro-futuristic"] progress::-moz-progress-bar { background: repeating-linear-gradient(90deg, var(--accent) 0 8px, transparent 8px 10px); }
 :root[data-skin="retro-futuristic"] .status-footer { position: relative; border-block-start: 2px solid #3A4440; }
 :root[data-skin="retro-futuristic"] .footer-item { font-size: .8rem; }
-@media (min-width: 1280px) {
+/* Narrower footers need the whole width for their text. */
+@media (min-width: 1600px) {
   :root[data-skin="retro-futuristic"] .status-footer { padding-inline-end: 150px; }
   :root[data-skin="retro-futuristic"] .status-footer::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 130px; background: var(--cassette); pointer-events: none; }
 }

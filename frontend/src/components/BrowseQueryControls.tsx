@@ -158,9 +158,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
             onClick={() => choose(label)}><Icon size={18} />{label}</button>)}</div>
       </div>}
       <div className="toolbar-end">
-        <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>
-          <button type="button" key={id} aria-label={label} title={label} aria-pressed={presentation === id}
-            onClick={() => onPresentationChange(id)}><Icon /></button>)}</div>
+        {/* First, so that the toggles stay under the pointer when this button goes away. */}
         {presentation !== "threaded" && <><button type="button" className="icon-button view-options-button" popoverTarget={viewId} aria-label="View options"
           title={`View options · ${titleCase(ast.projection)}`}><SlidersIcon /></button>
         <section popover="auto" id={viewId} className="panel browse-popover" aria-label="View options">
@@ -179,6 +177,9 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
             onChange={e => onCollapseDuplicates(e.target.checked)} /> Fold identical files on this page</label>
             <p className="muted">Folds the same post, or files with the same verified content. Similar names are never folded.</p></>}
         </section></>}
+        <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>
+          <button type="button" key={id} aria-label={label} title={label} aria-pressed={presentation === id}
+            onClick={() => onPresentationChange(id)}><Icon /></button>)}</div>
         <button type="button" className="icon-button" aria-label="Details" aria-keyshortcuts="i" aria-expanded={inspectorOpen}
           title="Details inspector (i)" onClick={onToggleInspector}><PanelRightIcon /></button>
       </div>

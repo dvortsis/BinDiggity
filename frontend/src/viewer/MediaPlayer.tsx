@@ -130,7 +130,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
   const openGenerated = useCallback(async (mode: "remux" | "transcode", seconds: number) => {
     const generation = ++seekGeneration.current;
     releaseHold(false);
-    setStatus("seeking"); setTarget(seconds);
+    setStatus(seconds > 0 ? "seeking" : "preparing"); setTarget(seconds);
     try {
       // A copied stream can only start on a keyframe, so ask where it will really begin.
       const actual = seconds > 0 ? (await client.planSeek(file.file_id, supportedCodecs(), Math.round(seconds * 1000))).actual_ms / 1000 : 0;

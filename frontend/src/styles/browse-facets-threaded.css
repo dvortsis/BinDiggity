@@ -6,6 +6,7 @@
   color: var(--text);
   min-inline-size: 0;
 }
+.category-panel { margin-block-end: var(--space-3); }
 .facet-dimensions, .category-actions, .category-bar, .facet-list > li, .thread-line,
 .thread-pipeline, .thread-pipeline ol, .thread-pipeline li {
   display: flex;

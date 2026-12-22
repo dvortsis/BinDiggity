@@ -16,7 +16,7 @@ export function PlaybackPanel({ client }: { client: ApiClient }) {
   return <section className="panel"><h2>Video playback</h2>
     <ReadStatus {...settings} loading={!data && !settings.error} retry={settings.refresh}/>
     {data && <><ul className="member-list">{CHOICES.map(([key, label, detail]) => <li key={key} className="inventory-row">
-      <label><input type="checkbox" checked={data.policy[key]} disabled={op.busy || !data.engine_available} aria-describedby={"playback-" + key}
+      <label className="check-row"><input type="checkbox" checked={data.policy[key]} disabled={op.busy || !data.engine_available} aria-describedby={"playback-" + key}
         onChange={e => { const policy = { ...data.policy, [key]: e.target.checked };
           void op.run(async () => settings.setData(await client.savePlaybackSettings(policy))); }}/> {label}</label>
       <small id={"playback-" + key}>{detail}</small></li>)}</ul>

@@ -161,4 +161,4 @@ h1[tabindex="-1"]:focus:not(:focus-visible) { outline: none; box-shadow: none; }
   background: var(--surface);
   border: 1px solid var(--border-soft);
 }
-dialog.group-removal { max-width: min(34rem, calc(100vw - 2rem)); border-radius: var(--panel-radius); padding: calc(var(--panel-pad) + 10px); }
+dialog.group-removal { border: 1px solid var(--border-soft); background: var(--surface); color: var(--text); max-width: min(34rem, calc(100vw - 2rem)); border-radius: var(--panel-radius); padding: calc(var(--panel-pad) + 10px); }

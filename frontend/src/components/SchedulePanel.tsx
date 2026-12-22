@@ -89,7 +89,7 @@ function QuietHours({ saved, fixed, busy, save }: {
     if (valid) save({ ...draft, start_minute: startMinute, end_minute: endMinute }, fixed);
   }}>
     <fieldset className="provider-fields" disabled={busy}>
-      <label><input type="checkbox" checked={draft.enabled} aria-describedby={hint}
+      <label className="check-row"><input type="checkbox" checked={draft.enabled} aria-describedby={hint}
         onChange={e => setDraft({ ...draft, enabled: e.target.checked })}/> Keep quiet hours</label>
       <p id={hint} className="muted">No automatic scans or prefetch in this period, by the clock in the chosen time zone. What you open yourself still loads.</p>
       {draft.enabled && <>
@@ -97,7 +97,7 @@ function QuietHours({ saved, fixed, busy, save }: {
         <label>To<input type="time" required value={end} onChange={e => setEnd(e.target.value)}/></label>
         <label>Time zone<select value={draft.timezone} onChange={e => setDraft({ ...draft, timezone: e.target.value })}>
           {zones(draft.timezone).map(zone => <option key={zone}>{zone}</option>)}</select></label>
-        <label><input type="checkbox" checked={draft.hold_queue}
+        <label className="check-row"><input type="checkbox" checked={draft.hold_queue}
           onChange={e => setDraft({ ...draft, hold_queue: e.target.checked })}/> Also hold queued downloads and scans</label>
         {startMinute !== null && startMinute === endMinute && <p role="alert">Choose different start and end times.</p>}
       </>}
@@ -150,7 +150,7 @@ export function SchedulePanel({ client, providers, onSwitchesChanged }: {
             {control(name, { scope: "provider", id: endpoint_id }, pausedProviders[endpoint_id])}</li>;
         })}
       </ul>
-      <label><input type="checkbox" checked={!fixed_connections} disabled={op.busy}
+      <label className="check-row"><input type="checkbox" checked={!fixed_connections} disabled={op.busy}
         onChange={e => void run(() => client.updateWorkSchedule({ quiet_hours, fixed_connections: !e.target.checked }))}/> Adjust the number of connections to what helps, within your limit</label>
     </section>
     <section className="panel"><h2>Quiet Hours</h2>

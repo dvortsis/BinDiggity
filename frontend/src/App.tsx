@@ -308,9 +308,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     setFacetRevision(revision => revision + 1);
   }, []);
   const sectionRef = useRef(section);
+  const resultStatus = useRef("");
   sectionRef.current = section;
   const setBrowseStatus = useCallback((msg: string) => {
-    if (isBrowseSection(sectionRef.current)) setStatus(msg);
+    if (isBrowseSection(sectionRef.current)) { setStatus(msg); resultStatus.current = msg; }
   }, []);
   const page = useBrowsePage(client, query, setBrowseStatus, autoLoad);
   const snapshot = JSON.stringify(query) + "/" + publicationKey(page.result?.meta);
@@ -403,7 +404,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (next === section) return;
     jumpRequest.current++;
     setFocusJob(null); if (!viewerDocked) setViewer(null); setProtect(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
-    if (!isBrowseSection(next)) setInspectorOpen(false);
+    if (!isBrowseSection(next)) {
+      setInspectorOpen(false);
+      setStatus(shown => shown === resultStatus.current ? "" : shown);
+    }
   }
   function navigate(next: WorkspaceSection) {
     leave(next);
