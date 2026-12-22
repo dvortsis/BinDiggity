@@ -44,6 +44,7 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
   const panel = useRef<HTMLElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const opener = useRef<HTMLElement | null>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
   const [revision, setRevision] = useState(0);
   const [tested, setTested] = useState<{ result: DraftTestResponse; keptElsewhere: boolean } | null>(null);
   const test = useStoppableTest();
@@ -66,7 +67,11 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
   // A form the user opened takes focus. Closing it returns focus to the button that opened it.
   useEffect(() => {
     if (editing || adding) formRef.current?.querySelector<HTMLInputElement>('input[name="name"]')?.focus();
-    else if (opener.current) { restoreFocus(opener.current); opener.current = null; }
+    else if (opener.current) {
+      // The Add Provider button is replaced while the form is open.
+      restoreFocus(opener.current.isConnected ? opener.current : addButton.current);
+      opener.current = null;
+    }
   }, [editing, adding]);
 
   async function change(operation: () => Promise<string>) {
@@ -154,7 +159,7 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
   }
   return <section className="panel providers-panel" aria-labelledby="provider-heading" ref={panel}>
     <div className="panel-heading"><h2 id="provider-heading">Providers</h2>
-      {!formOpen && <button type="button" className="primary-btn" onClick={() => openForm(null)}><PlusIcon size={16} />Add Provider</button>}</div>
+      {!formOpen && <button type="button" ref={addButton} className="primary-btn" onClick={() => openForm(null)}><PlusIcon size={16} />Add Provider</button>}</div>
     {providers.some(p => p.credentials_locked) &&
       <p role="alert">Stored credentials are locked. Edit the affected providers and re-enter their credentials.</p>}
     {providers.length > 0 && <div className="provider-table"><table className="data-table" aria-label="Configured providers">

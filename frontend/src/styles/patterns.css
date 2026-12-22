@@ -37,6 +37,8 @@
 /* A question about one action replaces the actions beside it until it is answered. */
 .confirm-box { flex: 1 1 100%; margin-block-start: 0; }
 .confirm-box > span:first-child { white-space: normal; }
+/* A confirmation that destroys nothing is a caution, not a danger. */
+.confirm-box:not(:has(.danger-btn)) { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 35%, var(--surface)); }
 :is(.form-actions, .row-actions, .job-actions):has(> .confirm-box) > :not(.confirm-box, [role="alert"]) { display: none; }
 .row-actions:has(> .confirm-box) { flex: 1 1 100%; }
 
@@ -81,7 +83,7 @@
 .panel > :first-child { margin-block-start: 0; }
 .panel > .panel-notice { margin-block: var(--space-3) 0; }
 .panel > p[role="status"]:empty { display: none; }
-.panel p:not(.empty-note) { max-width: 72ch; }
+.panel p:not(.empty-note, .member-list p) { max-width: 72ch; }
 .panel > :is(p, .status-banner) { margin-block: 0 var(--space-3); }
 .panel > h2 { margin: 0 0 var(--space-3); font-size: 1.15rem; font-weight: 700; }
 .panel > h3, .panel section > h3 { margin-block: var(--space-6) var(--space-2); }
@@ -101,13 +103,12 @@
 .panel-column { display: grid; align-content: start; gap: var(--space-4); min-width: 0; }
 
 /* ---- Newsgroups ---- */
-.group-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--space-2) var(--space-6); }
-.group-row > :not(.group-identity, .group-facts) { grid-column: 1 / -1; }
-.group-row > .group-facts { justify-content: flex-end; }
+.group-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2) var(--space-6); }
 .group-row > .row-actions > .danger-btn { margin-inline-start: auto; }
 /* The directory is a long list to scan: one line of text, its size, and its actions. */
 .group-row-compact { grid-template-columns: minmax(0, 1fr) 7.5rem 14rem; align-items: center; }
-.group-row-compact > .row-actions { grid-column: auto; justify-content: flex-end; }
+.group-row-compact > :is(.row-actions, .group-facts) { justify-content: flex-end; }
+.group-row-compact > :not(.group-identity, .group-facts, .row-actions) { grid-column: 1 / -1; }
 .member-list > .group-row-compact { padding-block: var(--space-2); }
 .group-name { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); }
 .group-identity { min-width: 0; overflow-wrap: anywhere; }
@@ -122,8 +123,8 @@
 .group-crawl { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 0; background: var(--surface-alt); }
 .pager { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); font-variant-numeric: tabular-nums; }
 @container canvas (width < 44rem) {
-  .group-row { grid-template-columns: minmax(0, 1fr); }
-  .group-row > .group-facts, .group-row-compact > .row-actions { justify-content: flex-start; }
+  .group-row-compact { grid-template-columns: minmax(0, 1fr); }
+  .group-row-compact > :is(.row-actions, .group-facts) { justify-content: flex-start; }
 }
 
 /* ---- Rules ---- */
@@ -136,6 +137,7 @@
 .rule-card ul { margin: 0; padding-inline-start: 1.25rem; }
 .rule-author form, .rule-author fieldset { display: grid; gap: var(--space-3); padding: 0; border: 0; }
 .rule-author label { margin: 0; font-size: .9rem; font-weight: 600; }
+.rule-author .check-row { gap: var(--space-2); }
 .rule-author h3 { margin-block: var(--space-4) var(--space-1); }
 
 /* ---- Queue ---- */
@@ -160,8 +162,14 @@
 /* ---- Browse: the closed category picker is a button, not an empty panel. ---- */
 .category-panel:not(:has(> [aria-expanded="true"])) { padding: 0; border: 0; background: none; box-shadow: none; }
 .category-panel:not(:has(> [aria-expanded="true"]))::before { content: none; }
-@container canvas (width < 1240px) { .filter-row .toolbar-end > .toolbar-label { display: none; } }
+/* Six filters, the sort order and Save search share one row down to a 1440 px window. */
+@container canvas (720px <= width < 1300px) {
+  .filter-row .toolbar-end > .toolbar-label, .filter-row > .pill-select > svg:first-child { display: none; }
+}
 
+.usage-card { grid-template-columns: minmax(0, 1fr); }
+.job-details[open] { grid-template-columns: minmax(0, 1fr); }
+.job-details label > input { width: 100%; }
 .usage-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); align-items: start; }
 
 /* ---- Automation and settings ---- */
