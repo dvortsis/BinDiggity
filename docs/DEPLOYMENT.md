@@ -47,6 +47,15 @@ RocksDB memory budgets ([cold-store configuration](../crates/cold-store/src/conf
 
 Each column family's write buffer is the smaller of one-eighth of the memtable budget and 64 MiB. Leave headroom for SQLite's page cache, the media worker and the OS page cache. Keep free space on the cold volume for compaction and a full checkpoint. Matched backups first create the checkpoint under `<cold root>/checkpoints/`.
 
+### Video playback
+
+The browser plays what it supports by itself. For other files, BinDiggity runs FFmpeg in the same sandbox as the image decoder: without network access, and with only the one file as input. The Docker image contains a small LGPL build with its source and licences under `/app/third-party/ffmpeg/`. Outside Docker, on Linux:
+
+1. Build it with [`packaging/ffmpeg/build.sh`](../packaging/ffmpeg/build.sh), or use an installed FFmpeg.
+2. Set `BINDIGGITY_FFMPEG` to the path of `ffmpeg`. `ffprobe` must be in the same directory. Without the variable, BinDiggity looks for both next to `bindiggity-app`.
+
+**Settings → Automation → Video playback** shows whether it was found. Repackaging keeps the original picture and sound and is on by default. Conversion re-encodes up to 720p, uses a lot of processor time and is off until you allow it. At most two videos are processed at once.
+
 ### Building from source
 
 `bindiggity-cold-store` statically compiles RocksDB 11.8.1 with a C++ containment shim, and generates bindings with bindgen. To build, install:

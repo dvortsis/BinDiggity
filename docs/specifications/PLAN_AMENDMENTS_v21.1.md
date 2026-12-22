@@ -52,9 +52,11 @@ Resolved (F-008): the resource profile's connection, batch and concurrent-downlo
 - **Auto maintenance** checkpoints and optimizes the catalog once a day while no job is running.
 - **Auto delete on block** deletes the downloaded copy when a file becomes blocked by a user action.
 - **Auto extract** lists the contents of a downloaded archive. It never unpacks, because the plan rules out automatic extraction.
-- **Optional automation** is the master switch for all of the above.
+- **Optional automation** is the master switch for all automatic work.
+- **Auto crawl** scans followed groups for new posts, every 5 to 60 minutes depending on how much is posted.
+- **Auto prefetch** loads the next files of the current view, within the profile's prefetch limit, when nothing that was asked for is waiting.
 
-Still marked "Not yet active" in Settings: Auto crawl and Auto prefetch (with the prefetch limit).
+No switch is marked "Not yet active" any more.
 
 ## 5. Mandatory requirements with no implementation
 
@@ -62,10 +64,7 @@ Sampled by the audit; the list is not exhaustive and each needs a build, defer o
 
 | Requirement | Gap |
 |---|---|
-| PRD-004, MRC-023 | No full-screen or detached viewer |
-| PRD-003 | UI edits one sort key only |
-| MRC-003, MRC-020–022 | No prefetch executor, no video remux or transcode (no FFmpeg) |
-| AID-013–015, AID-018 | No scheduler or crawl cadence; crawls are manual |
+| PRD-003, PRD-004, MRC-003, MRC-020–023, AID-013–015, AID-018 | Built. Remaining gaps are listed in `docs/acceptance/evidence/browsing-and-media.yaml` |
 | CFW-002, CFW-003, CFW-010, CFW-013, CFW-014, CFW-017 | Built. Remaining gaps are listed in `docs/acceptance/evidence/accounts-watches-and-presets.yaml` |
 | DEP-016 | No SBOM or third-party notices |
 | SEC (plan §17.3) | No release pipeline, signing or update mechanism |
