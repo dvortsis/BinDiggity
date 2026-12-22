@@ -1,0 +1,59 @@
+audit_id,title,owner,applicability,maturity,disposition,evidence_ids,finding_ids,limitations
+01,Product requirements and functionality,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-002;F-012,
+02,Feature necessity and scope optimization,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-012,
+03,Competitive analysis and industry best practices,A,Applicable,implemented,Partially reviewed,E-006;E-040;E-050,,Comparison drawn from reviewer knowledge of comparable Usenet tools; no live market research.
+04,"Overall architecture, topology and design simplicity",B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-003,
+05,Technology stack and open-source reuse,B,Applicable,implemented,"Reviewed, no material findings",E-012;E-051,,
+06,Data architecture and integrity,B,Applicable,implemented,"Reviewed, no material findings",E-012;E-051,,
+07,Security and privacy,D,Applicable,implemented,"Reviewed, findings recorded",E-005;E-053,F-011;F-014;F-019;F-021;F-032,
+08,"Protocol, standards and ecosystem compatibility",B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-006;F-013;F-016;F-027,
+09,Algorithmic efficiency and computational complexity,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-005,
+10,Testing and quality assurance strategy,C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-018,
+11,Human-centric UX/UI design,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-025,
+12,Accessibility and inclusive design,A,Applicable,implemented,Partially reviewed,E-006;E-040;E-050,F-025,Automated a11y tests and screenshots only; no screen reader or contrast-meter session.
+13,Feature interoperability and behavioral consistency,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-004;F-024;F-025,
+14,Business logic and functional accuracy,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-006;F-024,
+15,Automation and intelligent defaults,A,Applicable,partial,"Reviewed, findings recorded",E-006;E-040;E-050,F-008,
+16,User control and error prevention,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-004,
+17,Internationalization and localization,A,Applicable,not implemented by design,Partially reviewed,E-006;E-040;E-050,F-027,"Static review; English-only UI by design, non-ASCII header handling noted in F-027."
+18,"Performance, throughput and responsiveness",C,Applicable,implemented,Partially reviewed,E-003;E-052,F-001;F-003;F-005;F-007,Existing benchmark results reused; benchmarks not rerun.
+19,Scalability and capacity planning,C,Applicable,implemented,Partially reviewed,E-003;E-052,F-001;F-003;F-007,Design-level; no load test executed.
+20,Resource management and scheduling,C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-001;F-007;F-016,
+21,"Search, query and data-access optimization",B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-004;F-005;F-024;F-029,
+22,"Data retrieval, processing and caching",C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-001;F-016,
+23,Storage and resource lifecycle,C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-001;F-009;F-029,
+24,Edge cases and failure modes,C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-006;F-013;F-016;F-027,
+25,"Fault tolerance, resilience and recovery",C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-009;F-015;F-017,
+26,Backup and disaster recovery,C,Applicable,partial,Partially reviewed,E-003;E-052,F-015,Static review; no restore executed.
+27,Code quality and engineering standards,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-028,
+28,Maintainability and extensibility,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-007,
+29,Dependency and software supply-chain management,D,Applicable,implemented,"Reviewed, findings recorded",E-005;E-053,F-019;F-020;F-021;F-026,
+30,Configuration and state management,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-022;F-032,
+31,Development workflow and quality governance,D,Applicable,implemented,"Reviewed, findings recorded",E-005;E-053,F-018;F-019;F-026;F-031,
+32,Documentation and knowledge management,D,Applicable,implemented,"Reviewed, findings recorded",E-005;E-053,F-011;F-023,
+33,Cross-platform compatibility and portability,D,Applicable,implemented,Partially reviewed,E-005;E-053,F-011;F-018;F-030,Only Linux executed; Windows via existing CI history; macOS inferred.
+34,"Deployment, installation and packaging",D,Applicable,implemented,"Reviewed, findings recorded",E-005;E-053,F-019;F-020;F-021;F-022;F-029;F-030,
+35,"Observability, logging and diagnostics",C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-010,
+36,"Updates, migrations and backward compatibility",D,Applicable,implemented,Partially reviewed,E-005;E-053,F-023,Migrations reviewed statically; no upgrade from an older data root executed.
+37,Operational management and supportability,D,Applicable,implemented,"Reviewed, findings recorded",E-005;E-053,F-010;F-014;F-017;F-022,
+38,Cost and operational efficiency,D,Applicable,implemented,"Reviewed, findings recorded",E-005;E-053,F-029,
+39,"Legal, regulatory and licensing compliance",D,Applicable,implemented,"Reviewed, findings recorded",E-005;E-053,F-020,
+40,Production readiness and release qualification,C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-002,
+41,End-to-end integration and system consistency,C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-004;F-009,
+42,Architectural complexity and technical debt reassessment,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-028,
+43,Requirements reconciliation and traceability,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-002,
+44,Independent comprehensive final review,Parent,Applicable,implemented,"Reviewed, no material findings",E-001;E-030;E-031;E-040,,
+45,Implementation and architecture drift,B,Applicable,partial,"Reviewed, findings recorded",E-012;E-051,F-003;F-023,
+46,Dead code and redundancy elimination,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-028,
+47,Legacy modernization,B,Applicable,implemented,"Reviewed, no material findings",E-012;E-051,,
+48,Historical defect and regression analysis,C,Applicable,implemented,Partially reviewed,E-003;E-052,F-031,No issue tracker or incident history available; git history only.
+49,Refactoring and consolidation opportunities,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-028,
+50,Feature utilization and effectiveness,A,Applicable,partial,"Reviewed, findings recorded",E-006;E-040;E-050,F-008,
+51,Implementation completeness and gap analysis,A,Applicable,partial,"Reviewed, findings recorded",E-006;E-040;E-050,F-012,
+52,Development sequencing and dependency analysis,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-012,
+53,Architectural feasibility and proof of concept,B,Applicable,partial,Partially reviewed,E-012;E-051,F-003,"Hybrid store feasibility taken from existing test evidence, not rerun at scale."
+54,Rework prevention and development efficiency,B,Applicable,implemented,"Reviewed, no material findings",E-012;E-051,,
+55,Temporary implementation and workaround review,C,Applicable,implemented,"Reviewed, findings recorded",E-003;E-052,F-008;F-028,
+56,Requirement-to-implementation alignment,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-002;F-008,
+57,Premature optimization and abstraction,B,Applicable,implemented,"Reviewed, findings recorded",E-012;E-051,F-003,
+58,Remaining development roadmap optimization,A,Applicable,implemented,"Reviewed, findings recorded",E-006;E-040;E-050,F-012,

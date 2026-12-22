@@ -16,7 +16,7 @@ use bindiggity_engine::storage::{DestinationRoot, PrivateRootManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -169,6 +169,16 @@ async fn cancelled(signal: &CancelSignal) {
     }
 }
 
+/// Pause before the next claim after `failures` consecutive transient
+/// failures: 1 s, 2 s, 4 s ... capped at 60 s. Zero when the last job did not
+/// fail transiently.
+fn transient_backoff(failures: u32) -> Duration {
+    match failures {
+        0 => Duration::ZERO,
+        n => Duration::from_secs(1u64 << (n - 1).min(6)).min(Duration::from_secs(60)),
+    }
+}
+
 pub struct JobRunner {
     state: std::sync::Weak<AppState>,
     catalog: Arc<SqliteCatalog>,
@@ -178,6 +188,8 @@ pub struct JobRunner {
     claim_transition: Arc<Mutex<()>>,
     download_transition: Mutex<()>,
     cancels: Mutex<HashMap<JobId, Arc<CancelSignal>>>,
+    /// Consecutive pool jobs that ended in a transient remote failure.
+    transient_failures: AtomicU32,
 }
 
 impl JobRunner {
@@ -204,6 +216,7 @@ impl JobRunner {
             claim_transition: Arc::default(),
             download_transition: Mutex::new(()),
             cancels: Mutex::new(HashMap::new()),
+            transient_failures: AtomicU32::new(0),
         })
     }
 
@@ -380,7 +393,19 @@ impl JobRunner {
         tokio::spawn(async move {
             while !stopping.load(Ordering::Acquire) {
                 match runner.step_once().await {
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        // A transiently failed job is re-queued at once. Without a
+                        // pause it would be re-claimed immediately and spend every
+                        // attempt inside the same provider outage.
+                        let delay =
+                            transient_backoff(runner.transient_failures.load(Ordering::Acquire));
+                        let wake = tokio::time::Instant::now() + delay;
+                        while !stopping.load(Ordering::Acquire)
+                            && tokio::time::Instant::now() < wake
+                        {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
                     Ok(false) => {
                         tokio::select! {
                             _ = runner.notify.notified() => {}
@@ -443,7 +468,7 @@ impl JobRunner {
             _ => self.execute_pool_job(job).await,
         };
         if let Err(err) = result {
-            eprintln!("Unable to persist job {id} outcome: {err}");
+            tracing::error!(job_id = %id, error = %err, "unable to persist job outcome");
             match JobStore(&self.catalog).fail(
                 id,
                 FailureClass::InternalPersistence,
@@ -453,7 +478,7 @@ impl JobRunner {
                     .events
                     .publish("job_updated", json!({"job_id":id, "state":state})),
                 Err(fallback) => {
-                    eprintln!("Unable to record persistence failure for job {id}: {fallback}");
+                    tracing::error!(job_id = %id, error = %fallback, "unable to record persistence failure");
                     if let Ok(Some(current)) = JobStore(&self.catalog).get(id) {
                         self.events
                             .publish("job_updated", json!({"job_id":id,"state":current.state}));
@@ -564,7 +589,7 @@ impl JobRunner {
                     if let Err(err) =
                         JobStore(&self.catalog).update_progress(job_id, done, Some(total))
                     {
-                        eprintln!("Unable to persist crawl progress for job {job_id}: {err}");
+                        tracing::warn!(job_id = %job_id, error = %err, "unable to persist crawl progress");
                     }
                     self.events.publish(
                         "job_updated",
@@ -627,6 +652,7 @@ impl JobRunner {
             .expect("job cancellation lock")
             .remove(&id);
         let store = JobStore(&self.catalog);
+        let mut transient = false;
         match result {
             Ok(payload) => {
                 if job.kind == JobKind::HeaderCrawl
@@ -678,8 +704,15 @@ impl JobRunner {
                     }
                     _ => FailureClass::InternalPersistence,
                 };
+                tracing::warn!(job_id = %id, kind = ?job.kind, class = ?class, error = %err, "job failed");
+                transient = class == FailureClass::TransientRemote;
                 store.fail(id, class, &err.to_string())?;
             }
+        }
+        if transient {
+            self.transient_failures.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.transient_failures.store(0, Ordering::Release);
         }
         if let Some(current) = store.get(id)? {
             self.events
@@ -778,5 +811,20 @@ impl JobRunner {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::transient_backoff;
+    use std::time::Duration;
+
+    #[test]
+    fn backoff_doubles_from_one_second_and_caps_at_a_minute() {
+        assert_eq!(transient_backoff(0), Duration::ZERO);
+        let secs: Vec<u64> = (1..=6).map(|n| transient_backoff(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 32]);
+        assert_eq!(transient_backoff(7), Duration::from_secs(60));
+        assert_eq!(transient_backoff(u32::MAX), Duration::from_secs(60));
     }
 }

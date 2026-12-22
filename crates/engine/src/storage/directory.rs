@@ -212,7 +212,7 @@ impl Directory {
                 return Err(unsafe_path(io::Error::last_os_error()));
             }
             let stat = unsafe { stat.assume_init() };
-            if stat.st_dev as u64 != opened.dev() || stat.st_ino as u64 != opened.ino() {
+            if stat.st_dev != opened.dev() || stat.st_ino != opened.ino() {
                 return Err(unsafe_path("download replaced before removal"));
             }
             if unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) } != 0 {

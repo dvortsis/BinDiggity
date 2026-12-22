@@ -1,25 +1,33 @@
-FROM node:22-bookworm-slim AS ui
+# Base images are pinned by digest; the tag says what the digest was resolved from.
+# To take security updates, resolve the tag again and replace the digest.
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS ui
 WORKDIR /build/frontend
 COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM rust:1.99.1-bookworm AS rust
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS rust
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends cmake clang libclang-dev g++ pkg-config \
+RUN apt-get update && apt-get install -y --no-install-recommends cmake clang libclang-dev g++ pkg-config python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY migrations/ migrations/
 COPY tests/ tests/
 RUN cargo build --locked --release --bin bindiggity-app --bin bindiggity-media-worker
+# Licence notices and an SBOM for exactly what this image contains.
+COPY scripts/generate_third_party.py scripts/
+COPY --from=ui /build/frontend/package-lock.json frontend/
+COPY --from=ui /build/frontend/node_modules/ frontend/node_modules/
+RUN python3 scripts/generate_third_party.py --out /build/third-party
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN groupadd --gid 10001 bindiggity && useradd --uid 10001 --gid 10001 --no-create-home bindiggity \
     && install -d -o 10001 -g 10001 -m 0700 /var/lib/bindiggity/UsenetData /var/lib/bindiggity/UsenetCold
 COPY --from=rust /build/target/release/bindiggity-app /build/target/release/bindiggity-media-worker /app/
 COPY --from=ui --chown=0:0 /build/frontend/dist/ /app/dist/
+COPY --from=rust /build/third-party/ /app/third-party/
 RUN find /app/dist -type d -exec chmod 0755 {} + \
     && find /app/dist -type f -exec chmod 0644 {} +
 USER 10001:10001

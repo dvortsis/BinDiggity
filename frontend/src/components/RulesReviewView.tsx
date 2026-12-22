@@ -3,7 +3,7 @@ import type { ApiClient } from "../api";
 import type { FileRowDto, MemberExpr, PolicyExceptionDto, PolicyRuleDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { fileName, useOperation } from "./FileDetails";
-import { isMemberExpr } from "./queryValidation";
+import { isMemberExpr, normalizePredicateText } from "./queryValidation";
 import { formatUtc } from "./StorageBackupPanel";
 import { humanizeKey } from "./ThemesSettings";
 import type { UndoNotice } from "./UndoToast";
@@ -65,7 +65,7 @@ function compile(target: Target, input: string, file: FileRowDto | null, maximum
     if (bounds.length === 2 && Number(input) > Number(maximum)) throw new Error("Minimum size exceeds maximum size.");
     expression = bounds.length === 1 ? bounds[0] : { node: "and", value: bounds };
   } else {
-    const value = input.trim();
+    const value = normalizePredicateText(target, input.trim());
     if (!value) throw new Error("Enter a value for " + targets[target] + ".");
     expression = { node: "leaf", value: { op: target === "sender" || target === "subject" ? "contains" : "eq",
       field: target === "group" ? "group_name" : target, value } };

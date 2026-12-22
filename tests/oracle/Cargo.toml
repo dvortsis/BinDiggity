@@ -3,6 +3,7 @@ name = "bindiggity-oracle"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish = false
 
 [dependencies]
 bindiggity-contracts = { path = "../../crates/contracts" }

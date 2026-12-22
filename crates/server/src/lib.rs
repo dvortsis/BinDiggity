@@ -15,14 +15,6 @@ pub use sse::EventBus;
 pub use static_ui::build_router_with_static_ui;
 pub use worker::JobRunner;
 
-pub fn health_status() -> bindiggity_contracts::HealthResponse {
-    bindiggity_contracts::HealthResponse {
-        status: "ok".to_string(),
-        sqlite_version_number: bindiggity_engine::catalog::containment::MIN_SQLITE_VERSION_NUMBER,
-        sqlite_version_string: "phase1-server".to_string(),
-        catalog_revision: 0,
-    }
-}
 pub use bindiggity_engine::storage::DualRootConfig;
 
 /// Resolve the cold root from the `BINDIGGITY_COLD_ROOT` value. Unset or empty (as Unraid passes
@@ -62,8 +54,56 @@ pub fn validate_admin_hash(hash: &str) -> Result<(), &'static str> {
     {
         return Err("expected a salted Argon2id password hash");
     }
-    argon2::Params::try_from(&parsed).map_err(|_| "invalid Argon2 parameters")?;
+    let params = argon2::Params::try_from(&parsed).map_err(|_| "invalid Argon2 parameters")?;
+    // Floor: the OWASP minimum for Argon2id, which is also what
+    // `--hash-password` produces. A weaker supplied hash is refused at startup.
+    if params.m_cost() < MIN_ARGON2_MEMORY_KIB || params.t_cost() < MIN_ARGON2_ITERATIONS {
+        return Err(
+            "admin password hash is too weak: need Argon2id with m>=19456 KiB and t>=2 (create one with --hash-password)",
+        );
+    }
     Ok(())
+}
+
+const MIN_ARGON2_MEMORY_KIB: u32 = 19_456;
+const MIN_ARGON2_ITERATIONS: u32 = 2;
+
+#[cfg(test)]
+mod admin_hash_tests {
+    use super::*;
+    use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version, password_hash::SaltString};
+
+    fn hash_with(m: u32, t: u32) -> String {
+        let salt = SaltString::encode_b64(b"0123456789abcdef").unwrap();
+        Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(m, t, 1, None).unwrap(),
+        )
+        .hash_password(b"pw", &salt)
+        .unwrap()
+        .to_string()
+    }
+
+    #[test]
+    fn generated_hash_meets_the_floor() {
+        validate_admin_hash(&hash_admin_password("correct horse").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn weak_parameters_are_refused_with_a_named_error() {
+        for (m, t) in [(4096, 3), (19_456, 1)] {
+            let err = validate_admin_hash(&hash_with(m, t)).unwrap_err();
+            assert!(err.contains("too weak"), "{err}");
+        }
+        validate_admin_hash(&hash_with(19_456, 2)).unwrap();
+    }
+
+    #[test]
+    fn non_argon2id_or_garbage_is_refused() {
+        assert!(validate_admin_hash("not-a-hash").is_err());
+        assert!(validate_admin_hash("").is_err());
+    }
 }
 
 /// Bind first so ephemeral ports are included in the same-origin authority.
@@ -81,6 +121,11 @@ pub async fn serve_application(
     };
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let state = initialize(listener.local_addr()?)?;
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        address = %listener.local_addr()?,
+        "BinDiggity listening"
+    );
     let router = build_router_with_static_ui(state.clone(), static_dir);
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -111,8 +156,17 @@ pub async fn serve_application(
         }
     };
     stopping.store(true, Ordering::Release);
+    // Hand a running download or crawl back to the queue and cancel it, so the
+    // process exits promptly and the interruption does not spend an attempt.
+    if let Err(err) = state.jobs_runner.requeue_network_jobs() {
+        tracing::warn!(error = %err, "unable to re-queue running jobs at shutdown");
+    }
     state.jobs_runner.notify();
-    runner.await?;
+    match tokio::time::timeout(std::time::Duration::from_secs(8), runner).await {
+        Ok(joined) => joined?,
+        Err(_) => tracing::warn!("job runner did not stop within 8 s; exiting anyway"),
+    }
+    tracing::info!("shutdown complete");
     Ok(result?)
 }
 

@@ -30,6 +30,10 @@ fn block_fail(err: YencBlockError) -> ContractError {
     ))
 }
 
+/// Attempts per pool for one segment. A pooled session can be closed by the
+/// provider while idle, so one transient failure is retried on a new session.
+const SEGMENT_ATTEMPTS_PER_POOL: usize = 2;
+
 async fn fetch_segment(
     pools: &[&Pool],
     message_id: &str,
@@ -37,50 +41,55 @@ async fn fetch_segment(
     let mut last_err: Option<ContractError> = None;
 
     for pool in pools {
-        let mut client = match pool.acquire().await {
-            Ok(c) => c,
-            Err(e)
-                if matches!(
-                    e.failure_class(),
-                    FailureClass::SourceAbsent | FailureClass::TransientRemote
-                ) =>
-            {
-                last_err = Some(nntp_fail(e));
-                continue;
+        for attempt in 0..SEGMENT_ATTEMPTS_PER_POOL {
+            let retry_transient = attempt + 1 < SEGMENT_ATTEMPTS_PER_POOL;
+            let mut client = match pool.acquire().await {
+                Ok(c) => c,
+                Err(e)
+                    if matches!(
+                        e.failure_class(),
+                        FailureClass::SourceAbsent | FailureClass::TransientRemote
+                    ) =>
+                {
+                    last_err = Some(nntp_fail(e));
+                    break;
+                }
+                Err(e) => return Err(nntp_fail(e)),
+            };
+            // The session returns to the pool when `client` drops, unless a
+            // partial response retired it. It is never closed per segment.
+            let block = match client.body(Selector::MessageId(message_id)).await {
+                Ok(b) => b,
+                Err(e) if e.failure_class() == FailureClass::TransientRemote => {
+                    last_err = Some(nntp_fail(e));
+                    if retry_transient {
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) if e.failure_class() == FailureClass::SourceAbsent => {
+                    last_err = Some(nntp_fail(e));
+                    break;
+                }
+                Err(e) => return Err(nntp_fail(e)),
+            };
+            let decoder =
+                YencDecoder::new(Vec::new()).with_max_part_bytes(MAX_IN_MEMORY_RETRIEVE_BYTES);
+            match block.decode_yenc(decoder).await {
+                Ok(res) => return Ok(res),
+                Err(e)
+                    if matches!(
+                        e.failure_class(),
+                        FailureClass::SourceAbsent
+                            | FailureClass::TransientRemote
+                            | FailureClass::IntegrityOrSecurity
+                    ) =>
+                {
+                    last_err = Some(block_fail(e));
+                    break;
+                }
+                Err(e) => return Err(block_fail(e)),
             }
-            Err(e) => return Err(nntp_fail(e)),
-        };
-        let block = match client.body(Selector::MessageId(message_id)).await {
-            Ok(b) => b,
-            Err(e)
-                if matches!(
-                    e.failure_class(),
-                    FailureClass::SourceAbsent | FailureClass::TransientRemote
-                ) =>
-            {
-                let _ = client.quit().await;
-                last_err = Some(nntp_fail(e));
-                continue;
-            }
-            Err(e) => return Err(nntp_fail(e)),
-        };
-        match block.decode_yenc(YencDecoder::new(Vec::new())).await {
-            Ok(res) => {
-                let _ = client.quit().await;
-                return Ok(res);
-            }
-            Err(e)
-                if matches!(
-                    e.failure_class(),
-                    FailureClass::SourceAbsent
-                        | FailureClass::TransientRemote
-                        | FailureClass::IntegrityOrSecurity
-                ) =>
-            {
-                last_err = Some(block_fail(e));
-                continue;
-            }
-            Err(e) => return Err(block_fail(e)),
         }
     }
 

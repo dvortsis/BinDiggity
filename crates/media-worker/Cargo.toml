@@ -3,6 +3,7 @@ name = "bindiggity-media-worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish = false
 
 [dependencies]
 blake3.workspace = true

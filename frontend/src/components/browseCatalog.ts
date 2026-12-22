@@ -41,7 +41,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         if (!active) return;
         setRead({ identity, result, loading: false, error: null });
         latest.current.onStatus(recovery.current === identity ? "Catalog updated. Reloaded page 1." :
-          `Loaded ${result.items.length} of ${result.total_distinct} results (revision ${result.meta.catalog_revision}).`);
+          `Showing ${result.items.length.toLocaleString()} of ${result.total_distinct.toLocaleString()} results.`);
         recovery.current = null;
       } catch (err) {
         if (!active) return;

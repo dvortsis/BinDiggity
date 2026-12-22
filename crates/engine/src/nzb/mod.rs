@@ -4,7 +4,7 @@
 //! numeric character references), so external-entity and expansion attacks are rejected.
 //! Exports carry only Usenet metadata: never credentials, provider hosts, or filesystem paths.
 
-use crate::catalog::SqliteCatalog;
+use crate::catalog::{SqliteCatalog, content_type_name};
 use crate::jobs::crawl::parse_binary_subject;
 use crate::policies::{persistence, publication_meta};
 use bindiggity_contracts::{ContentType, ContractError, FileId, QueryPublicationMeta};
@@ -435,15 +435,6 @@ pub fn parse_nzb_preview(
         existing_article_overlaps: overlaps,
         files: previews,
     })
-}
-
-fn content_type_name(t: ContentType) -> &'static str {
-    match t {
-        ContentType::Photos => "photos",
-        ContentType::Videos => "videos",
-        ContentType::Archives => "archives",
-        ContentType::Unidentified => "unidentified",
-    }
 }
 
 /// Returns the article for `segment`, inserting an unlocated article when it is new.

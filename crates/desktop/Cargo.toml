@@ -3,6 +3,7 @@ name = "bindiggity-desktop"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish = false
 
 [[bin]]
 name = "bindiggity-app"
@@ -15,6 +16,8 @@ bindiggity-engine = { path = "../engine" }
 bindiggity-server = { path = "../server" }
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]

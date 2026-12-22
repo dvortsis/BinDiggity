@@ -149,8 +149,35 @@ impl<'a> FilesystemIntentManager<'a> {
         let result = self.stage_and_publish(&mut op, data);
         if let Err(e) = &result {
             let _ = self.record_error(&op, e);
+            let _ = self.discard_failed_stage(&op);
         }
         result.map(|_| op.id)
+    }
+
+    /// A failure before the intent reached `publishing` (read error, full disk)
+    /// has published nothing, so its staged bytes are reclaimed at once instead
+    /// of waiting for the next startup reconciliation. A `publishing` intent is
+    /// left for [`Self::reconcile_intents`], which can still finalize it.
+    fn discard_failed_stage(&self, op: &Intent) -> Result<(), ContractError> {
+        let abandoned = self.catalog.lock()?.conn.execute(
+            "UPDATE filesystem_operations SET state='abandoned',updated_at_utc=unixepoch() WHERE op_id=? AND state='staging'",
+            [&op.id]).map_err(persist)?;
+        if abandoned == 0 {
+            return Ok(());
+        }
+        let (_, staging) = self.root_dirs(op)?;
+        match staging.leaf(&op.id, OpenMode::Read)? {
+            // The identity is only recorded once the stage file exists; an
+            // unrecorded one cannot be proven ours and is left in place.
+            Some(file)
+                if !op.identity.file_id_or_ino.is_empty()
+                    && query_file_object_identity(&file)? == op.identity =>
+            {
+                drop(file);
+                staging.remove(&op.id)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn root_dirs(&self, op: &Intent) -> Result<(Arc<Directory>, Arc<Directory>), ContractError> {

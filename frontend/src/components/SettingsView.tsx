@@ -95,6 +95,9 @@ function ProfileForm({ confirmed, save }: {
     {op.error && <p role="alert">{op.error}</p>}</>;
 }
 
+/** Switches the job runner actually reads. The rest are stored for features that are not built yet. */
+const ACTIVE_SWITCHES = new Set(["offline_mode", "pause_all"]);
+
 type Switches = ReturnType<typeof useResource<{switches: AutomationSwitchDto[]}>>;
 function Automation({ client, switches, pendingSwitch, onSwitch }: {
   client: ApiClient; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
@@ -116,7 +119,9 @@ function Automation({ client, switches, pendingSwitch, onSwitch }: {
     {switches.data?.switches.length === 0 && <p>No automation switches reported.</p>}
     <ul className="member-list">{switches.data?.switches.map(s => <li key={s.switch_key} className="inventory-row">
       <label><input type="checkbox" checked={s.enabled} disabled={pendingSwitch !== null} onChange={e => onSwitch(s.switch_key, e.target.checked)} />
-        {humanizeKey(s.switch_key)}</label><small>{s.switch_key} · Updated {formatUtc(s.updated_at_utc)}</small></li>)}</ul></section></div>;
+        {humanizeKey(s.switch_key)}</label>
+      {!ACTIVE_SWITCHES.has(s.switch_key) && <span className="badge badge-info status-badge" title="This setting is saved but the engine does not act on it yet.">Not yet active</span>}
+      <small>Updated {formatUtc(s.updated_at_utc)}</small></li>)}</ul></section></div>;
 }
 
 type Providers = ReturnType<typeof useResource<{providers: ProviderDto[]}>>;
@@ -162,6 +167,6 @@ export function SettingsView(props: SettingsProps) {
       <div><h2>BinDiggity</h2><p><em>No diggity. Just binaries.</em></p>
       <p>BinDiggity keeps your catalog, preferences and downloads in your private data directory.
         The runtime uses no AI or machine learning libraries, models or services.</p>
-      <img src={retro ? "/branding/logos/retro-horizontal.webp" : "/branding/logos/horizontal.webp"} alt="BinDiggity" /></div></section>}
+      </div></section>}
   </SectionTabs>;
 }

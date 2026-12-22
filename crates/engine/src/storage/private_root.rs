@@ -29,6 +29,9 @@ pub struct PrivateRootManager {
     _lock: File,
     pub(super) runtime: Arc<Directory>,
     pub(super) credentials: std::sync::Mutex<()>,
+    /// Set once at startup when the operator supplies a vault key file (non-Windows).
+    #[cfg(not(windows))]
+    pub(super) vault_key: std::sync::OnceLock<super::credentials::VaultKey>,
 }
 
 impl PrivateRootManager {
@@ -44,7 +47,10 @@ impl PrivateRootManager {
             allow_existing(std::fs::DirBuilder::new().mode(0o700).create(&path))?;
         }
         #[cfg(windows)]
-        allow_existing(super::windows_acl::create(&path))?;
+        {
+            super::windows_acl::own_new_files().map_err(persist)?;
+            allow_existing(super::windows_acl::create(&path))?;
+        }
         let directory = Arc::new(Directory::open(&path)?);
         verify_private(&directory.file)?;
         let runtime = directory.child("runtime", true)?;
@@ -130,6 +136,8 @@ impl PrivateRootManager {
             _lock: lock,
             runtime,
             credentials: Default::default(),
+            #[cfg(not(windows))]
+            vault_key: Default::default(),
             intents: Default::default(),
         })
     }
