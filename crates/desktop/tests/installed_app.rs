@@ -79,6 +79,34 @@ fn self_check_reports_each_part_and_leaves_nothing_behind() {
     assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
 }
 
+/// The real window on the real interface, whose build CI puts into `BINDIGGITY_TEST_UI`.
+#[cfg(windows)]
+#[test]
+fn the_app_window_signs_in_opens_a_viewer_and_quits() {
+    let Some(ui) = std::env::var_os("BINDIGGITY_TEST_UI") else {
+        eprintln!("skipped: BINDIGGITY_TEST_UI is not set");
+        return;
+    };
+    let dir = TestDir::new();
+    let root = dir.0.join("root");
+    let done = Command::new(env!("CARGO_BIN_EXE_BinDiggity"))
+        .arg("--window-check")
+        .env("BINDIGGITY_STATIC_DIR", ui)
+        .env("BINDIGGITY_DATA_ROOT", &root)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&done.stdout);
+    let errors = String::from_utf8_lossy(&done.stderr);
+    let log = fs::read_to_string(root.join("logs/bindiggity.log")).unwrap_or_default();
+    assert!(done.status.success(), "{text}\n{errors}\n{log}");
+    assert!(text.contains("ok: it closes"), "{text}\n{errors}\n{log}");
+    assert!(log.contains("shutdown complete"), "{log}");
+    // The next start opens the same port and place, and the browser's data stayed private.
+    let state = fs::read_to_string(root.join("config/shell.json")).unwrap();
+    assert!(state.contains("\"port\":1"), "{state}");
+    assert!(root.join("runtime/webview2").is_dir());
+}
+
 /// See `.cargo/config.toml`. A DLL name stands in the import table as plain text.
 #[cfg(all(windows, target_env = "msvc"))]
 #[test]
@@ -86,6 +114,7 @@ fn programs_contain_the_c_runtime() {
     let app = Path::new(APP);
     for program in [
         app.to_owned(),
+        env!("CARGO_BIN_EXE_BinDiggity").into(),
         app.with_file_name("bindiggity-media-worker.exe"),
     ] {
         let bytes = fs::read(&program).unwrap().to_ascii_lowercase();

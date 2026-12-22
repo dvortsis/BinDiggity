@@ -1,5 +1,7 @@
 # cargo-deny policy for BinDiggity (ADR-001)
 [graph]
+# CI checks each system that ships by itself (`--target`). In one run for both, cargo-deny
+# also follows paths that no build takes, such as the app window's (Windows) needs on Linux.
 # Our own frozen crate, whose manifest has no licence or publish field. Its
 # dependencies are shared with, and checked through, the other crates.
 exclude = ["bindiggity-contracts"]

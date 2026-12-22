@@ -59,6 +59,8 @@ pub struct AuthStatus {
 #[derive(Default)]
 struct AuthInner {
     bootstrap_nonce_consumed: bool,
+    /// Replaces the one from the start of the application.
+    renewed_bootstrap_nonce: Option<String>,
     sessions: HashMap<String, Session>,
     recent_login_failures: Vec<Instant>,
     blocked_files: HashSet<FileId>,
@@ -353,6 +355,19 @@ impl AuthManager {
         }
     }
 
+    /// A new one-time code for the app window, whose session ends with its browser process.
+    /// Any earlier code stops working. Only code inside this process can ask for one.
+    pub fn renew_bootstrap_nonce(&self) -> Option<String> {
+        if !matches!(self.mode, DeploymentMode::WindowsLoopback { .. }) {
+            return None;
+        }
+        let nonce = random_256bit_hex();
+        let mut inner = self.inner.write().ok()?;
+        inner.renewed_bootstrap_nonce = Some(nonce.clone());
+        inner.bootstrap_nonce_consumed = false;
+        Some(nonce)
+    }
+
     pub fn bootstrap_windows(
         &self,
         headers: &HeaderMap,
@@ -381,6 +396,10 @@ impl AuthManager {
                 "one-time bootstrap nonce already consumed",
             ));
         }
+        let expected_nonce = inner
+            .renewed_bootstrap_nonce
+            .as_ref()
+            .unwrap_or(expected_nonce);
         if !ct_eq(nonce.as_bytes(), expected_nonce.as_bytes()) || expected_nonce.is_empty() {
             return Err(AuthError::unauthorized(
                 "invalid_bootstrap_nonce",
@@ -662,6 +681,27 @@ mod tests {
         assert!(!auth.is_file_blocked(FileId(1)));
         assert!(auth.is_file_blocked(FileId(2)));
         assert!(!auth.is_file_blocked(FileId(3)));
+    }
+
+    #[test]
+    fn a_renewed_code_signs_in_once_and_ends_the_earlier_code() {
+        let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+            expected_host: "127.0.0.1:1".into(),
+            expected_origin: "http://127.0.0.1:1".into(),
+            bootstrap_nonce: "first".into(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:1".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://127.0.0.1:1".parse().unwrap());
+        let refused = |code| auth.bootstrap_windows(&headers, code).unwrap_err().code;
+        let second = auth.renew_bootstrap_nonce().unwrap();
+        assert_eq!(refused("first"), "invalid_bootstrap_nonce");
+        auth.bootstrap_windows(&headers, &second).unwrap();
+        assert_eq!(refused(&second), "bootstrap_consumed");
+        let third = auth.renew_bootstrap_nonce().unwrap();
+        assert_eq!(refused(&second), "invalid_bootstrap_nonce");
+        auth.bootstrap_windows(&headers, &third).unwrap();
+        assert!(docker().renew_bootstrap_nonce().is_none());
     }
 
     fn docker() -> Arc<AuthManager> {

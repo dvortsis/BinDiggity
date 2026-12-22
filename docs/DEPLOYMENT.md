@@ -84,6 +84,19 @@ To add a provider, open **Settings → Providers**, enter the endpoint's TLS con
 
 ## Windows standalone and portable
 
+### With its own window
+
+Start `BinDiggity.exe`. It is the same application with a window, and it needs `bindiggity-media-worker.exe` and the `ui` folder next to it. The first start asks for the data folder. There is no code to paste.
+
+- **Closing the window** keeps BinDiggity running, so that crawls and downloads continue. The icon in the notification area opens the window again. Its menu has **Quit**, and a switch for keeping BinDiggity running.
+- **A second start** shows the window that is already open. `BinDiggity.exe --quit` ends the running copy and waits for it, and `--background` starts without showing the window.
+- **Settings** of the window (size, place, port) are in `<root>/config/shell.json`, the browser data in `<root>/runtime/webview2`, and the logs in `<root>/logs` (five files of 5 MB).
+- **WebView2** is part of Windows 11. The window opens only BinDiggity's own address and contacts no other computer.
+
+`BinDiggity.exe` and `bindiggity-app.exe` cannot use the same data folder at the same time.
+
+### In a browser
+
 Build or obtain `bindiggity-app.exe`, the matching `bindiggity-media-worker.exe`, and the compiled frontend. Place both executables together, with the built UI in a folder named `ui` next to them, or set `BINDIGGITY_STATIC_DIR` to its directory. The programs contain the C runtime, so Windows needs no Visual C++ package. This PowerShell example runs the service in a browser with an explicit portable root.
 
 ```powershell
@@ -100,7 +113,7 @@ Open the loopback URL for the listener, such as `http://127.0.0.1:8765/`. Paste 
 
 To test an installed copy, run `bindiggity-app.exe --self-check`. It uses a temporary data folder and contacts no newsgroup server. It checks the catalog, the interface, sign-in, the sandboxed picture decoder and FFmpeg if it is included, and exits with an error if one of them fails.
 
-The engine locks the root for the running instance. On Windows, provider credentials use current-user DPAPI with root-specific entropy, and the media worker runs under AppContainer and Job Object restrictions. Packaging the native Tauri 2 WebView2 window shell and signing a Windows distribution with Authenticode remain follow-on release work. [Windows packaging](../packaging/windows/README.md)
+The engine locks the root for the running instance. On Windows, provider credentials use current-user DPAPI with root-specific entropy, and the media worker runs under AppContainer and Job Object restrictions. The installer and Authenticode signing are still to come. [Windows packaging](../packaging/windows/README.md)
 
 ## Pause and offline operation
 
@@ -154,7 +167,7 @@ In **Storage & Backups**, create the appropriate backup and record the receipt's
 | Target | State |
 | --- | --- |
 | Linux x86-64 in Docker (kernel 5.13 or later for Landlock) | Built and tested in CI |
-| Windows 11 x86-64 | Built and tested in CI; no installer or signed build yet |
+| Windows 11 x86-64 | Built and tested in CI; no installer or signed build yet; app window in `BinDiggity.exe` |
 | Linux ARM64 | Expected to build; not tested |
 | macOS, BSD | Not supported |
 
