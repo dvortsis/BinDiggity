@@ -194,7 +194,7 @@ pub struct Coordinator<'a>(pub &'a SqliteCatalog);
 
 impl Coordinator<'_> {
     pub fn get_profile(&self) -> Result<(String, EffectiveLimits), ContractError> {
-        read_profile(&self.0.lock()?.conn)
+        self.0.with_reader(read_profile)
     }
 
     pub fn set_profile(
@@ -273,7 +273,7 @@ impl Coordinator<'_> {
     }
 
     pub fn get_switches(&self) -> Result<Vec<AutomationSwitchRow>, ContractError> {
-        read_switches(&self.0.lock()?.conn)
+        self.0.with_reader(read_switches)
     }
 
     /// Unknown or missing switches read as disabled.
@@ -355,9 +355,8 @@ impl Coordinator<'_> {
         limit: usize,
     ) -> Result<Vec<DecisionEvidenceRow>, ContractError> {
         let limit = i64::try_from(limit.min(MAX_EVIDENCE_ROWS)).unwrap_or(0);
-        let handle = self.0.lock()?;
+        let handle = self.0.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT event_id,policy_version,trigger,scope_id,prev_value_json,
                         effective_value_json,reason,recorded_at_utc

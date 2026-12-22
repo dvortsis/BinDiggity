@@ -106,6 +106,7 @@ pub struct SqliteCatalog {
     pub(super) config: CatalogRuntimeConfig,
     reader_slots: Mutex<Vec<Option<Connection>>>,
     reader_available: Condvar,
+    pub(super) aggregates: super::aggregate::Aggregates,
 }
 
 struct ThreadRevisionState {
@@ -561,7 +562,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 9] = [
+        let migrations: [(i64, &str, &str); 10] = [
             (
                 1,
                 "0001_init",
@@ -607,8 +608,13 @@ impl SqliteCatalog {
                 "0009_hybrid_cold_store",
                 include_str!("../../../../migrations/0009_hybrid_cold_store.sql"),
             ),
+            (
+                10,
+                "0010_browse_projection",
+                include_str!("../../../../migrations/0010_browse_projection.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 9;
+        const MAX_SCHEMA_VERSION: i64 = 10;
         if current_version > MAX_SCHEMA_VERSION {
             return Err(persistence(format!(
                 "database schema version {current_version} is newer than supported version {MAX_SCHEMA_VERSION}"
@@ -670,6 +676,7 @@ impl SqliteCatalog {
             catalog_dir: catalog_dir.to_owned(),
             reader_slots: Mutex::new((0..config.read_pool_size).map(|_| None).collect()),
             reader_available: Condvar::new(),
+            aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
             config,
         })
     }
@@ -963,8 +970,7 @@ impl SqliteCatalog {
     }
 
     pub fn selection_action(&self, id: i64) -> Result<Option<String>, ContractError> {
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT action_kind FROM selection_manifests WHERE manifest_id=?",
                 [id],
@@ -978,9 +984,8 @@ impl SqliteCatalog {
         &self,
         manifest_id: i64,
     ) -> Result<Vec<FileId>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT file_id FROM selection_manifest_items WHERE manifest_id=?1 ORDER BY file_id",
             )
@@ -1063,8 +1068,7 @@ impl SqliteCatalog {
     }
 
     pub fn count_local_copies_matching(&self, like_pattern: &str) -> Result<i64, ContractError> {
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT COUNT(*) FROM local_copies WHERE managed_rel_path LIKE ?1",
                 [like_pattern],
@@ -1225,9 +1229,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_provider_endpoints(&self) -> Result<Vec<ProviderEndpointRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT endpoint_id,name,host,port,tls_mode,role,max_connections
                  FROM provider_endpoints ORDER BY endpoint_id",
@@ -1264,9 +1267,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_newsgroups(&self) -> Result<Vec<NewsgroupRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare("SELECT group_id,group_name,followed FROM newsgroups ORDER BY group_id")
             .map_err(persistence)?;
         let rows = stmt
@@ -1296,9 +1298,8 @@ impl SqliteCatalog {
         limit: usize,
     ) -> Result<Vec<(u64, u64)>, ContractError> {
         let limit_i64 = i64::try_from(limit).map_err(persistence)?;
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT range_start, range_end
                  FROM crawl_ranges
@@ -1715,9 +1716,8 @@ impl SqliteCatalog {
     }
 
     pub fn get_file_segments(&self, file_id: FileId) -> Result<Vec<FileSegmentRef>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT s.segment_id,a.message_id,s.part_number,s.range_start,s.range_end,s.variant_id,a.declared_bytes
                  FROM file_segments s
@@ -1821,8 +1821,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_local_copies(&self) -> Result<Vec<LocalCopyRow>, ContractError> {
-        let handle = self.lock()?;
-        let mut stmt = handle.conn.prepare(
+        let handle = self.checkout_reader()?;
+        let mut stmt = handle.prepare(
             "SELECT local_copy_id, file_id, managed_rel_path, blake3_hex, byte_size, state, verified_at_utc
              FROM local_copies ORDER BY local_copy_id DESC"
         ).map_err(persistence)?;
@@ -1836,8 +1836,7 @@ impl SqliteCatalog {
         &self,
         file_id: FileId,
     ) -> Result<Option<String>, ContractError> {
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT display_filename FROM files WHERE file_id=?1",
                 [file_id.get()],
@@ -1853,8 +1852,7 @@ impl SqliteCatalog {
         file_id: FileId,
         managed_rel_path: &str,
     ) -> Result<Option<String>, ContractError> {
-        self.lock()?
-            .conn
+        self.checkout_reader()?
             .query_row(
                 "SELECT managed_rel_path FROM local_copies
                  WHERE file_id=?1 AND managed_rel_path=?2 AND state='finalized'

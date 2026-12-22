@@ -13,20 +13,20 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-struct Fixture {
+pub(super) struct Fixture {
     base: PathBuf,
-    catalog: SqliteCatalog,
+    pub(super) catalog: SqliteCatalog,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let base = unique_temp_dir(label);
         let catalog = SqliteCatalog::open(&base.join("catalog")).unwrap();
         seed_epoch(&catalog);
         Self { base, catalog }
     }
 
-    fn revision(&self) -> i64 {
+    pub(super) fn revision(&self) -> i64 {
         self.catalog
             .current_publication_meta()
             .unwrap()
@@ -42,7 +42,7 @@ impl Fixture {
         ]
     }
 
-    fn cleanup(self) {
+    pub(super) fn cleanup(self) {
         let Self { base, catalog } = self;
         drop(catalog);
         let _ = std::fs::remove_dir_all(base);
@@ -402,7 +402,7 @@ fn schema_five_upgrades_existing_searches_in_place() {
     );
     assert_eq!(
         count(&catalog, "SELECT max(version) FROM schema_migrations"),
-        9
+        10
     );
     drop(catalog);
     std::fs::remove_dir_all(base).unwrap();
@@ -576,7 +576,7 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     // Ordered migrations are applied exactly once and the initial publication is revision 1.
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM schema_migrations"),
-        9
+        10
     );
     for table in [
         "newsgroup_directory",
@@ -649,7 +649,7 @@ fn sqlite_catalog_reopen_preserves_schema_and_revision() {
     let reopened = SqliteCatalog::open(&base.join("catalog")).unwrap();
     assert_eq!(
         count(&reopened, "SELECT count(*) FROM schema_migrations"),
-        9
+        10
     );
     assert_eq!(
         reopened

@@ -79,7 +79,7 @@ fn sql_args(request: &CompiledQueryRequest) -> Vec<Value> {
         .collect()
 }
 
-fn hierarchy_column(key: AttributeKey) -> Result<&'static str, ContractError> {
+pub(super) fn hierarchy_column(key: AttributeKey) -> Result<&'static str, ContractError> {
     match key {
         AttributeKey::Sender => Ok("normalized_sender"),
         AttributeKey::Extension => Ok("extension"),

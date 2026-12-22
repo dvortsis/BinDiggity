@@ -1,0 +1,150 @@
+-- One row per (newsgroup, logical file). Browsing a newsgroup previously had to
+-- walk file_segments -> article_locations -> numbering_epochs for every file.
+-- The table is derived: triggers below keep it equal to that join, and it can be
+-- rebuilt from those tables at any time.
+-- `kind` encodes files.content_type: 0 photos, 1 videos, 2 archives, 3 unidentified.
+CREATE TABLE file_groups (
+    group_id INTEGER NOT NULL,
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 3),
+    file_id INTEGER NOT NULL,
+    post_date_utc INTEGER,
+    PRIMARY KEY (group_id, kind, file_id)
+) STRICT, WITHOUT ROWID;
+
+-- Exact number of file_groups rows, so an unfiltered newsgroup count is a point read.
+CREATE TABLE group_file_counts (
+    group_id INTEGER NOT NULL,
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 3),
+    file_count INTEGER NOT NULL CHECK (file_count >= 0),
+    PRIMARY KEY (group_id, kind)
+) STRICT, WITHOUT ROWID;
+
+INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+SELECT DISTINCT ep.group_id,
+       CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+       f.file_id, f.post_date_utc
+FROM file_segments s
+JOIN files f ON f.file_id = s.file_id
+JOIN article_locations l ON l.article_id = s.article_id
+JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id;
+
+INSERT INTO group_file_counts(group_id, kind, file_count)
+SELECT group_id, kind, count(*) FROM file_groups GROUP BY group_id, kind;
+
+-- Newest first with ascending IDs inside one timestamp: exactly the default browse order.
+CREATE INDEX idx_file_groups_date ON file_groups(group_id, kind, post_date_utc DESC, file_id);
+CREATE INDEX idx_file_groups_file ON file_groups(file_id, group_id);
+
+-- Ordered walks for the other browse sorts. Unidentified files are mostly
+-- one-part obfuscated posts, where these columns carry no useful order and the
+-- indexes would cost more than the row, so they are left out.
+CREATE INDEX idx_files_browse_size ON files(content_type, known_bytes DESC, file_id)
+    WHERE content_type <> 'unidentified';
+CREATE INDEX idx_files_browse_name ON files(content_type, display_filename, file_id)
+    WHERE content_type <> 'unidentified';
+CREATE INDEX idx_files_browse_subject ON files(content_type, normalized_subject, file_id)
+    WHERE content_type <> 'unidentified';
+CREATE INDEX idx_files_browse_sender ON files(content_type, normalized_sender, file_id)
+    WHERE content_type <> 'unidentified';
+CREATE INDEX idx_files_browse_ext ON files(content_type, extension, file_id)
+    WHERE content_type <> 'unidentified';
+
+-- Every visible row is checked against direct hide and block rules.
+CREATE INDEX idx_policy_rules_target ON policy_rules(target_kind, target_id);
+
+CREATE TRIGGER file_groups_count_insert AFTER INSERT ON file_groups BEGIN
+    INSERT INTO group_file_counts(group_id, kind, file_count) VALUES (NEW.group_id, NEW.kind, 1)
+    ON CONFLICT(group_id, kind) DO UPDATE SET file_count = file_count + 1;
+END;
+CREATE TRIGGER file_groups_count_delete AFTER DELETE ON file_groups BEGIN
+    UPDATE group_file_counts SET file_count = file_count - 1
+    WHERE group_id = OLD.group_id AND kind = OLD.kind;
+END;
+
+-- NOT EXISTS rather than OR IGNORE: an outer statement's conflict clause
+-- replaces the one written inside a trigger.
+CREATE TRIGGER file_groups_segment_insert AFTER INSERT ON file_segments BEGIN
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT DISTINCT ep.group_id,
+           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+           f.file_id, f.post_date_utc
+    FROM article_locations l
+    CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
+    CROSS JOIN files f ON f.file_id = NEW.file_id
+    WHERE l.article_id = NEW.article_id AND NOT EXISTS (
+        SELECT 1 FROM file_groups g WHERE g.file_id = NEW.file_id AND g.group_id = ep.group_id);
+END;
+CREATE TRIGGER file_groups_location_insert AFTER INSERT ON article_locations BEGIN
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT DISTINCT ep.group_id,
+           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+           f.file_id, f.post_date_utc
+    FROM file_segments s
+    CROSS JOIN files f ON f.file_id = s.file_id
+    CROSS JOIN numbering_epochs ep ON ep.epoch_id = NEW.epoch_id
+    WHERE s.article_id = NEW.article_id AND NOT EXISTS (
+        SELECT 1 FROM file_groups g WHERE g.file_id = f.file_id AND g.group_id = ep.group_id);
+END;
+
+CREATE TRIGGER file_groups_segment_delete AFTER DELETE ON file_segments BEGIN
+    DELETE FROM file_groups WHERE file_id = OLD.file_id AND NOT EXISTS (
+        SELECT 1 FROM file_segments s
+        CROSS JOIN article_locations l ON l.article_id = s.article_id
+        CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
+        WHERE s.file_id = OLD.file_id AND ep.group_id = file_groups.group_id);
+END;
+CREATE TRIGGER file_groups_location_delete AFTER DELETE ON article_locations BEGIN
+    DELETE FROM file_groups
+    WHERE file_id IN (SELECT s.file_id FROM file_segments s WHERE s.article_id = OLD.article_id)
+      AND group_id = (SELECT group_id FROM numbering_epochs WHERE epoch_id = OLD.epoch_id)
+      AND NOT EXISTS (
+        SELECT 1 FROM file_segments s
+        CROSS JOIN article_locations l ON l.article_id = s.article_id
+        CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
+        WHERE s.file_id = file_groups.file_id AND ep.group_id = file_groups.group_id);
+END;
+CREATE TRIGGER file_groups_file_delete AFTER DELETE ON files BEGIN
+    DELETE FROM file_groups WHERE file_id = OLD.file_id;
+END;
+
+CREATE TRIGGER file_groups_file_update AFTER UPDATE OF content_type, post_date_utc ON files
+WHEN NEW.content_type IS NOT OLD.content_type OR NEW.post_date_utc IS NOT OLD.post_date_utc BEGIN
+    DELETE FROM file_groups WHERE file_id = NEW.file_id;
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT DISTINCT ep.group_id,
+           CASE NEW.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+           NEW.file_id, NEW.post_date_utc
+    FROM file_segments s
+    CROSS JOIN article_locations l ON l.article_id = s.article_id
+    CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
+    WHERE s.file_id = NEW.file_id;
+END;
+
+CREATE TRIGGER file_groups_segment_update AFTER UPDATE OF file_id, article_id ON file_segments
+WHEN NEW.file_id <> OLD.file_id OR NEW.article_id <> OLD.article_id BEGIN
+    DELETE FROM file_groups WHERE file_id IN (OLD.file_id, NEW.file_id);
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT DISTINCT ep.group_id,
+           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+           f.file_id, f.post_date_utc
+    FROM files f
+    CROSS JOIN file_segments s ON s.file_id = f.file_id
+    CROSS JOIN article_locations l ON l.article_id = s.article_id
+    CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
+    WHERE f.file_id IN (OLD.file_id, NEW.file_id);
+END;
+CREATE TRIGGER file_groups_location_update AFTER UPDATE OF article_id, epoch_id ON article_locations
+WHEN NEW.article_id <> OLD.article_id OR NEW.epoch_id <> OLD.epoch_id BEGIN
+    DELETE FROM file_groups WHERE file_id IN (
+        SELECT s.file_id FROM file_segments s WHERE s.article_id IN (OLD.article_id, NEW.article_id));
+    INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+    SELECT DISTINCT ep.group_id,
+           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+           f.file_id, f.post_date_utc
+    FROM files f
+    CROSS JOIN file_segments s ON s.file_id = f.file_id
+    CROSS JOIN article_locations l ON l.article_id = s.article_id
+    CROSS JOIN numbering_epochs ep ON ep.epoch_id = l.epoch_id
+    WHERE f.file_id IN (
+        SELECT s2.file_id FROM file_segments s2 WHERE s2.article_id IN (OLD.article_id, NEW.article_id));
+END;

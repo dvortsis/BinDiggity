@@ -623,7 +623,7 @@ impl Default for CatalogRuntimeConfig {
             page_size: 4096,
             reader_cache_kib: 32768,
             writer_cache_kib: 65536,
-            read_pool_size: 2,
+            read_pool_size: 4,
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
         }
     }

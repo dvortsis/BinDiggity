@@ -42,6 +42,7 @@ import type {
   QueryAst,
   QueryPublicationMeta,
   QueryResponse,
+  QuerySummary,
   QueryScope,
   ResourceProfile,
   SavedSearchDto,
@@ -170,6 +171,15 @@ export class ApiClient {
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
       cursor: payload.cursor ?? null,
+    });
+  }
+
+  /** Counts for a page that came back with `pending` set. Waits on the server for up to ten seconds. */
+  queryCatalogSummary(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }): Promise<QuerySummary> {
+    return this.request("POST", "/api/v1/query/summary", {
+      ast: payload.ast,
+      search_phrase: payload.search_phrase || null,
+      branch: payload.branch ?? null,
     });
   }
 

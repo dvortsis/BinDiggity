@@ -1,0 +1,1020 @@
+//! File browsing for catalogs of any size.
+//!
+//! A page is read by walking an index in display order from the last row of
+//! the previous page, so its cost depends on the page and not on the newsgroup.
+//! The cursor names that row by its sort values and file ID. Rows that a crawl
+//! adds or removes meanwhile neither shift nor repeat the rest.
+use super::{
+    HierarchyBucket, SqliteCatalog,
+    aggregate::Key,
+    grouped::{Grouping, Population},
+    interface::CatalogFileRow,
+    read::file_row,
+    repository::{persistence, publication},
+};
+use crate::query::{Drive, PopulationMode, QueryInputs, group_scalar};
+use bindiggity_contracts::*;
+use rusqlite::{Connection, params_from_iter, types::Value};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+/// Populations up to this size are sorted directly.
+pub(super) const SMALL: u64 = 20_000;
+#[cfg(test)]
+thread_local! {
+    /// Take the walk even for small populations.
+    pub(super) static FORCE_WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+const FIRST_CHUNK: usize = 128;
+const MAX_CHUNK: usize = 4096;
+/// A selective filter can reject most rows. After this long the page is returned
+/// as it is, with a cursor that continues at the last row examined.
+const WALK_BUDGET: Duration = Duration::from_millis(1500);
+/// Limit for sorts that no index supports.
+const SORT_BUDGET: Duration = Duration::from_secs(30);
+const HIERARCHY_BUCKETS: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub struct AggregateWait {
+    /// For populations small enough that the counts are normally ready.
+    pub small: Duration,
+    /// For everything else.
+    pub large: Duration,
+}
+
+impl Default for AggregateWait {
+    fn default() -> Self {
+        Self {
+            small: Duration::from_secs(10),
+            large: Duration::from_millis(100),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FileBrowseRequest<'a> {
+    pub ast: &'a QueryAst,
+    pub search_phrase: Option<&'a str>,
+    pub branch: Option<&'a MemberExpr>,
+    pub cursor: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileBrowsePage {
+    pub meta: QueryPublicationMeta,
+    pub items: Vec<CatalogFileRow>,
+    pub next_cursor: Option<String>,
+    pub summary: PopulationSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PopulationSummary {
+    pub total: u64,
+    /// False while `total` is an estimate or was counted at an earlier revision.
+    pub total_is_exact: bool,
+    /// The counts are still being computed. Ask again for them.
+    pub pending: bool,
+    pub hierarchy: Vec<(AttributeKey, Vec<HierarchyBucket>)>,
+}
+
+/// Position of a row in the display order: its sort values, then its file ID.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Position {
+    pub keys: Vec<Value>,
+    pub id: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WirePosition {
+    k: Vec<serde_json::Value>,
+    i: i64,
+}
+
+impl Position {
+    pub fn encode(&self) -> String {
+        let k = self
+            .keys
+            .iter()
+            .map(|v| match v {
+                Value::Integer(n) => (*n).into(),
+                Value::Text(s) => s.as_str().into(),
+                _ => serde_json::Value::Null,
+            })
+            .collect();
+        // Hex, because the cursor's own separator can occur in a subject.
+        serde_json::to_vec(&WirePosition { k, i: self.id })
+            .unwrap_or_default()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let bytes: Vec<u8> = text
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| match pair {
+                [_, _] => u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok(),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let wire: WirePosition = serde_json::from_slice(&bytes).ok()?;
+        let keys = wire
+            .k
+            .into_iter()
+            .map(|v| match v {
+                serde_json::Value::Null => Some(Value::Null),
+                serde_json::Value::Number(n) => n.as_i64().map(Value::Integer),
+                serde_json::Value::String(s) => Some(Value::Text(s)),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        Some(Self { keys, id: wire.i })
+    }
+}
+
+/// `revision:policy:position:rows` or, from before keyset paging, `revision:policy:rows`.
+pub(super) struct Cursor {
+    pub revision: i64,
+    pub policy: i64,
+    pub after: Option<Position>,
+    /// Rows already shown.
+    pub rows: u64,
+}
+
+impl Cursor {
+    pub fn format(meta: &QueryPublicationMeta, position: &Position, rows: u64) -> String {
+        format!(
+            "{}:{}:{}:{rows}",
+            meta.catalog_revision,
+            meta.policy_generation,
+            position.encode()
+        )
+    }
+
+    /// A position stays valid across catalog revisions. A bare row count does
+    /// not, and neither survives a change of what the user may see.
+    pub fn check(&self, meta: &QueryPublicationMeta) -> Result<(), ContractError> {
+        let current = self.revision == meta.catalog_revision;
+        if self.policy != meta.policy_generation
+            || self.revision > meta.catalog_revision
+            || (self.after.is_none() && !current)
+        {
+            return Err(ContractError::StaleRevision);
+        }
+        Ok(())
+    }
+
+    pub fn parse(text: &str, sort_keys: usize) -> Result<Self, ContractError> {
+        let invalid = || ContractError::InvalidQuery("invalid pagination cursor".into());
+        let parts: Vec<_> = text.split(':').collect();
+        let (revision, policy, position, rows) = match parts[..] {
+            [r, p, n] => (r, p, None, n),
+            [r, p, k, n] => (r, p, Some(k), n),
+            _ => return Err(invalid()),
+        };
+        let after = position
+            .map(|p| {
+                Position::decode(p)
+                    .filter(|p| p.keys.len() == sort_keys)
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
+        Ok(Self {
+            revision: revision.parse().map_err(|_| invalid())?,
+            policy: policy.parse().map_err(|_| invalid())?,
+            after,
+            rows: rows.parse().map_err(|_| invalid())?,
+        })
+    }
+}
+
+/// One page of file IDs in display order.
+pub(super) struct IdPage {
+    pub ids: Vec<i64>,
+    /// Where the next page starts, or `None` at the end.
+    pub next: Option<Position>,
+}
+
+#[derive(Clone, Copy)]
+enum WalkIndex {
+    /// `file_groups` holds the key, so each newsgroup has its own ordered range.
+    GroupDate,
+    GroupId,
+    /// An index on `files` in catalog-wide order. Scope is tested per row.
+    Files {
+        column: &'static str,
+        index: &'static str,
+    },
+}
+
+struct Walk {
+    index: WalkIndex,
+    descending: bool,
+    nulls_first: bool,
+}
+
+impl Walk {
+    fn new(sort: &[SortKey], content_type: Option<ContentType>) -> Option<Self> {
+        let [key] = sort else {
+            return sort.is_empty().then_some(Self {
+                index: WalkIndex::GroupId,
+                descending: false,
+                nulls_first: false,
+            });
+        };
+        let files = |column, index| WalkIndex::Files { column, index };
+        let index = match key.field {
+            AttributeKey::PostDateUtc => WalkIndex::GroupDate,
+            // The other indexes leave out unidentified files.
+            _ if !matches!(content_type, Some(t) if t != ContentType::Unidentified) => return None,
+            AttributeKey::SizeBytes => files("known_bytes", "idx_files_browse_size"),
+            AttributeKey::Filename => files("display_filename", "idx_files_browse_name"),
+            AttributeKey::Subject => files("normalized_subject", "idx_files_browse_subject"),
+            AttributeKey::Sender => files("normalized_sender", "idx_files_browse_sender"),
+            AttributeKey::Extension => files("extension", "idx_files_browse_ext"),
+            _ => return None,
+        };
+        Some(Self {
+            index,
+            descending: key.direction == SortDirection::Desc,
+            nulls_first: key.null_ordering == NullOrdering::UnknownFirst,
+        })
+    }
+
+    /// Up to `limit` positions after `after` from one ordered index range.
+    fn range(
+        &self,
+        db: &Connection,
+        partition: (i64, i64),
+        content_type: Option<ContentType>,
+        after: Option<&Position>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<Position>> {
+        let (table, column, filter, mut base) = match self.index {
+            WalkIndex::GroupId | WalkIndex::GroupDate => (
+                "file_groups".to_owned(),
+                "post_date_utc",
+                "group_id=?1 AND kind=?2",
+                vec![Value::Integer(partition.0), Value::Integer(partition.1)],
+            ),
+            // The literal comparison is what lets SQLite use the partial index.
+            WalkIndex::Files { column, index } => (
+                format!("files INDEXED BY {index}"),
+                column,
+                "content_type=?1 AND content_type<>'unidentified' AND ?2 IS NULL",
+                vec![
+                    Value::Text(
+                        super::content_type_name(content_type.unwrap_or(ContentType::Photos))
+                            .into(),
+                    ),
+                    Value::Null,
+                ],
+            ),
+        };
+        let mut out: Vec<Position> = Vec::with_capacity(limit);
+        let fixed = base.len();
+        let mut step = |cond: &str,
+                        order: &str,
+                        extra: Vec<Value>,
+                        has_key: bool|
+         -> rusqlite::Result<()> {
+            if out.len() >= limit {
+                return Ok(());
+            }
+            base.truncate(fixed);
+            base.extend(extra);
+            let key = if has_key { column } else { "NULL" };
+            let sql = format!(
+                "SELECT {key},file_id FROM {table} WHERE {filter} {cond} ORDER BY {order} LIMIT {}",
+                limit - out.len()
+            );
+            let mut stmt = db.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(&base))?;
+            while let Some(row) = rows.next()? {
+                out.push(Position {
+                    keys: vec![row.get(0)?],
+                    id: row.get(1)?,
+                });
+            }
+            Ok(())
+        };
+        if matches!(self.index, WalkIndex::GroupId) {
+            step(
+                "AND file_id>?3",
+                "file_id",
+                vec![Value::Integer(after.map_or(i64::MIN, |p| p.id))],
+                false,
+            )?;
+            for p in &mut out {
+                p.keys.clear();
+            }
+            return Ok(out);
+        }
+        let last = after.map(|p| (&p.keys[0], p.id));
+        let nulls = format!("AND {column} IS NULL AND file_id>?3");
+        let known_order = format!(
+            "{column} {},file_id",
+            if self.descending { "DESC" } else { "ASC" }
+        );
+        let mut unknown = |id: i64| step(&nulls, "file_id", vec![Value::Integer(id)], true);
+        match last {
+            // Within the unknown rows.
+            Some((Value::Null, id)) => {
+                unknown(id)?;
+                if self.nulls_first {
+                    step(
+                        &format!("AND {column} IS NOT NULL"),
+                        &known_order,
+                        vec![],
+                        true,
+                    )?;
+                }
+            }
+            // Finish the rows that share the last value, then move past it. As one
+            // condition this would scan every earlier row with the same value.
+            Some((value, id)) => {
+                step(
+                    &format!("AND {column}=?3 AND file_id>?4"),
+                    "file_id",
+                    vec![value.clone(), Value::Integer(id)],
+                    true,
+                )?;
+                let op = if self.descending { "<" } else { ">" };
+                step(
+                    &format!("AND {column}{op}?3"),
+                    &known_order,
+                    vec![value.clone()],
+                    true,
+                )?;
+                if !self.nulls_first {
+                    step(&nulls, "file_id", vec![Value::Integer(i64::MIN)], true)?;
+                }
+            }
+            None => {
+                if self.nulls_first {
+                    unknown(i64::MIN)?;
+                }
+                step(
+                    &format!("AND {column} IS NOT NULL"),
+                    &known_order,
+                    vec![],
+                    true,
+                )?;
+                if !self.nulls_first {
+                    step(&nulls, "file_id", vec![Value::Integer(i64::MIN)], true)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn compare(&self, a: &Position, b: &Position) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        let keys = match (a.keys.first(), b.keys.first()) {
+            (None, _) | (_, None) | (Some(Value::Null), Some(Value::Null)) => Equal,
+            (Some(Value::Null), _) => {
+                if self.nulls_first {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            (_, Some(Value::Null)) => {
+                if self.nulls_first {
+                    Greater
+                } else {
+                    Less
+                }
+            }
+            (Some(a), Some(b)) => {
+                let order = match (a, b) {
+                    (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+                    (Value::Text(a), Value::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+                    _ => Equal,
+                };
+                if self.descending {
+                    order.reverse()
+                } else {
+                    order
+                }
+            }
+        };
+        keys.then(a.id.cmp(&b.id))
+    }
+
+    /// The next positions over every partition, merged and without duplicates.
+    fn next(
+        &self,
+        db: &Connection,
+        partitions: &[(i64, i64)],
+        content_type: Option<ContentType>,
+        after: Option<&Position>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<Position>> {
+        if matches!(self.index, WalkIndex::Files { .. }) {
+            return self.range(db, (0, 0), content_type, after, limit);
+        }
+        let mut merged = Vec::new();
+        for &partition in partitions {
+            merged.extend(self.range(db, partition, content_type, after, limit)?);
+        }
+        if partitions.len() > 1 {
+            merged.sort_by(|a, b| self.compare(a, b));
+            // A cross-posted file has the same position in each of its newsgroups.
+            merged.dedup_by_key(|p| p.id);
+            merged.truncate(limit);
+        }
+        Ok(merged)
+    }
+}
+
+/// SQL for "sorts after `after`" under the given keys, and its bindings.
+fn after_condition(pop: &mut Population, sort: &[SortKey], after: &Position) -> String {
+    let mut alternatives = Vec::new();
+    let mut equal = Vec::new();
+    for (key, value) in sort.iter().zip(&after.keys) {
+        let column = group_scalar(key.field);
+        let nulls_first = key.null_ordering == NullOrdering::UnknownFirst;
+        let later = if *value == Value::Null {
+            nulls_first.then(|| format!("({column}) IS NOT NULL"))
+        } else {
+            let bound = pop.bind(value.clone());
+            let op = if key.direction == SortDirection::Desc {
+                "<"
+            } else {
+                ">"
+            };
+            let past = format!("({column}) {op} {bound}");
+            Some(if nulls_first {
+                past
+            } else {
+                format!("({past} OR ({column}) IS NULL)")
+            })
+        };
+        if let Some(later) = later {
+            let mut terms: Vec<String> = equal.clone();
+            terms.push(later);
+            alternatives.push(format!("({})", terms.join(" AND ")));
+        }
+        let bound = pop.bind(value.clone());
+        equal.push(format!("({column}) IS {bound}"));
+    }
+    equal.push(format!("f.file_id>{}", pop.bind(after.id)));
+    alternatives.push(format!("({})", equal.join(" AND ")));
+    format!("({})", alternatives.join(" OR "))
+}
+
+/// What a page needs to know about its scope before choosing a plan.
+pub(super) struct ScopeSize {
+    partitions: Vec<(i64, i64)>,
+    /// Exact for a single newsgroup. Cross-posts count more than once otherwise.
+    pub files: u64,
+    pub largest: u64,
+    /// Rows of the same content types in all newsgroups together.
+    catalog: u64,
+}
+
+impl ScopeSize {
+    pub fn read(
+        db: &Connection,
+        scope: &QueryScope,
+        content_type: Option<ContentType>,
+    ) -> Result<Option<Self>, ContractError> {
+        let groups = match scope {
+            QueryScope::Set(_) => return Ok(None),
+            QueryScope::FollowedGroups => {
+                "group_id IN (SELECT group_id FROM newsgroups WHERE followed=1)".to_owned()
+            }
+            QueryScope::Group(id) => format!("group_id={}", id.get()),
+            QueryScope::VirtualGroups(ids) => {
+                let ids: Vec<_> = ids.iter().map(|id| id.get().to_string()).collect();
+                format!("group_id IN ({})", ids.join(","))
+            }
+        };
+        let kinds = match content_type {
+            Some(t) => format!("kind={}", t as u8),
+            None => "1".into(),
+        };
+        let mut size = Self {
+            partitions: Vec::new(),
+            files: 0,
+            largest: 0,
+            catalog: 0,
+        };
+        let mut stmt = db
+            .prepare(&format!(
+                "SELECT group_id,kind,file_count,{groups} FROM group_file_counts WHERE {kinds} AND file_count>0"
+            ))
+            .map_err(persistence)?;
+        let mut rows = stmt.query([]).map_err(persistence)?;
+        while let Some(row) = rows.next().map_err(persistence)? {
+            let count = row.get::<_, i64>(2).map_err(persistence)? as u64;
+            size.catalog += count;
+            if row.get(3).map_err(persistence)? {
+                size.partitions.push((
+                    row.get(0).map_err(persistence)?,
+                    row.get(1).map_err(persistence)?,
+                ));
+                size.files += count;
+                size.largest = size.largest.max(count);
+            }
+        }
+        Ok(Some(size))
+    }
+
+    /// The cheapest table to lead a scan of the whole population.
+    pub fn drive(&self, db: &Connection, search: Option<&str>) -> Result<Drive, ContractError> {
+        if self.files > SMALL && matches(db, search)?.is_some() {
+            return Ok(Drive::Search);
+        }
+        Ok(if self.files < self.catalog / 4 || self.files <= SMALL {
+            Drive::Scope
+        } else {
+            Drive::Files
+        })
+    }
+}
+
+/// Number of full-text matches if there are few enough to collect.
+fn matches(db: &Connection, search: Option<&str>) -> Result<Option<u64>, ContractError> {
+    let Some(phrase) = search else {
+        return Ok(None);
+    };
+    let literal = format!("\"{}\"", phrase.replace('"', "\"\""));
+    let found: i64 = db
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM files_fts WHERE files_fts MATCH ?1 LIMIT ?2)",
+            rusqlite::params![literal, SMALL as i64 + 1],
+            |r| r.get(0),
+        )
+        .map_err(persistence)?;
+    Ok((found as u64 <= SMALL).then_some(found as u64))
+}
+
+/// Everything that defines a population, detached from the request.
+#[derive(Clone)]
+pub(super) struct PopulationSpec {
+    pub scope: QueryScope,
+    pub content_type: Option<ContentType>,
+    pub selector: Option<MemberExpr>,
+    pub hide_known_incomplete: bool,
+    pub search_phrase: Option<String>,
+    pub rules: Vec<(i64, String)>,
+    pub now: i64,
+    pub offset: i32,
+    pub mode: PopulationMode,
+    /// Threaded path below the population.
+    pub path: Vec<(Grouping, Option<String>, Option<SetId>)>,
+}
+
+impl PopulationSpec {
+    /// The population and the name of its final relation.
+    pub fn build(&self, drive: Drive) -> Result<(Population, String), ContractError> {
+        let inputs = QueryInputs {
+            search_phrase: self.search_phrase.as_deref(),
+            inline_predicate_rules: Some(self.rules.clone()),
+            drive,
+            ..Default::default()
+        };
+        let mut pop = Population::with_mode(
+            &self.scope,
+            self.content_type,
+            self.selector.as_ref(),
+            self.hide_known_incomplete,
+            &inputs,
+            (self.now, self.offset),
+            self.mode,
+        )?;
+        let mut source = String::from("matching");
+        for (index, (key, value, set)) in self.path.iter().enumerate() {
+            source = pop.narrow(&source, index, *key, value.clone(), *set);
+        }
+        Ok((pop, source))
+    }
+
+    /// Identifies the population for the aggregate cache.
+    pub fn key(&self, kind: &str, detail: &str, policy_generation: i64) -> Key {
+        let path: Vec<_> = self
+            .path
+            .iter()
+            .map(|(key, value, set)| format!("{key:?}/{value:?}/{set:?}"))
+            .collect();
+        let text = format!(
+            "{kind}|{detail}|{policy_generation}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{path:?}",
+            self.scope,
+            self.content_type,
+            self.selector,
+            self.hide_known_incomplete,
+            self.search_phrase,
+            self.rules,
+            self.now,
+            self.offset,
+            self.mode,
+        );
+        *blake3::hash(text.as_bytes()).as_bytes()
+    }
+
+    /// Whether every file of the scope belongs to the population.
+    fn unfiltered(&self, db: &Connection) -> Result<bool, ContractError> {
+        if self.selector.is_some()
+            || self.hide_known_incomplete
+            || self.search_phrase.is_some()
+            || !self.path.is_empty()
+        {
+            return Ok(false);
+        }
+        db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM policy_rules WHERE enabled AND axis IN ('hide','block'))",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(persistence)
+    }
+
+    pub fn page(
+        &self,
+        db: &Connection,
+        size: &ScopeSize,
+        sort: &[SortKey],
+        after: Option<Position>,
+        skip: u64,
+        limit: usize,
+    ) -> Result<IdPage, ContractError> {
+        #[cfg(test)]
+        let small = if FORCE_WALK.get() { 0 } else { SMALL };
+        #[cfg(not(test))]
+        let small = SMALL;
+        let drive = if size.files <= small {
+            Drive::Scope
+        } else if small > 0 && matches(db, self.search_phrase.as_deref())?.is_some() {
+            Drive::Search
+        } else if skip == 0
+            && let Some(walk) = Walk::new(sort, self.content_type)
+        {
+            return self.walk(db, size, &walk, after, limit);
+        } else {
+            size.drive(db, None)?
+        };
+        self.sorted(db, drive, sort, after.as_ref(), skip, limit)
+    }
+
+    fn walk(
+        &self,
+        db: &Connection,
+        size: &ScopeSize,
+        walk: &Walk,
+        mut after: Option<Position>,
+        limit: usize,
+    ) -> Result<IdPage, ContractError> {
+        let (pop, source) = self.build(Drive::Ids)?;
+        let sql = format!("{} SELECT f.file_id FROM {source} f", pop.sql);
+        let mut filter = db.prepare(&sql).map_err(persistence)?;
+        let mut args = pop.args;
+        let started = Instant::now();
+        let mut chunk = FIRST_CHUNK.max(limit + 1);
+        let mut found: Vec<Position> = Vec::new();
+        loop {
+            let candidates = walk
+                .next(
+                    db,
+                    &size.partitions,
+                    self.content_type,
+                    after.as_ref(),
+                    chunk,
+                )
+                .map_err(persistence)?;
+            let exhausted = candidates.len() < chunk;
+            let ids: Vec<i64> = candidates.iter().map(|p| p.id).collect();
+            args[0] = Value::Text(serde_json::to_string(&ids).map_err(persistence)?);
+            let kept: std::collections::HashSet<i64> = filter
+                .query_map(params_from_iter(&args), |r| r.get(0))
+                .and_then(Iterator::collect)
+                .map_err(persistence)?;
+            after = candidates.last().cloned().or(after);
+            found.extend(candidates.into_iter().filter(|p| kept.contains(&p.id)));
+            if found.len() > limit {
+                found.truncate(limit);
+                let next = found.last().cloned();
+                return Ok(IdPage {
+                    ids: found.iter().map(|p| p.id).collect(),
+                    next,
+                });
+            }
+            if exhausted || started.elapsed() > WALK_BUDGET {
+                return Ok(IdPage {
+                    ids: found.iter().map(|p| p.id).collect(),
+                    next: if exhausted { None } else { after },
+                });
+            }
+            chunk = (chunk * 4).min(MAX_CHUNK);
+        }
+    }
+
+    fn sorted(
+        &self,
+        db: &Connection,
+        drive: Drive,
+        sort: &[SortKey],
+        after: Option<&Position>,
+        skip: u64,
+        limit: usize,
+    ) -> Result<IdPage, ContractError> {
+        let (mut pop, source) = self.build(drive)?;
+        let condition = after
+            .map(|p| after_condition(&mut pop, sort, p))
+            .unwrap_or_else(|| "1".into());
+        let columns: String = sort
+            .iter()
+            .map(|key| format!(",{}", group_scalar(key.field)))
+            .collect();
+        let order = crate::query::file_order(sort, "f.file_id");
+        let rows = pop.bind(limit as i64 + 1);
+        let skip = pop.bind(i64::try_from(skip).unwrap_or(i64::MAX));
+        let sql = format!(
+            "{} SELECT f.file_id{columns} FROM {source} f WHERE {condition} ORDER BY {order} LIMIT {rows} OFFSET {skip}",
+            pop.sql
+        );
+        let result = within(db, SORT_BUDGET, || {
+            let mut stmt = db.prepare(&sql)?;
+            stmt.query_map(params_from_iter(&pop.args), |r| {
+                Ok(Position {
+                    id: r.get(0)?,
+                    keys: (1..=sort.len())
+                        .map(|i| r.get(i))
+                        .collect::<rusqlite::Result<_>>()?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        });
+        let mut found = result.map_err(|err| {
+            if err.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+                ContractError::InvalidQuery(
+                    "too many files for this sort order; add a filter or sort by date".into(),
+                )
+            } else {
+                persistence(err)
+            }
+        })?;
+        let more = found.len() > limit;
+        found.truncate(limit);
+        Ok(IdPage {
+            ids: found.iter().map(|p| p.id).collect(),
+            next: if more { found.pop() } else { None },
+        })
+    }
+}
+
+/// Run `query` on `db` and interrupt it if it is still going after `budget`.
+fn within<T>(
+    db: &Connection,
+    budget: Duration,
+    query: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let interrupt = db.get_interrupt_handle();
+    std::thread::scope(|scope| {
+        let (finished, wait) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            if wait.recv_timeout(budget) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                interrupt.interrupt();
+            }
+        });
+        let result = query();
+        drop(finished);
+        result
+    })
+}
+
+struct Summary {
+    total: u64,
+    hierarchy: Vec<Vec<HierarchyBucket>>,
+}
+
+impl SqliteCatalog {
+    /// Whether [`Self::browse_files`] serves this query. Set scopes and set gates
+    /// are bounded by their release and stay on the general path.
+    pub fn browses_by_position(ast: &QueryAst) -> bool {
+        ast.projection == Projection::Files
+            && ast.set_gate.is_none()
+            && !matches!(ast.scope, QueryScope::Set(_))
+    }
+
+    /// One page of files in display order with its counts, or without them (see
+    /// [`PopulationSummary::pending`]) when they take longer than `wait`.
+    pub fn browse_files(
+        &self,
+        req: FileBrowseRequest<'_>,
+        wait: AggregateWait,
+    ) -> Result<FileBrowsePage, ContractError> {
+        let cursor = req
+            .cursor
+            .filter(|c| !c.is_empty())
+            .map(|c| Cursor::parse(c, req.ast.sort_keys.len()))
+            .transpose()?;
+        let limit = req.ast.page_size as usize;
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let (spec, size, meta) = self.browse_spec(&tx, &req)?;
+        if let Some(cursor) = &cursor {
+            cursor.check(&meta)?;
+        }
+        let shown = cursor.as_ref().map_or(0, |c| c.rows);
+        let (after, skip) = match cursor {
+            Some(Cursor { after: Some(p), .. }) => (Some(p), 0),
+            _ => (None, shown),
+        };
+        let page = spec.page(&tx, &size, &req.ast.sort_keys, after, skip, limit)?;
+        let mut items = Vec::with_capacity(page.ids.len());
+        {
+            let mut row = tx
+                .prepare_cached(
+                    "SELECT *,0 AS is_personally_hidden,0 AS is_personally_blocked FROM files WHERE file_id=?",
+                )
+                .map_err(persistence)?;
+            for id in &page.ids {
+                items.push(row.query_row([id], file_row).map_err(persistence)?);
+            }
+        }
+        let rows = shown + items.len() as u64;
+        let next_cursor = page.next.map(|p| Cursor::format(&meta, &p, rows));
+        let summary = self.summary(&tx, spec, &size, &meta, &req.ast.hierarchy_keys, wait)?;
+        Ok(FileBrowsePage {
+            meta,
+            items,
+            next_cursor,
+            summary,
+        })
+    }
+
+    /// The counts alone, for a page that was returned before they were ready.
+    pub fn browse_summary(
+        &self,
+        req: FileBrowseRequest<'_>,
+        wait: AggregateWait,
+    ) -> Result<(QueryPublicationMeta, PopulationSummary), ContractError> {
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let (spec, size, meta) = self.browse_spec(&tx, &req)?;
+        // The wait can be long. Do not hold a pooled reader or an old snapshot.
+        tx.commit().map_err(persistence)?;
+        let quick = self.quick_total(&reader, &spec, &size)?;
+        drop(reader);
+        let summary =
+            self.summary_with(quick, spec, &size, &meta, &req.ast.hierarchy_keys, wait)?;
+        Ok((meta, summary))
+    }
+
+    fn browse_spec(
+        &self,
+        db: &Connection,
+        req: &FileBrowseRequest<'_>,
+    ) -> Result<(PopulationSpec, ScopeSize, QueryPublicationMeta), ContractError> {
+        let ast = req.ast;
+        if ast.semantic_version != CURRENT_SEMANTIC_VERSION || ast.page_size == 0 {
+            return Err(ContractError::InvalidQuery(
+                "invalid version, projection or page size".into(),
+            ));
+        }
+        let meta = publication(db).map_err(persistence)?;
+        let size = if Self::browses_by_position(ast) {
+            ScopeSize::read(db, &ast.scope, Some(ast.content_type))?
+        } else {
+            None
+        }
+        .ok_or_else(|| ContractError::InvalidQuery("query is not browsable by position".into()))?;
+        let selector = match (&ast.member_selector, req.branch) {
+            (Some(a), Some(b)) => Some(MemberExpr::And(vec![a.clone(), b.clone()])),
+            (a, b) => a.as_ref().or(b).cloned(),
+        };
+        Ok((
+            PopulationSpec {
+                scope: ast.scope.clone(),
+                content_type: Some(ast.content_type),
+                selector,
+                hide_known_incomplete: ast.hide_known_incomplete,
+                search_phrase: req.search_phrase.map(str::to_owned),
+                rules: crate::policies::inline_rules(db)?,
+                // File queries have no relative dates, so the clock is left out
+                // of the cache key.
+                now: 0,
+                offset: 0,
+                mode: PopulationMode::QueryV1,
+                path: Vec::new(),
+            },
+            size,
+            meta,
+        ))
+    }
+
+    /// The total when it needs no scan, and otherwise an upper bound.
+    fn quick_total(
+        &self,
+        db: &Connection,
+        spec: &PopulationSpec,
+        size: &ScopeSize,
+    ) -> Result<(u64, bool), ContractError> {
+        Ok((
+            size.files,
+            size.partitions.len() <= 1 && spec.unfiltered(db)?,
+        ))
+    }
+
+    pub(super) fn summary(
+        &self,
+        db: &Connection,
+        spec: PopulationSpec,
+        size: &ScopeSize,
+        meta: &QueryPublicationMeta,
+        keys: &[AttributeKey],
+        wait: AggregateWait,
+    ) -> Result<PopulationSummary, ContractError> {
+        let quick = self.quick_total(db, &spec, size)?;
+        self.summary_with(quick, spec, size, meta, keys, wait)
+    }
+
+    fn summary_with(
+        &self,
+        (bound, bound_is_exact): (u64, bool),
+        spec: PopulationSpec,
+        size: &ScopeSize,
+        meta: &QueryPublicationMeta,
+        keys: &[AttributeKey],
+        wait: AggregateWait,
+    ) -> Result<PopulationSummary, ContractError> {
+        for key in keys {
+            super::read::hierarchy_column(*key)?;
+        }
+        let empty = || keys.iter().map(|&k| (k, Vec::new())).collect();
+        if bound == 0 || (bound_is_exact && keys.is_empty()) {
+            return Ok(PopulationSummary {
+                total: bound,
+                total_is_exact: true,
+                pending: false,
+                hierarchy: empty(),
+            });
+        }
+        let wait = if size.files <= SMALL {
+            wait.small
+        } else {
+            wait.large
+        };
+        let cache_key = spec.key("files", &format!("{keys:?}"), meta.policy_generation);
+        let wanted = keys.to_vec();
+        let found = self
+            .aggregates
+            .get(cache_key, meta.clone(), wait, move |db| {
+                spec.summarize(db, &wanted)
+            })?;
+        Ok(match found {
+            Some(found) => PopulationSummary {
+                total: found.value.total,
+                total_is_exact: found.meta.catalog_revision == meta.catalog_revision,
+                pending: false,
+                hierarchy: keys
+                    .iter()
+                    .copied()
+                    .zip(found.value.hierarchy.iter().cloned())
+                    .collect(),
+            },
+            None => PopulationSummary {
+                total: bound,
+                total_is_exact: bound_is_exact,
+                pending: true,
+                hierarchy: empty(),
+            },
+        })
+    }
+}
+
+impl PopulationSpec {
+    fn summarize(&self, db: &Connection, keys: &[AttributeKey]) -> Result<Summary, ContractError> {
+        let size = ScopeSize::read(db, &self.scope, self.content_type)?;
+        let drive = match &size {
+            Some(size) => size.drive(db, self.search_phrase.as_deref())?,
+            None => Drive::Files,
+        };
+        let groupings: Vec<_> = keys.iter().map(|&k| Grouping::Attribute(k)).collect();
+        let (mut pop, source) = self.build(drive)?;
+        let (total, buckets) = pop.tally(db, &source, &groupings)?;
+        let hierarchy = buckets
+            .into_iter()
+            .map(|mut buckets| {
+                buckets.sort_by(|a, b| {
+                    // Most files first, then by value with unknown last.
+                    (b.files.cmp(&a.files))
+                        .then(a.value.is_none().cmp(&b.value.is_none()))
+                        .then_with(|| a.value.cmp(&b.value))
+                });
+                buckets.truncate(HIERARCHY_BUCKETS);
+                buckets
+                    .into_iter()
+                    .map(|b| HierarchyBucket {
+                        value: b.value,
+                        count: b.files,
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Summary { total, hierarchy })
+    }
+}

@@ -56,7 +56,7 @@ pub(crate) fn publication_meta(conn: &Connection) -> Result<QueryPublicationMeta
     .map_err(persistence)
 }
 
-fn inline_rules(conn: &Connection) -> Result<Vec<(i64, String)>, ContractError> {
+pub(crate) fn inline_rules(conn: &Connection) -> Result<Vec<(i64, String)>, ContractError> {
     conn.prepare("SELECT rule_id,predicate_json FROM policy_rules WHERE enabled AND axis IN ('hide','block') AND target_kind='predicate' ORDER BY rule_id")
             .and_then(|mut s|s.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect()).map_err(persistence)
 }
@@ -199,6 +199,19 @@ const STRUCTURAL_MATCH: &str = "r.enabled=1 AND (
                          AND ex.target_kind='source_observation' AND ex.target_id=l.location_id)))
              ) AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex WHERE ex.rule_id=r.rule_id
                AND ex.target_kind='logical_file' AND ex.target_id=f.file_id)";
+
+/// Every file that an enabled structural block rule names, before exceptions.
+const BLOCK_TARGETS: &str = "
+    SELECT target_id FROM policy_rules
+      WHERE enabled=1 AND axis='block' AND target_kind='logical_file'
+    UNION SELECT m.file_id FROM policy_rules r JOIN set_members m ON m.membership_id=r.target_id
+      WHERE r.enabled=1 AND r.axis='block' AND r.target_kind='membership'
+    UNION SELECT m.file_id FROM policy_rules r JOIN set_members m ON m.set_id=r.target_id
+      WHERE r.enabled=1 AND r.axis='block' AND r.target_kind='real_set'
+    UNION SELECT s.file_id FROM policy_rules r
+      JOIN article_locations l ON l.location_id=r.target_id
+      JOIN file_segments s ON s.article_id=l.article_id
+      WHERE r.enabled=1 AND r.axis='block' AND r.target_kind='source_observation'";
 
 /// Axes of every enabled, non-excepted structural (non-predicate) rule reaching `file_id`
 /// directly or through one of its memberships / real sets.
@@ -521,9 +534,8 @@ pub struct PolicyEngine<'a>(pub &'a SqliteCatalog);
 
 impl PolicyEngine<'_> {
     pub fn list_rules(&self) -> Result<Vec<PolicyRuleRow>, ContractError> {
-        let handle = self.0.lock()?;
+        let handle = self.0.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT rule_id,axis,target_kind,target_id,predicate_json,enabled,rule_revision
                  FROM policy_rules ORDER BY rule_id",
@@ -546,9 +558,8 @@ impl PolicyEngine<'_> {
     }
 
     pub fn list_exceptions(&self) -> Result<Vec<PolicyExceptionRow>, ContractError> {
-        let handle = self.0.lock()?;
+        let handle = self.0.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT exception_id,rule_id,target_kind,target_id,created_at_utc
                  FROM policy_rule_exceptions ORDER BY exception_id",
@@ -764,23 +775,23 @@ impl PolicyEngine<'_> {
     pub fn query_predicate_rules(
         &self,
     ) -> Result<(QueryPublicationMeta, Vec<(i64, String)>), ContractError> {
-        let mut h = self.0.lock()?;
-        let tx = h.conn.transaction().map_err(persistence)?;
+        let h = self.0.checkout_reader()?;
+        let tx = h.unchecked_transaction().map_err(persistence)?;
         let meta = publication_meta(&tx)?;
         let rules = inline_rules(&tx)?;
         Ok((meta, rules))
     }
 
     pub fn resolve_predicate_denied_files(&self) -> Result<Vec<FileId>, ContractError> {
-        let handle = self.0.lock()?;
-        Ok(Self::predicate_denials(&handle.conn, true, None)?
+        let handle = self.0.checkout_reader()?;
+        Ok(Self::predicate_denials(&handle, true, None)?
             .into_iter()
             .collect())
     }
 
     pub fn list_effective_blocked_file_ids(&self) -> Result<Vec<FileId>, ContractError> {
-        let mut handle = self.0.lock()?;
-        let tx = handle.conn.transaction().map_err(persistence)?;
+        let handle = self.0.checkout_reader()?;
+        let tx = handle.unchecked_transaction().map_err(persistence)?;
         Ok(Self::effective_blocked_ids(&tx, None)?
             .into_iter()
             .collect())
@@ -803,8 +814,8 @@ impl PolicyEngine<'_> {
         previous: Option<PolicySyncCursor>,
         modified_existing_file_ids: Option<&[FileId]>,
     ) -> Result<PolicySyncDelta, ContractError> {
-        let mut handle = self.0.lock()?;
-        let tx = handle.conn.transaction().map_err(persistence)?;
+        let handle = self.0.checkout_reader()?;
+        let tx = handle.unchecked_transaction().map_err(persistence)?;
         let cursor = tx.query_row(
             "SELECT catalog_revision,policy_generation,(SELECT COALESCE(MAX(file_id),0) FROM files)
              FROM catalog_meta WHERE id=1", [], |r| Ok(PolicySyncCursor {
@@ -870,7 +881,11 @@ impl PolicyEngine<'_> {
                 }
             }
         } else {
-            let mut stmt = conn.prepare_cached(&sql).map_err(persistence)?;
+            // Start from the rules' targets, so the cost follows the number of
+            // blocked files and not the size of the catalog.
+            let mut stmt = conn
+                .prepare_cached(&format!("{sql} AND f.file_id IN ({BLOCK_TARGETS})"))
+                .map_err(persistence)?;
             for row in stmt
                 .query_map([], |r| Ok(FileId(r.get(0)?)))
                 .map_err(persistence)?
@@ -935,8 +950,8 @@ impl PolicyEngine<'_> {
         &self,
         file_id: FileId,
     ) -> Result<FilePermissions, ContractError> {
-        let handle = self.0.lock()?;
-        evaluate_permissions(&handle.conn, file_id)
+        let handle = self.0.checkout_reader()?;
+        evaluate_permissions(&handle, file_id)
     }
 
     /// Finish durable unlink intents before workers begin publishing downloads.

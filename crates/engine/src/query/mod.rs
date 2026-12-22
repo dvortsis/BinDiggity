@@ -36,6 +36,25 @@ pub struct QueryInputs<'a> {
     pub resolved_predicate_denials: Option<Vec<FileId>>,
     /// Canonical hide/block predicates from the read snapshot, keyed by rule ID.
     pub inline_predicate_rules: Option<Vec<(i64, String)>>,
+    /// Which table leads the scan. This never changes the result, only its cost.
+    #[doc(hidden)]
+    pub drive: Drive,
+}
+
+/// The leading table for a population scan. SQLite has no statistics that
+/// relate a newsgroup to the catalog around it, so the caller, which knows the
+/// row counts, decides.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Drive {
+    /// Walk `files` by content type and test the scope per row.
+    #[default]
+    Files,
+    /// Collect the scope's file IDs first: right for a small part of the catalog.
+    Scope,
+    /// Test only the file IDs in the JSON array bound to parameter 1.
+    Ids,
+    /// Collect the full-text matches first.
+    Search,
 }
 
 #[derive(Default)]
@@ -100,6 +119,17 @@ const PREDICATE_CANDIDATES: &str = "SELECT raw.*,(SELECT CASE WHEN count(*)>0 TH
              JOIN newsgroups ng ON ng.group_id=ep.group_id
              WHERE seg.file_id=raw.file_id) AS groups_json
           FROM files raw";
+
+/// `PREDICATE_CANDIDATES` for the one file named by an enclosing `raw` row.
+/// Its columns are only computed when a rule reads them.
+fn correlated_candidate() -> String {
+    format!(
+        "{} WHERE cand.file_id=raw.file_id",
+        PREDICATE_CANDIDATES
+            .replace("raw.", "cand.")
+            .replace("files raw", "files cand")
+    )
+}
 
 fn predicate_selection(c: &mut Compiler, expr: &MemberExpr, only: Option<FileId>) -> String {
     let selector = c.member(expr);
@@ -190,7 +220,7 @@ pub fn compile_browse(
 ) -> Result<CompiledQueryRequest, ContractError> {
     compile(ast, inputs, true)
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PopulationMode {
     QueryV1,
     GroupedBrowse,
@@ -205,15 +235,51 @@ fn scoped_ctes(
     inputs: &QueryInputs<'_>,
     mode: PopulationMode,
 ) -> Result<String, ContractError> {
+    // A leading ID list must not lose to the content type index.
+    let unindexed = if inputs.drive == Drive::Files {
+        ""
+    } else {
+        "+"
+    };
     let type_filter = content_type
-        .map(|t| format!("raw.content_type={t}"))
+        .map(|t| format!("{unindexed}raw.content_type={t}"))
         .unwrap_or_else(|| "1".into());
     let honor =
         inputs.resolved_predicate_denials.is_some() || inputs.inline_predicate_rules.is_some();
+    // Schema 0010 keeps `file_groups`; the fixtures without exceptions predate it.
+    let by_group = |cond: &str| {
+        format!(
+            "CASE WHEN EXISTS (SELECT 1 FROM denied WHERE target_kind='source_observation')
+              THEN EXISTS (SELECT 1 {GROUP_SOURCES}{}) AND {cond})
+              ELSE EXISTS (SELECT 1 FROM file_groups fg JOIN newsgroups ng ON ng.group_id=fg.group_id
+                WHERE fg.file_id=raw.file_id AND {cond}) END",
+            exempt(honor, "source_observation", "loc.location_id")
+        )
+    };
     let group_sources = format!(
         "{GROUP_SOURCES}{})",
         exempt(honor, "source_observation", "loc.location_id")
     );
+    let leading = match (inputs.drive, scope) {
+        (Drive::Ids, _) => " AND raw.file_id IN (SELECT value FROM json_each(?1))".to_owned(),
+        (Drive::Scope, QueryScope::FollowedGroups) => {
+            " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg
+            WHERE fg.group_id IN (SELECT group_id FROM newsgroups WHERE followed=1))"
+                .to_owned()
+        }
+        (Drive::Scope, QueryScope::Group(id)) => format!(
+            " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg WHERE fg.group_id={})",
+            c.integer(id.get())
+        ),
+        (Drive::Scope, QueryScope::VirtualGroups(ids)) => {
+            let ids: Vec<_> = ids.iter().map(|id| c.integer(id.get())).collect();
+            format!(
+                " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg WHERE fg.group_id IN ({}))",
+                ids.join(",")
+            )
+        }
+        _ => String::new(),
+    };
     let scope = match scope {
         QueryScope::Set(id) => {
             let id = c.integer(id.get());
@@ -221,9 +287,11 @@ fn scoped_ctes(
                 "EXISTS (SELECT 1 FROM visible_members m WHERE m.file_id=raw.file_id AND m.set_id={id} AND m.content_type=raw.content_type)"
             )
         }
+        QueryScope::FollowedGroups if honor => by_group("ng.followed=1"),
         QueryScope::FollowedGroups => {
             format!("EXISTS (SELECT 1 {group_sources} AND ng.followed=1)")
         }
+        QueryScope::Group(id) if honor => by_group(&format!("ng.group_id={}", c.integer(id.get()))),
         QueryScope::Group(id) => format!(
             "EXISTS (SELECT 1 {group_sources} AND ng.group_id={})",
             c.integer(id.get())
@@ -234,7 +302,11 @@ fn scoped_ctes(
                 .map(|id| c.integer(id.get()))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("EXISTS (SELECT 1 {group_sources} AND ng.group_id IN ({ids}))")
+            if honor {
+                by_group(&format!("ng.group_id IN ({ids})"))
+            } else {
+                format!("EXISTS (SELECT 1 {group_sources} AND ng.group_id IN ({ids}))")
+            }
         }
     };
     let file_denial = if mode == PopulationMode::CategoryDelete {
@@ -254,7 +326,11 @@ fn scoped_ctes(
             "AND NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='logical_file' AND d.target_id=raw.file_id{direct})"
         );
         if !tests.is_empty() {
-            denial.push_str(&format!(" AND raw.file_id NOT IN(SELECT f.file_id FROM ({PREDICATE_CANDIDATES}) f WHERE {})",tests.join(" OR ")));
+            denial.push_str(&format!(
+                " AND NOT EXISTS(SELECT 1 FROM ({}) f WHERE {})",
+                correlated_candidate(),
+                tests.join(" OR ")
+            ));
         }
         denial
     } else {
@@ -297,10 +373,15 @@ fn scoped_ctes(
     };
     let search = if let Some(phrase) = inputs.search_phrase {
         let literal = format!("\"{}\"", phrase.replace('"', "\"\""));
-        format!(
-            "raw.file_id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH {})",
-            c.text(&literal)
-        )
+        let literal = c.text(&literal);
+        if inputs.drive == Drive::Ids {
+            // One index probe per candidate, not the full match list per batch.
+            format!(
+                "EXISTS (SELECT 1 FROM files_fts WHERE files_fts MATCH {literal} AND files_fts.rowid=raw.file_id)"
+            )
+        } else {
+            format!("raw.file_id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH {literal})")
+        }
     } else {
         "1".into()
     };
@@ -312,6 +393,18 @@ fn scoped_ctes(
     } else {
         "facts.tags"
     };
+    let groups = if honor {
+        format!(
+            "CASE WHEN EXISTS (SELECT 1 FROM denied WHERE target_kind='source_observation')
+              THEN (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources})
+              ELSE (SELECT CASE WHEN count(*)>0 THEN json_group_array(ng.group_name) END
+                FROM file_groups fg JOIN newsgroups ng ON ng.group_id=fg.group_id WHERE fg.file_id=raw.file_id) END"
+        )
+    } else {
+        format!(
+            "(SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources})"
+        )
+    };
     Ok(format!("WITH denied AS (
         SELECT rule_id,axis,target_kind,target_id FROM policy_rules WHERE enabled=1 AND axis IN ('hide','block')
       ), visible_members AS (
@@ -322,9 +415,9 @@ fn scoped_ctes(
         SELECT value->>0 AS id,value->>1 AS tags,value->>2 AS na,value->>3 AS conflict FROM json_each({facts})
       ), scoped AS (
         SELECT raw.*,{tags} AS tags_json,coalesce(facts.na,0) AS na,coalesce(facts.conflict,0) AS conflict,
-          (SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources}) AS groups_json
+          {groups} AS groups_json
         FROM files raw LEFT JOIN facts ON facts.id=raw.file_id
-        WHERE {type_filter} AND {scope} AND {complete} AND {search}
+        WHERE {type_filter}{leading} AND {scope} AND {complete} AND {search}
         {file_denial}
       )"))
 }
@@ -339,6 +432,9 @@ pub(crate) fn grouped_population(
     mode: PopulationMode,
 ) -> Result<(String, Vec<rusqlite::types::Value>), ContractError> {
     let mut c = Compiler::default();
+    if inputs.drive == Drive::Ids {
+        c.text("[]");
+    }
     let ty = content_type.map(|t| c.text(content_name(t)));
     let mut sql = scoped_ctes(
         &mut c,

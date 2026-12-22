@@ -535,8 +535,7 @@ impl<'a> JobStore<'a> {
 
     pub fn get(&self, job_id: JobId) -> Result<Option<DurableJob>, ContractError> {
         self.0
-            .lock()?
-            .conn
+            .checkout_reader()?
             .query_row(
                 &format!("SELECT {JOB_SELECT_COLS} FROM durable_jobs WHERE job_id=?1"),
                 [job_id.get()],
@@ -547,9 +546,8 @@ impl<'a> JobStore<'a> {
     }
 
     pub fn list(&self) -> Result<Vec<DurableJob>, ContractError> {
-        let handle = self.0.lock()?;
+        let handle = self.0.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(&format!(
                 "SELECT {JOB_SELECT_COLS} FROM durable_jobs ORDER BY job_id"
             ))

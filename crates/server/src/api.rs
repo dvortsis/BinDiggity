@@ -16,9 +16,10 @@ use bindiggity_contracts::{
     ProviderEndpointId, QueryAst, QueryPublicationMeta, SetId,
 };
 use bindiggity_engine::catalog::{
-    CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest, DirectorySearchQuery,
-    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
-    facets::FacetQueryRequest, threaded::ThreadNodesRequest,
+    AggregateWait, CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest,
+    DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
+    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, facets::FacetQueryRequest,
+    threaded::ThreadNodesRequest,
 };
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use bindiggity_engine::jobs::{JobKind, JobStore};
@@ -233,7 +234,40 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/jobs/{id}/resume", post(job_resume_handler))
         .route("/api/v1/jobs/{id}/cancel", post(job_cancel_handler))
         .merge(phase_five_router(state.clone()))
+        .layer(axum::middleware::from_fn(off_runtime))
         .with_state(state)
+}
+
+/// Requests handled at once. Below Tokio's limit of 512 blocking threads, because
+/// a handler can itself wait for blocking work.
+static HANDLERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+
+/// Handlers read and write the catalog directly, and a write waits for the crawl
+/// commit in progress. Run them on the blocking pool, so that none of that stalls
+/// the network connections, streams and timers on the async runtime.
+async fn off_runtime(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let _permit = HANDLERS.acquire().await.expect("never closed");
+    let runtime = tokio::runtime::Handle::current();
+    // Dropped with this future when the client disconnects.
+    let (_connected, disconnected) = tokio::sync::oneshot::channel::<()>();
+    let handled = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async move {
+            tokio::select! {
+                response = next.run(request) => Some(response),
+                _ = disconnected => None,
+            }
+        })
+    })
+    .await;
+    match handled {
+        Ok(Some(response)) => response,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        _ => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "the server is shutting down",
+        ),
+    }
 }
 
 fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -246,6 +280,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/providers/{id}",
             axum::routing::put(update_provider).delete(delete_provider),
         )
+        .route("/api/v1/query/summary", post(query_summary))
         .route("/api/v1/query/facets", post(query_facets))
         .route("/api/v1/query/thread-nodes", post(thread_nodes))
         .route("/api/v1/categories/policy", post(category_policy))
@@ -630,6 +665,76 @@ enum QueryPayload {
     Plain(QueryAst),
 }
 
+impl QueryPayload {
+    fn into_parts(self) -> (QueryAst, Option<String>, Option<MemberExpr>, Option<String>) {
+        match self {
+            Self::WithInputs {
+                ast,
+                search_phrase,
+                branch,
+                cursor,
+            } => (ast, search_phrase, branch, cursor),
+            Self::Plain(ast) => (ast, None, None, None),
+        }
+    }
+}
+
+fn summary_fields(summary: PopulationSummary) -> Value {
+    let hierarchy: Vec<Value> = summary
+        .hierarchy
+        .into_iter()
+        .map(|(key, buckets)| json!({ "key": key, "buckets": buckets }))
+        .collect();
+    json!({
+        "total_distinct": summary.total,
+        "total_is_exact": summary.total_is_exact,
+        "pending": summary.pending,
+        "hierarchy": hierarchy,
+    })
+}
+
+fn browse_page(state: &AppState, req: FileBrowseRequest<'_>) -> Response {
+    match state.catalog.browse_files(req, AggregateWait::default()) {
+        Ok(page) => {
+            let mut body = summary_fields(page.summary);
+            body["meta"] = json!(page.meta);
+            body["next_cursor"] = json!(page.next_cursor);
+            body["items"] = page.items.iter().map(serialize_file_row).collect();
+            json_ok(body)
+        }
+        Err(err) => contract_err_response(err),
+    }
+}
+
+/// How long a request for pending counts waits for them.
+const SUMMARY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The counts of a file query whose page was returned before they were ready.
+async fn query_summary(
+    State(s): State<Arc<AppState>>,
+    Json(payload): Json<QueryPayload>,
+) -> ApiResult {
+    let (ast, search_phrase, branch, _) = payload.into_parts();
+    if !SqliteCatalog::browses_by_position(&ast) {
+        return Err(invalid("this query always returns its counts with the page").into());
+    }
+    let (meta, summary) = s.catalog.browse_summary(
+        FileBrowseRequest {
+            ast: &ast,
+            search_phrase: search_phrase.as_deref(),
+            branch: branch.as_ref(),
+            cursor: None,
+        },
+        AggregateWait {
+            small: SUMMARY_WAIT,
+            large: SUMMARY_WAIT,
+        },
+    )?;
+    let mut body = summary_fields(summary);
+    body["meta"] = json!(meta);
+    Ok(json_ok(body))
+}
+
 async fn query_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -638,15 +743,18 @@ async fn query_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
-    let (ast, search_phrase, branch, cursor) = match payload {
-        QueryPayload::WithInputs {
-            ast,
-            search_phrase,
-            branch,
-            cursor,
-        } => (ast, search_phrase, branch, cursor),
-        QueryPayload::Plain(ast) => (ast, None, None, None),
-    };
+    let (ast, search_phrase, branch, cursor) = payload.into_parts();
+    if SqliteCatalog::browses_by_position(&ast) {
+        return browse_page(
+            &state,
+            FileBrowseRequest {
+                ast: &ast,
+                search_phrase: search_phrase.as_deref(),
+                branch: branch.as_ref(),
+                cursor: cursor.as_deref(),
+            },
+        );
+    }
     let (offset, expected_snapshot) = match parse_cursor(cursor.as_deref()) {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
@@ -2232,23 +2340,16 @@ async fn query_facets(
     State(s): State<Arc<AppState>>,
     Json(req): Json<FacetQueryRequest>,
 ) -> ApiResult {
-    let (snapshot, rules) = PolicyEngine(&s.catalog).query_predicate_rules()?;
-    let result = s.catalog.compute_facets(&req, &rules)?;
-    if snapshot != result.meta {
-        return Err(ContractError::StaleRevision.into());
-    }
-    Ok(json_ok(json!(result)))
+    Ok(json_ok(json!(s.catalog.browse_facets(&req, SUMMARY_WAIT)?)))
 }
 async fn thread_nodes(
     State(s): State<Arc<AppState>>,
     Json(req): Json<ThreadNodesRequest>,
 ) -> ApiResult {
-    let (snapshot, rules) = PolicyEngine(&s.catalog).query_predicate_rules()?;
-    let result = s.catalog.query_thread_nodes(&req, &rules)?;
-    if snapshot != result.meta {
-        return Err(ContractError::StaleRevision.into());
-    }
-    Ok(json_ok(json!(result)))
+    Ok(json_ok(json!(
+        s.catalog
+            .browse_thread_nodes(&req, AggregateWait::default())?
+    )))
 }
 
 async fn category_policy(
@@ -2906,4 +3007,45 @@ fn read_archive_header(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// On one runtime thread, a handler that ran there would stop every timer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocked_handler_leaves_the_runtime_running() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let app = Router::<()>::new()
+            .route(
+                "/",
+                get(move || async move {
+                    wait.lock().unwrap().recv().unwrap();
+                    "done"
+                }),
+            )
+            .layer(axum::middleware::from_fn(off_runtime));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let handled = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        });
+        for _ in 0..5 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!handled.is_finished());
+        release.send(()).unwrap();
+        assert!(handled.await.unwrap().ends_with("done"));
+    }
 }

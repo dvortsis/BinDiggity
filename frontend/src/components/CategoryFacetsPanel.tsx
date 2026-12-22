@@ -174,7 +174,13 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   useEffect(() => {
     let active = true;
     setError("");
-    client.queryFacets(JSON.parse(request)).then(result => {
+    const read = async () => {
+      let result = await client.queryFacets(JSON.parse(request));
+      // Each request waits on the server until the counts are ready or ten seconds have passed.
+      while (active && result.pending) result = await client.queryFacets(JSON.parse(request));
+      return result;
+    };
+    read().then(result => {
       if (active) setBuckets(result.facets.find(group => group.dimension === dimension)?.buckets ?? []);
     }).catch(err => { if (active) setError(errorText(err, "Could not load categories.")); });
     return () => { active = false; };

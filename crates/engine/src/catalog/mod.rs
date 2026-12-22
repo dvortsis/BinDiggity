@@ -1,3 +1,7 @@
+mod aggregate;
+mod browse;
+#[cfg(test)]
+mod browse_tests;
 pub mod containment;
 pub mod directory;
 pub mod facets;
@@ -26,6 +30,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub use browse::{AggregateWait, FileBrowsePage, FileBrowseRequest, PopulationSummary};
 pub use containment::{
     CatalogRuntimeConfig, ContainedCatalogHandle, DEFAULT_MIN_FREE_BYTES, SqliteRuntimeInfo,
     open_contained_catalog, open_contained_read_connection, verify_sqlite_runtime,

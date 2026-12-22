@@ -333,9 +333,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_saved_searches(&self) -> Result<Vec<SavedSearchRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(&format!(
                 "SELECT {SAVED_SEARCH_COLUMNS} FROM saved_searches ORDER BY name, search_id"
             ))
@@ -437,9 +436,8 @@ impl SqliteCatalog {
     }
 
     pub fn list_bookmarks(&self) -> Result<Vec<BookmarkRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(&format!(
                 "SELECT {BOOKMARK_COLUMNS} FROM bookmarks ORDER BY created_at_utc DESC, bookmark_id DESC"
             ))
@@ -508,15 +506,14 @@ impl SqliteCatalog {
     }
 
     pub fn list_virtual_scopes(&self) -> Result<Vec<VirtualScopeRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let ids: Vec<i64> = handle
-            .conn
             .prepare("SELECT scope_id FROM virtual_scopes ORDER BY name, scope_id")
             .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
             .map_err(persistence)?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(row) = read_scope(&handle.conn, id)? {
+            if let Some(row) = read_scope(&handle, id)? {
                 out.push(row);
             }
         }
@@ -601,9 +598,8 @@ impl SqliteCatalog {
     pub fn provider_contribution_stats(
         &self,
     ) -> Result<Vec<ProviderContributionRow>, ContractError> {
-        let handle = self.lock()?;
+        let handle = self.checkout_reader()?;
         let mut stmt = handle
-            .conn
             .prepare(
                 "SELECT p.endpoint_id,p.name,p.host,p.port,p.role,p.max_connections,
                     (SELECT count(*) FROM numbering_epochs e WHERE e.endpoint_id=p.endpoint_id),

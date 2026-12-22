@@ -3,7 +3,7 @@ import type { ApiClient } from "../api";
 import type { ActionKind, ContentType, DecimalId, FileRowDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { ContentTabs, QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping } from "./BrowseQueryControls";
-import { publicationKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage } from "./browseCatalog";
+import { countLabel, publicationKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage } from "./browseCatalog";
 import { CompletenessBadge, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { ConfirmButton } from "./ConfirmButton";
 import { FolderIcon, GroupsIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
@@ -396,8 +396,8 @@ function Results(props: BrowseViewProps & {
         {hasConstraints ? <button type="button" className="primary-btn" onClick={() => props.onQueryChange(clearBrowseFilters(query))}>Clear Filters</button> : <>
           {!onboarding && <button type="button" className="primary-btn" onClick={props.onFollowGroup}>Follow Group</button>}<button type="button" onClick={props.onImportNzb}>Import NZB</button>
         </>}</div></div> :
-      result && <><p className="result-count"><strong>{result.total_distinct.toLocaleString()} {result.total_distinct === 1 ? noun[0] : noun[1]}</strong>
-        <span>(showing {items.length.toLocaleString()})</span><span className="muted">Revision {result.meta.catalog_revision}</span></p>
+      result && <><p className="result-count"><strong>{countLabel(result)} {result.total_distinct === 1 ? noun[0] : noun[1]}</strong>
+        <span>(showing {items.length.toLocaleString()})</span>{result.pending && <span role="status">Counting…</span>}<span className="muted">Revision {result.meta.catalog_revision}</span></p>
       {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
         <table className="data-table" aria-label="Browse results"><thead><tr>{["Select", "Name", "Sender / tag", "Status", "Actions"].map(h =>
           <th key={h} scope="col">{h}</th>)}</tr></thead><tbody>{items.map(renderRow)}</tbody></table></div> :
@@ -405,7 +405,7 @@ function Results(props: BrowseViewProps & {
       </>}
     {presentation !== "threaded" && result && <nav className="pagination" aria-label="Pages">
       <button type="button" disabled={page.loading || !!page.error || !page.previous} onClick={() => page.previous?.()}><ChevronLeftIcon size={16} />Previous Page</button>
-      <span>Page {page.pageNumber ?? 1} · {items.length} of {result.total_distinct.toLocaleString()} results</span>
+      <span>Page {page.pageNumber ?? 1} · {items.length} of {countLabel(result)} results</span>
       <button type="button" disabled={page.loading || !!page.error || !page.next} onClick={() => page.next?.()}>Next Page<ChevronRightIcon size={16} /></button></nav>}
     {(totalSelected > 0 || manifest) && <section aria-label="Bulk selection" className="bulk-bar">
       <strong className="bulk-count">{totalSelected} selected</strong>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
-import type { ActionKind, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
+import type { ActionKind, CountState, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
 import { CURRENT_SEMANTIC_VERSION } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
 
@@ -37,12 +37,18 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     async function load() {
       try {
         if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
-        const result = await request(cursor);
+        let result = await request(cursor);
+        // A selective filter over a huge newsgroup can examine many files before the first match.
+        while (active && !result.items.length && result.next_cursor) {
+          latest.current.onStatus("Still searching…");
+          result = await request(result.next_cursor);
+        }
         if (!active) return;
         setRead({ identity, result, loading: false, error: null });
         latest.current.onStatus(recovery.current === identity ? "Catalog updated. Reloaded page 1." :
-          `Showing ${result.items.length.toLocaleString()} of ${result.total_distinct.toLocaleString()} results.`);
+          `Showing ${result.items.length.toLocaleString()} of ${countLabel(result)} results.`);
         recovery.current = null;
+        await count(result);
       } catch (err) {
         if (!active) return;
         if (cursor !== null && err instanceof ApiError && err.status === 409) {
@@ -56,6 +62,17 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         }
       }
     }
+    async function count(result: QueryResponse) {
+      let current: QueryResponse = result;
+      while (active && current.pending) {
+        try {
+          const { total_distinct, total_is_exact, pending, hierarchy } =
+            await client.queryCatalogSummary({ ast, search_phrase: phrase, branch });
+          current = { ...result, total_distinct, total_is_exact, pending, hierarchy };
+        } catch { return; } // The page stays usable with its approximate count.
+        if (active && !current.pending) setRead(prev => prev.identity === identity ? { ...prev, result: current } : prev);
+      }
+    }
     void load();
     return () => { active = false; };
   }, [client, identity, cursor, revision, autoLoad]);
@@ -66,6 +83,12 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       const history = [...page.history.slice(0, page.index + 1), read.result!.next_cursor];
       setPage({ identity, history, index: history.length - 1 });
     } : null };
+}
+
+/** The total as far as it is known: "1,234", "about 1,234" or "up to 1,234". */
+export function countLabel(result: { total_distinct: number } & CountState): string {
+  const total = result.total_distinct.toLocaleString();
+  return result.total_is_exact !== false ? total : (result.pending ? "up to " : "about ") + total;
 }
 
 export function publicationKey(meta: QueryPublicationMeta | undefined) {
