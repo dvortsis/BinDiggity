@@ -362,12 +362,14 @@ export class ApiClient {
     return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}?${params}`);
   }
 
-  planSeek(fileId: DecimalId, mode: "remux" | "transcode", targetMs: number): Promise<PlaybackSeekDto> {
-    return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}/seek?mode=${mode}&t_ms=${targetMs}`);
+  planSeek(fileId: DecimalId, codecs: readonly string[], targetMs: number): Promise<PlaybackSeekDto> {
+    const params = new URLSearchParams({ codecs: codecs.join(","), t_ms: String(targetMs) });
+    return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}/seek?${params}`);
   }
 
-  playbackStreamUrl(fileId: DecimalId, mode: "remux" | "transcode", startMs: number): string {
-    return `/api/v1/playback/${encodeURIComponent(fileId)}/stream?mode=${mode}&start_ms=${startMs}`;
+  playbackStreamUrl(fileId: DecimalId, codecs: readonly string[], startMs: number): string {
+    const params = new URLSearchParams({ codecs: codecs.join(","), start_ms: String(startMs) });
+    return `/api/v1/playback/${encodeURIComponent(fileId)}/stream?${params}`;
   }
 
   getPlaybackSettings(): Promise<PlaybackSettingsDto> {

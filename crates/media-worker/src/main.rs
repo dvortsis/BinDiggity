@@ -2,6 +2,8 @@
 #[cfg(target_os = "linux")]
 mod linux;
 mod thumbnail;
+#[cfg(target_os = "linux")]
+mod tool;
 #[cfg(windows)]
 mod windows;
 
@@ -62,7 +64,17 @@ fn run() -> io::Result<()> {
             .and_then(|s| s.parse().ok())
             .filter(|p| *p > 0)
             .ok_or_else(|| io::Error::other("missing expected broker pid"))?;
-        linux::lockdown(parent)?;
+        let value = |name: &str| args.windows(2).find(|a| a[0] == name).map(|a| &a[1]);
+        if let Some(tool) = value("--tool") {
+            let tool = std::path::Path::new(tool);
+            let job: tool::Job = value("--job")
+                .and_then(|job| serde_json::from_slice(job.as_encoded_bytes()).ok())
+                .ok_or_else(|| io::Error::other("invalid job"))?;
+            linux::lockdown(parent, job.limits(), Some(tool))?;
+            emit(&mut io::stdout(), br#"{"status":"SANDBOX_READY"}"#)?;
+            return Err(job.exec(tool));
+        }
+        linux::lockdown(parent, &linux::DECODE, None)?;
     }
     #[cfg(windows)]
     windows::lockdown()?;

@@ -8,6 +8,8 @@ import { bufferedAhead, formatTime, MAX_HOLD_MS, prefersDirect, resumeTarget, St
   type PlaybackStatus } from "./playback";
 
 const SCRUB_DELAY_MS = 250;
+const CUT_OFF_SECS = 3;
+const REOPEN_AFTER_MS = 30_000;
 
 export interface MediaPlayerProps {
   client: ApiClient;
@@ -87,6 +89,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
   const wanted = useRef({ time: initial?.time ?? 0, playing: initial ? !initial.paused : !!autoPlay });
   const seekGeneration = useRef(0);
   const scrub = useRef<number>(undefined);
+  const reopened = useRef<number | null>(null);
   const stalls = useRef(new StallTracker());
   const hold = useRef<{ timer: number; since: number; from: number } | null>(null);
   const base = source && source.mode !== "direct" ? source.base : 0;
@@ -127,9 +130,9 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     setStatus("seeking"); setTarget(seconds);
     try {
       // A copied stream can only start on a keyframe, so ask where it will really begin.
-      const actual = seconds > 0 ? (await client.planSeek(file.file_id, mode, Math.round(seconds * 1000))).actual_ms / 1000 : 0;
+      const actual = seconds > 0 ? (await client.planSeek(file.file_id, supportedCodecs(), Math.round(seconds * 1000))).actual_ms / 1000 : 0;
       if (generation !== seekGeneration.current || !live.current) return;
-      const next: Source = { mode, base: actual, url: client.playbackStreamUrl(file.file_id, mode, Math.round(actual * 1000)) };
+      const next: Source = { mode, base: actual, url: client.playbackStreamUrl(file.file_id, supportedCodecs(), Math.round(actual * 1000)) };
       setSource(next);
     } catch (err) {
       if (generation !== seekGeneration.current || !live.current) return;
@@ -190,6 +193,16 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     scrub.current = window.setTimeout(() => void openGenerated(active.mode as "remux" | "transcode", bounded), SCRUB_DELAY_MS);
   }
 
+  /** Continues a generated stream that stopped, once in a while. A stream that keeps stopping has failed. */
+  function reopen() {
+    const active = current.current.source;
+    const at = performance.now();
+    if (active && active.mode !== "direct" && (reopened.current === null || at - reopened.current > REOPEN_AFTER_MS)) {
+      reopened.current = at;
+      void openGenerated(active.mode, wanted.current.time);
+    } else { setStatus("failed"); setNote("The converted stream stopped. Retry, or download the file."); }
+  }
+
   const failed = status === "unsupported" || status === "unavailable" || status === "blocked" || status === "failed";
   const canConvert = plan?.transcode_available && !plan.transcode_enabled;
   async function allowConversion() {
@@ -218,11 +231,16 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       onPlaying={() => { releaseHold(false); setTarget(null); setPlaying(true); setStatus("playing"); wanted.current.playing = true; }}
       onPause={() => { setPlaying(false); if (!hold.current) { setStatus("paused"); wanted.current.playing = false; } }}
       onWaiting={startHold}
-      onEnded={() => { releaseHold(false); setStatus("paused"); onEnded?.(); }}
+      onEnded={e => {
+        releaseHold(false);
+        // A generated stream has no length of its own, so an early end means that it was cut off.
+        if (source.mode !== "direct" && duration !== null && e.currentTarget.currentTime + base < duration - CUT_OFF_SECS) reopen();
+        else { setStatus("paused"); onEnded?.(); }
+      }}
       onError={() => {
         releaseHold(false); onSessionCheck();
         if (source.mode === "direct") { setStatus("preparing"); void choosePlan(true); }
-        else { setStatus("failed"); setNote("The converted stream stopped. Retry, or download the file."); }
+        else reopen();
       }} />}
     {source && !failed && source.mode !== "direct" && <GeneratedControls {...{ playing, now: target ?? now, duration }}
       onToggle={() => {

@@ -10,7 +10,7 @@ use std::{
 
 #[cfg(target_os = "linux")]
 #[path = "worker_linux.rs"]
-mod platform;
+pub(crate) mod platform;
 #[cfg(windows)]
 #[path = "worker_windows.rs"]
 mod platform;
@@ -76,7 +76,7 @@ fn send(out: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-fn receive(input: &mut dyn Read, limit: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn receive(input: &mut dyn Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut len = [0; 4];
     input.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
@@ -91,7 +91,7 @@ fn receive(input: &mut dyn Read, limit: usize) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn status(input: &mut dyn Read, expected: &str) -> io::Result<()> {
+pub(crate) fn status(input: &mut dyn Read, expected: &str) -> io::Result<()> {
     let message: Value = serde_json::from_slice(&receive(input, 4096)?)?;
     if message != json!({"status": expected}) {
         return Err(io::Error::new(

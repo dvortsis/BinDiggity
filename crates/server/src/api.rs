@@ -64,6 +64,7 @@ pub struct AppState {
     providers: RwLock<ProviderRuntimeState>,
     /// Held while the stored pause schedule is read, changed and written back.
     pub(crate) schedule_changes: std::sync::Mutex<()>,
+    pub(crate) playback: crate::playback_api::PlaybackSessions,
     /// What stopped automatic scans at the scheduler's last pass.
     pub(crate) scan_hold: std::sync::Mutex<Option<crate::scheduler::ScanHold>>,
 }
@@ -97,6 +98,7 @@ impl AppState {
             policy_sync: Default::default(),
             providers: Default::default(),
             schedule_changes: Default::default(),
+            playback: Default::default(),
             scan_hold: Default::default(),
         }))
     }
@@ -348,6 +350,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/decision-evidence", get(decision_evidence))
         .route("/api/v1/prefetch", post(prefetch))
         .merge(crate::schedule_api::router())
+        .merge(crate::playback_api::router())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             authenticate_request,

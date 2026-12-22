@@ -1,5 +1,6 @@
 //! Shared verified payload and sandboxed thumbnail retrieval.
 pub mod facts;
+pub mod playback;
 pub mod probe;
 
 use crate::catalog::SqliteCatalog;
@@ -193,6 +194,7 @@ struct Sources {
     root: Option<Arc<PrivateRootManager>>,
     pools: Vec<Arc<Pool>>,
     decoder: Option<Arc<dyn ThumbnailDecoder>>,
+    player: Option<Arc<dyn playback::PlaybackEngine>>,
 }
 
 pub struct MediaCoordinator {
@@ -258,6 +260,14 @@ impl MediaCoordinator {
 
     pub fn attach_thumbnail_decoder(&self, decoder: Arc<dyn ThumbnailDecoder>) {
         self.sources.lock().unwrap().decoder = Some(decoder);
+    }
+
+    pub fn attach_playback_engine(&self, player: Arc<dyn playback::PlaybackEngine>) {
+        self.sources.lock().unwrap().player = Some(player);
+    }
+
+    pub fn playback_engine(&self) -> Option<Arc<dyn playback::PlaybackEngine>> {
+        self.sources.lock().unwrap().player.clone()
     }
 
     fn govern(&self, pools: &[Arc<Pool>]) {
@@ -497,12 +507,9 @@ impl MediaCoordinator {
         }
     }
 
-    /// Reads media facts from a finished download without loading the whole file.
-    pub fn note_local_media_facts(&self, file_id: FileId) -> Result<(), ContractError> {
-        let Some(root) = self.storage_root() else {
-            return Ok(());
-        };
-        let copies: Vec<(String, u64)> = self.catalog.with_reader(|db| {
+    /// Path below the data folder and size of each finished local copy.
+    fn finished_copies(&self, file_id: FileId) -> Result<Vec<(String, u64)>, ContractError> {
+        self.catalog.with_reader(|db| {
             db.prepare(
                 "SELECT managed_rel_path,byte_size FROM local_copies
                  WHERE file_id=? AND state='finalized'",
@@ -514,7 +521,15 @@ impl MediaCoordinator {
                 .collect()
             })
             .map_err(|e| ContractError::Persistence(e.to_string()))
-        })?;
+        })
+    }
+
+    /// Reads media facts from a finished download without loading the whole file.
+    pub fn note_local_media_facts(&self, file_id: FileId) -> Result<(), ContractError> {
+        let Some(root) = self.storage_root() else {
+            return Ok(());
+        };
+        let copies = self.finished_copies(file_id)?;
         for (path, size) in copies {
             if let Some(file) = crate::storage::open_managed_file(&root, &path)?
                 && file.metadata().is_ok_and(|meta| meta.len() == size)

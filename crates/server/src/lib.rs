@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod automation;
 mod library_api;
+mod playback_api;
 pub mod range;
 mod schedule_api;
 pub mod scheduler;
