@@ -391,15 +391,18 @@ mod win_impl {
         let name_u16: Vec<u16> = dest_filename.encode_utf16().collect();
         let name_bytes = (name_u16.len() * 2) as u32;
         let header_size = std::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
-        let total_size = header_size + (name_u16.len() * 2);
-        let mut buf = vec![0u8; total_size];
+        // Windows rejects a length below the padded structure, which a one-character
+        // name would otherwise give. `u64` words keep the structure aligned.
+        let total_size =
+            (header_size + name_u16.len() * 2).max(std::mem::size_of::<FILE_LINK_INFORMATION>());
+        let mut buf = vec![0u64; total_size.div_ceil(8)];
         unsafe {
             let hdr = buf.as_mut_ptr().cast::<FILE_LINK_INFORMATION>();
             (*hdr).ReplaceIfExists = 0;
             (*hdr).RootDirectory = dest_dir_handle.as_raw_handle();
             (*hdr).FileNameLength = name_bytes;
             let dst_slice = std::slice::from_raw_parts_mut(
-                buf.as_mut_ptr().add(header_size).cast::<u16>(),
+                buf.as_mut_ptr().cast::<u8>().add(header_size).cast::<u16>(),
                 name_u16.len(),
             );
             dst_slice.copy_from_slice(&name_u16);
@@ -502,6 +505,17 @@ mod tests {
         let dst_id = query_file_object_identity(&dst_file).unwrap();
         assert_eq!(st_id, published_id);
         assert_eq!(dst_id, published_id);
+
+        // The shortest possible name works too.
+        let short_id = publish_no_clobber_hardlink(
+            &staging,
+            staging_name,
+            &downloads,
+            Path::new("photos"),
+            "x",
+        )
+        .unwrap();
+        assert_eq!(short_id, published_id);
 
         // 2. Attempt no-clobber publication onto existing byte-identical file with DIFFERENT identity
         let unrelated_dest = sub.join("existing_unrelated.jpg");
