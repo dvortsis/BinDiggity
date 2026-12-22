@@ -65,3 +65,23 @@ pub(crate) fn open_v4_catalog(dir: &std::path::Path) -> super::ContainedCatalogH
     }
     h
 }
+
+/// Adds one single-article file to the group from `seed_epoch`, posted at `1_700_000_000 + id`.
+pub(crate) fn add_file(catalog: &SqliteCatalog, id: i64, content_type: &str, name: &str) {
+    catalog
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO articles(article_id,message_id,raw_subject) VALUES({id},'<{id}@t>','{name}');
+             INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc)
+             VALUES({id},1,{id},0);
+             INSERT INTO files(file_id,content_type,display_filename,extension,normalized_sender,
+                 normalized_subject,post_date_utc,known_bytes,completeness,availability,created_revision)
+             VALUES({id},'{content_type}','{name}','bin','poster','{name}',1700000000+{id},1000,
+                 'structurally_complete','unknown',1);
+             INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
+             VALUES({id},{id},1,0,1000);"
+        ))
+        .unwrap();
+}

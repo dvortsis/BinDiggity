@@ -3,7 +3,7 @@
 //! plus a pure in-memory per-endpoint circuit breaker.
 
 use super::persistence;
-use crate::catalog::SqliteCatalog;
+use crate::catalog::{MAX_INGEST_BATCH, SqliteCatalog};
 use bindiggity_contracts::ContractError;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -63,11 +63,11 @@ impl ResourceProfile {
     pub fn base_limits(self) -> EffectiveLimits {
         let (max_connections_per_provider, prefetch_window, batch_size, max_concurrent_downloads) =
             match self {
-                Self::Balanced | Self::Custom => (4, 4, 500, 2),
-                Self::Browsing => (2, 8, 200, 1),
-                Self::Crawl => (8, 2, 2000, 1),
-                Self::Download => (8, 2, 500, 4),
-                Self::Background => (1, 0, 100, 1),
+                Self::Balanced | Self::Custom => (4, 4, 5000, 2),
+                Self::Browsing => (2, 8, 2000, 1),
+                Self::Crawl => (8, 2, 10_000, 1),
+                Self::Download => (8, 2, 2000, 4),
+                Self::Background => (1, 0, 500, 1),
             };
         EffectiveLimits {
             max_connections_per_provider,
@@ -87,12 +87,13 @@ pub struct EffectiveLimits {
 }
 
 impl EffectiveLimits {
-    /// Safe caps: connections `1..=16`, prefetch `0..=32`, batch `1..=2000`, downloads `1..=16`.
+    /// Safe caps: connections `1..=16`, prefetch `0..=32`, batch `1..=MAX_INGEST_BATCH`,
+    /// downloads `1..=16`.
     pub fn clamped(self) -> Self {
         Self {
             max_connections_per_provider: self.max_connections_per_provider.clamp(1, 16),
             prefetch_window: self.prefetch_window.min(32),
-            batch_size: self.batch_size.clamp(1, 2000),
+            batch_size: self.batch_size.clamp(1, MAX_INGEST_BATCH as u32),
             max_concurrent_downloads: self.max_concurrent_downloads.clamp(1, 16),
         }
     }
@@ -496,9 +497,9 @@ mod tests {
         assert_eq!(limits.batch_size, 1);
         assert_eq!(c.get_profile().unwrap(), (name, limits));
 
-        let (_, limits) = c.set_profile("crawl", Some(0), None, Some(5000)).unwrap();
+        let (_, limits) = c.set_profile("crawl", Some(0), None, Some(50_000)).unwrap();
         assert_eq!(limits.max_connections_per_provider, 1);
-        assert_eq!(limits.batch_size, 2000);
+        assert_eq!(limits.batch_size, MAX_INGEST_BATCH as u32);
         assert_eq!(c.get_profile().unwrap().0, "crawl");
 
         assert!(c.set_profile("turbo", None, None, None).is_err());

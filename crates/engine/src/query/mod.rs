@@ -7,7 +7,7 @@ use rusqlite::{Connection, Row, params_from_iter, types::ToSql};
 use std::collections::BTreeMap;
 
 mod expr;
-pub(crate) use expr::scalar as group_scalar;
+pub(crate) use expr::{scalar, text_scalar as group_scalar};
 #[cfg(test)]
 mod tests;
 
