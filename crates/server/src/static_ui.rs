@@ -40,6 +40,13 @@ pub fn build_router_with_static_ui(state: Arc<AppState>, static_dir: Option<Path
             let Some(root) = root else {
                 return StatusCode::NOT_FOUND.into_response();
             };
+            // Vite puts a content hash in every name under /assets, so a changed file
+            // gets a new URL. Everything else, index.html included, is refetched.
+            let cache = if path.starts_with("/assets/") {
+                "private, max-age=31536000, immutable"
+            } else {
+                "no-store"
+            };
             let result = tokio::task::spawn_blocking(move || read_asset(&root, uri.path())).await;
             let Ok(Some((mime, bytes))) = result else {
                 return StatusCode::NOT_FOUND.into_response();
@@ -51,7 +58,7 @@ pub fn build_router_with_static_ui(state: Arc<AppState>, static_dir: Option<Path
                     (header::REFERRER_POLICY, "no-referrer"),
                     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                     (header::X_FRAME_OPTIONS, "DENY"),
-                    (header::CACHE_CONTROL, "no-store"),
+                    (header::CACHE_CONTROL, cache),
                 ],
                 bytes,
             )

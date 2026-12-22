@@ -20,7 +20,7 @@ pub struct FilePageWithHierarchy {
     pub hierarchy: Vec<(AttributeKey, Vec<HierarchyBucket>)>,
 }
 
-pub(super) fn content_type_name(kind: ContentType) -> &'static str {
+pub(crate) fn content_type_name(kind: ContentType) -> &'static str {
     match kind {
         ContentType::Photos => "photos",
         ContentType::Videos => "videos",

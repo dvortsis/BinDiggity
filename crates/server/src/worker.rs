@@ -820,3 +820,18 @@ impl JobRunner {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::transient_backoff;
+    use std::time::Duration;
+
+    #[test]
+    fn backoff_doubles_from_one_second_and_caps_at_a_minute() {
+        assert_eq!(transient_backoff(0), Duration::ZERO);
+        let secs: Vec<u64> = (1..=6).map(|n| transient_backoff(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 32]);
+        assert_eq!(transient_backoff(7), Duration::from_secs(60));
+        assert_eq!(transient_backoff(u32::MAX), Duration::from_secs(60));
+    }
+}

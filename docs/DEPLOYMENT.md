@@ -76,9 +76,10 @@ The environment variables below contain **container paths**. Mount the correspon
 
 | Setting | File contents and use |
 | --- | --- |
-| `BINDIGGITY_ADMIN_PASSWORD_HASH_FILE` | Argon2id PHC hash. Compose mounts this at `/run/secrets/bindiggity_admin_hash`. |
+| `BINDIGGITY_ADMIN_PASSWORD_HASH_FILE` | Argon2id PHC hash with at least 19456 KiB of memory and 2 iterations; `--hash-password` produces one. Weaker hashes stop startup. Compose mounts this at `/run/secrets/bindiggity_admin_hash`. |
 | `BINDIGGITY_ADMIN_PASSWORD_FILE` | Alternative admin password file. To use it, replace the hash file setting and mount with this setting and its read-only secret. The application checks the hash file first and trims trailing line endings from either file. |
 | `BINDIGGITY_PROVIDER_CREDENTIALS_FILE` | Optional version 1 JSON file with an `entries` object keyed by decimal endpoint ID and an optional `name_entries` object keyed by provider name. Each entry requires a `host` string, numeric `port`, `tls_mode` (`implicit_tls` or `starttls`), and nonempty `username` and `password` strings. |
+| `BINDIGGITY_VAULT_KEY_FILE` | Linux and Docker. Secret key file of at least 32 bytes that encrypts provider credentials saved in the app. Create it with `openssl rand -base64 48 > vault.key`, keep it outside the data root and out of catalog backups, and mount it read-only, readable by UID 10001. An existing unencrypted vault is encrypted at the next start. Without the key the saved credentials stay locked and must be re-entered, so keep a safe copy. If the setting is absent, credentials are stored unencrypted and each save logs a warning. |
 | `BINDIGGITY_CA_CERT_FILE` | Optional PEM CA certificates to add to the built-in NNTP trust roots, for example when using a private provider CA. TLS certificate and hostname verification still apply. |
 
 Credential lookup checks the private vault by ID, then mounted `entries` by ID, then mounted `name_entries` by name. The first entry found must match the provider's host (case-insensitive), port, and TLS mode. A mismatch leaves the connection unauthenticated. A mounted file with missing pin fields reports `credentials_locked` and supplies no credentials.
@@ -112,7 +113,15 @@ Use **Settings & Activity** to change the persistent switches. Enable `offline_m
 In **Storage & Backups**, create the appropriate backup and record the receipt's relative path, full BLAKE3 digest, byte size and schema version. Copy the completed file from the private root to separate protected storage and verify its size and digest there.
 
 - **Tier A, portable JSON.** Choose **Create Tier A Backup (JSON)** for user intent such as searches, bookmarks, virtual scopes, policies, settings and non-secret endpoint configuration. On the destination, back up existing state first. Paste the verified bundle into **Tier A bundle JSON**, select **Restore Tier A**, review the replacement warning and select **Confirm Restore Tier A**. Check the restored policies, bookmarks and switches, then re-enter provider credentials as needed.
-- **Tier B, catalog recovery.** Choose **Create Tier B Backup (SQLite)**. The online backup API produces a standalone, checked snapshot while the source catalog is live. Back up downloads and other private-root files separately. For manual recovery, verify the receipt and schema compatibility, stop all instances using the destination root, and preserve the entire old catalog directory, including its WAL/SHM sidecars, for rollback. Prepare a fresh private catalog directory with the original ownership and permissions. Place a copy of the snapshot there as `catalog/catalog.db`, without old sidecars. Restart with the matching private root, check the root UUID and catalog contents in **Storage & Backups**, and run **Run DB Maintenance**. If validation fails, stop the engine before restoring the preserved directory. [Backup implementation](../crates/engine/src/storage/lifecycle.rs)
+- **Tier B, catalog recovery.** Choose **Create Tier B Backup (SQLite)**. The online backup API produces a standalone, checked snapshot while the source catalog is live. Back up downloads and other private-root files separately. To restore, stop the application and run it once with `--restore-tier-b <snapshot> --blake3 <digest from the receipt>` and the same data root. In Docker:
+
+  ```sh
+  docker compose stop bindiggity
+  docker compose run --rm bindiggity --restore-tier-b /var/lib/bindiggity/UsenetData/backups/<snapshot>.sqlite --blake3 <digest>
+  docker compose up -d bindiggity
+  ```
+
+  The command refuses to run while the application holds the data root. It checks the digest, integrity and schema version, applies any newer migrations to a staged copy, and only then swaps it in. The replaced catalog is kept in `backups/replaced-catalog-…`; delete that folder once you are satisfied. The staged copy needs free space equal to the snapshot. [Backup implementation](../crates/engine/src/storage/lifecycle.rs)
 - **Matched Tier B, hybrid hot + cold pair.** This is an engine API (`create_matched_tier_b_backup` / `restore_matched_tier_b_backup`). The **Create Tier B Backup (SQLite)** button does not yet call it. [Matched backup implementation](../crates/engine/src/storage/hybrid_backup.rs)
   - **Backup.** The destination must be a fresh directory disjoint from the hot root, the cold root and each other.
     - The backup waits for the coordinator's writer boundary. It fails if a batch is staged, the store is frozen after an out-of-space error, or jobs are paused.

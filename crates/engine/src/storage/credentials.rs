@@ -174,15 +174,139 @@ fn dpapi(
     }
 }
 
-fn read_vault(root: &PrivateRootManager) -> Result<CredentialFile, ContractError> {
+/// Shortest accepted key file, in bytes, after trailing line endings are removed.
+#[cfg(not(windows))]
+const MIN_KEY_FILE_BYTES: usize = 32;
+/// Versioned header of an encrypted vault: magic, 12-byte nonce, then
+/// ciphertext and tag. The header and root UUID are authenticated.
+#[cfg(not(windows))]
+const SEALED_MAGIC: &[u8; 8] = b"BDVAULT1";
+
+/// Key for the at-rest vault, bound to one private root.
+#[cfg(not(windows))]
+pub(super) struct VaultKey(aws_lc_rs::aead::LessSafeKey);
+
+#[cfg(not(windows))]
+impl VaultKey {
+    fn derive(secret: &[u8], root_uuid: &str) -> Result<Self, ContractError> {
+        let mut material = Zeroizing::new(secret.to_vec());
+        material.extend_from_slice(root_uuid.as_bytes());
+        let key = Zeroizing::new(blake3::derive_key(
+            "BinDiggity 2026-12-22 provider credential vault v1",
+            &material,
+        ));
+        aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::CHACHA20_POLY1305, key.as_slice())
+            .map(|key| Self(aws_lc_rs::aead::LessSafeKey::new(key)))
+            .map_err(|_| locked())
+    }
+
+    fn aad(root_uuid: &str) -> Vec<u8> {
+        [SEALED_MAGIC.as_slice(), root_uuid.as_bytes()].concat()
+    }
+
+    fn seal(&self, root_uuid: &str, plain: &[u8]) -> Result<Zeroizing<Vec<u8>>, ContractError> {
+        use aws_lc_rs::rand::SecureRandom;
+        let mut nonce = [0u8; 12];
+        aws_lc_rs::rand::SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| locked())?;
+        let mut body = Zeroizing::new(plain.to_vec());
+        let tag = self
+            .0
+            .seal_in_place_separate_tag(
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                aws_lc_rs::aead::Aad::from(Self::aad(root_uuid)),
+                body.as_mut_slice(),
+            )
+            .map_err(|_| locked())?;
+        Ok(Zeroizing::new(
+            [SEALED_MAGIC.as_slice(), &nonce, &body, tag.as_ref()].concat(),
+        ))
+    }
+
+    fn unseal(&self, root_uuid: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, ContractError> {
+        let rest = sealed.strip_prefix(SEALED_MAGIC).ok_or_else(locked)?;
+        let (nonce, body) = rest.split_at_checked(12).ok_or_else(locked)?;
+        let nonce =
+            aws_lc_rs::aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| locked())?;
+        let mut body = Zeroizing::new(body.to_vec());
+        let len = self
+            .0
+            .open_in_place(
+                nonce,
+                aws_lc_rs::aead::Aad::from(Self::aad(root_uuid)),
+                body.as_mut_slice(),
+            )
+            .map_err(|_| locked())?
+            .len();
+        body.truncate(len);
+        Ok(body)
+    }
+}
+
+/// Encrypts the credential vault with a key file kept outside the private root
+/// and re-writes an existing plaintext vault encrypted. Call once at startup.
+///
+/// Windows seals the vault with DPAPI instead and does not use a key file.
+#[cfg(not(windows))]
+pub fn use_vault_key_file(root: &PrivateRootManager, path: &Path) -> Result<(), ContractError> {
+    let invalid = |why: &str| ContractError::InvalidQuery(format!("vault key file {why}"));
+    let real = path
+        .canonicalize()
+        .map_err(|e| invalid(&format!("cannot be read: {}", e.kind())))?;
+    // A key stored beside the vault would be copied with every backup of it.
+    let data_root = root.path().canonicalize().map_err(persist)?;
+    if real.starts_with(&data_root) {
+        return Err(invalid("must be outside the data root"));
+    }
+    let bytes = Zeroizing::new(
+        std::fs::read(&real).map_err(|e| invalid(&format!("cannot be read: {}", e.kind())))?,
+    );
+    let end = bytes
+        .iter()
+        .rposition(|b| !matches!(b, b'\r' | b'\n'))
+        .map_or(0, |i| i + 1);
+    if end < MIN_KEY_FILE_BYTES {
+        return Err(invalid("must hold at least 32 bytes"));
+    }
+    let key = VaultKey::derive(&bytes[..end], root.root_uuid())?;
+    root.vault_key
+        .set(key)
+        .map_err(|_| invalid("was already loaded"))?;
+
+    let _guard = root.credentials.lock().map_err(|_| locked())?;
+    let plaintext = raw_vault(root)?.is_some_and(|raw| !raw.starts_with(SEALED_MAGIC));
+    // A damaged plaintext vault is left alone; it is reported as locked on load.
+    if plaintext && let Ok(vault) = read_vault(root) {
+        write_vault(root, &vault)?;
+        tracing::info!("provider credential vault is now encrypted");
+    }
+    Ok(())
+}
+
+fn raw_vault(root: &PrivateRootManager) -> Result<Option<Zeroizing<Vec<u8>>>, ContractError> {
     let Some(mut file) = root.runtime.leaf(VAULT, OpenMode::Read)? else {
-        return Ok(CredentialFile::default());
+        return Ok(None);
     };
     verify_private_file(&file)?;
     let mut bytes = Zeroizing::new(Vec::new());
     file.read_to_end(&mut bytes).map_err(persist)?;
+    Ok(Some(bytes))
+}
+
+fn read_vault(root: &PrivateRootManager) -> Result<CredentialFile, ContractError> {
+    let Some(bytes) = raw_vault(root)? else {
+        return Ok(CredentialFile::default());
+    };
     #[cfg(windows)]
     let bytes = dpapi(root, &bytes, false)?;
+    #[cfg(not(windows))]
+    let bytes = if bytes.starts_with(SEALED_MAGIC) {
+        let key = root.vault_key.get().ok_or_else(locked)?;
+        key.unseal(root.root_uuid(), &bytes)?
+    } else {
+        bytes
+    };
     parse(&bytes, false)
 }
 
@@ -232,9 +356,24 @@ fn update(
     } else if vault.entries.remove(&id).is_none() {
         return Ok(());
     }
-    let bytes = Zeroizing::new(serde_json::to_vec(&vault).map_err(|_| locked())?);
+    write_vault(root, &vault)
+}
+
+/// Replaces the vault atomically. The caller holds the credentials lock.
+fn write_vault(root: &PrivateRootManager, vault: &CredentialFile) -> Result<(), ContractError> {
+    let bytes = Zeroizing::new(serde_json::to_vec(vault).map_err(|_| locked())?);
     #[cfg(windows)]
     let bytes = dpapi(root, &bytes, true)?;
+    #[cfg(not(windows))]
+    let bytes = match root.vault_key.get() {
+        Some(key) => key.seal(root.root_uuid(), &bytes)?,
+        None => {
+            tracing::warn!(
+                "provider credentials are stored unencrypted; set BINDIGGITY_VAULT_KEY_FILE to encrypt them"
+            );
+            bytes
+        }
+    };
     let temp = format!(".providers-{}.tmp", random_uuid()?);
     let mut file = root
         .runtime
@@ -483,6 +622,90 @@ mod tests {
         );
         assert!(remove_endpoint_credentials(&root, id).is_err());
         assert_eq!(fs::read(path).unwrap(), b"corrupt");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn key_file_encrypts_migrates_and_locks_without_the_right_key() {
+        let fixture = Fixture::new();
+        let id = ProviderEndpointId::new(1).unwrap();
+        let save = |root: &PrivateRootManager, user: &str| {
+            set_endpoint_credentials(
+                root,
+                id,
+                "localhost",
+                563,
+                "implicit_tls",
+                user,
+                "s3cret-pw",
+            )
+        };
+        let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        let key = fixture.0.join("vault.key");
+        let vault = fixture.0.join("private/runtime").join(VAULT);
+
+        // An existing plaintext vault is encrypted as soon as a key is supplied.
+        let root = fixture.root("private");
+        save(&root, "vault-user").unwrap();
+        assert!(contains(&fs::read(&vault).unwrap(), b"s3cret-pw"));
+        fs::write(&key, "k".repeat(40) + "\n").unwrap();
+        use_vault_key_file(&root, &key).unwrap();
+        let sealed = fs::read(&vault).unwrap();
+        assert!(sealed.starts_with(SEALED_MAGIC));
+        assert!(!contains(&sealed, b"s3cret-pw") && !contains(&sealed, b"vault-user"));
+        assert_eq!(
+            load_credentials(&root, None).unwrap().entries[&id].password,
+            "s3cret-pw"
+        );
+        // A fresh nonce is used for every write.
+        save(&root, "vault-user").unwrap();
+        assert_ne!(fs::read(&vault).unwrap(), sealed);
+        drop(root);
+
+        // No key: locked, and a save must not overwrite the encrypted vault.
+        let root = fixture.root("private");
+        assert!(load_credentials(&root, None).unwrap().credentials_locked);
+        assert!(save(&root, "other").is_err());
+        drop(root);
+
+        // Wrong key: locked. Right key without the trailing newline: opens.
+        let root = fixture.root("private");
+        fs::write(&key, "x".repeat(40)).unwrap();
+        use_vault_key_file(&root, &key).unwrap();
+        assert!(load_credentials(&root, None).unwrap().credentials_locked);
+        drop(root);
+        let root = fixture.root("private");
+        fs::write(&key, "k".repeat(40)).unwrap();
+        use_vault_key_file(&root, &key).unwrap();
+        assert_eq!(
+            load_credentials(&root, None).unwrap().entries[&id].username,
+            "vault-user"
+        );
+
+        // The ciphertext is bound to its root, and any change is detected.
+        let other = fixture.root("other");
+        fs::copy(&vault, other.path().join("runtime").join(VAULT)).unwrap();
+        use_vault_key_file(&other, &key).unwrap();
+        assert!(load_credentials(&other, None).unwrap().credentials_locked);
+        let mut bytes = fs::read(&vault).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&vault, bytes).unwrap();
+        assert!(load_credentials(&root, None).unwrap().credentials_locked);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unsafe_key_files_are_refused() {
+        let fixture = Fixture::new();
+        let root = fixture.root("private");
+        let short = fixture.0.join("short.key");
+        fs::write(&short, "k".repeat(31) + "\r\n").unwrap();
+        assert!(use_vault_key_file(&root, &short).is_err());
+        assert!(use_vault_key_file(&root, &fixture.0.join("missing")).is_err());
+        let inside = root.path().join("config/vault.key");
+        fs::write(&inside, "k".repeat(40)).unwrap();
+        let err = use_vault_key_file(&root, &inside).unwrap_err().to_string();
+        assert!(err.contains("outside the data root"), "{err}");
     }
 
     #[cfg(windows)]

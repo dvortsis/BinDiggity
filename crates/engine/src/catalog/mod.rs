@@ -35,7 +35,7 @@ pub use containment::{
 pub use grouping_ops::GroupingRefreshSummary;
 pub use ingest::*;
 pub use interface::*;
-use read::content_type_name;
+pub(crate) use read::content_type_name;
 pub use read::{BrowseSetItem, FilePageWithHierarchy, HierarchyBucket};
 pub use repository::{
     CheckpointMetrics, CrawlCandidate, LocalCopyRow, NewsgroupRow, PooledReader,

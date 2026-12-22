@@ -2,6 +2,8 @@
 
 Dependency ordered. Finding details and acceptance criteria are in `FINDINGS.csv`. The same roadmap is mirrored in `docs/specifications/PLAN_AMENDMENTS_v21.1.md` and `docs/orchestration/project_state.json`.
 
+**Status after the first delivery:** R2 (except the shutdown test) and R3.4 are done. R6 is done except the licence, the image namespace and release signing. See section 13 of the final report.
+
 | Package | Content | Findings | Prerequisite | Effort | Gate |
 |---|---|---|---|---|---|
 | R0 | Done in this change: recovery, logging, auth limits, retrieval hardening, config, CI, docs, UI fixes | F-009, F-010, F-014, F-016, F-017, F-018, F-022, F-023, F-024, F-025 | none | done | CI green on the pull request |

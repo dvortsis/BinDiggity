@@ -504,7 +504,10 @@ impl AuthManager {
     /// Looks a session up by cookie token, dropping it if it has expired and
     /// recording the use otherwise.
     fn live_session(&self, token: &str) -> Option<SessionInfo> {
-        let now = Instant::now();
+        self.live_session_at(token, Instant::now())
+    }
+
+    fn live_session_at(&self, token: &str, now: Instant) -> Option<SessionInfo> {
         {
             let inner = self.inner.read().ok()?;
             let session = inner.sessions.get(token)?;
@@ -659,5 +662,123 @@ mod tests {
         assert!(!auth.is_file_blocked(FileId(1)));
         assert!(auth.is_file_blocked(FileId(2)));
         assert!(!auth.is_file_blocked(FileId(3)));
+    }
+
+    fn docker() -> Arc<AuthManager> {
+        AuthManager::new(DeploymentMode::DockerRemote {
+            dedicated_hostname: Some("bin.example.test".into()),
+            hostname_is_dedicated: true,
+            expected_port: None,
+            admin_password_hash: "not-a-valid-hash".into(),
+        })
+    }
+
+    fn login_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "bin.example.test".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://bin.example.test".parse().unwrap());
+        headers
+    }
+
+    fn session(n: usize) -> SessionInfo {
+        SessionInfo {
+            token: format!("token-{n}"),
+            csrf_token: format!("csrf-{n}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_failed_logins_are_throttled_then_released() {
+        let auth = docker();
+        let headers = login_headers();
+        for _ in 0..MAX_LOGIN_FAILURES {
+            let err = auth.login_docker(&headers, "wrong").await.unwrap_err();
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        }
+        let err = auth.login_docker(&headers, "wrong").await.unwrap_err();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "login_throttled");
+
+        // Once the failures age out of the window the next attempt is
+        // evaluated again instead of being throttled.
+        let aged = Instant::now().checked_sub(LOGIN_FAILURE_WINDOW).unwrap();
+        auth.inner
+            .write()
+            .unwrap()
+            .recent_login_failures
+            .iter_mut()
+            .for_each(|at| *at = aged);
+        let err = auth.login_docker(&headers, "wrong").await.unwrap_err();
+        assert_eq!(err.code, "invalid_credentials");
+    }
+
+    // Expiry is tested by moving "now" forward, so the result does not depend
+    // on how long the machine has been up.
+    #[test]
+    fn docker_sessions_expire_when_idle() {
+        let auth = docker();
+        auth.inner.write().unwrap().insert_session(session(1));
+        let revocation = auth.subscribe_revocation();
+        let now = Instant::now();
+        let almost = now + SESSION_IDLE_TTL - Duration::from_secs(60);
+        assert!(auth.live_session_at("token-1", almost).is_some());
+        // That use refreshed the idle timer.
+        assert!(
+            auth.live_session_at("token-1", now + SESSION_IDLE_TTL)
+                .is_some()
+        );
+        assert!(!revocation.has_changed().unwrap());
+
+        let idle = now + SESSION_IDLE_TTL * 2;
+        assert!(auth.live_session_at("token-1", idle).is_none());
+        assert!(revocation.has_changed().unwrap());
+        assert!(
+            !auth.is_session_active("token-1"),
+            "expired session is removed"
+        );
+    }
+
+    #[test]
+    fn docker_sessions_expire_at_max_age_even_when_used() {
+        let auth = docker();
+        auth.inner.write().unwrap().insert_session(session(1));
+        let start = Instant::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        for n in 1..30 {
+            assert!(auth.live_session_at("token-1", start + day * n).is_some());
+        }
+        let past_max = start + SESSION_MAX_AGE + Duration::from_secs(1);
+        assert!(auth.live_session_at("token-1", past_max).is_none());
+    }
+
+    #[test]
+    fn loopback_sessions_do_not_expire() {
+        let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+            expected_host: "localhost".into(),
+            expected_origin: "http://localhost".into(),
+            bootstrap_nonce: "test".into(),
+        });
+        auth.inner.write().unwrap().insert_session(session(1));
+        let later = Instant::now() + SESSION_MAX_AGE * 2;
+        assert!(auth.live_session_at("token-1", later).is_some());
+    }
+
+    #[test]
+    fn session_cap_evicts_the_least_recently_used() {
+        let mut inner = AuthInner::default();
+        let base = Instant::now();
+        for n in 0..MAX_SESSIONS {
+            assert!(!inner.insert_session(session(n)));
+            inner
+                .sessions
+                .get_mut(&format!("token-{n}"))
+                .unwrap()
+                .last_seen = base + Duration::from_secs(n as u64 + 1);
+        }
+        inner.sessions.get_mut("token-0").unwrap().last_seen = base + Duration::from_secs(10_000);
+        assert!(inner.insert_session(session(MAX_SESSIONS)));
+        assert_eq!(inner.sessions.len(), MAX_SESSIONS);
+        assert!(inner.sessions.contains_key("token-0"), "recently used kept");
+        assert!(!inner.sessions.contains_key("token-1"), "oldest evicted");
     }
 }
