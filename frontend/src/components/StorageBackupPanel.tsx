@@ -1,17 +1,18 @@
 import { useState } from "react";
 import { type ApiClient, errorText } from "../api";
+import { BackupsPanel } from "./BackupsPanel";
 import { ConfirmButton } from "./ConfirmButton";
 import { RefreshIcon } from "./Icons";
 import type {
+  AutomationSwitchDto,
   NewsgroupDto,
-  BackupTier,
   PruneCriteria,
   PruneOutcomeDto,
   PrunePlanDto,
   StorageDiagnosticsDto,
 } from "../contracts";
 
-import { inventoryResponse, useResource } from "./WorkspacePanels";
+import { useResource } from "./WorkspacePanels";
 
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 
@@ -41,33 +42,30 @@ function isPlan(value: unknown): value is PrunePlanDto {
 
 const FORECAST_ARTICLES = 1_000_000;
 
-/** Storage diagnostics, reference-safe pruning, DB maintenance, and Tier A/B backups. */
-export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogChanged }: {
+/** Storage diagnostics, reference-safe pruning, DB maintenance, and backups. */
+export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogChanged, switches, pendingSwitch, onSwitch }: {
   client: ApiClient; groups: NewsgroupDto[]; catalogRevision?: number; onCatalogChanged: () => void;
+  switches: ReturnType<typeof useResource<{ switches: AutomationSwitchDto[] }>>;
+  pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
 }) {
   const diagnostics = useResource(async () => {
     const result = await client.getStorageDiagnostics();
     if (!isDiagnostics(result)) throw new Error("Diagnostics unavailable.");
     return result;
   });
-  const backups = useResource(() => inventoryResponse(client.listBackups(), "receipts"));
   const diag = diagnostics.data;
-  const receipts = backups.data?.receipts;
   const [olderThanDays, setOlderThanDays] = useState("90");
   const [groupId, setGroupId] = useState("");
   const [plan, setPlan] = useState<{ criteria: PruneCriteria; result: PrunePlanDto; revision?: number } | null>(null);
   const [outcome, setOutcome] = useState<PruneOutcomeDto | null>(null);
-  const [restoreJson, setRestoreJson] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-
-  const reload = () => Promise.all([diagnostics.refresh(), backups.refresh()]);
 
   const run = async (action: () => Promise<string>, failure: string) => {
     setBusy(true);
     try {
       setMessage(await action());
-      await reload();
+      await diagnostics.refresh();
     } catch (err) {
       setMessage(`Error: ${errorText(err, failure)}`);
     } finally {
@@ -106,7 +104,7 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
       <section className="panel" aria-labelledby="storage-diag-heading">
         <div className="panel-heading">
           <h2 id="storage-diag-heading">Storage Diagnostics</h2>
-          <button type="button" onClick={() => void reload()}><RefreshIcon size={16} />Refresh Diagnostics</button>
+          <button type="button" onClick={() => void diagnostics.refresh()}><RefreshIcon size={16} />Refresh Diagnostics</button>
           <button type="button" disabled={busy} onClick={() => void run(async () => {
             const res = await client.runMaintenance();
             return `Maintenance freed ${formatBytes(res.freed_bytes)}. Integrity check ${res.integrity_ok ? "passed" : "failed"}.`;
@@ -183,67 +181,12 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
         )}
       </section>
 
-      <section className="panel" aria-labelledby="backups-heading">
-        <h2 id="backups-heading">Backups</h2>
-        <p className="status-banner">Tier A keeps your settings, rules and saved searches as JSON. Tier B is a full copy of the catalog database.</p>
-        <div className="row-inline">
-          {(["tier_a", "tier_b"] as BackupTier[]).map((tier) => (
-            <button key={tier} type="button" disabled={busy} onClick={() => void run(async () => {
-              const res = await client.createBackup(tier);
-              return res.receipt ? `Backup receipt ${res.receipt.receipt_id} (${res.receipt.rel_path})` : "Backup created";
-            }, "Backup failed")}>
-              {tier === "tier_a" ? "Create Tier A Backup (JSON)" : "Create Tier B Backup (SQLite)"}
-            </button>
-          ))}
-        </div>
-        <h3>Backup Receipts</h3>
-        {backups.error && <p role="alert">{backups.error} {receipts && "Showing last successful reading."}</p>}
-        {!receipts && !backups.error && <p role="status">Loading backup receipts…</p>}
-        {receipts && (receipts.length === 0 ? <p className="empty-note">No backup receipts.</p> : (
-          <div className="table-scroll"><table className="data-table" aria-label="Backup receipts">
-            <thead><tr><th scope="col">#</th><th scope="col">Tier</th><th scope="col">Path</th><th scope="col">Size</th><th scope="col">BLAKE3</th><th scope="col">Schema</th><th scope="col">Created</th></tr></thead>
-            <tbody>
-              {receipts.map((r) => (
-                <tr key={r.receipt_id}>
-                  <td>{r.receipt_id}</td>
-                  <td>{r.tier === "tier_a" ? "Tier A" : "Tier B"}</td>
-                  <td>{r.rel_path}</td>
-                  <td>{formatBytes(r.byte_size)}</td>
-                  <td><details><summary>Show digest</summary><code>{r.blake3_hex}</code></details></td>
-                  <td>v{r.schema_version}</td>
-                  <td>{formatUtc(r.created_at_utc)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table></div>
-        ))}
-        <h3>Restore Tier A</h3>
-        <textarea aria-label="Tier A bundle JSON" rows={5} value={restoreJson}
-          onChange={(e) => setRestoreJson(e.target.value)}
-          placeholder='{"schema_version": 4, ...}' />
-        <div className="form-actions">
-          <ConfirmButton label="Restore Tier A" confirmLabel="Restore Tier A" target={restoreJson}
-            description="Merge saved searches, bookmarks, rules, settings, and automation switches from this Tier A bundle into the current catalog?"
-            disabled={busy || !restoreJson.trim()}
-            onReview={() => {
-              try {
-                JSON.parse(restoreJson);
-                setMessage("");
-                return true;
-              } catch {
-                setMessage("Error: Tier A bundle is not valid JSON");
-                return false;
-              }
-            }}
-            onConfirm={() => run(async () => {
-              const res = await client.restoreTierA(restoreJson);
-              setRestoreJson("");
-              setPlan(null);
-              onCatalogChanged();
-              return `Restored ${res.restored_rows ?? 0} row(s) from Tier A bundle`;
-            }, "Restore failed")} />
-        </div>
-      </section>
+      <BackupsPanel client={client} switches={switches.data?.switches ?? []} pendingSwitch={pendingSwitch} onSwitch={onSwitch}
+        rootPath={diag?.root_path} onChanged={() => void diagnostics.refresh()} onRestored={() => {
+          setPlan(null);
+          onCatalogChanged();
+          void switches.refresh();
+        }} />
     </div>
   );
 }

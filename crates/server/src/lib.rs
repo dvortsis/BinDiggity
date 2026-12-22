@@ -4,6 +4,7 @@ mod accounts_api;
 pub mod api;
 pub mod auth;
 pub mod automation;
+pub mod backups_api;
 mod failure_text;
 mod library_api;
 mod playback_api;
@@ -158,6 +159,7 @@ pub async fn serve_application(
         }
     });
     let automation = automation::spawn(state.clone(), stopping.clone());
+    let full_backups = backups_api::spawn(state.clone(), stopping.clone());
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async {
@@ -183,6 +185,7 @@ pub async fn serve_application(
         }
     };
     stopping.store(true, Ordering::Release);
+    state.backups.stop();
     // Hand running jobs back to the queue and cancel them, so the
     // process exits promptly and the interruption does not spend an attempt.
     if let Err(err) = state.jobs_runner.requeue_for_shutdown() {
@@ -205,6 +208,12 @@ pub async fn serve_application(
         .is_err()
     {
         tracing::warn!("background automation did not stop within 5 s; exiting anyway");
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(5), full_backups)
+        .await
+        .is_err()
+    {
+        tracing::warn!("the full backup did not stop within 5 s; exiting anyway");
     }
     if let Err(err) = state.accounts().save() {
         tracing::warn!(error = %err, "unable to save provider usage at shutdown");

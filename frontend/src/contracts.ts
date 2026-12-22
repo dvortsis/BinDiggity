@@ -702,6 +702,31 @@ export interface BackupReceiptDto {
   byte_size: number;
   schema_version: number;
   created_at_utc: number;
+  origin: "manual" | "auto";
+  /** The file is in the backups folder and has the recorded size. */
+  file_present: boolean;
+}
+
+/** How many automatic backups of each kind stay. */
+export interface BackupPolicyDto {
+  keep_settings: number;
+  keep_full: number;
+}
+
+export interface BackupKindStatusDto {
+  last_auto_utc: number | null;
+  /** Why an automatic backup that is due was not made. */
+  problem: "jobs_running" | "failed" | { low_space: { needed_bytes: number } } | null;
+  problem_at_utc: number | null;
+}
+
+export interface BackupsResponse {
+  receipts: BackupReceiptDto[];
+  policy: BackupPolicyDto;
+  status: { settings: BackupKindStatusDto; full: BackupKindStatusDto };
+  full_backup_bytes: number;
+  /** The full backup that is being made now. */
+  running: { origin: "manual" | "auto"; started_at_utc: number } | null;
 }
 
 export interface AutomationSwitchDto {

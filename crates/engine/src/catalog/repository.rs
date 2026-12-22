@@ -61,6 +61,8 @@ pub struct SqliteCatalog {
     reader_slots: Mutex<Vec<Option<Connection>>>,
     reader_available: Condvar,
     pub(super) aggregates: super::aggregate::Aggregates,
+    /// Held while something writes a second copy of the whole catalog.
+    copying: Mutex<()>,
     /// Only used while holding the writer.
     pub(crate) messages: super::message_index::Messages,
 }
@@ -565,6 +567,7 @@ impl SqliteCatalog {
             catalog_dir: catalog_dir.to_owned(),
             reader_slots: Mutex::new((0..config.read_pool_size).map(|_| None).collect()),
             reader_available: Condvar::new(),
+            copying: Mutex::new(()),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
             config,
         })
@@ -610,7 +613,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 12] = [
+        let migrations: [(i64, &str, &str); 13] = [
             (
                 1,
                 "0001_init",
@@ -671,15 +674,22 @@ impl SqliteCatalog {
                 "0014_scale_catalog",
                 include_str!("../../../../migrations/0014_scale_catalog.sql"),
             ),
+            (
+                15,
+                "0015_backup_origin",
+                include_str!("../../../../migrations/0015_backup_origin.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 14;
+        const MAX_SCHEMA_VERSION: i64 = 15;
+        /// The last migration that rewrites large tables. Later ones need almost no space or time.
+        const LAST_LARGE_MIGRATION: i64 = 14;
         if current_version > MAX_SCHEMA_VERSION {
             return Err(persistence(format!(
                 "database schema version {current_version} is newer than supported version {MAX_SCHEMA_VERSION}"
             )));
         }
         let upgrading_to_v5 = current_version < 5;
-        let upgrade = (!empty && current_version < MAX_SCHEMA_VERSION)
+        let upgrade = (!empty && current_version < LAST_LARGE_MIGRATION)
             .then(|| used_bytes(&tx))
             .transpose()?;
         if let Some(used) = upgrade {
@@ -757,6 +767,20 @@ impl SqliteCatalog {
 
     pub fn open_dedicated_read_connection(&self) -> Result<Connection, ContractError> {
         open_contained_read_connection(&self.catalog_dir, &self.config)
+    }
+
+    /// Only one copy of the whole catalog is written at a time, because each needs its size in
+    /// free space. A second request is refused, not queued.
+    pub(crate) fn whole_copy(&self) -> Result<MutexGuard<'_, ()>, ContractError> {
+        match self.copying.try_lock() {
+            Ok(guard) => Ok(guard),
+            // Nothing is guarded but the turn itself.
+            Err(std::sync::TryLockError::Poisoned(err)) => Ok(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(ContractError::InvalidQuery(
+                "A copy of the full catalog is already being made. Try again when it has finished."
+                    .into(),
+            )),
+        }
     }
 
     pub fn checkout_reader(&self) -> Result<PooledReader<'_>, ContractError> {

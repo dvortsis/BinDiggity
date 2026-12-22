@@ -1,4 +1,4 @@
-import { playbackSettings, workSchedule } from "./test-fixtures";
+import { noBackups, playbackSettings, workSchedule } from "./test-fixtures";
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, onTestFinished, describe, expect, it, vi } from "vitest";
@@ -961,11 +961,12 @@ async function setupPhase5Workspace() {
         return Response.json({ deleted_files: 12, deleted_articles: 340, pruned_ranges: 3, meta: META });
       }
       if (url === "/api/v1/storage/maintenance") return Response.json({ freed_bytes: 4096, integrity_ok: true });
-      if (url === "/api/v1/backups" && method === "GET") return Response.json({ receipts });
+      if (url === "/api/v1/backups" && method === "GET") return Response.json({ ...noBackups, receipts });
       if (url === "/api/v1/backups") {
         const receipt = {
           receipt_id: nextId++, tier: body.tier, rel_path: `backups/${body.tier}.bak`,
           blake3_hex: "0123456789abcdef0123", byte_size: 9000, schema_version: 4, created_at_utc: 1700000000,
+          origin: "manual", file_present: true,
         };
         receipts.push(receipt);
         return Response.json({ receipt }, { status: 201 });
@@ -1365,7 +1366,7 @@ describe("Phase 5 complete-product workspace", () => {
     expect([...view.querySelectorAll(".rule-card")].some(el => el.textContent?.includes("Rule 90"))).toBe(false);
   });
 
-  it("shows storage diagnostics, plans then executes prunes, runs maintenance, and manages Tier A/B backups", async () => {
+  it("shows storage diagnostics, plans then executes prunes, runs maintenance, and manages backups", async () => {
     const { root, calls } = await setupPhase5Workspace();
     const view = await openSection(root, "Settings", "Storage");
     await flushAsync();
@@ -1395,35 +1396,35 @@ describe("Phase 5 complete-product workspace", () => {
     await clickAndFlush(button(view, "Run DB Maintenance"));
     expect(lastCall(calls, "POST", "/api/v1/storage/maintenance").csrf).toBe("csrf-p5");
 
-    await clickAndFlush(button(view, "Create Tier A Backup (JSON)"));
-    await clickAndFlush(button(view, "Create Tier B Backup (SQLite)"));
+    await clickAndFlush(button(view, "Back Up Settings Now"));
+    await clickAndFlush(button(view, "Back Up Full Catalog Now"));
     expect(calls.filter((c) => c.method === "POST" && c.url === "/api/v1/backups").map((c) => c.body)).toEqual([
       { tier: "tier_a" }, { tier: "tier_b" },
     ]);
-    const receipts = byLabel(view, "Backup receipts");
-    expect(receipts.textContent).toContain("backups/tier_a.bak");
-    expect(receipts.textContent).toContain("Tier B");
+    const receipts = byLabel(view, "Backups");
+    expect(receipts.textContent).toContain("tier_a.bak");
+    expect(receipts.textContent).toContain("Full catalog backup");
 
-    const restore = byLabel<HTMLTextAreaElement>(view, "Tier A bundle JSON");
+    const restore = [...view.querySelectorAll("label")].find(l => l.textContent?.startsWith("Or paste its text"))!.control as HTMLTextAreaElement;
     setFieldValue(restore, "{not json");
-    act(() => button(view, "Restore Tier A").click());
+    act(() => button(view, "Restore From File").click());
     expect(view.textContent).toContain("not valid JSON");
     const bundle = "{\"schema_version\":4,\"saved_searches\":[]}";
     setFieldValue(restore, bundle);
-    act(() => button(view, "Restore Tier A").click());
+    act(() => button(view, "Restore From File").click());
     expect(calls.some((c) => c.url === "/api/v1/backups/restore-tier-a")).toBe(false);
     await clickAndFlush(button(view, "Cancel"));
-    await clickAndFlush(button(view, "Restore Tier A"));
+    await clickAndFlush(button(view, "Restore From File"));
     setFieldValue(restore, bundle + " ");
-    expect(view.textContent).not.toContain("Confirm Restore Tier A");
+    expect(view.textContent).not.toContain("Confirm Restore From File");
     expect(calls.some(c => c.url.endsWith("/restore-tier-a"))).toBe(false);
     setFieldValue(restore, bundle);
-    await clickAndFlush(button(view, "Restore Tier A"));
-    await clickAndFlush(button(view, "Confirm Restore Tier A"));
+    await clickAndFlush(button(view, "Restore From File"));
+    await clickAndFlush(button(view, "Confirm Restore From File"));
     expect(lastCall(calls, "POST", "/api/v1/backups/restore-tier-a")).toMatchObject({
       csrf: "csrf-p5", body: { bundle_json: bundle },
     });
-    expect(view.textContent).toContain("Restored 17 row(s)");
+    expect(view.textContent).toContain("Settings restored: 17 entries.");
   });
 
   it("steps the preview with keyboard and buttons, runs a pausable slideshow, and downloads current media", async () => {

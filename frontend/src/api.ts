@@ -14,7 +14,9 @@ import type {
   PlaybackPolicyDto,
   PlaybackSeekDto,
   PlaybackSettingsDto,
+  BackupPolicyDto,
   BackupReceiptDto,
+  BackupsResponse,
   BackupTier,
   BookmarkDto,
   CacheStatsDto,
@@ -692,12 +694,25 @@ export class ApiClient {
     return this.request("POST", "/api/v1/storage/maintenance", {});
   }
 
-  listBackups(): Promise<{ receipts: BackupReceiptDto[] }> {
+  listBackups(): Promise<BackupsResponse> {
     return this.request("GET", "/api/v1/backups");
   }
 
   createBackup(tier: BackupTier): Promise<{ receipt: BackupReceiptDto }> {
     return this.request("POST", "/api/v1/backups", { tier });
+  }
+
+  saveBackupPolicy(policy: BackupPolicyDto): Promise<BackupsResponse> {
+    return this.request("PUT", "/api/v1/backups/policy", policy);
+  }
+
+  deleteBackup(receiptId: number): Promise<BackupsResponse> {
+    return this.request("DELETE", `/api/v1/backups/${encodeURIComponent(receiptId)}`);
+  }
+
+  /** Restores a settings backup from the backups folder. */
+  restoreBackup(receiptId: number): Promise<{ restored_rows: number; meta: QueryPublicationMeta }> {
+    return this.request("POST", `/api/v1/backups/${encodeURIComponent(receiptId)}/restore`, {});
   }
 
   restoreTierA(bundleJson: string): Promise<{ restored_rows: number; meta: QueryPublicationMeta }> {

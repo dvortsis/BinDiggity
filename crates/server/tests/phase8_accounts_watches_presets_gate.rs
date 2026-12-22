@@ -10,8 +10,8 @@ use bindiggity_engine::nntp::{Endpoint, Pool};
 use bindiggity_engine::storage::PrivateRootManager;
 use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimHandle, SimServer};
 use bindiggity_server::{
-    AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, automation, build_router,
-    random_256bit_hex,
+    AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, automation, backups_api,
+    build_router, random_256bit_hex,
 };
 use http::{Client, TempDir, send_http};
 use rustls::RootCertStore;
@@ -504,6 +504,117 @@ async fn automatic_backup_runs_once_a_day_behind_both_switches() {
     assert_eq!(count(f.get("backups").await), 1);
     automation::tick(&f.state, now() + 90_000, &mut None);
     assert_eq!(count(f.get("backups").await), 2);
+}
+
+#[tokio::test]
+async fn old_automatic_backups_are_removed_and_backups_made_by_hand_stay() {
+    let f = Fixture::start("backup_rotation").await;
+    let day = |n: i64| automation::tick(&f.state, now() + n * 90_000, &mut None);
+    let by_hand = f
+        .api("POST", "backups", Some(json!({"tier":"tier_a"})), 200)
+        .await["receipt"]
+        .clone();
+    assert_eq!(by_hand["origin"], "manual");
+    f.switch("auto_backup", true).await;
+    f.api(
+        "PUT",
+        "backups/policy",
+        Some(json!({"keep_settings":0,"keep_full":2})),
+        400,
+    )
+    .await;
+    let policy = json!({"keep_settings":2,"keep_full":2});
+    let view = f
+        .api("PUT", "backups/policy", Some(policy.clone()), 200)
+        .await;
+    assert_eq!(view["policy"], policy);
+    (1..=4).for_each(day);
+    let origins = |v: &Value| -> Vec<String> {
+        let rows = v["receipts"].as_array().unwrap().iter();
+        assert!(rows.clone().all(|r| r["file_present"] == true));
+        rows.map(|r| r["origin"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let view = f.get("backups").await;
+    assert_eq!(origins(&view), ["auto", "auto", "manual"]);
+    assert!(view["status"]["settings"]["last_auto_utc"].is_i64());
+    let files = || {
+        std::fs::read_dir(f.root.path().join("backups"))
+            .unwrap()
+            .count()
+    };
+    assert_eq!(files(), 3);
+
+    f.switch("auto_backup_cleanup", false).await;
+    (5..=6).for_each(day);
+    assert_eq!(files(), 5, "with the switch off, all of them stay");
+
+    let path = format!("backups/{}", by_hand["receipt_id"]);
+    let restored = f
+        .api("POST", &format!("{path}/restore"), Some(json!({})), 200)
+        .await;
+    assert!(restored["restored_rows"].as_u64().unwrap() > 0);
+    let switches = f.get("automation/switches").await;
+    let backup = switches["switches"].as_array().unwrap().iter();
+    let backup = backup.clone().find(|s| s["switch_key"] == "auto_backup");
+    assert_eq!(
+        backup.unwrap()["enabled"],
+        false,
+        "as it was when backed up"
+    );
+
+    let left = f.api("DELETE", &path, None, 200).await;
+    assert_eq!(origins(&left), ["auto"; 4]);
+    f.api("DELETE", &path, None, 404).await;
+    f.api("POST", &format!("{path}/restore"), Some(json!({})), 404)
+        .await;
+}
+
+#[tokio::test]
+async fn a_full_backup_is_made_weekly_only_when_asked_for_and_no_job_runs() {
+    let f = Fixture::start("backup_full").await;
+    let run = |days: i64| backups_api::back_up_catalog(&f.state, now() + days * 86_400).unwrap();
+    let state = |v: Value| {
+        (
+            v["receipts"].as_array().unwrap().len(),
+            v["status"]["full"].clone(),
+        )
+    };
+    run(0);
+    let (count, status) = state(f.get("backups").await);
+    assert_eq!(
+        (count, &status["problem"]),
+        (0, &Value::Null),
+        "off by default"
+    );
+
+    f.switch("auto_backup_full", true).await;
+    let running = |running: bool| {
+        let job = if running {
+            "INSERT INTO durable_jobs(job_id,kind,state,payload_json,created_at_utc,updated_at_utc)
+             VALUES(900,'header_crawl','running','{}',0,0)"
+        } else {
+            "DELETE FROM durable_jobs WHERE job_id=900"
+        };
+        let db = rusqlite::Connection::open(f.root.path().join("catalog/catalog.db")).unwrap();
+        db.execute(job, []).unwrap();
+    };
+    running(true);
+    run(0);
+    let (count, status) = state(f.get("backups").await);
+    assert_eq!((count, &status["problem"]), (0, &json!("jobs_running")));
+    running(false);
+    run(0);
+    run(6);
+    let view = f.get("backups").await;
+    assert_eq!(view["receipts"][0]["tier"], "tier_b");
+    assert_eq!(view["receipts"][0]["origin"], "auto");
+    assert_eq!(view["running"], Value::Null);
+    let (count, status) = state(view);
+    assert_eq!((count, &status["problem"]), (1, &Value::Null));
+    (1..=3).for_each(|week| run(week * 8));
+    let (count, _) = state(f.get("backups").await);
+    assert_eq!(count, 2, "the newest two are kept");
 }
 
 #[tokio::test]

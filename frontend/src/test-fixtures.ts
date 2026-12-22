@@ -1,4 +1,4 @@
-import type { FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, WorkScheduleResponse } from "./contracts";
+import type { BackupKindStatusDto, BackupsResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, WorkScheduleResponse } from "./contracts";
 
 export const workSchedule: WorkScheduleResponse = {
   schedule: {
@@ -25,3 +25,9 @@ export const videoFile = {
   file_id: "9", content_type: "videos", display_filename: "holiday.mkv", extension: "mkv",
   known_bytes: 1024, completeness: "complete", availability: "available",
 } as FileRowDto;
+
+const quiet: BackupKindStatusDto = { last_auto_utc: null, problem: null, problem_at_utc: null };
+export const noBackups: BackupsResponse = {
+  receipts: [], policy: { keep_settings: 7, keep_full: 2 }, status: { settings: quiet, full: quiet },
+  full_backup_bytes: 38_000_000_000, running: null,
+};

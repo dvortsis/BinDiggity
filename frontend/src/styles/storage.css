@@ -1,0 +1,15 @@
+/* Storage settings: backups and space on the disk. */
+.setting > .setting-more { grid-column: 2; margin-block-start: var(--space-2); }
+.setting-more input[type="number"] { max-width: 8rem; }
+.setting-more > p { margin-block: var(--space-2) 0; }
+
+.inventory-row > .grow > details { margin-block-start: var(--space-1); font-size: .85rem; }
+.inventory-row > .grow > details > :not(summary) { margin-block: var(--space-2) 0; }
+.inventory-row details code { display: block; overflow-wrap: anywhere; user-select: all; }
+.backup-facts { display: grid; gap: var(--space-1); margin: 0; }
+.backup-facts > div { display: flex; flex-wrap: wrap; gap: 0 var(--space-2); }
+.backup-facts dt { color: var(--muted); }
+.backup-facts dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.panel-footer[open] > .form-actions { margin-block-start: var(--space-3); }
+.panel > .backup-actions { margin-block: var(--space-4) var(--space-3); }
+.backup-actions + p { font-size: .9rem; }

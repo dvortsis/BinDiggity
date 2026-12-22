@@ -386,8 +386,18 @@ fn schema_five_upgrades_existing_searches_in_place() {
             [&query],
         )
         .unwrap();
+    handle
+        .conn
+        .execute_batch("INSERT INTO backup_receipts VALUES(1,'tier_a','old.json','00',1,4,0);")
+        .unwrap();
     drop(handle);
     let catalog = SqliteCatalog::open(&path).unwrap();
+    let origin = crate::storage::lifecycle::list_backup_receipts(&catalog).unwrap()[0].origin;
+    assert_eq!(
+        origin,
+        crate::storage::lifecycle::BackupOrigin::Manual,
+        "a backup from before 0015 is never removed automatically"
+    );
     let searches = catalog.list_saved_searches().unwrap();
     assert_eq!(searches[0].search_id, 9);
     assert_eq!(searches[0].thread_config_json, None);
@@ -402,7 +412,7 @@ fn schema_five_upgrades_existing_searches_in_place() {
     );
     assert_eq!(
         count(&catalog, "SELECT max(version) FROM schema_migrations"),
-        14
+        15
     );
     drop(catalog);
     std::fs::remove_dir_all(base).unwrap();
@@ -465,7 +475,7 @@ fn an_upgrade_that_cannot_finish_changes_nothing() {
     let catalog = SqliteCatalog::open(&path).unwrap();
     assert!(count(&catalog, "PRAGMA foreign_keys") == 1);
     let new = state(&catalog.lock().unwrap().conn);
-    assert_eq!((new.0, &new.2), (14, &old.2));
+    assert_eq!((new.0, &new.2), (15, &old.2));
     drop(catalog);
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -638,7 +648,7 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     // Ordered migrations are applied exactly once and the initial publication is revision 1.
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM schema_migrations"),
-        12
+        13
     );
     for table in [
         "newsgroup_directory",
@@ -681,7 +691,7 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     }
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM automation_switches"),
-        9
+        11
     );
     let meta = fx.catalog.current_publication_meta().unwrap();
     assert_eq!(meta.semantic_version, CURRENT_SEMANTIC_VERSION);
@@ -711,7 +721,7 @@ fn sqlite_catalog_reopen_preserves_schema_and_revision() {
     let reopened = SqliteCatalog::open(&base.join("catalog")).unwrap();
     assert_eq!(
         count(&reopened, "SELECT count(*) FROM schema_migrations"),
-        12
+        13
     );
     assert_eq!(
         reopened

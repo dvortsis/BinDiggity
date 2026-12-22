@@ -6,9 +6,7 @@ use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::schedule::ScheduleStore;
 use bindiggity_engine::policies::PolicyEngine;
 use bindiggity_engine::watches::Watches;
-use bindiggity_engine::{
-    accounts, archives, duplicates::DownloadHistory, storage, storage::lifecycle,
-};
+use bindiggity_engine::{accounts, archives, duplicates::DownloadHistory, storage};
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,7 +35,7 @@ fn optional_switch(state: &AppState, key: &str) -> Result<bool, ContractError> {
 
 /// The same for daily work, which waits while automatic work is paused or during quiet hours.
 /// Work that follows one user action does not wait, because nothing would start it again later.
-fn daily_switch(state: &AppState, key: &str) -> Result<bool, ContractError> {
+pub(crate) fn daily_switch(state: &AppState, key: &str) -> Result<bool, ContractError> {
     Ok(optional_switch(state, key)?
         && ScheduleStore(&state.catalog)
             .load()?
@@ -90,7 +88,10 @@ pub fn tick(state: &AppState, now: i64, last_maintenance: &mut Option<i64>) {
     report("apply usage resets", apply_resets(state, now));
     report("apply bandwidth cap", apply_bandwidth(state));
     report("evaluate watches", evaluate_watches(state));
-    report("automatic backup", back_up(state, now));
+    report(
+        "settings backup",
+        crate::backups_api::back_up_settings(state, now),
+    );
     report(
         "automatic maintenance",
         maintain(state, now, last_maintenance),
@@ -121,24 +122,15 @@ fn evaluate_watches(state: &AppState) -> Result<(), ContractError> {
     Ok(())
 }
 
-/// One Tier A backup a day. Backups are never deleted automatically.
-fn back_up(state: &AppState, now: i64) -> Result<(), ContractError> {
-    let Some(root) = state.media_coordinator.storage_root() else {
-        return Ok(());
-    };
-    if !daily_switch(state, "auto_backup")? {
-        return Ok(());
-    }
-    let recent = lifecycle::list_backup_receipts(&state.catalog)?
-        .iter()
-        .any(|r| r.tier == "tier_a" && r.created_at_utc > now - DAY);
-    if !recent {
-        lifecycle::create_tier_a_backup(&root, &state.catalog)?;
-        state
-            .events
-            .publish("backup_created", json!({"tier":"tier_a"}));
-    }
-    Ok(())
+pub(crate) fn jobs_running(state: &AppState) -> Result<bool, ContractError> {
+    state.catalog.with_reader(|db| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM durable_jobs WHERE state='running')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| ContractError::Persistence(e.to_string()))
+    })
 }
 
 /// Checkpoints and optimizes the catalog once a day, while no job is running.
@@ -148,15 +140,7 @@ fn maintain(state: &AppState, now: i64, last: &mut Option<i64>) -> Result<(), Co
     if now - last_time < DAY || !daily_switch(state, "auto_maintenance")? {
         return Ok(());
     }
-    let busy = state.catalog.with_reader(|db| {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM durable_jobs WHERE state='running')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(|e| ContractError::Persistence(e.to_string()))
-    })?;
-    if !busy {
+    if !jobs_running(state)? {
         *last = Some(now);
         state.catalog.run_maintenance()?;
     }

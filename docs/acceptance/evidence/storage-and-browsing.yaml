@@ -57,3 +57,12 @@ entries:
   tests:
   - crates/engine/src/catalog/tests.rs::synthetic_corpus_is_deterministic_and_seed_sensitive
   gap: Measured from 1 to 100 million articles, thread expansion only up to 10 million. 1 billion and mixed media or download load were not run.
+- id: SRL-031
+  status: partial
+  tests:
+  - crates/engine/src/storage/backup_upkeep.rs::old_automatic_backups_go_and_backups_made_by_hand_stay
+  - crates/engine/src/storage/backup_upkeep.rs::damaged_and_missing_backups_do_not_count_as_kept
+  - crates/engine/src/storage/backup_upkeep.rs::a_backup_is_due_once_per_period_and_a_failure_waits_an_hour
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::old_automatic_backups_are_removed_and_backups_made_by_hand_stay
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::a_full_backup_is_made_weekly_only_when_asked_for_and_no_job_runs
+  gap: No monthly recovery points, no second destination on another disk and no automatic restore drill.
