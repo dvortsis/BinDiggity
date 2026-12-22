@@ -35,6 +35,7 @@ unsafe extern "system" {
         length: u32,
         needed: *mut u32,
     ) -> i32;
+    fn SetTokenInformation(token: Ptr, class: i32, buffer: *const c_void, length: u32) -> i32;
     fn ConvertSidToStringSidW(sid: Ptr, string: *mut *mut u16) -> i32;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         string: *const u16,
@@ -92,12 +93,20 @@ fn sid_string(sid: Ptr) -> io::Result<String> {
     }
 }
 
-fn current_sid() -> io::Result<String> {
+const TOKEN_QUERY: u32 = 0x8;
+const TOKEN_ADJUST_DEFAULT: u32 = 0x80;
+
+fn process_token(access: u32) -> io::Result<OwnedHandle> {
     let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } == 0 {
+    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// The process token's TOKEN_USER. It begins with a pointer to the user SID,
+/// which is stored later in the same buffer.
+fn token_user(token: &OwnedHandle) -> io::Result<Vec<usize>> {
     let mut len = 0;
     unsafe {
         GetTokenInformation(token.as_raw_handle(), 1, null_mut(), 0, &mut len);
@@ -118,8 +127,36 @@ fn current_sid() -> io::Result<String> {
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(buffer)
+}
+
+fn current_sid() -> io::Result<String> {
+    let user = token_user(&process_token(TOKEN_QUERY)?)?;
     // TOKEN_USER begins with SID_AND_ATTRIBUTES.Sid.
-    sid_string(unsafe { *buffer.as_ptr().cast::<Ptr>() })
+    sid_string(unsafe { *user.as_ptr().cast::<Ptr>() })
+}
+
+/// Makes the current user the owner of files this process creates from now on.
+///
+/// An elevated administrator's token defaults new objects to the Administrators
+/// group, so files inside a root it had just created would fail [`verify`].
+/// Changing the default keeps that check strict instead of accepting the group.
+pub(super) fn own_new_files() -> io::Result<()> {
+    let token = process_token(TOKEN_QUERY | TOKEN_ADJUST_DEFAULT)?;
+    let user = token_user(&token)?;
+    // TOKEN_OWNER (class 4) is a single SID pointer, the first field of TOKEN_USER.
+    let set = unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            4,
+            user.as_ptr().cast(),
+            size_of::<Ptr>() as u32,
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) fn create(path: &Path) -> io::Result<()> {

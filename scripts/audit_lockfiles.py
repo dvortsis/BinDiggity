@@ -177,7 +177,8 @@ def main() -> int:
             continue
         npm_allowed = allowed | {"MIT-0"}
         if entry.get("dev") is True:
-            npm_allowed.add("CC-BY-4.0")
+            # Test and build tools only; nothing here ships. BlueOak-1.0.0 is permissive.
+            npm_allowed |= {"CC-BY-4.0", "BlueOak-1.0.0"}
         if not license_allowed(license_id, npm_allowed):
             errors.append(f"{path}: unapproved npm license {license_id!r}")
 

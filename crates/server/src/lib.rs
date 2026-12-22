@@ -15,14 +15,6 @@ pub use sse::EventBus;
 pub use static_ui::build_router_with_static_ui;
 pub use worker::JobRunner;
 
-pub fn health_status() -> bindiggity_contracts::HealthResponse {
-    bindiggity_contracts::HealthResponse {
-        status: "ok".to_string(),
-        sqlite_version_number: bindiggity_engine::catalog::containment::MIN_SQLITE_VERSION_NUMBER,
-        sqlite_version_string: "phase1-server".to_string(),
-        catalog_revision: 0,
-    }
-}
 pub use bindiggity_engine::storage::DualRootConfig;
 
 /// Resolve the cold root from the `BINDIGGITY_COLD_ROOT` value. Unset or empty (as Unraid passes

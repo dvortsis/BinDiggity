@@ -3,11 +3,13 @@ name = "bindiggity-nntp-sim"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish = false
 
 [dependencies]
 flate2.workspace = true
 rcgen.workspace = true
-rustls.workspace = true
+# The simulator deliberately uses a different crypto backend from the client.
+rustls = { workspace = true, features = ["ring"] }
 rustls-pki-types.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
