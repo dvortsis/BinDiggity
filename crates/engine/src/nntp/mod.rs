@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -119,6 +119,8 @@ struct PoolInner {
     permits: Arc<Semaphore>,
     /// Callers blocked in `acquire` because every connection is leased.
     waiting: AtomicUsize,
+    /// How often long-running work went on without a connection it could have used.
+    shortages: AtomicU64,
     idle: Mutex<Vec<(Instant, Session)>>,
     /// The last search for a date window in each group, to continue or reuse.
     date_searches: Mutex<BTreeMap<String, (Instant, DateSearch)>>,
@@ -166,6 +168,7 @@ impl Pool {
             name,
             permits: Arc::new(Semaphore::new(max_connections.get())),
             waiting: AtomicUsize::new(0),
+            shortages: AtomicU64::new(0),
             idle: Mutex::default(),
             date_searches: Mutex::default(),
         })))
@@ -211,6 +214,17 @@ impl Pool {
             .acquire_owned()
             .await
             .map_err(|_| Error::Interrupted)
+    }
+
+    /// Running count of the times a crawl had a request ready and no connection to
+    /// send it on. Crawls do not wait for connections, so `contended` stays false;
+    /// whoever tunes the connection limit has to look at this as well.
+    pub fn shortages(&self) -> u64 {
+        self.0.shortages.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_shortage(&self) {
+        self.0.shortages.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Reserve a connection only when at least one more stays free for others.

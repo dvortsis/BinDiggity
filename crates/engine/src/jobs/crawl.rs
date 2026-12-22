@@ -1634,8 +1634,10 @@ impl CrawlSession<'_> {
                 } else if let Some(reserved) = self.pool.reserve_beyond_last() {
                     Connection::Reserved(reserved)
                 } else if fetches.is_empty() {
+                    self.pool.note_shortage();
                     Connection::Wait
                 } else {
+                    self.pool.note_shortage();
                     break;
                 };
                 let range = page.pop_front().expect("nonempty page");

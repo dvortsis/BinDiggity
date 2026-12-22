@@ -1407,6 +1407,8 @@ async fn crawl_outgrows_a_provider_that_is_slow_to_answer_and_remembers_its_spee
     // 120 requests of 500 headers without growing, plus a few to connect.
     let sent = requests.load(Ordering::Acquire) - before;
     assert!(sent < 60, "{sent} requests");
+    // It left the last connection free and said that it could have used it.
+    assert!(pool.shortages() > 0);
     let speed = db.crawl_speed(ProviderEndpointId(1)).unwrap().unwrap();
     assert!(speed > 1_000, "{speed}/s");
     assert!(sizing().await.speed_measured);
