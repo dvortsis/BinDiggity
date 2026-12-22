@@ -27,6 +27,9 @@ pub struct YencDecoder<W> {
     scratch: Vec<u8>,
     finished: bool,
     failed: bool,
+    /// Upper bound on decoded bytes accepted for one part, independent of the
+    /// size the (untrusted) article declares for itself.
+    max_part_bytes: u64,
 }
 
 type Fields<'a> = BTreeMap<&'a str, &'a str>;
@@ -74,7 +77,14 @@ impl<W: Write> YencDecoder<W> {
             scratch: Vec::new(),
             finished: false,
             failed: false,
+            max_part_bytes: u64::MAX,
         }
+    }
+
+    /// Rejects any part whose declared or decoded length exceeds `max_part_bytes`.
+    pub fn with_max_part_bytes(mut self, max_part_bytes: u64) -> Self {
+        self.max_part_bytes = max_part_bytes;
+        self
     }
 
     pub fn push_line(&mut self, line: &[u8]) -> Result<()> {
@@ -134,6 +144,9 @@ impl<W: Write> YencDecoder<W> {
             return Ok(());
         }
         let expected = header.part.range.end - header.part.range.start;
+        if expected > self.max_part_bytes {
+            return Err(DecodeError::Bounds);
+        }
         if let Some(raw) = line.strip_prefix(b"=yend ") {
             let f = fields(raw)?;
             if required(&f, "size")? != self.written || self.written != expected {
@@ -213,6 +226,24 @@ mod tests {
             decoder.push_line(line)?;
         }
         decoder.finish()
+    }
+
+    #[test]
+    fn part_larger_than_cap_is_rejected_before_any_byte_is_buffered() {
+        let data = every_byte(4096);
+        let crc = crc32fast::hash(&data);
+        let lines = single_part(&data, format!("=yend size=4096 crc32={crc:08x}"));
+        let mut decoder = YencDecoder::new(Vec::new()).with_max_part_bytes(4095);
+        decoder.push_line(&lines[0]).unwrap();
+        assert!(matches!(
+            decoder.push_line(&lines[1]),
+            Err(DecodeError::Bounds)
+        ));
+        let mut decoder = YencDecoder::new(Vec::new()).with_max_part_bytes(4096);
+        for line in &lines {
+            decoder.push_line(line).unwrap();
+        }
+        assert_eq!(decoder.finish().unwrap().1, data);
     }
 
     fn every_byte(len: usize) -> Vec<u8> {

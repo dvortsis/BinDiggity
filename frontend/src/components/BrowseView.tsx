@@ -363,7 +363,7 @@ function Results(props: BrowseViewProps & {
           {(scopeGroup || set?.set_tag) && <span>{scopeGroup ? "Group" : "Tag"}: <b>{scopeGroup ?? set?.set_tag}</b></span>}
         </div>
         <div className="card-facts">{facts.filter(Boolean).map((fact, i) => <span key={i}>{fact}</span>)}</div>
-        {file && file.availability !== "available" && <span className="status-banner">{file.availability.replaceAll("_", " ")}</span>}
+        {file && file.availability !== "available" && <span className="status-banner">Availability: {file.availability.replaceAll("_", " ")}</span>}
       </div>
     </article>;
   }

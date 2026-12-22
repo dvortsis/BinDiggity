@@ -4,3 +4,10 @@ frontend/dist/
 .git/
 UsenetData/
 scratch/
+UsenetCold/
+bindiggity-data/
+schmoozenet-data/
+docs/
+audit-report/
+.github/
+*.md

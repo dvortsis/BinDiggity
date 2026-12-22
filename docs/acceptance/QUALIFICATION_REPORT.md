@@ -1,5 +1,7 @@
 # Phase 0–6 Qualification Report
 
+> **Read this first (2026-12-22 audit).** This report is a historical record of the phase gates at `35c87b2`. "Qualified" here means the gate suites passed and an independent review approved; it does not mean each of the 401 requirements was verified, and the acceptance matrix carries no per-requirement evidence. Binary, cookie and variable names beginning `schmooze` are the pre-rename names of the `bindiggity` equivalents. Current status: [PLAN_AMENDMENTS_v21.1.md](../specifications/PLAN_AMENDMENTS_v21.1.md).
+
 **Status:** Qualified (`REVIEW_VERDICT: APPROVED`, Claude session `205e5d78-e09c-4fc7-b711-13ee473a7dd6`) on integrated code baseline `35c87b2`.  
 **Traceability:** `validate_traceability.py` passed cleanly with **401 unique requirements**, **411 acceptance matrix checks**, **0 empty-set mandatory requirements**, and **0 consistency errors** on `35c87b2`.  
 [Requirements registry](../requirements/registry.yaml) · [Acceptance matrix](test_matrix.yaml) · [Integrated checkpoint](../orchestration/checkpoint.md)

@@ -4,6 +4,7 @@ import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, Galler
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
   type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr, type SortKey } from "../contracts";
 import { ignoreKey } from "./interaction";
+import { normalizePredicateText } from "./queryValidation";
 
 export interface BrowseQuery {
   ast: QueryAst;
@@ -173,7 +174,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
         <form onSubmit={e => {
           e.preventDefault();
           if (contains.trim()) {
-            setSelectors([...selectors, { node: "leaf", value: { op: "contains", field, value: contains.trim() } }]);
+            setSelectors([...selectors, { node: "leaf", value: { op: "contains", field, value: normalizePredicateText(field, contains.trim()) } }]);
             setContains("");
           }
         }}>

@@ -27,7 +27,7 @@ export function ArchiveEntriesTable({ entries }: { entries: ArchiveEntryDto[] })
   return (
     <table className="data-table" aria-label="Archive members">
       <thead>
-        <tr><th>Member</th><th>Format</th><th>Size</th><th>Packed</th><th>Encrypted</th></tr>
+        <tr><th scope="col">Member</th><th scope="col">Format</th><th scope="col">Size</th><th scope="col">Packed</th><th scope="col">Encrypted</th></tr>
       </thead>
       <tbody>
         {entries.map((e) => (
@@ -161,7 +161,7 @@ export function NzbArchivesView({ client, selectedFileIds, onCatalogChanged, onT
               <dt>Already-known articles</dt><dd>{preview.existing_article_overlaps}</dd>
             </dl>
             <table className="data-table" aria-label="NZB preview files">
-              <thead><tr><th>File</th><th>Type</th><th>Groups</th><th>Segments</th><th>Size</th></tr></thead>
+              <thead><tr><th scope="col">File</th><th scope="col">Type</th><th scope="col">Groups</th><th scope="col">Segments</th><th scope="col">Size</th></tr></thead>
               <tbody>
                 {(preview.files ?? []).map((f, idx) => (
                   <tr key={`${idx}:${f.subject}`}>

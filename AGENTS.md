@@ -3,6 +3,7 @@
 ## Authority & Scope
 - **Authoritative Prose Spec:** [USENET_BROWSER_MASTER_PLAN_v21.md](docs/specifications/USENET_BROWSER_MASTER_PLAN_v21.md) (401 unique requirements across 13 families).
 - **Traceability Authority:** [registry.yaml](docs/requirements/registry.yaml) and [test_matrix.yaml](docs/acceptance/test_matrix.yaml), validated by `python scripts/validate_traceability.py`.
+- **Plan amendments & current status:** [PLAN_AMENDMENTS_v21.1.md](docs/specifications/PLAN_AMENDMENTS_v21.1.md) records what is implemented, corrections to the plan and the remaining roadmap. The v21 file stays byte-identical because the registry is bound to its SHA-256. The latest audit is in [audit-report/](audit-report/FINAL_AUDIT_REPORT.md).
 - **Dev-Time AI Override:** Per explicit user direction, Codex subagents (up to 4 concurrent) and Antigravity are used strictly as **development tools**. The shipped **BinDiggity** runtime MUST contain **zero** AI/LLM/ML libraries, models, or external AI services (PRD-013, DEP-013).
 
 ## Canonical Repository Layout
@@ -10,9 +11,10 @@
 - `crates/engine/` — Core modular monolith (`nntp`, `catalog`, `reconstruction`, `query`, `grouping`, `retrieval`, `media`, `downloads`, `jobs`, `policies`, `storage`).
 - `crates/media-worker/` — Dedicated OS-sandboxed media decoder binary (`AppContainer` + `JobObject` on Windows; `Landlock` + `seccomp-bpf` + `RLIMIT_*` + `PR_SET_PDEATHSIG` on Linux).
 - `crates/server/` — Axum HTTP + SSE + RFC 9110 Range server & unified same-origin auth.
-- `crates/desktop/` — Tauri 2 native bootstrap (Win32 pre-WebView root picker, private `WebView2`, detached windows).
+- `crates/cold-store/` — RocksDB cold tier with a contained C++ filesystem shim. Linked but **not opened by the shipped runtime** (see [PLAN_AMENDMENTS_v21.1.md](docs/specifications/PLAN_AMENDMENTS_v21.1.md) §2).
+- `crates/desktop/` — `bindiggity-app` binary: configuration, private-root selection (Win32 folder picker), media-worker broker, health check. The Tauri 2 / WebView2 shell is **planned, not implemented**; the UI is opened in a browser today.
 - `migrations/` — `0001_init.sql` frozen by Lead at Phase 0 exit; `0002+` owned by `catalog` module owner.
-- `frontend/` — Shared React + TypeScript + Vite + Radix + TanStack + Vitest + Playwright + axe-core.
+- `frontend/` — Shared React + TypeScript + Vite, tested with Vitest + jsdom. Radix, TanStack, Playwright and axe-core are named in the plan but are **not** dependencies.
 - `tests/{nntp-sim,oracle,fixtures,integration}/` — Independent test infrastructure (never authored by the implementation worker under test).
 
 ## Worker Rules

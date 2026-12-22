@@ -4,22 +4,44 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  rust-and-traceability:
-    runs-on: windows-latest
+  rust:
+    # Linux is the only job that compiles and tests the Landlock/seccomp media
+    # sandbox, the container filesystem checks and the cfg(unix) storage code
+    # that ships in the Docker image. Windows covers DPAPI, AppContainer and NTFS.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.1
-          components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # rust-toolchain.toml pins the compiler (1.99.1) and its components.
+      - run: rustup toolchain install
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Several suites launch bindiggity-app and bindiggity-media-worker, which
+      # `cargo test` does not build on its own.
+      - run: cargo build --workspace --bins --locked
+      - run: cargo test --workspace --locked
+
+  traceability-and-frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4bc6e92ca17e3
         with:
           python-version: "3.12"
-      - run: pip install pyyaml
+      - run: pip install pyyaml==6.0.3
       - run: python scripts/validate_traceability.py
       - run: python scripts/audit_lockfiles.py
       - name: Frontend build & test
@@ -28,3 +50,8 @@ jobs:
           npm ci
           npm run build
           npm test
+      # Only packages that ship in the built UI gate the build; the known
+      # advisories are in the test toolchain (see audit-report F-026).
+      - name: Audit shipped npm dependencies
+        working-directory: frontend
+        run: npm audit --omit=dev

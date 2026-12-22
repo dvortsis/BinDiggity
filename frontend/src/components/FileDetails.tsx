@@ -3,6 +3,7 @@ import { type ApiClient, errorText } from "../api";
 import type { ArchiveEntryDto, DecimalId, FileRowDto } from "../contracts";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { ConfirmButton } from "./ConfirmButton";
+import { formatBytes } from "./StorageBackupPanel";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
 import type { UndoNotice } from "./UndoToast";
 
@@ -55,8 +56,8 @@ export function FileMetadata({ file }: { file: FileRowDto }) {
   const rows = [
     ["File ID", file.file_id], ["Filename", file.display_filename], ["Subject", file.normalized_subject],
     ["Sender", file.normalized_sender], ["Type", file.content_type], ["Extension", file.extension],
-    ["Size", file.known_bytes === null ? null : file.known_bytes + " bytes"],
-    ["Posted", file.post_date_utc === null ? null : new Date(file.post_date_utc * 1000).toUTCString()],
+    ["Size", file.known_bytes === null ? null : `${formatBytes(file.known_bytes)} (${file.known_bytes.toLocaleString()} bytes)`],
+    ["Posted", file.post_date_utc === null ? null : new Date(file.post_date_utc * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })],
     ["Completeness", COMPLETENESS[file.completeness]?.label ?? file.completeness.replaceAll("_", " ")],
     ["Availability", file.availability.charAt(0).toUpperCase() + file.availability.slice(1).replaceAll("_", " ")],
   ];

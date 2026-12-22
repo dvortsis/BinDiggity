@@ -54,3 +54,12 @@ export function readSavedQuery(json: string): QueryAst {
     !Number.isInteger(ast.page_size) || ast.page_size <= 0 || !Number.isInteger(ast.timezone_offset_secs)) throw new Error("Malformed saved query.");
   return ast;
 }
+
+/**
+ * Sender, subject and extension are stored lowercased by the catalog and
+ * predicates compare exactly, so text typed with a capital letter would never
+ * match. Fold those operands the same way before they reach the server.
+ */
+export function normalizePredicateText(field: string, value: string): string {
+  return field === "sender" || field === "subject" || field === "extension" ? value.toLowerCase() : value;
+}

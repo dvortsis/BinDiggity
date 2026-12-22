@@ -4,7 +4,7 @@
 **Requirements:** `PRD-013`, `DEP-001`..`DEP-020`, `SEC-012`..`SEC-017`
 
 ## 1. Decision Summary
-Build **schmoozeNET** as a **new local-first Rust + React/TypeScript modular monolith** using **selective permissive library reuse** (`Approach 4 / Selective Reuse`), rather than forking `NewzDeck`, `nzbfast`, `rustnzb`, `SABnzbd`, `NZBGet`, `Pan`, `Usenet-dl`, or `NzbDAV`.
+Build **BinDiggity** (formerly schmoozeNET) as a **new local-first Rust + React/TypeScript modular monolith** using **selective permissive library reuse** (`Approach 4 / Selective Reuse`), rather than forking `NewzDeck`, `nzbfast`, `rustnzb`, `SABnzbd`, `NZBGet`, `Pan`, `Usenet-dl`, or `NzbDAV`.
 
 ## 2. Foundation & Reference Application Evaluation
 
@@ -37,3 +37,17 @@ Build **schmoozeNET** as a **new local-first Rust + React/TypeScript modular mon
 | **Desktop Bootstrap** | `tauri` (`2.x` stable) + Win32 / Linux syscalls | `tauri 2.x` (`Apache-2.0 OR MIT`) | Pre-WebView Win32 folder picker before WebView2 starts (`SEC-016`). |
 | **Frontend** | React, TypeScript, Vite, Radix UI, TanStack Table/Virtual/Query, Lucide, Vitest, Playwright, axe-core | Permissive (`MIT`) | Bundled assets/fonts only (`SEC-011`, `PRD-011`). |
 | **Testing** | `proptest`, `cargo-test` / `nextest` | `proptest 1.12.0` (`MIT OR Apache-2.0`) | Zero AI/LLM/ML crates anywhere in `Cargo.lock` or `package-lock.json` (`DEP-013`). |
+
+## Amendments (2026-12-22 audit)
+
+The table above is the Phase 0 evaluation. The code has since diverged; these entries are the current truth.
+
+| Responsibility | Actual | Note |
+|---|---|---|
+| NNTP client | Custom thin `tokio` + `tokio-rustls` client in `crates/engine/src/nntp` | `nntp-rs` was evaluated and not adopted. |
+| Catalog | `rusqlite 0.44.0` with `bundled`, `backup`, `vtab`, `functions` | FTS5 and `dbstat` are asserted from `PRAGMA compile_options` at startup. |
+| Cold tier | `rocksdb =0.25.0` / `librocksdb-sys =0.19.0` (RocksDB 11.8.1, static, LZ4 + zstd; `Apache-2.0`) plus a C++ `FileSystemWrapper` shim | Added for the unlimited-articles work. Linked but not opened by the shipped runtime; its adoption is an open owner decision (plan amendments §2). |
+| Logging | `tracing 0.1` + `tracing-subscriber 0.3` (`MIT`), `fmt` + `env-filter` to stderr | Added by the audit; before it no subscriber was installed and all events were dropped. Level via `BINDIGGITY_LOG` (default `info`). |
+| Desktop bootstrap | Win32 folder picker and loopback bootstrap in `crates/desktop` | `tauri` is not a dependency; the WebView2 shell is planned. |
+| Frontend | React 19, TypeScript, Vite 6, Vitest 3, jsdom | Radix, TanStack, Lucide, Playwright and axe-core are not dependencies. |
+| TLS crypto provider | `rustls` builds both `ring` and `aws-lc-rs`; the engine selects `aws_lc_rs` explicitly | Consolidating on one provider is a low-priority cleanup. |

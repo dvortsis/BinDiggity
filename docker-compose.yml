@@ -1,6 +1,10 @@
 services:
   bindiggity:
     build: .
+    restart: unless-stopped
+    # Shutdown re-queues the running job and waits up to 8 s for it to stop.
+    stop_grace_period: 20s
+    pids_limit: 256
     user: "10001:10001"
     read_only: true
     cap_drop: [ALL]

@@ -27,8 +27,8 @@ use bindiggity_engine::nntp::Pool;
 use bindiggity_engine::policies::{PolicySyncCursor, PolicySyncDelta};
 use bindiggity_engine::query::QueryInputs;
 use bindiggity_engine::storage::{
-    PrivateRootManager, ProviderPoolBuildResult, build_provider_pools, remove_endpoint_credentials,
-    set_endpoint_credentials,
+    FilesystemIntentManager, PrivateRootManager, ProviderPoolBuildResult, build_provider_pools,
+    remove_endpoint_credentials, set_endpoint_credentials,
 };
 use bindiggity_engine::{archives, nzb, policies::PolicyEngine, storage::lifecycle};
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,20 @@ impl AppState {
         let _claims = self.jobs_runner.lock_claims();
         self.media_coordinator
             .attach_storage_and_pools(root.clone(), pools);
+        // Finish or abandon download publications interrupted by a crash, and
+        // reclaim their `.inflight` residue. One unrecoverable intent must not
+        // keep the application from starting, so a failure is reported and skipped.
+        match FilesystemIntentManager::new(&root, &self.catalog).reconcile_intents() {
+            Ok(counts) => tracing::info!(
+                finalized = counts.finalized,
+                abandoned = counts.abandoned,
+                conflicts = counts.conflicts,
+                unsafe_paths = counts.unsafe_paths,
+                residuals_removed = counts.residuals_removed,
+                "reconciled interrupted download publications"
+            ),
+            Err(err) => tracing::warn!(error = %err, "download publication recovery failed"),
+        }
         let recovered = PolicyEngine(&self.catalog).recover_pending_local_deletions(&root)?;
         for id in &recovered.deleted_file_ids {
             self.media.evict(*id);

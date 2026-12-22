@@ -199,7 +199,7 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
         {!receipts && !backups.error && <p role="status">Loading backup receipts…</p>}
         {receipts && (receipts.length === 0 ? <p className="status-banner">No backup receipts.</p> : (
           <table className="data-table" aria-label="Backup receipts">
-            <thead><tr><th>#</th><th>Tier</th><th>Path</th><th>Size</th><th>BLAKE3</th><th>Schema</th><th>Created</th></tr></thead>
+            <thead><tr><th scope="col">#</th><th scope="col">Tier</th><th scope="col">Path</th><th scope="col">Size</th><th scope="col">BLAKE3</th><th scope="col">Schema</th><th scope="col">Created</th></tr></thead>
             <tbody>
               {receipts.map((r) => (
                 <tr key={r.receipt_id}>

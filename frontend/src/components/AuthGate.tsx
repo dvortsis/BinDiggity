@@ -63,7 +63,7 @@ export function AuthGate({ mode, busy, errorMessage, onLogin, onBootstrap, onRet
         aria-invalid={!!validation}
         autoComplete={docker ? "current-password" : "one-time-code"} disabled={locked}
         onChange={() => setValidation("")} />
-      <button disabled={locked}>{docker ? "Sign In" : "Unlock Session"}</button>
+      <button className="primary-btn" disabled={locked}>{docker ? "Sign In" : "Unlock Session"}</button>
     </form>
     {validation && <p id="auth-error" role="alert">{validation}</p>}
     {errorMessage && <p role="alert">{errorMessage}</p>}

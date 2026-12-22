@@ -4,7 +4,7 @@ Authoritative architecture: [USENET_BROWSER_MASTER_PLAN_v21.md](specifications/U
 
 ## Topology
 - **Local-first modular monolith** (`crates/engine`) with one engine per private storage root (`engine.lock` OS exclusivity).
-- **Unified Interface:** One React/TypeScript frontend (`frontend/`) over one authenticated HTTP/SSE/Range API (`crates/server`) shared identically by Windows Tauri/WebView2 (`crates/desktop`) and Docker/Unraid WebUI.
+- **Unified Interface:** One React/TypeScript frontend (`frontend/`) over one authenticated HTTP/SSE/Range API (`crates/server`) shared identically by the Windows loopback build and the Docker/Unraid WebUI. `crates/desktop` is the `bindiggity-app` launcher; the Tauri/WebView2 shell is planned and not implemented.
 - **Mandatory Trust Boundary:** Untrusted media decoding executes in `crates/media-worker` under OS-enforced process/network/FS confinement (`AppContainer` + `JobObject` on Windows; `Landlock` + `seccomp-bpf` + `RLIMIT_*` + `PR_SET_PDEATHSIG` on Linux).
 
 ## Phase 1: Decoupled Crawl Pipeline

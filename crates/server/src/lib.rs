@@ -81,6 +81,11 @@ pub async fn serve_application(
     };
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let state = initialize(listener.local_addr()?)?;
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        address = %listener.local_addr()?,
+        "BinDiggity listening"
+    );
     let router = build_router_with_static_ui(state.clone(), static_dir);
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -111,8 +116,17 @@ pub async fn serve_application(
         }
     };
     stopping.store(true, Ordering::Release);
+    // Hand a running download or crawl back to the queue and cancel it, so the
+    // process exits promptly and the interruption does not spend an attempt.
+    if let Err(err) = state.jobs_runner.requeue_network_jobs() {
+        tracing::warn!(error = %err, "unable to re-queue running jobs at shutdown");
+    }
     state.jobs_runner.notify();
-    runner.await?;
+    match tokio::time::timeout(std::time::Duration::from_secs(8), runner).await {
+        Ok(joined) => joined?,
+        Err(_) => tracing::warn!("job runner did not stop within 8 s; exiting anyway"),
+    }
+    tracing::info!("shutdown complete");
     Ok(result?)
 }
 

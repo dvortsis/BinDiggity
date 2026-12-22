@@ -92,7 +92,9 @@ fn loopback_mode(addr: SocketAddr, root: &Path) -> AppResult<DeploymentMode> {
 fn public_port() -> AppResult<Option<u16>> {
     match env_var("BINDIGGITY_PUBLIC_PORT", "SCHMOOZE_PUBLIC_PORT") {
         Err(env::VarError::NotPresent) => Ok(None),
-        Ok(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value
+        // Unraid and Compose pass an unfilled variable as an empty string.
+        Ok(value) if value.is_empty() => Ok(None),
+        Ok(value) if value.bytes().all(|b| b.is_ascii_digit()) => value
             .parse::<u16>()
             .ok()
             .filter(|&port| port != 0)
@@ -122,15 +124,21 @@ fn open_data_root() -> AppResult<PrivateRootManager> {
     Ok(PrivateRootManager::open(path)?)
 }
 
-fn hostname_is_dedicated() -> bool {
-    matches!(
-        env_var(
-            "BINDIGGITY_HOSTNAME_IS_DEDICATED",
-            "SCHMOOZE_HOSTNAME_IS_DEDICATED"
-        )
-        .as_deref(),
-        Ok("1" | "true")
-    )
+/// A misspelt value must not silently read as `false` and lock the operator out
+/// with an unexplained 403, so anything unrecognised is a startup error.
+fn hostname_is_dedicated() -> AppResult<bool> {
+    match env_var(
+        "BINDIGGITY_HOSTNAME_IS_DEDICATED",
+        "SCHMOOZE_HOSTNAME_IS_DEDICATED",
+    ) {
+        Err(env::VarError::NotPresent) => Ok(false),
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Ok(true),
+            "" | "0" | "false" | "no" => Ok(false),
+            _ => Err("BINDIGGITY_HOSTNAME_IS_DEDICATED must be true or false".into()),
+        },
+        Err(_) => Err("BINDIGGITY_HOSTNAME_IS_DEDICATED must be true or false".into()),
+    }
 }
 
 fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
@@ -146,7 +154,7 @@ fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
                 "SCHMOOZE_DEDICATED_HOSTNAME",
             )
             .ok(),
-            hostname_is_dedicated: hostname_is_dedicated(),
+            hostname_is_dedicated: hostname_is_dedicated()?,
             expected_port: public_port()?,
             admin_password_hash: admin_hash()?,
         },
@@ -190,13 +198,48 @@ fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
     Ok(state)
 }
 
+/// Reads a password from standard input and prints its Argon2id PHC hash, the
+/// value expected in the `BINDIGGITY_ADMIN_PASSWORD_HASH_FILE` secret.
+fn hash_password_from_stdin() -> AppResult<()> {
+    let mut password = String::new();
+    std::io::stdin().read_line(&mut password)?;
+    let hash = bindiggity_server::hash_admin_password(password.trim_end_matches(['\r', '\n']))?;
+    println!("{hash}");
+    Ok(())
+}
+
+/// Structured logs to stderr. `BINDIGGITY_LOG` takes a level (`warn`, `info`,
+/// `debug`) or a full `tracing` filter directive; the default is `info`.
+fn init_logging() {
+    use tracing_subscriber::EnvFilter;
+    let filter = env::var("BINDIGGITY_LOG")
+        .ok()
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+}
+
 fn main() -> AppResult<()> {
-    let bind = env_var("BINDIGGITY_BIND", "SCHMOOZE_BIND")
+    let has_flag = |flag: &str| env::args_os().skip(1).any(|arg| arg == flag);
+    if has_flag("--version") {
+        println!("bindiggity-app {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if has_flag("--hash-password") {
+        return hash_password_from_stdin();
+    }
+    let bind: SocketAddr = env_var("BINDIGGITY_BIND", "SCHMOOZE_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
-        .parse()?;
-    if env::args_os().skip(1).any(|arg| arg == "--healthcheck") {
+        .parse()
+        .map_err(|_| "BINDIGGITY_BIND must be an IP address and port, such as 127.0.0.1:8080")?;
+    if has_flag("--healthcheck") {
         return healthcheck(bind);
     }
+    init_logging();
     let static_dir = env_var_os("BINDIGGITY_STATIC_DIR", "SCHMOOZE_STATIC_DIR").map(PathBuf::from);
     if let Some(dir) = &static_dir
         && !dir.is_dir()
@@ -228,7 +271,7 @@ fn healthcheck(bind: SocketAddr) -> AppResult<()> {
                 )
                 .ok()
                 .as_deref(),
-                hostname_is_dedicated(),
+                hostname_is_dedicated()?,
             )?;
             match public_port()? {
                 Some(port) if port != 443 => format!("{host}:{port}"),

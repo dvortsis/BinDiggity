@@ -14,12 +14,16 @@ use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use wire::{IO_TIMEOUT, Wire};
+
+/// How long a parked session may wait for reuse before it is discarded.
+const IDLE_SESSION_TTL: Duration = Duration::from_secs(30);
 
 const MAX_OVERVIEW_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OVERVIEW_UNRESOLVED: usize = 1024;
@@ -111,7 +115,7 @@ struct PoolInner {
     connector: TlsConnector,
     name: ServerName<'static>,
     permits: Arc<Semaphore>,
-    idle: Mutex<Vec<Session>>,
+    idle: Mutex<Vec<(Instant, Session)>>,
 }
 
 #[derive(Clone)]
@@ -161,7 +165,13 @@ impl Pool {
             .acquire_owned()
             .await
             .map_err(|_| Error::Interrupted)?;
-        let idle = self.0.idle.lock().expect("idle pool lock").pop();
+        // Providers close idle sessions; reusing one that sat too long only
+        // produces a transient failure, so drop those and connect fresh.
+        let idle = {
+            let mut idle = self.0.idle.lock().expect("idle pool lock");
+            idle.retain(|(parked, _)| parked.elapsed() < IDLE_SESSION_TTL);
+            idle.pop().map(|(_, session)| session)
+        };
         let fresh = idle.is_none();
         let session = match idle {
             Some(session) => session,
@@ -282,7 +292,7 @@ impl Drop for Client {
                 .idle
                 .lock()
                 .expect("idle pool lock")
-                .push(session);
+                .push((Instant::now(), session));
         }
     }
 }

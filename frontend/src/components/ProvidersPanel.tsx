@@ -100,9 +100,9 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
       <thead><tr>{["Name", "Server", "TLS mode", "Role", "Connections", "Credentials", "Actions"].map(title =>
         <th key={title} scope="col">{title}</th>)}</tr></thead>
       <tbody>{providers.map(p => <tr key={p.endpoint_id}>
-        <th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{p.tls_mode}</td><td>{p.role}</td>
+        <th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{p.tls_mode === "starttls" ? "STARTTLS" : "Implicit TLS"}</td><td>{p.role.charAt(0).toUpperCase() + p.role.slice(1)}</td>
         <td>{p.max_connections}</td><td>{p.credentials_locked ? "Locked" : p.has_credentials ? "Stored" : "None"}</td>
-        <td><button type="button" disabled={busy || typeof client.updateProvider !== "function"}
+        <td className="row-actions"><button type="button" disabled={busy || typeof client.updateProvider !== "function"}
           aria-label={`Edit ${p.name}`} onClick={() => edit(p)}>Edit</button>
           <ConfirmButton ariaLabel={`Remove / Disable ${p.name}`} label="Remove / Disable" confirmLabel="Remove / Disable Provider" target={p.endpoint_id}
             disabled={busy} description={`Remove ${p.name} (${p.host}:${p.port}) and its stored credentials? In-use endpoints are disabled.`}
@@ -142,8 +142,8 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
           <label>TLS mode<select name="tls_mode" defaultValue={editing?.tls_mode ?? "implicit_tls"}>
             <option value="implicit_tls">Implicit TLS</option><option value="starttls">STARTTLS</option></select></label>
           <label>Role<select name="role" defaultValue={editing?.role ?? "primary"}>
-            {["primary", "fill", "disabled"].map(role => <option key={role}>{role}</option>)}</select></label>
-          <label>Max connections<input name="max_connections" type="number" required min="0" max="64"
+            {["primary", "fill", "disabled"].map(role => <option key={role} value={role}>{role.charAt(0).toUpperCase() + role.slice(1)}</option>)}</select></label>
+          <label>Max connections<input name="max_connections" type="number" required min="1" max="64"
             defaultValue={editing?.max_connections ?? 4} /></label>
           <label>Username<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="username" autoComplete="off" disabled={clearCredentials} /></label>
           <label>Password<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="password" type="password" autoComplete="new-password" disabled={clearCredentials} /></label>
