@@ -7,7 +7,7 @@ entries:
   - crates/engine/src/nzb/mod.rs::preview_counts_missing_parts_and_existing_overlaps
   - frontend/src/components/Transfers.test.tsx::asks before a match by name only and passes the answer on
   - crates/server/tests/phase5_complete_product_gate.rs::nzb_reconciliation_and_archive_headers
-  gap: The proposal does not estimate the additional transfer.
+  gap: The proposal does not show how many bytes of the file are already verified on disk.
 - id: CFW-006
   status: met
   tests:

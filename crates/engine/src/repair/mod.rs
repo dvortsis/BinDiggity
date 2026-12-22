@@ -69,7 +69,7 @@ impl Shared {
 /// Cancellation and progress for one repair.
 struct Task<'a> {
     cancel: &'a AtomicBool,
-    report: &'a mut (dyn FnMut(DownloadProgress) + Send),
+    report: &'a mut (dyn FnMut(DownloadProgress) + Send + Sync),
     shared: Arc<Shared>,
     total: u64,
 }
@@ -115,21 +115,23 @@ impl Task<'_> {
         work: impl FnOnce(&Shared) -> Result<T, ContractError> + Send + 'static,
     ) -> Result<T, ContractError> {
         /// Stops the thread when the job itself is dropped.
-        struct Stop(Arc<Shared>);
+        struct Stop(Option<Arc<Shared>>);
         impl Drop for Stop {
             fn drop(&mut self) {
-                self.0.stop.store(true, Ordering::Release);
+                if let Some(shared) = &self.0 {
+                    shared.stop.store(true, Ordering::Release);
+                }
             }
         }
         self.check()?;
         let shared = self.shared.clone();
         let mut thread = tokio::task::spawn_blocking(move || work(&shared));
-        let stop = Stop(self.shared.clone());
+        let mut stop = Stop(Some(self.shared.clone()));
         loop {
             tokio::select! {
                 biased;
                 done = &mut thread => {
-                    std::mem::forget(stop);
+                    stop.0 = None;
                     self.publish();
                     return done.map_err(persistence)?;
                 }
@@ -372,7 +374,7 @@ pub async fn repair_and_publish(
     file: FileId,
     dest: &str,
     cancel: &AtomicBool,
-    report: &mut (dyn FnMut(DownloadProgress) + Send),
+    report: &mut (dyn FnMut(DownloadProgress) + Send + Sync),
 ) -> Result<DownloadOutcome, ContractError> {
     let mut task = Task {
         cancel,
@@ -761,7 +763,7 @@ mod tests {
     #[test]
     fn counts_only_blocks_that_are_wholly_there() {
         assert_eq!(whole_blocks(&[0..10, 10..25, 30..35], 35, 10), 3);
-        assert_eq!(whole_blocks(&[1..29], 35, 10), 1);
+        assert_eq!(whole_blocks(std::slice::from_ref(&(1..29)), 35, 10), 1);
         assert_eq!(whole_blocks(&[], 35, 10), 0);
     }
 

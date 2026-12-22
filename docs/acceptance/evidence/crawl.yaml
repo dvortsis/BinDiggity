@@ -1,0 +1,67 @@
+area: crawl
+entries:
+- id: PRD-005
+  status: partial
+  tests:
+  - crates/engine/src/jobs/tests.rs::explicit_window_and_successive_backward_crawls
+  - crates/engine/src/jobs/tests.rs::crawl_reconnects_after_dropped_connections_without_losing_articles
+  - crates/engine/src/jobs/tests.rs::initial_crawl_window_clamps_to_group_and_reports_each_chunk
+  - crates/server/src/worker.rs::jobs_run_side_by_side_and_shutdown_requeues_them_promptly
+  gap: No crawl of a full-size group on a live provider has been run, and only the first configured provider is crawled.
+- id: EFM-001
+  status: partial
+  tests:
+  - crates/engine/src/nntp/tests.rs::malformed_overview_line_isolated_and_truncated_response_never_completes
+  - crates/engine/src/nntp/tests.rs::empty_group_overview_succeeds_and_truncated_yenc_body_never_completes
+  - crates/engine/src/jobs/tests.rs::reply_over_the_malformed_row_limit_is_split_instead_of_ending_the_crawl
+  - crates/engine/src/jobs/tests.rs::unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release_leases
+  gap: Malformed rows are kept as affected ranges and redacted samples; the raw rows are not stored as private evidence.
+- id: EFM-002
+  status: partial
+  tests:
+  - crates/engine/src/jobs/tests.rs::renumbered_articles_withhold_only_their_chunk
+  gap: A contradictory range is withheld and checked again, but no corroborating check or new epoch is started automatically.
+- id: EFM-019
+  status: partial
+  tests:
+  - crates/engine/src/jobs/tests.rs::progress_restores_attempts_and_busy_jobs_are_passed_over
+  - crates/server/src/worker.rs::backoff_doubles_from_one_second_and_caps_at_a_minute
+  gap: Attempts persist, but the next eligible time is held in memory and shared by all network jobs.
+- id: EFM-020
+  status: partial
+  tests:
+  - crates/engine/src/jobs/crawl.rs::reclaimed_chunk_prevents_batch_commit_and_preserves_new_owner
+  - crates/engine/src/jobs/tests.rs::progress_restores_attempts_and_busy_jobs_are_passed_over
+  gap: Fencing covers crawl leases and job state; a credential change during a crawl is not tested.
+- id: EFM-021
+  status: partial
+  tests:
+  - crates/server/src/worker.rs::jobs_run_side_by_side_and_shutdown_requeues_them_promptly
+  - crates/server/tests/phase4_media_downloads_gate.rs::cancelled_download_and_crawl_do_not_publish_or_finish
+  gap: A paused job reports paused at once instead of pausing while its last unit finishes.
+- id: NNT-006
+  status: met
+  tests:
+  - crates/engine/src/nntp/tests.rs::malformed_overview_line_isolated_and_truncated_response_never_completes
+  - crates/engine/src/nntp/tests.rs::tls_compress_over_body_reconstructs_multipart_yenc_and_large_article_ids
+- id: NNT-007
+  status: met
+  tests:
+  - crates/engine/src/jobs/tests.rs::crawl_reconnects_after_dropped_connections_without_losing_articles
+  - crates/engine/src/jobs/tests.rs::unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release_leases
+- id: NNT-008
+  status: met
+  tests:
+  - crates/engine/src/nntp/tests.rs::xover_420_returns_empty_and_reuses_the_session
+  - crates/engine/src/nntp/tests.rs::over_420_returns_empty_and_reuses_the_session
+- id: NNT-014
+  status: partial
+  tests:
+  - crates/engine/src/jobs/tests.rs::concurrent_crawl_repairs_gaps_releases_leases_and_aggregates_reasons
+  - crates/engine/src/jobs/tests.rs::crawl_hands_its_only_connection_to_a_waiting_user
+  gap: The limit is enforced per provider endpoint; two endpoints that share one account are not counted together.
+- id: DAT-004
+  status: met
+  tests:
+  - crates/engine/tests/phase1_unlimited_gate.rs::out_of_order_coverage_backward_steps_and_one_bad_line
+  - crates/engine/src/jobs/tests.rs::crawl_reconnects_after_dropped_connections_without_losing_articles
