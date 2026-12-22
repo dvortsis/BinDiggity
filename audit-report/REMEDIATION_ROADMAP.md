@@ -2,7 +2,7 @@
 
 Dependency ordered. Finding details and acceptance criteria are in `FINDINGS.csv`. The same roadmap is mirrored in `docs/specifications/PLAN_AMENDMENTS_v21.1.md` and `docs/orchestration/project_state.json`.
 
-**Status after the first delivery:** R2 (except the shutdown test) and R3.4 are done. R6 is done except the licence, the image namespace and release signing. See section 13 of the final report.
+**Status after the first delivery:** R2 (except the shutdown test) and R3.4 are done. R6 is done except publishing an image and release signing. See section 13 of the final report.
 
 | Package | Content | Findings | Prerequisite | Effort | Gate |
 |---|---|---|---|---|---|

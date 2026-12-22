@@ -245,7 +245,6 @@
   "updated_at": "2026-12-22T00:00:00Z",
   "status_note": "Phases 0-6 passed their gate suites at 35c87b2. Unlimited-articles stages 1-4 are built as libraries; not connected to the application (ADR-003: SQLite stays the catalog, with a derived RocksDB Message-ID index). No requirement has per-requirement evidence yet. Current status and roadmap: docs/specifications/PLAN_AMENDMENTS_v21.1.md; audit: audit-report/FINAL_AUDIT_REPORT.md.",
   "open_owner_decisions": [
-    "DEC-001",
     "DEC-002",
     "unimplemented-mandatory-requirements (amendments section 5)"
   ]

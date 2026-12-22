@@ -21,7 +21,7 @@ Build **BinDiggity** (formerly schmoozeNET) as a **new local-first Rust + React/
 ## 3. Three-Tier Dependency Incorporation Policy
 1. **`permissive_approved`**: `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, `Unicode-3.0`, and **SQLite `Public Domain`**. Eligible for direct compilation after `cargo tree` / `deny.toml` audit.
 2. **`lgpl_subprocess_gated`**: `LGPL-2.1+` dynamic/standalone subprocess only (e.g., LGPL-built FFmpeg without `--enable-gpl`/`--enable-nonfree`, or `libvips` only if pure-Rust image stack fails gates). **FFmpeg subprocess launcher is currently `PROVISIONAL — UNQUALIFIED / DEFERRED TO PHASE 4+`** until post-exec confinement is proven on both platforms.
-3. **`copyleft_blocked_pending_license`**: `GPL-*`, `AGPL-*` (e.g., `rapidyenc-rs` AGPL). Blocked from incorporation while `DEC-001` (distribution license) remains open.
+3. **`copyleft_not_approved`**: `GPL-*`, `AGPL-*` (e.g., `rapidyenc-rs` AGPL). BinDiggity is `GPL-3.0-or-later` (`DEC-001`), so GPL-3.0-compatible code could now be combined legally. `deny.toml` and `audit_lockfiles.py` still reject it; allowing a package needs its own decision. `GPL-2.0-only` code stays incompatible.
 
 ## 4. Qualified Phase 0–1 Core Crate Stack (Verified via `cargo info` on `rustc 1.99.1`)
 

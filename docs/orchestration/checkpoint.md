@@ -8,7 +8,7 @@
 ## Audit 2026-12-22 (baseline `1744f77`)
 - **Baseline on Linux:** `cargo fmt` clean; `cargo clippy -D warnings` **failed** (2 `unnecessary_cast` errors in `cfg(unix)` code never linted by the Windows-only CI); `cargo test --workspace` **failed 11 tests** because the suites need `bindiggity-app` and `bindiggity-media-worker`, which `cargo test` does not build; frontend 158/158; traceability and lockfile audits pass.
 - **Fixed with the audit:** see the remediation section of the audit report. Next steps are roadmap items R2 onward in the plan amendments; R2 is owner decisions.
-- **Open owner decisions:** DEC-001 (licence), DEC-002 (defaults), and build/defer/descope for the unimplemented mandatory requirements listed in the amendments §5.
+- **Open owner decisions:** DEC-002 (defaults), and build/defer/descope for the unimplemented mandatory requirements listed in the amendments §5.
 
 ## Unlimited Articles Strategy — Independent Claude Code Reviews
 - **Stage 1 (Phase 1 — Decouple Ingest & Fix SQLite Bottlenecks):**
