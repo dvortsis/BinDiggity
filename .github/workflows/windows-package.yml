@@ -41,7 +41,6 @@ jobs:
         run: |
           mkdir -p ffmpeg-windows/licences && echo '[]' > ffmpeg-windows/licences/components.json
           sed -i '/ffprobe.exe/d' packaging/windows/build.sh
-          sed -i 's/ok: sandboxed FFmpeg/not included: FFmpeg/' scripts/test_windows_packages.py
       - run: npm ci && npm run build
         working-directory: frontend
         shell: bash
@@ -54,10 +53,25 @@ jobs:
         run: |
           PATH="$PATH:$(cygpath "$MSYS2")/ucrt64/bin"
           packaging/windows/build.sh target/release frontend/dist ffmpeg-windows packages
-      - run: python scripts/test_windows_packages.py packages
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: windows-packages
           path: packages/*
           compression-level: 0
           retention-days: 7
+
+  # On a machine of its own, where nothing was built or installed before.
+  test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      # Temporary, see above.
+      - shell: bash
+        run: sed -i 's/ok: sandboxed FFmpeg/not included: FFmpeg/' scripts/test_windows_packages.py
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: windows-packages
+          path: packages
+      - run: python scripts/test_windows_packages.py packages

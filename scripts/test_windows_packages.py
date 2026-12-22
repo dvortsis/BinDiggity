@@ -24,7 +24,9 @@ START_MENU = pathlib.Path(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\
 
 def run(*command, **options):
     print("+", *command, flush=True)
-    return subprocess.run([str(c) for c in command], timeout=300, **options)
+    # One string goes to Windows as it is.
+    command = command[0] if isinstance(command[0], str) else [str(c) for c in command]
+    return subprocess.run(command, timeout=300, **options)
 
 
 def registry(key, name):
