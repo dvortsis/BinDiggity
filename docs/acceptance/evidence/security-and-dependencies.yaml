@@ -1,0 +1,146 @@
+area: security-and-dependencies
+entries:
+- id: SEC-001
+  status: partial
+  tests:
+  - crates/server/tests/phase1_vertical_gate.rs::phase1_vertical_slice_end_to_end_gate
+  - crates/server/tests/phase1_vertical_gate.rs::docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_host_cookie_when_configured
+  - crates/server/src/auth.rs::repeated_failed_logins_are_throttled_then_released
+  - crates/server/src/auth.rs::docker_sessions_expire_when_idle
+  - crates/server/src/auth.rs::docker_sessions_expire_at_max_age_even_when_used
+  - crates/server/src/lib.rs::weak_parameters_are_refused_with_a_named_error
+  gap: The loopback bootstrap secret is handed over through a private file; the native WebView handover does not exist yet.
+- id: SEC-002
+  status: met
+  tests:
+  - crates/engine/src/nntp/tests.rs::starttls_untrusted_certificate_fails_before_authentication
+  - crates/engine/src/nntp/tests.rs::starttls_refusal_closes_before_authentication
+  - crates/engine/src/nntp/tests.rs::mozilla_roots_and_custom_pem
+- id: SEC-005
+  status: met
+  tests:
+  - crates/server/tests/phase1_vertical_gate.rs::phase1_vertical_slice_end_to_end_gate
+  - crates/server/tests/phase5_complete_product_gate.rs::authenticates_before_extracting_phase_five_requests
+- id: SEC-006
+  status: met
+  tests:
+  - crates/server/tests/phase1_vertical_gate.rs::phase1_vertical_slice_end_to_end_gate
+  - crates/server/tests/phase1_vertical_gate.rs::docker_remote_auth_fails_closed_without_dedicated_hostname_and_issues_host_cookie_when_configured
+- id: SEC-007
+  status: met
+  tests:
+  - crates/server/tests/phase1_vertical_gate.rs::phase1_vertical_slice_end_to_end_gate
+  - crates/server/tests/phase7_unlimited_revocation_gate.rs::policy_sync_failure_denies_all_media_until_full_rebuild
+  - crates/server/tests/phase7_unlimited_revocation_gate.rs::checked_range_authorizer_denial_panic_and_sync_failure_fail_closed
+- id: SEC-008
+  status: met
+  tests:
+  - crates/server/tests/phase6_revocation_and_race_gate.rs::live_transport_revocation_bound
+  - crates/server/tests/phase1_vertical_gate.rs::phase1_vertical_slice_end_to_end_gate
+- id: SEC-009
+  status: partial
+  tests:
+  - crates/engine/src/storage/credentials.rs::round_trip_validation_and_redaction
+  - crates/engine/src/nntp/tests.rs::overview_samples_bound_and_redact_field_contents
+  gap: Debug output is proven redacted, but no test captures the running application's log and searches it for credentials.
+- id: SEC-012
+  status: partial
+  tests:
+  - crates/desktop/src/worker_tests.rs::confined_worker_denies_file_network_and_child
+  gap: The worker cannot read a secret file, but its inherited environment is not checked by a test.
+- id: SEC-013
+  status: met
+  tests:
+  - crates/desktop/src/worker_tests.rs::confined_worker_denies_file_network_and_child
+- id: SEC-014
+  status: met
+  tests:
+  - crates/engine/tests/phase6_qualification_suite.rs::bounded_parsers
+  - crates/engine/src/nzb/mod.rs::rejects_malformed_and_oversized_documents
+  - crates/engine/src/reconstruction/yenc.rs::part_larger_than_cap_is_rejected_before_any_byte_is_buffered
+  - crates/desktop/src/worker_tests.rs::broker_deadline_interrupts_stalled_pipe
+  - crates/media-worker/src/thumbnail.rs::thumbnails_preserve_aspect_and_reject_invalid_images
+- id: SEC-015
+  status: met
+  tests:
+  - crates/engine/src/policies/mod.rs::delete_refuses_redirected_parent_and_preserves_bytes_on_failed_commit
+  - crates/engine/src/policies/mod.rs::managed_delete_local_copy_stays_inside_downloads
+  - crates/engine/src/catalog/containment.rs::proof1_sqlite_version_wal_shm_and_symlink_containment
+  - crates/server/tests/phase6_static_ui_gate.rs::static_assets_spa_and_api_namespace
+- id: SEC-016
+  status: partial
+  tests:
+  - crates/engine/src/storage/tests.rs::private_root_creates_uuid_sentinel_and_rejects_second_instance_lock
+  - crates/desktop/src/container_fs.rs::allowlist_accepts_local_and_rejects_network_overlay_fuse
+  - crates/engine/src/storage/private_root.rs::existing_cold_root_must_be_owner_only
+  gap: Storage is validated at startup; losing the volume while running is not tested.
+- id: SEC-018
+  status: met
+  tests:
+  - crates/engine/src/policies/mod.rs::prepared_removal_keeps_its_file_identity
+  - crates/engine/src/policies/mod.rs::protect_blocks_delete_and_purge_and_auto_delete
+  - crates/engine/src/policies/mod.rs::recovery_finishes_interrupted_local_deletions_without_touching_replacements
+  - crates/engine/src/catalog/stage2_tests.rs::every_local_delete_commits_its_intent_before_disk_unlink
+- id: SEC-020
+  status: met
+  tests:
+  - crates/engine/src/policies/mod.rs::rule_creation_toggle_and_invalid_predicates
+  - crates/engine/src/policies/mod.rs::predicate_hide_with_rule_scoped_exception_override
+  - crates/engine/src/catalog/grouping_ops.rs::grouping_refresh_rejection_reorder_split_merge_and_hide_unhide
+- id: SEC-021
+  status: partial
+  tests: []
+  files:
+  - docker-compose.yml
+  - packaging/docker/compose.yml
+  - packaging/docker/Dockerfile
+  - packaging/unraid/bindiggity.xml
+  gap: The container runs as UID 10001 with all capabilities dropped and a read-only root; CI starts the image that way but does not run the whole application in it.
+- id: SEC-022
+  status: partial
+  tests:
+  - crates/engine/src/storage/lifecycle.rs::tier_b_backup_is_a_valid_standalone_snapshot
+  - crates/engine/src/storage/lifecycle.rs::tier_b_restore_round_trips_and_keeps_the_replaced_catalog
+  - crates/engine/src/storage/lifecycle.rs::rejected_tier_b_restore_leaves_the_live_catalog_untouched
+  - crates/engine/src/catalog/tests.rs::schema_five_upgrades_existing_searches_in_place
+  gap: Backups inherit the private folder's permissions and are not encrypted.
+- id: SEC-023
+  status: partial
+  tests: []
+  files:
+  - .github/workflows/ci.yml
+  - scripts/generate_third_party.py
+  - packaging/docker/Dockerfile
+  gap: Inputs are pinned by checksum or digest and an SBOM is built; released images and executables are not signed because nothing is released yet.
+- id: SEC-025
+  status: partial
+  tests:
+  - crates/engine/src/storage/credentials.rs::damaged_vault_locks_and_preserves_original_bytes
+  - crates/engine/src/storage/credentials.rs::key_file_encrypts_migrates_and_locks_without_the_right_key
+  - crates/engine/src/storage/lifecycle.rs::rejected_tier_b_restore_leaves_the_live_catalog_untouched
+  gap: No test checks that policy blocks still apply through the server after a Tier B restore.
+- id: DEP-004
+  status: partial
+  tests: []
+  files: [deny.toml, scripts/audit_lockfiles.py, scripts/generate_third_party.py]
+  gap: Dependency licences are enforced; BinDiggity's own licence is an open owner decision (DEC-001).
+- id: DEP-005
+  status: met
+  tests: []
+  files: [deny.toml, scripts/audit_lockfiles.py, .github/workflows/ci.yml]
+- id: DEP-013
+  status: met
+  tests: []
+  files: [deny.toml, scripts/audit_lockfiles.py, .github/workflows/ci.yml]
+- id: DEP-015
+  status: met
+  tests: []
+  files: [Cargo.lock, frontend/package-lock.json, scripts/audit_lockfiles.py, .github/workflows/ci.yml]
+- id: DEP-016
+  status: met
+  tests: []
+  files: [scripts/generate_third_party.py, packaging/docker/Dockerfile, .github/workflows/ci.yml]
+- id: DEP-018
+  status: met
+  tests: []
+  files: [.github/workflows/ci.yml]

@@ -7,8 +7,8 @@
 
 use super::directory::{Directory, OpenMode};
 use super::{PrivateRootManager, persist, random_uuid};
-use crate::catalog::SqliteCatalog;
 use crate::catalog::maintenance::{BookmarkRow, SavedSearchRow, parse_query_ast};
+use crate::catalog::{SqliteCatalog, interface::CatalogReadRepository};
 use crate::jobs::coordinator::{AutomationSwitchRow, KNOWN_SWITCHES, ResourceProfile};
 use bindiggity_contracts::ContractError;
 use rusqlite::backup::{Backup, StepResult};
@@ -427,6 +427,172 @@ pub fn create_tier_b_backup(
     };
     let receipt = record_receipt(catalog, "tier_b", &final_leaf, &blake3_hex, byte_size)?;
     Ok((receipt, final_leaf))
+}
+
+/// Result of [`restore_tier_b_backup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierBRestore {
+    pub blake3_hex: String,
+    pub byte_size: u64,
+    pub catalog_revision: i64,
+    /// Directory under the private root holding the replaced catalog, if there was one.
+    pub previous_catalog: Option<String>,
+}
+
+const CATALOG_FILES: [&str; 3] = ["catalog.db", "catalog.db-wal", "catalog.db-shm"];
+
+/// Replaces the catalog with a Tier B snapshot. The engine must be stopped: holding `root`
+/// proves that, because it owns the exclusive engine lock.
+///
+/// The snapshot is copied next to the live catalog, checked, and opened (which also applies any
+/// newer migrations) before the live catalog is touched. The replaced catalog is kept under
+/// `backups/`, and a failure at any point leaves a usable catalog in place.
+pub fn restore_tier_b_backup(
+    root: &PrivateRootManager,
+    snapshot: &Path,
+    expected_blake3: Option<&str>,
+) -> Result<TierBRestore, ContractError> {
+    let catalog_dir = root.path().join("catalog");
+    let stage_leaf = format!("restore-{}", random_uuid()?);
+    let catalog_handle = root.directory.child("catalog", true)?;
+    // Created owner-only by `child`; released so Windows can later remove it.
+    drop(catalog_handle.child(&stage_leaf, true)?);
+    let stage = catalog_dir.join(&stage_leaf);
+    let result = stage_snapshot(
+        &catalog_handle,
+        &stage_leaf,
+        &stage,
+        snapshot,
+        expected_blake3,
+    )
+    .and_then(|(blake3_hex, byte_size, catalog_revision)| {
+        let previous_catalog = swap_catalog(root, &catalog_dir, &stage)?;
+        catalog_handle.sync()?;
+        Ok(TierBRestore {
+            blake3_hex,
+            byte_size,
+            catalog_revision,
+            previous_catalog,
+        })
+    });
+    let _ = std::fs::remove_dir_all(&stage);
+    result
+}
+
+fn stage_snapshot(
+    catalog_handle: &Arc<Directory>,
+    stage_leaf: &str,
+    stage: &Path,
+    snapshot: &Path,
+    expected_blake3: Option<&str>,
+) -> Result<(String, u64, i64), ContractError> {
+    let mut source = std::fs::File::open(snapshot).map_err(persist)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut byte_size = 0u64;
+    {
+        let dir = catalog_handle.child(stage_leaf, false)?;
+        let mut target = dir
+            .leaf(CATALOG_FILES[0], OpenMode::New)?
+            .ok_or_else(|| persist("could not stage the snapshot"))?;
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let n = source.read(&mut buffer).map_err(persist)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+            target.write_all(&buffer[..n]).map_err(persist)?;
+            byte_size += n as u64;
+        }
+        target.sync_all().map_err(persist)?;
+    }
+    let blake3_hex = hasher.finalize().to_hex().to_string();
+    if expected_blake3.is_some_and(|want| !want.trim().eq_ignore_ascii_case(&blake3_hex)) {
+        return Err(persist(format!(
+            "snapshot digest mismatch: file is {blake3_hex}"
+        )));
+    }
+    {
+        let conn = Connection::open_with_flags(
+            stage.join(CATALOG_FILES[0]),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(persist)?;
+        let check: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| persist(format!("not a readable catalog snapshot: {e}")))?;
+        if check != "ok" {
+            return Err(persist(format!("snapshot quick_check failed: {check}")));
+        }
+        // `SqliteCatalog::open` would initialise an empty database, so ask for a real catalog.
+        conn.query_row("SELECT 1 FROM catalog_meta WHERE id=1", [], |_| Ok(()))
+            .map_err(|_| persist("file is not a BinDiggity catalog snapshot"))?;
+    }
+    // Refuses a newer schema, applies missing migrations, and proves the runtime can open it.
+    let catalog = SqliteCatalog::open(stage)?;
+    let revision = catalog.current_publication_meta()?.catalog_revision;
+    // Closing every catalog connection folds the WAL back in. Leaving WAL mode then gives a
+    // single self-contained file, so the swap is one rename.
+    drop(catalog);
+    let conn = Connection::open_with_flags(
+        stage.join(CATALOG_FILES[0]),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(persist)?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .map_err(persist)?;
+    conn.close().map_err(|(_, e)| persist(e))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(persist(format!(
+            "staged catalog journal_mode stayed {mode}"
+        )));
+    }
+    Ok((blake3_hex, byte_size, revision))
+}
+
+/// Keeps the current catalog under `backups/`, then renames the staged one over it.
+fn swap_catalog(
+    root: &PrivateRootManager,
+    catalog_dir: &Path,
+    stage: &Path,
+) -> Result<Option<String>, ContractError> {
+    let live = catalog_dir.join(CATALOG_FILES[0]);
+    let mut previous = None;
+    if live.try_exists().map_err(persist)? {
+        let leaf = format!("replaced-catalog-{}-{}", unix_now(), random_uuid()?);
+        let backups = backups_directory(root)?;
+        let keep_handle = backups.child(&leaf, true)?;
+        let keep = root.path().join(BACKUPS_DIR).join(&leaf);
+        for name in CATALOG_FILES {
+            let from = catalog_dir.join(name);
+            if !from.try_exists().map_err(persist)? {
+                continue;
+            }
+            // A hard link costs no space or time for a very large catalog. Fall back to a
+            // copy when `backups/` is on another volume.
+            if std::fs::hard_link(&from, keep.join(name)).is_err() {
+                std::fs::copy(&from, keep.join(name)).map_err(persist)?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(keep.join(name))
+                    .and_then(|f| f.sync_all())
+                    .map_err(persist)?;
+            }
+        }
+        keep_handle.sync()?;
+        backups.sync()?;
+        previous = Some(format!("{BACKUPS_DIR}/{leaf}"));
+        // The old WAL must never be replayed into the restored database.
+        for name in &CATALOG_FILES[1..] {
+            match std::fs::remove_file(catalog_dir.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(persist(e)),
+                _ => {}
+            }
+        }
+    }
+    std::fs::rename(stage.join(CATALOG_FILES[0]), &live).map_err(persist)?;
+    Ok(previous)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1130,6 +1296,112 @@ mod tests {
         let receipts = list_backup_receipts(&catalog).unwrap();
         assert_eq!(receipts.len(), 2);
         assert_eq!(receipts[0].receipt_id, second.receipt_id, "newest first");
+    }
+
+    #[test]
+    fn tier_b_restore_round_trips_and_keeps_the_replaced_catalog() {
+        let (root, catalog) = open_root("lifecycle_tierb_restore");
+        seed_files(&catalog, 40);
+        let files = |c: &Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+                .unwrap()
+        };
+        let revision = catalog.current_publication_meta().unwrap().catalog_revision;
+        let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
+        let snapshot = root.path().join("backups").join(&rel_path);
+        // Lose data after the backup, leaving the change in the WAL.
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM files WHERE file_id>5;")
+            .unwrap();
+        let remaining = catalog.with_reader(|c| Ok(files(c))).unwrap();
+        assert!(remaining < 40);
+        drop(catalog);
+
+        let done = restore_tier_b_backup(&root, &snapshot, Some(&receipt.blake3_hex)).unwrap();
+        assert_eq!(done.blake3_hex, receipt.blake3_hex);
+        assert_eq!(done.byte_size, receipt.byte_size);
+        assert_eq!(done.catalog_revision, revision);
+
+        // The running application's own open path sees the backed-up state.
+        let restored = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        assert_eq!(restored.with_reader(|c| Ok(files(c))).unwrap(), 40);
+        restored
+            .with_reader(|c| {
+                let check: String = c
+                    .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(check, "ok");
+                Ok(())
+            })
+            .unwrap();
+        let kept = root.path().join(done.previous_catalog.unwrap());
+        assert_eq!(
+            files(&Connection::open(kept.join("catalog.db")).unwrap()),
+            remaining
+        );
+        drop(restored);
+        let stray: Vec<_> = std::fs::read_dir(root.path().join("catalog"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("restore-"))
+            .collect();
+        assert!(stray.is_empty(), "no staging directory remains");
+    }
+
+    #[test]
+    fn rejected_tier_b_restore_leaves_the_live_catalog_untouched() {
+        let (root, catalog) = open_root("lifecycle_tierb_reject");
+        seed_files(&catalog, 10);
+        let (_, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
+        drop(catalog);
+        let good = root.path().join("backups").join(rel_path);
+        let scratch = root.path().join("scratch");
+
+        let truncated = scratch.join("truncated.sqlite");
+        let bytes = std::fs::read(&good).unwrap();
+        std::fs::write(&truncated, &bytes[..bytes.len() / 2]).unwrap();
+        let garbage = scratch.join("garbage.sqlite");
+        std::fs::write(&garbage, b"not a database at all").unwrap();
+        let empty = scratch.join("empty.sqlite");
+        std::fs::write(&empty, b"").unwrap();
+        let newer = scratch.join("newer.sqlite");
+        std::fs::write(&newer, &bytes).unwrap();
+        Connection::open(&newer)
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TABLE m AS SELECT * FROM schema_migrations ORDER BY version DESC LIMIT 1;
+                 UPDATE m SET version=9999;
+                 INSERT INTO schema_migrations SELECT * FROM m;",
+            )
+            .unwrap();
+
+        for bad in [
+            &truncated,
+            &garbage,
+            &empty,
+            &newer,
+            &scratch.join("missing"),
+        ] {
+            assert!(
+                restore_tier_b_backup(&root, bad, None).is_err(),
+                "{}",
+                bad.display()
+            );
+        }
+        let err = restore_tier_b_backup(&root, &good, Some(&"0".repeat(64))).unwrap_err();
+        assert!(err.to_string().contains("digest mismatch"), "{err}");
+
+        let live = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        let count: i64 = live
+            .with_reader(|c| {
+                Ok(c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+                    .unwrap())
+            })
+            .unwrap();
+        assert_eq!(count, 10);
     }
 
     #[test]

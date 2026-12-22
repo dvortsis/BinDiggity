@@ -141,8 +141,48 @@ fn hostname_is_dedicated() -> AppResult<bool> {
     }
 }
 
+/// `--restore-tier-b <snapshot> [--blake3 <digest>]`: replaces the catalog while
+/// the application is stopped. The engine lock refuses this if it is running.
+fn restore_tier_b() -> AppResult<()> {
+    let value = |flag: &str| {
+        let mut args = env::args_os().skip(1);
+        args.find(|arg| arg == flag).and_then(|_| args.next())
+    };
+    let snapshot = value("--restore-tier-b")
+        .ok_or("usage: bindiggity-app --restore-tier-b <snapshot.sqlite> [--blake3 <digest>]")?;
+    let digest = match value("--blake3") {
+        Some(digest) => Some(
+            digest
+                .into_string()
+                .map_err(|_| "--blake3 must be a hexadecimal digest")?,
+        ),
+        None if env::args_os().any(|arg| arg == "--blake3") => {
+            return Err("--blake3 needs a digest".into());
+        }
+        None => None,
+    };
+    let root = open_data_root()?;
+    let done = bindiggity_engine::storage::lifecycle::restore_tier_b_backup(
+        &root,
+        Path::new(&snapshot),
+        digest.as_deref(),
+    )?;
+    println!(
+        "Restored catalog revision {} ({} bytes, BLAKE3 {}).",
+        done.catalog_revision, done.byte_size, done.blake3_hex
+    );
+    if let Some(previous) = done.previous_catalog {
+        println!("The replaced catalog was kept in {previous} under the data root.");
+    }
+    Ok(())
+}
+
 fn initialize(addr: SocketAddr) -> AppResult<Arc<AppState>> {
     let root = Arc::new(open_data_root()?);
+    #[cfg(not(windows))]
+    if let Some(path) = env::var_os("BINDIGGITY_VAULT_KEY_FILE").filter(|p| !p.is_empty()) {
+        bindiggity_engine::storage::use_vault_key_file(&root, Path::new(&path))?;
+    }
     // Fail startup on an unsafe explicit cold root before anything can be placed there.
     let _storage_roots =
         bindiggity_server::resolve_dual_roots(root.path(), env::var_os("BINDIGGITY_COLD_ROOT"))?;
@@ -231,6 +271,10 @@ fn main() -> AppResult<()> {
     }
     if has_flag("--hash-password") {
         return hash_password_from_stdin();
+    }
+    if has_flag("--restore-tier-b") {
+        init_logging();
+        return restore_tier_b();
     }
     let bind: SocketAddr = env_var("BINDIGGITY_BIND", "SCHMOOZE_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())

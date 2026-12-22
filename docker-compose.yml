@@ -1,6 +1,8 @@
 services:
   bindiggity:
-    build: .
+    build:
+      context: .
+      dockerfile: packaging/docker/Dockerfile
     restart: unless-stopped
     # Shutdown re-queues the running job and waits up to 8 s for it to stop.
     stop_grace_period: 20s
@@ -22,8 +24,11 @@ services:
       # Optional separate RocksDB cold root. Leave unset or empty to use UsenetData/cold.
       # To use it, set this to /var/lib/bindiggity/UsenetCold and enable the cold mount below.
       BINDIGGITY_COLD_ROOT:
+      # Encrypts provider credentials saved in the app. Uncomment with the secret below.
+      # BINDIGGITY_VAULT_KEY_FILE: /run/secrets/bindiggity_vault_key
     secrets:
       - bindiggity_admin_hash
+      # - bindiggity_vault_key
     volumes:
       # Use local storage supporting SQLite WAL and owner-only permissions.
       - data:/var/lib/bindiggity/UsenetData
@@ -39,3 +44,5 @@ volumes:
 secrets:
   bindiggity_admin_hash:
     file: ${BINDIGGITY_ADMIN_HASH_PATH:-${SCHMOOZE_ADMIN_HASH_PATH:-/etc/bindiggity/admin.hash}}
+  # bindiggity_vault_key:
+  #   file: ${BINDIGGITY_VAULT_KEY_PATH:?Set the vault key file}

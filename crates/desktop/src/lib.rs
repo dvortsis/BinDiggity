@@ -22,10 +22,6 @@ pub fn allows_webview_request(uri: &str, port: u16) -> bool {
 /// Source-kind mask for AddWebResourceRequestedFilterWithRequestSourceKinds("*", ALL, mask).
 pub const COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL: u32 = u32::MAX;
 
-pub fn bootstrap_ready() -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

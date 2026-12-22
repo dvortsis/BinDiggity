@@ -49,5 +49,5 @@ The table above is the Phase 0 evaluation. The code has since diverged; these en
 | Cold tier | `rocksdb =0.25.0` / `librocksdb-sys =0.19.0` (RocksDB 11.8.1, static, LZ4 + zstd; `Apache-2.0`) plus a C++ `FileSystemWrapper` shim | Added for the unlimited-articles work. Linked but not opened by the shipped runtime; its adoption is an open owner decision (plan amendments §2). |
 | Logging | `tracing 0.1` + `tracing-subscriber 0.3` (`MIT`), `fmt` + `env-filter` to stderr | Added by the audit; before it no subscriber was installed and all events were dropped. Level via `BINDIGGITY_LOG` (default `info`). |
 | Desktop bootstrap | Win32 folder picker and loopback bootstrap in `crates/desktop` | `tauri` is not a dependency; the WebView2 shell is planned. |
-| Frontend | React 19, TypeScript, Vite 6, Vitest 3, jsdom | Radix, TanStack, Lucide, Playwright and axe-core are not dependencies. |
-| TLS crypto provider | `rustls` builds both `ring` and `aws-lc-rs`; the engine selects `aws_lc_rs` explicitly | Consolidating on one provider is a low-priority cleanup. |
+| Frontend | React 19, TypeScript, Vite 6, Vitest 5, jsdom 31 | Radix, TanStack, Lucide, Playwright and axe-core are not dependencies. |
+| TLS crypto provider | `aws-lc-rs` only, for TLS and the Linux credential vault | `rustls` deprecates its `ring` provider for lacking post-quantum key exchange. `ring` is built only for the test simulator. |

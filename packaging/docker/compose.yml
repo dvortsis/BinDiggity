@@ -25,8 +25,11 @@ services:
       # Optional separate RocksDB cold root. Leave unset or empty to use UsenetData/cold.
       # To use it, set this to /var/lib/bindiggity/UsenetCold and enable the cold bind mount below.
       BINDIGGITY_COLD_ROOT:
+      # Encrypts provider credentials saved in the app. Uncomment with the secret below.
+      # BINDIGGITY_VAULT_KEY_FILE: /run/secrets/bindiggity_vault_key
     secrets:
       - bindiggity_admin_hash
+      # - bindiggity_vault_key
     volumes:
       - type: bind
         source: ${BINDIGGITY_DATA_PATH:-${SCHMOOZE_DATA_PATH:-./UsenetData}}
@@ -43,3 +46,5 @@ services:
 secrets:
   bindiggity_admin_hash:
     file: ${BINDIGGITY_ADMIN_HASH_PATH:-${SCHMOOZE_ADMIN_HASH_PATH:-/etc/bindiggity/admin.hash}}
+  # bindiggity_vault_key:
+  #   file: ${BINDIGGITY_VAULT_KEY_PATH:?Set the vault key file}
