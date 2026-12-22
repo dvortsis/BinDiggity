@@ -1,0 +1,36 @@
+/* NZB files: the picker, the list of files, and the overlay shown while files are dragged over the window. */
+
+.nzb-picker {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-2) var(--space-3);
+  min-height: 72px; padding: var(--space-3) var(--space-4); text-align: center; font-weight: 600; cursor: pointer;
+  border: 1px dashed var(--control-border, var(--border)); border-radius: var(--control-radius); background: var(--surface-alt);
+}
+.nzb-picker:hover { border-color: var(--accent); background: var(--accent-soft); }
+.nzb-picker:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.nzb-picker > svg { flex: none; color: var(--accent-soft-text); }
+
+.panel > .nzb-note { margin-block: var(--space-3) 0; }
+.panel > .nzb-note ~ .member-list { margin-block: var(--space-3); }
+.nzb-name { overflow-wrap: anywhere; }
+.inventory-row > .grow > .nzb-error { color: var(--danger); }
+.nzb-details { flex: 1 1 100%; min-width: 0; }
+.nzb-details > summary, .nzb-paste > summary { width: fit-content; font-size: .875rem; }
+.nzb-preview { display: grid; gap: var(--space-3); margin-block-start: var(--space-3); min-width: 0; }
+.panel > .nzb-paste { margin-block-start: var(--space-4); }
+.nzb-paste > :not(summary) { margin-block-start: var(--space-3); }
+
+/* Covers the canvas without taking the pointer, so that the window keeps receiving the drag. */
+.nzb-drop {
+  grid-area: main; z-index: var(--z-modal); display: grid; padding: var(--space-4); pointer-events: none;
+  background: color-mix(in srgb, var(--bg) 82%, transparent); border-start-start-radius: var(--canvas-radius);
+}
+.nzb-drop > div {
+  display: grid; place-content: center; padding: var(--space-4);
+  border: 2px dashed var(--accent); border-radius: var(--panel-radius);
+}
+/* The page shows through, so the words stand on a surface of their own. */
+.nzb-drop p {
+  display: grid; justify-items: center; gap: var(--space-3); margin: 0; padding: var(--space-6) var(--space-8); text-align: center;
+  color: var(--text); font-size: 1.15rem; background: var(--surface); border-radius: var(--panel-radius); box-shadow: var(--panel-shadow);
+}
+.nzb-drop svg { color: var(--accent); }

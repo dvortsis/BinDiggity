@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NzbDocument } from "../contracts";
 import { readNzbFile, SupplementalNzb } from "./NzbExchange";
+import type { NzbIntake } from "./NzbIntake";
 import { RepairPanel } from "./RepairPanel";
 import { NzbArchivesView } from "./WorkflowViews";
 import { SectionTabs, ReadStatus, useResource } from "./WorkspacePanels";
@@ -130,16 +131,18 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
     </details>{op.error && <p role="alert">{op.error}</p>}</li>;
 }
 
+const CACHES = [["payload", "Files in memory"], ["thumbnail", "Thumbnails in memory"], ["thumbnail_disk", "Thumbnails on disk"]] as const;
+
 function Cache({ client, refresh }: { client: ApiClient; refresh: () => void }) {
   const stats = useResource(() => client.getCacheStats());
   return <section className="panel"><div className="panel-heading"><h2>Cache</h2>
     <button type="button" disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} />Refresh cache statistics</button></div>
-    <p className="panel-lead">Recently loaded files and thumbnails, kept in memory so that they open faster.</p>
+    <p className="panel-lead">Recently loaded files and thumbnails, kept so that they open faster. Thumbnails on disk stay after a restart.</p>
     <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
     {stats.data && <div className="table-scroll"><table className="data-table" aria-label="Cache statistics"><thead><tr>
       {["Category", "Entries", "Used", "Limit"].map(label => <th key={label} scope="col">{label}</th>)}
     </tr></thead>
-      <tbody>{(["payload", "thumbnail"] as const).map(key => <tr key={key}><th scope="row">{key === "payload" ? "Payload" : "Thumbnail"}</th>
+      <tbody>{CACHES.map(([key, label]) => <tr key={key}><th scope="row">{label}</th>
         <td>{stats.data![`${key}_entries`]?.toLocaleString()}</td><td>{formatBytes(stats.data![`${key}_bytes`])}</td><td>{formatBytes(stats.data![`${key}_budget_bytes`])}</td></tr>)}</tbody></table></div>}
     <div className="form-actions panel-footer"><ConfirmButton label="Purge Cache" target="payload and thumbnail cache" description="Purge cached payloads and thumbnails? Offline items may need to be fetched again."
       onConfirm={async () => { const res = await client.purgeCache(); stats.setData(res.stats); refresh(); }} /></div></section>;
@@ -159,9 +162,9 @@ function oldestFirst(a: DurableJobDto, b: DurableJobDto) {
     (a.job_id < b.job_id ? -1 : a.job_id > b.job_id ? 1 : 0);
 }
 
-export function TransfersView({ client, mode, tab, setTab, inventory, downloadFilter, setDownloadFilter, selectedFileIds, onCatalogChanged, onStatus, focusJob }: {
+export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake, downloadFilter, setDownloadFilter, selectedFileIds, onCatalogChanged, onStatus, focusJob }: {
   focusJob: DecimalId | null; mode: "queue" | "downloads";
-  client: ApiClient; tab: TransferTab; setTab: (v: TransferTab) => void; inventory: TransfersInventory;
+  client: ApiClient; tab: TransferTab; setTab: (v: TransferTab) => void; inventory: TransfersInventory; nzbIntake: NzbIntake;
   downloadFilter: boolean; setDownloadFilter: (value: boolean) => void; selectedFileIds: DecimalId[]; onCatalogChanged: () => void; onStatus: (value: string) => void;
 }) {
   const { jobs, downloads, jobsError, downloadsError, jobsStale, downloadsStale, refresh, busy } = inventory;
@@ -265,7 +268,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, downloadFi
             onConfirm={async () => { await client.purgeFileMetadata(copy.file_id); onStatus(`Purged metadata for ${copy.managed_rel_path}.`); refresh(); onCatalogChanged(); }} /></div>
         <details className="job-details"><summary>BLAKE3 digest</summary><code>{copy.blake3_hex}</code></details>
       </li>)}</ul></section>}
-    {tab === "NZB" && <NzbArchivesView client={client} selectedFileIds={selectedFileIds} onCatalogChanged={onCatalogChanged} onTransfersChanged={refresh} />}
+    {tab === "NZB" && <NzbArchivesView client={client} intake={nzbIntake} selectedFileIds={selectedFileIds} onTransfersChanged={refresh} />}
     {tab === "Cache" && <Cache client={client} refresh={refresh} />}
     {tab === "Presets" && <PresetsPanel client={client} />}
     {tab === "History" && <HistoryPanel client={client} />}

@@ -944,7 +944,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
         settings: select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status') ORDER BY key",
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention') ORDER BY key",
             &[],
         )?,
         automation_switches: select_json(
@@ -1293,6 +1293,7 @@ pub fn restore_tier_a_bundle(
                 | "monotonic_group_id_floor"
                 | "monotonic_epoch_id_floor"
                 | "legacy_file_job_retry_floor"
+                | crate::catalog::RETENTION_KEY
                 | super::backup_upkeep::STATUS_KEY
         ) {
             continue;
@@ -1729,6 +1730,9 @@ mod tests {
             .set_enabled(true, 1)
             .unwrap();
 
+        catalog
+            .set_retention(bindiggity_contracts::GroupId(1), Some(21))
+            .unwrap();
         let (receipt, bundle_json) = create_tier_a_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_a");
         assert!(receipt.rel_path.starts_with("tier-a-") && receipt.rel_path.ends_with(".json"));
@@ -1768,6 +1772,7 @@ mod tests {
         assert_eq!(value["newsgroups"][0]["group_name"], "alt.binaries.test");
 
         assert!(!bundle_json.contains("download_history"));
+        assert!(!bundle_json.contains(crate::catalog::RETENTION_KEY));
 
         // Restore into an unrelated catalog where file 3 does not exist.
         let other =

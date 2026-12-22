@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api";
 import type { DurableJobDto, RepairPlanDto } from "../contracts";
 import { exportWarnings, readNzbFile, SupplementalNzb } from "./NzbExchange";
+import type { NzbIntake } from "./NzbIntake";
 import { jobFailureText, TransfersView } from "./TransfersView";
 import type { TransfersInventory } from "./useTransfers";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -32,7 +33,7 @@ function job(over: Partial<DurableJobDto>): DurableJobDto {
 function view(client: Partial<ApiClient>, mode: "queue" | "downloads", over: Partial<TransfersInventory> = {}) {
   const inventory = { jobs: [job({})], downloads: { jobs: [], local_copies: [], partials: [] }, summary: null, busy: false, errors: "", jobsError: "",
     downloadsError: "", jobsStale: false, downloadsStale: false, refresh: vi.fn(), reconcileJob: vi.fn(), ...over } as unknown as TransfersInventory;
-  render(<TransfersView client={client as ApiClient} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} downloadFilter={false}
+  render(<TransfersView client={client as ApiClient} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake} downloadFilter={false}
     setDownloadFilter={vi.fn()} selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} focusJob={null} />);
   return inventory;
 }

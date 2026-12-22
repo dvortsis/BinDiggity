@@ -17,6 +17,8 @@ import { DetachedViewer } from "./viewer/DetachedViewer";
 import { viewerIdFromLocation, type ViewerState } from "./viewer/handoff";
 import { useDetachedWindows } from "./viewer/useDetachedWindows";
 import { NewsgroupsView } from "./components/NewsgroupsView";
+import { NzbDropTarget } from "./components/NzbDropTarget";
+import { useNzbIntake } from "./components/NzbIntake";
 import { RulesReviewView } from "./components/RulesReviewView";
 import { SavedViewsPanel } from "./components/SavedViewsPanel";
 import { SettingsView, type SettingsTab } from "./components/SettingsView";
@@ -438,6 +440,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     void hidden.refresh();
   }
   function workChanged() { catalogChanged(); transfers.refresh(); }
+  const nzbIntake = useNzbIntake(client, { onStatus: setStatus, onImported: workChanged });
   async function checkMediaSession() {
     try { if (!(await client.getAuthStatus()).authenticated) onExpired(); }
     catch (err) { setStatus(errorText(err, "Session check failed.")); }
@@ -504,6 +507,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
         onClose={() => setViewer(null)} onSessionCheck={checkMediaSession} />}
       {toast}
+      <NzbDropTarget onFiles={files => { nzbIntake.addFiles(files); showTransfers("NZB"); }} />
     </>}
     drawer={<InspectorDrawer {...actions} open={inspectorOpen} item={inspectedItem} contentType={query.ast.content_type}
       showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer}
@@ -534,7 +538,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     }} onJump={jump} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
       onOpenFile={id => void openFile(id)} />}
     {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}
-      setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} focusJob={focusJob}
+      setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} nzbIntake={nzbIntake} focusJob={focusJob}
       {...{ downloadFilter, setDownloadFilter }} selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} />}
     {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} />}

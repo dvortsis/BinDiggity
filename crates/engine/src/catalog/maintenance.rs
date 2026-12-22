@@ -197,7 +197,7 @@ const PRUNE_CANDIDATES_SQL: &str = "
           WHERE s.file_id=f.file_id AND e.group_id=?2
       ))";
 
-const PRUNE_ELIGIBLE_SQL: &str = "
+pub(super) const PRUNE_ELIGIBLE_SQL: &str = "
     INSERT INTO temp.prune_eligible(file_id)
     SELECT c.file_id FROM temp.prune_candidates c
     WHERE NOT EXISTS (SELECT 1 FROM local_copies lc WHERE lc.file_id=c.file_id)
@@ -223,15 +223,17 @@ const PRUNE_ELIGIBLE_SQL: &str = "
                   (SELECT l.location_id FROM file_segments s JOIN article_locations l ON l.article_id=s.article_id WHERE s.file_id=c.file_id))
           )
       )
-      AND NOT EXISTS (SELECT 1 FROM selection_manifest_items i WHERE i.file_id=c.file_id)
-      AND NOT EXISTS (SELECT 1 FROM filesystem_operations o WHERE o.file_id=c.file_id)
-      AND NOT EXISTS (
-          SELECT 1 FROM durable_jobs j
-          WHERE j.state IN ('queued','running','paused')
-            AND j.kind IN ('file_retrieve','file_download')
-            AND (j.dedupe_key='dl:' || c.file_id
-                 OR (json_valid(j.payload_json)
-                     AND CAST(json_extract(j.payload_json,'$.file_id') AS TEXT)=CAST(c.file_id AS TEXT)))
+      AND c.file_id NOT IN (SELECT file_id FROM selection_manifest_items)
+      AND c.file_id NOT IN (SELECT file_id FROM filesystem_operations)
+      AND 'dl:' || c.file_id NOT IN (
+          SELECT dedupe_key FROM durable_jobs
+          WHERE state IN ('queued','running','paused') AND kind IN ('file_retrieve','file_download')
+            AND dedupe_key IS NOT NULL
+      )
+      AND CAST(c.file_id AS TEXT) NOT IN (
+          SELECT CAST(json_extract(payload_json,'$.file_id') AS TEXT) FROM durable_jobs
+          WHERE state IN ('queued','running','paused') AND kind IN ('file_retrieve','file_download')
+            AND json_valid(payload_json) AND json_extract(payload_json,'$.file_id') IS NOT NULL
       )";
 
 /// Articles whose every segment belongs to an eligible file; shared articles survive.
