@@ -1,8 +1,12 @@
-//! Host services used before opening the desktop WebView.
+//! Everything the applications share: start-up, host services and the self-check.
+pub mod app;
 #[cfg(windows)]
 pub mod bootstrap;
 #[cfg(target_os = "linux")]
 pub mod container_fs;
+pub mod logging;
+pub mod self_check;
+pub mod shell_state;
 #[cfg(target_os = "linux")]
 pub mod video_tools;
 #[cfg(any(target_os = "linux", windows))]

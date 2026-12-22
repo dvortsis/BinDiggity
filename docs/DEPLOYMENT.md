@@ -84,7 +84,7 @@ To add a provider, open **Settings → Providers**, enter the endpoint's TLS con
 
 ## Windows standalone and portable
 
-Build or obtain `bindiggity-app.exe`, the matching `bindiggity-media-worker.exe`, and the compiled frontend. Place both executables together. Set `BINDIGGITY_STATIC_DIR` to the built UI directory. This PowerShell example runs the service in a browser with an explicit portable root.
+Build or obtain `bindiggity-app.exe`, the matching `bindiggity-media-worker.exe`, and the compiled frontend. Place both executables together, with the built UI in a folder named `ui` next to them, or set `BINDIGGITY_STATIC_DIR` to its directory. The programs contain the C runtime, so Windows needs no Visual C++ package. This PowerShell example runs the service in a browser with an explicit portable root.
 
 ```powershell
 $env:BINDIGGITY_MODE = 'loopback'
@@ -97,6 +97,8 @@ $env:BINDIGGITY_STATIC_DIR = (Resolve-Path '.\frontend\dist').Path
 Choose a private, local NTFS root whose parent exists. For interactive selection, unset `BINDIGGITY_DATA_ROOT` and launch `bindiggity-app.exe --pick-root`. Subsequent launches can reuse `%LOCALAPPDATA%\BinDiggity\root.json`. The locator identifies the volume and the private root UUID. Supplying an explicit data root takes precedence. [Windows bootstrap](../crates/desktop/src/bootstrap.rs)
 
 Open the loopback URL for the listener, such as `http://127.0.0.1:8765/`. Paste the contents of the owner-only `<root>/runtime/bootstrap.nonce` into the unlock form. A launcher can also hand off the nonce in the URL fragment `#bootstrap=<nonce>`. The UI removes the fragment and exchanges the one-time nonce for a session. Restart the service to generate a fresh nonce if another unlock is needed.
+
+To test an installed copy, run `bindiggity-app.exe --self-check`. It uses a temporary data folder and contacts no newsgroup server. It checks the catalog, the interface, sign-in, the sandboxed picture decoder and FFmpeg if it is included, and exits with an error if one of them fails.
 
 The engine locks the root for the running instance. On Windows, provider credentials use current-user DPAPI with root-specific entropy, and the media worker runs under AppContainer and Job Object restrictions. Packaging the native Tauri 2 WebView2 window shell and signing a Windows distribution with Authenticode remain follow-on release work. [Windows packaging](../packaging/windows/README.md)
 

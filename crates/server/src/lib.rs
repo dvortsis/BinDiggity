@@ -114,7 +114,19 @@ mod admin_hash_tests {
     }
 }
 
-/// Bind first so ephemeral ports are included in the same-origin authority.
+/// Ends [`serve_until_stopped`] from another thread. A stop during start-up takes effect
+/// once `initialize` has returned.
+#[derive(Clone, Default)]
+pub struct StopHandle(std::sync::Arc<tokio::sync::Notify>);
+
+impl StopHandle {
+    pub fn stop(&self) {
+        self.0.notify_one();
+    }
+}
+
+/// Serves until the process is asked to end. Binds first, so that ephemeral ports are
+/// included in the same-origin authority.
 #[tokio::main]
 pub async fn serve_application(
     bind: std::net::SocketAddr,
@@ -125,11 +137,60 @@ pub async fn serve_application(
     + Send
     + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    serve(listener, static_dir, initialize, stop_signal()).await
+}
+
+/// Serves on a port that the caller has bound, until `stop` is used.
+#[tokio::main]
+pub async fn serve_until_stopped(
+    listener: std::net::TcpListener,
+    static_dir: Option<std::path::PathBuf>,
+    initialize: impl FnOnce(
+        std::net::SocketAddr,
+    ) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error>>
+    + Send
+    + 'static,
+    stop: StopHandle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    serve(listener, static_dir, initialize, async move {
+        stop.0.notified().await;
+        Ok(())
+    })
+    .await
+}
+
+async fn stop_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+/// `stop` is first polled when the application is ready, so a signal during start-up still
+/// ends the process at once.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    static_dir: Option<std::path::PathBuf>,
+    initialize: impl FnOnce(
+        std::net::SocketAddr,
+    ) -> Result<std::sync::Arc<AppState>, Box<dyn std::error::Error>>
+    + Send
+    + 'static,
+    stop: impl Future<Output = std::io::Result<()>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     // Off the async threads, because upgrading a large catalog takes minutes.
     let addr = listener.local_addr()?;
     let starting =
@@ -144,8 +205,6 @@ pub async fn serve_application(
         "BinDiggity listening"
     );
     let router = build_router_with_static_ui(state.clone(), static_dir);
-    #[cfg(unix)]
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stopping = Arc::new(AtomicBool::new(false));
     let runner = state.jobs_runner.spawn_until(stopping.clone());
     let background = tokio::spawn({
@@ -165,18 +224,9 @@ pub async fn serve_application(
         })
         .into_future();
     tokio::pin!(server);
-    let shutdown_signal = async {
-        #[cfg(unix)]
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = term.recv() => Ok(()),
-        }
-        #[cfg(not(unix))]
-        tokio::signal::ctrl_c().await
-    };
     let result = tokio::select! {
         result = &mut server => result,
-        signal_result = shutdown_signal => {
+        signal_result = stop => {
             let _ = shutdown.send(());
             // Bound the drain for long-lived SSE clients.
             tokio::time::timeout(std::time::Duration::from_secs(5), &mut server).await.unwrap_or(Ok(())).and(signal_result)

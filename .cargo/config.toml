@@ -1,0 +1,4 @@
+# The Windows programs contain the C runtime. A clean Windows then needs no Visual C++
+# package, and the sandboxed worker loads no DLL from the folder that it is installed in.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
