@@ -283,6 +283,9 @@ async fn send_checked(
     }
 }
 
+/// Silence after which an event stream sends a comment.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
 async fn forward_live_events(
     auth: Arc<AuthManager>,
     bus: Arc<EventBus>,
@@ -302,6 +305,14 @@ async fn forward_live_events(
                     let _ = tx.try_send(Ok(Bytes::from(
                         "event: revoked\ndata: {\"reason\":\"session_revoked\"}\n\n",
                     )));
+                    break;
+                }
+            }
+            // Comment lines keep idle streams alive through reverse proxies and
+            // surface dead clients. EventSource ignores them.
+            _ = tokio::time::sleep(KEEP_ALIVE) => {
+                let ping = Bytes::from_static(b": keep-alive\n\n");
+                if !send_checked(&auth, session_token, rev_rx, &tx, ping).await {
                     break;
                 }
             }
@@ -336,4 +347,44 @@ pub fn unauthorized_sse_response(status: StatusCode, body: String) -> Response {
         body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::DeploymentMode;
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_stream_sends_keep_alive_comments() {
+        let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+            expected_host: "localhost".into(),
+            expected_origin: "http://localhost".into(),
+            bootstrap_nonce: "nonce".into(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("localhost"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://localhost"));
+        let session = auth.bootstrap_windows(&headers, "nonce").unwrap();
+        let bus = EventBus::new(4);
+        let (_sender, mut events) = mpsc::channel(1);
+        let mut revocation = auth.subscribe_revocation();
+        let (tx, mut rx) = mpsc::channel(1);
+        let start = tokio::time::Instant::now();
+        let stream = forward_live_events(
+            auth.clone(),
+            bus,
+            &session.token,
+            &mut events,
+            &mut revocation,
+            tx,
+        );
+        let pings = async {
+            for n in 1..=2 {
+                assert_eq!(rx.recv().await.unwrap().unwrap(), ": keep-alive\n\n");
+                assert_eq!(start.elapsed(), KEEP_ALIVE * n);
+            }
+            drop(rx);
+        };
+        tokio::join!(stream, pings);
+    }
 }

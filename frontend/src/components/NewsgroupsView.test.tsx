@@ -59,23 +59,29 @@ function changeCrawlOption(labelText: string, value: string) {
 
 const crawlIds = { group_name: group.group_name, group_id: "7", epoch_id: "18" };
 
+const disk = { speed_measured: true, first_article: 1, last_article: 9, catalog_total_bytes: 1_200_000_000, volume_free_bytes: 300_000_000_000 };
+const small = { ...disk, headers: 50_000, seconds: 5, catalog_bytes: 20_000_000, confirmation_required: false };
+const huge = { ...disk, headers: 174_200_000_000, seconds: 17_420_000, catalog_bytes: 69_680_000_000_000, confirmation_required: true };
+
 async function openCrawlOptions(followed = true) {
   const client = new ApiClient();
+  const estimate = vi.spyOn(client, "estimateCrawl").mockResolvedValue(small);
   const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: crawlIds.epoch_id });
   const enqueue = vi.spyOn(client, "enqueueJob").mockResolvedValue({ job_id: "19", kind: "header_crawl",
     state: "queued", payload_json: "{}", dedupe_key: null, attempts: 0, max_attempts: 3,
     failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
   const callbacks = mount(client, { ...group, followed });
   await click("Crawl options");
-  return { create, enqueue, callbacks };
+  return { create, enqueue, estimate, callbacks };
 }
 
 it("queues the selected recent window and full group on the confirmed epoch", async () => {
   const { create, enqueue } = await openCrawlOptions();
-  changeCrawlOption("Window preset", "250000");
+  changeCrawlOption("What to crawl", "newest");
+  changeCrawlOption("Number of headers", "250000");
   await click("Crawl Now");
   expect(button("Crawl Now").disabled).toBe(true);
-  changeCrawlOption("Window preset", "full");
+  changeCrawlOption("What to crawl", "full");
   expect(host.textContent).not.toContain("View job 19 in Queue");
   await click("Crawl Now");
   expect(enqueue.mock.calls).toEqual([
@@ -85,9 +91,96 @@ it("queues the selected recent window and full group on the confirmed epoch", as
   expect(create).toHaveBeenCalledOnce();
 });
 
+it("continues from the last crawl by default for a followed group", async () => {
+  const { enqueue } = await openCrawlOptions();
+  await click("Crawl Now");
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: crawlIds }]]);
+});
+
+it("asks before a very large crawl and sends the size that was confirmed", async () => {
+  const { enqueue, estimate, callbacks } = await openCrawlOptions();
+  estimate.mockResolvedValue(huge);
+  changeCrawlOption("What to crawl", "full");
+  await click("Crawl Now");
+  expect(host.textContent).toContain("174,200,000,000 headers");
+  expect(host.textContent).toContain("about 202 days");
+  expect(document.activeElement).toBe(button("Cancel"));
+  await click("Cancel");
+  expect(host.textContent).not.toContain("174,200,000,000 headers");
+  expect(enqueue).not.toHaveBeenCalled();
+  await click("Crawl Now");
+  await click("Start large crawl");
+  expect(enqueue.mock.calls).toEqual([
+    [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0, confirmed_headers: huge.headers } }],
+  ]);
+  expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
+  expect(host.textContent).toContain("View job 19 in Queue");
+  expect(host.textContent).not.toContain("174,200,000,000 headers");
+});
+
+it("queues without a confirmation when the size cannot be read, leaving the limit to the server", async () => {
+  const { enqueue, estimate } = await openCrawlOptions();
+  estimate.mockRejectedValue(new Error("provider offline"));
+  await click("Crawl Now");
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: crawlIds }]]);
+});
+
+it("shows the size of the chosen crawl before it starts", async () => {
+  vi.useFakeTimers();
+  const { estimate, enqueue } = await openCrawlOptions(false);
+  expect(host.textContent).toContain("Checking the size…");
+  await act(async () => { vi.advanceTimersByTime(500); });
+  expect(estimate).toHaveBeenLastCalledWith({ group_name: group.group_name, initial_window: 50000 }, expect.anything());
+  expect(host.textContent).toContain("50,000 headers, estimated at under a minute and 20 MB.");
+  expect(host.textContent).toContain("The catalog is 1.2 GB and 300 GB is free.");
+
+  estimate.mockResolvedValue(huge);
+  changeCrawlOption("What to crawl", "full");
+  changeCrawlOption("Stop when the catalog reaches (GB)", "50");
+  await act(async () => { vi.advanceTimersByTime(500); });
+  expect(estimate).toHaveBeenLastCalledWith({ group_name: group.group_name, backfill: true, initial_window: 0,
+    stop_at_catalog_bytes: 50_000_000_000 }, expect.anything());
+  expect(host.textContent).toContain("about 202 days");
+  expect(host.textContent).toContain("will probably stop at your limit");
+  expect(host.textContent).toContain("more space than is free");
+  expect(enqueue).not.toHaveBeenCalled();
+});
+
+it("reports progress while the provider looks for the dates", async () => {
+  vi.useFakeTimers();
+  const { estimate } = await openCrawlOptions();
+  estimate.mockRestore();
+  const answers: ((body: unknown) => void)[] = [];
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(resolve => answers.push(body =>
+    resolve(new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } }))))));
+  changeCrawlOption("What to crawl", "dates");
+  changeCrawlOption("From", "2026-12-20");
+  await act(async () => { vi.advanceTimersByTime(500); });
+  await act(async () => answers[0]({ searching: 0.42 }));
+  expect(host.textContent).toContain("Finding these dates at your provider… 42%");
+  await act(async () => answers[1]({ ...small, seconds: 50, speed_measured: false }));
+  expect(host.textContent).toContain("50,000 headers");
+  expect(host.textContent).toContain("cautious guess");
+  expect(answers).toHaveLength(2);
+});
+
+it("crawls whole local days, including the last one", async () => {
+  const { enqueue } = await openCrawlOptions();
+  changeCrawlOption("What to crawl", "dates");
+  expect(button("Crawl Now").disabled).toBe(true);
+  changeCrawlOption("From", "2026-12-20");
+  changeCrawlOption("To (optional)", "2026-12-19");
+  expect(button("Crawl Now").disabled).toBe(true);
+  expect(host.textContent).toContain("The last day must not be before the first.");
+  changeCrawlOption("To (optional)", "2026-12-21");
+  await click("Crawl Now");
+  const local = (day: number) => new Date(2026, 11, day).getTime() / 1000;
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, since_utc: local(20), until_utc: local(22) } }]]);
+});
+
 it("blocks invalid custom ranges before following and queues inclusive bounds", async () => {
   const { create, enqueue } = await openCrawlOptions(false);
-  changeCrawlOption("Window preset", "custom");
+  changeCrawlOption("What to crawl", "range");
   changeCrawlOption("Range start", "0");
   changeCrawlOption("Range end", "8");
   expect(button("Follow and Crawl").disabled).toBe(true);
@@ -182,6 +275,7 @@ it("pages directory results and returns to the first page when filtering", async
 
 it("follows and crawls using the epoch returned for the group's available provider", async () => {
   const client = new ApiClient();
+  vi.spyOn(client, "estimateCrawl").mockResolvedValue(small);
   vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [{ ...entry, group_id: null, endpoint_ids: ["4", "3"] }],
     total: 1, last_synced_utc: null });
   const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: "18" });

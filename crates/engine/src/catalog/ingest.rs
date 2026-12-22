@@ -7,6 +7,10 @@ use std::collections::{HashMap, HashSet};
 
 pub const MAX_INGEST_BATCH: usize = 25_000;
 
+/// Error text when a stored article number returns with another Message-ID.
+pub(crate) const NUMBERING_CONFLICT: &str =
+    "article number belongs to another message in this epoch";
+
 // Estimate catalog rows and indexes from the header, independent of the advertised media size.
 pub(super) fn estimated_header_bytes(
     subject: &str,
@@ -158,9 +162,7 @@ impl BatchCache {
         };
         let id = if let Some((id, message)) = stored {
             if message != r.message_id {
-                return Err(persistence(
-                    "article number belongs to another message in this epoch",
-                ));
+                return Err(persistence(NUMBERING_CONFLICT));
             }
             id
         } else {

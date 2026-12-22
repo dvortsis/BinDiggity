@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 mod wire;
+use crate::jobs::date_search::DateSearch;
 use bindiggity_contracts::{
     EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
 };
@@ -13,6 +14,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -115,8 +117,20 @@ struct PoolInner {
     connector: TlsConnector,
     name: ServerName<'static>,
     permits: Arc<Semaphore>,
+    /// Callers blocked in `acquire` because every connection is leased.
+    waiting: AtomicUsize,
+    /// How often long-running work went on without a connection it could have used.
+    shortages: AtomicU64,
     idle: Mutex<Vec<(Instant, Session)>>,
+    /// The last search for a date window in each group, to continue or reuse.
+    date_searches: Mutex<BTreeMap<String, (Instant, DateSearch)>>,
 }
+
+/// Long enough to size a crawl and then start it, short enough to notice renumbering.
+const DATE_SEARCH_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The right to hold one connection of a pool.
+pub(crate) struct Reservation(OwnedSemaphorePermit);
 
 #[derive(Clone)]
 pub struct Pool(Arc<PoolInner>);
@@ -153,18 +167,79 @@ impl Pool {
             connector: TlsConnector::from(Arc::new(config)),
             name,
             permits: Arc::new(Semaphore::new(max_connections.get())),
+            waiting: AtomicUsize::new(0),
+            shortages: AtomicU64::new(0),
             idle: Mutex::default(),
+            date_searches: Mutex::default(),
         })))
     }
 
-    pub async fn acquire(&self) -> Result<Client> {
-        let permit = self
-            .0
+    pub(crate) fn take_date_search(&self, group: &str) -> Option<(Instant, DateSearch)> {
+        let mut searches = self.0.date_searches.lock().expect("date searches lock");
+        searches.retain(|_, (started, _)| started.elapsed() < DATE_SEARCH_TTL);
+        searches.remove(group)
+    }
+
+    pub(crate) fn keep_date_search(&self, group: &str, started: Instant, search: DateSearch) {
+        let mut searches = self.0.date_searches.lock().expect("date searches lock");
+        searches.insert(group.to_owned(), (started, search));
+    }
+
+    /// Connections nobody has leased right now.
+    pub fn spare(&self) -> usize {
+        self.0.permits.available_permits()
+    }
+
+    /// Whether someone is waiting for a connection. Long-running users such as
+    /// crawls check this between requests and hand theirs over.
+    pub fn contended(&self) -> bool {
+        self.0.waiting.load(Ordering::Acquire) > 0
+    }
+
+    async fn permit(&self) -> Result<OwnedSemaphorePermit> {
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if let Ok(permit) = self.0.permits.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        self.0.waiting.fetch_add(1, Ordering::AcqRel);
+        let _waiting = Waiting(&self.0.waiting);
+        self.0
             .permits
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| Error::Interrupted)?;
+            .map_err(|_| Error::Interrupted)
+    }
+
+    /// Running count of the times a crawl had a request ready and no connection to
+    /// send it on. Crawls do not wait for connections, so `contended` stays false;
+    /// whoever tunes the connection limit has to look at this as well.
+    pub fn shortages(&self) -> u64 {
+        self.0.shortages.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_shortage(&self) {
+        self.0.shortages.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reserve a connection only when at least one more stays free for others.
+    pub(crate) fn reserve_beyond_last(&self) -> Option<Reservation> {
+        let mut two = self.0.permits.clone().try_acquire_many_owned(2).ok()?;
+        two.split(1).map(Reservation)
+    }
+
+    pub async fn acquire(&self) -> Result<Client> {
+        let permit = self.permit().await?;
+        self.connect(Reservation(permit)).await
+    }
+
+    /// Open or reuse a session for a connection that is already reserved.
+    pub(crate) async fn connect(&self, Reservation(permit): Reservation) -> Result<Client> {
         // Providers close idle sessions; reusing one that sat too long only
         // produces a transient failure, so drop those and connect fresh.
         let idle = {
@@ -873,8 +948,9 @@ pub struct OverviewRow {
     pub date: Vec<u8>,
     pub message_id: String,
     pub references: Vec<u8>,
-    pub bytes: u64,
-    pub lines: u64,
+    /// Advisory counts. `None` when the server sent nothing usable.
+    pub bytes: Option<u64>,
+    pub lines: Option<u64>,
 }
 
 fn atom(s: &str) -> bool {
@@ -912,8 +988,10 @@ fn parse_overview(
         return Err(InvalidMessageId);
     }
     let references = column()?;
-    let bytes = decimal(column()?).ok_or(InvalidBytes)?;
-    let lines = decimal(column()?).ok_or(InvalidLines)?;
+    // RFC 3977 section 8.3.2: the counts are advisory and may be empty, so a
+    // malformed or absent one never costs the article.
+    let bytes = f.next().and_then(decimal);
+    let lines = f.next().and_then(decimal);
     Ok(OverviewRow {
         number: ScopedArticleNumber {
             article_number: n,

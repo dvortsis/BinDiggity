@@ -136,6 +136,102 @@ fn binary_subject_parser_extracts_parts_filename_and_content_type() {
     assert_eq!(p2.content_type, ContentType::Photos);
 }
 
+/// F-006: only the `(part/total)` after the filename counts article parts. File
+/// indexes stay in the base subject, where grouping reads them.
+#[test]
+fn binary_subject_parser_separates_file_index_from_part_marker() {
+    // (subject, part/total, filename, base subject)
+    let cases = [
+        (
+            r#"Trip [03/12] - "beach.jpg" yEnc (2/5)"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"Trip [03/12] - "beach.jpg""#,
+        ),
+        // Marker glued to the filename, and a size after the marker.
+        (
+            r#"[3/12] "beach.jpg"(2/5)"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"[3/12] "beach.jpg""#,
+        ),
+        (
+            r#""beach.jpg" yEnc (02/05) 734003"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#""beach.jpg" 734003"#,
+        ),
+        // Parenthesised file index before the name; single-part post without a marker.
+        (
+            r#"Trip (3/12) "beach.jpg" yEnc (2/5)"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"Trip (3/12) "beach.jpg""#,
+        ),
+        (
+            r#"Trip (3/12) "beach.jpg" yEnc"#,
+            (1, 1),
+            Some("beach.jpg"),
+            r#"Trip (3/12) "beach.jpg""#,
+        ),
+        (
+            r#"Trip "beach.jpg" yEnc (2/5) [3/12]"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"Trip "beach.jpg" [3/12]"#,
+        ),
+        (
+            "Trip [3/12] beach.jpg",
+            (1, 1),
+            Some("beach.jpg"),
+            "Trip [3/12] beach.jpg",
+        ),
+        // Pre-yEnc posts close with the part marker.
+        (
+            "Trip beach.jpg [2/5]",
+            (2, 5),
+            Some("beach.jpg"),
+            "Trip beach.jpg",
+        ),
+        ("Trip [2/5]", (1, 1), None, "Trip [2/5]"),
+        // Bracketed parts directly after the keyword.
+        (
+            "Trip beach.jpg yEnc [2/5]",
+            (2, 5),
+            Some("beach.jpg"),
+            "Trip beach.jpg",
+        ),
+        (
+            "[3/12] beach.jpg yEnc [2/5]",
+            (2, 5),
+            Some("beach.jpg"),
+            "[3/12] beach.jpg",
+        ),
+        // Obfuscated name: the index must survive to keep the files apart.
+        (
+            "[03/12] - a8f3 yEnc (1/50)",
+            (1, 50),
+            None,
+            "[03/12] - a8f3",
+        ),
+        // Part 0 is a description post, not a segment.
+        ("Trip info (0/5)", (1, 1), None, "Trip info (0/5)"),
+        ("Café (1/2", (1, 1), None, "Café (1/2"),
+        (
+            r#""film.r07" yEnc (1/9)"#,
+            (1, 9),
+            Some("film.r07"),
+            r#""film.r07""#,
+        ),
+    ];
+    for (subject, parts, filename, base) in cases {
+        let parsed = parse_binary_subject(subject);
+        assert_eq!((parsed.part_number, parsed.total_parts), parts, "{subject}");
+        assert_eq!(parsed.filename.as_deref(), filename, "{subject}");
+        assert_eq!(parsed.base_subject, base, "{subject}");
+    }
+}
+
 #[test]
 fn rfc5322_date_parser_handles_offsets_names_leap_days_and_invalid_inputs() {
     assert_eq!(
@@ -342,13 +438,33 @@ async fn crawl_sim(
     invalid_ids: &[u64],
     fault: Option<bindiggity_nntp_sim::SimFault>,
 ) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
-    use crate::nntp::{Endpoint, Pool};
-    use bindiggity_contracts::ProviderEndpointId;
-    use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+    crawl_sim_of(1..=last, connections, invalid_ids, fault).await
+}
+
+const SIM_DATE: fn(u64) -> String = |_| "Sun, 13 Dec 2026 12:00:00 +0000".into();
+
+async fn crawl_sim_of(
+    numbers: impl IntoIterator<Item = u64>,
+    connections: usize,
+    invalid_ids: &[u64],
+    fault: Option<bindiggity_nntp_sim::SimFault>,
+) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
+    crawl_sim_dated(numbers, connections, invalid_ids, fault, SIM_DATE).await
+}
+
+async fn crawl_sim_dated(
+    numbers: impl IntoIterator<Item = u64>,
+    connections: usize,
+    invalid_ids: &[u64],
+    fault: Option<bindiggity_nntp_sim::SimFault>,
+    date: fn(u64) -> String,
+) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
+    use bindiggity_nntp_sim::{SimArticle, SimGroup};
     let name = "alt.binaries.test";
     let group = SimGroup {
         name: name.into(),
-        articles: (1..=last)
+        articles: numbers
+            .into_iter()
             .map(|n| {
                 let article = SimArticle {
                     article_number: n,
@@ -359,7 +475,7 @@ async fn crawl_sim(
                     },
                     subject: format!("photo-{n}.jpg"),
                     from: "poster".into(),
-                    date: "Sun, 13 Dec 2026 12:00:00 +0000".into(),
+                    date: date(n),
                     declared_bytes: 100,
                     raw_body_lines: Vec::new(),
                 };
@@ -367,20 +483,40 @@ async fn crawl_sim(
             })
             .collect(),
     };
+    serve_sim(group, connections, fault).await
+}
+
+async fn serve_sim(
+    group: bindiggity_nntp_sim::SimGroup,
+    connections: usize,
+    fault: Option<bindiggity_nntp_sim::SimFault>,
+) -> (bindiggity_nntp_sim::SimHandle, crate::nntp::Pool) {
+    use bindiggity_nntp_sim::{SimConfig, SimServer};
     let sim = SimServer::start(SimConfig {
-        groups: [(name.into(), group)].into(),
+        groups: [(group.name.clone(), group)].into(),
         fault,
         ..Default::default()
     })
     .await
     .unwrap();
+    let pool = sim_pool(&sim, sim.addr.port(), connections);
+    (sim, pool)
+}
+
+fn sim_pool(
+    sim: &bindiggity_nntp_sim::SimHandle,
+    port: u16,
+    connections: usize,
+) -> crate::nntp::Pool {
+    use crate::nntp::{Endpoint, Pool};
+    use bindiggity_contracts::ProviderEndpointId;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(sim.cert_der.clone().into()).unwrap();
-    let pool = Pool::new(
+    Pool::new(
         Endpoint {
             id: ProviderEndpointId(1),
             host: "127.0.0.1".into(),
-            port: sim.addr.port(),
+            port,
             server_name: "localhost".into(),
             credentials: None,
             compress: false,
@@ -388,8 +524,7 @@ async fn crawl_sim(
         },
         std::num::NonZeroUsize::new(connections).unwrap(),
     )
-    .unwrap();
-    (sim, pool)
+    .unwrap()
 }
 
 #[tokio::test]
@@ -658,14 +793,28 @@ async fn concurrent_crawl_repairs_gaps_releases_leases_and_aggregates_reasons() 
         END;",
         )
         .unwrap();
+    let watched = pool.clone();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = finished.clone();
+    let least_spare = tokio::spawn(async move {
+        let mut least = usize::MAX;
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            least = least.min(watched.spare());
+            tokio::task::yield_now().await;
+        }
+        least
+    });
     let summary = crawl_options(&db, &pool, Default::default()).await.unwrap();
+    finished.store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(
         (summary.inserted, summary.unresolved, summary.high_water),
         (20, 4, Some(28))
     );
     assert_eq!(summary.unresolved_stats.by_reason[&InvalidMessageId], 4);
     assert_eq!(summary.unresolved_stats.samples.len(), 4);
-    assert_eq!(count(&db, "SELECT max(n) FROM concurrency"), 3);
+    // Three workers ran side by side and never took the fourth connection.
+    assert!(count(&db, "SELECT max(n) FROM concurrency") >= 3);
+    assert_eq!(least_spare.await.unwrap(), 1);
     assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
     assert_eq!(db.covered_ranges(epoch, 1, 28).unwrap(), [(1, 28)]);
     let mut bad = db.list_unresolved_ranges(epoch, 8).unwrap();
@@ -673,6 +822,596 @@ async fn concurrent_crawl_repairs_gaps_releases_leases_and_aggregates_reasons() 
     assert_eq!(bad, [(2, 3), (12, 12), (23, 23)]);
     let replay = crawl_options(&db, &pool, Default::default()).await.unwrap();
     assert_eq!((replay.scanned_articles, replay.unresolved), (0, 4));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn restart_drops_the_leases_of_a_killed_crawl() {
+    use crate::catalog::test_support::count;
+    let (_sim, pool) = crawl_sim(24, 4, &[], None).await;
+    let dir = unique_temp_dir("killed_crawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    // Killed with the newest chunk in flight.
+    assert!(db.claim_crawl_lease(epoch, 21, 24, "dead", 600).unwrap());
+    JobStore(&db).reconcile_interrupted_jobs().unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
+    let summary = crawl_options(&db, &pool, Default::default()).await.unwrap();
+    assert_eq!((summary.inserted, summary.high_water), (24, Some(24)));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Copy the database and its log as a kill would leave them at this instant.
+fn snapshot_catalog(db: &SqliteCatalog, live: &std::path::Path, dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    // The writer lock keeps the two files consistent with each other.
+    let _writer = db.lock().unwrap();
+    for name in ["catalog.db", "catalog.db-wal"] {
+        std::fs::copy(live.join(name), dir.join(name)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crawl_killed_at_any_moment_restarts_without_losing_a_range() {
+    use super::crawl::{CrawlDirection, CrawlOptions, run_header_crawl_with_progress};
+    use crate::catalog::test_support::count;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    const LAST: u64 = 120;
+    let epoch = bindiggity_contracts::EpochId(1);
+    let backward = CrawlOptions {
+        direction: CrawlDirection::Backward,
+        backfill_count: Some(LAST),
+        ..Default::default()
+    };
+    for options in [CrawlOptions::default(), backward] {
+        let (_sim, pool) = crawl_sim(LAST, 4, &[], None).await;
+        let dir = unique_temp_dir("kill_points");
+        let db = Arc::new(SqliteCatalog::open(&dir.join("live")).unwrap());
+        crate::catalog::test_support::seed_epoch(&db);
+        JobStore(&db)
+            .enqueue(JobKind::HeaderCrawl, "{}", None, 3)
+            .unwrap();
+        JobStore(&db).claim_next().unwrap().unwrap();
+
+        // One kill after planning and after every commit, plus as many as fit in
+        // between, where leases are claimed and released.
+        let kills = Arc::new(AtomicUsize::new(0));
+        let snapshot = {
+            let (db, dir, kills) = (db.clone(), dir.clone(), kills.clone());
+            move || {
+                let n = kills.fetch_add(1, Ordering::AcqRel);
+                snapshot_catalog(&db, &dir.join("live"), &dir.join(n.to_string()));
+            }
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let between = std::thread::spawn({
+            let (done, snapshot) = (done.clone(), snapshot.clone());
+            move || {
+                while !done.load(Ordering::Acquire) {
+                    snapshot();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        });
+        let crawl = run_header_crawl_with_progress(
+            &db,
+            &pool,
+            "alt.binaries.test",
+            bindiggity_contracts::GroupId(1),
+            epoch,
+            4,
+            None,
+            options,
+            |_| snapshot(),
+        )
+        .await;
+        done.store(true, Ordering::Release);
+        between.join().unwrap();
+        crawl.unwrap();
+
+        let (mut leased, mut partial) = (0, 0);
+        for n in 0..kills.load(Ordering::Acquire) {
+            let db = Arc::new(SqliteCatalog::open(&dir.join(n.to_string())).unwrap());
+            leased += usize::from(count(&db, "SELECT count(*) FROM crawl_range_leases") > 0);
+            let before = db.covered_ranges(epoch, 1, LAST).unwrap();
+            partial += usize::from(!before.is_empty() && before != [(1, LAST)]);
+            assert_eq!(JobStore(&db).reconcile_interrupted_jobs().unwrap(), 1);
+            let restarted = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                crawl_options(&db, &pool, options),
+            )
+            .await;
+            restarted.expect("restart waits for a dead crawl").unwrap();
+            assert_eq!(
+                db.covered_ranges(epoch, 1, LAST).unwrap(),
+                [(1, LAST)],
+                "kill {n}: had {before:?}"
+            );
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM article_locations"),
+                LAST as i64,
+                "kill {n}: had {before:?}"
+            );
+        }
+        assert!(
+            leased > 0 && partial > 0,
+            "{leased} leased, {partial} partial"
+        );
+        // Windows cannot delete a file that this closure's catalog keeps open.
+        drop(snapshot);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn crawl_does_not_succeed_while_part_of_its_range_is_leased_elsewhere() {
+    use super::crawl::{CrawlDirection, CrawlOptions};
+    use std::time::Duration;
+    let backward = CrawlOptions {
+        direction: CrawlDirection::Backward,
+        backfill_count: Some(24),
+        ..Default::default()
+    };
+    for options in [CrawlOptions::default(), backward] {
+        // One connection: the waiting crawl must hand it to the one it waits for.
+        let (_sim, pool) = crawl_sim(24, 1, &[], None).await;
+        let dir = unique_temp_dir("leased_elsewhere");
+        let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+        crate::catalog::test_support::seed_epoch(&db);
+        let epoch = bindiggity_contracts::EpochId(1);
+        for (lo, hi) in [(9, 12), (21, 24)] {
+            assert!(db.claim_crawl_lease(epoch, lo, hi, "other", 600).unwrap());
+        }
+        let crawl = tokio::spawn({
+            let (db, pool) = (db.clone(), pool.clone());
+            async move { crawl_options(&db, &pool, options).await }
+        });
+        let others = [(1, 8), (13, 20)];
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while db.covered_ranges(epoch, 1, 24).unwrap() != others || pool.spare() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!crawl.is_finished());
+        // The other crawl records one range and gives up on the other.
+        db.ingest_crawl_batch(epoch, 9, 12, "processed", &[])
+            .unwrap();
+        for (lo, hi) in [(9, 12), (21, 24)] {
+            assert!(db.release_crawl_lease(epoch, lo, hi, "other").unwrap());
+        }
+        let summary = tokio::time::timeout(Duration::from_secs(20), crawl)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.inserted, 20);
+        assert_eq!(db.covered_ranges(epoch, 1, 24).unwrap(), [(1, 24)]);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn catching_up_continues_from_the_newest_article_and_leaves_older_gaps_to_backfill() {
+    use super::crawl::{CrawlDirection, CrawlOptions};
+    let (_sim, pool) = crawl_sim(120, 4, &[], None).await;
+    let dir = unique_temp_dir("catch_up");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let catch_up = CrawlOptions {
+        initial_window: Some(8),
+        catch_up: true,
+        ..Default::default()
+    };
+    let scan = CrawlOptions {
+        max_articles: Some(10),
+        ..catch_up
+    };
+    let backward = CrawlOptions {
+        direction: CrawlDirection::Backward,
+        backfill_count: Some(50),
+        ..Default::default()
+    };
+    let covered = |ranges: &[(u64, u64)]| {
+        assert_eq!(db.covered_ranges(epoch, 1, 120).unwrap(), ranges);
+    };
+    // Old articles, then some newer ones: catching up must not fill between them.
+    for (lo, hi) in [(1, 4), (61, 64)] {
+        let range = CrawlOptions {
+            range_start: Some(lo),
+            range_end: Some(hi),
+            ..Default::default()
+        };
+        crawl_options(&db, &pool, range).await.unwrap();
+    }
+    // A capped scan reads the oldest new articles, and the next one carries on.
+    crawl_options(&db, &pool, scan).await.unwrap();
+    covered(&[(1, 4), (61, 74)]);
+    crawl_options(&db, &pool, scan).await.unwrap();
+    covered(&[(1, 4), (61, 84)]);
+    // An explicit window means the newest articles and nothing else.
+    let newest = CrawlOptions {
+        catch_up: false,
+        ..catch_up
+    };
+    crawl_options(&db, &pool, newest).await.unwrap();
+    covered(&[(1, 4), (61, 84), (113, 120)]);
+    let idle = crawl_options(&db, &pool, catch_up).await.unwrap();
+    assert_eq!(idle.scanned_articles, 0);
+    // Older headers fill the gaps, newest first.
+    crawl_options(&db, &pool, backward).await.unwrap();
+    covered(&[(1, 4), (39, 120)]);
+    crawl_options(&db, &pool, backward).await.unwrap();
+    covered(&[(1, 120)]);
+    drop(db);
+
+    // With nothing on record, only the newest articles are read.
+    for options in [catch_up, scan] {
+        let dir = dir.join(if options == scan { "scan" } else { "manual" });
+        let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+        crate::catalog::test_support::seed_epoch(&db);
+        crawl_options(&db, &pool, options).await.unwrap();
+        assert_eq!(db.covered_ranges(epoch, 1, 120).unwrap(), [(113, 120)]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn oversized_crawls_are_refused_before_reading_and_scans_skip_a_huge_backlog() {
+    use super::crawl::{CrawlOptions, CrawlSizing, UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl};
+    use bindiggity_contracts::{EpochId, GroupId};
+    // Few articles, but numbered like a group far over the limit.
+    let last = UNCONFIRMED_CRAWL_LIMIT * 2;
+    let (_sim, pool) = crawl_sim_of((1..=4).chain(last - 19..=last), 2, &[], None).await;
+    let dir = unique_temp_dir("oversized");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = EpochId(1);
+    let guarded = CrawlOptions {
+        refuse_above: Some(UNCONFIRMED_CRAWL_LIMIT),
+        ..Default::default()
+    };
+    let estimate = |options| {
+        let (db, pool) = (&db, &pool);
+        async move {
+            let (group, budget) = ("alt.binaries.test", std::time::Duration::ZERO);
+            match estimate_header_crawl(db, pool, group, GroupId(1), epoch, options, budget)
+                .await
+                .unwrap()
+            {
+                CrawlSizing::Done(estimate) => estimate,
+                CrawlSizing::Searching(_) => panic!("no dates to look for"),
+            }
+        }
+    };
+    let full = estimate(guarded).await;
+    assert_eq!((full.headers, full.confirmation_required), (last, true));
+    let refused = crawl_options(&db, &pool, guarded).await.unwrap_err();
+    assert!(matches!(&refused, ContractError::InvalidQuery(m) if m.contains("20000000 headers")));
+    assert_eq!(db.covered_ranges(epoch, 1, last).unwrap(), []);
+
+    // A custom range of very old articles leaves a backlog over the limit.
+    let old = CrawlOptions {
+        range_start: Some(1),
+        range_end: Some(4),
+        ..guarded
+    };
+    assert!(!estimate(old).await.confirmation_required);
+    crawl_options(&db, &pool, old).await.unwrap();
+    let catch_up = CrawlOptions {
+        initial_window: Some(8),
+        catch_up: true,
+        ..guarded
+    };
+    assert_eq!(estimate(catch_up).await.headers, last - 4);
+    assert!(crawl_options(&db, &pool, catch_up).await.is_err());
+    let scan = CrawlOptions {
+        max_articles: Some(10),
+        ..catch_up
+    };
+    crawl_options(&db, &pool, scan).await.unwrap();
+    assert_eq!(
+        db.covered_ranges(epoch, 1, last).unwrap(),
+        [(1, 4), (last - 7, last)]
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_replies_and_introductions_are_not_listed_as_photos() {
+    use bindiggity_nntp_sim::{SimArticle, SimGroup};
+    let posts = [
+        // (subject, bytes, listed as a photo)
+        (r#"Re: Trains - "engine.jpg" yEnc (1/1)"#, 2_100, false),
+        ("RE: Trains engine.jpg", 1_400, false),
+        ("AW: Trains engine.jpg (1/3)", 3_000, false),
+        ("Trains engine.jpg (0/1)", 900, false),
+        (r#"Trains "engine.jpg" yEnc (00/12)"#, 5_000, false),
+        // Real files, whatever their subject starts with.
+        (r#"Re: Trains - "request1.jpg" yEnc (1/1)"#, 240_000, true),
+        ("Re: Trains request2.jpg (1/2)", 390_000, true),
+        ("Re: Trains request2.jpg (2/2)", 2_000, true),
+        ("Trains thumbnail.jpg (1/1)", 3_000, true),
+        ("Trains whole.jpg (0/1)", 180_000, true),
+        // A file index of zero is not a part.
+        (r#"Trains (0/4) "index.jpg" yEnc (1/1)"#, 4_000, true),
+        ("Regatta: boats.jpg (1/1)", 4_000, true),
+    ];
+    let articles = posts
+        .iter()
+        .zip(1..)
+        .map(|(&(subject, bytes, _), n)| {
+            let article = SimArticle {
+                article_number: n,
+                message_id: format!("<{n}@example.org>"),
+                subject: subject.into(),
+                from: format!("poster{n}"),
+                date: "Sun, 13 Dec 2026 12:00:00 +0000".into(),
+                declared_bytes: bytes,
+                raw_body_lines: Vec::new(),
+            };
+            (n, article)
+        })
+        .collect();
+    let group = SimGroup {
+        name: "alt.binaries.test".into(),
+        articles,
+    };
+    let (_sim, pool) = serve_sim(group, 2, None).await;
+    let dir = unique_temp_dir("text_posts");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    crawl_options(&db, &pool, Default::default()).await.unwrap();
+    for ((subject, _, photo), n) in posts.iter().zip(1..) {
+        let (kind, name): (String, String) = db
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT f.content_type,f.display_filename FROM files f
+                 JOIN file_segments s USING(file_id) JOIN article_locations l USING(article_id)
+                 WHERE l.article_number=?",
+                [n],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind == "photos", *photo, "{subject}: {kind}");
+        // Still listed under its name, so nothing disappears.
+        assert!(name.ends_with(".jpg"), "{subject}: {name}");
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn date_windows_find_their_articles_despite_wrong_dates_and_holes() {
+    use super::crawl::{CrawlOptions, CrawlSizing, estimate_header_crawl};
+    use bindiggity_contracts::{EpochId, GroupId};
+    // Ten articles an hour from 1 December 2026, with some nonsense dates and a
+    // large expired stretch.
+    const START: i64 = 1_796_083_200;
+    const HOUR: i64 = 3600;
+    fn date(n: u64) -> String {
+        if n.is_multiple_of(97) {
+            return "Thu, 01 Jan 1998 00:00:00 +0000".into();
+        }
+        if n.is_multiple_of(89) {
+            return "no date".into();
+        }
+        let minutes = n * 6;
+        let (day, hour, minute) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+        format!("{:02} Dec 2026 {hour:02}:{minute:02}:00 +0000", day + 1)
+    }
+    let numbers = (1..=1_500).chain(4_500..=6_000);
+    let (_sim, pool) = crawl_sim_dated(numbers, 2, &[], None, date).await;
+    let dir = unique_temp_dir("dates");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = EpochId(1);
+    let window = |since: Option<i64>, until: Option<i64>| CrawlOptions {
+        since_utc: since.map(|h| START + h * HOUR),
+        until_utc: until.map(|h| START + h * HOUR),
+        ..Default::default()
+    };
+    let size = |options| {
+        let (db, pool) = (&db, &pool);
+        async move {
+            // Without a budget every call makes one round and the next carries on.
+            let (group, budget) = ("alt.binaries.test", std::time::Duration::ZERO);
+            for _ in 0..15 {
+                match estimate_header_crawl(db, pool, group, GroupId(1), epoch, options, budget)
+                    .await
+                    .unwrap()
+                {
+                    CrawlSizing::Done(e) => return (e.first_article, e.last_article),
+                    CrawlSizing::Searching(share) => assert!((0.0..=1.0).contains(&share)),
+                }
+            }
+            panic!("the search does not end");
+        }
+    };
+    // Hour h starts at article 10h; the window reaches one hour past each end.
+    // Dates that are wrong may only widen it, by up to about a thousand articles.
+    for (since, until) in [(500, 520), (20, 40), (460, 470)] {
+        let (first, last) = size(window(Some(since), Some(until))).await;
+        let (first, last) = (first.unwrap() as i64, last.unwrap() as i64);
+        assert!(
+            (since * 10 - 1_010..=since * 10).contains(&first),
+            "{since}: {first}"
+        );
+        assert!(
+            (until * 10 - 1..=until * 10 + 1_010).contains(&last),
+            "{until}: {last}"
+        );
+    }
+    // A window inside the hole starts at the first article after it.
+    let (first, _) = size(window(Some(300), None)).await;
+    assert!(first.unwrap() > 1_490 && first.unwrap() <= 4_500);
+    assert_eq!(
+        size(window(Some(-900), Some(900))).await,
+        (Some(1), Some(6_000))
+    );
+    assert_eq!(size(window(Some(700), None)).await, (None, None));
+
+    let summary = crawl_options(&db, &pool, window(Some(590), None))
+        .await
+        .unwrap();
+    assert!(
+        (100..=1_110).contains(&summary.inserted),
+        "{}",
+        summary.inserted
+    );
+    assert_eq!(
+        db.covered_ranges(epoch, 5_900, 6_000).unwrap(),
+        [(5_900, 6_000)]
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn crawl_stops_at_the_catalog_size_limit_and_continues_once_it_is_raised() {
+    use super::crawl::CrawlOptions;
+    use crate::catalog::test_support::count;
+    let (_sim, pool) = crawl_sim(3_000, 2, &[], None).await;
+    let dir = unique_temp_dir("size_limit");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let limited = |bytes| CrawlOptions {
+        stop_at_catalog_bytes: Some(bytes),
+        ..Default::default()
+    };
+    let empty = db.catalog_bytes().unwrap();
+    let refused = crawl_options(&db, &pool, limited(empty)).await.unwrap_err();
+    assert!(refused.to_string().contains("catalog size limit"));
+    assert_eq!(count(&db, "SELECT count(*) FROM article_locations"), 0);
+
+    let stopped = crawl_options(&db, &pool, limited(empty + 200_000)).await;
+    assert!(
+        stopped
+            .unwrap_err()
+            .to_string()
+            .contains("catalog size limit")
+    );
+    let kept = count(&db, "SELECT count(*) FROM article_locations");
+    assert!((1..3_000).contains(&kept), "{kept}");
+    assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
+    // Commits may exceed the limit by one batch at most.
+    assert!(db.catalog_bytes().unwrap() >= empty + 200_000);
+
+    crawl_options(&db, &pool, limited(u64::MAX)).await.unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM article_locations"), 3_000);
+    assert_eq!(db.covered_ranges(epoch, 1, 3_000).unwrap(), [(1, 3_000)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Forward to `target`, holding back every request for `delay` like a provider
+/// that has to look for old headers. Counts the requests, handshakes included.
+async fn slow_proxy(
+    target: std::net::SocketAddr,
+    delay: std::time::Duration,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(target).await.unwrap();
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let up = async {
+                    let mut buf = vec![0; 16 * 1024];
+                    while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+                        counter.fetch_add(1, Ordering::AcqRel);
+                        tokio::time::sleep(delay).await;
+                        if to_server.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let down = tokio::io::copy(&mut from_server, &mut to_client);
+                tokio::select! { _ = up => {}, _ = down => {} }
+            });
+        }
+    });
+    (port, requests)
+}
+
+/// Live crawls ran at about 1,000 headers a second: the provider needs up to a
+/// second per request, and requests of 500 headers spent all their time waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crawl_outgrows_a_provider_that_is_slow_to_answer_and_remembers_its_speed() {
+    use super::crawl::{CrawlOptions, CrawlSizing, estimate_header_crawl};
+    use bindiggity_contracts::{EpochId, GroupId, ProviderEndpointId};
+    use std::{sync::atomic::Ordering, time::Duration};
+    const LAST: u64 = 60_000;
+    let (sim, direct) = crawl_sim(LAST, 4, &[], None).await;
+    drop(direct);
+    let (port, requests) = slow_proxy(sim.addr, Duration::from_millis(100)).await;
+    let pool = sim_pool(&sim, port, 4);
+    let dir = unique_temp_dir("slow_provider");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let options = CrawlOptions {
+        grow_requests: true,
+        ..Default::default()
+    };
+    let sizing = async || {
+        let (group, budget) = ("alt.binaries.test", Duration::ZERO);
+        let ids = (GroupId(1), EpochId(1));
+        match estimate_header_crawl(&db, &pool, group, ids.0, ids.1, options, budget)
+            .await
+            .unwrap()
+        {
+            CrawlSizing::Done(estimate) => estimate,
+            CrawlSizing::Searching(_) => panic!("no dates to look for"),
+        }
+    };
+    let guess = sizing().await;
+    assert_eq!((guess.seconds, guess.speed_measured), (60, false));
+
+    let before = requests.load(Ordering::Acquire);
+    let summary = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        GroupId(1),
+        EpochId(1),
+        500,
+        None,
+        options,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.inserted as u64, LAST);
+    assert_eq!(db.covered_ranges(EpochId(1), 1, LAST).unwrap(), [(1, LAST)]);
+    // 120 requests of 500 headers without growing, plus a few to connect.
+    let sent = requests.load(Ordering::Acquire) - before;
+    assert!(sent < 60, "{sent} requests");
+    // It left the last connection free and said that it could have used it.
+    assert!(pool.shortages() > 0);
+    let speed = db.crawl_speed(ProviderEndpointId(1)).unwrap().unwrap();
+    assert!(speed > 1_000, "{speed}/s");
+    assert!(sizing().await.speed_measured);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -703,6 +1442,208 @@ async fn unattributable_line_keeps_the_chunk_retryable_and_stream_errors_release
     assert!(crawl_options(&db, &pool, options).await.is_err());
     assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
     assert_eq!(db.covered_ranges(epoch, 1, 12).unwrap(), [(1, 4)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Forward to `target`, cutting each connection once it has carried `limit` bytes
+/// from the server.
+async fn cutting_proxy(
+    target: std::net::SocketAddr,
+    limit: usize,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cuts = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = cuts.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(target).await.unwrap();
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let upload = tokio::io::copy(&mut client_read, &mut server_write);
+                let download = async {
+                    let mut left = limit;
+                    let mut buffer = [0; 1024];
+                    while left > 0 {
+                        let n = server_read.read(&mut buffer).await.unwrap_or(0);
+                        if n == 0
+                            || client_write
+                                .write_all(&buffer[..n.min(left)])
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                        left -= n.min(left);
+                    }
+                    counter.fetch_add(1, Ordering::AcqRel);
+                };
+                tokio::select! { _ = upload => {}, _ = download => {} }
+            });
+        }
+    });
+    (port, cuts)
+}
+
+#[tokio::test]
+async fn crawl_reconnects_after_dropped_connections_without_losing_articles() {
+    use crate::nntp::{Endpoint, Pool};
+    let (sim, _direct) = crawl_sim(600, 1, &[], None).await;
+    let (port, cuts) = cutting_proxy(sim.addr, 12_000).await;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(sim.cert_der.clone().into()).unwrap();
+    let pool = Pool::new(
+        Endpoint {
+            id: bindiggity_contracts::ProviderEndpointId(1),
+            host: "127.0.0.1".into(),
+            port,
+            server_name: "localhost".into(),
+            credentials: None,
+            compress: false,
+            roots,
+        },
+        std::num::NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let dir = unique_temp_dir("cut_crawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let summary = crawl_options(&db, &pool, Default::default()).await.unwrap();
+    assert_eq!((summary.inserted, summary.unresolved), (600, 0));
+    assert!(cuts.load(std::sync::atomic::Ordering::Acquire) >= 3);
+    let epoch = bindiggity_contracts::EpochId(1);
+    assert_eq!(db.covered_ranges(epoch, 1, 600).unwrap(), [(1, 600)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reply_over_the_malformed_row_limit_is_split_instead_of_ending_the_crawl() {
+    // 2,600 malformed rows exceed the 1,024 a single reply may carry.
+    let bad: Vec<u64> = (101..=2_700).collect();
+    let (_sim, pool) = crawl_sim(3_000, 3, &bad, None).await;
+    let dir = unique_temp_dir("oversized_crawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let summary = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        bindiggity_contracts::GroupId(1),
+        epoch,
+        5_000,
+        None,
+        Default::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((summary.inserted, summary.unresolved), (400, 2_600));
+    assert_eq!(db.covered_ranges(epoch, 1, 3_000).unwrap(), [(1, 3_000)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A preview or download must get a connection while a crawl of a huge group runs.
+#[tokio::test]
+async fn crawl_hands_its_only_connection_to_a_waiting_user() {
+    let (_sim, pool) = crawl_sim(2_000, 1, &[], None).await;
+    let dir = unique_temp_dir("polite_crawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = progress.clone();
+    let crawl = super::crawl::run_header_crawl_with_progress(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        bindiggity_contracts::GroupId(1),
+        bindiggity_contracts::EpochId(1),
+        20,
+        None,
+        Default::default(),
+        |p| seen.store(p.done, std::sync::atomic::Ordering::Release),
+    );
+    let user = async {
+        while progress.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(pool.acquire().await.unwrap());
+        progress.load(std::sync::atomic::Ordering::Acquire)
+    };
+    let (summary, done_when_served) = tokio::join!(crawl, user);
+    assert_eq!(summary.unwrap().inserted, 2_000);
+    assert!(done_when_served < 2_000, "served only after the crawl");
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn progress_restores_attempts_and_busy_jobs_are_passed_over() {
+    let dir = unique_temp_dir("patient_jobs");
+    let db = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&db);
+    let enqueue = || {
+        store
+            .enqueue(JobKind::GroupingRefresh, "{}", None, 2)
+            .unwrap()
+    };
+    let (first, second) = (enqueue(), enqueue());
+    let claim = |busy: &[JobId]| {
+        store
+            .claim_next_excluding(&[JobKind::GroupingRefresh], busy)
+            .unwrap()
+            .map(|job| (job.job_id, job.attempts))
+    };
+    assert_eq!(claim(&[first]), Some((second, 1)));
+    assert_eq!(claim(&[first, second]), None);
+    let fail = |patience| {
+        store
+            .fail_with_patience(first, FailureClass::TransientRemote, "outage", patience)
+            .unwrap()
+    };
+    // Without progress the limit of two attempts holds.
+    assert_eq!(claim(&[]), Some((first, 1)));
+    assert_eq!(fail(0), JobState::Queued);
+    assert_eq!(claim(&[]), Some((first, 2)));
+    // Progress makes the count start over, so the next outage is the first again.
+    store.restart_attempts(first).unwrap();
+    assert_eq!(fail(0), JobState::Queued);
+    assert_eq!(claim(&[]), Some((first, 2)));
+    // Patience extends the limit, but not for permanent failures.
+    assert_eq!(fail(3), JobState::Queued);
+    assert_eq!(claim(&[]), Some((first, 3)));
+    assert_eq!(fail(3), JobState::Failed);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// EFM-002: contradictory numbers withhold their own range and nothing else.
+#[tokio::test]
+async fn renumbered_articles_withhold_only_their_chunk() {
+    use crate::catalog::test_support::count;
+    let (_sim, pool) = crawl_sim(12, 4, &[], None).await;
+    let dir = unique_temp_dir("renumbered");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let mut old = crate::catalog::generate_synthetic_corpus(0, 1);
+    old[0].epoch_id = epoch;
+    old[0].article_number = 6;
+    db.ingest_batch(&old).unwrap();
+    for _ in 0..2 {
+        crawl_options(&db, &pool, Default::default()).await.unwrap();
+        assert_eq!(db.list_unresolved_ranges(epoch, 8).unwrap(), [(5, 8)]);
+        // Eight new articles and the original owner of number 6.
+        assert_eq!(count(&db, "SELECT count(*) FROM article_locations"), 9);
+    }
+    assert_eq!(count(&db, "SELECT count(*) FROM crawl_range_leases"), 0);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -2,6 +2,8 @@
 
 pub mod coordinator;
 pub mod crawl;
+pub(crate) mod date_search;
+mod header_text;
 pub use crawl::{parse_binary_subject, parse_rfc5322_date_utc as parse_rfc5322_date};
 #[cfg(test)]
 mod tests;
@@ -247,6 +249,10 @@ impl<'a> JobStore<'a> {
     }
 
     /// Recovers crashed `running` jobs on startup (`requeue` if attempts remain, else `failed`).
+    ///
+    /// Also drops every crawl lease: the instance lock leaves no other process
+    /// that could hold one, and a restarted crawl must not pass over the ranges
+    /// its predecessor was fetching. Call this before any crawl starts.
     pub fn reconcile_interrupted_jobs(&self) -> Result<usize, ContractError> {
         let mut handle = self.0.lock()?;
         let tx = handle
@@ -271,12 +277,14 @@ impl<'a> JobStore<'a> {
                 [],
             )
             .map_err(persistence)?;
+        tx.execute("DELETE FROM crawl_range_leases", [])
+            .map_err(persistence)?;
         tx.commit().map_err(persistence)?;
         Ok(requeued + exhausted)
     }
 
     pub fn claim_next(&self) -> Result<Option<DurableJob>, ContractError> {
-        self.claim_next_matching(None)
+        self.claim_next_matching(None, &[])
     }
 
     pub fn claim_next_of_kind(&self, kind: JobKind) -> Result<Option<DurableJob>, ContractError> {
@@ -287,15 +295,26 @@ impl<'a> JobStore<'a> {
         &self,
         kinds: &[JobKind],
     ) -> Result<Option<DurableJob>, ContractError> {
+        self.claim_next_excluding(kinds, &[])
+    }
+
+    /// Like [`Self::claim_next_in_kinds`], but passes over jobs in `busy`. A job
+    /// that was paused and resumed can be queued while its last run winds down.
+    pub fn claim_next_excluding(
+        &self,
+        kinds: &[JobKind],
+        busy: &[JobId],
+    ) -> Result<Option<DurableJob>, ContractError> {
         if kinds.is_empty() {
             return Ok(None);
         }
-        self.claim_next_matching(Some(kinds))
+        self.claim_next_matching(Some(kinds), busy)
     }
 
     fn claim_next_matching(
         &self,
         kinds: Option<&[JobKind]>,
+        busy: &[JobId],
     ) -> Result<Option<DurableJob>, ContractError> {
         let mut handle = self.0.lock()?;
         let tx = handle
@@ -315,6 +334,10 @@ impl<'a> JobStore<'a> {
                 " AND kind IN ({})",
                 vec!["?"; names.len()].join(",")
             ));
+        }
+        if !busy.is_empty() {
+            let ids: Vec<_> = busy.iter().map(|id| id.get().to_string()).collect();
+            sql.push_str(&format!(" AND job_id NOT IN ({})", ids.join(",")));
         }
         sql.push_str(" ORDER BY job_id LIMIT 1");
         let next_id: Option<i64> = tx
@@ -479,11 +502,37 @@ impl<'a> JobStore<'a> {
         Ok(changed > 0)
     }
 
+    /// The running job made durable progress, so earlier failures no longer count
+    /// against it. A crawl of days may survive any number of separate outages.
+    pub fn restart_attempts(&self, job_id: JobId) -> Result<(), ContractError> {
+        self.0
+            .lock()?
+            .conn
+            .execute(
+                "UPDATE durable_jobs SET attempts=1 WHERE job_id=?1 AND state='running' AND attempts>1",
+                [job_id.get()],
+            )
+            .map_err(persistence)?;
+        Ok(())
+    }
+
     pub fn fail(
         &self,
         job_id: JobId,
         class: FailureClass,
         message: &str,
+    ) -> Result<JobState, ContractError> {
+        self.fail_with_patience(job_id, class, message, 0)
+    }
+
+    /// Like [`Self::fail`], but a transient failure is retried at least
+    /// `min_attempts` times whatever limit the job was queued with.
+    pub fn fail_with_patience(
+        &self,
+        job_id: JobId,
+        class: FailureClass,
+        message: &str,
+        min_attempts: i64,
     ) -> Result<JobState, ContractError> {
         let mut handle = self.0.lock()?;
         let tx = handle
@@ -505,7 +554,9 @@ impl<'a> JobStore<'a> {
         if current_state != JobState::Running {
             return Ok(current_state);
         }
-        let next_state = if class == FailureClass::TransientRemote && attempts < max_attempts {
+        let next_state = if class == FailureClass::TransientRemote
+            && attempts < max_attempts.max(min_attempts)
+        {
             JobState::Queued
         } else {
             JobState::Failed

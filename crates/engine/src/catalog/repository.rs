@@ -445,6 +445,10 @@ fn checkpoint_passive(conn: &Connection) -> Result<CheckpointMetrics, ContractEr
     .map_err(persistence)
 }
 
+fn crawl_speed_key(endpoint: ProviderEndpointId) -> String {
+    format!("crawl_headers_per_second.{}", endpoint.get())
+}
+
 fn validate_bounds(lo: u64, hi: u64) -> Result<(), ContractError> {
     if lo == 0 || lo > hi || hi > i64::MAX as u64 {
         return Err(persistence("invalid crawl range bounds"));
@@ -775,6 +779,80 @@ impl SqliteCatalog {
             )));
         }
         Ok(())
+    }
+
+    /// Bytes the catalog holds now, without pages waiting to be reused.
+    pub fn catalog_bytes(&self) -> Result<u64, ContractError> {
+        self.lock()?
+            .conn
+            .query_row(
+                "SELECT (page_count - freelist_count) * page_size
+                 FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|bytes| bytes.max(0) as u64)
+            .map_err(persistence)
+    }
+
+    /// Headers per second that crawls from this provider reached lately.
+    pub fn crawl_speed(&self, endpoint: ProviderEndpointId) -> Result<Option<u64>, ContractError> {
+        self.with_reader(|db| {
+            db.query_row(
+                "SELECT CAST(effective_value_json AS INTEGER) FROM settings WHERE key=?",
+                [crawl_speed_key(endpoint)],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(persistence)
+        })
+        .map(|speed| speed.and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0))
+    }
+
+    /// Remember the speed of a crawl, averaged with what earlier ones reached.
+    pub fn record_crawl_speed(
+        &self,
+        endpoint: ProviderEndpointId,
+        per_second: u64,
+    ) -> Result<(), ContractError> {
+        let known = self.crawl_speed(endpoint)?;
+        let speed = known
+            .map_or(per_second, |old| old.midpoint(per_second))
+            .max(1);
+        self.lock()?
+            .conn
+            .execute(
+                "INSERT INTO settings(key,effective_value_json,updated_at_utc) VALUES(?1,?2,unixepoch())
+                 ON CONFLICT(key) DO UPDATE SET effective_value_json=?2,updated_at_utc=unixepoch()",
+                params![crawl_speed_key(endpoint), speed.to_string()],
+            )
+            .map(|_| ())
+            .map_err(persistence)
+    }
+
+    /// Free bytes on the volume that holds the catalog.
+    pub fn volume_free_bytes(&self) -> Result<u64, ContractError> {
+        Ok(crate::storage::lifecycle::volume_space(&self.catalog_dir)?.1)
+    }
+
+    /// The numbering epoch in use for a group at one provider, if it was ever followed.
+    pub fn active_epoch(
+        &self,
+        endpoint_id: ProviderEndpointId,
+        group_name: &str,
+    ) -> Result<Option<EpochId>, ContractError> {
+        self.with_reader(|db| {
+            db.query_row(
+                "SELECT e.epoch_id FROM numbering_epochs e JOIN newsgroups g USING(group_id)
+                 WHERE e.endpoint_id=? AND g.group_name=? AND e.status='active'
+                 ORDER BY e.epoch_seq DESC LIMIT 1",
+                params![endpoint_id.get(), group_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)
+        })
+        .map(|id| id.and_then(EpochId::new))
     }
 
     /// Actual allocated B-tree bytes, including indexes and FTS shadow tables.
@@ -1396,14 +1474,15 @@ impl SqliteCatalog {
         }
         let reader = self.checkout_reader()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
-        let first: Option<i64> = tx
+        // Older gaps count as history too, so start below the newest record.
+        let newest: Option<i64> = tx
             .query_row(
-                "SELECT min(range_start) FROM crawl_ranges WHERE epoch_id=?",
+                "SELECT max(range_end) FROM crawl_ranges WHERE epoch_id=?",
                 [epoch_id.get()],
                 |r| r.get(0),
             )
             .map_err(persistence)?;
-        let mut cursor = high.min(first.map_or(high, |n| n as u64 - 1));
+        let mut cursor = high.min(newest.map_or(high, |n| n as u64));
         let mut chunks = Vec::new();
         if cursor >= low && count > 0 {
             let occupied = coverage(&tx, epoch_id, low, cursor, true)?;
