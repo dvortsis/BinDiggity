@@ -59,15 +59,19 @@ function changeCrawlOption(labelText: string, value: string) {
 
 const crawlIds = { group_name: group.group_name, group_id: "7", epoch_id: "18" };
 
+const small = { headers: 50_000, seconds: 5, catalog_bytes: 20_000_000, confirmation_required: false };
+const huge = { headers: 174_200_000_000, seconds: 17_420_000, catalog_bytes: 69_680_000_000_000, confirmation_required: true };
+
 async function openCrawlOptions(followed = true) {
   const client = new ApiClient();
+  const estimate = vi.spyOn(client, "estimateCrawl").mockResolvedValue(small);
   const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: crawlIds.epoch_id });
   const enqueue = vi.spyOn(client, "enqueueJob").mockResolvedValue({ job_id: "19", kind: "header_crawl",
     state: "queued", payload_json: "{}", dedupe_key: null, attempts: 0, max_attempts: 3,
     failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
   const callbacks = mount(client, { ...group, followed });
   await click("Crawl options");
-  return { create, enqueue, callbacks };
+  return { create, enqueue, estimate, callbacks };
 }
 
 it("queues the selected recent window and full group on the confirmed epoch", async () => {
@@ -83,6 +87,40 @@ it("queues the selected recent window and full group on the confirmed epoch", as
     [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0 } }],
   ]);
   expect(create).toHaveBeenCalledOnce();
+});
+
+it("continues from the last crawl by default for a followed group", async () => {
+  const { enqueue } = await openCrawlOptions();
+  await click("Crawl Now");
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: crawlIds }]]);
+});
+
+it("asks before a very large crawl and sends the size that was confirmed", async () => {
+  const { enqueue, estimate, callbacks } = await openCrawlOptions();
+  estimate.mockResolvedValue(huge);
+  changeCrawlOption("Window preset", "full");
+  await click("Crawl Now");
+  expect(host.textContent).toContain("174,200,000,000 headers");
+  expect(host.textContent).toContain("about 202 days");
+  expect(document.activeElement).toBe(button("Cancel"));
+  await click("Cancel");
+  expect(host.textContent).not.toContain("174,200,000,000 headers");
+  expect(enqueue).not.toHaveBeenCalled();
+  await click("Crawl Now");
+  await click("Start large crawl");
+  expect(enqueue.mock.calls).toEqual([
+    [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0, confirmed_headers: huge.headers } }],
+  ]);
+  expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
+  expect(host.textContent).toContain("View job 19 in Queue");
+  expect(host.textContent).not.toContain("174,200,000,000 headers");
+});
+
+it("queues without a confirmation when the size cannot be read, leaving the limit to the server", async () => {
+  const { enqueue, estimate } = await openCrawlOptions();
+  estimate.mockRejectedValue(new Error("provider offline"));
+  await click("Crawl Now");
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: crawlIds }]]);
 });
 
 it("blocks invalid custom ranges before following and queues inclusive bounds", async () => {
@@ -182,6 +220,7 @@ it("pages directory results and returns to the first page when filtering", async
 
 it("follows and crawls using the epoch returned for the group's available provider", async () => {
   const client = new ApiClient();
+  vi.spyOn(client, "estimateCrawl").mockResolvedValue(small);
   vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [{ ...entry, group_id: null, endpoint_ids: ["4", "3"] }],
     total: 1, last_synced_utc: null });
   const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: "18" });

@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
-import type { CrawlDirection, DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, GroupRemovalPlanDto, HeaderCrawlPayload, NewsgroupDto, ProviderDto } from "../contracts";
+import type { CrawlDirection, DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, GroupRemovalPlanDto, NewsgroupDto, ProviderDto } from "../contracts";
+import { useCrawlQueue, type CrawlOptions, type FollowResult } from "./crawlQueue";
 import { Modal } from "./interaction";
 import { formatBytes } from "./StorageBackupPanel";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
@@ -23,15 +24,6 @@ interface Props {
   onProviders: () => void;
   onTransfers: (id: DecimalId) => void;
 }
-type FollowResult = Awaited<ReturnType<ApiClient["createGroup"]>>;
-
-type CrawlOptions = Omit<HeaderCrawlPayload, "group_name" | "group_id" | "epoch_id">;
-
-function queueCrawl(client: ApiClient, follow: FollowResult, options: CrawlOptions = {}) {
-  const { group_name, group_id } = follow.group;
-  const payload: HeaderCrawlPayload = { ...options, group_name, group_id, epoch_id: follow.epoch_id };
-  return client.enqueueJob({ kind: "header_crawl", payload });
-}
 
 const crawlWindows = [[50000, "50K"], [250000, "250K"], [1000000, "1M"]] as const;
 
@@ -40,12 +32,13 @@ function GroupCrawl({ client, group, providers, onJobChanged, onTransfers, refre
   const [provider, setProvider] = useState(providers[0].endpoint_id);
   const [confirmed, setConfirmed] = useState<FollowResult | null>(null);
   const [job, setJob] = useState<{ id: DecimalId; direction: CrawlDirection } | null>(null);
-  const [preset, setPreset] = useState("50000");
+  const [preset, setPreset] = useState(group.followed ? "new" : "50000");
   const [rangeStart, setRangeStart] = useState("");
   const [rangeEnd, setRangeEnd] = useState("");
   const [backfillCount, setBackfillCount] = useState(50000);
   const rangeErrorId = useId();
   const op = useOperation();
+  const crawl = useCrawlQueue(client);
   const available = providers.some(p => p.endpoint_id === provider);
   const followed = group.followed || !!confirmed;
   const start = Number(rangeStart), end = Number(rangeEnd);
@@ -58,24 +51,27 @@ function GroupCrawl({ client, group, providers, onJobChanged, onTransfers, refre
       const follow = confirmed ?? await client.createGroup({ endpoint_id: provider, group_name: group.group_name, followed: true });
       setConfirmed(follow);
       if (!group.followed) refresh();
-      const queued = await queueCrawl(client, follow, options);
-      setJob({ id: queued.job_id, direction: options.direction ?? "forward" });
-      onJobChanged();
+      await crawl.queue(follow, options, queued => {
+        setJob({ id: queued.job_id, direction: options.direction ?? "forward" });
+        onJobChanged();
+      });
     });
   }
 
   function crawlForward() {
     if (rangeInvalid) return;
     if (preset === "custom") return enqueue({ range_start: start, range_end: end });
+    if (preset === "new") return enqueue({});
     if (preset === "full") return enqueue({ backfill: true, initial_window: 0 });
     return enqueue({ initial_window: Number(preset) });
   }
 
   return <div className="group-crawl"><div className="row-inline group-controls"><label>Provider <select value={available ? provider : ""} disabled={op.busy}
-    onChange={e => { setProvider(e.target.value); setConfirmed(null); setJob(null); }}>
+    onChange={e => { setProvider(e.target.value); setConfirmed(null); setJob(null); crawl.dismiss(); }}>
     {!available && <option value="">Choose a provider</option>}
     {providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
-    <label>Window preset <select value={preset} disabled={op.busy} onChange={e => { setPreset(e.target.value); setJob(null); }}>
+    <label>Window preset <select value={preset} disabled={op.busy} onChange={e => { setPreset(e.target.value); setJob(null); crawl.dismiss(); }}>
+      {group.followed && <option value="new">New since last crawl</option>}
       {crawlWindows.map(([count, label]) => <option key={count} value={count}>Recent {label}</option>)}
       <option value="full">Full group</option><option value="custom">Custom range</option>
     </select></label>
@@ -98,6 +94,7 @@ function GroupCrawl({ client, group, providers, onJobChanged, onTransfers, refre
       <button aria-label={"Crawl older headers " + group.group_name} disabled={!available || op.busy || job?.direction === "backward"}
         onClick={() => enqueue({ direction: "backward", backfill_count: backfillCount })}>Crawl older headers</button>
     </div>}
+    {crawl.prompt}
     {job && <button onClick={() => onTransfers(job.id)}>View job {job.id} in Queue</button>}
     {op.error && <p role="alert">{op.error}</p>}</div>;
 }
@@ -120,6 +117,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
   const [follow, setFollow] = useState<Awaited<ReturnType<ApiClient["createGroup"]>> | null>(null);
   const [job, setJob] = useState<DecimalId | null>(null);
   const operation = useOperation();
+  const crawl = useCrawlQueue(client);
   const catalogOperation = useOperation();
   const [nameError, setNameError] = useState("");
   const active = providers?.filter(p => p.role !== "disabled");
@@ -134,7 +132,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
         refresh();
       } });
     }
-    if (follow?.group.group_id === groupId) { setFollow(null); setJob(null); }
+    if (follow?.group.group_id === groupId) { setFollow(null); setJob(null); crawl.dismiss(); }
     setCrawlGroup("");
     refresh();
   }
@@ -181,7 +179,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
         const form = e.currentTarget, data = new FormData(form);
         void operation.run(async () => {
           const result = await client.createGroup({ endpoint_id: String(data.get("provider")), group_name: String(data.get("group")).trim(), followed: true });
-          setFollow(result); setJob(null); form.reset(); setName(""); refresh();
+          setFollow(result); setJob(null); crawl.dismiss(); form.reset(); setName(""); refresh();
         });
       }}><fieldset className="provider-fields" disabled={operation.busy}>
         <label>Provider<select name="provider" defaultValue={initialProvider}>{active.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
@@ -191,15 +189,15 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
         {nameError && <p id={id + "-name-error"} role="alert">{nameError}</p>}
         <button>Add &amp; Follow Group</button></fieldset></form>}
       {follow && <p>Following {follow.group.group_name}. <button aria-label={"Crawl Now " + follow.group.group_name} disabled={operation.busy || !!job} onClick={() => operation.run(async () => {
-        const queued = await queueCrawl(client, follow);
-        setJob(queued.job_id); onJobChanged();
+        await crawl.queue(follow, {}, queued => { setJob(queued.job_id); onJobChanged(); });
       })}>Crawl Now</button></p>}
+      {crawl.prompt}
       {job && <><button onClick={() => onTransfers(job)}>View job {job} in Queue</button>
         {follow && <button onClick={() => onBrowse(follow.group.group_id)}>Browse {follow.group.group_name}</button>}</>}
       {operation.error && <p role="alert">{operation.error}</p>}
     </section></div>
     {remove && <Removal client={client} group={remove} close={() => setRemove(null)} onRemoved={message => {
-      if (follow?.group.group_id === remove.group_id) { setFollow(null); setJob(null); }
+      if (follow?.group.group_id === remove.group_id) { setFollow(null); setJob(null); crawl.dismiss(); }
       setRemove(null); refresh(); onJobChanged(); onGroupRemoved?.(); onStatus?.(message);
       if (!onStatus) setStatus(message);
     }} />}
@@ -275,7 +273,9 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
   function providerFor(g: DirectoryGroupEntryDto) {
     return endpoint ?? g.endpoint_ids.find(id => providers.some(p => p.endpoint_id === id));
   }
+  const largeCrawl = useCrawlQueue(client);
   function act(g: DirectoryGroupEntryDto, crawl: boolean) {
+    largeCrawl.dismiss();
     return op.run(async () => {
       const provider = providerFor(g);
       if (crawl || !g.group_id) {
@@ -284,14 +284,17 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
         refresh();
         setRevision(value => value + 1);
         if (crawl) {
-          const job = await queueCrawl(client, followed);
-          setQueued(job.job_id); onJobChanged();
+          await largeCrawl.queue(followed, {}, job => {
+            setQueued(job.job_id); onJobChanged();
+            onStatus?.(`Queued a crawl for ${g.group_name}.`);
+          });
+          return;
         }
       } else {
         await client.setGroupFollowed(g.group_id, !g.followed);
         refresh(); setRevision(value => value + 1);
       }
-      onStatus?.(crawl ? `Queued a crawl for ${g.group_name}.` : `${g.followed ? "Unfollowed" : "Following"} ${g.group_name}.`);
+      onStatus?.(`${g.followed ? "Unfollowed" : "Following"} ${g.group_name}.`);
     });
   }
   return <section className="panel group-directory">
@@ -327,6 +330,7 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
             <button aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy || (!g.group_id && (g.followed || !providerFor(g)))}
               onClick={() => act(g, false)}>{g.followed ? "Unfollow" : "Follow"}</button>
           </div>
+          {largeCrawl.pendingGroup === g.group_name && largeCrawl.prompt}
         </li>)}</ul> : <p>No matching directory groups.</p>}
         <nav className="row-inline group-controls" aria-label="Directory pages"><button disabled={offset === 0} onClick={() => filter({ offset: offset - pageSize })}>Prev</button>
           <span>{page.total ? `${offset + 1}–${offset + page.items.length} of ${page.total.toLocaleString()}` : "0 groups"}</span>

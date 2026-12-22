@@ -1489,8 +1489,8 @@ fn crawl_plans_fill_crash_gaps_and_respect_owned_leases() {
         [(50, 51), (55, 56)]
     );
     assert_eq!(
-        cat.plan_backward_ranges(epoch, 20, 90, 13, 4).unwrap(),
-        [(26, 29), (22, 25), (20, 21)]
+        cat.plan_backward_ranges(epoch, 20, 90, 12, 4).unwrap(),
+        [(50, 51), (26, 29), (22, 25), (20, 21)]
     );
     cat.lock()
         .unwrap()
@@ -1516,7 +1516,7 @@ fn crawl_plans_fill_crash_gaps_and_respect_owned_leases() {
     );
     assert_eq!(
         cat.plan_backward_ranges(epoch, 36, 90, 50, 3).unwrap(),
-        [(37, 39), (36, 36)]
+        [(50, 51), (37, 39), (36, 36)]
     );
     assert!(cat.plan_missing_forward_ranges(epoch, 1, 10, 0, 1).is_err());
     fx.cleanup();
