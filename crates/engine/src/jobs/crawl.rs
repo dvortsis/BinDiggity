@@ -226,6 +226,19 @@ fn find_early_part_marker(
     Some((start..end, parse_counter(&subject[start..end], '(', ')')?))
 }
 
+/// Where the last quoted text before `yEnc` ends, if the size of the whole file follows the
+/// keyword: `"a1a2a3" (3/3475) yEnc 739169567 Bytes`. Without an extension the quoted text may
+/// be the title of several files, but the size in the subject then keeps those apart.
+fn end_of_sized_name(subject: &str) -> Option<usize> {
+    let yenc = find_yenc(subject)?;
+    let mut after = subject[yenc.end..].split_whitespace();
+    let sized = after.next()?.parse::<u64>().is_ok_and(|n| n > 0)
+        && after.next()?.eq_ignore_ascii_case("bytes");
+    let close = subject[..yenc.start].rfind('"')?;
+    let open = subject[..close].rfind('"')?;
+    (sized && !subject[open + 1..close].trim().is_empty()).then_some(close + 1)
+}
+
 /// The last standalone `yEnc` keyword.
 fn find_yenc(subject: &str) -> Option<std::ops::Range<usize>> {
     let bytes = subject.as_bytes();
@@ -263,10 +276,12 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
                 })
         });
     // Some posters put the parts between the quoted filename and the keyword.
-    let early = if marker.is_none() && name_end > 0 {
+    let early = if marker.is_some() {
+        None
+    } else if name_end > 0 {
         find_early_part_marker(subject, name_end)
     } else {
-        None
+        end_of_sized_name(subject).and_then(|end| find_early_part_marker(subject, end))
     };
     let part_before_yenc = early.is_some();
     let marker = marker.or(early);

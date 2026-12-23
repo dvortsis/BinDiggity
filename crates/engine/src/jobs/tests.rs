@@ -227,6 +227,25 @@ fn binary_subject_parser_separates_file_index_from_part_marker() {
             Some("beach.jpg"),
             r#"Trip (3/12) "beach.jpg" -"#,
         ),
+        // Without an extension, only if the subject gives the size of the whole file.
+        (
+            r#"a1a2 "a1a2" (3/1076) yEnc 739169567 Bytes"#,
+            (3, 1076),
+            None,
+            r#"a1a2 "a1a2" 739169567 Bytes"#,
+        ),
+        (
+            r#""Holiday 2009" (3/12) yEnc"#,
+            (1, 1),
+            None,
+            r#""Holiday 2009" (3/12)"#,
+        ),
+        (
+            r#""Holiday 2009" (3/12) yEnc 12 photos"#,
+            (1, 1),
+            None,
+            r#""Holiday 2009" (3/12) 12 photos"#,
+        ),
         // A counter after the keyword still wins, in either form.
         (
             r#""beach.jpg" (3/12) yEnc (2/5)"#,

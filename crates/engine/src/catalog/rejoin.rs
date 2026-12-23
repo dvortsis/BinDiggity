@@ -397,6 +397,42 @@ mod tests {
         }
     }
 
+    /// Earlier versions stored neither the part nor these names.
+    #[test]
+    fn split_files_of_other_types_or_without_an_extension_are_joined() {
+        let dir = unique_temp_dir("rejoin-names");
+        let db = SqliteCatalog::open(&dir).unwrap();
+        seed_epoch(&db);
+        let names = ["NABNABNAB.7z.023", "DVD_09.ISO.055", "a1a2a3a4a5a6"];
+        let mut rows = Vec::new();
+        for (at, name) in (0..).zip(names) {
+            for part in 1..=PARTS {
+                let mut row = header(at * 10 + part, name, part, true);
+                row.filename = None;
+                rows.push(row);
+            }
+        }
+        store(&db, &rows);
+        assert_eq!(run(&db, RejoinLimit::default()), (15, 15));
+        let db_files = db.lock().unwrap();
+        let found: Vec<(Option<String>, i64)> = db_files
+            .conn
+            .prepare(
+                "SELECT f.display_filename,count(*) FROM files f JOIN file_segments s USING(file_id)
+                 GROUP BY f.file_id ORDER BY f.file_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let named = |name: &str| (Some(name.to_owned()), PARTS);
+        assert_eq!(found, [named(names[0]), named(names[1]), (None, PARTS)]);
+        drop(db_files);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_crawl_before_the_rejoin_does_not_use_split_files() {
         let (dir, db) = split_catalog("rejoin-crawl");
