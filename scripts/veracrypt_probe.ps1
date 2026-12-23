@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Drawing
-Add-Type -ReferencedAssemblies System.Drawing.Common, System.Drawing.Primitives, System.Console, System.Collections, System.Runtime.InteropServices, System.Private.Windows.GdiPlus, System.ComponentModel.Primitives, System.Private.Windows.Core -TypeDefinition @'
+Add-Type -TypeDefinition @'
 using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
 public static class U {
   delegate bool E(IntPtr h, IntPtr l);
