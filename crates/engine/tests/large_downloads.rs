@@ -2,7 +2,7 @@
 
 mod support;
 
-use bindiggity_contracts::{ContractError, ProviderEndpointId};
+use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use bindiggity_engine::accounts::{ProviderAccounts, UsagePolicyInput};
 use bindiggity_engine::catalog::{ProviderEndpointInput, SqliteCatalog};
 use bindiggity_engine::downloads::{
@@ -485,6 +485,7 @@ async fn legacy_uuencode_and_mime_posts_download() {
     // Without its last part the file must not be mistaken for a shorter complete one.
     assert!(get(uu, "old.jpg").await.is_err());
     assert!(get(uu, "old.jpg").await.is_err());
+    let missing = |err: String| assert!(err.contains("SourceAbsent"), "{err}");
     flag.store(false, Ordering::SeqCst);
     get(uu, "old.jpg").await.unwrap();
     assert_eq!(
@@ -504,6 +505,25 @@ async fn legacy_uuencode_and_mime_posts_download() {
     let media = MediaCoordinator::new(fx.catalog.clone(), 1 << 20, 1 << 20);
     media.attach_storage_and_pools(empty.root.clone(), vec![Arc::new(pool.clone())]);
     assert_eq!(*media.get_or_retrieve(uu).await.unwrap(), data);
+
+    // Nor may a gap in the posts be joined, or a missing part be called damage.
+    media.purge_all();
+    let elsewhere = register(&fx.dir, 3, "spare", &[]);
+    let catalog = support::open_db(&fx.dir);
+    let move_part = |part: i64, to: FileId| {
+        let sql = "UPDATE file_segments SET file_id=?1 WHERE part_number=?2 AND file_id<>?1";
+        assert_eq!(catalog.execute(sql, [to.get(), part]).unwrap(), 1);
+    };
+    // The other post has a first part too.
+    catalog
+        .execute("DELETE FROM file_segments WHERE file_id=?1", [mime.get()])
+        .unwrap();
+    for part in 1..=3 {
+        move_part(part, elsewhere);
+        missing(get(uu, "gap.jpg").await.unwrap_err().to_string());
+        missing(media.get_or_retrieve(uu).await.unwrap_err().to_string());
+        move_part(part, uu);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

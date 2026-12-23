@@ -15,6 +15,11 @@ const NO_FILE: &str = "the post contains text and no file";
 const NO_FILE_TEXT: &str =
     "This post has no file in it. It only contains text, such as a reply that mentions the file.";
 
+/// The engine's wording for a file that cannot be read at any place while it is not downloaded.
+const DOWNLOAD_FIRST: &str = "download it to open it";
+const DOWNLOAD_FIRST_TEXT: &str =
+    "This file was posted in a way that can only be opened after a download. Download it first.";
+
 /// The engine's wording for a file whose posted parts do not cover all of it.
 const INCOMPLETE: [&str; 3] = [
     "extent map is incomplete",
@@ -141,6 +146,11 @@ pub(crate) fn common(err: &ContractError) -> String {
         && m.contains(NO_FILE)
     {
         return NO_FILE_TEXT.to_owned();
+    }
+    if let ContractError::Persistence(m) = err
+        && m.contains(DOWNLOAD_FIRST)
+    {
+        return DOWNLOAD_FIRST_TEXT.to_owned();
     }
     if let ContractError::Persistence(m) = err
         && let Some((_, text)) = LIMITS.iter().find(|(detail, _)| m.contains(detail))
@@ -270,6 +280,17 @@ mod tests {
             assert!(text.contains("no longer have all the articles"), "{text}");
             let text = download(&failed(detail), &DownloadProgress::default());
             assert!(text.starts_with("Parts of this file are missing"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_must_be_downloaded_first_says_so() {
+        for detail in [
+            "a uuencoded file has no offsets; download it to open it (UserOrConfigAction)",
+            "this file has no regular part layout; download it to open it",
+        ] {
+            let text = response(&failed(detail));
+            assert!(text.ends_with("Download it first."), "{text}");
         }
     }
 

@@ -227,9 +227,14 @@ impl MediaCoordinator {
                 "provider accounts are reserved for requested downloads".into(),
             ));
         }
-        let reader =
-            MediaReader::open_remote(self.catalog.clone(), pools, self.articles.clone(), file_id)
-                .await?;
+        let reader = MediaReader::open_remote(
+            self.catalog.clone(),
+            pools,
+            self.articles.clone(),
+            file_id,
+            1,
+        )
+        .await?;
         let size = reader.len();
         let head = reader.read_start(HEAD).await?;
         let codec = probe::probe_media(&mut Start::new(&head, size)).and_then(|f| f.video_codec);

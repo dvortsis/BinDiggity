@@ -5,8 +5,8 @@ pub mod probe;
 
 use crate::catalog::SqliteCatalog;
 use crate::nntp::{NetworkGovernor, Pool};
-use crate::retrieval::reader::ArticleCache;
 pub use crate::retrieval::reader::MediaReader;
+use crate::retrieval::reader::{ArticleCache, PROBES};
 use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, retrieve_verified_file};
 use crate::storage::PrivateRootManager;
 use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
@@ -252,7 +252,7 @@ fn is_lasting_failure(err: &ContractError) -> bool {
             "IntegrityOrSecurity",
             "MAX_IN_MEMORY",
             "reconstructed",
-            "regular part layout",
+            "download it to open it",
         ]
         .iter()
         .any(|text| reason.contains(text)),
@@ -666,6 +666,7 @@ impl MediaCoordinator {
                 pools,
                 self.articles.clone(),
                 file_id,
+                PROBES,
             )
             .await;
         }
@@ -687,7 +688,14 @@ impl MediaCoordinator {
             return Ok(MediaReader::from_file(file, size));
         }
         let pools = self.pools().iter().map(|p| p.as_ref().clone()).collect();
-        MediaReader::open_remote(self.catalog.clone(), pools, self.articles.clone(), file_id).await
+        MediaReader::open_remote(
+            self.catalog.clone(),
+            pools,
+            self.articles.clone(),
+            file_id,
+            PROBES,
+        )
+        .await
     }
 
     pub(crate) fn catalog(&self) -> &Arc<SqliteCatalog> {
@@ -1325,7 +1333,11 @@ mod tests {
     #[test]
     fn only_failures_of_the_post_itself_are_lasting() {
         let persistence = |text: &str| ContractError::Persistence(text.into());
-        for lasting in ["SourceAbsent: article", "IntegrityOrSecurity: checksum"] {
+        for lasting in [
+            "SourceAbsent: article",
+            "IntegrityOrSecurity: checksum",
+            "a uuencoded file has no offsets; download it to open it",
+        ] {
             assert!(is_lasting_failure(&persistence(lasting)));
         }
         for passing in [

@@ -260,6 +260,36 @@ async fn a_video_that_cannot_be_shown_is_given_up_early_and_remembered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_video_without_offsets_costs_one_article() {
+    let uuencoded = format!("begin 644 old.avi\r\n{}\r\n", "M".repeat(61));
+    let base64 = "AAAA".repeat(18) + "\r\n";
+    let body = move |id: &str| match id.starts_with("<uu") {
+        true => Some(uuencoded.clone().into_bytes()),
+        false => Some(base64.clone().into_bytes()),
+    };
+    let server = Server::start(Duration::ZERO, Arc::new(body)).await;
+    let fx = Fixture::new("still_uu", Engine::default(), Some(&server));
+    let post = |id, name: &str| {
+        let parts: Vec<_> = (1..=20)
+            .map(|part| (format!("<{name}{part}@x>"), PART as u64))
+            .collect();
+        support::register(&fx.dir, id, "old.avi", &parts)
+    };
+    let (uu, mime) = (post(1, "uu"), post(2, "mime"));
+    fx.videos();
+
+    for _ in 0..2 {
+        let err = fx.media.get_or_create_thumbnail(uu, 256).await.unwrap_err();
+        assert!(err.to_string().contains("download it to open it"), "{err}");
+        assert_eq!(server.stats.bodies.load(Ordering::SeqCst), 1);
+    }
+    for _ in 0..2 {
+        assert!(fx.media.get_or_create_thumbnail(mime, 256).await.is_err());
+        assert_eq!(server.stats.bodies.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_videos_are_read_at_a_time_and_an_unwanted_one_is_dropped() {
     let files: Vec<_> = (0..5)
         .map(|i| Synthetic::new(&format!("v{i}.mkv"), 1 << 30, PART))

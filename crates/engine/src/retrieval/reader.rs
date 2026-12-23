@@ -16,8 +16,8 @@ use tokio::sync::OnceCell;
 const MAX_LOCAL_READ: usize = 1024 * 1024;
 /// Articles requested ahead of a sequential reader.
 const READ_AHEAD: usize = 4;
-/// Later parts tried for the geometry when the first ones are missing.
-const PROBES: usize = 4;
+/// Articles tried for the geometry when the first ones are missing.
+pub(crate) const PROBES: usize = 4;
 /// Neighbours tried when a part is not where equal part sizes would put it.
 const MAX_LOCATE_STEPS: usize = 16;
 
@@ -115,12 +115,14 @@ impl MediaReader {
         }))
     }
 
-    /// Learns the size and part layout from one article and serves the rest on demand.
+    /// Learns the size and part layout from one article and serves the rest on demand. Tries
+    /// the first `probes` articles for it.
     pub(crate) async fn open_remote(
         catalog: Arc<SqliteCatalog>,
         pools: Vec<Pool>,
         cache: Arc<ArticleCache>,
         file_id: FileId,
+        probes: usize,
     ) -> Result<Self, ContractError> {
         let mut message_ids: Vec<(i64, i64, String)> = catalog
             .get_file_segments(file_id)?
@@ -150,7 +152,7 @@ impl MediaReader {
             expected: AtomicUsize::new(0),
         };
         let mut failure = None;
-        for index in 0..remote.message_ids.len().min(PROBES) {
+        for index in 0..remote.message_ids.len().min(probes) {
             match remote.article(index).await {
                 Ok(article) => {
                     let len = article.range.end - article.range.start;
@@ -291,7 +293,13 @@ impl Remote {
             .get_or_try_init(|| async {
                 self.check_allowed()?;
                 let decoded = fetch_segment(&self.pools, &self.message_ids[index]).await?;
-                let (part, data) = Decoded::yenc(decoded)?;
+                let Decoded::Yenc(part, data) = decoded else {
+                    // The other articles are the same, so none of them is worth a try.
+                    return Err(SegmentError::new(
+                        FailureClass::UserOrConfigAction,
+                        "a uuencoded file has no offsets; download it to open it",
+                    ));
+                };
                 if self.size != 0 && part.file_size != self.size {
                     return Err(SegmentError::new(
                         FailureClass::IntegrityOrSecurity,
