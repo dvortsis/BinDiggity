@@ -1,0 +1,16 @@
+[Unit]
+Description=BinDiggity
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+
+[Service]
+ExecStart=%h/.local/lib/bindiggity/bindiggity run
+Restart=on-failure
+RestartSec=10
+# Stopping re-queues the running job and waits up to 20 s for it.
+TimeoutStopSec=40
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

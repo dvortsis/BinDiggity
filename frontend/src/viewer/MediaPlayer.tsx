@@ -235,7 +235,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     }
   }
   return <div className="video-player">
-    {source && !failed && <video ref={video} key={source.id} src={source.url} aria-label={fileName(file)} preload={source.mode === "direct" ? "metadata" : "auto"}
+    {source && !failed && <video ref={video} key={source.id} src={source.url} poster={client.storedThumbnailUrl(file.file_id)} aria-label={fileName(file)} preload={source.mode === "direct" ? "metadata" : "auto"}
       controls={source.mode === "direct"} playsInline
       onLoadedMetadata={e => {
         const v = e.currentTarget;

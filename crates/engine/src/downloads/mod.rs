@@ -1,15 +1,19 @@
 //! Policy-enforced download orchestration: verified retrieval + atomic no-clobber publication.
 
-use crate::catalog::SqliteCatalog;
+use crate::catalog::{LocalCopyRow, SqliteCatalog};
 use crate::nntp::Pool;
 use crate::retrieval::{DownloadProgress, retrieve_to_stage};
-use crate::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
+use crate::storage::{
+    DestinationRoot, FilesystemIntentManager, PrivateRootManager, open_managed_file,
+};
 use bindiggity_contracts::{ContractError, FileId};
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadOutcome {
-    pub op_id: String,
+    /// The publication. `None` when the finished file was there already, so nothing was fetched.
+    pub op_id: Option<String>,
     pub managed_rel_path: String,
     pub blake3_hex: String,
     pub byte_size: u64,
@@ -20,6 +24,86 @@ pub struct DownloadControl<'a> {
     /// Once set, the download records its finished parts and returns an error.
     pub cancel: &'a AtomicBool,
     pub report: &'a mut (dyn FnMut(DownloadProgress) + Send),
+}
+
+/// What is recorded about the finished copy of `file_id` at this path.
+fn recorded_copy(
+    catalog: &SqliteCatalog,
+    file_id: FileId,
+    managed_rel_path: &str,
+) -> Result<Option<LocalCopyRow>, ContractError> {
+    let copies = catalog.local_copies_of(file_id)?;
+    Ok(copies
+        .into_iter()
+        .find(|c| c.state == "finalized" && c.managed_rel_path == managed_rel_path))
+}
+
+/// Whether the file has its recorded size and was not written since it was verified.
+pub(crate) fn is_untouched(file: &File, copy: &LocalCopyRow) -> bool {
+    file.metadata().is_ok_and(|meta| {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|t| i64::try_from(t.as_secs()).ok());
+        meta.is_file()
+            && meta.len() == copy.byte_size
+            && modified.is_some_and(|t| t <= copy.verified_at_utc)
+    })
+}
+
+/// Whether `file_id` was downloaded to this path before and that copy is still there. Reads no
+/// content, so a copy that was written since counts as not there and the download checks it.
+pub fn already_downloaded(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+    file_id: FileId,
+    managed_rel_path: &str,
+) -> Result<bool, ContractError> {
+    let Some(copy) = recorded_copy(catalog, file_id, managed_rel_path)? else {
+        return Ok(false);
+    };
+    // Any trouble with the path is reported by the download itself.
+    let file = open_managed_file(root, managed_rel_path).ok().flatten();
+    Ok(file.is_some_and(|file| is_untouched(&file, &copy)))
+}
+
+/// Looks at the destination before anything is fetched: the finished file may be there already,
+/// and any other file there would only make the download fail at its end.
+async fn check_destination(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+    file_id: FileId,
+    managed_rel_path: &str,
+    dest_rel_path: &str,
+) -> Result<Option<DownloadOutcome>, ContractError> {
+    let Some(file) = open_managed_file(root, managed_rel_path)? else {
+        return Ok(None);
+    };
+    let Some(copy) = recorded_copy(catalog, file_id, managed_rel_path)? else {
+        return Err(ContractError::ExternalFileConflict(dest_rel_path.into()));
+    };
+    let same = is_untouched(&file, &copy) || {
+        let (size, digest) = (copy.byte_size, copy.blake3_hex.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut hasher = blake3::Hasher::new();
+            file.metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == size)
+                && hasher.update_reader(file).is_ok()
+                && hasher.finalize().to_hex().as_str() == digest
+        })
+        .await
+        .map_err(|e| ContractError::Persistence(format!("local copy check failed: {e}")))?
+    };
+    if !same {
+        return Err(ContractError::ExternalFileConflict(dest_rel_path.into()));
+    }
+    Ok(Some(DownloadOutcome {
+        op_id: None,
+        managed_rel_path: copy.managed_rel_path,
+        blake3_hex: copy.blake3_hex,
+        byte_size: copy.byte_size,
+    }))
 }
 
 pub async fn download_and_publish(
@@ -67,6 +151,12 @@ pub async fn download_and_publish_cancellable(
     if cancel.load(Ordering::Acquire) {
         return Err(ContractError::Persistence("cancelled by user".into()));
     }
+    let expected_rel_path = format!("{}/{dest_rel_path}", dest_root.name());
+    if let Some(copy) =
+        check_destination(root, catalog, file_id, &expected_rel_path, dest_rel_path).await?
+    {
+        return Ok(copy);
+    }
     let intents = FilesystemIntentManager::new(root, catalog);
     let mut stage = intents.open_stage(file_id, dest_root, dest_rel_path)?;
     // On failure the stage is only dropped, not discarded: verified parts stay on
@@ -95,7 +185,6 @@ pub async fn download_and_publish_cancellable(
         "available",
     )?;
     let op_id = intents.publish_stage(stage, &digest)?;
-    let expected_rel_path = format!("{}/{dest_rel_path}", dest_root.name());
     let managed_rel_path = catalog
         .get_local_copy_for_path(file_id, &expected_rel_path)?
         .ok_or_else(|| {
@@ -106,7 +195,7 @@ pub async fn download_and_publish_cancellable(
             ))
         })?;
     Ok(DownloadOutcome {
-        op_id,
+        op_id: Some(op_id),
         managed_rel_path,
         blake3_hex: digest.blake3_hex,
         byte_size: digest.size,

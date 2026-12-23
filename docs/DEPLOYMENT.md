@@ -1,12 +1,14 @@
 # Deployment
 
+To install BinDiggity, start with [Install BinDiggity](INSTALL.md). This guide has the details behind it.
+
 `bindiggity-app` serves the browser UI and the HTTP API. It opens the private data root, loads the catalog and configured NNTP pools, and uses the matching `bindiggity-media-worker` executable to decode thumbnails.
 
 ## Docker and Unraid
 
 1. Reserve a dedicated DNS hostname for BinDiggity across all ports. Configure an HTTPS reverse proxy on the Docker host to forward to `http://127.0.0.1:8080` and preserve the original browser `Host` header. For example, with Nginx use `proxy_set_header Host $http_host`. Leave the browser's `Origin` header intact. For HTTPS on port 443 use the bare hostname. If users connect to `https://usenet.example.org:8443`, set `BINDIGGITY_PUBLIC_PORT=8443` and forward `Host: usenet.example.org:8443`. The application checks the public authority independently of its internal listener.
 2. Provision an Argon2id PHC password hash in `/etc/bindiggity/admin.hash` on the Docker host (create one with `printf '%s\n' 'your password' | docker run --rm -i --entrypoint /app/bindiggity-app <image> --hash-password`, or run `bindiggity-app --hash-password` from a local build), or export `BINDIGGITY_ADMIN_HASH_PATH` pointing to the existing file. Keep it outside the build context. Use an owner-readable file (UID 10001, mode 0400 on Linux) so the container can read the Compose secret. Docker login uses the original password over HTTPS and issues a Secure, HttpOnly, SameSite=Strict host-only cookie.
-3. Use persistent local storage supporting SQLite WAL. The root Compose file uses the named volume `data`. The packaging Compose file uses a host directory, by default `packaging/docker/UsenetData`. Precreate a bind-mounted root with UID/GID 10001 and mode 0700. Both configurations mount the root at `/var/lib/bindiggity/UsenetData`.
+3. Use persistent local storage supporting SQLite WAL. Both Compose files use the named volume `data`, mounted at `/var/lib/bindiggity/UsenetData`. With the packaging Compose file, `BINDIGGITY_DATA_PATH` selects a host directory instead. Precreate it with mode 0700, owned by UID/GID 10001 or by the user that you set as `BINDIGGITY_USER`.
 4. From the repository root, start the application with the following commands. Both Compose files default `BINDIGGITY_HOSTNAME_IS_DEDICATED` to `false`. Set it to `true` once the hostname is reserved.
 
 ```sh
@@ -18,7 +20,9 @@ docker compose ps
 
 Open the dedicated HTTPS URL to sign in. The image health check runs `/app/bindiggity-app --healthcheck` inside the container and verifies an HTTP 200 from `/api/v1/health` using the configured public host. The image runs as UID/GID 10001. Its static UI under `/app/dist` belongs to root. [Dockerfile](../packaging/docker/Dockerfile) · [Compose configuration](../docker-compose.yml)
 
-On Unraid, choose a direct SSD pool path outside Mover such as `/mnt/cache/appdata/bindiggity/UsenetData`. An ext4, XFS, Btrfs or ZFS pool can host the catalog. The catalog rejects FUSE/shfs paths under `/mnt/user`, network shares and overlay filesystems. To use the packaging Compose file, set `BINDIGGITY_DATA_PATH` to the prepared directory and run `docker compose -f packaging/docker/compose.yml up --build -d`. For the Unraid template, configure the same dedicated hostname, private root and read-only admin hash mount. The template and both Compose files name the image `ghcr.io/dvortsis/bindiggity:0.1.0`. It is not published yet. Until it is, build it on the Unraid host from a copy of this repository with `docker build -f packaging/docker/Dockerfile -t ghcr.io/dvortsis/bindiggity:0.1.0 .`. [Unraid template](../packaging/unraid/bindiggity.xml) · [Packaging Compose configuration](../packaging/docker/compose.yml)
+The two Compose files differ in where the image comes from. The root file builds it from this repository. The [packaging file](../packaging/docker/compose.yml) runs the image `ghcr.io/dvortsis/bindiggity:0.1.0`, reads its settings from [`.env`](../packaging/docker/example.env), and can start Caddy for HTTPS. The image is not published yet. Until it is, build it under the same name with `docker build -f packaging/docker/Dockerfile -t ghcr.io/dvortsis/bindiggity:0.1.0 .`.
+
+On Unraid, choose a direct SSD pool path outside Mover such as `/mnt/cache/appdata/bindiggity`. An ext4, XFS, Btrfs or ZFS pool can host the catalog. The catalog rejects FUSE/shfs paths under `/mnt/user`, network shares and overlay filesystems. The template runs the container as `nobody:users` (99:100), the owner of Unraid's application folders, and mounts the parent folder, so that BinDiggity creates its private `UsenetData` folder itself. It publishes port 8765 on the server, because reverse proxies on Unraid run in containers and cannot reach the server's loopback address. A request with another `Host` than the configured hostname is refused, and the session cookie only works over HTTPS. [Unraid template](../packaging/unraid/bindiggity.xml)
 
 ### Catalog storage
 
@@ -36,14 +40,14 @@ The catalog is one SQLite database in `<data root>/catalog`, on a local NVMe or 
 
 ### Video playback
 
-The browser plays what it supports by itself. For other files, BinDiggity runs FFmpeg in the same sandbox as the image decoder: without network access, and with only the one file as input. The Docker image contains a small LGPL build with its source and licences under `/app/third-party/ffmpeg/`. Outside Docker:
+The browser plays what it supports by itself. For other files, BinDiggity runs FFmpeg in the same sandbox as the image decoder: without network access, and with only the one file as input. It also takes the picture that a video shows in lists. The Docker image contains a small LGPL build with its source and licences under `/app/third-party/ffmpeg/`. The [Linux and Windows downloads](INSTALL.md) contain such a build too. When you build BinDiggity yourself:
 
 1. Build it, or use an installed FFmpeg.
    - Linux: [`packaging/ffmpeg/build.sh`](../packaging/ffmpeg/build.sh).
    - Windows: [`packaging/ffmpeg/build-windows.sh`](../packaging/ffmpeg/build-windows.sh) in an MSYS2 UCRT64 shell. The script lists the packages it needs. An installed FFmpeg must be version 6 or later and a static build, because the sandbox cannot read DLLs in most folders.
 2. Set `BINDIGGITY_FFMPEG` to the path of `ffmpeg` (`ffmpeg.exe` on Windows). `ffprobe` must be in the same directory. Without the variable, BinDiggity looks for both next to `bindiggity-app`.
 
-**Settings → Automation → Video playback** shows whether it was found. Repackaging keeps the original picture and sound and is on by default. Conversion re-encodes up to 720p, uses a lot of processor time and is off until you allow it. At most two videos are processed at once. On Windows, a video that is not downloaded is copied to `scratch` in the data folder while it plays, up to 128 MB each for two videos.
+**Settings → Automation → Video playback** shows whether it was found. Repackaging keeps the original picture and sound and is on by default. Conversion re-encodes up to 720p, uses a lot of processor time and is off until you allow it. At most two videos are processed at once. On Windows, a video that is not downloaded is copied to `scratch` in the data folder while it plays, up to 128 MB each for two videos, and so are the first 8 MB while its thumbnail is made.
 
 ### Building from source
 
@@ -86,6 +90,13 @@ To add a provider, open **Settings → Providers**, enter the endpoint's TLS con
 
 ## Windows standalone and portable
 
+### Install, update and remove
+
+- **Installer:** `BinDiggity-<version>-windows-x64-setup.exe` installs for the current user in `%LOCALAPPDATA%\Programs\BinDiggity`, without administrator rights. It is not signed, so Windows shows a warning first: choose **More info**, then **Run anyway**.
+- **Portable zip:** unpack `BinDiggity-<version>-windows-x64-portable.zip` to a folder of your own. It holds the same files and adds nothing to the Start menu. The place of the data folder is still remembered in `%LOCALAPPDATA%\BinDiggity`.
+- **Update:** run the newer installer. It closes BinDiggity first and keeps your data, the desktop shortcut and starting at sign-in as they are. For the portable zip, quit BinDiggity and replace the folder.
+- **Remove:** use **Installed apps** in Windows. The catalog, downloads and settings stay in the data folder, and the last page shows where that is.
+
 ### With its own window
 
 Start `BinDiggity.exe`. It is the same application with a window, and it needs `bindiggity-media-worker.exe` and the `ui` folder next to it. The first start asks for the data folder. There is no code to paste.
@@ -115,7 +126,7 @@ Open the loopback URL for the listener, such as `http://127.0.0.1:8765/`. Paste 
 
 To test an installed copy, run `bindiggity-app.exe --self-check`. It uses a temporary data folder and contacts no newsgroup server. It checks the catalog, the interface, sign-in, the sandboxed picture decoder and FFmpeg if it is included, and exits with an error if one of them fails.
 
-The engine locks the root for the running instance. On Windows, provider credentials use current-user DPAPI with root-specific entropy, and the media worker runs under AppContainer and Job Object restrictions. The installer and Authenticode signing are still to come. [Windows packaging](../packaging/windows/README.md)
+The engine locks the root for the running instance. On Windows, provider credentials use current-user DPAPI with root-specific entropy, and the media worker runs under AppContainer and Job Object restrictions. Authenticode signing is still to come. [Windows packaging](../packaging/windows/README.md)
 
 ## Pause and offline operation
 
@@ -177,8 +188,10 @@ After old posts are removed, the catalog file keeps its size and reuses the spac
 
 | Target | State |
 | --- | --- |
-| Linux x86-64 in Docker (kernel 5.13 or later for Landlock) | Built and tested in CI |
-| Windows 11 x86-64 | Built and tested in CI; no installer or signed build yet; app window in `BinDiggity.exe` |
+| Linux x86-64 in Docker (kernel 5.13 or later for Landlock) | Built, started and signed in to in CI |
+| Linux x86-64 without Docker (Ubuntu 22.04, Debian 12 or newer, kernel 5.13 or later) | Installed as a service in CI on Ubuntu 24.04 |
+| Unraid | The template's container is started in CI; not tried on a real server |
+| Windows 11 x86-64 | Built and tested in CI, with an unsigned installer and a portable zip |
 | Linux ARM64 | Expected to build; not tested |
 | macOS, BSD | Not supported |
 

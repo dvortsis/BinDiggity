@@ -1,4 +1,4 @@
-import { noBackups, nothingToCompact, playbackSettings, workSchedule } from "./test-fixtures";
+import { noBackups, nothingToCompact, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -71,6 +71,7 @@ async function mount() {
     "/api/v1/storage/retention": {rules: [{group_id: "7", group_name: "alt.photos", keep_days: 21, last_run_utc: 1797963200,
       last_removed_files: 3, last_kept_files: 1, last_error: null}], hold: "protect_rule"},
     "/api/v1/automation/schedule": workSchedule, "/api/v1/settings/playback": playbackSettings,
+    "/api/v1/settings/thumbnails": thumbnailSettings,
     "/api/v1/settings/profile": {profile_name: "balanced", effective_limits: {
       max_connections_per_provider: 4, prefetch_window: 2, batch_size: 100, max_concurrent_downloads: 1,
     }},

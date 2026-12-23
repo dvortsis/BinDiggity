@@ -10,10 +10,39 @@ const CATALOG_BUSY_TEXT: &str = "The catalog is being compacted. Try again in a 
 /// Repair writes its own readable sentence after one of these class tags.
 const REPAIR_TAGS: [&str; 2] = ["SourceAbsent: ", "IntegrityOrSecurity: "];
 
-/// The engine's wording for an article that holds only text.
-const NO_FILE: &str = "the post contains text and no file";
-const NO_FILE_TEXT: &str =
-    "This post has no file in it. It only contains text, such as a reply that mentions the file.";
+/// Intact posts that do not yield the file, by the engine's wording.
+const INTACT: [(&str, &str); 2] = [
+    (
+        "the post contains text and no file",
+        "This post has no file in it. It only contains text, such as a reply that mentions the file.",
+    ),
+    (
+        "the post contains several files and none matches the name",
+        "This post holds several files, and it is not clear which of them is meant, so none was opened.",
+    ),
+];
+
+fn intact(err: &ContractError) -> Option<String> {
+    let ContractError::Persistence(m) = err else {
+        return None;
+    };
+    INTACT
+        .iter()
+        .find(|(detail, _)| m.contains(detail))
+        .map(|(_, text)| (*text).to_owned())
+}
+
+/// The engine's wording for a file that cannot be read at any place while it is not downloaded.
+const DOWNLOAD_FIRST: &str = "download it to open it";
+const DOWNLOAD_FIRST_TEXT: &str =
+    "This file was posted in a way that can only be opened after a download. Download it first.";
+
+/// The engine's wording for a file whose posted parts do not cover all of it.
+const INCOMPLETE: [&str; 3] = [
+    "extent map is incomplete",
+    "missing segment in requested range",
+    "incomplete requested range",
+];
 
 /// Stops that the user's own settings caused, by the engine's wording.
 const LIMITS: [(&str, &str); 3] = [
@@ -36,6 +65,9 @@ pub(crate) fn classify(err: &ContractError) -> FailureClass {
         ContractError::InvalidQuery(m) | ContractError::Persistence(m)
             if m.contains("no segments") || m.contains("SourceAbsent") =>
         {
+            FailureClass::SourceAbsent
+        }
+        ContractError::Persistence(m) if INCOMPLETE.iter().any(|text| m.contains(text)) => {
             FailureClass::SourceAbsent
         }
         ContractError::InvalidQuery(_)
@@ -74,8 +106,8 @@ fn sentence(text: &str) -> String {
 /// Explains why a download failed. `progress` is where it stopped.
 pub(crate) fn download(err: &ContractError, progress: &DownloadProgress) -> String {
     const ADVICE: &str = "Try PAR2 repair or a supplemental NZB in Job Details, or add another provider and select Retry.";
-    if matches!(err, ContractError::Persistence(m) if m.contains(NO_FILE)) {
-        return NO_FILE_TEXT.to_owned();
+    if let Some(text) = intact(err) {
+        return text;
     }
     let (missing, total) = (progress.parts_missing, progress.parts_total);
     match (classify(err), err) {
@@ -127,10 +159,13 @@ pub(crate) fn response(err: &ContractError) -> String {
 
 /// Explains a failure without knowing which work it stopped.
 pub(crate) fn common(err: &ContractError) -> String {
+    if let Some(text) = intact(err) {
+        return text;
+    }
     if let ContractError::Persistence(m) = err
-        && m.contains(NO_FILE)
+        && m.contains(DOWNLOAD_FIRST)
     {
-        return NO_FILE_TEXT.to_owned();
+        return DOWNLOAD_FIRST_TEXT.to_owned();
     }
     if let ContractError::Persistence(m) = err
         && let Some((_, text)) = LIMITS.iter().find(|(detail, _)| m.contains(detail))
@@ -244,9 +279,37 @@ mod tests {
         let text = error(DecodeError::NoFile);
         assert!(response(&text).starts_with("This post has no file in it"));
         assert!(download(&text, &none).starts_with("This post has no file in it"));
+        let several = error(DecodeError::SeveralFiles);
+        assert!(response(&several).starts_with("This post holds several files"));
+        assert!(download(&several, &none).starts_with("This post holds several files"));
         let damaged = error(DecodeError::Checksum);
         assert!(response(&damaged).contains("is damaged"));
         assert!(download(&damaged, &none).contains("is damaged"));
+    }
+
+    #[test]
+    fn a_post_without_all_its_parts_is_called_incomplete() {
+        for detail in [
+            "reconstructed extent map is incomplete or ambiguous across variants",
+            "missing segment in requested range",
+            "incomplete requested range",
+        ] {
+            let text = response(&failed(detail));
+            assert!(text.contains("no longer have all the articles"), "{text}");
+            let text = download(&failed(detail), &DownloadProgress::default());
+            assert!(text.starts_with("Parts of this file are missing"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_must_be_downloaded_first_says_so() {
+        for detail in [
+            "a uuencoded file has no offsets; download it to open it (UserOrConfigAction)",
+            "this file has no regular part layout; download it to open it",
+        ] {
+            let text = response(&failed(detail));
+            assert!(text.ends_with("Download it first."), "{text}");
+        }
     }
 
     #[test]

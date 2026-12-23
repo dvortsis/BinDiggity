@@ -2,21 +2,22 @@
 
 mod support;
 
-use bindiggity_contracts::{ContractError, ProviderEndpointId};
+use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use bindiggity_engine::accounts::{ProviderAccounts, UsagePolicyInput};
 use bindiggity_engine::catalog::{ProviderEndpointInput, SqliteCatalog};
 use bindiggity_engine::downloads::{
-    DownloadControl, download_and_publish, download_and_publish_cancellable,
+    DownloadControl, already_downloaded, download_and_publish, download_and_publish_cancellable,
 };
 use bindiggity_engine::media::MediaCoordinator;
 use bindiggity_engine::nntp::NetworkGovernor;
+use bindiggity_engine::retrieval::retrieve_verified_file;
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::{Server, Synthetic, register, register_synthetic, temp_root};
+use support::{Posted, Server, Synthetic, register, register_synthetic, temp_root};
 
 const PART: usize = 64 * 1024;
 
@@ -109,6 +110,68 @@ async fn parallel_download_falls_back_per_article_and_leaves_no_staging() {
         expected,
         "fill serves only what is needed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_destination_is_checked_before_anything_is_fetched() {
+    let fx = Fixture::new("dl_again");
+    let file = Synthetic::new("song.mp3", 5 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let server = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let pool = server.pool(1, 4);
+    let pools = [&pool];
+    let download = |name| {
+        download_and_publish(
+            &fx.root,
+            &fx.catalog,
+            &pools,
+            id,
+            DestinationRoot::Downloads,
+            name,
+        )
+    };
+    let there = || already_downloaded(&fx.root, &fx.catalog, id, "downloads/song.mp3").unwrap();
+    assert!(!there());
+    let first = download("song.mp3").await.unwrap();
+    assert!(first.op_id.is_some() && there());
+    let fetched = server.stats.bodies.load(Ordering::SeqCst);
+
+    let again = download("song.mp3").await.unwrap();
+    assert_eq!((again.op_id, &again.blake3_hex), (None, &first.blake3_hex));
+
+    // Written again with the same content: only the full check can tell.
+    let path = fx.dir.join("downloads/song.mp3");
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    let touch = || {
+        let copy = std::fs::File::options().write(true).open(&path).unwrap();
+        copy.set_modified(later).unwrap();
+    };
+    touch();
+    assert!(!there());
+    assert_eq!(download("song.mp3").await.unwrap().op_id, None);
+
+    // Changed by the user, or somebody else's file: kept, and nothing is fetched for it.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    touch();
+    std::fs::write(fx.dir.join("downloads/other.mp3"), b"mine").unwrap();
+    for name in ["song.mp3", "other.mp3"] {
+        let err = download(name).await.unwrap_err();
+        assert!(
+            matches!(err, ContractError::ExternalFileConflict(_)),
+            "{err}"
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(server.stats.bodies.load(Ordering::SeqCst), fetched);
+    assert_eq!(fx.inflight(), 0);
+
+    // Deleted outside the app: fetched again.
+    std::fs::remove_file(&path).unwrap();
+    assert!(!there());
+    assert!(download("song.mp3").await.unwrap().op_id.is_some());
+    file.assert_file(&path);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -485,6 +548,7 @@ async fn legacy_uuencode_and_mime_posts_download() {
     // Without its last part the file must not be mistaken for a shorter complete one.
     assert!(get(uu, "old.jpg").await.is_err());
     assert!(get(uu, "old.jpg").await.is_err());
+    let missing = |err: String| assert!(err.contains("SourceAbsent"), "{err}");
     flag.store(false, Ordering::SeqCst);
     get(uu, "old.jpg").await.unwrap();
     assert_eq!(
@@ -504,6 +568,25 @@ async fn legacy_uuencode_and_mime_posts_download() {
     let media = MediaCoordinator::new(fx.catalog.clone(), 1 << 20, 1 << 20);
     media.attach_storage_and_pools(empty.root.clone(), vec![Arc::new(pool.clone())]);
     assert_eq!(*media.get_or_retrieve(uu).await.unwrap(), data);
+
+    // Nor may a gap in the posts be joined, or a missing part be called damage.
+    media.purge_all();
+    let elsewhere = register(&fx.dir, 3, "spare", &[]);
+    let catalog = support::open_db(&fx.dir);
+    let move_part = |part: i64, to: FileId| {
+        let sql = "UPDATE file_segments SET file_id=?1 WHERE part_number=?2 AND file_id<>?1";
+        assert_eq!(catalog.execute(sql, [to.get(), part]).unwrap(), 1);
+    };
+    // The other post has a first part too.
+    catalog
+        .execute("DELETE FROM file_segments WHERE file_id=?1", [mime.get()])
+        .unwrap();
+    for part in 1..=3 {
+        move_part(part, elsewhere);
+        missing(get(uu, "gap.jpg").await.unwrap_err().to_string());
+        missing(media.get_or_retrieve(uu).await.unwrap_err().to_string());
+        move_part(part, uu);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -646,4 +729,117 @@ async fn pipelined_parts_obey_the_bandwidth_cap() {
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(1200), "{took:?}");
     file.assert_file(&fx.dir.join("downloads/a.bin"));
+}
+
+/// Real posts name the checksum of the whole file in the last part only, and some posting
+/// programs flip all its bits or drop its leading zeros.
+#[tokio::test]
+async fn whole_file_checksum_variants_are_accepted_and_wrong_ones_refused() {
+    let data: Vec<u8> = (0..2_500u32).map(|i| (i * 7 + i / 256) as u8).collect();
+    let real = crc32fast::hash(&data);
+    for (label, declared, accepted) in [
+        ("crc_plain", real, true),
+        ("crc_flipped", !real, true),
+        ("crc_wrong", real ^ 1, false),
+        ("crc_flipped_wrong", !real ^ 1, false),
+    ] {
+        let fx = Fixture::new(label);
+        let posted = Posted::new("photo.jpg", data.clone(), 1000);
+        let id = posted.register(&fx.dir, 1);
+        let mut articles = posted.articles();
+        let (_, last) = articles.last_mut().unwrap();
+        last.truncate(last.len() - 2);
+        last.extend_from_slice(format!(" crc32={declared:x}\r\n").as_bytes());
+        let server = Server::start(
+            Duration::ZERO,
+            Arc::new(move |id| articles.iter().find(|(i, _)| i == id).map(|a| a.1.clone())),
+        )
+        .await;
+        let pool = server.pool(1, 2);
+        let preview = retrieve_verified_file(&fx.catalog, &[&pool], id).await;
+        let download = download_and_publish(
+            &fx.root,
+            &fx.catalog,
+            &[&pool],
+            id,
+            DestinationRoot::Downloads,
+            "photo.jpg",
+        )
+        .await;
+        let path = fx.dir.join("downloads/photo.jpg");
+        if accepted {
+            assert_eq!(preview.unwrap().bytes, data, "{label}");
+            download.unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), data, "{label}");
+        } else {
+            let err = preview.unwrap_err().to_string();
+            assert!(err.contains("IntegrityOrSecurity"), "{label}: {err}");
+            let err = download.unwrap_err().to_string();
+            assert!(
+                err.contains("checksum the poster declared"),
+                "{label}: {err}"
+            );
+            assert!(!path.exists());
+        }
+    }
+}
+
+/// A post with a text, a video and a picture, built like the real ones.
+#[tokio::test]
+async fn a_post_with_two_attachments_yields_the_one_that_is_named() {
+    // "AAEC" repeated is 0, 1, 2 repeated, and "/9j/" repeated is ff d8 ff repeated.
+    let attachment = |kind: &str, name: &str, base64: &str| {
+        let line = base64.repeat(15);
+        format!(
+            "--b\r\nContent-Type: {kind}; name=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{line}\r\n{line}\r\n"
+        )
+    };
+    let mut post =
+        b"Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+        --b\r\nContent-Type: text/plain; charset=\"us-ascii\"\r\n\r\nJ\xf6rg\r\n"
+            .to_vec();
+    for part in [
+        attachment("application/octet-stream", "trip.mp4", "AAEC"),
+        attachment("image/jpeg", "trip.jpg", "/9j/"),
+    ] {
+        post.extend_from_slice(part.as_bytes());
+    }
+    post.extend_from_slice(b"--b--\r\n");
+    let server = Server::start(Duration::ZERO, Arc::new(move |_| Some(post.clone()))).await;
+    let pool = server.pool(1, 2);
+    for (name, wanted) in [
+        ("trip.mp4", Some([0u8, 1, 2].repeat(30))),
+        ("trip.jpg", Some([0xffu8, 0xd8, 0xff].repeat(30))),
+        ("trip.avi", None),
+    ] {
+        let fx = Fixture::new("attachments");
+        let id = register(&fx.dir, 1, name, &[("<1@x>".into(), 400)]);
+        let preview = retrieve_verified_file(&fx.catalog, &[&pool], id).await;
+        let download = download_and_publish(
+            &fx.root,
+            &fx.catalog,
+            &[&pool],
+            id,
+            DestinationRoot::Downloads,
+            name,
+        )
+        .await;
+        match wanted {
+            Some(data) => {
+                assert_eq!(preview.unwrap().bytes, data, "{name}");
+                download.unwrap();
+                let saved = std::fs::read(fx.dir.join("downloads").join(name)).unwrap();
+                assert_eq!(saved, data, "{name}");
+            }
+            None => {
+                for err in [
+                    preview.unwrap_err().to_string(),
+                    download.unwrap_err().to_string(),
+                ] {
+                    assert!(err.contains("several files"), "{err}");
+                }
+            }
+        }
+    }
 }

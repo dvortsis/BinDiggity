@@ -328,7 +328,10 @@ impl<'a> FilesystemIntentManager<'a> {
         match err {
             ContractError::UnsafePathRedirection(_) => self.state(op, "unsafe_path_redirection"),
             ContractError::ExternalFileConflict(_) => {
-                self.state(op, "conflict_external_file_exists")
+                self.state(op, "conflict_external_file_exists")?;
+                // This intent never continues, so its staged bytes only take up space.
+                let (_, staging) = self.root_dirs(op)?;
+                self.cleanup(op, &staging).map(drop)
             }
             _ => Ok(()), // Transient I/O or SQL failure: leave the durable intent retryable.
         }

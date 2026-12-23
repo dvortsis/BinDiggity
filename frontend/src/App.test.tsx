@@ -1,4 +1,4 @@
-import { noBackups, nothingToCompact, playbackSettings, workSchedule } from "./test-fixtures";
+import { noBackups, nothingToCompact, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, onTestFinished, describe, expect, it, vi } from "vitest";
@@ -823,6 +823,7 @@ async function setupPhase5Workspace() {
       }
       if (url === "/api/v1/automation/schedule") return Response.json(workSchedule);
       if (url === "/api/v1/settings/playback") return Response.json(playbackSettings);
+      if (url === "/api/v1/settings/thumbnails") return Response.json(thumbnailSettings);
       if (url === "/api/v1/settings/profile" && method === "GET") return Response.json(profile);
       if (url === "/api/v1/settings/profile") {
         profile = {
@@ -1737,6 +1738,19 @@ describe("session lifecycle", () => {
     await act(async () => activeRoot!.render(<StrictMode><App /></StrictMode>));
     expect(fetchMock.mock.calls.filter(([url]) => url.includes("/auth/")).map(([url]) => url)).toEqual(["/api/v1/auth/bootstrap"]);
     expect(fetchMock.mock.calls.find(([url]) => url.endsWith("/query"))?.[1].headers).toMatchObject({ "X-CSRF-Token": "desktop-token" });
+  });
+
+  it("stays signed in when a used sign-in link is opened again", async () => {
+    history.replaceState(null, "", "/#bootstrap=used");
+    onTestFinished(() => history.replaceState(null, "", "/"));
+    const fetchMock = sessionServer(url => {
+      if (url.endsWith("/bootstrap")) return Response.json({ error: "bootstrap_consumed" }, { status: 401 });
+      if (url.endsWith("/auth/status")) return Response.json({ authenticated: true, mode: "loopback", csrf_token: "kept" });
+    });
+    const root = mountApp(new ApiClient());
+    await flushAsync();
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(fetchMock.mock.calls.find(([url]) => url.endsWith("/query"))?.[1].headers).toMatchObject({ "X-CSRF-Token": "kept" });
   });
 
   it("shows restart guidance when the bootstrap nonce was already consumed", async () => {

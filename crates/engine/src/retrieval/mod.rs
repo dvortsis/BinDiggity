@@ -90,13 +90,16 @@ pub async fn retrieve_verified_file(
         )));
     }
     let pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
+    let gap = segments
+        .windows(2)
+        .any(|pair| pair[1].part_number - pair[0].part_number > 1);
     let ids: Vec<String> = segments.into_iter().map(|s| s.message_id).collect();
     let first = match fetch_segment(&pools, &ids[0]).await {
         Err(err) if err.class == FailureClass::IntegrityOrSecurity && ids.len() == 1 => {
-            match fetch_mime(&pools, &ids[0]).await {
-                Ok(data) => Ok(Decoded::Yenc(whole_part(data.len()), data)),
-                Err(_) => Err(err),
-            }
+            let name = catalog.get_file_display_filename(file_id)?;
+            fetch_mime(&pools, &ids[0], name.as_deref(), err)
+                .await
+                .map(|data| Decoded::Yenc(whole_part(data.len()), data))
         }
         other => other,
     };
@@ -104,6 +107,11 @@ pub async fn retrieve_verified_file(
         && part.file_size > MAX_IN_MEMORY_RETRIEVE_BYTES
     {
         return Err(too_large(part.file_size));
+    }
+    if let Ok(Decoded::Uu(fragment)) = &first
+        && (gap || fragment.name.is_none())
+    {
+        return Err(uu_parts_missing());
     }
     let parts = fetch_all(&pools, &ids, first).await?;
 
@@ -123,7 +131,7 @@ pub async fn retrieve_verified_file(
         let (em, vid) = map.get_or_insert_with(|| (ExtentMap::new(part.file_size), 0));
         *vid = em
             .insert(*vid, id, &part, &data)
-            .map_err(|e| ContractError::Persistence(format!("extent insert failed: {e}")))?;
+            .map_err(|e| SegmentError::from(e).error)?;
     }
 
     let Some((em, vid)) = map else {
@@ -132,9 +140,11 @@ pub async fn retrieve_verified_file(
     };
     if !em.is_structurally_complete() || !em.is_variant_complete(vid) {
         return Err(failure.unwrap_or_else(|| {
-            ContractError::Persistence(
-                "reconstructed extent map is incomplete or ambiguous across variants".into(),
+            SegmentError::new(
+                FailureClass::IntegrityOrSecurity,
+                "the parts do not make up one complete file",
             )
+            .error
         }));
     }
 
@@ -226,6 +236,16 @@ fn whole_part(size: usize) -> Part {
     }
 }
 
+/// Uuencoded parts do not tell their place, so a gap shows only in the numbers of the posts, in
+/// a first part without `begin` or in a last part without `end`.
+fn uu_parts_missing() -> ContractError {
+    SegmentError::new(
+        FailureClass::SourceAbsent,
+        "parts of this uuencoded file are missing",
+    )
+    .error
+}
+
 /// Gives uuencoded parts, which carry no offsets, their place in the file. Requires
 /// `begin` in the first part, `end` in the last and every part in between.
 fn assemble_legacy(parts: Vec<Fetched>) -> Result<Vec<DecodedPart>, ContractError> {
@@ -242,6 +262,7 @@ fn assemble_legacy(parts: Vec<Fetched>) -> Result<Vec<DecodedPart>, ContractErro
             Decoded::Uu(f) if f.name.is_some() == (i == 0) && f.ended == (i == last) => {
                 fragments.push(f.data);
             }
+            Decoded::Uu(f) if i == last && !f.ended => return Err(uu_parts_missing()),
             _ => return Err(SegmentError::from(DecodeError::Format).error),
         }
     }

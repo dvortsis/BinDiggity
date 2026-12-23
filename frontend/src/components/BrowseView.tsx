@@ -4,7 +4,8 @@ import type { ActionKind, ContentType, DecimalId, FileRowDto, NewsgroupDto, NzbE
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { ContentTabs, QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping } from "./BrowseQueryControls";
 import { countLabel, publicationKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage } from "./browseCatalog";
-import { CompletenessBadge, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
+import { CompletenessBadge, downloadStatus, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
+import { VideoStill } from "./VideoStill";
 import { ConfirmButton } from "./ConfirmButton";
 import { FolderIcon, GroupsIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
   ChevronLeftIcon, ChevronRightIcon, GaugeIcon } from "./Icons";
@@ -88,7 +89,7 @@ const kinds = {
 } as const;
 const MEDIA_ICONS: Record<ContentType, typeof ImageIcon> = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
 
-/** A designed tile for media without a decoded thumbnail. Videos and archives have no poster pipeline. */
+/** A designed tile for media without a decoded thumbnail. */
 function MediaTile({ file, showIcons }: { file: FileRowDto; showIcons: boolean }) {
   const Icon = MEDIA_ICONS[file.content_type];
   return <div className="file-cover" data-medium={file.content_type} aria-hidden="true">
@@ -99,7 +100,9 @@ function MediaTile({ file, showIcons }: { file: FileRowDto; showIcons: boolean }
 }
 
 function Thumb({ file, client, showIcons, width }: { file: FileRowDto; client: ApiClient; showIcons: boolean; width: number }) {
-  return file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={width} /> : <MediaTile file={file} showIcons={showIcons} />;
+  if (file.content_type === "photos") return <PhotoThumbnail client={client} file={file} width={width} />;
+  const tile = <MediaTile file={file} showIcons={showIcons} />;
+  return file.content_type === "videos" ? <VideoStill client={client} file={file} width={width}>{tile}</VideoStill> : tile;
 }
 
 /** Reads the first four permitted members once the card is visible, for the mosaic and its byline. */
@@ -468,7 +471,7 @@ function Results(props: BrowseViewProps & {
             props.onManifest(null); props.onRefresh();
           }} />}
         <button type="button" className="primary-btn" disabled={busy || !["download_matching", "download_entire_set"].includes(manifest.kind)} onClick={() => run(async () => {
-          const r = await client.enqueueManifestDownload(manifest.manifest_id); props.onStatus(`Queued ${r.jobs.length} download jobs.`); props.onRefresh();
+          const r = await client.enqueueManifestDownload(manifest.manifest_id); props.onStatus(downloadStatus(r, `Queued ${r.jobs.length} download jobs.`)); if (r.jobs.length || !r.already_downloaded?.length) props.onRefresh();
         })}>Queue Manifest Downloads</button></div>}
       {totalSelected > 0 && <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
         disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>}

@@ -472,6 +472,12 @@ export interface LocalCopyDto {
   verified_at_utc: number;
 }
 
+export interface DownloadReceiptDto {
+  jobs: DurableJobDto[];
+  /** Files with an unchanged finished copy at their destination, for which no job was needed. */
+  already_downloaded?: { file_id: DecimalId; managed_rel_path: string }[];
+}
+
 export interface CacheStatsDto {
   payload_entries: number;
   payload_bytes: number;
@@ -1073,6 +1079,8 @@ export interface PlaybackPlanDto {
 }
 export interface PlaybackSeekDto { requested_ms: number; actual_ms: number }
 export interface PlaybackPolicyDto { remux: boolean; transcode: boolean }
+export interface ThumbnailPolicyDto { remote_stills: boolean }
+export interface ThumbnailSettingsDto { policy: ThumbnailPolicyDto; engine_available: boolean; max_fetch_bytes: number }
 export interface PlaybackSettingsDto { policy: PlaybackPolicyDto; engine_available: boolean; engine_detail: string }
 
 export interface QuietHoursDto {

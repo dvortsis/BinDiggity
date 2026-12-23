@@ -1,0 +1,65 @@
+name: Windows packages
+# Builds and tests the Windows installer and the portable zip. Publishes nothing.
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/actions/windows-ffmpeg/**
+      - .github/workflows/windows-package.yml
+      - crates/desktop/**
+      - packaging/ffmpeg/**
+      - packaging/windows/**
+      - scripts/test_windows_packages.py
+
+permissions:
+  contents: read
+
+# A new push replaces the run before it. A release has a group of its own.
+concurrency:
+  group: windows-packages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - id: ffmpeg
+        uses: ./.github/actions/windows-ffmpeg
+        with:
+          packages: mingw-w64-ucrt-x86_64-nsis
+      - run: npm ci && npm run build
+        working-directory: frontend
+        shell: bash
+      - run: rustup toolchain install
+      - run: cargo build --release --workspace --bins --locked
+      - name: Package
+        shell: bash
+        env:
+          MSYS2: ${{ steps.ffmpeg.outputs.msys2 }}
+        run: |
+          PATH="$PATH:$(cygpath "$MSYS2")/ucrt64/bin"
+          packaging/windows/build.sh target/release frontend/dist ffmpeg-windows packages
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: windows-packages
+          path: packages/*
+          compression-level: 0
+          retention-days: 7
+
+  # On a machine of its own, where nothing was built or installed before.
+  test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: windows-packages
+          path: packages
+      - run: python scripts/test_windows_packages.py packages

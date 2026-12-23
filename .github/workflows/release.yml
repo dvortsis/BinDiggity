@@ -1,0 +1,100 @@
+name: Release
+# Runs only when someone starts it by hand. Without "publish" it builds and tests everything and
+# leaves the files as artifacts of the run. With it, the Docker image becomes available, and the
+# downloads go into a draft release that nobody else sees until it is published on GitHub.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the Docker image and prepare a draft release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - id: version
+        name: Every file names the same version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          files=(docker-compose.yml packaging/docker/compose.yml packaging/docker/example.env packaging/unraid/bindiggity.xml docs/INSTALL.md)
+          for file in "${files[@]}"; do grep -qF "$version" "$file" || { echo "$file does not name $version"; exit 1; }; done
+          if grep -nE '(bindiggity:|BINDIGGITY_VERSION(=|:-)|BinDiggity-)[0-9]+\.[0-9]+' "${files[@]}" | grep -vF "$version"; then exit 1; fi
+      - if: inputs.publish
+        name: This version can be published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "Publish from main only"; exit 1; }
+          if git ls-remote --exit-code origin "refs/tags/v$VERSION"; then echo "v$VERSION exists already"; exit 1; fi
+
+  linux:
+    needs: version
+    uses: ./.github/workflows/linux-package.yml
+    with:
+      keep: true
+
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows-package.yml
+
+  collect:
+    needs: [version, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: "*-packages"
+          merge-multiple: true
+          path: release
+      - run: |
+          cp packaging/docker/compose.yml packaging/docker/example.env packaging/unraid/bindiggity.xml release/
+          cd release
+          ls ./*-linux-x64.tar.gz ./*-windows-x64-setup.exe ./*-windows-x64-portable.zip
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: release
+          path: release/*
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    if: inputs.publish
+    needs: [version, collect]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: "{docker-image,release}"
+      # The image that was tested, not a new build.
+      - run: |
+          docker load -i docker-image/docker-image.tar.gz
+          docker tag ghcr.io/dvortsis/bindiggity:build "ghcr.io/dvortsis/bindiggity:$VERSION"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "ghcr.io/dvortsis/bindiggity:$VERSION"
+      - run: gh release create "v$VERSION" release/* --draft --target "$GITHUB_SHA" --title "BinDiggity $VERSION" --generate-notes

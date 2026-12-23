@@ -1,6 +1,6 @@
 # BinDiggity
 
-A private, single-user Usenet binaries browser. It crawls newsgroup headers from your own NNTP provider, reconstructs and groups the posted files, and lets you browse, preview and download them from one web interface. It runs as a hardened Docker/Unraid container or as a local Windows process.
+A private, single-user Usenet binaries browser. It crawls newsgroup headers from your own NNTP provider, reconstructs and groups the posted files, and lets you browse, preview and download them from one web interface. It runs as a hardened Docker/Unraid container, as a service on Linux, or as a local Windows process.
 
 **Status: pre-release, in active development.** The core journey (add provider, follow group, crawl, browse, preview, download) works end to end. Several plan requirements are not built yet and there is no signed installer or published image. See [what is and is not implemented](docs/specifications/PLAN_AMENDMENTS_v21.1.md) and the latest [audit report](audit-report/FINAL_AUDIT_REPORT.md).
 
@@ -9,7 +9,7 @@ A private, single-user Usenet binaries browser. It crawls newsgroup headers from
 - NZB export is the only handoff to SABnzbd or NZBGet; there is no direct connection to them.
 - The catalog is SQLite only. It is fast to about 100k files per query population and slows beyond that; the RocksDB cold tier that fixes this is built but not connected.
 - Provider passwords are always encrypted at rest on Windows (DPAPI). On Linux and Docker they are encrypted only if you set `BINDIGGITY_VAULT_KEY_FILE`; otherwise file permissions protect them.
-- Videos that the browser cannot play directly are repackaged or converted on Linux and Docker only, not on Windows. Conversion is off until you allow it in Settings.
+- Videos that the browser cannot play directly are repackaged or converted, by a sandboxed FFmpeg. Conversion is off until you allow it in Settings.
 
 ## Layout
 
@@ -42,7 +42,7 @@ cd frontend && npm ci && npm run build && npm test
 
 ## Run
 
-Docker and Unraid setup, environment variables, backup and upgrade steps are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). To create the administrator password hash:
+[Install BinDiggity](docs/INSTALL.md) helps you choose between Windows, Linux, Docker and Unraid, with steps for each. Environment variables, backup and upgrade steps are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). To create the administrator password hash:
 
 ```sh
 printf '%s\n' 'your password' | bindiggity-app --hash-password > admin.hash
@@ -54,7 +54,7 @@ Logs go to standard error. Set `BINDIGGITY_LOG` to `warn`, `info` (default) or `
 
 - [Master plan v21](docs/specifications/USENET_BROWSER_MASTER_PLAN_v21.md) and its [amendments and current status](docs/specifications/PLAN_AMENDMENTS_v21.1.md)
 - [Architecture](docs/ARCHITECTURE.md), [data model](docs/DATA_MODEL.md), [security model](docs/SECURITY_MODEL.md)
-- [Deployment](docs/DEPLOYMENT.md)
+- [Installation](docs/INSTALL.md) and [deployment](docs/DEPLOYMENT.md)
 - [Contributor and agent rules](AGENTS.md)
 
 ## Licence

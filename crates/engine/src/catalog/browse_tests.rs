@@ -700,6 +700,11 @@ fn crawl_batches_group_parts_and_cross_posts_and_keep_derived_rows() {
     assert_eq!(store(epochs[1], &cross), (2, 0));
     assert_eq!(shape(), expected);
     assert_eq!(count(cat, "SELECT count(*) FROM file_groups"), 4);
+    // Also when an earlier version stored that file without its name.
+    let mut named = part(3, "words", 1, "<w1>");
+    named.filename = Some("words.nfo".into());
+    assert_eq!(store(epochs[1], &[named]), (1, 0));
+    assert_eq!(shape(), expected);
     fx.cleanup();
 }
 
