@@ -869,7 +869,7 @@ fn a_crawl_that_finds_an_nzb_file_moves_it_to_the_crawled_newsgroup() {
         <segments><segment number="1" bytes="10">found@nzb</segment></segments></file></nzb>"#;
     let (fx, groups, epochs) = catalog(5);
     let cat = &fx.catalog;
-    let file = crate::nzb::import_nzb_into_catalog(cat, nzb.as_bytes())
+    let file = crate::nzb::import_nzb_into_catalog(cat, nzb.as_bytes(), None)
         .unwrap()
         .file_ids[0];
     assert_projection(cat, "import");

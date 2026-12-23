@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { type ApiClient, errorText } from "../api";
-import type { NzbDocument, NzbPreviewDto } from "../contracts";
+import type { ContentType, DecimalId, NzbDocument, NzbNewsgroup, NzbPreviewDto } from "../contracts";
 import { UploadIcon } from "./Icons";
 import { readNzbFile } from "./NzbExchange";
 import { formatBytes } from "./StorageBackupPanel";
@@ -24,6 +24,8 @@ export interface NzbEntry {
   error: string;
   /** What the import did. */
   result: string;
+  /** Where to find the imported files. */
+  newsgroup?: NzbNewsgroup | null;
 }
 
 function count(n: number, noun: string) {
@@ -64,13 +66,13 @@ export function useNzbIntake(client: ApiClient, { onStatus, onImported }: {
   }, [update]);
 
   /** Reads and previews one document. They run one at a time, because a large one takes the server seconds. */
-  const read = useCallback((id: number, load: () => Promise<NzbDocument>) => {
+  const read = useCallback((id: number, load: () => Promise<NzbDocument>, name?: string) => {
     reads.current = reads.current.then(async () => {
       if (!listed.current.some(entry => entry.id === id)) return;
       try {
         const nzb = await load();
         patch(id, { nzb });
-        patch(id, { preview: await client.previewNzb(nzb), state: "ready" });
+        patch(id, { preview: await client.previewNzb(nzb, name), state: "ready" });
       } catch (err) {
         patch(id, { state: "ready", error: errorText(err, "This file could not be read.").replace(/^Malformed NZB: /, "This is not a valid NZB file: ") });
       }
@@ -97,7 +99,7 @@ export function useNzbIntake(client: ApiClient, { onStatus, onImported }: {
     for (const file of taken) {
       const id = append({ name: file.name, size: file.size, modified: file.lastModified });
       if (file.size > MAX_NZB_BYTES) patch(id, { state: "ready", error: `Too large. An NZB file can have up to ${formatBytes(MAX_NZB_BYTES)}.` });
-      else read(id, () => readNzbFile(file));
+      else read(id, () => readNzbFile(file), file.name);
     }
   }, [append, patch, read]);
 
@@ -123,10 +125,11 @@ export function useNzbIntake(client: ApiClient, { onStatus, onImported }: {
       if (!entry || !importable(entry) || entry.nzb === null) continue;
       patch(id, { state: "importing", error: "" });
       try {
-        const res = await client.importNzb(entry.nzb, groupName.trim() || undefined);
+        const res = await client.importNzb(entry.nzb, groupName.trim() || undefined, entry.name);
         imported++;
         patch(id, { state: "imported", result: `Imported ${count(res.imported_files ?? 0, "file")}, ${count(res.imported_articles ?? 0, "article")}.`
-          + (res.skipped_duplicates ? ` ${res.skipped_duplicates.toLocaleString()} already in the catalog.` : "") });
+          + (res.skipped_duplicates ? ` ${res.skipped_duplicates.toLocaleString()} already in the catalog.` : "") + (res.stored_passwords ? " Saved the archive password." : "")
+          + (res.newsgroup && !res.newsgroup.followed ? ` Listed under ${res.newsgroup.group_name}, which you don’t follow.` : ""), newsgroup: res.newsgroup });
       } catch (err) {
         failed++;
         patch(id, { state: "ready", error: errorText(err, "The import failed.") });
@@ -148,7 +151,7 @@ function contents(preview: NzbPreviewDto) {
   const size = preview.unknown_size_files >= preview.file_count ? "size unknown"
     : (preview.unknown_size_files ? "at least " : "") + formatBytes(preview.total_declared_bytes);
   const known = preview.existing_files ?? 0;
-  return `${count(preview.file_count, "file")}, ${size}` + (known ? `. ${known.toLocaleString()} already in the catalog` : "");
+  return `${count(preview.file_count, "file")}, ${size}` + (known ? `. ${known.toLocaleString()} already in the catalog` : "") + (preview.has_password ? ". Includes the archive password." : "");
 }
 
 function PreviewDetails({ entry, preview }: { entry: NzbEntry; preview: NzbPreviewDto }) {
@@ -189,9 +192,19 @@ function PreviewDetails({ entry, preview }: { entry: NzbEntry; preview: NzbPrevi
   </details>;
 }
 
-function EntryRow({ entry, showImport, busy, onImport, onRemove }: {
-  entry: NzbEntry; showImport: boolean; busy: boolean; onImport: () => void; onRemove: () => void;
+/** The type that most files have, so that Browse opens on a tab that shows them. */
+function mainType({ files }: NzbPreviewDto): ContentType {
+  const counts = new Map<ContentType, number>();
+  for (const { content_type } of files) counts.set(content_type, (counts.get(content_type) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "unidentified";
+}
+
+export type BrowseGroup = (group: DecimalId, type: ContentType) => void;
+
+function EntryRow({ entry, showImport, busy, onImport, onRemove, onBrowse }: {
+  entry: NzbEntry; showImport: boolean; busy: boolean; onImport: () => void; onRemove: () => void; onBrowse: BrowseGroup;
 }) {
+  const { newsgroup, preview } = entry;
   return <li className="inventory-row">
     <div className="grow">
       <strong className="nzb-name">{entry.name}</strong>
@@ -199,6 +212,8 @@ function EntryRow({ entry, showImport, busy, onImport, onRemove }: {
       {entry.state === "reading" && <small>Reading {formatBytes(entry.size)}…</small>}
       {entry.state === "importing" && <small>Importing…</small>}
       {entry.result && <small>{entry.result}</small>}
+      {newsgroup && preview && <button type="button" className="link-button" aria-label={`Browse ${newsgroup.group_name} for ${entry.name}`}
+        onClick={() => onBrowse(newsgroup.group_id, mainType(preview))}>Browse {newsgroup.group_name}</button>}
       {entry.error && <small className="nzb-error">{entry.error}</small>}
     </div>
     {entry.state === "imported" && <span className="state-pill" data-state="succeeded">Imported</span>}
@@ -212,7 +227,7 @@ function EntryRow({ entry, showImport, busy, onImport, onRemove }: {
 }
 
 /** Chooses, previews and imports NZB files. Nothing is imported until the person asks for it. */
-export function NzbIntakePanel({ intake }: { intake: NzbIntake }) {
+export function NzbIntakePanel({ intake, onBrowse }: { intake: NzbIntake; onBrowse: BrowseGroup }) {
   const { entries, note, importing } = intake;
   const [groupName, setGroupName] = useState("");
   const [pasted, setPasted] = useState("");
@@ -240,7 +255,7 @@ export function NzbIntakePanel({ intake }: { intake: NzbIntake }) {
     <p role="status" className="visually-hidden">{entries.length > 0 && (reading ? `Reading ${count(reading, "NZB file")}.`
       : [`${count(ready.length, "NZB file")} ready to import.`, unreadable && `${count(unreadable, "file")} can’t be read.`].filter(Boolean).join(" "))}</p>
     {entries.length > 0 && <>
-      <ul className="member-list" aria-label="NZB files">{entries.map(entry => <EntryRow key={entry.id} entry={entry} busy={importing}
+      <ul className="member-list" aria-label="NZB files">{entries.map(entry => <EntryRow key={entry.id} entry={entry} busy={importing} onBrowse={onBrowse}
         showImport={ready.length > 1} onImport={() => void intake.importEntries([entry.id], groupName)} onRemove={() => remove([entry.id])} />)}</ul>
       <div className="field-row">
         <label>Target group (optional)<input type="text" disabled={importing} value={groupName} aria-describedby="nzb-group-help"

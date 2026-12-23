@@ -397,6 +397,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(crate::retention::router())
         .merge(crate::schedule_api::router())
         .merge(crate::playback_api::router())
+        .merge(crate::passwords_api::router())
         .merge(crate::thumbnail_api::router())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
@@ -2775,6 +2776,8 @@ struct NzbOptions {
     group_name: Option<String>,
     #[serde(default)]
     accept_name_match: bool,
+    /// The name of the NZB file, which can hold the archive password.
+    file_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2795,12 +2798,18 @@ fn nzb_document(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json"));
-    if !json {
-        return Ok((body, query));
-    }
-    let request: NzbJson =
-        serde_json::from_slice(&body).map_err(|e| invalid(format!("invalid request: {e}")))?;
-    Ok((request.xml.into(), request.options))
+    let (body, mut options) = if json {
+        let request: NzbJson =
+            serde_json::from_slice(&body).map_err(|e| invalid(format!("invalid request: {e}")))?;
+        (request.xml.into(), request.options)
+    } else {
+        let file_name = crate::passwords_api::sent_file_name(headers);
+        (body, NzbOptions { file_name, ..query })
+    };
+    options.file_name = options
+        .file_name
+        .filter(|name| name.len() <= crate::passwords_api::MAX_FILE_NAME_BYTES);
+    Ok((body, options))
 }
 
 /// Runs NZB work off the async threads: a large document takes seconds.
@@ -2818,8 +2827,9 @@ async fn preview_nzb(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    let (xml, _) = nzb_document(&headers, query, body)?;
-    nzb_task(move || Ok(json_ok(json!(nzb::parse_nzb_preview(&s.catalog, &xml)?)))).await
+    let (xml, options) = nzb_document(&headers, query, body)?;
+    let preview = move || nzb::parse_nzb_preview(&s.catalog, &xml, options.file_name.as_deref());
+    nzb_task(move || Ok(json_ok(json!(preview()?)))).await
 }
 
 async fn import_nzb(
@@ -2841,11 +2851,13 @@ async fn import_nzb(
         {
             return Err(invalid("target group differs from the groups declared in the NZB").into());
         }
-        let out = nzb::import_nzb_into_catalog(&s.catalog, &xml)?;
+        let out = nzb::import_nzb_into_catalog(&s.catalog, &xml, options.file_name.as_deref())?;
         Ok(json_ok(json!({
             "imported_files": out.imported_files,
             "imported_articles": out.imported_segments,
             "skipped_duplicates": out.skipped_duplicates,
+            "stored_passwords": out.stored_passwords,
+            "newsgroup": out.newsgroup,
             "meta": out.meta,
         })))
     })
@@ -3003,7 +3015,11 @@ async fn inspect_archive(State(s): State<Arc<AppState>>, Path(id): Path<String>)
     Ok(json_ok(json!({"file_id":id,"entries":entries})))
 }
 
-async fn read_prefix(state: &AppState, id: FileId, limit: usize) -> Result<Vec<u8>, ContractError> {
+pub(crate) async fn read_prefix(
+    state: &AppState,
+    id: FileId,
+    limit: usize,
+) -> Result<Vec<u8>, ContractError> {
     let reader = state.media_coordinator.open_reader(id).await?;
     let mut prefix = Vec::new();
     while prefix.len() < limit {

@@ -447,8 +447,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   }
   function viewJob(id: DecimalId) { showTransfers("Queue"); setDownloadFilter(false); setFocusJob(id); }
   function changeQuery(next: BrowseQuery) { setCatalogUpdatePending(false); setItem(null); setInspectorOpen(false); setSelection(null); setQuery(next); }
-  function browseScope(scope: QueryScope) {
-    changeQuery({ ast: { ...buildDefaultQueryAst(query.ast.content_type), scope }, phrase: "", branch: null });
+  function browseScope(scope: QueryScope, type = query.ast.content_type) {
+    changeQuery({ ast: { ...buildDefaultQueryAst(type), scope }, phrase: "", branch: null });
     const target = isBrowseSection(section) ? section : "discover";
     leave(target); setSection(target);
   }
@@ -459,7 +459,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     void hidden.refresh();
   }
   function workChanged() { catalogChanged(); transfers.refresh(); }
-  const nzbIntake = useNzbIntake(client, { onStatus: setStatus, onImported: workChanged });
+  const nzbIntake = useNzbIntake(client, { onStatus: setStatus, onImported: () => { workChanged(); void refreshGroups(); } });
   async function checkMediaSession() {
     try { if (!(await client.getAuthStatus()).authenticated) onExpired(); }
     catch (err) { setStatus(errorText(err, "Session check failed.")); }
@@ -559,7 +559,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}
       setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} nzbIntake={nzbIntake} focusJob={focusJob}
       {...{ downloadFilter, setDownloadFilter }} selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
-      onCatalogChanged={catalogChanged} onStatus={setStatus} />}
+      onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
     {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} />}
     {section === "settings" && <SettingsView usageRevision={usageRevision} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}

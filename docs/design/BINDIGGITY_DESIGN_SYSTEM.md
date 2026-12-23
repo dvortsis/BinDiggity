@@ -40,6 +40,7 @@ Header and Browse indicators show only recorded facts. Provider "online" state, 
 | `WorkflowViews.tsx` → `SavedScopesView` | Saved searches, Bookmarks and Virtual scopes, with contextual save/bookmark actions in Browse. |
 | `WorkflowViews.tsx` → `NzbArchivesView`, `ArchiveEntriesTable`, `loadArchiveEntries` | Downloads → NZB, Job Details and Browse → Archive Details. Contextual inspection and manual ID lookup use the same loader and table. |
 | `NzbIntake.tsx`, `NzbDropTarget.tsx` | The NZB file list in Downloads → NZB and the drop overlay over the canvas. `App.tsx` owns the list. |
+| `ArchivePasswords.tsx` | The Password block in File Details, the Set Inspector and the archive lookup in Downloads → NZB. |
 | `ThemesSettings.tsx` → appearance, profiles, switches, stats and evidence | Settings → Appearance, Automation and Providers → Contribution; Rules & review → Decision evidence. Retain Refresh Activity. |
 | `ThemesSettings.tsx` → `PoliciesPanel` | Rules & review → Rules. File → Protect opens the same authoring preview with its target filled in. |
 | `StorageBackupPanel.tsx` | Settings → Storage → Diagnostics, Maintenance, Prune and Backups. |
@@ -115,11 +116,13 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `getCacheStats` | `GET /cache/stats` | Entries, bytes and budgets of files in memory, thumbnails in memory and thumbnails on disk. |
 | `purgeCache` | `POST /cache/purge` | Confirm Purge Cache. Update both categories from returned `stats`. |
 | `previewNzb` | `POST /nzb/preview` | Preview local `.nzb` or pasted XML. |
-| `importNzb` | `POST /nzb/import` | Explicit import of XML with optional group. Show actual imported files/articles and refresh catalog. |
+| `importNzb` | `POST /nzb/import` | Explicit import of XML with optional group. Show actual imported files/articles and refresh catalog. `newsgroup` says where most of the files are listed. |
 | `exportNzb` | `POST /nzb/export` | Export explicit file IDs, show returned XML and `file_count`, offer local save. |
 | `supplementalNzb` | `POST /jobs/{jobId}/supplemental-nzb` | Job Details or advanced manual ID entry in NZB. Attach XML and report `added_segments`. |
 | `listArchiveEntries` | `GET /archives/{fileId}/entries` | Viewer or manual archive lookup → List Members. |
 | `inspectArchive` | `POST /archives/{fileId}/inspect` | Sandboxed inspection after an empty successful list, or explicit Re-inspect. |
+| `listPasswords`, `addPassword`, `removePassword` | `GET`, `POST` and `DELETE /files/{fileId}/passwords` | Password block. Removing asks first, because it removes the password from every file it came with. |
+| `searchPasswords` | `POST /files/{fileId}/passwords/search` | **Look in this set’s text files**. Reads at most 3 text files of 64 KiB each, only when asked. |
 
 ### 2.3 Saved views, Rules & review and Settings
 
@@ -495,6 +498,7 @@ Success/surface and warning/surface minima across the ten skin palettes are **6.
 | Slideshow | Start explicitly, step every **4,000 ms**. End modes **Stop**, **Loop**, **Next Set**. Next Set loads the next set in the current loaded set results and starts at its first eligible member. Manual stepping stops autoplay. | Stop on unavailable next set, empty membership or load failure. Avoid overlapping requests. Closing the viewer, switching context or expiring cannot resurrect a stale slideshow. |
 | Viewer actions | Download current file, Bookmark, Hide, Block, Protect and confirmed Purge Metadata. Close/reconcile affected media after policy or purge success. | Respect blocked/protected/unavailable results. For a bookmarked file with no loaded DTO use known label and ID, with unknown metadata. |
 | Archive inspection | List recorded members first. On successful empty list invoke sandboxed inspect. Re-inspect directly calls inspect. Shared contextual/by-ID table displays path, format, uncompressed/packed bytes and encryption. | Failed listing remains a list error. Empty inspected archive reads **“No archive members recorded.”** Null sizes remain Unknown. Raw ID/time details are collapsible. No extraction/execution control. |
+| Archive passwords | One row for each password: the value in the monospace token, its source in muted text, **Copy**, and **Remove** for stored ones. **Encrypted: Yes** in the member table leads to this block. | Passwords from subjects and text files say “not checked”. The app opens no archive, so it never calls a password right. The files of a set and the RAR or ZIP volumes that one sender posted under one name share their passwords. Without clipboard access the value is selected and the button says “Press Ctrl+C”. |
 
 ### 5.3 Newsgroups and Saved views
 
@@ -517,7 +521,7 @@ While the document is visible and authenticated, poll `listJobs()` **every 5 sec
 |---|---|---|
 | Queue | Show `header_crawl`, `grouping_refresh`, `file_retrieve`, `file_download`, job ID, state, attempts, times, progress and errors. Queued/running allow Pause or Cancel; paused allows Resume or Cancel. | Succeeded/failed/cancelled are terminal in these controls. Respect `changed:false`. Preserve focus in a refreshed row. A background poll must not overwrite a newer mutation response. |
 | Local copies | Managed path, file and copy IDs, bytes, verified time, hash and state. Copy deletion and metadata purge use different identities and named confirmations. | Distinguish multiple copies of one file. Server refusal remains visible. Refresh before claiming removal on ambiguous outcomes. |
-| NZB intake | Choose several `.nzb` files, drop them anywhere in the window, or paste text. A drop shows an overlay on the canvas and opens this view. Each file is a row with its file count and size, and a Contents disclosure with segments, unknown sizes, overlaps and per-file facts. **Import** and **Import all** are explicit. | At most 20 files at once. Other file types and files already listed are named and skipped. Each file has its own request, so a bad one never blocks the rest. The list survives a visit to another section. Never infer missing byte sizes. Drops are refused while a dialog is open. |
+| NZB intake | Choose several `.nzb` files, drop them anywhere in the window, or paste text. A drop shows an overlay on the canvas and opens this view. Each file is a row with its file count and size, and a Contents disclosure with segments, unknown sizes, overlaps and per-file facts. **Import** and **Import all** are explicit. An imported row links to the newsgroup that lists its files and says when it is not followed. A newsgroup is added to the catalog, unfollowed, when no named one is listed. | At most 20 files at once. Other file types and files already listed are named and skipped. Each file has its own request, so a bad one never blocks the rest. The list survives a visit to another section. Never infer missing byte sizes. Drops are refused while a dialog is open. |
 | NZB export | Enable for explicit file IDs, return XML in labeled read-only field, show returned file count and offer **Save .nzb file** with `bindiggity-export.nzb`. | Set projections require resolved files. Exported XML is data. |
 | Supplemental NZB | In Job Details prefill ID. Manual path requires a valid decimal ID. Show the target and attach only on explicit action. | Report actual `added_segments`, including zero. Preserve input for correctable job/XML errors during the authenticated session. |
 | Cache | Show payload and thumbnail counts, usage and separate budgets. Confirm Purge Cache, then use returned stats. | Preserve stale readings on failure. Do not conflate cached payload with a managed local copy. |

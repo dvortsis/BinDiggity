@@ -8,6 +8,7 @@ pub mod backups_api;
 pub mod compact_api;
 mod failure_text;
 mod library_api;
+mod passwords_api;
 mod playback_api;
 pub mod range;
 mod rejoin;

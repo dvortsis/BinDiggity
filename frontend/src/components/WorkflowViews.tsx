@@ -5,8 +5,9 @@ import type {
   DecimalId,
   NzbExportDto,
 } from "../contracts";
+import { ArchivePasswords } from "./ArchivePasswords";
 import { NzbExportResult, SupplementalNzb } from "./NzbExchange";
-import { type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
+import { type BrowseGroup, type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
 import { formatBytes, formatUtc } from "./StorageBackupPanel";
 
 export function validTargetId(value: string) {
@@ -14,7 +15,8 @@ export function validTargetId(value: string) {
   return /^[1-9]\d{0,18}$/.test(digits) && BigInt(digits) <= 9223372036854775807n;
 }
 
-export function ArchiveEntriesTable({ entries }: { entries: ArchiveEntryDto[] }) {
+/** `onEncrypted` leads from an encrypted member to the passwords below the table. */
+export function ArchiveEntriesTable({ entries, onEncrypted }: { entries: ArchiveEntryDto[]; onEncrypted?: () => void }) {
   if (entries.length === 0) return <p className="status-banner">No archive members recorded.</p>;
   return (
     <table className="data-table" aria-label="Archive members">
@@ -30,7 +32,7 @@ export function ArchiveEntriesTable({ entries }: { entries: ArchiveEntryDto[] })
             <td>{e.format}</td>
             <td>{e.uncompressed_bytes === null ? "Unknown" : formatBytes(e.uncompressed_bytes)}</td>
             <td>{e.compressed_bytes === null ? "Unknown" : formatBytes(e.compressed_bytes)}</td>
-            <td>{e.encrypted ? "Yes" : "No"}</td>
+            <td>{!e.encrypted ? "No" : onEncrypted ? <button type="button" className="link-btn" aria-label={`${e.member_path} is encrypted. Go to the password`} onClick={onEncrypted}>Yes</button> : "Yes"}</td>
           </tr>
         ))}
       </tbody>
@@ -52,10 +54,11 @@ export interface NzbArchivesViewProps {
   intake: NzbIntake;
   selectedFileIds: DecimalId[];
   onTransfersChanged?: () => void;
+  onBrowseGroup: BrowseGroup;
 }
 
 /** NZB intake (preview/import), export, supplemental attach, and archive member inspection. */
-export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersChanged }: NzbArchivesViewProps) {
+export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersChanged, onBrowseGroup }: NzbArchivesViewProps) {
   const attachable = useReadEntries(intake);
   const [exported, setExported] = useState<NzbExportDto | null>(null);
   const [jobId, setJobId] = useState("");
@@ -97,7 +100,7 @@ export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersCh
     <div className="section-columns">
       <p className="status-banner section-message" aria-live="polite">{message}</p>
 
-      <NzbIntakePanel intake={intake} />
+      <NzbIntakePanel intake={intake} onBrowse={onBrowseGroup} />
 
       <section className="panel" aria-labelledby="nzb-export-heading">
         <h2 id="nzb-export-heading">Export &amp; Supplemental NZB</h2>
@@ -142,6 +145,7 @@ export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersCh
           ))}
         </div>
         {entries && <ArchiveEntriesTable entries={entries} />}
+        {entries && <ArchivePasswords client={client} fileId={archiveFileId.trim()} encrypted={entries.some(e => e.encrypted)} />}
       </details>
     </div>
   );
