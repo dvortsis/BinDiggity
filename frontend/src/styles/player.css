@@ -13,6 +13,8 @@
 .player-menu-note { margin: 0; padding: 6px 10px; color: var(--muted); font-size: .85rem; }
 @container video-player (max-width: 36rem) {
   .player-menu-label { display: none; }
+  /* Browsers make the text 5% of the picture's height, which is too small to read here. */
+  .video-player video:not(:fullscreen)::cue { font-size: 1rem; }
 }
 
 /* Light text on a scrim, because the picture behind it can have any colour in every skin. */

@@ -5,10 +5,11 @@
 //! worker: they get one already authorised file as input and return bytes, nothing else.
 
 use super::MediaCoordinator;
-use crate::catalog::SqliteCatalog;
+use crate::catalog::{FileSegmentRef, SqliteCatalog};
 use crate::retrieval::MAX_IN_MEMORY_RETRIEVE_BYTES;
 use bindiggity_contracts::{ContractError, FileId};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ pub struct MediaInfo {
     pub start_ms: i64,
     pub video: Option<VideoInfo>,
     pub audio_codec: Option<String>,
+    /// Whether the engine can convert the sound.
+    pub audio_decodes: bool,
     pub subtitles: Vec<SubtitleTrack>,
 }
 
@@ -60,6 +63,8 @@ pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
     pub pixel_format: String,
+    /// Whether the engine can convert the picture.
+    pub decodes: bool,
     /// Pictures are stored in another order than they are shown (B-frames).
     pub reordered: bool,
 }
@@ -246,6 +251,8 @@ const MP4_AUDIO: [&str; 6] = ["aac", "mp3", "opus", "flac", "ac3", "eac3"];
 const WEBM_VIDEO: [&str; 3] = ["vp8", "vp9", "av1"];
 const WEBM_AUDIO: [&str; 2] = ["opus", "vorbis"];
 const NO_CONVERTED_SOUND: &str = "This browser cannot play the converted sound.";
+const UNKNOWN_PICTURE: &str = "BinDiggity cannot read the picture format of this video.";
+const UNKNOWN_SOUND: &str = "BinDiggity cannot read the sound format of this video.";
 
 /// Whether the browser can show this picture without converting it.
 pub fn picture_plays(info: &MediaInfo, codecs: &[&str]) -> bool {
@@ -262,7 +269,8 @@ pub fn sizes(info: &MediaInfo, codecs: &[&str]) -> Vec<Quality> {
     let Some(video) = &info.video else {
         return Vec::new();
     };
-    let possible = codecs.contains(&"vp9") && !too_large(video);
+    let sound = info.audio_codec.is_none() || info.audio_decodes;
+    let possible = codecs.contains(&"vp9") && video.decodes && sound && !too_large(video);
     Quality::ALL
         .into_iter()
         .filter(|size| possible && size.lines() <= video.height)
@@ -343,6 +351,9 @@ pub fn choose(
                 quality,
             });
         }
+        if opus == AudioOutput::Opus && !info.audio_decodes {
+            return Playback::Unsupported(UNKNOWN_SOUND);
+        }
         if opus == AudioOutput::Opus && !plays("opus") {
             return Playback::Unsupported(NO_CONVERTED_SOUND);
         }
@@ -357,6 +368,9 @@ pub fn choose(
             quality,
         });
     }
+    if !video.decodes {
+        return Playback::Unsupported(UNKNOWN_PICTURE);
+    }
     if !plays("vp9") {
         return Playback::Unsupported("This browser cannot play the converted video.");
     }
@@ -367,6 +381,9 @@ pub fn choose(
     } else {
         opus
     };
+    if audio == AudioOutput::Opus && !info.audio_decodes {
+        return Playback::Unsupported(UNKNOWN_SOUND);
+    }
     if audio == AudioOutput::Opus && !plays("opus") {
         return Playback::Unsupported(NO_CONVERTED_SOUND);
     }
@@ -388,6 +405,18 @@ pub enum InputState {
     Fetch,
     /// It has to be downloaded first.
     TooLarge,
+}
+
+/// About the size of a file, from the posted sizes of its articles. Where each article belongs in
+/// the file is known only once it was fetched.
+fn size_of(segments: &[FileSegmentRef]) -> u64 {
+    let mut posted: HashMap<i64, u64> = HashMap::new();
+    for segment in segments {
+        let sum = posted.entry(segment.variant_id).or_default();
+        *sum = sum.saturating_add(segment.declared_bytes.unwrap_or(0));
+    }
+    // yEnc makes a file about 3% larger.
+    posted.into_values().max().unwrap_or(0) / 100 * 97
 }
 
 impl MediaCoordinator {
@@ -430,13 +459,7 @@ impl MediaCoordinator {
     }
 
     fn whole_size(&self, file_id: FileId) -> Result<u64, ContractError> {
-        Ok(self
-            .catalog
-            .get_file_segments(file_id)?
-            .iter()
-            .map(|segment| segment.range_end)
-            .max()
-            .unwrap_or(0))
+        Ok(size_of(&self.catalog.get_file_segments(file_id)?))
     }
 
     /// What [`Self::open_input`] would have to do.
@@ -468,9 +491,11 @@ mod tests {
                 width: 1280,
                 height: 720,
                 pixel_format: "yuv420p".into(),
+                decodes: true,
                 reordered: false,
             }),
             audio_codec: audio.map(Into::into),
+            audio_decodes: true,
             ..Default::default()
         }
     }
@@ -482,6 +507,48 @@ mod tests {
             audio,
             quality: Quality::P720,
         })
+    }
+
+    #[test]
+    fn what_the_engine_cannot_read_is_not_offered_for_conversion() {
+        let mkv = "matroska,webm";
+        let mut unknown = info(mkv, "ffv1", Some("aac"));
+        unknown.video.as_mut().unwrap().decodes = false;
+        let choose = |info: &MediaInfo| choose(info, &CHROME, false, Picture::Auto);
+        assert_eq!(choose(&unknown), Playback::Unsupported(UNKNOWN_PICTURE));
+        assert_eq!(sizes(&unknown, &CHROME), []);
+
+        // A picture that the browser can play itself needs no decoder.
+        unknown.video.as_mut().unwrap().codec = "h264".into();
+        assert!(matches!(choose(&unknown), Playback::Generated(recipe) if !recipe.converts()));
+
+        for video in ["h264", "mpeg4"] {
+            let mut unknown = info(mkv, video, Some("truehd"));
+            unknown.audio_decodes = false;
+            assert_eq!(choose(&unknown), Playback::Unsupported(UNKNOWN_SOUND));
+            assert_eq!(sizes(&unknown, &CHROME), []);
+        }
+    }
+
+    #[test]
+    fn the_size_comes_from_all_articles_of_one_copy() {
+        const MIB: u64 = 1024 * 1024;
+        // As a crawl stores them: every article starts at zero.
+        let segment = |variant_id: i64, part_number: i64| FileSegmentRef {
+            segment_id: variant_id * 1000 + part_number,
+            message_id: format!("{variant_id}-{part_number}"),
+            part_number,
+            range_start: 0,
+            range_end: MIB,
+            variant_id,
+            declared_bytes: Some(MIB),
+        };
+        let twice: Vec<_> = (1..=2)
+            .flat_map(|variant| (1..=200).map(move |part| segment(variant, part)))
+            .collect();
+        let size = size_of(&twice);
+        assert!((190 * MIB..200 * MIB).contains(&size), "{size}");
+        assert_eq!(size_of(&[]), 0);
     }
 
     #[test]
