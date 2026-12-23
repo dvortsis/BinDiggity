@@ -15,7 +15,7 @@ use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, Priva
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use support::{Posted, Server, Synthetic, register_synthetic, temp_root};
 
@@ -26,6 +26,8 @@ const JPEG: [u8; 4] = [0xff, 0xd8, 0xff, 0xe0];
 #[derive(Default)]
 struct Engine {
     inputs: Mutex<Vec<Vec<u8>>>,
+    /// Inputs from memory, until they are reported gone.
+    held: Mutex<Vec<Weak<Vec<u8>>>>,
     fails: bool,
 }
 
@@ -54,7 +56,10 @@ impl PlaybackEngine for Engine {
     ) -> Result<Vec<u8>, ContractError> {
         let mut bytes = Vec::new();
         match input {
-            MediaInput::Memory(memory) => bytes.extend_from_slice(memory),
+            MediaInput::Memory(memory) => {
+                bytes.extend_from_slice(memory);
+                self.held.lock().unwrap().push(Arc::downgrade(memory));
+            }
             MediaInput::File(file) => {
                 file.try_clone().unwrap().read_to_end(&mut bytes).unwrap();
             }
@@ -69,6 +74,10 @@ impl PlaybackEngine for Engine {
         _: Duration,
     ) -> Result<Vec<u8>, ContractError> {
         unreachable!()
+    }
+    fn drop_unused_copies(&self) {
+        let mut held = self.held.lock().unwrap();
+        held.retain(|input| input.strong_count() > 0);
     }
     fn stream(
         &self,
@@ -164,6 +173,7 @@ async fn a_large_video_costs_its_first_megabytes_once() {
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].len() as u64, MAX_STILL_FETCH);
         assert_eq!(inputs[0][PART..PART + 16], *b"0000000000000001");
+        assert!(fx.engine.held.lock().unwrap().is_empty());
     }
     assert_eq!(server.stats.bodies.load(Ordering::SeqCst), 8);
 
@@ -190,8 +200,9 @@ async fn nothing_is_fetched_when_the_user_does_not_want_it() {
     let fx = Fixture::new("still_off", Engine::default(), Some(&server));
     let id = register_synthetic(&fx.dir, 1, &file);
     fx.videos();
-    let refused = async || {
-        assert!(fx.media.get_or_create_thumbnail(id, 256).await.is_err());
+    let refused = async |reason: &str| {
+        let err = fx.media.get_or_create_thumbnail(id, 256).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
         assert_eq!(server.stats.bodies.load(Ordering::SeqCst), 0);
     };
 
@@ -203,7 +214,7 @@ async fn nothing_is_fetched_when_the_user_does_not_want_it() {
     );
     let policy = |remote_stills| ThumbnailPolicy { remote_stills }.save(&fx.catalog);
     policy(false).unwrap();
-    refused().await;
+    refused("thumbnails of videos that are not downloaded are switched off").await;
 
     // A download is on this computer, so it needs no permission.
     FilesystemIntentManager::new(&fx.root, &fx.catalog)
@@ -215,10 +226,13 @@ async fn nothing_is_fetched_when_the_user_does_not_want_it() {
     fx.media.purge_all();
 
     policy(true).unwrap();
-    for switch in ["pause_all", "offline_mode"] {
+    for (switch, reason) in [
+        ("pause_all", "optional work is paused"),
+        ("offline_mode", "offline mode enabled"),
+    ] {
         let switches = Coordinator(&fx.catalog);
         switches.set_switch(switch, true, None).unwrap();
-        refused().await;
+        refused(reason).await;
         switches.set_switch(switch, false, None).unwrap();
     }
     let allow = |optional| {
@@ -226,7 +240,7 @@ async fn nothing_is_fetched_when_the_user_does_not_want_it() {
         fx.media.governor().load_usage(account, 0, None, optional);
     };
     allow(false);
-    refused().await;
+    refused("reserved for requested downloads").await;
 
     // None of these is remembered as a fault of the file.
     allow(true);
@@ -265,6 +279,7 @@ async fn a_video_that_cannot_be_shown_is_given_up_early_and_remembered() {
         assert_eq!(server.stats.bodies.load(Ordering::SeqCst), 10);
     }
     assert_eq!(fx.engine.inputs.lock().unwrap().len(), 3);
+    assert!(fx.engine.held.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

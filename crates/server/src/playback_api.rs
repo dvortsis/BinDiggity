@@ -617,7 +617,13 @@ async fn read_subtitle(
             (open(s, video).await?, Some(track.stream))
         }
     };
-    let text = work(move || engine.subtitles(&input, stream, SUBTITLE_TIMEOUT)).await?;
+    let text = work(move || {
+        let text = engine.subtitles(&input, stream, SUBTITLE_TIMEOUT);
+        drop(input);
+        engine.drop_unused_copies();
+        text
+    })
+    .await?;
     let text: Arc<str> = String::from_utf8_lossy(&text).into();
     let mut cache = s.playback.subtitles.lock().expect("playback lock");
     if cache.len() == MAX_CACHED_SUBTITLES {

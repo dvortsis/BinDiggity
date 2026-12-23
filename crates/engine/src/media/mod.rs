@@ -409,6 +409,9 @@ impl MediaCoordinator {
         if let Some(store) = self.thumb_store() {
             store.remove_files(ids);
         }
+        if let Some(engine) = self.playback_engine() {
+            engine.drop_unused_copies();
+        }
     }
 
     fn thumb_store(&self) -> Option<Arc<ThumbStore>> {
@@ -846,6 +849,9 @@ impl MediaCoordinator {
         self.failed_thumbnails.purge(|_| true);
         if let Some(store) = self.thumb_store() {
             store.clear();
+        }
+        if let Some(engine) = self.playback_engine() {
+            engine.drop_unused_copies();
         }
     }
 

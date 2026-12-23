@@ -168,13 +168,18 @@ impl MediaCoordinator {
                     self.failed_thumbnails.note(file_id, err, Instant::now());
                 }
             })?;
-        blocking(move || keep(make_still(&*engine, &input, complete)?))
-            .await
-            .inspect_err(|err| {
-                if !matches!(err, ContractError::Unauthorized(_)) {
-                    self.failed_thumbnails.note(file_id, err, Instant::now());
-                }
-            })
+        blocking(move || {
+            let still = make_still(&*engine, &input, complete);
+            drop(input);
+            engine.drop_unused_copies();
+            keep(still?)
+        })
+        .await
+        .inspect_err(|err| {
+            if !matches!(err, ContractError::Unauthorized(_)) {
+                self.failed_thumbnails.note(file_id, err, Instant::now());
+            }
+        })
     }
 
     /// Also tells whether the input is the whole file.

@@ -178,6 +178,8 @@ pub trait PlaybackEngine: Send + Sync {
         key_pictures: bool,
         timeout: Duration,
     ) -> Result<Vec<u8>, ContractError>;
+    /// Deletes what was written to disk for inputs from memory that are gone by now.
+    fn drop_unused_copies(&self) {}
     /// A copied picture starts exactly at `start_ms` when [`Self::keyframe_before`] reported it.
     fn stream(
         &self,

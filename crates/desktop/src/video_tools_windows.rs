@@ -77,6 +77,12 @@ impl Runner {
         })
     }
 
+    /// A running process keeps its own copy until it ends.
+    pub(super) fn drop_unused_copies(&self) {
+        let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        copies.retain(|(source, _)| source.strong_count() > 0);
+    }
+
     /// Writes the bytes to a file that only this process can find, once for all jobs on them.
     fn on_disk(&self, bytes: &Arc<Vec<u8>>) -> io::Result<File> {
         let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
@@ -201,6 +207,8 @@ mod tests {
         }
         assert_eq!(files(), 1 + MAX_COPIES);
         drop(others);
+        runner.drop_unused_copies();
+        assert_eq!(files(), 2);
         runner.on_disk(&bytes).unwrap();
         assert_eq!(files(), 2);
         drop(runner);
