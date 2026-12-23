@@ -69,7 +69,7 @@ export function NzbExportResult({ result, busy, onAllow, onDismiss }: {
       ? <label className="stacked-label">Exported NZB<textarea aria-label="Exported NZB" rows={6} readOnly value={xml} /></label>
       : <p>{formatBytes(xml.length)} NZB ready to save.</p>)}
     <div className="row-inline">
-      {xml === null ? <button type="button" disabled={busy} onClick={onAllow}>Export Incomplete NZB</button>
+      {xml === null ? <button type="button" disabled={busy} onClick={onAllow}>Export anyway</button>
         : <button type="button" className="primary-btn" onClick={() => saveNzb(xml)}>Save .nzb file</button>}
       {onDismiss && <button type="button" onClick={onDismiss}>Dismiss</button>}
     </div>
@@ -104,14 +104,14 @@ export function SupplementalNzb({ client, jobId, nzb, disabled, onAttached }: {
     <button type="button" disabled={disabled || op.busy || empty} onClick={() => op.run(async () => {
       const found = await client.previewSupplementalNzb(jobId, nzb);
       if (latest.current.nzb === nzb && latest.current.jobId === jobId) setReview({ nzb, jobId, proposal: found });
-    })}>Review Supplemental NZB</button>
+    })}>Check this NZB</button>
     {proposal && <Proposal proposal={proposal} />}
     {proposal && proposal.matches.length > 0 && <button type="button" className="primary-btn" disabled={disabled || op.busy}
       onClick={() => op.run(async () => {
         const res = await client.supplementalNzb(jobId, nzb, proposal.needs_confirmation);
         setReview(null);
-        onAttached(`Job ${jobId}: added ${count(res.added_segments, "part")} and ${count(res.added_alternatives ?? 0, "alternative article")}. Retry the job to use them.`);
-      })}>Attach Supplemental NZB</button>}
+        onAttached(`Added ${count(res.added_segments, "part")} and ${count(res.added_alternatives ?? 0, "alternative article")}. Retry the download to use them.`);
+      })}>Add the missing parts</button>}
     {op.error && <p role="alert">{op.error}</p>}
   </div>;
 }

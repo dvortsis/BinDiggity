@@ -144,6 +144,10 @@
 .rule-author h3 { margin-block: var(--space-4) var(--space-1); }
 
 /* ---- Queue ---- */
+.queue-filters .tab-count { margin-inline-start: 6px; color: var(--muted); font-weight: 600; font-size: .8rem; }
+.queue-filters [aria-pressed="true"] .tab-count { color: inherit; }
+.queue-filters .tab-count[data-zero] { display: none; }
+.queue-filters .icon-button { width: 36px; height: 36px; min-height: 36px; }
 .queue-filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); margin-block-end: var(--space-3); }
 
 /* ---- Shortcut reference: the same key column in every table. ---- */
@@ -163,8 +167,6 @@
 .home-card { grid-template-rows: auto auto 1fr auto; }
 
 .usage-card { grid-template-columns: minmax(0, 1fr); }
-.job-details[open] { grid-template-columns: minmax(0, 1fr); }
-.job-details label > input { width: 100%; }
 .usage-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); align-items: start; }
 
 /* ---- Automation and settings ---- */

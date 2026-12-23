@@ -77,12 +77,12 @@ export function DuplicateEvidence({ client, fileId, onOpen }: { client: ApiClien
   const op = useOperation();
   if (!supported) return null;
   const status = report.data?.status;
-  return <section aria-label="Copies and duplicates"><h3 className="drawer-subheading">Copies and Duplicates</h3>
+  return <section aria-label="Copies and duplicates"><h3 className="drawer-subheading">Copies and duplicates</h3>
     <ReadStatus {...report} retry={report.refresh} loading={!report.data && !report.error} />
     {status && <><div className="row-inline"><StatusBadges status={status} /></div>
-      {!status.local_copy && status.history.state === "off" && <p className="muted">Download history is off, so earlier downloads are unknown.</p>}
+      {!status.local_copy && status.history.state === "off" && <p className="muted">Download history is off, so earlier downloads are not known.</p>}
       {!status.local_copy && status.history.state === "no_record" &&
-        <p className="muted">No download recorded since {formatUtc(status.history.since_utc)}. Earlier downloads are unknown.</p>}
+        <p className="muted">Not downloaded since {formatUtc(status.history.since_utc)}, when the history began.</p>}
       {report.data!.matches.length === 0 ? <p className="muted">No other copies found in the catalog.</p> :
         <ul className="member-list">{report.data!.matches.map(m => <li key={m.kind + m.file_id}>
           <span className={"badge tone-" + (m.kind === "possible_repost" ? "neutral" : "success")}>{KINDS[m.kind]}</span>{" "}
@@ -90,7 +90,7 @@ export function DuplicateEvidence({ client, fileId, onOpen }: { client: ApiClien
             m.display_filename ?? "File " + m.file_id}
           <p className="muted">{[m.reason, m.normalized_sender, m.known_bytes === null ? null : formatBytes(m.known_bytes),
             m.post_date_utc === null ? null : formatUtc(m.post_date_utc)].filter(Boolean).join(" · ")}</p></li>)}</ul>}
-      <p className="muted">You can always download a file again.</p></>}
+</>}
     {op.error && <p role="alert">{op.error}</p>}
   </section>;
 }
@@ -107,14 +107,14 @@ export function MediaFacts({ client, fileId, contentType }: { client: ApiClient;
     return () => { current = false; };
   }, [client, fileId, supported]);
   if (!supported || facts === undefined) return null;
-  return <section aria-label="Media properties"><h3 className="drawer-subheading">Media Properties</h3>
+  return <section aria-label="Media properties"><h3 className="drawer-subheading">Media properties</h3>
     {facts ? <><dl className="stat-grid">{mediaFactRows(facts, contentType).map(([label, value]) =>
       <div className="stat-row" key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
       <p className="muted">Read from the verified file on {formatUtc(facts.read_at_utc)}.</p></> :
-      <p className="muted">{read ? "The file was read, but it states no media properties." : "Not read yet. The filename is not used as a source."}</p>}
+      <p className="muted">{read ? "The file was read, but it states no media properties." : "Resolution, length and codecs are known after the file is read."}</p>}
     {!facts && !read && <button type="button" disabled={op.busy} onClick={() => op.run(async () => {
       setFacts((await client.probeMediaFacts(fileId)).facts ?? null); setRead(true);
-    })}>{op.busy ? "Reading" : "Read Media Properties"}</button>}
+    })}>{op.busy ? "Reading" : "Read from the file"}</button>}
     {op.error && <p role="alert">{op.error}</p>}
   </section>;
 }
@@ -123,16 +123,16 @@ export function HistoryPanel({ client }: { client: ApiClient }) {
   const history = useResource(() => client.getDownloadHistory());
   const op = useOperation();
   const data = history.data;
-  return <section className="panel"><h2>Download History</h2>
+  return <section className="panel"><h2>Download history</h2>
     <p className="muted">Remembers which files you downloaded, so that you can recognise them after the copy is gone. It stays on this device and is not part of backups.</p>
     <ReadStatus {...history} retry={history.refresh} loading={!data && !history.error} />
     {data && (data.enabled ? <><p><strong>On</strong> since {formatUtc(data.since_utc)}. {data.entries.toLocaleString()} of at most {data.max_entries.toLocaleString()} downloads remembered. The oldest are forgotten first.</p>
-      <div className="row-inline"><ConfirmButton label="Clear History" target="clear" description="Forget every recorded download? Downloaded files are not affected."
+      <div className="row-inline"><ConfirmButton label="Clear history" target="clear" description="Forget every recorded download? Downloaded files are not affected."
         onConfirm={async () => history.setData(await client.clearDownloadHistory())} />
-        <ConfirmButton label="Turn Off" confirmLabel="Turn Off and Forget" target="off" description="Turn the history off and forget every recorded download?"
+        <ConfirmButton label="Turn off" confirmLabel="Turn off and forget" target="off" description="Turn the history off and forget every recorded download?"
           onConfirm={async () => history.setData(await client.setDownloadHistory(false))} /></div></> :
       <><p><strong>Off.</strong> Nothing is recorded.</p><button type="button" disabled={op.busy}
-        onClick={() => op.run(async () => history.setData(await client.setDownloadHistory(true)))}>Turn On History</button></>)}
+        onClick={() => op.run(async () => history.setData(await client.setDownloadHistory(true)))}>Turn on history</button></>)}
     {op.error && <p role="alert">{op.error}</p>}
   </section>;
 }

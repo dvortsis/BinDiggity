@@ -6,20 +6,31 @@ import type { BrowseGroup, NzbIntake } from "./NzbIntake";
 import { RepairPanel } from "./RepairPanel";
 import { NzbArchivesView } from "./WorkflowViews";
 import { SectionTabs, ReadStatus, useResource } from "./WorkspacePanels";
-import { downloadStatus, useOperation } from "./FileDetails";
+import { downloadStatus, relativeAge, useOperation } from "./FileDetails";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./format";
 import { activeJob, type TransfersInventory, type TransferTab } from "./useTransfers";
 import { HistoryPanel } from "./FileEvidence";
 import { PresetsPanel, PRIORITIES } from "./PresetDownloads";
-import { AlertIcon, DownloadIcon, FolderIcon, GroupsIcon, LayersIcon, PauseIcon, PlayIcon, QueueIcon, RefreshIcon } from "./Icons";
+import { AlertIcon, ChevronDownIcon, ChevronUpIcon, DownloadIcon, FolderIcon, GroupsIcon, LayersIcon, PauseIcon, PlayIcon, QueueIcon, RefreshIcon } from "./Icons";
 
 const KIND_LABELS: Record<string, string> = {
-  header_crawl: "Header crawl", file_retrieve: "File retrieval",
-  file_download: "File download", grouping_refresh: "Grouping refresh",
+  header_crawl: "Crawl", file_retrieve: "File retrieval",
+  file_download: "Download", grouping_refresh: "Set rebuild",
 };
 const KIND_ICONS = { header_crawl: GroupsIcon, file_retrieve: DownloadIcon, file_download: DownloadIcon, grouping_refresh: LayersIcon };
 export function jobLabel(job: DurableJobDto) { return KIND_LABELS[job.kind] ?? job.kind.replaceAll("_", " "); }
+
+/** What a job works on: the file, the newsgroup, or else the kind of job. */
+export function jobTitle(job: DurableJobDto): string {
+  try {
+    const payload = JSON.parse(job.payload_json) as { dest_rel_path?: unknown; group_name?: unknown };
+    const title = payload.dest_rel_path ?? payload.group_name;
+    if (typeof title === "string" && title) return title;
+  } catch { /* The label is enough. */ }
+  return jobLabel(job);
+}
+export const jobStateLabel = (state: string) => state === "succeeded" ? "Completed" : state.charAt(0).toUpperCase() + state.slice(1);
 
 /** What a download job works on, as far as its payload says. */
 function downloadTarget(job: DurableJobDto): { fileId: DecimalId | null; path: string | null; repair: boolean } {
@@ -60,6 +71,7 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
   const row = useRef<HTMLLIElement>(null);
   useEffect(() => { if (focus) row.current?.focus(); }, [focus]);
   const [nzb, setNzb] = useState<NzbDocument>("");
+  const [open, setOpen] = useState(false);
   const op = useOperation();
   const id = job.job_id;
   const total = job.progress_total;
@@ -76,59 +88,96 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
       try {
         const res = await client[action](id);
         reconcile(res.job);
-        status(`Job ${id} · ${res.job.state}${res.changed ? "" : " (unchanged)"}`);
+        status(`${jobTitle(res.job)}: ${jobStateLabel(res.job.state).toLowerCase()}${res.changed ? "" : " (unchanged)"}`);
       } finally { refresh(); }
     });
   }
+  const title = jobTitle(job);
+  const kind = target?.repair ? "PAR2 repair" : jobLabel(job);
+  const finished = job.state === "succeeded" || job.state === "cancelled";
   return <li ref={row} tabIndex={-1} className="job-row" data-state={job.state} data-focused={focus || undefined}>
-    <span className="job-kind-icon" aria-hidden="true"><Icon /></span>
-    <div className="job-identity"><strong>{target?.repair ? "PAR2 repair" : jobLabel(job)} · #{id}</strong>
-      {target?.path && <small>{target.path}</small>}
-      <small>Updated {formatUtc(job.updated_at_utc)} · Attempt {job.attempts} of {job.max_attempts}</small></div>
-    <span className="state-pill" data-state={job.state}>{job.state === "succeeded" ? "Completed" : job.state}</span>
-    <div className="job-progress">{measured ? <><progress value={job.progress_done} max={total!}
-      aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {amount(job.progress_done)} / {amount(total!)}</span></>
-      : <span className="muted">{job.state === "running" ? "Progress not reported" : "-"}</span>}</div>
+    <span className="job-kind-icon" aria-hidden="true"><Icon size={18} /></span>
+    <div className="job-identity"><strong title={title}>{title}</strong>
+      <small title={formatUtc(job.updated_at_utc)}>{title !== kind && kind + " · "}{relativeAge(job.updated_at_utc)}{job.attempts > 1 && ` · Attempt ${job.attempts} of ${job.max_attempts}`}</small></div>
+    <span className="state-pill" data-state={job.state}>{jobStateLabel(job.state)}</span>
+    <div className="job-progress">{!finished && (measured ? <><progress value={job.progress_done} max={total!}
+      aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {amount(job.progress_done)} of {amount(total!)}</span></>
+      : job.state === "running" && <span className="muted">Starting…</span>)}</div>
     <div className="job-actions">
       {job.kind === "file_download" && job.state === "queued" && typeof client.setJobPriority === "function" &&
         <select aria-label={`Priority of job ${id}`} title="Priority" disabled={op.busy} value={job.priority ?? 0} onChange={e => {
           const priority = Number(e.target.value);
           void op.run(async () => {
-            try { reconcile((await client.setJobPriority(id, priority)).job); status(`Changed the priority of job ${id}.`); }
+            try { reconcile((await client.setJobPriority(id, priority)).job); status(`Changed the priority of ${title}.`); }
             finally { refresh(); }
           });
         }}>{PRIORITIES.map(([value, label]) => <option key={value} value={value}>{label} priority</option>)}</select>}
-      {activeJob(job) && <button aria-label={`Pause job ${id}`} disabled={op.busy} onClick={() => transition("pauseJob")}><PauseIcon size={16} />Pause</button>}
-      {job.state === "paused" && <button aria-label={`Resume job ${id}`} disabled={op.busy} onClick={() => transition("resumeJob")}><PlayIcon size={16} />Resume</button>}
-      {(activeJob(job) || job.state === "paused") && <ConfirmButton ariaLabel={`Cancel job ${id}`} label="Cancel" confirmLabel="Cancel Job" target={id + job.state}
-        description={`Cancel ${job.state} ${job.kind} job #${id}? A cancelled job cannot resume.`}
+      {activeJob(job) && <button type="button" aria-label={`Pause job ${id}`} disabled={op.busy} onClick={() => transition("pauseJob")}><PauseIcon size={16} />Pause</button>}
+      {job.state === "paused" && <button type="button" aria-label={`Resume job ${id}`} disabled={op.busy} onClick={() => transition("resumeJob")}><PlayIcon size={16} />Resume</button>}
+      {(activeJob(job) || job.state === "paused") && <ConfirmButton variant="quiet" ariaLabel={`Cancel job ${id}`} label="Cancel" confirmLabel="Cancel job" target={id + job.state}
+        description={`Cancel ${title}? A cancelled job can’t resume.`}
         disabled={op.busy} onConfirm={() => transition("cancelJob")} />}
       {canRetry && <button type="button" aria-label={`Retry job ${id}`} disabled={op.busy}
         onClick={() => transition("retryJob")}><RefreshIcon size={16} />Retry</button>}
+      <RowToggle label={`Job details for ${title}`} open={open} onToggle={() => setOpen(!open)} />
     </div>
     {hasFailure && <p className="job-error" role="note"><AlertIcon size={16} /> {jobFailureText(job)}</p>}
-    <details className="job-details"><summary aria-label={`Job details for ${jobLabel(job)} #${id}`}>Job Details</summary>
-      <p>Attempts {job.attempts} / {job.max_attempts}</p>
-      <p>Created {formatUtc(job.created_at_utc)} · Updated {formatUtc(job.updated_at_utc)}</p>
-      {hasFailure && <div><strong>Technical details</strong><dl>
-        {job.failure_class && <><dt>Failure class</dt><dd><code>{job.failure_class}</code></dd></>}
-        {job.last_error && job.last_error !== jobFailureText(job) && <><dt>Last error</dt><dd><code>{job.last_error}</code></dd></>}
-      </dl></div>}
-      {job.kind === "file_download" && <>
+    {open && <div className="job-details">
+      <dl className="stat-grid">
+        <div className="stat-row"><dt>Job</dt><dd>{kind} #{id}</dd></div>
+        <div className="stat-row"><dt>Created</dt><dd>{formatUtc(job.created_at_utc)}</dd></div>
+        <div className="stat-row"><dt>Updated</dt><dd>{formatUtc(job.updated_at_utc)}</dd></div>
+        <div className="stat-row"><dt>Attempts</dt><dd>{job.attempts} of {job.max_attempts}</dd></div>
+        {hasFailure && job.failure_class && <div className="stat-row"><dt>Failure class</dt><dd><code>{job.failure_class}</code></dd></div>}
+        {hasFailure && job.last_error && job.last_error !== jobFailureText(job) && <div className="stat-row"><dt>Technical message</dt><dd><code>{job.last_error}</code></dd></div>}
+      </dl>
+      {job.kind === "file_download" && job.state !== "succeeded" && <>
         {target?.fileId && !target.repair && (job.state === "failed" || job.state === "cancelled") &&
           <RepairPanel client={client} fileId={target.fileId} onQueued={jobs => {
-            status(jobs[0] ? `Queued repair as job ${jobs[0].job_id}.` : "Repair finished."); refresh();
+            status(jobs[0] ? "Queued the repair." : "Repair finished."); refresh();
           }} />}
-        <label>Supplemental NZB file for job {id}<input type="file" accept=".nzb" disabled={op.busy} onChange={e => {
+        <section className="job-supplement" aria-label="Add missing parts"><h3>Add missing parts from another NZB</h3>
+        <p className="muted">Another NZB of the same post can hold articles that this download is missing.</p>
+        <label className="field">NZB file<input type="file" accept=".nzb" aria-label={`Supplemental NZB file for job ${id}`} disabled={op.busy} onChange={e => {
           const file = e.target.files?.[0];
           if (file) void op.run(async () => setNzb(await readNzbFile(file)));
         }} /></label>
-        {typeof nzb === "string" ? <label>Supplemental NZB for job {id}<textarea disabled={op.busy} value={nzb} onChange={e => setNzb(e.target.value)} /></label>
-          : <p>{formatBytes(nzb.size)} NZB file loaded.</p>}
         <SupplementalNzb client={client} jobId={id} nzb={nzb} disabled={op.busy}
-          onAttached={text => { status(text); setNzb(""); refresh(); }} />
+          onAttached={text => { status(text); setNzb(""); refresh(); }} /></section>
       </>}
-    </details>{op.error && <p role="alert">{op.error}</p>}</li>;
+    </div>}{op.error && <p role="alert">{op.error}</p>}</li>;
+}
+
+/** Opens the details below a row. */
+function RowToggle({ label, open, onToggle }: { label: string; open: boolean; onToggle: () => void }) {
+  return <button type="button" className="icon-button row-toggle" title="Details" aria-label={label} aria-expanded={open} onClick={onToggle}>
+    {open ? <ChevronUpIcon size={18} /> : <ChevronDownIcon size={18} />}</button>;
+}
+
+type LocalCopy = Awaited<ReturnType<ApiClient["listDownloads"]>>["local_copies"][number];
+
+function CopyRow({ copy, client, refresh, onStatus, onCatalogChanged }: {
+  copy: LocalCopy; client: ApiClient; refresh: () => void; onStatus: (text: string) => void; onCatalogChanged: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const path = copy.managed_rel_path;
+  return <li className="copy-row">
+    <span className="job-kind-icon" aria-hidden="true"><FolderIcon size={18} /></span>
+    <div className="job-identity"><strong title={path}>{path}</strong><small title={formatUtc(copy.verified_at_utc)}>Checked {relativeAge(copy.verified_at_utc)}</small></div>
+    {copy.state !== "finalized" && copy.state !== "verified" ? <span className="state-pill" data-state={copy.state}>{jobStateLabel(copy.state)}</span> : <span />}
+    <span className="copy-size">{formatBytes(copy.byte_size)}</span>
+    <div className="job-actions"><ConfirmButton variant="quiet" ariaLabel={`Delete local copy ${path}`} label="Delete" confirmLabel="Delete file" target={copy.local_copy_id}
+      description={`Delete ${path} (${formatBytes(copy.byte_size)}) from disk? You can download it again.`}
+      onConfirm={async () => { const r = await client.deleteLocalCopy(copy.local_copy_id); onStatus(r.deleted ? `Deleted ${path}.` : `${path} was not deleted.`); refresh(); }} />
+      <RowToggle label={`Details of ${path}`} open={open} onToggle={() => setOpen(!open)} /></div>
+    {open && <div className="job-details"><dl className="stat-grid">
+        <div className="stat-row"><dt>Checked</dt><dd>{formatUtc(copy.verified_at_utc)}</dd></div>
+        <div className="stat-row"><dt>Checksum (BLAKE3)</dt><dd><code>{copy.blake3_hex}</code></dd></div>
+        <div className="stat-row"><dt>Copy and file number</dt><dd>{copy.local_copy_id}, {copy.file_id}</dd></div>
+      </dl>
+      <div className="form-actions"><ConfirmButton ariaLabel={`Remove ${path} from the catalog`} label="Remove from catalog" confirmLabel="Remove" target={copy.file_id} description={`Remove ${path} from the catalog? The file on disk stays.`}
+        onConfirm={async () => { await client.purgeFileMetadata(copy.file_id); onStatus(`Removed ${path} from the catalog.`); refresh(); onCatalogChanged(); }} /></div></div>}
+  </li>;
 }
 
 const CACHES = [["payload", "Files in memory"], ["thumbnail", "Thumbnails in memory"], ["thumbnail_disk", "Thumbnails on disk"]] as const;
@@ -136,7 +185,7 @@ const CACHES = [["payload", "Files in memory"], ["thumbnail", "Thumbnails in mem
 function Cache({ client, refresh }: { client: ApiClient; refresh: () => void }) {
   const stats = useResource(() => client.getCacheStats());
   return <section className="panel"><div className="panel-heading"><h2>Cache</h2>
-    <button type="button" disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} />Refresh cache statistics</button></div>
+    <button type="button" className="icon-button" title="Refresh" aria-label="Refresh cache statistics" disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} /></button></div>
     <p className="panel-lead">Recently loaded files and thumbnails, kept so that they open faster. Thumbnails on disk stay after a restart.</p>
     <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
     {stats.data && <div className="table-scroll"><table className="data-table" aria-label="Cache statistics"><thead><tr>
@@ -144,16 +193,14 @@ function Cache({ client, refresh }: { client: ApiClient; refresh: () => void }) 
     </tr></thead>
       <tbody>{CACHES.map(([key, label]) => <tr key={key}><th scope="row">{label}</th>
         <td>{stats.data![`${key}_entries`]?.toLocaleString()}</td><td>{formatBytes(stats.data![`${key}_bytes`])}</td><td>{formatBytes(stats.data![`${key}_budget_bytes`])}</td></tr>)}</tbody></table></div>}
-    <div className="form-actions panel-footer"><ConfirmButton label="Purge Cache" target="payload and thumbnail cache" description="Purge cached payloads and thumbnails? Offline items may need to be fetched again."
+    <div className="form-actions panel-footer"><ConfirmButton label="Empty cache" target="payload and thumbnail cache" description="Empty the cache? Files and thumbnails are loaded again when you open them."
       onConfirm={async () => { const res = await client.purgeCache(); stats.setData(res.stats); refresh(); }} /></div></section>;
 }
 
-const STATE_TILES = [
+const JOB_FILTER_STATES = [
   { state: "running", label: "Running" }, { state: "queued", label: "Queued" }, { state: "paused", label: "Paused" },
-  { state: "failed", label: "Failed" }, { state: "succeeded", label: "Completed" },
+  { state: "failed", label: "Failed" }, { state: "succeeded", label: "Completed" }, { state: "cancelled", label: "Cancelled" },
 ] as const;
-
-const JOB_FILTER_STATES = [...STATE_TILES, { state: "cancelled", label: "Cancelled" }] as const;
 const PAGE_SIZE = 50;
 
 function oldestFirst(a: DurableJobDto, b: DurableJobDto) {
@@ -196,33 +243,29 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
     setDownloadFilter(downloadsOnly);
     setPage(0);
   }
-  const refreshButton = <button type="button" disabled={busy} onClick={refresh}><RefreshIcon size={16} />Refresh</button>;
+  const refreshButton = <button type="button" className="icon-button" title="Refresh" aria-label="Refresh" disabled={busy} onClick={refresh}><RefreshIcon size={16} /></button>;
 
   if (mode === "queue") return <div className="workspace-section queue-page">
-    <dl className="stat-tiles" aria-label="Queue summary">{STATE_TILES.map(tile => <div key={tile.state} data-state={tile.state}>
-      <dt>{tile.label}</dt><dd>{baseJobs ? baseJobs.filter(job => job.state === tile.state).length : "-"}</dd></div>)}</dl>
-    <section className="panel"><div className="panel-heading"><h2>Jobs</h2>
-      <div className="segmented-control" role="group" aria-label="Job filter">
-        <button type="button" aria-pressed={!downloadFilter} onClick={() => selectInventory(false)}>All jobs</button>
-        <button type="button" aria-pressed={downloadFilter} onClick={() => selectInventory(true)}>Download jobs</button></div>
-      {refreshButton}</div>
+    <section className="panel" aria-label="Jobs">
       <div className="queue-filters"><div className="segmented-control" role="group" aria-label="Job state filter">
-        <button type="button" aria-pressed={stateFilter === "all"} onClick={() => selectState("all")}>All{baseJobs ? ` (${baseJobs.length})` : ""}</button>
-        {JOB_FILTER_STATES.map(tile => <button type="button" key={tile.state} aria-pressed={stateFilter === tile.state}
-          onClick={() => selectState(tile.state)}>{tile.label}{baseJobs ? ` (${baseJobs.filter(job => job.state === tile.state).length})` : ""}</button>)}
-      </div>
-      <div className="segmented-control" role="group" aria-label="Job sort order">
-        <button type="button" aria-pressed={newestFirst} onClick={() => { setNewestFirst(true); setPage(0); }}>Newest first</button>
-        <button type="button" aria-pressed={!newestFirst} onClick={() => { setNewestFirst(false); setPage(0); }}>Oldest first</button>
-      </div></div>
-      {jobsError && <p role="alert">Job inventory: {jobsError}{jobsStale && " Showing the last successful job reading."}</p>}
-      {downloadFilter && downloadsError && <p role="alert">Download jobs: {downloadsError}{downloadsStale && " Showing the last successful download reading."}</p>}
-      {!baseJobs && !(downloadFilter ? downloadsError : jobsError) && <p role="status">Loading jobs.</p>}
+        {([{ state: "all", label: "All" }, ...JOB_FILTER_STATES] as const).map(({ state, label }) => {
+          const total = state === "all" ? baseJobs?.length : baseJobs?.filter(job => job.state === state).length;
+          return <button type="button" key={state} data-state={state} aria-pressed={stateFilter === state} onClick={() => selectState(state)}>
+            {label}{total !== undefined && <span className="tab-count" data-zero={!total || undefined}>{total}</span>}</button>;
+        })}</div>
+      <div className="toolbar-end">
+        <label className="pill pill-select"><span className="pill-label">Show</span><select aria-label="Job filter" value={downloadFilter ? "downloads" : "all"}
+          onChange={e => selectInventory(e.target.value === "downloads")}><option value="all">All jobs</option><option value="downloads">Downloads only</option></select><ChevronDownIcon size={16} /></label>
+        <label className="pill pill-select"><span className="pill-label">Sort</span><select aria-label="Job sort order" value={newestFirst ? "newest" : "oldest"}
+          onChange={e => { setNewestFirst(e.target.value === "newest"); setPage(0); }}><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select><ChevronDownIcon size={16} /></label>
+        {refreshButton}</div></div>
+      {jobsError && <p role="alert">{jobsError}{jobsStale && " The list below is the last one that loaded."}</p>}
+      {downloadFilter && downloadsError && <p role="alert">{downloadsError}{downloadsStale && " The list below is the last one that loaded."}</p>}
+      {!baseJobs && !(downloadFilter ? downloadsError : jobsError) && <p role="status">Loading jobs…</p>}
       {baseJobs && shown.length === 0 && (baseJobs.length > 0 || (downloadFilter && Boolean(jobs?.length))
-        ? <div className="empty-note"><p>No jobs match the selected filters.</p>
+        ? <div className="empty-note"><p>No jobs match these filters.</p>
           <button type="button" onClick={() => { selectState("all"); selectInventory(false); }}>Clear filters</button></div>
-        : <p className="empty-note">No jobs in this queue.</p>)}
-      {shown.length > 0 && <div className="job-columns" aria-hidden="true"><span /><span>Job</span><span>Status</span><span>Progress</span><span>Actions</span></div>}
+        : <p className="empty-note">Nothing here yet. Crawls and downloads show up in this list.</p>)}
       <ul className="job-list">{visibleJobs.map(job => <JobRow key={job.job_id} client={client} job={job} focus={job.job_id === focusJob}
         reconcile={inventory.reconcileJob} refresh={refresh} status={onStatus} />)}</ul>
       {shown.length > PAGE_SIZE && <nav className="pager" aria-label="Queue pages">
@@ -233,16 +276,16 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
     </section></div>;
   return <SectionTabs label="Downloads" value={tab} tabs={["Local copies", "NZB", "Cache", "Presets", "History"] as const} change={setTab}>
     {tab === "Local copies" && <section className="panel"><div className="panel-heading"><h2>Local copies</h2>{refreshButton}</div>
-      {!downloads && !downloadsError && <p role="status">Loading local copies.</p>}
-      {downloadsError && <p role="alert">{downloadsError} {downloadsStale ? "Showing the last successful local copy reading." : "Local copy inventory unavailable."}</p>}
-      {downloads?.local_copies.length === 0 && <p className="empty-note">No managed local copies.</p>}
+      {!downloads && !downloadsError && <p role="status">Loading local copies…</p>}
+      {downloadsError && <p role="alert">{downloadsError} {downloadsStale ? "The list below is the last one that loaded." : ""}</p>}
+      {downloads?.local_copies.length === 0 && <p className="empty-note">Nothing downloaded yet. Files you download are listed here.</p>}
       {Boolean(downloads?.partials?.length) && <section aria-label="Interrupted downloads"><h3>Interrupted downloads</h3>
         <ul className="copy-list">{downloads!.partials!.map((part, i) => {
           const running = [...(jobs ?? []), ...downloads!.jobs].some(job => activeJob(job) && job.kind === "file_download" && downloadTarget(job).fileId === part.file_id);
           return <li key={`${part.file_id}:${i}`} className="copy-row">
             <span className="job-kind-icon" aria-hidden="true"><DownloadIcon /></span>
             <div className="job-identity"><strong>{part.dest_rel_path}</strong>
-              <small>File #{part.file_id} · Updated {formatUtc(part.updated_at_utc)}</small></div>
+              <small title={formatUtc(part.updated_at_utc)}>{relativeAge(part.updated_at_utc)}</small></div>
             <span className="state-pill" data-state={running ? "running" : "paused"}>{running ? "In progress" : "Interrupted"}</span>
             <span className="copy-size">{formatBytes(part.bytes_done)} of {part.byte_size === null ? "unknown" : formatBytes(part.byte_size)}</span>
             {!running && <div className="job-actions">
@@ -250,25 +293,14 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
                 client.enqueueDownload(part.file_id, part.dest_rel_path)
                   .then(receipt => { onStatus(downloadStatus(receipt, `Queued ${part.dest_rel_path}.`)); refresh(); }, err => onStatus(errorText(err, "Could not resume the download.")));
               }}><PlayIcon size={16} />Resume</button>
-              <ConfirmButton ariaLabel={`Discard partial download ${part.dest_rel_path}`} label="Discard" confirmLabel="Discard Parts" target={part.file_id}
+              <ConfirmButton variant="quiet" ariaLabel={`Discard partial download ${part.dest_rel_path}`} label="Discard" confirmLabel="Discard" target={part.file_id}
                 description={`Delete the ${formatBytes(part.bytes_done)} already downloaded for ${part.dest_rel_path}?`}
                 onConfirm={async () => { await client.discardPartialDownload(part.file_id); onStatus("Partial download discarded."); refresh(); }} />
             </div>}
           </li>;
         })}</ul></section>}
-      <ul className="copy-list">{downloads?.local_copies.map(copy => <li key={copy.local_copy_id} className="copy-row">
-        <span className="job-kind-icon" aria-hidden="true"><FolderIcon /></span>
-        <div className="job-identity"><strong>{copy.managed_rel_path}</strong><small>Copy #{copy.local_copy_id} · File #{copy.file_id} · Verified {formatUtc(copy.verified_at_utc)}</small></div>
-        <span className="state-pill" data-state={copy.state === "verified" ? "succeeded" : copy.state}>{copy.state}</span>
-        <span className="copy-size">{formatBytes(copy.byte_size)}</span>
-        <div className="job-actions"><ConfirmButton ariaLabel={`Delete local copy ${copy.managed_rel_path}`} label="Delete Local Copy" target={copy.local_copy_id}
-          description={`Delete copy #${copy.local_copy_id} at ${copy.managed_rel_path} (${formatBytes(copy.byte_size)})?`}
-          onConfirm={async () => { const r = await client.deleteLocalCopy(copy.local_copy_id); onStatus(r.deleted ? "Local copy deleted." : "Local copy was not deleted."); refresh(); }} />
-          <ConfirmButton ariaLabel={`Purge metadata for ${copy.managed_rel_path}`} label="Purge Metadata" target={copy.file_id} description={`Purge catalog metadata for file #${copy.file_id} (${copy.managed_rel_path})?`}
-            onConfirm={async () => { await client.purgeFileMetadata(copy.file_id); onStatus(`Purged metadata for ${copy.managed_rel_path}.`); refresh(); onCatalogChanged(); }} /></div>
-        <details className="job-details"><summary>BLAKE3 digest</summary><code>{copy.blake3_hex}</code></details>
-      </li>)}</ul></section>}
-    {tab === "NZB" && <NzbArchivesView client={client} intake={nzbIntake} selectedFileIds={selectedFileIds} onTransfersChanged={refresh} onBrowseGroup={onBrowseGroup} />}
+      <ul className="copy-list">{downloads?.local_copies.map(copy => <CopyRow key={copy.local_copy_id} {...{ copy, client, refresh, onStatus, onCatalogChanged }} />)}</ul></section>}
+    {tab === "NZB" && <NzbArchivesView client={client} jobs={downloads?.jobs ?? jobs ?? []} intake={nzbIntake} selectedFileIds={selectedFileIds} onTransfersChanged={refresh} onBrowseGroup={onBrowseGroup} />}
     {tab === "Cache" && <Cache client={client} refresh={refresh} />}
     {tab === "Presets" && <PresetsPanel client={client} />}
     {tab === "History" && <HistoryPanel client={client} />}

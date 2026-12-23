@@ -81,3 +81,7 @@ export const MoreIcon = icon("M4.5 10h.1 M10 10h.1 M15.5 10h.1");
 export const ExternalIcon = icon("M11 3h6v6 M17 3l-8 8 M14 12v5H3V6h5");
 export const UploadIcon = icon("M10 13V3m-4 4 4-4 4 4 M3 13v4h14v-4");
 export const ZapIcon = icon("M11 2 4 11h5l-1 7 7-9h-5z");
+export const MaximizeIcon = icon("M3 7.5V3h4.5 M12.5 3H17v4.5 M17 12.5V17h-4.5 M7.5 17H3v-4.5");
+export const MinimizeIcon = icon("M7.5 3v4.5H3 M17 7.5h-4.5V3 M12.5 17v-4.5H17 M3 12.5h4.5V17");
+export const DockIcon = icon("M2.5 3.5h15v13h-15z M10.5 10h5v4.5h-5z");
+export const SlideshowIcon = icon("M2.5 4h15v10h-15z M8.5 6.7v4.6l3.8-2.3z M7 17h6");

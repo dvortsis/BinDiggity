@@ -1,10 +1,10 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { type ApiClient, errorText } from "../api";
 import type { ArchiveEntryDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { ConfirmButton } from "./ConfirmButton";
-import { formatBytes } from "./format";
+import { formatBytes, formatUtc } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
 import type { UndoNotice } from "./UndoToast";
@@ -91,12 +91,13 @@ export function FileMetadata({ client, file }: { client: ApiClient; file: FileRo
     return () => { current = false; };
   }, [client, file.file_id]);
   const rows = [
-    ["File ID", file.file_id], ["Filename", file.display_filename], ["Subject", posted?.id === file.file_id ? posted.subject : file.normalized_subject],
+    ["File name", file.display_filename], ["Subject", posted?.id === file.file_id ? posted.subject : file.normalized_subject],
     ["Sender", file.normalized_sender], ["Type", file.content_type.charAt(0).toUpperCase() + file.content_type.slice(1)], ["Extension", file.extension],
     ["Size", file.known_bytes === null ? null : `${formatBytes(file.known_bytes)} (${file.known_bytes.toLocaleString()} bytes)`],
-    ["Posted", file.post_date_utc === null ? null : new Date(file.post_date_utc * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })],
+    ["Posted", file.post_date_utc === null ? null : formatUtc(file.post_date_utc)],
     ["Completeness", COMPLETENESS[file.completeness]?.label ?? file.completeness.replaceAll("_", " ")],
     ["Availability", file.availability.charAt(0).toUpperCase() + file.availability.slice(1).replaceAll("_", " ")],
+    ["File ID", file.file_id],
   ];
   return <dl className="stat-grid">{rows.map(([key, value]) =>
     <div className="stat-row" key={key}><dt>{key}</dt><dd>{value ?? "Unknown"}</dd></div>)}</dl>;
@@ -128,8 +129,8 @@ export interface FileActionHandlers {
   onUndoNotice: (notice: UndoNotice) => void;
 }
 
-export function FileActions({ file, viewer = false, client, onProtect, onStatus, onRefresh, onViewJob, onUnavailable, onUndoNotice }:
-  FileActionHandlers & { file: FileRowDto; viewer?: boolean }) {
+export function FileActions({ file, viewer = false, client, onProtect, onStatus, onRefresh, onViewJob, onUnavailable, onUndoNotice, children }:
+  FileActionHandlers & { file: FileRowDto; viewer?: boolean; children?: ReactNode }) {
   const { run, busy, error } = useOperation();
   const id = file.file_id;
   const name = fileName(file);
@@ -143,7 +144,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
   const [presetOpen, setPresetOpen] = useState(false);
   const removed = () => { onUnavailable(id); onRefresh(); };
   return <div className="file-actions" aria-busy={busy}>
-    <div className="primary-actions"><button type="button" className="primary-btn" disabled={busy} onClick={() => run(async () => {
+    <div className="primary-actions"><button type="button" className="primary-btn" aria-label={viewer ? "Download current media" : undefined} disabled={busy} onClick={() => run(async () => {
       const path = destination.trim();
       if (/^(?:[\\/]|[a-z]:)/i.test(path) || path.split(/[\\/]/).includes("..")) {
         setInvalidPath(true);
@@ -158,32 +159,32 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
       const finished = result.already_downloaded?.[0]?.managed_rel_path ?? null;
       setFinishedCopy(finished);
       if (!finished) onRefresh();
-    })}><DownloadIcon size={16} />{viewer ? "Download current media" : "Download"}</button>
-    {queuedJob && <button type="button" onClick={() => onViewJob(queuedJob)}>View job {queuedJob} in Queue</button>}
+    })}><DownloadIcon size={16} />Download</button>{children}
+    {queuedJob && <button type="button" onClick={() => onViewJob(queuedJob)}>Show in Queue</button>}
       {finishedCopy && <p className="muted">Already downloaded: {finishedCopy}</p>}</div>
-    <details ref={options} className="download-options"><summary>Download options</summary><label>Destination relative path
+    <details ref={options} className="download-options"><summary>Download to another folder</summary><label>Folder inside your download folder
       <input ref={destinationInput} value={destination} aria-invalid={invalidPath || undefined}
         aria-describedby={invalidPath ? pathErrorId : undefined}
         onChange={e => { setDestination(e.target.value); setInvalidPath(false); }} /></label>
-      {invalidPath && <p role="alert" id={pathErrorId}>Enter a relative path without a drive prefix or parent directory (..).</p>}
-      {typeof client.previewPreset === "function" && <button type="button" onClick={() => setPresetOpen(true)}>Use a Destination Preset…</button>}
+      {invalidPath && <p role="alert" id={pathErrorId}>Enter a folder inside your download folder, without a drive letter or “..”.</p>}
+      {typeof client.previewPreset === "function" && <button type="button" onClick={() => setPresetOpen(true)}>Use a preset…</button>}
     </details>
-    <div className="secondary-actions"><button type="button" disabled={busy} onClick={() => run(async () => {
+    <div className="secondary-actions"><button type="button" className="quiet-btn" disabled={busy} onClick={() => run(async () => {
       await client.createBookmark({ target_kind: "file", target_id: id, label: name }); onStatus("Bookmarked " + name);
     })}><BookmarkIcon size={16} />Bookmark</button>
-    <button type="button" disabled={busy} onClick={() => onProtect(file)}><ShieldIcon size={16} />Protect</button>
-    <button type="button" disabled={busy} onClick={() => run(async () => {
+    <button type="button" className="quiet-btn" disabled={busy} onClick={() => onProtect(file)}><ShieldIcon size={16} />Protect</button>
+    <button type="button" className="quiet-btn" disabled={busy} onClick={() => run(async () => {
       await client.hideFile(id);
       onUndoNotice({ message: "Hidden " + name, onUndo: async () => {
         await client.unhideFile(id); onStatus("Restored " + name); onRefresh();
       } });
       removed();
     })}><EyeOffIcon size={16} />Hide</button>
-    <ConfirmButton label="Block" confirmLabel="Block File" target={id} disabled={busy}
-      description={`Block retrieval of ${name} (file ${id}). To allow retrieval again, disable its block rule in Rules & review.`}
+    <ConfirmButton variant="quiet" label="Block" confirmLabel="Block file" target={id} disabled={busy}
+      description={`Block ${name}? It can’t be downloaded until you turn off its rule in Rules.`}
       onConfirm={() => run(async () => { await client.blockFile(id); onStatus("Blocked " + name); removed(); })} />
-    <ConfirmButton label="Purge Metadata" target={id} disabled={busy} description={`Remove catalog metadata for ${name} (file ${id})?`}
-      onConfirm={() => run(async () => { await client.purgeFileMetadata(id); onStatus("Purged metadata for " + name); removed(); })} /></div>
+    <ConfirmButton variant="quiet" label="Remove from catalog" confirmLabel="Remove" target={id} disabled={busy} description={`Remove ${name} from the catalog? A downloaded copy stays on disk.`}
+      onConfirm={() => run(async () => { await client.purgeFileMetadata(id); onStatus("Removed from the catalog: " + name); removed(); })} /></div>
     {error && <p role="alert">{error}</p>}
     {presetOpen && <PresetDownloadDialog client={client} fileIds={[id]} onClose={() => setPresetOpen(false)} onQueued={jobs => {
       setQueuedJob(jobs[0]?.job_id ?? null); onStatus(`Queued ${jobs.length} download job(s) for ${name}.`); onRefresh();
@@ -198,11 +199,11 @@ function ArchiveInventory({ client, fileId }: { client: ApiClient; fileId: Decim
   const [entries, setEntries] = useState<ArchiveEntryDto[] | null>(null);
   const { run, busy, error } = useOperation();
   const passwordsId = useId();
-  return <><section className="archive-members" aria-label="Archive Members" aria-busy={busy}>
-    <h3>Archive Members</h3>
+  return <><section className="archive-members" aria-label="Archive contents" aria-busy={busy}>
+    <h3>Archive contents</h3>
     <button disabled={busy} type="button" onClick={() => run(async () => {
       setEntries(await loadArchiveEntries(client, fileId, entries !== null));
-    })}>{entries === null ? "Inspect Archive Members" : "Re-inspect Archive"}</button>
+    })}>{entries === null ? "Show contents" : "Read again"}</button>
     {error && <p role="alert">{error}</p>}
     {entries && <div className="table-scroll"><ArchiveEntriesTable entries={entries} onEncrypted={() => document.getElementById(passwordsId)?.focus()} /></div>}
   </section>
