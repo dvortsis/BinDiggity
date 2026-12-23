@@ -2,6 +2,9 @@ mod aggregate;
 mod browse;
 #[cfg(test)]
 mod browse_tests;
+pub mod compact;
+#[cfg(test)]
+mod compact_tests;
 pub mod containment;
 mod crawl_ingest;
 pub mod directory;
@@ -46,9 +49,9 @@ pub use interface::*;
 pub(crate) use read::content_type_name;
 pub use read::{BrowseSetItem, FilePageWithHierarchy, HierarchyBucket};
 pub use repository::{
-    CheckpointMetrics, CrawlCandidate, FileSegmentRef, LocalCopyRow, NewsgroupRow, PooledReader,
-    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SelectionStats,
-    SqliteCatalog,
+    CATALOG_BUSY, CheckpointMetrics, CrawlCandidate, DedicatedReader, FileSegmentRef, LocalCopyRow,
+    NewsgroupRow, PooledReader, ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow,
+    SelectionStats, SqliteCatalog,
 };
 pub(crate) use repository::{
     allocate_file_id, current_manifest_action, file_id_floor, preserve_file_id_floor,

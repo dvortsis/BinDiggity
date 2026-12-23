@@ -1,4 +1,4 @@
-import { noBackups, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
+import { noBackups, nothingToCompact, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, onTestFinished, describe, expect, it, vi } from "vitest";
@@ -965,6 +965,7 @@ async function setupPhase5Workspace() {
         return Response.json({ deleted_files: 12, deleted_articles: 340, pruned_ranges: 3, meta: META });
       }
       if (url === "/api/v1/storage/maintenance") return Response.json({ freed_bytes: 4096, integrity_ok: true });
+      if (url === "/api/v1/storage/compact") return Response.json(nothingToCompact);
       if (url === "/api/v1/backups" && method === "GET") return Response.json({ ...noBackups, receipts });
       if (url === "/api/v1/backups") {
         const receipt = {

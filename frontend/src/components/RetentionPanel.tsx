@@ -2,13 +2,14 @@ import { useEffect, useId, useState } from "react";
 import type { ApiClient } from "../api";
 import type { NewsgroupDto, RetentionHold, RetentionPlanDto, RetentionRuleDto } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./StorageBackupPanel";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
 const REFRESH_MS = 15_000;
 const MAX_DAYS = 36_500;
 
 const HOLDS: Record<RetentionHold, string> = {
+  compacting: "Waiting, because the catalog is being compacted.",
   protect_rule: "Nothing is removed now, because a protect rule with search conditions is on. Turn it off under Rules to let the cleanup run. Rules that protect single files do not stop it.",
   switched_off: "Waiting, because Optional automation is off. Turn it on under Settings, Automation to let the cleanup run.",
   pause_all: "Waiting, because all work is paused.",
@@ -27,7 +28,9 @@ function lastRun(rule: RetentionRuleDto): string {
 }
 
 /** Automatic removal of old posts, by newsgroup. Off until the user confirms a limit. */
-export function RetentionPanel({ client, groups }: { client: ApiClient; groups: NewsgroupDto[] }) {
+export function RetentionPanel({ client, groups, reusable = 0 }: {
+  client: ApiClient; groups: NewsgroupDto[]; /** Bytes that compacting gives back, when it is worth it. */ reusable?: number;
+}) {
   const retention = useResource(() => client.getRetention());
   const op = useOperation();
   const [groupId, setGroupId] = useState("");
@@ -57,6 +60,8 @@ export function RetentionPanel({ client, groups }: { client: ApiClient; groups: 
         <button type="button" disabled={op.busy} aria-label={`Turn off cleanup of ${rule.group_name}`}
           onClick={() => op.run(async () => { setPreview(null); setData(await client.setRetention(rule.group_id, null)); })}>Turn Off</button>
       </span></li>)}</ul> : <p className="empty-note">Off. No newsgroup has a limit.</p>)}
+    {reusable > 0 && <p>{formatBytes(reusable)} can be given back to the disk.{" "}
+      <button type="button" className="link-button" onClick={() => document.getElementById("compact-heading")?.focus()}>Show how</button></p>}
     <form onSubmit={event => {
       event.preventDefault();
       if (!group || !valid) return;

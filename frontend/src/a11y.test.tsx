@@ -1,4 +1,4 @@
-import { noBackups, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
+import { noBackups, nothingToCompact, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -75,7 +75,7 @@ async function mount() {
     "/api/v1/settings/profile": {profile_name: "balanced", effective_limits: {
       max_connections_per_provider: 4, prefetch_window: 2, batch_size: 100, max_concurrent_downloads: 1,
     }},
-    "/api/v1/backups": noBackups, "/api/v1/decision-evidence": {events: []},
+    "/api/v1/backups": noBackups, "/api/v1/storage/compact": nothingToCompact, "/api/v1/decision-evidence": {events: []},
     "/api/v1/provider-usage": { connections: {}, providers: [{ endpoint_id: "5", name: "News", role: "primary", allowance_bytes: 1e9,
       reset_at_utc: null, reset_timezone: null, allow_optional: false, observed_bytes: 5, reserved_bytes: 0, period_started_at_utc: null,
       reported_remaining_bytes: null, reported_at_utc: null, exhausted: false, optional_work_allowed: true }] },

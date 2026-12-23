@@ -19,6 +19,7 @@ import type {
   BackupPolicyDto,
   BackupReceiptDto,
   BackupsResponse,
+  CompactResponse,
   BackupTier,
   BookmarkDto,
   CacheStatsDto,
@@ -732,6 +733,18 @@ export class ApiClient {
 
   runMaintenance(): Promise<{ freed_bytes: number; integrity_ok: boolean }> {
     return this.request("POST", "/api/v1/storage/maintenance", {});
+  }
+
+  getCompact(): Promise<CompactResponse> {
+    return this.request("GET", "/api/v1/storage/compact");
+  }
+
+  startCompact(): Promise<CompactResponse> {
+    return this.request("POST", "/api/v1/storage/compact", {});
+  }
+
+  cancelCompact(): Promise<CompactResponse> {
+    return this.request("POST", "/api/v1/storage/compact/cancel", {});
   }
 
   listBackups(): Promise<BackupsResponse> {

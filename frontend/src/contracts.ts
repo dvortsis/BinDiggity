@@ -688,7 +688,7 @@ export interface PrunePlanDto {
   skipped_protected_files: number;
 }
 
-export type RetentionHold = "protect_rule" | "switched_off" | "pause_all" | "optional_paused" | "quiet_hours";
+export type RetentionHold = "compacting" | "protect_rule" | "switched_off" | "pause_all" | "optional_paused" | "quiet_hours";
 
 export interface RetentionRuleDto {
   group_id: DecimalId;
@@ -755,6 +755,36 @@ export interface BackupsResponse {
   full_backup_bytes: number;
   /** The full backup that is being made now. */
   running: { origin: "manual" | "auto"; started_at_utc: number } | null;
+}
+
+export interface CompactPlanDto {
+  catalog_bytes: number;
+  reclaimable_bytes: number;
+  after_bytes: number;
+  /** Free space that the copy needs for a while. */
+  needed_bytes: number;
+  free_bytes: number;
+  estimated_seconds: number;
+  refusal: "little_to_gain" | "low_space" | "unfinished" | null;
+}
+
+export interface CompactProgressDto {
+  phase: "copying" | "checking" | "switching";
+  percent: number;
+  cancelling: boolean;
+  started_at_utc: number;
+}
+
+export type CompactEndedDto =
+  | { result: "done"; before_bytes: number; after_bytes: number; seconds: number }
+  | { result: "cancelled" }
+  | { result: "failed"; message: string };
+
+export interface CompactResponse {
+  plan: CompactPlanDto;
+  running: CompactProgressDto | null;
+  /** How the last run ended since the application started. */
+  last: CompactEndedDto | null;
 }
 
 export interface AutomationSwitchDto {

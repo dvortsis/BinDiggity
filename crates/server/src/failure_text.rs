@@ -2,7 +2,10 @@
 //! The technical detail belongs in the log, not here.
 
 use bindiggity_contracts::{ContractError, FailureClass};
+use bindiggity_engine::catalog::CATALOG_BUSY;
 use bindiggity_engine::retrieval::DownloadProgress;
+
+const CATALOG_BUSY_TEXT: &str = "The catalog is being compacted. Try again in a few minutes.";
 
 /// Repair writes its own readable sentence after one of these class tags.
 const REPAIR_TAGS: [&str; 2] = ["SourceAbsent: ", "IntegrityOrSecurity: "];
@@ -114,10 +117,16 @@ pub(crate) fn repair(err: &ContractError) -> String {
     }
 }
 
+/// Whether a write was refused because the catalog is being compacted.
+pub(crate) fn is_catalog_busy(err: &ContractError) -> bool {
+    matches!(err, ContractError::Persistence(m) if m.contains(CATALOG_BUSY))
+}
+
 /// The message of an API error. Internal detail goes to the log.
 pub(crate) fn response(err: &ContractError) -> String {
     match err {
         ContractError::InvalidQuery(m) => m.clone(),
+        _ if is_catalog_busy(err) => CATALOG_BUSY_TEXT.to_owned(),
         ContractError::Persistence(_) => {
             tracing::warn!(error = %err, "request failed");
             common(err)

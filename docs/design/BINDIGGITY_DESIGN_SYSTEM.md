@@ -150,6 +150,11 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `runMaintenance` | `POST /storage/maintenance` | Run DB Maintenance; report `freed_bytes` and `integrity_ok`. |
 | `listBackups` | `GET /backups` | Storage → Backups → Receipts. |
 | `createBackup` | `POST /backups` | Create Tier A JSON or Tier B SQLite backup and report receipt. |
+| `saveBackupPolicy` | `PUT /backups/policy` | How many automatic backups of each kind stay. |
+| `deleteBackup` | `DELETE /backups/{receiptId}` | Confirm deleting one backup and its file. |
+| `restoreBackup` | `POST /backups/{receiptId}/restore` | Confirm restoring a settings backup from the backups folder. |
+| `startCompact` | `POST /storage/compact` | Confirm Compact with the time it takes. `GET` returns the plan, progress and last result. |
+| `cancelCompact` | `POST /storage/compact/cancel` | Cancel until the files change places. |
 | `restoreTierA` | `POST /backups/restore-tier-a` | Confirm Restore Tier A with reviewed `bundle_json`; show `restored_rows` and refresh affected state. |
 
 ## 3. Ten design standards
@@ -305,6 +310,11 @@ Each public mutator appears **once** in the table. Methods grouped in one cell s
 | `markVirtualScopeReviewed` | Safe single-step | Explicit **Mark Reviewed** advances only that scope’s review watermark. Show its current new-item count before the action. |
 | `runMaintenance` | Safe single-step | Explicit database maintenance invokes the existing maintenance operation. Expose freed bytes and integrity outcome; pruning has a separate confirmation. |
 | `createBackup` | Safe single-step | Creates the selected tier’s backup and receipt. Restore is separately confirmed. |
+| `saveBackupPolicy` | Safe single-step | Changes how many automatic backups stay. The next automatic backup applies it. |
+| `deleteBackup` | Two-step confirmation | Deletes the backup’s file and receipt. |
+| `restoreBackup` | Two-step confirmation | Merges the settings backup into the current settings. |
+| `startCompact` | Two-step confirmation | Amber. Pauses jobs and refuses changes until it ends. The catalog’s content stays the same. |
+| `cancelCompact` | Safe single-step | Deletes the unfinished copy. |
 | `updateProfileSettings` | Safe single-step | Apply a named preset or validated custom limits and show the effective values. The user can reapply a prior configuration. |
 
 `queryCatalog`, `previewNzb`, `exportNzb` and `planPrune` use POST for read/compute operations. GET methods and URL builders have no user mutation classification. The private helpers `request` and `authenticate` inherit the invoking operation’s behavior. Selection-clear Undo is UI-local and does not call `ApiClient`.

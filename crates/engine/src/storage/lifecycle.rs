@@ -7,15 +7,19 @@
 
 use super::directory::{Directory, OpenMode};
 use super::{PrivateRootManager, persist, random_uuid};
+use crate::accounts::{BANDWIDTH_KEY, BandwidthPolicy};
 use crate::catalog::maintenance::{BookmarkRow, SavedSearchRow, parse_query_ast};
 use crate::catalog::{SqliteCatalog, interface::CatalogReadRepository};
-use crate::jobs::coordinator::{AutomationSwitchRow, KNOWN_SWITCHES, ResourceProfile};
+use crate::jobs::coordinator::{AutomationSwitchRow, KNOWN_SWITCHES, PROFILE_KEY, ResourceProfile};
+use crate::jobs::schedule::{SCHEDULE_KEY, WorkSchedule};
+use crate::media::playback::{self, PlaybackPolicy};
 use crate::presets::{PresetInput, Presets};
 use crate::watches::{WatchInput, Watches};
 use bindiggity_contracts::ContractError;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -140,7 +144,7 @@ pub(crate) fn tree_bytes(path: &Path) -> u64 {
     total
 }
 
-fn regular_file_bytes(path: &Path) -> u64 {
+pub(crate) fn regular_file_bytes(path: &Path) -> u64 {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !is_link_or_reparse(&meta) => meta.len(),
         _ => 0,
@@ -187,7 +191,7 @@ pub(crate) fn volume_space(path: &Path) -> Result<(u64, u64), ContractError> {
 }
 
 /// Free space below which automatic work stops, so requested downloads and the catalog keep room.
-const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Whether automatic work should stop writing to the volume holding `path`.
 pub fn disk_is_low(path: &Path) -> bool {
@@ -232,7 +236,7 @@ pub fn collect_storage_diagnostics(
 ) -> Result<StorageDiagnostics, ContractError> {
     let base = root.path();
     let (volume_total_bytes, volume_free_bytes) = volume_space(base)?;
-    let db_path = catalog.lock()?.db_path.clone();
+    let db_path = catalog.db_path();
     // On a reader: counting every article of a huge catalog must not hold up the writer.
     let (page_size, page_count, freelist_count, article_count, file_count) =
         catalog.with_reader(|db| {
@@ -342,9 +346,8 @@ fn record_receipt(
 pub fn list_backup_receipts(
     catalog: &SqliteCatalog,
 ) -> Result<Vec<BackupReceiptRow>, ContractError> {
-    let handle = catalog.lock()?;
-    let mut stmt = handle
-        .conn
+    let reader = catalog.checkout_reader()?;
+    let mut stmt = reader
         .prepare(&format!(
             "SELECT {RECEIPT_COLUMNS} FROM backup_receipts ORDER BY created_at_utc DESC, receipt_id DESC"
         ))
@@ -899,6 +902,33 @@ fn export_watches(conn: &Connection) -> Result<Vec<WatchEntry>, ContractError> {
         .collect()
 }
 
+/// Settings that were never changed have no row. The backup names their defaults, so that
+/// restoring it also takes back a change made later.
+fn unchanged_settings(saved: &[SettingEntry]) -> Vec<SettingEntry> {
+    let balanced = ResourceProfile::Balanced;
+    let defaults = [
+        (PROFILE_KEY, json!(balanced.base_limits())),
+        (BANDWIDTH_KEY, json!(BandwidthPolicy::default())),
+        (SCHEDULE_KEY, json!(WorkSchedule::default())),
+        (playback::POLICY_KEY, json!(PlaybackPolicy::default())),
+        (
+            super::backup_upkeep::POLICY_KEY,
+            json!(super::backup_upkeep::BackupPolicy::default()),
+        ),
+    ];
+    defaults
+        .into_iter()
+        .filter(|(key, _)| saved.iter().all(|setting| setting.key != *key))
+        .map(|(key, value)| SettingEntry {
+            key: key.into(),
+            user_value_json: None,
+            profile_name: balanced.as_str().into(),
+            effective_value_json: value.to_string(),
+            updated_at_utc: unix_now(),
+        })
+        .collect()
+}
+
 fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
     let schema_version: i64 = conn
         .query_row(
@@ -907,6 +937,13 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
             |r| r.get(0),
         )
         .map_err(persist)?;
+    let mut settings: Vec<SettingEntry> = select_json(
+            conn,
+            "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','catalog_compact_speed') ORDER BY key",
+            &[],
+        )?;
+    settings.extend(unchanged_settings(&settings));
     Ok(TierABundle {
         format_version: TIER_A_FORMAT_VERSION,
         schema_version,
@@ -941,12 +978,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
              FROM policy_rule_exceptions ORDER BY exception_id",
             &[],
         )?,
-        settings: select_json(
-            conn,
-            "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention') ORDER BY key",
-            &[],
-        )?,
+        settings,
         automation_switches: select_json(
             conn,
             "SELECT switch_key,enabled=1 AS enabled,updated_at_utc
@@ -1352,9 +1384,12 @@ pub fn restore_tier_a_bundle(
 
 #[cfg(test)]
 mod tests {
+    use super::super::backup_upkeep::BackupPolicy;
     use super::*;
+    use crate::accounts::{bandwidth_policy, set_bandwidth_policy};
     use crate::catalog::test_support::{count, seed_epoch, unique_temp_dir};
     use crate::jobs::coordinator::Coordinator;
+    use crate::jobs::schedule::ScheduleStore;
     use bindiggity_contracts::{
         CURRENT_SEMANTIC_VERSION, ContentType, FileId, Projection, QueryAst, QueryScope,
     };
@@ -1788,7 +1823,8 @@ mod tests {
                 restored_bookmarks: 1,
                 restored_scopes: 1,
                 restored_rules: 2,
-                restored_settings: 1,
+                // One was changed, and four are at their default.
+                restored_settings: 5,
                 restored_switches: KNOWN_SWITCHES.len(),
                 restored_watches: 1,
                 restored_presets: 1,
@@ -1882,6 +1918,55 @@ mod tests {
                 .any(|ex| ex.rule_id == restored.rule_id && ex.target_id == location)
         );
         assert!(db.list_blocked_file_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restoring_takes_back_changes_to_settings_that_were_at_their_default() {
+        let (root, catalog) = open_root("lifecycle_tiera_defaults");
+        let (_, bundle_json) = create_tier_a_backup(&root, &catalog).unwrap();
+        let coordinator = Coordinator(&catalog);
+        let profile = coordinator.get_profile().unwrap();
+        coordinator
+            .set_profile("download", Some(6), None, None)
+            .unwrap();
+        let policy = BackupPolicy {
+            keep_settings: 3,
+            keep_full: 5,
+        };
+        policy.save(&catalog).unwrap();
+        let playback = PlaybackPolicy::default();
+        PlaybackPolicy {
+            transcode: !playback.transcode,
+            ..playback
+        }
+        .save(&catalog)
+        .unwrap();
+        let bandwidth = BandwidthPolicy {
+            bytes_per_sec: Some(1 << 20),
+            ..Default::default()
+        };
+        set_bandwidth_policy(&catalog, bandwidth, 1).unwrap();
+        let schedule = WorkSchedule {
+            fixed_connections: true,
+            ..Default::default()
+        };
+        ScheduleStore(&catalog).save(&schedule).unwrap();
+
+        restore_tier_a_bundle(&catalog, &bundle_json).unwrap();
+        assert_eq!(coordinator.get_profile().unwrap(), profile);
+        assert_eq!(
+            BackupPolicy::load(&catalog).unwrap(),
+            BackupPolicy::default()
+        );
+        assert_eq!(PlaybackPolicy::load(&catalog).unwrap(), playback);
+        assert_eq!(
+            bandwidth_policy(&catalog).unwrap(),
+            BandwidthPolicy::default()
+        );
+        assert_eq!(
+            ScheduleStore(&catalog).load().unwrap(),
+            WorkSchedule::default()
+        );
     }
 
     #[test]
