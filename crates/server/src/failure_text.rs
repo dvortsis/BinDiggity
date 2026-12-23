@@ -12,6 +12,13 @@ const NO_FILE: &str = "the post contains text and no file";
 const NO_FILE_TEXT: &str =
     "This post has no file in it. It only contains text, such as a reply that mentions the file.";
 
+/// The engine's wording for a file whose posted parts do not cover all of it.
+const INCOMPLETE: [&str; 3] = [
+    "extent map is incomplete",
+    "missing segment in requested range",
+    "incomplete requested range",
+];
+
 /// Stops that the user's own settings caused, by the engine's wording.
 const LIMITS: [(&str, &str); 3] = [
     (
@@ -33,6 +40,9 @@ pub(crate) fn classify(err: &ContractError) -> FailureClass {
         ContractError::InvalidQuery(m) | ContractError::Persistence(m)
             if m.contains("no segments") || m.contains("SourceAbsent") =>
         {
+            FailureClass::SourceAbsent
+        }
+        ContractError::Persistence(m) if INCOMPLETE.iter().any(|text| m.contains(text)) => {
             FailureClass::SourceAbsent
         }
         ContractError::InvalidQuery(_)
@@ -238,6 +248,20 @@ mod tests {
         let damaged = error(DecodeError::Checksum);
         assert!(response(&damaged).contains("is damaged"));
         assert!(download(&damaged, &none).contains("is damaged"));
+    }
+
+    #[test]
+    fn a_post_without_all_its_parts_is_called_incomplete() {
+        for detail in [
+            "reconstructed extent map is incomplete or ambiguous across variants",
+            "missing segment in requested range",
+            "incomplete requested range",
+        ] {
+            let text = response(&failed(detail));
+            assert!(text.contains("no longer have all the articles"), "{text}");
+            let text = download(&failed(detail), &DownloadProgress::default());
+            assert!(text.starts_with("Parts of this file are missing"), "{text}");
+        }
     }
 
     #[test]

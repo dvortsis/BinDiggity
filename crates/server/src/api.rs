@@ -394,6 +394,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(crate::retention::router())
         .merge(crate::schedule_api::router())
         .merge(crate::playback_api::router())
+        .merge(crate::thumbnail_api::router())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             authenticate_request,
@@ -1087,6 +1088,9 @@ pub(crate) fn media_error(err: ContractError, thumbnail: bool) -> Response {
 #[derive(Deserialize)]
 struct ThumbnailQuery {
     edge: Option<u32>,
+    /// Answers only with a thumbnail that exists already.
+    #[serde(default)]
+    stored: bool,
 }
 
 async fn media_thumbnail_handler(
@@ -1116,29 +1120,52 @@ async fn media_thumbnail_handler(
     if state.auth.is_file_blocked(id) {
         return blocked_file_response();
     }
-    match state
-        .media_coordinator
-        .get_or_create_thumbnail(id, edge)
-        .await
-    {
+    let media = &state.media_coordinator;
+    let thumbnail = if query.stored {
+        match media.stored_thumbnail(id, edge).await {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "not_stored",
+                    "no thumbnail is stored",
+                );
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        media.get_or_create_thumbnail(id, edge).await
+    };
+    match thumbnail {
         Ok(_) if require_retrieval(&state, id).is_err() => blocked_file_response(),
-        Ok(bytes) => (
-            [
-                (
-                    header::CONTENT_TYPE,
-                    bindiggity_engine::media::thumbnail_type(&bytes)
-                        .unwrap_or("application/octet-stream"),
-                ),
-                (header::CACHE_CONTROL, "private, no-store"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (
-                    header::CONTENT_SECURITY_POLICY,
-                    "default-src 'none'; sandbox",
-                ),
-            ],
-            bytes::Bytes::copy_from_slice(&bytes),
-        )
-            .into_response(),
+        Ok(bytes) => {
+            let mut response = (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        bindiggity_engine::media::thumbnail_type(&bytes)
+                            .unwrap_or("application/octet-stream"),
+                    ),
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox",
+                    ),
+                ],
+                bytes::Bytes::copy_from_slice(&bytes),
+            )
+                .into_response();
+            // Making a still often reads the length too, so the tile gets both at once.
+            if let Ok(Some(row)) = bindiggity_engine::media::facts::media_facts(&state.catalog, id)
+                && let Some(ms) = row.facts.duration_ms
+            {
+                response
+                    .headers_mut()
+                    .insert("x-media-duration-ms", ms.into());
+            }
+            response
+        }
         Err(err) => media_error(err, true),
     }
 }

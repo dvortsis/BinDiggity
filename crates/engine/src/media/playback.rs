@@ -109,6 +109,15 @@ pub trait PlaybackEngine: Send + Sync {
         at_ms: u64,
         timeout: Duration,
     ) -> Result<u64, ContractError>;
+    /// One picture after the first `skip_ms`, as a JPEG of at most 512 by 512. Empty when there
+    /// is none. `key_pictures` looks only at pictures that decode by themselves.
+    fn still(
+        &self,
+        input: &MediaInput,
+        skip_ms: u64,
+        key_pictures: bool,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ContractError>;
     /// A copied picture starts exactly at `start_ms` when [`Self::keyframe_before`] reported it.
     fn stream(
         &self,
@@ -255,27 +264,34 @@ pub fn choose(info: &MediaInfo, codecs: &[&str], direct_failed: bool) -> Playbac
 }
 
 impl MediaCoordinator {
+    pub(super) async fn finished_copy(
+        &self,
+        file_id: FileId,
+    ) -> Result<Option<std::fs::File>, ContractError> {
+        let Some(root) = self.storage_root() else {
+            return Ok(None);
+        };
+        let copies = self.finished_copies(file_id)?;
+        tokio::task::spawn_blocking(move || {
+            for (path, size) in copies {
+                if let Some(file) = crate::storage::open_managed_file(&root, &path)?
+                    && file.metadata().is_ok_and(|meta| meta.len() == size)
+                {
+                    return Ok(Some(file));
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| ContractError::Persistence(e.to_string()))?
+    }
+
     /// Opens one file for the worker: its finished local copy, or else the whole verified file
     /// when it is small enough to hold in memory. `None` when it has to be downloaded first.
     pub async fn open_input(&self, file_id: FileId) -> Result<Option<MediaInput>, ContractError> {
         self.check_access(file_id)?;
-        if let Some(root) = self.storage_root() {
-            let copies = self.finished_copies(file_id)?;
-            let file = tokio::task::spawn_blocking(move || {
-                for (path, size) in copies {
-                    if let Some(file) = crate::storage::open_managed_file(&root, &path)?
-                        && file.metadata().is_ok_and(|meta| meta.len() == size)
-                    {
-                        return Ok(Some(file));
-                    }
-                }
-                Ok::<_, ContractError>(None)
-            })
-            .await
-            .map_err(|e| ContractError::Persistence(e.to_string()))??;
-            if let Some(file) = file {
-                return Ok(Some(MediaInput::File(file)));
-            }
+        if let Some(file) = self.finished_copy(file_id).await? {
+            return Ok(Some(MediaInput::File(file)));
         }
         let size = self
             .catalog

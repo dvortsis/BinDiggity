@@ -192,6 +192,38 @@ impl MediaReader {
         matches!(&*self.0, Source::Remote(_))
     }
 
+    /// Fetches whole articles from the start of a remote file, `limit` bytes at most unless the
+    /// first article is larger. Dropping the future stops it. Ends early at a missing article.
+    pub(crate) async fn read_start(&self, limit: u64) -> Result<Vec<u8>, ContractError> {
+        let Source::Remote(remote) = &*self.0 else {
+            let len = limit.min(MAX_LOCAL_READ as u64) as usize;
+            return self.read_at(0, len).await.map(Vec::from);
+        };
+        let count = usize::try_from(limit / remote.part_size)
+            .unwrap_or(usize::MAX)
+            .clamp(1, remote.message_ids.len());
+        let mut start = Vec::new();
+        for index in (0..count).step_by(2) {
+            let second = async {
+                match index + 1 < count {
+                    true => Some(remote.article(index + 1).await),
+                    false => None,
+                }
+            };
+            let (first, second) = tokio::join!(remote.article(index), second);
+            for article in [Some(first), second].into_iter().flatten() {
+                match article {
+                    Ok(article) if article.range.start == start.len() as u64 => {
+                        start.extend_from_slice(&article.data);
+                    }
+                    Err(err) if start.is_empty() || !err.is_local() => return Err(err.error),
+                    _ => return Ok(start),
+                }
+            }
+        }
+        Ok(start)
+    }
+
     /// Reads verified bytes at `offset`. May return fewer than `max_len`; returns
     /// none only at or after the end of the file.
     pub async fn read_at(&self, offset: u64, max_len: usize) -> Result<Bytes, ContractError> {
