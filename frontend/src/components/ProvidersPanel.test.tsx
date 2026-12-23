@@ -81,7 +81,7 @@ describe("CFW-003 testing a provider before it is saved", () => {
     await type("username", "reader");
     await click("Test connection");
     expect(test).not.toHaveBeenCalled();
-    expect(host.querySelector('[role="alert"]')?.textContent).toBe("Enter both a username and a password.");
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("Enter both a user name and a password.");
   });
 
   it("does not claim a sign-in that was not tested", async () => {

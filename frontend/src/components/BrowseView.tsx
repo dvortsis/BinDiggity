@@ -80,9 +80,11 @@ function rowId(row: Row) { return "file_id" in row ? row.file_id : row.set_id; }
 function rowKey(row: Row) { return ("file_id" in row ? "file:" : "set:") + rowId(row); }
 function rowName(row: Row) { return "file_id" in row ? fileName(row) : row.title ?? "Set " + row.set_id; }
 /** What a frozen selection will do, before it is started. */
+function leftOut(m: FrozenManifest) { return (m.excluded_blocked_count ?? 0) + (m.excluded_hidden_count ?? 0); }
 function describeManifest(m: FrozenManifest) {
-  const left = (m.excluded_blocked_count ?? 0) + (m.excluded_hidden_count ?? 0);
-  const count = Math.max(0, m.count - left);
+  const left = leftOut(m);
+  const count = m.count - left;
+  if (count <= 0) return left ? "Nothing to do. All of the files you selected are hidden or blocked." : "Nothing to do. The selection holds no files.";
   const known = m.known_bytes ? formatBytes(m.known_bytes) : null;
   const size = m.unknown_size_count ? (known ? `at least ${known}` : "size unknown") : known;
   return `${m.kind === "delete_local_copy" ? "Delete the downloaded copies of" : "Download"} ${plural(count, "file")}` + (size && m.kind !== "delete_local_copy" ? ` (${size})?` : "?") +
@@ -382,7 +384,7 @@ function Results(props: BrowseViewProps & {
     const title = heading && <>{heading.label} <span className="item-count">{plural(heading.count, "file")} on this page</span></>;
     return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading"><th colSpan={COLUMNS.length} scope="colgroup">{title}</th></tr> :
       <h3 className="result-group-heading">{title}</h3>)}
-      {"set_id" in item && presentation !== "details"
+      {"set_id" in item
         ? <SetCard key={rowId(item)} set={item} index={index} render={renderItem} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />
         : renderItem(item, index)}</Fragment>;
   }
@@ -425,7 +427,7 @@ function Results(props: BrowseViewProps & {
       },
       onFocus: () => { setActive(key); props.onActiveItem(item); },
       onKeyDown: (e: KeyboardEvent<HTMLElement>) => keydown(e, index) };
-    if (presentation === "details") return <tr key={id} {...attrs}><td className="col-select">{check}</td>
+    if (presentation === "details") return <tr key={id} {...attrs} ref={cardRef as React.Ref<HTMLTableRowElement>}><td className="col-select">{check}</td>
       <th scope="row"><span className="cell-name">{file ? <FileTypeIcon file={file} showIcons={props.showFileTypeIcons} /> : <LayersIcon />}{title}</span></th>
       <td className="col-type">{type}</td><td className="col-size">{size ?? "—"}</td>
       <td className="col-posted" title={posted === null ? undefined : formatUtc(posted)}>{posted === null ? "—" : relativeAge(posted)}</td>
@@ -501,13 +503,15 @@ function Results(props: BrowseViewProps & {
       <button type="button" disabled={page.loading || !!page.error || !page.next} onClick={() => page.next?.()}>Next page<ChevronRightIcon size={16} /></button></nav>}
     {(totalSelected > 0 || manifest) && <section aria-label="Bulk selection" className="bulk-bar">
       {manifest ? <div className="bulk-question"><p role="status">{describeManifest(manifest)}</p>
-        <button type="button" className={manifest.kind === "delete_local_copy" ? "danger-btn" : "primary-btn"} disabled={busy}
+        <button type="button" className={manifest.kind === "delete_local_copy" ? "danger-btn" : "primary-btn"} disabled={busy || manifest.count <= leftOut(manifest)}
           onClick={() => run(() => execute(manifest))}>{manifest.kind === "delete_local_copy" ? "Delete copies" : "Start download"}</button>
         <button type="button" disabled={busy} onClick={() => props.onManifest(null)}>Cancel</button></div> : <>
+      <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
+        disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>
       <strong className="bulk-count">{totalSelected.toLocaleString()} selected</strong>
       <button type="button" className="primary-btn" disabled={busy || flatPagePending} onClick={() => run(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
       {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || flatPagePending}
-        onClick={() => setPresetFiles(selected)}>Download with preset…</button>}
+        aria-label="Download with preset…" title="Download with a preset" onClick={() => setPresetFiles(selected)}>With preset…</button>}
       <button type="button" disabled={busy || flatPagePending} onClick={() => run(async () => exportNzb(await selectedFiles("export_nzb")))}>Export NZB</button>
       <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || flatPagePending}><MoreIcon size={18} /></button>
       <div popover="auto" id={bulkMenu} className="panel browse-popover menu-popover" aria-label="More actions">
@@ -531,8 +535,7 @@ function Results(props: BrowseViewProps & {
           if (!mounted.current) return;
           props.onMerged(r.target_set_id, r.meta); setSelected([r.target_set_id]); props.onInspectSet(r.target_set_id); props.onRefresh();
         })} />}
-      <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
-        disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button></>}
+</>}
     </section>}
     {notice && <UndoToast {...notice} onDismiss={() => setNotice(null)} />}
     {presetFiles && <PresetDownloadDialog client={client} fileIds={presetFiles} onClose={() => setPresetFiles(null)}

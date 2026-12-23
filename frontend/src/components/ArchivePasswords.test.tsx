@@ -97,7 +97,7 @@ describe("archive passwords", () => {
     const entry = { entry_id: 1, file_id: "7", format: "rar5", member_path: "a.mkv", uncompressed_bytes: 1, compressed_bytes: 1, encrypted: true, observed_at_utc: 1 };
     await render({ listPasswords: vi.fn().mockResolvedValue(known()), listArchiveEntries: vi.fn().mockResolvedValue({ entries: [entry] }) },
       client => <ArchiveMembers client={client} fileId="7" />);
-    await click("Inspect Archive Members");
+    await click("Show contents");
     expect(text()).toContain("This archive is encrypted. No password is known.");
     await click("a.mkv is encrypted. Go to the password");
     expect(document.activeElement?.className).toBe("archive-passwords");

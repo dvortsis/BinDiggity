@@ -43,11 +43,8 @@ select option:disabled, .pill-select select option:disabled { background: var(--
 
 .query-controls { grid-template-columns: minmax(0, 1fr); }
 .catalog-search .kbd-chip { color: var(--muted); background: var(--surface); border-color: var(--border); }
-@media (width < 768px) {
-  .catalog-search .kbd-chip { display: inline-flex; font-size: 0; padding-inline: 4px; }
-  .catalog-search .kbd-chip::before { content: "\2328"; font-size: 1rem; }
-  .catalog-search .kbd-chip kbd { display: none; }
-}
+/* A phone has no Ctrl key, and the account menu opens the same commands. */
+@media (width < 768px) { .catalog-search .kbd-chip { display: none; } }
 
 /* The canvas narrows independently of the viewport when the rail or inspector is open. */
 @container canvas (width < 52rem) {

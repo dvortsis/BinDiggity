@@ -37,7 +37,7 @@ it("shows what compacting gives back and asks before it starts (SRL-026)", async
   vi.spyOn(client, "getCompact").mockResolvedValue(ready);
   const start = vi.spyOn(client, "startCompact").mockResolvedValue(going);
   await show();
-  expect(host.textContent).toContain("Comes back12.4 GB");
+  expect(host.textContent).toContain("Given back12.4 GB");
   await click("Compact catalog");
   expect(start).not.toHaveBeenCalled();
   expect(host.textContent).toContain("Crawls, downloads and changes pause for about 25 minutes. Browsing keeps working.");
@@ -79,7 +79,7 @@ it("keeps following when one reading fails, and cancels on request", async () =>
 });
 
 it.each([
-  ["little_to_gain", "There is too little free space inside the catalog."],
+  ["little_to_gain", "Not worth it yet. There should be at least 1 GB to give back, and a tenth of the catalog."],
   ["low_space", "Compacting needs 40 GB free for a while, and only 90 GB is free."],
   ["unfinished", "Restart BinDiggity to finish the last compaction first."],
 ] as const)("says why it is not possible: %s", async (refusal, text) => {

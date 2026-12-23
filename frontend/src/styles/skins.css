@@ -150,6 +150,7 @@
   background: var(--accent); color: var(--accent-text); font-style: italic; font-weight: 900;
   box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 55%, transparent);
 }
+:root[data-skin="retro-90s"] .section-tabs [role="tab"][aria-selected="true"] .tab-count { color: inherit; }
 :root[data-skin="retro-90s"] .section-tabs [role="tab"] { border-radius: 10px 10px 0 0; }
 :root[data-skin="retro-90s"] .pill { border: 1.5px solid var(--border-soft); }
 :root[data-skin="retro-90s"] :is(.pill[aria-pressed="true"], .pill[data-active], .view-toggles button[aria-pressed="true"]) {

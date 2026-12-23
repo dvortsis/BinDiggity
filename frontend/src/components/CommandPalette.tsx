@@ -24,8 +24,11 @@ export function CommandPalette({ commands, searchMode = false, onSearch, onClose
   const [index, setIndex] = useState(0);
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
+  const wanted = text.trim().toLowerCase();
   const options = commands.filter(command => !searchMode &&
-    [command.label, command.kind, command.keywords].join(" ").toLowerCase().includes(text.trim().toLowerCase()));
+    [command.label, command.kind, command.keywords].join(" ").toLowerCase().includes(wanted));
+  // "Futuristic" means that skin before "Retro-Futuristic".
+  if (wanted) options.sort((a, b) => Number(b.label.toLowerCase().startsWith(wanted)) - Number(a.label.toLowerCase().startsWith(wanted)));
   if (text.trim()) options.push({ label: `Find files named “${text.trim()}”`, kind: "Search", icon: SearchIcon, run: () => onSearch(text) });
   const active = Math.min(index, options.length - 1);
   function activate(command?: PaletteCommand) {

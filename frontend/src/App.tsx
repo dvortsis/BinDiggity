@@ -147,7 +147,7 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
 
 function authErrorText(err: unknown, fallback: string) {
   if (err instanceof ApiError && err.code === "bootstrap_consumed") {
-    return "This single-use bootstrap nonce has already been used. Restart bindiggity-app to generate a new nonce in runtime/bootstrap.nonce.";
+    return "This unlock code has already been used. Restart BinDiggity to write a new one to runtime/bootstrap.nonce.";
   }
   return errorText(err, fallback);
 }

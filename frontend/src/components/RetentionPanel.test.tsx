@@ -44,29 +44,29 @@ it("turns cleanup on only after a preview, and off at once", async () => {
   const client = await show({ rules: [], hold: null });
   const plan = vi.spyOn(client, "planRetention").mockResolvedValue({ expired_files: 1200, oldest_post_utc: 1, undated_files: 0 });
   const set = vi.spyOn(client, "setRetention").mockResolvedValue({ rules: [rule], hold: null });
-  expect(host.textContent).toContain("Off. No newsgroup has a limit.");
-  expect(find("Preview Cleanup")!.disabled).toBe(true);
+  expect(host.textContent).toContain("Off. No newsgroup has a limit yet.");
+  expect(find("Preview")!.disabled).toBe(true);
   const days = host.querySelector("input")!;
   await enter(host.querySelector("select")!, "7");
   await enter(days, "0");
   expect(host.querySelector("[role=alert]")!.textContent).toContain("from 1 through");
-  expect(find("Preview Cleanup")!.disabled).toBe(true);
+  expect(find("Preview")!.disabled).toBe(true);
   await enter(days, "14");
-  await click("Preview Cleanup");
+  await click("Preview");
   expect(plan).toHaveBeenCalledWith("7", 14);
   expect(host.textContent).toContain("Up to 1,200 files in alt.photos are older than 14 days.");
   await enter(days, "15");
-  expect(find("Turn On Cleanup")).toBeUndefined();
+  expect(find("Turn on")).toBeUndefined();
   await enter(days, "14");
-  await click("Preview Cleanup");
+  await click("Preview");
   expect(set).not.toHaveBeenCalled();
-  await click("Turn On Cleanup");
+  await click("Turn on");
   expect(set).toHaveBeenCalledWith("7", 14);
   expect(host.textContent).toContain("Keeps 14 days. Not finished yet");
   set.mockResolvedValue({ rules: [], hold: null });
   await click("Turn off cleanup of alt.photos");
   expect(set).toHaveBeenLastCalledWith("7", null);
-  expect(host.textContent).toContain("Off. No newsgroup has a limit.");
+  expect(host.textContent).toContain("Off. No newsgroup has a limit yet.");
 });
 
 it("says why nothing is removed", async () => {

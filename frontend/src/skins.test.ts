@@ -170,3 +170,9 @@ it("maps every runtime branding file to one budgeted, verified manifest entry", 
   });
   expect(paths.sort()).toEqual(runtimeFiles(root, branding).sort());
 });
+
+it("shows the version that the server has", () => {
+  const root = resolve(__dirname, "../..");
+  const server = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version = "(.+)"$/m)![1];
+  expect(JSON.parse(readFileSync(join(root, "frontend/package.json"), "utf8")).version).toBe(server);
+});

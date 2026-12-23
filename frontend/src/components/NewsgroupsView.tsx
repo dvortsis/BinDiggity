@@ -145,7 +145,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
     </div>;
 }
 
-const fileTypes = [["photos", "photos"], ["videos", "videos"], ["archives", "archives"], ["unidentified", "unidentified"]] as const;
+const fileTypes = [["photos", "photo"], ["videos", "video"], ["archives", "archive"], ["unidentified", ""]] as const;
 
 const compactHeaders = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
@@ -166,7 +166,7 @@ function GroupMetadata({ group, providers, readBack }: { group: NewsgroupDto | D
     <div className="group-facts">
       {count != null && <span className="item-count" title={count.toLocaleString() + " headers"}><b>{formatHeaderCount(count)}</b> headers</span>}
       {stats && fileTypes.filter(([key]) => stats[key] > 0).map(([key, label]) =>
-        <span key={key} className="item-count"><b>{stats[key].toLocaleString()}</b> {label}</span>)}
+        <span key={key} className="item-count"><b>{stats[key].toLocaleString()}</b> {stats[key] === 1 && label ? label : key}</span>)}
       {!!carriers?.length && <span>On {carriers.map(p => p.name).join(", ")}</span>}
       {readBack && <span>{readBack}</span>}
     </div>

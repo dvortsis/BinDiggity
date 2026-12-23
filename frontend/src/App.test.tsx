@@ -330,7 +330,7 @@ async function setupWorkspace() {
 }
 
 function button(root: ParentNode, label: string) {
-  const match = Array.from(root.querySelectorAll("button")).find((b) => b.textContent?.trim() === label);
+  const match = Array.from(root.querySelectorAll("button")).find((b) => b.textContent?.trim() === label || b.getAttribute("aria-label") === label);
   if (!match) throw new Error(`Missing button: ${label}`);
   return match;
 }
@@ -353,7 +353,7 @@ describe("BinDiggity browsing & grouping workspace", () => {
     await openSection(root, "Rules", "Hidden files");
     expect(root.textContent).toContain("hidden_sample.jpg");
     const unhideBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Unhide",
+      (b) => b.textContent === "Show again",
     )!;
     act(() => {
       unhideBtn.click();
@@ -369,9 +369,10 @@ describe("BinDiggity browsing & grouping workspace", () => {
     expect(byLabel(root, "Details and Set inspector").querySelector('[role="alert"]')?.textContent).toContain("simulated hide failure");
 
     await clickAndFlush(button(root, "Close details"));
-    const categories = byLabel(root, "Categories");
-    await clickAndFlush(button(categories, "Categories"));
-    await clickAndFlush(button(byLabel(categories, "Category dimension"), "Sender"));
+    await clickAndFlush(button(root, "Categories"));
+    const categories = root.querySelector<HTMLElement>('section[aria-label="Categories"]')!;
+    setFieldValue(byLabel<HTMLSelectElement>(categories, "Category dimension"), "sender");
+    await flushAsync();
     const bucketBtn = Array.from(categories.querySelectorAll(".facet-list button")).find((b) =>
       b.textContent?.includes("alice@example.test"),
     )!;
@@ -397,7 +398,7 @@ describe("BinDiggity browsing & grouping workspace", () => {
       fileCheckbox.click();
     });
     const manifestBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Freeze Selection Manifest",
+      (b) => b.textContent === "Download…",
     )!;
     act(() => {
       manifestBtn.click();
@@ -409,42 +410,37 @@ describe("BinDiggity browsing & grouping workspace", () => {
       action_kind: "download_matching",
       file_ids: ["101"],
     });
-    expect(root.textContent).toContain("Manifest 55");
+    expect(root.querySelector(".bulk-question")?.textContent).toContain("Download 1 file");
 
     // Switch Presentation to Details (table rendered) then Projection to Sets.
     await clickAndFlush(byLabel(root, "Details view"));
     expect(byLabel(root, "Details view").getAttribute("aria-pressed")).toBe("true");
     expect(root.querySelector("table.data-table")).not.toBeNull();
 
-    const setsBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Sets",
-    )!;
-    act(() => {
-      setsBtn.click();
-    });
+    setFieldValue(byLabel<HTMLSelectElement>(root, "Group by"), "Sequence");
     await flushAsync();
 
     // Inspect set 10 and invoke Lock Membership, Reject, Reorder, Split with CSRF.
     const inspectBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Inspect set",
+      (b) => b.getAttribute("aria-label")?.startsWith("Inspect set "),
     )!;
     act(() => {
       inspectBtn.click();
     });
     await flushAsync();
 
-    await disclose(root, "Set properties");
+    await disclose(root, "Name, tag and locks");
     const drawer = root.querySelector(".inspector-drawer")!;
     await clickAndFlush(drawer.querySelector<HTMLButtonElement>('[aria-label="Next set photo"]')!);
     expect(drawer.querySelector(".slide-position")?.textContent).toBe("2 / 2");
     await clickAndFlush(drawer.querySelector<HTMLButtonElement>(".set-retrieval button")!);
-    await clickAndFlush(button(drawer, "Confirm Queue set download"));
+    await clickAndFlush([...drawer.querySelectorAll("button")].find(b => b.textContent?.startsWith("Confirm "))!);
     expect(calls.filter(c => c.url === "/api/v1/selections").at(-1)?.body).toEqual({
       action_kind: "download_entire_set", file_ids: ["101", "102"],
     });
     expect(calls.filter(c => c.url === "/api/v1/downloads" && c.method === "POST").at(-1)?.body).toEqual({ manifest_id: "55" });
     const lockBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Lock Membership",
+      (b) => b.textContent === "Lock files",
     )!;
     act(() => {
       lockBtn.click();
@@ -453,8 +449,8 @@ describe("BinDiggity browsing & grouping workspace", () => {
     const lockCall = calls.find((c) => c.url === "/api/v1/sets/10/lock")!;
     expect(lockCall.csrf).toBe("csrf-test-token");
 
-    await clickAndFlush(button(root.querySelector(".inspector-drawer")!, "Sequence"));
-    await disclose(root, "Set Curation");
+    await clickAndFlush(button(root.querySelector(".inspector-drawer")!, "Order"));
+    await disclose(root, "Edit this set");
     const upButtons = Array.from(root.querySelectorAll("button")).filter(
       (b) => b.textContent === "Up",
     );
@@ -462,7 +458,7 @@ describe("BinDiggity browsing & grouping workspace", () => {
       upButtons[1].click();
     });
     const saveOrderBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Save Order",
+      (b) => b.textContent === "Save order",
     )!;
     act(() => {
       saveOrderBtn.click();
@@ -477,29 +473,29 @@ describe("BinDiggity browsing & grouping workspace", () => {
       splitCheckbox.click();
     });
     const splitBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Split Selected",
+      (b) => b.textContent === "Move ticked files to a new set",
     )!;
     act(() => {
       splitBtn.click();
     });
     await flushAsync();
     expect(calls.some(c => c.url.endsWith("/split"))).toBe(false);
-    await clickAndFlush(button(root, "Confirm Split Set"));
+    await clickAndFlush(button(root, "Confirm Split set"));
     const splitCall = calls.find((c) => c.url === "/api/v1/sets/10/split")!;
     expect(splitCall.csrf).toBe("csrf-test-token");
     expect(splitCall.body).toEqual({ file_ids: ["101"], title: undefined });
 
-    await clickAndFlush(button(root.querySelector(".inspector-drawer")!, "Sequence"));
-    await disclose(root, "Set Curation");
+    await clickAndFlush(button(root.querySelector(".inspector-drawer")!, "Order"));
+    await disclose(root, "Edit this set");
     const rejectBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Reject",
+      (b) => b.textContent === "Remove",
     )!;
     act(() => {
       rejectBtn.click();
     });
     await flushAsync();
     expect(calls.some(c => c.url.endsWith("/reject-member"))).toBe(false);
-    await clickAndFlush(button(root, "Confirm Reject Member"));
+    await clickAndFlush(button(root, "Confirm Remove"));
     expect(lastCall(calls, "POST", "/api/v1/sets/11/reject-member").csrf).toBe("csrf-test-token");
   });
 
@@ -536,9 +532,9 @@ describe("BinDiggity browsing & grouping workspace", () => {
     act(() => button(root, "Download").click());
     await flushAsync();
     act(() => root.querySelector<HTMLInputElement>('input[aria-label="Select file alpine_01.jpg"]')!.click());
-    act(() => button(root, "Freeze Selection Manifest").click());
+    act(() => button(root, "Download…").click());
     await flushAsync();
-    act(() => button(root, "Queue Manifest Downloads").click());
+    act(() => button(root, "Start download").click());
     await flushAsync();
     expect(calls.filter((c) => c.url === "/api/v1/downloads" && c.method === "POST")
       .map(({ csrf, body }) => ({ csrf, body }))).toEqual([
@@ -553,9 +549,9 @@ describe("BinDiggity browsing & grouping workspace", () => {
     const rows = () => [...byLabel(root, "Cache statistics").querySelectorAll("tbody tr")].map(row =>
       [...row.children].map(cell => cell.textContent));
     expect(rows()[0]).toEqual(["Files in memory", "1", "2 MB", "10 MB"]);
-    await clickAndFlush(button(root, "Purge Cache"));
+    await clickAndFlush(button(root, "Empty cache"));
     expect(calls.some(c => c.url.endsWith("/cache/purge"))).toBe(false);
-    await clickAndFlush(button(root, "Confirm Purge Cache"));
+    await clickAndFlush(button(root, "Confirm Empty cache"));
     expect(calls).toContainEqual(expect.objectContaining({
       method: "POST", url: "/api/v1/cache/purge", csrf: "csrf-test-token",
     }));
@@ -661,7 +657,7 @@ describe("BinDiggity browsing & grouping workspace", () => {
     expect(root.textContent).toContain("page1_photo.jpg");
 
     const nextBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Next Page",
+      (b) => b.textContent === "Next page",
     )!;
     act(() => {
       nextBtn.click();
@@ -680,7 +676,7 @@ describe("BinDiggity browsing & grouping workspace", () => {
     await flushAsync();
 
     expect(root.textContent).toContain("page1_photo.jpg");
-    const statusText = root.querySelector('[role="status"]')?.textContent ?? "";
+    const statusText = Array.from(root.querySelectorAll('[role="status"]'), el => el.textContent).join(" ");
     expect(statusText).not.toContain("Error:");
     expect(statusText).toContain("Catalog updated. Reloaded page 1.");
     expect(recoveredPageRequests).toBe(1);
@@ -727,6 +723,7 @@ async function setupPhase5Workspace() {
   let hidden = false;
   const job = {job_id: "88", kind: "header_crawl", state: "queued", attempts: 0, max_attempts: 3,
     progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1};
+  const download = {...job, job_id: "89", kind: "file_download", state: "failed", payload_json: JSON.stringify({file_id: "301", dest_rel_path: "p1.jpg"})};
 
   const savedSearches: Record<string, unknown>[] = [
     {
@@ -786,7 +783,7 @@ async function setupPhase5Workspace() {
       }
       if (url === "/api/v1/groups") return Response.json({ groups: [] });
       if (url === "/api/v1/providers") return Response.json({ providers: [] });
-      if (url === "/api/v1/jobs") return Response.json({jobs: [job]});
+      if (url === "/api/v1/jobs") return Response.json({jobs: [job, download]});
       if (url === "/api/v1/jobs/88/cancel") {
         job.state = "cancelled";
         return Response.json({changed: true, job});
@@ -798,6 +795,7 @@ async function setupPhase5Workspace() {
         return Response.json({file_id: "301", hidden});
       }
       if (url === "/api/v1/files/hidden") return Response.json({files: hidden ? [fileRow("301", "p1.jpg")] : []});
+      if ((m = url.match(/^\/api\/v1\/files\/(30[1-3])$/))) return Response.json(fileRow(m[1], `p${m[1][2]}.jpg`));
       if (url === "/api/v1/cache/stats") return Response.json(cacheStats);
       if (url === "/api/v1/downloads" && method === "GET") {
         return Response.json({
@@ -805,7 +803,7 @@ async function setupPhase5Workspace() {
             local_copy_id: "71", file_id: "301", managed_rel_path: "photos/p1.jpg", blake3_hex: "ab",
             byte_size: 2048, state: "verified", verified_at_utc: 1700000000,
           }],
-          jobs: [],
+          jobs: [download],
         });
       }
       if (url === "/api/v1/downloads" && method === "POST") return Response.json({ jobs: [] }, { status: 201 });
@@ -1017,7 +1015,7 @@ function setFieldValue(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectEl
   });
 }
 
-const PAGE_TITLES: Record<string, string> = { Discover: "Browse Usenet", Rules: "Rules & review" };
+const PAGE_TITLES: Record<string, string> = { Rules: "Rules & review" };
 
 function pageTitle(root: ParentNode) {
   return root.querySelector("main .page-header h1")?.textContent;
@@ -1128,9 +1126,9 @@ describe("Phase 5 complete-product workspace", () => {
     expect(button(nav, "Discover").getAttribute("aria-current")).toBe("page");
 
     await clickAndFlush(byLabel(root, "Local session"));
-    const themeSelect = byLabel<HTMLSelectElement>(root, "Theme");
+    const themeSelect = byLabel<HTMLSelectElement>(root, "Colors");
     expect(themeSelect.querySelectorAll("option")).toHaveLength(32);
-    expect(Array.from(themeSelect.querySelectorAll("optgroup")).map((g) => g.label)).toEqual(["Light (15)", "Dark (15)"]);
+    expect(Array.from(themeSelect.querySelectorAll("optgroup")).map((g) => g.label)).toEqual(["Light palettes", "Dark palettes"]);
     setFieldValue(themeSelect, "paper-light");
     expect(document.documentElement.dataset.theme).toBe("paper-light");
     expect(document.documentElement.dataset.scheme).toBe("light");
@@ -1163,28 +1161,30 @@ describe("Phase 5 complete-product workspace", () => {
 
     await clickAndFlush(button(settings, "Providers"));
     expect([...byLabel(settings, "Provider contribution").querySelectorAll("tbody tr > *")].map(cell => cell.textContent))
-      .toEqual(["Primary Feed", "news.example.test:563", "Primary", "20", "2", "12345", "1", "0", "4"]);
-    await openSection(root, "Rules", "Decision evidence");
+      .toEqual(["Primary Feed", "12,345", "1", "0", "4", "2"]);
+    await openSection(root, "Rules", "Decision history");
     expect(settings.textContent).toContain("Switched to download profile");
     await openSection(root, "Settings", "Automation");
-    setFieldValue(byLabel<HTMLSelectElement>(settings, "Resource profile"), "download");
-    await clickAndFlush(button(settings, "Apply Profile"));
+    setFieldValue(byLabel<HTMLSelectElement>(settings, "Profile"), "download");
+    await clickAndFlush(button(settings, "Apply profile"));
     await flushAsync();
     await flushAsync();
     expect(lastCall(calls, "POST", "/api/v1/settings/profile")).toMatchObject({
       csrf: "csrf-p5", body: { profile_name: "download", custom_limits: null },
     });
-    expect(settings.querySelector("dl")?.textContent).toContain("Concurrent downloads6");
+    expect(settings.querySelector("dl")?.textContent).toContain("Downloads at once6");
 
-    for (const [label, footer] of [["Offline mode", offline], ["Pause all", pause]] as const) {
-      const checkbox = byLabel<HTMLInputElement>(settings, label);
-      expect(checkbox.checked).toBe(true);
-      await clickAndFlush(checkbox);
-      expect(footer.getAttribute("aria-pressed")).toBe("false");
-      expect(checkbox.checked).toBe(false);
-    }
-    const autoBackup = Array.from(settings.querySelectorAll("label")).find((l) => l.textContent === "Auto Backup")!;
-    await clickAndFlush(autoBackup.control!);
+    const checkbox = byLabel<HTMLInputElement>(settings, "Offline mode");
+    expect(checkbox.checked).toBe(true);
+    await clickAndFlush(checkbox);
+    expect(offline.getAttribute("aria-pressed")).toBe("false");
+    expect(checkbox.checked).toBe(false);
+    await clickAndFlush(pause);
+    expect(lastCall(calls, "POST", "/api/v1/automation/switches/pause_all").body).toEqual({enabled: false, reason: "Workspace control"});
+    expect(pause.getAttribute("aria-pressed")).toBe("false");
+    await openSection(root, "Settings", "Storage");
+    await flushAsync();
+    await clickAndFlush(byLabel<HTMLInputElement>(settings, "Back up settings every day"));
     expect(lastCall(calls, "POST", "/api/v1/automation/switches/auto_backup").body).toEqual({
       enabled: true, reason: "Workspace control",
     });
@@ -1203,31 +1203,32 @@ describe("Phase 5 complete-product workspace", () => {
 
     let view = await openSection(root, "Saved views");
     await flushAsync();
-    setFieldValue(byLabel<HTMLInputElement>(view, "Saved search name"), "My photos");
-    await clickAndFlush(button(view, "Save Current Search"));
+    setFieldValue(byLabel<HTMLInputElement>(view, "Name"), "My photos");
+    await clickAndFlush(button(view, "Save"));
     const saveCall = lastCall(calls, "POST", "/api/v1/saved-searches");
     expect(saveCall.csrf).toBe("csrf-p5");
     expect(saveCall.body).toMatchObject({ name: "My photos", presentation: "grid", query_ast: { content_type: "photos", semantic_version: 1 } });
     expect(view.textContent).toContain("My photos");
 
     await clickAndFlush(byLabel(view, "Delete saved search My photos"));
-    await clickAndFlush(button(view, "Confirm Delete Saved Search"));
+    await clickAndFlush(button(view, "Confirm Delete"));
     expect(calls.some((c) => c.method === "DELETE" && /\/api\/v1\/saved-searches\/\d+$/.test(c.url) && c.csrf === "csrf-p5")).toBe(true);
-    expect(view.querySelector('[aria-label="Load saved search My photos"]')).toBeNull();
+    expect(view.querySelector('[aria-label="Open saved search My photos"]')).toBeNull();
 
     // Virtual scope review badge.
-    expect(view.textContent).toContain("3 new");
-    await clickAndFlush(button(view, "Mark Reviewed"));
+    expect(view.textContent).toContain("3 new since you last looked");
+    await clickAndFlush(button(view, "Mark reviewed"));
     expect(lastCall(calls, "POST", "/api/v1/virtual-scopes/5/mark-reviewed").csrf).toBe("csrf-p5");
-    expect(view.textContent).not.toContain("3 new");
-    setFieldValue(byLabel<HTMLInputElement>(view, "Virtual scope name"), "Fresh photos");
-    await clickAndFlush(button(view, "Create Scope from Current Query"));
+    expect(view.textContent).not.toContain("3 new since you last looked");
+    setFieldValue(byLabel<HTMLInputElement>(view, "Name"), "Fresh photos");
+    setFieldValue(byLabel<HTMLSelectElement>(view, "Save as"), "collection");
+    await clickAndFlush(button(view, "Save"));
     expect(lastCall(calls, "POST", "/api/v1/virtual-scopes").body).toMatchObject({
       name: "Fresh photos", query_ast: { content_type: "photos" },
     });
 
     // Load a saved search: returns to Browse with the stored AST and presentation.
-    await clickAndFlush(byLabel(view, "Load saved search Holiday videos"));
+    await clickAndFlush(byLabel(view, "Open saved search Holiday videos"));
     expect(button(byLabel(root, "Workspace sections"), "Discover").getAttribute("aria-current")).toBe("page");
     const loaded = lastCall(calls, "POST", "/api/v1/query").body as { ast: QueryAst };
     expect(loaded.ast.content_type).toBe("videos");
@@ -1239,13 +1240,13 @@ describe("Phase 5 complete-product workspace", () => {
     view = await openSection(root, "Saved views");
     await flushAsync();
     expect(view.textContent).toContain("p1.jpg");
-    await clickAndFlush(byLabel(view, "Jump to bookmark p1.jpg"));
+    await clickAndFlush(byLabel(view, "Open bookmark p1.jpg"));
     expect(root.querySelector('[role="dialog"]')?.textContent).toContain("p1.jpg");
     act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
     view = await openSection(root, "Saved views");
     await flushAsync();
     await clickAndFlush(byLabel(view, "Delete bookmark p1.jpg"));
-    await clickAndFlush(button(view, "Confirm Remove Bookmark"));
+    await clickAndFlush(button(view, "Confirm Delete"));
     expect(calls.some((c) => c.method === "DELETE" && /\/api\/v1\/bookmarks\/\d+$/.test(c.url))).toBe(true);
     expect(view.textContent).toContain("No bookmarks");
   });
@@ -1272,36 +1273,31 @@ describe("Phase 5 complete-product workspace", () => {
     const contents = view.querySelector<HTMLDetailsElement>(".nzb-details")!;
     await act(async () => { contents.open = true; contents.dispatchEvent(new Event("toggle")); });
     expect(view.textContent).toContain("nzb_photo.jpg");
-    expect(view.textContent).toContain("Segments42");
+    expect(view.textContent).toContain("Articles42");
 
-    setFieldValue(view.querySelector<HTMLInputElement>('input[aria-describedby="nzb-group-help"]')!, "alt.binaries.test");
+    setFieldValue(byLabel<HTMLInputElement>(view, "Only this newsgroup (optional)"), "alt.binaries.test");
     await clickAndFlush(button(view, "Import NZB"));
     expect(lastCall(calls, "POST", "/api/v1/nzb/import").body).toEqual({ xml: nzbXml, group_name: "alt.binaries.test", file_name: "set.nzb" });
     expect(view.textContent).toContain("Imported 2 files, 42 articles.");
 
-    await clickAndFlush(button(view, "Export Selected NZB"));
+    await clickAndFlush(button(view, "Export selected files"));
     expect(lastCall(calls, "POST", "/api/v1/nzb/export").body).toEqual({ file_ids: ["301"] });
     expect(byLabel<HTMLTextAreaElement>(view, "Exported NZB").value).toContain("<nzb>");
 
-    setFieldValue(byLabel<HTMLInputElement>(view, "Supplemental job ID"), "88");
-    await clickAndFlush(button(view, "Review Supplemental NZB"));
+    setFieldValue(byLabel<HTMLSelectElement>(view, "Download"), "89");
+    await clickAndFlush(button(view, "Check this NZB"));
     expect(view.textContent).toContain("Adds 1 missing part (700 KB)");
-    await clickAndFlush(button(view, "Attach Supplemental NZB"));
-    expect(lastCall(calls, "POST", "/api/v1/jobs/88/supplemental-nzb").body).toEqual({ xml: nzbXml });
-
-    await disclose(view, "Advanced archive lookup");
-    setFieldValue(byLabel<HTMLInputElement>(view, "Archive file ID"), "401");
-    await clickAndFlush(button(view, "List Members"));
-    expect(calls.some((c) => c.method === "GET" && c.url === "/api/v1/archives/401/entries")).toBe(true);
-    expect(lastCall(calls, "POST", "/api/v1/archives/401/inspect").csrf).toBe("csrf-p5");
-    expect(byLabel(view, "Archive members").textContent).toContain("docs/readme.txt");
+    await clickAndFlush(button(view, "Add the missing parts"));
+    expect(lastCall(calls, "POST", "/api/v1/jobs/89/supplemental-nzb").body).toEqual({ xml: nzbXml });
 
     // Inspect Archive inside the preview dialog for an archives file.
     await openSection(root, "Discover");
     await clickAndFlush(root.querySelector<HTMLButtonElement>("#tab-archives")!);
     act(() => root.querySelector("article")!.click());
     const dialog = root.querySelector('[role="dialog"]')!;
-    await clickAndFlush(button(dialog, "Inspect Archive Members"));
+    await clickAndFlush(button(dialog, "Show contents"));
+    expect(calls.some((c) => c.method === "GET" && c.url === "/api/v1/archives/401/entries")).toBe(true);
+    expect(lastCall(calls, "POST", "/api/v1/archives/401/inspect").csrf).toBe("csrf-p5");
     expect(dialog.textContent).toContain("docs/readme.txt");
   });
 
@@ -1311,67 +1307,74 @@ describe("Phase 5 complete-product workspace", () => {
     // Protect from a file card goes through the policy engine; Hide/Block stay on the file routes.
     await clickAndFlush(byLabel(root, "Details for p1.jpg"));
     await clickAndFlush(button(root, "Protect"));
-    await clickAndFlush(button(root, "Create Rule"));
+    await clickAndFlush(button(root, "Create rule"));
     expect(lastCall(calls, "POST", "/api/v1/policies")).toMatchObject({
       csrf: "csrf-p5", body: { axis: "protect", target_kind: "logical_file", target_id: "301", enabled: true },
     });
 
     // Delete Local Copy requires an explicit confirmation.
     const inspector = await openSection(root, "Downloads", "Local copies");
-    act(() => button(inspector, "Delete Local Copy").click());
+    act(() => button(inspector, "Delete").click());
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
-    await clickAndFlush(button(inspector, "Confirm Delete Local Copy"));
+    await clickAndFlush(button(inspector, "Confirm Delete file"));
     expect(lastCall(calls, "DELETE", "/api/v1/downloads/71").csrf).toBe("csrf-p5");
 
-    act(() => button(inspector, "Purge Metadata").click());
+    await clickAndFlush(inspector.querySelector<HTMLButtonElement>('[aria-label^="Details of "]')!);
+    act(() => button(inspector, "Remove from catalog").click());
     expect(calls.some(c => c.url.endsWith("/301/metadata"))).toBe(false);
-    await clickAndFlush(button(inspector, "Confirm Purge Metadata"));
+    await clickAndFlush(button(inspector, "Confirm Remove"));
     expect(lastCall(calls, "DELETE", "/api/v1/files/301/metadata").csrf).toBe("csrf-p5");
-    expect(root.textContent).toContain("Purged metadata for");
+    expect(root.textContent).toContain("from the catalog.");
     const view = await openSection(root, "Rules");
     for (const [axis, kind, field, value, summary, predicate] of [
-      ["hide", "sender", "Sender substring", "spam", "normalized sender contains “spam”", {op: "contains", field: "sender", value: "spam"}],
-      ["block", "group", "Exact group name", "alt.test", "group name is exactly “alt.test”", {op: "eq", field: "group_name", value: "alt.test"}],
-      ["block", "logical_file", "Target ID", "302", "file 302", null],
-      ["protect", "real_set", "Target ID", "10", "set 10", null],
+      ["hide", "sender", "Sender contains", "spam", "sender contains “spam”", {op: "contains", field: "sender", value: "spam"}],
+      ["block", "group", "Newsgroup", "alt.test", "newsgroup is “alt.test”", {op: "eq", field: "group_name", value: "alt.test"}],
+      ["block", "logical_file", "File name", "302", "p2.jpg", null],
+      ["protect", "real_set", "Set ID", "10", "set 10", null],
     ] as const) {
       setFieldValue(byLabel<HTMLSelectElement>(view, "Action"), axis);
-      setFieldValue(byLabel<HTMLSelectElement>(view, "Target"), kind);
+      setFieldValue(byLabel<HTMLSelectElement>(view, "Applies to"), kind);
       setFieldValue(byLabel<HTMLInputElement>(view, field), value);
+      if (kind === "logical_file") {
+        // A file is found by its name or number, then chosen.
+        await clickAndFlush(button(view, "Find"));
+        await clickAndFlush(byLabel(view, "Files found").querySelector("button")!);
+      }
       expect(view.querySelector(".rule-author [aria-live]")?.textContent).toContain(summary);
-      await clickAndFlush(button(view, "Create Rule"));
+      await clickAndFlush(button(view, "Create rule"));
       expect(lastCall(calls, "POST", "/api/v1/policies")).toMatchObject({csrf: "csrf-p5", body: {
         axis, target_kind: predicate ? "predicate" : kind, target_id: predicate ? null : value,
         enabled: true, predicate_json: predicate ? JSON.stringify({node: "leaf", value: predicate}) : null,
       }});
     }
-    setFieldValue(byLabel<HTMLSelectElement>(view, "Target"), "predicate");
+    setFieldValue(byLabel<HTMLSelectElement>(view, "Applies to"), "predicate");
     setFieldValue(view.querySelector("textarea")!, "{nope");
     const before = calls.length;
-    await clickAndFlush(button(view, "Create Rule"));
+    await clickAndFlush(button(view, "Create rule"));
     expect(calls.length).toBe(before);
-    expect(view.textContent).toContain("Enter valid MemberExpr JSON");
+    expect(view.textContent).toContain("Enter the conditions as valid JSON.");
 
-    const rule = byLabel(view, "Disable rule 101").closest("li")!;
-    await clickAndFlush(byLabel(rule, "Disable rule 101"));
+    const rule = byLabel(view, "Turn off rule 101").closest("li")!;
+    await clickAndFlush(byLabel(rule, "Turn off rule 101"));
     expect(lastCall(calls, "POST", "/api/v1/policies/101/toggle").body).toEqual({enabled: false});
-    await clickAndFlush(byLabel(rule, "Enable rule 101"));
+    await clickAndFlush(byLabel(rule, "Turn on rule 101"));
     expect(lastCall(calls, "POST", "/api/v1/policies/101/toggle").body).toEqual({enabled: true});
-    setFieldValue(byLabel<HTMLInputElement>(rule, "Exception target ID"), "303");
-    await clickAndFlush(button(rule, "Add Exception"));
-    await clickAndFlush(button(rule, "Confirm Add Exception"));
+    setFieldValue(byLabel<HTMLInputElement>(rule, "File name"), "303");
+    await clickAndFlush(button(rule, "Find"));
+    await clickAndFlush(byLabel(rule, "Files found").querySelector("button")!);
+    await clickAndFlush(button(rule, "Add exception"));
     expect(lastCall(calls, "POST", "/api/v1/policies/101/exceptions")).toMatchObject({
       csrf: "csrf-p5", body: { target_kind: "logical_file", target_id: "303" },
     });
-    expect(rule.textContent).toContain("Logical File 303");
-    const autoDeleteRule = [...view.querySelectorAll(".rule-card")].find(el => el.textContent?.includes("auto_delete"))!;
+    expect(rule.textContent).toContain("Except p3.jpg");
+    const autoDeleteRule = [...view.querySelectorAll(".rule-card")].find(el => el.textContent?.includes("Delete the download of"))!;
     expect(autoDeleteRule.textContent).not.toContain("Read-only");
-    await clickAndFlush(byLabel(autoDeleteRule, "Disable rule 90"));
+    await clickAndFlush(byLabel(autoDeleteRule, "Turn off rule 90"));
     expect(lastCall(calls, "POST", "/api/v1/policies/90/toggle").body).toEqual({ enabled: false });
-    await clickAndFlush(button(autoDeleteRule, "Delete Rule"));
-    await clickAndFlush(button(autoDeleteRule, "Confirm Delete Rule"));
+    await clickAndFlush(button(autoDeleteRule, "Delete"));
+    await clickAndFlush(button(autoDeleteRule, "Confirm Delete"));
     expect(lastCall(calls, "DELETE", "/api/v1/policies/90").csrf).toBe("csrf-p5");
-    expect([...view.querySelectorAll(".rule-card")].some(el => el.textContent?.includes("Rule 90"))).toBe(false);
+    expect([...view.querySelectorAll(".rule-card")].some(el => el.textContent?.includes("Delete the download of"))).toBe(false);
   });
 
   it("shows storage diagnostics, plans then executes prunes, runs maintenance, and manages backups", async () => {
@@ -1379,33 +1382,33 @@ describe("Phase 5 complete-product workspace", () => {
     const view = await openSection(root, "Settings", "Storage");
     await flushAsync();
 
-    const diag = byLabel(view, "Storage diagnostics");
+    const diag = byLabel(view, "Technical details");
     expect(diag.textContent).toContain("Catalog WAL");
     expect(diag.textContent).toContain("123 KB");
-    expect(diag.textContent).toContain("400 GB / 1 TB");
-    expect(diag.textContent).toContain("Bytes per article512 B");
+    expect(byLabel(view, "Space used").textContent).toContain("400 GB of 1 TB");
+    expect(diag.textContent).toContain("Per article512 B");
 
-    expect(view.textContent).not.toContain("Execute Prune");
-    setFieldValue(byLabel<HTMLInputElement>(view, "Prune older than days"), "30");
-    await clickAndFlush(button(view, "Plan Prune"));
+    expect(view.textContent).not.toContain("Remove old posts?");
+    setFieldValue(byLabel<HTMLInputElement>(view, "Older than (days)"), "30");
+    await clickAndFlush(button(view, "Count old posts"));
     const planBody = lastCall(calls, "POST", "/api/v1/storage/prune/plan").body as { older_than_utc: number };
     expect(Math.abs(planBody.older_than_utc - (Math.floor(Date.now() / 1000) - 30 * 86_400))).toBeLessThan(5);
-    expect(byLabel(view, "Prune plan").textContent).toContain("Skipped (protected)2");
-    await clickAndFlush(button(view, "Execute Prune"));
+    expect(byLabel(view, "Posts to remove").textContent).toContain("Files kept because they are protected2");
+    await clickAndFlush(button(view, "Remove old posts"));
     keypress("Escape");
     expect(calls.some(c => c.url.endsWith("/prune/execute"))).toBe(false);
-    await clickAndFlush(button(view, "Execute Prune"));
-    await clickAndFlush(button(view, "Confirm Execute Prune"));
+    await clickAndFlush(button(view, "Remove old posts"));
+    await clickAndFlush(button(view, "Confirm Remove old posts"));
     expect(lastCall(calls, "POST", "/api/v1/storage/prune/execute")).toMatchObject({
       csrf: "csrf-p5", body: { older_than_utc: planBody.older_than_utc, group_id: null, confirmed: true },
     });
-    expect(view.textContent).toContain("Deleted 12 file(s), 340 article(s), 3 range(s).");
+    expect(view.textContent).toContain("Removed 12 files and 340 posts from the catalog.");
 
-    await clickAndFlush(button(view, "Run DB Maintenance"));
+    await clickAndFlush(button(view, "Check the catalog now"));
     expect(lastCall(calls, "POST", "/api/v1/storage/maintenance").csrf).toBe("csrf-p5");
 
-    await clickAndFlush(button(view, "Back Up Settings Now"));
-    await clickAndFlush(button(view, "Back Up Full Catalog Now"));
+    await clickAndFlush(button(view, "Back up settings now"));
+    await clickAndFlush(button(view, "Back up full catalog now"));
     expect(calls.filter((c) => c.method === "POST" && c.url === "/api/v1/backups").map((c) => c.body)).toEqual([
       { tier: "tier_a" }, { tier: "tier_b" },
     ]);
@@ -1415,20 +1418,20 @@ describe("Phase 5 complete-product workspace", () => {
 
     const restore = [...view.querySelectorAll("label")].find(l => l.textContent?.startsWith("Or paste its text"))!.control as HTMLTextAreaElement;
     setFieldValue(restore, "{not json");
-    act(() => button(view, "Restore From File").click());
+    act(() => button(view, "Restore from file").click());
     expect(view.textContent).toContain("not valid JSON");
     const bundle = "{\"schema_version\":4,\"saved_searches\":[]}";
     setFieldValue(restore, bundle);
-    act(() => button(view, "Restore From File").click());
+    act(() => button(view, "Restore from file").click());
     expect(calls.some((c) => c.url === "/api/v1/backups/restore-tier-a")).toBe(false);
     await clickAndFlush(button(view, "Cancel"));
-    await clickAndFlush(button(view, "Restore From File"));
+    await clickAndFlush(button(view, "Restore from file"));
     setFieldValue(restore, bundle + " ");
-    expect(view.textContent).not.toContain("Confirm Restore From File");
+    expect(view.textContent).not.toContain("Confirm Restore from file");
     expect(calls.some(c => c.url.endsWith("/restore-tier-a"))).toBe(false);
     setFieldValue(restore, bundle);
-    await clickAndFlush(button(view, "Restore From File"));
-    await clickAndFlush(button(view, "Confirm Restore From File"));
+    await clickAndFlush(button(view, "Restore from file"));
+    await clickAndFlush(button(view, "Confirm Restore from file"));
     expect(lastCall(calls, "POST", "/api/v1/backups/restore-tier-a")).toMatchObject({
       csrf: "csrf-p5", body: { bundle_json: bundle },
     });
@@ -1458,10 +1461,10 @@ describe("Phase 5 complete-product workspace", () => {
 
     // Slideshow: off by default, advances on a timer, pauses on manual navigation.
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    const slideshow = () => button(dialog(), "Start Slideshow");
+    const slideshow = () => button(dialog(), "Start slideshow");
     expect(slideshow().disabled).toBe(false);
     act(() => slideshow().click());
-    expect(button(dialog(), "Stop").disabled).toBe(false);
+    expect(button(dialog(), "Stop slideshow").disabled).toBe(false);
     act(() => vi.advanceTimersByTime(SLIDESHOW_INTERVAL_MS));
     expect(mediaSrc()).toBe("/api/v1/media/302");
     key("ArrowRight");
@@ -1479,18 +1482,18 @@ describe("Phase 5 complete-product workspace", () => {
     act(() => slideshow().click());
     act(() => vi.advanceTimersByTime(SLIDESHOW_INTERVAL_MS));
     expect(mediaSrc()).toBe("/api/v1/media/301");
-    expect(button(dialog(), "Stop").disabled).toBe(false);
+    expect(button(dialog(), "Stop slideshow").disabled).toBe(false);
     vi.useRealTimers();
 
     await clickAndFlush(button(dialog(), "Download current media"));
     expect(lastCall(calls, "POST", "/api/v1/downloads")).toMatchObject({ csrf: "csrf-p5", body: { file_id: "301" } });
     expect(dialog()).not.toBeNull();
 
-    act(() => button(dialog(), "Purge Metadata").click());
-    expect(button(dialog(), "Confirm Purge Metadata")).toBeTruthy();
+    act(() => button(dialog(), "Remove from catalog").click());
+    expect(button(dialog(), "Confirm Remove")).toBeTruthy();
 
     key("Escape");
-    expect(dialog().textContent).not.toContain("Confirm Purge Metadata");
+    expect(dialog().textContent).not.toContain("Confirm Remove");
     key("Escape");
     expect(root.querySelector('[role="dialog"]')).toBeNull();
   });
@@ -1506,11 +1509,11 @@ describe("keyboard-first workspace", () => {
     }
     const palette = () => {
       keypress("k", document, {ctrlKey: true});
-      return byLabel<HTMLInputElement>(root.querySelector("dialog[open]")!, "Search commands or catalog");
+      return byLabel<HTMLInputElement>(root.querySelector("dialog[open]")!, "Search commands or files");
     };
     keypress("Escape", palette());
     expect(root.querySelector("dialog")).toBeNull();
-    for (const command of ["Groups", "Skin · Futuristic"]) {
+    for (const command of ["Groups", "Futuristic skin"]) {
       const search = palette();
       setFieldValue(search, command);
       keypress("Enter", search);
@@ -1538,14 +1541,14 @@ describe("keyboard-first workspace", () => {
     expect(shell.dataset.inspectorOpen).toBe("false");
     for (const key of ["6", "k", "?"]) keypress(key, document, {altKey: true, ctrlKey: true});
     expect(root.querySelector("dialog")).toBeNull();
-    expect(pageTitle(root)).toBe("Browse Usenet");
+    expect(pageTitle(root)).toBe("Discover");
     await openSection(root, "Saved views");
-    keypress("?", root.querySelector("textarea")!);
+    keypress("?", byLabel(root.querySelector("main:not([hidden])")!, "Name"));
     expect(root.querySelector("dialog")).toBeNull();
     keypress("?");
     const shortcuts = root.querySelector("dialog[open]")!;
     expect(shortcuts.querySelector("h2")?.textContent).toBe("Keyboard shortcuts");
-    await clickAndFlush(byLabel(shortcuts, "Single-character shortcuts"));
+    await clickAndFlush(byLabel(shortcuts, "Shortcuts of a single key, such as j or x"));
     keypress("Escape", shortcuts);
     keypress("?");
     keypress("[");
@@ -1553,7 +1556,7 @@ describe("keyboard-first workspace", () => {
     expect(root.querySelector("dialog")).toBeNull();
     keypress("2", document, {altKey: true});
     await flushAsync();
-    expect(pageTitle(root)).toBe("Browse Usenet");
+    expect(pageTitle(root)).toBe("Discover");
     keypress("i");
     expect(shell.dataset.inspectorOpen).toBe("false");
     const row = root.querySelector<HTMLElement>("[data-result]")!;
@@ -1597,9 +1600,9 @@ describe("reversible and confirmed workspace actions", () => {
     await clickAndFlush(trigger);
     const filters = byLabel(root, "Filters");
     expect(trigger.getAttribute("popovertarget")).toBe(filters.id);
-    setFieldValue(byLabel<HTMLSelectElement>(filters, "Filter Field"), "sender");
+    setFieldValue(byLabel<HTMLSelectElement>(filters, "Filter field"), "sender");
     setFieldValue(byLabel<HTMLInputElement>(filters, "Contains"), "alice");
-    await clickAndFlush(button(filters, "Apply filter"));
+    await clickAndFlush(button(filters, "Add"));
     const ast = () => (lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast;
     expect(ast().member_selector).toEqual({node: "leaf", value: {op: "contains", field: "sender", value: "alice"}});
     await clickAndFlush(root.querySelector(".filter-chips button")!);
@@ -1622,7 +1625,7 @@ describe("reversible and confirmed workspace actions", () => {
     await hide();
     const main = await openSection(root, "Rules", "Hidden files");
     await clickAndFlush(byLabel(main, "Unhide p1.jpg"));
-    expect(main.textContent).toContain("No personally hidden files");
+    expect(main.textContent).toContain("You have not hidden any files.");
     expect(calls.filter(c => c.url.endsWith("/301/unhide")).map(c => [c.method, c.csrf])).toEqual([
       ["POST", "csrf-p5"], ["POST", "csrf-p5"],
     ]);
@@ -1637,13 +1640,14 @@ describe("reversible and confirmed workspace actions", () => {
       expect(calls.filter(c => c.url === path)).toEqual([{url: path, method: "POST", csrf: "csrf-p5", body}]);
     }
     await clickAndFlush(byLabel(root, "Details for p1.jpg"));
-    await confirm("Block", "Confirm Block File", "/api/v1/files/301/block", {});
-    await clickAndFlush(button(root, "Sets"));
+    await confirm("Block", "Confirm Block file", "/api/v1/files/301/block", {});
+    setFieldValue(byLabel<HTMLSelectElement>(root, "Group by"), "Sequence");
+    await flushAsync();
     for (const id of ["10", "11"]) await clickAndFlush(byLabel(root, "Select set Set " + id));
-    await confirm("Merge Selected Sets", "Confirm Merge Sets", "/api/v1/sets/merge", {target_set_id: "10", source_set_ids: ["11"]});
+    await confirm("Merge sets…", "Confirm merge", "/api/v1/sets/merge", {target_set_id: "10", source_set_ids: ["11"]});
     await openSection(root, "Queue");
-    await confirm("Cancel", "Confirm Cancel Job", "/api/v1/jobs/88/cancel", {});
-    expect(root.querySelector(".job-list")?.textContent).toContain("cancelled");
+    await confirm("Cancel", "Confirm Cancel job", "/api/v1/jobs/88/cancel", {});
+    expect(root.querySelector(".job-list")?.textContent).toContain("Cancelled");
   });
 });
 type SessionRoute = (url: string, init: RequestInit) => Response | undefined;
@@ -1683,7 +1687,7 @@ describe("session lifecycle", () => {
     expect(root.querySelector("form")).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     ready = true;
-    await clickAndFlush(button(root, "Retry Session Check"));
+    await clickAndFlush(button(root, "Try again"));
     expect(fetchMock.mock.calls.find(([url]) => url.endsWith("/query"))?.[1].headers).toMatchObject({ "X-CSRF-Token": "restored" });
   });
 
@@ -1695,7 +1699,7 @@ describe("session lifecycle", () => {
     const root = mountApp(client);
     await flushAsync();
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/query"))).toBe(true);
-    expect(root.querySelector("header")?.textContent).not.toContain("Sign Out");
+    expect(root.querySelector("header")?.textContent).not.toContain("Sign out");
   });
 
   it("waits for Docker login, sends the session CSRF token, and signs out", async () => {
@@ -1708,14 +1712,14 @@ describe("session lifecycle", () => {
     await flushAsync();
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/v1/auth/status"]);
     setFieldValue(input(root, "secret"), " password ");
-    await clickAndFlush(button(root, "Sign In"));
+    await clickAndFlush(button(root, "Sign in"));
     const requests = fetchMock.mock.calls;
     expect(requests[1][1].body).toBe(JSON.stringify({ password: " password " }));
     const query = requests.find(([url]) => url.endsWith("/query"));
     expect(query?.[1]).toMatchObject({ credentials: "same-origin", headers: { "X-CSRF-Token": "session-token" } });
     const clear = vi.spyOn(client, "setCsrfToken");
     await clickAndFlush(byLabel(root, "Docker session"));
-    await clickAndFlush(button(root, "Sign Out"));
+    await clickAndFlush(button(root, "Sign out"));
     expect(requests.at(-1)).toMatchObject(["/api/v1/auth/logout", { method: "POST", headers: { "X-CSRF-Token": "session-token" } }]);
     expect(clear).toHaveBeenCalledWith(null);
     expect(root.querySelector("input")?.autocomplete).toBe("current-password");
@@ -1763,7 +1767,7 @@ describe("session lifecycle", () => {
     const root = mountApp(new ApiClient());
     await flushAsync();
     expect(root.querySelector('[role="alert"]')?.textContent).toBe(
-      "This single-use bootstrap nonce has already been used. Restart bindiggity-app to generate a new nonce in runtime/bootstrap.nonce."
+      "This unlock code has already been used. Restart BinDiggity to write a new one to runtime/bootstrap.nonce."
     );
   });
 
@@ -1781,16 +1785,16 @@ describe("session lifecycle", () => {
     await flushAsync();
     await clickAndFlush(root.querySelector<HTMLButtonElement>("button.file-title")!);
     const dialog = root.querySelector("dialog[open]")!;
-    await clickAndFlush(button(dialog, "Purge Metadata"));
-    expect(button(dialog, "Confirm Purge Metadata")).toBeTruthy();
+    await clickAndFlush(button(dialog, "Remove from catalog"));
+    expect(button(dialog, "Confirm Remove")).toBeTruthy();
     await clickAndFlush(button(dialog, "Download current media"));
     expect(tokens).toHaveBeenLastCalledWith(null);
     expect(root.querySelector("dialog,.confirm-box,.app-shell")).toBeNull();
     expect(root.querySelector("main h1")?.textContent).toBe("BinDiggity");
     expect(root.querySelector('[role="alert"]')?.textContent).toContain("Session expired");
     setFieldValue(input(root, "secret"), "again");
-    await clickAndFlush(button(root, "Sign In"));
-    expect(pageTitle(root)).toBe("Browse Usenet");
+    await clickAndFlush(button(root, "Sign in"));
+    expect(pageTitle(root)).toBe("Discover");
     expect(root.querySelector("dialog,.confirm-box")).toBeNull();
     expect(fetchMock.mock.calls.filter(([url, init]) => url.endsWith("/downloads") && init.method === "POST"))
       .toEqual([["/api/v1/downloads", expect.objectContaining({headers: expect.objectContaining({"X-CSRF-Token": "revoked"})})]]);
@@ -1809,7 +1813,7 @@ describe("session lifecycle", () => {
     await flushAsync();
     expect(root.textContent).toContain("runtime/bootstrap.nonce");
     setFieldValue(input(root, "secret"), " manual ");
-    await clickAndFlush(button(root, "Unlock Session"));
+    await clickAndFlush(button(root, "Unlock"));
     expect(fetchMock.mock.calls[1][1].body).toBe(JSON.stringify({ nonce: "manual" }));
     expect(csrf).toHaveBeenCalledWith("manual-token");
     expect(csrf).toHaveBeenLastCalledWith(null);
@@ -1833,11 +1837,11 @@ describe("provider and newsgroup configuration", () => {
     const root = mountApp(new ApiClient());
     await flushAsync();
     const view = await openSection(root, "Groups");
-    await clickAndFlush(button(view, "Crawl options"));
-    await clickAndFlush(button(view, "Crawl Now"));
+    await clickAndFlush(button(view, "Crawl…"));
+    await clickAndFlush(button(view, "Crawl now"));
     expect(view.textContent).toContain("Retry crawl");
-    await clickAndFlush(button(view, "Crawl Now"));
-    expect(view.textContent).toContain("View job 88 in Queue");
+    await clickAndFlush(button(view, "Crawl now"));
+    expect(view.textContent).toContain("Show in Queue");
     const posts = requests.mock.calls.filter(([, init]) => init.method === "POST");
     expect(posts.filter(([url]) => url.endsWith("/groups"))).toHaveLength(1);
     const payload = { group_id: "7", group_name: "alt.test.photos", epoch_id: "91", refresh: true };
@@ -1879,7 +1883,7 @@ describe("provider and newsgroup configuration", () => {
     const create = fetchMock.mock.calls.find(([url, init]) => url.endsWith("/providers") && init.method === "POST")!;
     expect(create[1].headers).toMatchObject({ "X-CSRF-Token": "active" });
     expect(JSON.parse(String(create[1].body))).toMatchObject({ port: 563, username: "reader", password: "secret" });
-    expect(view.querySelector('[role="alert"]')?.textContent).toContain("re-enter");
+    expect(view.querySelector('[role="alert"]')?.textContent).toContain("enter the user name and password again");
     await clickAndFlush(button(view, "Edit"));
     expect(input(view, "password").value).toBe("");
     expect(input(view, "username").value).toBe("");
@@ -1905,21 +1909,21 @@ describe("provider and newsgroup configuration", () => {
     expect(view.textContent).toContain("None");
     await openSection(root, "Groups");
     setFieldValue(input(view, "group"), "alt.test");
-    await clickAndFlush(button(view, "Add & Follow Group"));
-    await clickAndFlush(button(view, "Crawl Now"));
+    await clickAndFlush(button(view, "Follow"));
+    await clickAndFlush(button(view, "Crawl now"));
     const bodyFor = (path: string) => JSON.parse(String(fetchMock.mock.calls.find(([url, init]) =>
       url === path && init.method === "POST")![1].body));
     expect(bodyFor("/api/v1/groups")).toEqual({ endpoint_id: "5", group_name: "alt.test", followed: true });
-    await clickAndFlush(button(view, "Browse Group"));
+    await clickAndFlush(button(view, "Browse alt.test"));
     expect(JSON.parse(String(fetchMock.mock.calls.filter(([url]) => url.endsWith("/query")).at(-1)![1].body)).ast.scope).toEqual({scope: "group", value: "7"});
     await openSection(root, "Settings", "Providers");
     expect(bodyFor("/api/v1/jobs")).toEqual({ kind: "header_crawl", payload: { group_name: "alt.test", group_id: "7", epoch_id: "8", refresh: true } });
-    await clickAndFlush(button(view, "Remove / Disable"));
+    await clickAndFlush(button(view, "Remove"));
     expect(fetchMock.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(0);
-    await clickAndFlush(button(view, "Confirm Remove / Disable Provider"));
+    await clickAndFlush(button(view, "Confirm Remove provider"));
     expect(view.textContent).toContain("was disabled");
-    await clickAndFlush(button(view, "Remove / Disable"));
-    await clickAndFlush(button(view, "Confirm Remove / Disable Provider"));
+    await clickAndFlush(button(view, "Remove"));
+    await clickAndFlush(button(view, "Confirm Remove provider"));
     expect(view.textContent).toContain("Provider removed");
     expect(view.querySelector(".provider-table")).toBeNull();
   });
