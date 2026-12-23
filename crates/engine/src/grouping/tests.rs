@@ -99,6 +99,7 @@ fn locks_and_rejections_survive_new_evidence_and_deferral() {
             members: vec![FileId(3), FileId(1)],
             rejected: BTreeSet::from([FileId(2)]),
             sequence_locked: true,
+            kept: false,
             membership_locked: false,
         },
     )]);

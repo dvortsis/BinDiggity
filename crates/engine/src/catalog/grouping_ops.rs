@@ -21,9 +21,33 @@ pub struct GroupingRefreshSummary {
     pub meta: QueryPublicationMeta,
 }
 
+/// Whether the user worked with the set `s`: confirmed, arranged, tagged or bookmarked it, or made a
+/// rule for it. Automatic grouping can add to such a set but never takes a file out of it.
+pub(super) const KEPT_SET: &str = "(s.user_confirmed OR s.sequence_locked OR s.set_tag IS NOT NULL
+    OR EXISTS (SELECT 1 FROM policy_rules r WHERE r.target_kind='real_set' AND r.target_id=s.set_id)
+    OR EXISTS (SELECT 1 FROM bookmarks b WHERE b.target_kind='set' AND b.target_id=s.set_id))";
+
+/// A grouping key as `set_group_keys` and `grouping_rejections` hold it.
+pub(super) fn stored_key(content_type: &str, key: &GroupKey) -> String {
+    format!("{content_type}:{}", key.encode())
+}
+
+pub(super) fn parse_stored_key(content_type: &str, stored: &str) -> Option<GroupKey> {
+    GroupKey::decode(stored.strip_prefix(content_type)?.strip_prefix(':')?)
+}
+
 fn alloc_monotonic_id(
     tx: &rusqlite::Transaction<'_>,
     entity_kind: &str,
+) -> Result<i64, ContractError> {
+    alloc_monotonic_ids(tx, entity_kind, 1)
+}
+
+/// The first of `count` new IDs that follow each other.
+pub(super) fn alloc_monotonic_ids(
+    tx: &rusqlite::Transaction<'_>,
+    entity_kind: &str,
+    count: usize,
 ) -> Result<i64, ContractError> {
     let table_max: i64 = match entity_kind {
         "set_id" => tx
@@ -57,20 +81,20 @@ fn alloc_monotonic_id(
     tx.execute(
         "INSERT INTO monotonic_id_floors(entity_kind, next_id) VALUES(?1, ?2)
          ON CONFLICT(entity_kind) DO UPDATE SET next_id = excluded.next_id",
-        params![entity_kind, next_id + 1],
+        params![entity_kind, next_id + count as i64],
     )
     .map_err(persistence)?;
     Ok(next_id)
 }
 
-fn cleanup_deleted_membership_policy(
+pub(super) fn cleanup_deleted_membership_policy(
     tx: &rusqlite::Transaction<'_>,
     membership_id: i64,
 ) -> Result<(), ContractError> {
-    tx.execute(
+    tx.prepare_cached(
         "DELETE FROM policy_rules WHERE target_kind = 'membership' AND target_id = ?1",
-        [membership_id],
     )
+    .and_then(|mut stmt| stmt.execute([membership_id]))
     .map_err(persistence)?;
     Ok(())
 }
@@ -91,6 +115,15 @@ fn cleanup_deleted_set_policies(
         [set_id],
     )
     .map_err(persistence)?;
+    Ok(())
+}
+
+pub(super) fn delete_set(tx: &rusqlite::Transaction<'_>, set_id: i64) -> Result<(), ContractError> {
+    cleanup_deleted_set_policies(tx, set_id)?;
+    for table in ["set_members", "set_group_keys", "sets"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE set_id = ?1"), [set_id])
+            .map_err(persistence)?;
+    }
     Ok(())
 }
 
@@ -211,7 +244,7 @@ impl SqliteCatalog {
                 Ok(())
             }
         };
-        let clamped_cap = block_cap.clamp(2, 10_000);
+        let clamped_cap = block_cap.clamp(2, super::auto_grouping::MAX_SET_FILES);
         let ct_name = content_type_name(content_type);
         let mut handle = self.lock()?;
         let tx = handle
@@ -227,13 +260,13 @@ impl SqliteCatalog {
         let mut existing_sets = Vec::new();
         {
             let mut stmt = tx
-                .prepare(
-                    "SELECT s.set_id, s.user_confirmed, s.membership_locked, s.sequence_locked, k.group_key
+                .prepare(&format!(
+                    "SELECT s.set_id, {KEPT_SET}, s.membership_locked, s.sequence_locked, k.group_key
                      FROM sets s
                      LEFT JOIN set_group_keys k ON k.set_id = s.set_id
                      WHERE s.content_type = ?1
-                     ORDER BY s.set_id",
-                )
+                     ORDER BY s.set_id"
+                ))
                 .map_err(persistence)?;
             let rows = stmt
                 .query_map([ct_name], |r| {
@@ -255,9 +288,7 @@ impl SqliteCatalog {
         let mut existing_by_key: HashMap<String, (SetId, bool, bool, Vec<FileId>)> = HashMap::new();
         let mut non_keyed_members: HashSet<FileId> = HashSet::new();
 
-        for (raw_set_id, user_confirmed, membership_locked, sequence_locked, raw_key) in
-            existing_sets
-        {
+        for (raw_set_id, kept, membership_locked, sequence_locked, raw_key) in existing_sets {
             check_cancel()?;
             let set_id = SetId(raw_set_id);
             let mut members = Vec::new();
@@ -275,21 +306,19 @@ impl SqliteCatalog {
                 }
             }
             if let Some(key_str) = raw_key
-                && let Some(gk) = GroupKey::decode(&key_str)
+                && let Some(gk) = parse_stored_key(ct_name, &key_str)
             {
                 previous.insert(
                     gk,
                     PreviousGroup {
                         members: members.clone(),
                         membership_locked,
+                        kept,
                         sequence_locked,
                         rejected: BTreeSet::new(),
                     },
                 );
-                existing_by_key.insert(
-                    key_str,
-                    (set_id, membership_locked, user_confirmed, members),
-                );
+                existing_by_key.insert(key_str, (set_id, membership_locked, kept, members));
             } else {
                 // Any legacy or manual set without a GroupKey keeps its existing members reserved.
                 non_keyed_members.extend(members);
@@ -306,7 +335,7 @@ impl SqliteCatalog {
                 .map_err(persistence)?;
             for row in rrows {
                 let (raw_key, raw_fid) = row.map_err(persistence)?;
-                if let Some(gk) = GroupKey::decode(&raw_key) {
+                if let Some(gk) = parse_stored_key(ct_name, &raw_key) {
                     previous
                         .entry(gk)
                         .or_default()
@@ -372,9 +401,9 @@ impl SqliteCatalog {
 
         for (gk, members) in &grouped.groups {
             check_cancel()?;
-            let encoded = gk.encode();
+            let encoded = stored_key(ct_name, gk);
             seen_keys.insert(encoded.clone());
-            if let Some((set_id, membership_locked, _user_confirmed, old_members)) =
+            if let Some((set_id, membership_locked, _kept, old_members)) =
                 existing_by_key.get(&encoded)
             {
                 if !*membership_locked && old_members != members {
@@ -455,19 +484,10 @@ impl SqliteCatalog {
             }
         }
 
-        for (encoded, (set_id, membership_locked, user_confirmed, _)) in &existing_by_key {
+        for (encoded, (set_id, membership_locked, kept, _)) in &existing_by_key {
             check_cancel()?;
-            if !*membership_locked && !*user_confirmed && !seen_keys.contains(encoded) {
-                cleanup_deleted_set_policies(&tx, set_id.get())?;
-                tx.execute("DELETE FROM set_members WHERE set_id = ?1", [set_id.get()])
-                    .map_err(persistence)?;
-                tx.execute(
-                    "DELETE FROM set_group_keys WHERE set_id = ?1",
-                    [set_id.get()],
-                )
-                .map_err(persistence)?;
-                tx.execute("DELETE FROM sets WHERE set_id = ?1", [set_id.get()])
-                    .map_err(persistence)?;
+            if !*membership_locked && !*kept && !seen_keys.contains(encoded) {
+                delete_set(&tx, set_id.get())?;
                 sets_removed += 1;
             }
         }

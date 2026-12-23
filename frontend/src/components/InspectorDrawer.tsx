@@ -83,14 +83,14 @@ function Drawer(props: InspectorDrawerProps) {
 function Grouping({ client, contentType, onStatus, onRefresh, onTransfers }: InspectorDrawerProps) {
   const { run, busy, error } = useOperation();
   const [job, setJob] = useState<DecimalId | null>(null);
-  return <section className="drawer-card" aria-busy={busy}><h3>Sets of {contentType}</h3><p className="muted">Sets are built while groups are crawled. Rebuild them if files that belong together are apart.</p><div className="row-inline">
+  return <section className="drawer-card" aria-busy={busy}><h3>Sets of {contentType}</h3><p className="muted">New files join their sets by themselves. Rebuild the sets if files that belong together are apart.</p><div className="row-inline">
     <button type="button" disabled={busy} onClick={() => run(async () => {
-      const r = await client.refreshGrouping(contentType, 500);
+      const r = await client.refreshGrouping(contentType);
       onStatus(`Sets rebuilt: ${r.sets_created} new, ${r.sets_updated} changed, ${r.sets_removed} removed.`);
       onRefresh();
     })}>Rebuild now</button>
     <button type="button" disabled={busy} onClick={() => run(async () => {
-      const r = await client.enqueueJob({ kind: "grouping_refresh", payload: { content_type: contentType, block_cap: 500 } });
+      const r = await client.enqueueJob({ kind: "grouping_refresh", payload: { content_type: contentType } });
       setJob(r.job_id); onStatus("Rebuilding sets in the background."); onRefresh();
     })}>Rebuild in the background</button>
     {job && <button type="button" onClick={() => onTransfers(job)}>Show in Queue</button>}

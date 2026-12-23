@@ -705,6 +705,7 @@ impl SqliteCatalog {
             "UPDATE crawl_ranges SET state='pruned',updated_at_utc=unixepoch()
              WHERE range_id IN (SELECT range_id FROM temp.prune_ranges)",
         )?;
+        super::forget_files(&tx, "SELECT file_id FROM temp.prune_eligible")?;
         run("DELETE FROM set_members WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)")?;
         run(
             "DELETE FROM file_segments WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)",

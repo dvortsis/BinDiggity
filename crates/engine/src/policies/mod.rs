@@ -1219,6 +1219,7 @@ impl PolicyEngine<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(persistence)?;
+        crate::catalog::forget_files(&tx, &id.to_string())?;
         for sql in [
             "DELETE FROM set_members WHERE file_id=?1",
             "DELETE FROM grouping_rejections WHERE file_id=?1",

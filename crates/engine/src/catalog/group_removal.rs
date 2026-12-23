@@ -199,6 +199,7 @@ fn delete_removal_rows(tx: &Connection) -> Result<(usize, usize, usize, usize), 
         )
         .map_err(persistence)?;
     }
+    super::forget_files(tx, "SELECT file_id FROM removal_files")?;
     for table in [
         "selection_manifest_items",
         "filesystem_operations",
