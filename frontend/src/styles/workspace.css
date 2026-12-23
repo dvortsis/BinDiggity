@@ -326,6 +326,7 @@
 .file-actions { display: grid; gap: 10px; }
 .primary-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .primary-actions > .primary-btn { flex: 1 1 auto; min-height: 46px; font-size: 1rem; border-radius: 12px; }
+.primary-actions > p { flex-basis: 100%; margin: 0; font-size: .85rem; overflow-wrap: anywhere; }
 .media-viewer .primary-actions > .primary-btn { flex: 0 1 auto; }
 .secondary-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .secondary-actions button { min-height: 34px; padding: 0 10px; font-size: .85rem; }

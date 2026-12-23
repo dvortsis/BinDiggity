@@ -134,8 +134,10 @@ impl<'a> Batch<'a> {
             segment_of: db.prepare(
                 "SELECT 1 FROM file_segments s CROSS JOIN files f ON f.file_id=s.file_id
                  WHERE s.article_id=?1 AND s.variant_id=1 AND s.part_number=?2
-                   AND (?3 OR (f.display_filename IS ?4 AND f.normalized_sender IS ?5
-                        AND (?4 IS NOT NULL OR f.normalized_subject IS ?6)))",
+                   AND (?3 OR (f.normalized_sender IS ?5 AND CASE
+                        -- Earlier versions left files of an unknown type without a name.
+                        WHEN f.display_filename IS NULL THEN f.normalized_subject IS ?6
+                        ELSE f.display_filename IS ?4 END))",
             )?,
             match_filename: db.prepare(MATCH_MULTIPART_FILENAME)?,
             match_subject: db.prepare(MATCH_MULTIPART_SUBJECT)?,

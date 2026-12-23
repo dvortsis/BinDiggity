@@ -6,7 +6,7 @@ import type { NzbIntake } from "./NzbIntake";
 import { RepairPanel } from "./RepairPanel";
 import { NzbArchivesView } from "./WorkflowViews";
 import { SectionTabs, ReadStatus, useResource } from "./WorkspacePanels";
-import { useOperation } from "./FileDetails";
+import { downloadStatus, useOperation } from "./FileDetails";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./StorageBackupPanel";
 import { activeJob, type TransfersInventory, type TransferTab } from "./useTransfers";
@@ -248,7 +248,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
             {!running && <div className="job-actions">
               <button type="button" aria-label={`Resume download ${part.dest_rel_path}`} onClick={() => {
                 client.enqueueDownload(part.file_id, part.dest_rel_path)
-                  .then(() => { onStatus(`Queued ${part.dest_rel_path}.`); refresh(); }, err => onStatus(errorText(err, "Could not resume the download.")));
+                  .then(receipt => { onStatus(downloadStatus(receipt, `Queued ${part.dest_rel_path}.`)); refresh(); }, err => onStatus(errorText(err, "Could not resume the download.")));
               }}><PlayIcon size={16} />Resume</button>
               <ConfirmButton ariaLabel={`Discard partial download ${part.dest_rel_path}`} label="Discard" confirmLabel="Discard Parts" target={part.file_id}
                 description={`Delete the ${formatBytes(part.bytes_done)} already downloaded for ${part.dest_rel_path}?`}

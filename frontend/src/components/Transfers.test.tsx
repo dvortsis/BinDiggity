@@ -2,9 +2,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api";
-import type { DurableJobDto, RepairPlanDto } from "../contracts";
+import type { DurableJobDto, FileRowDto, RepairPlanDto } from "../contracts";
 import { exportWarnings, readNzbFile, SupplementalNzb } from "./NzbExchange";
 import type { NzbIntake } from "./NzbIntake";
+import { downloadStatus, FileActions } from "./FileDetails";
 import { jobFailureText, TransfersView } from "./TransfersView";
 import type { TransfersInventory } from "./useTransfers";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -66,6 +67,28 @@ describe("downloads", () => {
     await click("Check PAR2 Repair");
     expect(host.textContent).toContain("not enough recovery blocks");
     expect(host.textContent).not.toContain("Start Repair");
+  });
+
+  it("says when files were downloaded before", () => {
+    const queued = "Queued 1 download job(s) for a.rar.";
+    const files = (n: number) => Array.from({ length: n }, (_, i) => ({ file_id: String(i), managed_rel_path: `downloads/${i}.rar` }));
+    expect(downloadStatus({ jobs: [job({})] }, queued)).toBe(queued);
+    expect(downloadStatus({ jobs: [job({})], already_downloaded: files(1) }, queued)).toBe(queued + " 1 file was already downloaded.");
+    expect(downloadStatus({ jobs: [], already_downloaded: files(1) }, queued)).toBe("Already downloaded: downloads/0.rar");
+    expect(downloadStatus({ jobs: [], already_downloaded: files(3) }, queued)).toBe("All 3 files are already downloaded.");
+  });
+
+  it("keeps the note about a finished copy on the page", async () => {
+    const already_downloaded = [{ file_id: "4", managed_rel_path: "downloads/notes.nfo" }];
+    const client = { enqueueDownload: vi.fn().mockResolvedValue({ jobs: [], already_downloaded }) } as unknown as ApiClient;
+    const onStatus = vi.fn(), onRefresh = vi.fn(), other = vi.fn();
+    const file = { file_id: "4", display_filename: "notes.nfo", content_type: "unidentified" } as FileRowDto;
+    render(<FileActions file={file} client={client} onStatus={onStatus} onRefresh={onRefresh}
+      onProtect={other} onViewJob={other} onUnavailable={other} onUndoNotice={other} />);
+    await click("Download");
+    expect(host.textContent).toContain("Already downloaded: downloads/notes.nfo");
+    expect(onStatus).toHaveBeenCalledWith("Already downloaded: downloads/notes.nfo");
+    expect(onRefresh).not.toHaveBeenCalled(); // It would replace the status.
   });
 
   it("resumes or discards an interrupted download, but not a running one", async () => {

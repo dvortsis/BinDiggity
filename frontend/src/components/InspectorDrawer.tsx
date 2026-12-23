@@ -6,7 +6,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import { formatBytes } from "./StorageBackupPanel";
-import { ArchiveMembers, CompletenessBadge, FileActions, FileMetadata, FileTypeIcon, PhotoThumbnail, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
+import { ArchiveMembers, CompletenessBadge, FileActions, FileMetadata, FileTypeIcon, PhotoThumbnail, downloadStatus, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
 import { DuplicateEvidence, MediaFacts } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, ExternalIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
@@ -203,7 +203,7 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
         if (!mounted.current) return;
         const receipt = await client.enqueueManifestDownload(manifest.manifest_id);
         if (!mounted.current) return;
-        setQueuedJob(receipt.jobs[0]?.job_id ?? null); onStatus(`Queued ${receipt.jobs.length} jobs for ${name}.`); onRefresh();
+        setQueuedJob(receipt.jobs[0]?.job_id ?? null); onStatus(downloadStatus(receipt, `Queued ${receipt.jobs.length} jobs for ${name}.`)); if (receipt.jobs.length || !receipt.already_downloaded?.length) onRefresh();
       }}/>
       <button type="button" ref={menuTrigger} className="split-toggle" popoverTarget={menuId} aria-label="More download options"><ChevronDownIcon size={16} /></button>
       <div id={menuId} popover="auto" className="panel browse-popover menu-popover" aria-label="Set download options">

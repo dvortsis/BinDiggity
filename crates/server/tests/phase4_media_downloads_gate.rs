@@ -588,10 +588,17 @@ async fn primary_fill_download_and_events_gate() {
             "downloads/fill.jpg",
         ),
     ] {
-        let job = client.post(downloads, request).await;
+        let job = client.post(downloads, request.clone()).await;
         assert_eq!(job.status, 201);
         client.succeeded(&job.json()["jobs"][0]["job_id"]).await;
         assert_eq!(fs::read(root.path().join(rel)).unwrap(), bytes);
+        // Asked again, nothing is queued for a file that is already there.
+        let again = client.post(downloads, request).await.json();
+        assert_eq!(again["jobs"], json!([]));
+        assert_eq!(
+            again["already_downloaded"],
+            json!([{"file_id":download,"managed_rel_path":rel}])
+        );
         let listing = client.get(downloads).await.json();
         let row = listing["local_copies"]
             .as_array()
