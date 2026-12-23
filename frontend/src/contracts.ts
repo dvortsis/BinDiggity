@@ -1097,6 +1097,30 @@ export interface PlaybackPlanDto {
   height: number | null;
   transcode_available: boolean;
   transcode_enabled: boolean;
+  original_plays: boolean;
+  /** Conversion sizes that are not larger than the picture, largest first. */
+  sizes: PictureSize[];
+  converted_to: PictureSize | null;
+}
+export type PictureSize = "720p" | "480p" | "360p";
+export type PictureChoice = "auto" | "original" | PictureSize;
+export interface SubtitleTrackDto {
+  id: string;
+  language: string | null;
+  title: string | null;
+  default: boolean;
+  forced: boolean;
+  /** The name of a subtitle file beside the video. Null for a track inside it. */
+  file: string | null;
+  /** False for subtitles that are pictures. */
+  playable: boolean;
+}
+export interface SubtitleListDto {
+  /** Whether the tracks inside the video are known, or what finding them would take. */
+  inside: "ready" | "fetch" | "too_large" | "unavailable" | "not_installed";
+  /** The whole video is on the server, so only the way from there can be slow. */
+  local: boolean;
+  tracks: SubtitleTrackDto[];
 }
 export interface PlaybackSeekDto { requested_ms: number; actual_ms: number }
 export interface PlaybackPolicyDto { remux: boolean; transcode: boolean }

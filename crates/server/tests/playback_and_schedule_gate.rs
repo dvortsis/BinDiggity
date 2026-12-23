@@ -1,8 +1,10 @@
 //! Playback plans and generated streams (`MRC-020` to `MRC-022`), with a scripted engine, and the
 //! schedule and prefetch endpoints (`AID-013` to `AID-015`, `AID-018`).
-use bindiggity_contracts::{ContractError, FileId};
+use bindiggity_contracts::{ContentType, ContractError, FileId};
+use bindiggity_engine::catalog::IngestRecord;
 use bindiggity_engine::media::playback::{
-    MediaInfo, MediaInput, PlaybackEngine, RunningStream, StreamRecipe, VideoInfo,
+    MediaInfo, MediaInput, PlaybackEngine, Quality, RunningStream, StreamRecipe, SubtitleTrack,
+    VideoInfo,
 };
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager};
 use serde_json::{Value, json};
@@ -27,6 +29,7 @@ struct Engine {
     running: Arc<AtomicUsize>,
     streams: Mutex<Vec<(StreamRecipe, u64)>>,
     no_duration: AtomicBool,
+    subtitles_read: Mutex<Vec<(Vec<u8>, Option<u32>)>>,
 }
 
 /// Produces bytes until it is stopped, like a long video.
@@ -74,6 +77,19 @@ impl PlaybackEngine for Engine {
                 reordered: false,
             }),
             audio_codec: Some("aac".into()),
+            subtitles: vec![
+                SubtitleTrack {
+                    stream: 2,
+                    codec: "subrip".into(),
+                    language: Some("eng".into()),
+                    ..Default::default()
+                },
+                SubtitleTrack {
+                    stream: 3,
+                    codec: "hdmv_pgs_subtitle".into(),
+                    ..Default::default()
+                },
+            ],
         })
     }
     fn keyframe_before(
@@ -108,6 +124,20 @@ impl PlaybackEngine for Engine {
             output: Box::new(Endless(stopped.clone())),
             stop: Box::new(Stop(stopped, self.running.clone())),
         })
+    }
+    fn subtitles(
+        &self,
+        input: &MediaInput,
+        stream: Option<u32>,
+        _: Duration,
+    ) -> Result<Vec<u8>, ContractError> {
+        let MediaInput::Memory(bytes) = input else {
+            self.subtitles_read.lock().unwrap().push((vec![], stream));
+            return Ok(b"WEBVTT\n\n00:09.000 --> 00:12.000\nInside\n".to_vec());
+        };
+        let read = (bytes.to_vec(), stream);
+        self.subtitles_read.lock().unwrap().push(read);
+        Ok(b"WEBVTT\n\n00:01.000 --> 00:02.000\nBeside\n".to_vec())
     }
 }
 
@@ -328,6 +358,141 @@ async fn a_generated_stream_ends_when_replaced_left_or_revoked() {
     assert_eq!(status, 200);
     ends(signed_out).await;
     until_running(&engine, 0).await;
+}
+
+#[tokio::test]
+async fn a_chosen_size_is_converted_only_when_that_is_allowed() {
+    let (f, engine) = with_engine().await;
+    let c = &f.client;
+    let small = format!("{MKV}&quality=360p");
+    let plan = c.get(&format!("/api/v1/playback/1?{MKV}")).await.json();
+    assert_eq!(
+        (&plan["mode"], &plan["sizes"], &plan["original_plays"]),
+        (&json!("remux"), &json!(["480p", "360p"]), &json!(true))
+    );
+    let plan = c.get(&format!("/api/v1/playback/1?{small}")).await.json();
+    assert_eq!(plan["status"], "unsupported");
+    let refused = c.get(&format!("/api/v1/playback/1/stream?{small}")).await;
+    assert_eq!(refused.status, 503);
+    c.post(
+        "/api/v1/settings/playback",
+        json!({"remux":true,"transcode":true}),
+    )
+    .await;
+    let plan = c.get(&format!("/api/v1/playback/1?{small}")).await.json();
+    assert_eq!(
+        (&plan["mode"], &plan["converted_to"]),
+        (&json!("transcode"), &json!("360p"))
+    );
+    // A converted picture starts exactly where it was asked to.
+    let seek = c
+        .get(&format!("/api/v1/playback/1/seek?{small}&t_ms=9500"))
+        .await;
+    assert_eq!(seek.json()["actual_ms"], 9_500);
+    let refused = c
+        .get(&format!("/api/v1/playback/1?{MKV}&quality=4000p"))
+        .await;
+    assert_eq!(refused.status, 400);
+    let mut socket = request_stream(&f, 1, &small, "bytes=0-").await.0;
+    socket.read_u8().await.unwrap();
+    assert_eq!(engine.streams.lock().unwrap()[0].0.quality, Quality::P360);
+}
+
+#[tokio::test]
+async fn subtitles_are_listed_read_once_and_moved_to_the_start_of_the_stream() {
+    let (f, engine) = with_engine().await;
+    let c = &f.client;
+    // The files of one upload: a video and a subtitle file with its name.
+    let (_, _, epoch) = f
+        .state
+        .catalog
+        .ensure_provider_group_epoch("sim", "localhost", 563, "alt.test")
+        .unwrap();
+    for (id, name, content_type) in [
+        (101, "trip.mkv", ContentType::Videos),
+        (102, "trip.de.srt", ContentType::Unidentified),
+    ] {
+        f.state
+            .catalog
+            .ingest_batch(&[IngestRecord {
+                message_id: Some(format!("<{id}@test.invalid>")),
+                subject: format!("\"{name}\" yEnc (1/1)"),
+                sender: Some("a".into()),
+                post_date_utc: Some(1_700_000_000 + id),
+                declared_bytes: Some(7),
+                epoch_id: epoch,
+                article_number: 1_000 + id,
+                observed_at_utc: 1_700_000_000,
+                file_id: FileId(id),
+                filename: Some(name.into()),
+                content_type,
+                known_bytes: Some(7),
+                part_number: 1,
+                range_start: 0,
+                range_end: 6,
+            }])
+            .unwrap();
+        FilesystemIntentManager::new(&f.root, &f.state.catalog)
+            .publish(FileId(id), DestinationRoot::Cache, name, &b"a video"[..])
+            .unwrap();
+    }
+    let list = c.get("/api/v1/playback/101/subtitles").await.json();
+    assert_eq!(
+        (&list["inside"], &list["local"]),
+        (&json!("ready"), &json!(true))
+    );
+    let tracks: Vec<_> = list["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["id"].clone(),
+                t["language"].clone(),
+                t["playable"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tracks,
+        [
+            (json!("s2"), json!("eng"), json!(true)),
+            (json!("s3"), Value::Null, json!(false)),
+            (json!("f102"), json!("de"), json!(true)),
+        ]
+    );
+
+    let read = |track: &'static str| async move {
+        c.get(&format!("/api/v1/playback/101/subtitles/{track}"))
+            .await
+    };
+    let moved = read("s2.vtt?start_ms=10000").await;
+    assert_eq!(moved.status, 200);
+    assert_eq!(
+        moved.header("content-type"),
+        Some("text/vtt; charset=utf-8")
+    );
+    assert_eq!(moved.header("cache-control"), Some("private, no-store"));
+    assert_eq!(
+        String::from_utf8_lossy(&moved.body),
+        "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nInside\n\n"
+    );
+    assert_eq!(read("s2.vtt").await.status, 200);
+    assert_eq!(read("f102.vtt").await.status, 200);
+    assert_eq!(
+        *engine.subtitles_read.lock().unwrap(),
+        [(vec![], Some(2)), (b"a video".to_vec(), None)]
+    );
+    // A picture subtitle, a stream that is none, a file that is not beside it, and nonsense.
+    for refused in [
+        "s3.vtt", "s0.vtt", "f3.vtt", "s2", "x2.vtt", "s-1.vtt", ".vtt",
+    ] {
+        assert_eq!(read(refused).await.status, 404, "{refused}");
+    }
+    c.post("/api/v1/files/102/block", json!({})).await;
+    assert_eq!(read("f102.vtt").await.status, 403);
+    let list = c.get("/api/v1/playback/101/subtitles").await.json();
+    assert_eq!(list["tracks"].as_array().unwrap().len(), 2);
 }
 
 /// A media element whose stream was replaced asks for the rest of it. That must not end the

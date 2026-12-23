@@ -1,10 +1,15 @@
+import type { PictureChoice, PictureSize } from "../contracts";
+
 /** Buffer control (MRC-021). Starting points in seconds of playable media; both are tuning candidates. */
 export const BUFFER_TARGET_SECS = 8;
 export const BUFFER_HIGH_SECS = 20;
 /** A hold never outlives this, so an unknown or stuck rate cannot stop playback for good. */
 export const MAX_HOLD_MS = 15_000;
-const STALL_WINDOW_MS = 60_000;
+/** A hold and the playback that it buys take about 40 s at two thirds of the needed rate, so a minute sees only one stall. */
+const STALL_WINDOW_MS = 180_000;
 const STALLS_BEFORE_NOTICE = 3;
+/** Fewer are enough when the last hold filled more slowly than the video plays. */
+const SLOW_STALLS_BEFORE_NOTICE = 2;
 
 export type PlaybackStatus = "preparing" | "partial" | "buffering" | "playing" | "paused" | "seeking" |
   "unsupported" | "unavailable" | "blocked" | "failed";
@@ -35,10 +40,10 @@ export function resumeTarget(fillRate: number | null, remaining: number): number
 /** Reports when stalls are frequent enough that waiting is not going to fix playback. */
 export class StallTracker {
   private times: number[] = [];
-  record(nowMs: number): boolean {
+  record(nowMs: number, slowFill = false): boolean {
     this.times = this.times.filter(at => nowMs - at < STALL_WINDOW_MS);
     this.times.push(nowMs);
-    return this.times.length >= STALLS_BEFORE_NOTICE;
+    return this.times.length >= (slowFill ? SLOW_STALLS_BEFORE_NOTICE : STALLS_BEFORE_NOTICE);
   }
   reset() { this.times = []; }
 }
@@ -67,4 +72,20 @@ export function formatTime(seconds: number | null): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   const hours = Math.floor(whole / 3600);
   return (hours ? `${hours}:${pad(Math.floor(whole / 60) % 60)}` : String(Math.floor(whole / 60))) + ":" + pad(whole % 60);
+}
+
+const PICTURE_KEY = "bindiggity.picture";
+/** The picture chosen in this browser session. A separate viewer window starts with a copy of it. */
+export function savedPicture(): PictureChoice {
+  try {
+    const saved = sessionStorage.getItem(PICTURE_KEY);
+    return saved === "original" || saved === "720p" || saved === "480p" || saved === "360p" ? saved : "auto";
+  } catch { return "auto"; }
+}
+export function savePicture(choice: PictureChoice) {
+  try { sessionStorage.setItem(PICTURE_KEY, choice); } catch { /* Storage may be disabled. */ }
+}
+/** The next conversion size below the one that plays. `sizes` runs from large to small, and null plays the original. */
+export function smallerSize(sizes: readonly PictureSize[], playing: PictureSize | null): PictureSize | null {
+  return sizes[playing === null ? 0 : sizes.indexOf(playing) + 1] ?? null;
 }

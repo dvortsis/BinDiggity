@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
-import type { FileRowDto, PlaybackPlanDto } from "../contracts";
+import type { FileRowDto, PictureChoice, PictureSize, PlaybackPlanDto } from "../contracts";
 import { FileMetadata, fileName } from "../components/FileDetails";
 import { PauseIcon, PlayIcon } from "../components/Icons";
 import type { PlaybackPosition } from "./handoff";
-import { bufferedAhead, formatTime, MAX_HOLD_MS, prefersDirect, resumeTarget, StallTracker, STATUS_LABELS, supportedCodecs,
-  type PlaybackStatus } from "./playback";
+import { bufferedAhead, formatTime, MAX_HOLD_MS, prefersDirect, resumeTarget, savedPicture, savePicture, smallerSize, StallTracker, STATUS_LABELS,
+  supportedCodecs, type PlaybackStatus } from "./playback";
+import { QualityMenu, SubtitleMenu } from "./PlayerMenus";
+import { languageCode, trackLabel } from "./subtitles";
+import { useSubtitles } from "./useSubtitles";
 
 const SCRUB_DELAY_MS = 250;
 const CUT_OFF_SECS = 3;
@@ -72,14 +75,24 @@ function useLive() {
   return live;
 }
 
-type Source = { mode: "direct"; url: string } | { mode: "remux" | "transcode"; url: string; base: number };
+type Source = { mode: "direct"; url: string } | { mode: "remux" | "transcode"; url: string; base: number; size: PictureSize | null };
 /** `id` differs for every opening, so that opening the same address again loads it again. */
 type OpenSource = Source & { id: number };
+const isSize = (picture: PictureChoice): picture is PictureSize => picture !== "auto" && picture !== "original";
 
 function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, position }: MediaPlayerProps) {
   const [plan, setPlan] = useState<PlaybackPlanDto | null>(null);
+  // A size chosen before applies to this video too, so the file itself is not opened first.
+  const [startsDirect] = useState(() => prefersDirect(file.extension) && !isSize(savedPicture()));
+  const [choice, setChoice] = useState(savedPicture);
+  /** What the open stream was asked for. "Auto" becomes a size after a step down. */
+  const picture = useRef<PictureChoice>(choice);
+  const [stepped, setStepped] = useState<PictureSize | null>(null);
+  const [mayStep, setMayStep] = useState(true);
+  const [lookingAtVideo, setLookingAtVideo] = useState(false);
+  const directHasFailed = useRef(false);
   const [source, setSource] = useState<OpenSource | null>(() =>
-    prefersDirect(file.extension) ? { mode: "direct", url: client.mediaUrl(file.file_id), id: 0 } : null);
+    startsDirect ? { mode: "direct", url: client.mediaUrl(file.file_id), id: 0 } : null);
   const openings = useRef(0);
   const open = useCallback((next: Source) => setSource({ ...next, id: ++openings.current }), []);
   const [status, setStatus] = useState<PlaybackStatus>("preparing");
@@ -97,6 +110,8 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
   const reopened = useRef<number | null>(null);
   const stalls = useRef(new StallTracker());
   const hold = useRef<number | null>(null);
+  /** Seconds of video that arrived in each second of the last hold. */
+  const fillRate = useRef<number | null>(null);
   /** Whether this source has played since it was opened or moved. Until then, waiting is not a stall. */
   const underway = useRef(false);
   const base = source && source.mode !== "direct" ? source.base : 0;
@@ -124,12 +139,9 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     window.clearTimeout(scrub.current);
     if (hold.current !== null) window.clearInterval(hold.current);
   }, []);
-  // The element is created before React applies volume, so restore it on mount and on each new source.
-  useLayoutEffect(() => {
-    if (!video.current || !initial) return;
-    video.current.volume = initial.volume;
-    video.current.muted = initial.muted;
-  }, [source, initial]);
+  // Every source gets a new element, so carry the sound settings over to it.
+  const sound = useRef({ volume: initial?.volume ?? 1, muted: initial?.muted ?? false });
+  useLayoutEffect(() => { if (video.current) Object.assign(video.current, sound.current); }, [source]);
 
   const failed = status === "unsupported" || status === "unavailable" || status === "blocked" || status === "failed";
   // A removed element keeps its connection and asks for the rest of its stream, so make it let go.
@@ -141,15 +153,15 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     return () => { v.removeAttribute("src"); v.load(); };
   }, [source, failed]);
 
-  const openGenerated = useCallback(async (mode: "remux" | "transcode", seconds: number) => {
+  const openGenerated = useCallback(async (mode: "remux" | "transcode", seconds: number, size: PictureSize | null) => {
     const generation = ++seekGeneration.current;
     releaseHold(false);
     setStatus(seconds > 0 ? "seeking" : "preparing"); setTarget(seconds);
     try {
       // A copied stream can only start on a keyframe, so ask where it will really begin.
-      const actual = seconds > 0 ? (await client.planSeek(file.file_id, supportedCodecs(), Math.round(seconds * 1000))).actual_ms / 1000 : 0;
+      const actual = seconds > 0 ? (await client.planSeek(file.file_id, supportedCodecs(), Math.round(seconds * 1000), picture.current)).actual_ms / 1000 : 0;
       if (generation !== seekGeneration.current || !live.current) return;
-      open({ mode, base: actual, url: client.playbackStreamUrl(file.file_id, supportedCodecs(), Math.round(actual * 1000)) });
+      open({ mode, size, base: actual, url: client.playbackStreamUrl(file.file_id, supportedCodecs(), Math.round(actual * 1000), picture.current) });
     } catch (err) {
       if (generation !== seekGeneration.current || !live.current) return;
       setTarget(null); setStatus("failed"); setNote(errorText(err, "Could not move to that position."));
@@ -158,14 +170,28 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
 
   const choosePlan = useCallback(async (directFailed: boolean) => {
     const generation = ++seekGeneration.current;
+    directHasFailed.current ||= directFailed;
     setBusy(true);
     try {
-      const next = await client.getPlaybackPlan(file.file_id, supportedCodecs(), directFailed);
+      const ask = () => client.getPlaybackPlan(file.file_id, supportedCodecs(), directHasFailed.current, picture.current);
+      let next = await ask();
+      if (generation === seekGeneration.current && next.status === "unsupported" && picture.current !== "auto") {
+        // The choice was made for another video, or conversion was switched off since.
+        picture.current = "auto";
+        if (live.current) { setChoice("auto"); setStepped(null); }
+        next = await ask();
+      }
       if (generation !== seekGeneration.current || !live.current) return;
       setPlan(next); setNote(next.reason ?? "");
       if (next.status !== "ready") { setSource(null); setStatus(next.status); return; }
+      const { source: active } = current.current;
+      // The choice may lead to what is playing already.
+      if (active && active.mode === next.mode && (active.mode === "direct" || active.size === next.converted_to)) {
+        setTarget(null); setStatus(video.current?.paused === false ? "playing" : "paused");
+        return;
+      }
       if (next.mode === "direct") open({ mode: "direct", url: client.mediaUrl(file.file_id) });
-      else void openGenerated(next.mode, wanted.current.time);
+      else void openGenerated(next.mode, wanted.current.time, next.converted_to);
     } catch (err) {
       if (generation !== seekGeneration.current || !live.current) return;
       setSource(null);
@@ -173,12 +199,52 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       setNote(err instanceof ApiError ? err.message : "");
     } finally { if (live.current) setBusy(false); }
   }, [client, file.file_id, live, open, openGenerated]);
-  useEffect(() => { if (!prefersDirect(file.extension)) void choosePlan(false); }, [choosePlan, file.extension]);
+  useEffect(() => { if (!startsDirect) void choosePlan(false); }, [choosePlan, startsDirect]);
+
+  function show(next: PictureChoice) {
+    const v = video.current;
+    if (v && !v.paused) wanted.current.playing = true;
+    picture.current = next;
+    stalls.current.reset(); fillRate.current = null; setStruggling(false);
+    void choosePlan(false);
+  }
+  function chooseQuality(next: PictureChoice) {
+    savePicture(next); setChoice(next); setStepped(null);
+    show(next);
+  }
+  /** After repeated stalls: a smaller picture helps when the whole video is on the server, but not when that still fetches it. */
+  async function stepDown() {
+    const { source: active } = current.current;
+    if (choice !== "auto" || !mayStep || !active) { setStruggling(true); return; }
+    try {
+      let now = plan;
+      if (active.mode === "direct") {
+        if (!(await client.getSubtitles(file.file_id)).local) { if (live.current) setStruggling(true); return; }
+        now = await client.getPlaybackPlan(file.file_id, supportedCodecs());
+      }
+      if (!live.current || current.current.source !== active) return;
+      setPlan(now);
+      const smaller = now?.transcode_enabled ? smallerSize(now.sizes, active.mode === "direct" ? null : active.size) : null;
+      if (!smaller) { setStruggling(true); return; }
+      setStepped(smaller); show(smaller);
+    } catch { if (live.current) setStruggling(true); }
+  }
+  /** The menu needs to know the picture. A video that plays directly has not been looked at. */
+  async function lookAtVideo() {
+    if (plan || lookingAtVideo) return;
+    setLookingAtVideo(true);
+    try {
+      const next = await client.getPlaybackPlan(file.file_id, supportedCodecs());
+      if (live.current) setPlan(known => known ?? next);
+    } catch { /* The menu keeps the choices that need no look. */ } finally { if (live.current) setLookingAtVideo(false); }
+  }
+  const subtitles = useSubtitles(client, file.file_id, !!source);
+  const subtitleStart = source && source.mode !== "direct" ? Math.round(source.base * 1000) : 0;
 
   function startHold() {
     const v = video.current;
     if (!v || !underway.current || hold.current !== null || v.seeking || v.ended) return;
-    if (stalls.current.record(performance.now())) setStruggling(true);
+    if (stalls.current.record(performance.now(), fillRate.current !== null && fillRate.current < 1)) void stepDown();
     v.pause();
     const since = performance.now();
     const from = bufferedAhead(v.buffered, v.currentTime);
@@ -188,6 +254,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       const elapsed = performance.now() - since;
       const total = Number.isFinite(v.duration) ? v.duration : current.current.duration === null ? Infinity : current.current.duration - current.current.base;
       const rate = elapsed > 500 ? (ahead - from) / (elapsed / 1000) : null;
+      if (rate !== null) fillRate.current = rate;
       if (ahead > last.ahead) last = { ahead, at: performance.now() };
       // A paused player may stop loading before the target. It says that it has enough, so believe it.
       const settled = v.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA && performance.now() - last.at > SETTLED_MS;
@@ -210,7 +277,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     if (v && !v.paused) wanted.current.playing = true;
     setTarget(bounded); setStatus("seeking");
     window.clearTimeout(scrub.current);
-    scrub.current = window.setTimeout(() => void openGenerated(active.mode as "remux" | "transcode", bounded), SCRUB_DELAY_MS);
+    scrub.current = window.setTimeout(() => void openGenerated(active.mode, bounded, active.size), SCRUB_DELAY_MS);
   }
 
   /** Continues a generated stream that stopped, once in a while. A stream that keeps stopping has failed. */
@@ -219,7 +286,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     const at = performance.now();
     if (active && active.mode !== "direct" && (reopened.current === null || at - reopened.current > REOPEN_AFTER_MS)) {
       reopened.current = at;
-      void openGenerated(active.mode, wanted.current.time);
+      void openGenerated(active.mode, wanted.current.time, active.size);
     } else { setStatus("failed"); setNote("The converted stream stopped. Retry, or download the file."); }
   }
 
@@ -229,11 +296,22 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     try {
       const settings = await client.getPlaybackSettings();
       await client.savePlaybackSettings({ ...settings.policy, transcode: true });
-      if (live.current) { setStatus("preparing"); void choosePlan(true); }
+      if (!live.current) return;
+      setStruggling(false);
+      if (source && !failed) {
+        // The video plays, so only offer the sizes now.
+        setPlan(known => known && { ...known, transcode_enabled: true }); setBusy(false);
+      } else { setStatus("preparing"); void choosePlan(true); }
     } catch (err) {
       if (live.current) { setNote(errorText(err, "Could not turn on conversion.")); setBusy(false); }
     }
   }
+  const menus = subtitles.list && subtitles.list.inside !== "not_installed" && <>
+    <SubtitleMenu list={subtitles.list} looking={subtitles.looking} selected={subtitles.selected} state={subtitles.state}
+      onSelect={subtitles.select} onOpen={subtitles.open} />
+    <QualityMenu plan={plan} looking={lookingAtVideo} choice={choice} current={source && source.mode !== "direct" ? source.size : null} busy={busy}
+      onChoose={chooseQuality} onOpen={() => void lookAtVideo()} onAllow={() => void allowConversion()} /></>;
+  const offerConversion = struggling && choice === "auto" && mayStep && !!plan?.sizes.length && !plan.transcode_enabled;
   return <div className="video-player">
     {source && !failed && <video ref={video} key={source.id} src={source.url} poster={client.storedThumbnailUrl(file.file_id)} aria-label={fileName(file)} preload={source.mode === "direct" ? "metadata" : "auto"}
       controls={source.mode === "direct"} playsInline
@@ -251,6 +329,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       onPlaying={() => { underway.current = true; releaseHold(false); setTarget(null); setPlaying(true); setStatus("playing"); wanted.current.playing = true; }}
       onPause={() => { setPlaying(false); if (hold.current === null) { setStatus("paused"); wanted.current.playing = false; } }}
       onWaiting={startHold}
+      onVolumeChange={e => { sound.current = { volume: e.currentTarget.volume, muted: e.currentTarget.muted }; }}
       onEnded={e => {
         releaseHold(false);
         // A generated stream has no length of its own, so an early end means that it was cut off.
@@ -261,36 +340,46 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
         releaseHold(false); onSessionCheck();
         if (source.mode === "direct") { setStatus("preparing"); void choosePlan(true); }
         else reopen();
-      }} />}
+      }}>
+      {subtitles.track && <SubtitleTrack key={subtitles.track.id + ":" + subtitleStart} url={client.subtitleUrl(file.file_id, subtitles.track.id, subtitleStart)}
+        label={trackLabel(subtitles.track)} language={languageCode(subtitles.track.language)} onState={subtitles.setState} />}
+    </video>}
     {source && !failed && source.mode !== "direct" && <GeneratedControls {...{ playing, now: target ?? now, duration }}
       onToggle={() => {
         const v = video.current;
         if (!v) return;
         releaseHold(false);
         if (v.paused) void v.play()?.catch(() => {}); else v.pause();
-      }} onSeek={seekGenerated} video={video} />}
+      }} onSeek={seekGenerated} video={video}>{menus}</GeneratedControls>}
+    {source?.mode === "direct" && !failed && menus && <div className="player-options">{menus}</div>}
     {failed ? <div role="alert" className="media-failure"><p>Media unavailable.</p>
       <p><strong>{STATUS_LABELS[status]}</strong>{note && " · " + note}</p>
       <div className="row-inline"><button type="button" disabled={busy} onClick={() => {
         setStatus("preparing"); setNote("");
-        if (prefersDirect(file.extension) && !plan) open({ mode: "direct", url: client.mediaUrl(file.file_id) });
+        if (startsDirect && !plan) open({ mode: "direct", url: client.mediaUrl(file.file_id) });
         else { setSource(null); void choosePlan(!!plan); }
       }}>Retry media</button>
         {status === "unsupported" && canConvert && <button type="button" className="primary-btn" disabled={busy} onClick={allowConversion}>Allow video conversion</button>}</div>
     </div> : <StatusLine status={status} note={status === "seeking" && target !== null ? "Moving to " + formatTime(target) : undefined} />}
-    {struggling && !failed && <p className="playback-notice" role="status">This source is slower than the video. You can wait, or download the file and watch it afterwards.
+    {stepped && !struggling && !failed && <p className="playback-notice" role="status">Switched to {stepped} because the video kept stopping.
+      <button type="button" onClick={() => { setMayStep(false); setStepped(null); show("auto"); }}>Go back</button></p>}
+    {struggling && !failed && <p className="playback-notice" role="status">{offerConversion
+      ? "The video keeps stopping. A smaller picture may help, but converting videos is off."
+      : "This source is slower than the video. You can wait, or download the file and watch it afterwards."}
+      {offerConversion && <button type="button" disabled={busy} onClick={() => void allowConversion()}>Allow video conversion</button>}
       <button type="button" onClick={() => { stalls.current.reset(); setStruggling(false); }}>Dismiss</button></p>}
     {source && <details><summary>Playback details</summary><dl className="stat-grid">{[
       ["Method", source.mode === "direct" ? "Direct" : source.mode === "remux" ? "Repackaged, not re-encoded" : "Converted while playing"],
       ["Container", plan?.container], ["Video", plan?.video_codec], ["Audio", plan?.audio_codec],
+      ["Converted to", source.mode === "direct" ? null : source.size],
       ["Size", plan?.width && plan.height ? `${plan.width} × ${plan.height}` : null],
     ].map(([label, value]) => value && <div className="stat-row" key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl></details>}
   </div>;
 }
 
-function GeneratedControls({ playing, now, duration, onToggle, onSeek, video }: {
+function GeneratedControls({ playing, now, duration, onToggle, onSeek, video, children }: {
   playing: boolean; now: number; duration: number | null; onToggle: () => void; onSeek: (seconds: number) => void;
-  video: RefObject<HTMLVideoElement | null>;
+  video: RefObject<HTMLVideoElement | null>; children?: ReactNode;
 }) {
   const [volume, setVolume] = useState(() => video.current?.volume ?? 1);
   const seekNote = useId();
@@ -306,5 +395,24 @@ function GeneratedControls({ playing, now, duration, onToggle, onSeek, video }: 
       setVolume(next);
       if (video.current) { video.current.volume = next; video.current.muted = next === 0; }
     }} />
+    {children && <div className="player-options">{children}</div>}
   </div>;
+}
+
+/** React does not report whether a track could be read, and a track shows nothing until its mode says so. */
+function SubtitleTrack({ url, label, language, onState }: {
+  url: string; label: string; language: string | null; onState: (state: "loading" | "shown" | "failed") => void;
+}) {
+  const track = useRef<HTMLTrackElement>(null);
+  useLayoutEffect(() => {
+    const element = track.current!;
+    const loaded = () => onState("shown");
+    const failed = () => onState("failed");
+    onState("loading");
+    element.addEventListener("load", loaded);
+    element.addEventListener("error", failed);
+    if (element.track) element.track.mode = "showing";
+    return () => { element.removeEventListener("load", loaded); element.removeEventListener("error", failed); };
+  }, [onState]);
+  return <track ref={track} kind="subtitles" src={url} label={label} srcLang={language ?? undefined} />;
 }

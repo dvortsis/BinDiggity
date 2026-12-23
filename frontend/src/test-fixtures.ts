@@ -1,4 +1,4 @@
-import type { BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, ThumbnailSettingsDto, WorkScheduleResponse } from "./contracts";
+import type { BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, SubtitleListDto, ThumbnailSettingsDto, WorkScheduleResponse } from "./contracts";
 
 export const workSchedule: WorkScheduleResponse = {
   schedule: {
@@ -22,7 +22,9 @@ export const playbackSettings: PlaybackSettingsDto = {
 export const playbackPlan: PlaybackPlanDto = {
   status: "ready", mode: "remux", reason: null, duration_ms: 60_000, container: "matroska,webm",
   video_codec: "h264", audio_codec: "aac", width: 640, height: 480, transcode_available: false, transcode_enabled: false,
+  original_plays: true, sizes: ["480p", "360p"], converted_to: null,
 };
+export const noSubtitles: SubtitleListDto = { inside: "ready", local: true, tracks: [] };
 
 export const videoFile = {
   file_id: "9", content_type: "videos", display_filename: "holiday.mkv", extension: "mkv",

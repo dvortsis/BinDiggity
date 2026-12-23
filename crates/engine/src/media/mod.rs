@@ -2,6 +2,7 @@
 pub mod facts;
 pub mod playback;
 pub mod probe;
+pub mod subtitles;
 
 use crate::catalog::SqliteCatalog;
 use crate::nntp::{NetworkGovernor, Pool};

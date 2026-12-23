@@ -62,6 +62,14 @@ impl PlaybackEngine for Engine {
         self.inputs.lock().unwrap().push(bytes);
         Ok(if self.fails { Vec::new() } else { JPEG.into() })
     }
+    fn subtitles(
+        &self,
+        _: &MediaInput,
+        _: Option<u32>,
+        _: Duration,
+    ) -> Result<Vec<u8>, ContractError> {
+        unreachable!()
+    }
     fn stream(
         &self,
         _: &MediaInput,

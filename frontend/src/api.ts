@@ -14,6 +14,8 @@ import type {
   PlaybackPolicyDto,
   PlaybackSeekDto,
   PlaybackSettingsDto,
+  PictureChoice,
+  SubtitleListDto,
   ThumbnailPolicyDto,
   ThumbnailSettingsDto,
   BackupPolicyDto,
@@ -440,19 +442,28 @@ export class ApiClient {
     return this.request("POST", "/api/v1/settings/thumbnails", policy);
   }
 
-  getPlaybackPlan(fileId: DecimalId, codecs: readonly string[], directFailed = false): Promise<PlaybackPlanDto> {
-    const params = new URLSearchParams({ codecs: codecs.join(","), direct_failed: String(directFailed) });
+  getPlaybackPlan(fileId: DecimalId, codecs: readonly string[], directFailed = false, quality: PictureChoice = "auto"): Promise<PlaybackPlanDto> {
+    const params = new URLSearchParams({ codecs: codecs.join(","), direct_failed: String(directFailed), quality });
     return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}?${params}`);
   }
 
-  planSeek(fileId: DecimalId, codecs: readonly string[], targetMs: number): Promise<PlaybackSeekDto> {
-    const params = new URLSearchParams({ codecs: codecs.join(","), t_ms: String(targetMs) });
+  planSeek(fileId: DecimalId, codecs: readonly string[], targetMs: number, quality: PictureChoice = "auto"): Promise<PlaybackSeekDto> {
+    const params = new URLSearchParams({ codecs: codecs.join(","), t_ms: String(targetMs), quality });
     return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}/seek?${params}`);
   }
 
-  playbackStreamUrl(fileId: DecimalId, codecs: readonly string[], startMs: number): string {
-    const params = new URLSearchParams({ codecs: codecs.join(","), start_ms: String(startMs) });
+  playbackStreamUrl(fileId: DecimalId, codecs: readonly string[], startMs: number, quality: PictureChoice = "auto"): string {
+    const params = new URLSearchParams({ codecs: codecs.join(","), start_ms: String(startMs), quality });
     return `/api/v1/playback/${encodeURIComponent(fileId)}/stream?${params}`;
+  }
+
+  /** Without `fetch`, nothing is downloaded to look inside the video. */
+  getSubtitles(fileId: DecimalId, fetch = false): Promise<SubtitleListDto> {
+    return this.request("GET", `/api/v1/playback/${encodeURIComponent(fileId)}/subtitles?fetch=${fetch}`);
+  }
+
+  subtitleUrl(fileId: DecimalId, track: string, startMs: number): string {
+    return `/api/v1/playback/${encodeURIComponent(fileId)}/subtitles/${encodeURIComponent(track)}.vtt?start_ms=${startMs}`;
   }
 
   getPlaybackSettings(): Promise<PlaybackSettingsDto> {

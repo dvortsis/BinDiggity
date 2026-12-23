@@ -41,6 +41,14 @@ impl PlaybackEngine for Engine {
             false => Vec::new(),
         })
     }
+    fn subtitles(
+        &self,
+        _: &MediaInput,
+        _: Option<u32>,
+        _: Duration,
+    ) -> Result<Vec<u8>, ContractError> {
+        unreachable!()
+    }
     fn stream(
         &self,
         _: &MediaInput,

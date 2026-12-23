@@ -80,7 +80,16 @@ entries:
   - "frontend/src/viewer/playback.test.tsx::asks for one seek after a scrub and shows where it really starts"
   - "frontend/src/viewer/playback.test.tsx::ignores the answer to a seek that was overtaken"
   - "frontend/src/viewer/playback.test.tsx::switches seeking off when the length is unknown"
-  gap: A video over 128 MiB that needs repackaging or conversion must be downloaded first. Subtitles are not played, and a copied stream starts at the picture before the chosen position.
+  - crates/desktop/src/video_tools_tests.rs::text_subtitles_become_webvtt_on_the_clock_of_the_video
+  - crates/desktop/src/video_tools_tests.rs::very_long_subtitles_end_with_a_whole_cue
+  - crates/engine/src/media/subtitles.rs::cues_move_with_the_start_of_the_stream
+  - crates/engine/src/media/subtitles.rs::subtitle_files_of_the_same_upload_are_found
+  - crates/server/tests/playback_and_schedule_gate.rs::subtitles_are_listed_read_once_and_moved_to_the_start_of_the_stream
+  - "frontend/src/viewer/playback.test.tsx::shows the chosen track, and moves it with the stream"
+  - "frontend/src/viewer/playback.test.tsx::lists picture subtitles but does not choose them"
+  - "frontend/src/viewer/playback.test.tsx::chooses the last language again, until it is turned off"
+  - "frontend/src/viewer/playback.test.tsx::downloads a video to look inside it only when the menu opens"
+  gap: A video over 128 MiB that needs repackaging or conversion must be downloaded first. Picture subtitles (PGS, VobSub) are listed but not shown. A subtitle file is found only when the same sender posted it to the same newsgroup within six hours of the video. A copied stream starts at the picture before the chosen position.
 - id: MRC-021
   status: partial
   tests:
@@ -91,7 +100,9 @@ entries:
   - "frontend/src/viewer/playback.test.tsx::continues a stream that was cut off once, and then reports it"
   - "frontend/src/viewer/playback.test.tsx::makes the old element let go of its stream when another opens or the player closes"
   - "frontend/src/viewer/playback.test.tsx::loads the same position again after an error and on retry"
-  gap: A slow source leads to a notice that suggests a download. There is no lower-quality conversion to fall back to, and the browser decides how far it loads ahead.
+  - "frontend/src/viewer/playback.test.tsx::steps down after repeated stalls, says so, and goes back"
+  - "frontend/src/viewer/playback.test.tsx::does not step down when the video itself still has to be fetched"
+  gap: A slow news server leads to a notice that suggests a download, because a smaller picture does not help there. The picture never gets larger again by itself, and the browser decides how far it loads ahead.
 - id: MRC-022
   status: partial
   tests:
@@ -110,6 +121,12 @@ entries:
   - crates/server/tests/playback_and_schedule_gate.rs::only_two_videos_are_generated_at_once
   - crates/server/tests/playback_and_schedule_gate.rs::without_an_engine_only_direct_playback_is_offered
   - "frontend/src/viewer/playback.test.tsx::offers conversion, and turns it on only when asked"
+  - crates/engine/src/media/playback.rs::a_chosen_size_converts_and_the_original_never_does
+  - crates/engine/src/media/playback.rs::only_sizes_up_to_the_picture_are_offered
+  - crates/desktop/src/video_tools_tests.rs::a_smaller_size_gives_a_smaller_picture
+  - crates/server/tests/playback_and_schedule_gate.rs::a_chosen_size_is_converted_only_when_that_is_allowed
+  - "frontend/src/viewer/playback.test.tsx::converts to the chosen size at the current position, and keeps it for the session"
+  - "frontend/src/viewer/playback.test.tsx::does not convert while that is off, and offers to allow it"
   files:
   - packaging/ffmpeg/build.sh
   - packaging/ffmpeg/build-windows.sh
