@@ -10,6 +10,14 @@ public static class W {
   [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateHardLinkW(string n, string e, IntPtr s);
   [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)] static extern uint GetDriveTypeW(string p);
   [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)] static extern uint QueryDosDeviceW(string p, StringBuilder b, uint n);
+  [DllImport("kernel32", SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int c, byte[] b, uint n);
+  [DllImport("kernel32", SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle h, byte[] b);
+  public static void Ids(string p) {
+    var h = CreateFileW(p, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    var b = new byte[24]; bool ok = GetFileInformationByHandleEx(h, 18, b, 24); int e = Marshal.GetLastWin32Error();
+    var c = new byte[52]; bool ok2 = GetFileInformationByHandle(h, c); int e2 = Marshal.GetLastWin32Error();
+    Console.WriteLine("  " + p + " FileIdInfo " + (ok ? BitConverter.ToString(b) : "ERROR " + e) + " index " + (ok2 ? BitConverter.ToString(c, 28, 4) + " " + BitConverter.ToString(c, 44, 8) : "ERROR " + e2)); h.Dispose();
+  }
   static string R(bool ok, StringBuilder b) { int e = Marshal.GetLastWin32Error(); return ok ? b.ToString() : "ERROR " + e; }
   public static void Probe(string p) {
     var h = CreateFileW(p, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
@@ -27,7 +35,7 @@ public static class W {
 '@
 $vc = 'C:\Program Files\VeraCrypt'
 $password = 'correct-horse-battery-staple-42'
-function Mount($file, $letter) {
+function Mount-Volume2($file, $letter) {
   Start-Process "$vc\VeraCrypt.exe" -Wait -ArgumentList "/volume $file /letter $letter /password $password /pim 1 /quit /silent"
   Write-Host "mounted $letter`: $(Test-Path "$letter`:\")"
 }
@@ -39,11 +47,17 @@ foreach ($fs in 'NTFS', 'exFAT', 'FAT') {
   Write-Host "=== $fs"
   $file = "C:\probe-$fs.hc"
   Start-Process "$vc\VeraCrypt Format.exe" -Wait -ArgumentList "/create $file /size 400M /password $password /pim 1 /encryption AES /hash sha-512 /filesystem $fs /silent /force"
-  Mount $file $letter
+  Write-Host "volume file: $((Get-Item $file).Length)"
+  Mount-Volume2 $file $letter
   $d = "$letter`:\"
   mountvol $d /L
   New-Item -ItemType Directory "$d`probe" | Out-Null
   [W]::Probe("$d`probe")
+  New-Item -ItemType Directory "$d`probe\sub" | Out-Null
+  [W]::Ids("$d`probe\a"); [W]::Ids("$d`probe\sub")
+  Add-Content "$d`probe\a" ('x' * 5000000); [W]::Ids("$d`probe\a")
+  Move-Item "$d`probe\a" "$d`probe\a2"; [W]::Ids("$d`probe\a2")
+  Move-Item "$d`probe\a2" "$d`probe\sub\a3"; [W]::Ids("$d`probe\sub\a3")
   Write-Host "  root acl: $((Get-Acl $d).Sddl)"
   Write-Host "  folder acl: $((Get-Acl "$d`probe").Sddl)"
   $env:BINDIGGITY_DATA_ROOT = "$d`UsenetData"
@@ -69,7 +83,7 @@ foreach ($fs in 'NTFS', 'exFAT', 'FAT') {
     try { Write-Host "health: $((Invoke-WebRequest http://127.0.0.1:8799/api/v1/health -TimeoutSec 5 -SkipHttpErrorCheck).Content)" } catch { Write-Host "health: $_" }
     Write-Host "running: $(-not $p.HasExited)"
     Get-Content o.txt, e.txt | Select-Object -Last 15
-    Mount $file $letter
+    Mount-Volume2 $file $letter
     Start-Sleep 3
     try { Write-Host "health after mounting again: $((Invoke-WebRequest http://127.0.0.1:8799/api/v1/health -TimeoutSec 5 -SkipHttpErrorCheck).Content)" } catch { Write-Host "health: $_" }
     if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
