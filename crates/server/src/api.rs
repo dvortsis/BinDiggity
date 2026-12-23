@@ -413,7 +413,7 @@ pub(crate) fn auth_error_response(err: AuthError) -> Response {
         .into_response()
 }
 
-fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+pub(crate) fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (
         status,
         [
