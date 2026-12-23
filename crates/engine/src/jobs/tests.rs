@@ -365,6 +365,17 @@ fn binary_subject_parser_keeps_names_of_any_type_before_yenc() {
         assert_eq!(parsed.filename.as_deref(), Some(name));
         assert_eq!(parsed.content_type, ContentType::Videos, "{name}");
     }
+    for (name, kind) in [
+        ("Show.7z.001", ContentType::Archives),
+        ("Show.7Z.1000", ContentType::Archives),
+        ("Show.zip.002", ContentType::Archives),
+        ("Show.7z.01", ContentType::Unidentified),
+        ("Show.mkv.001", ContentType::Unidentified),
+    ] {
+        let parsed = parse_binary_subject(&format!(r#"[2/9] - "{name}" yEnc (3/40)"#));
+        assert_eq!(parsed.filename.as_deref(), Some(name));
+        assert_eq!(parsed.content_type, kind, "{name}");
+    }
     let subtitles = parse_binary_subject(r#"For film.mkv: "film.srt" yEnc (1/1)"#);
     assert_eq!(subtitles.content_type, ContentType::Unidentified);
 }
