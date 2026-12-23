@@ -16,8 +16,8 @@ use tokio::sync::OnceCell;
 const MAX_LOCAL_READ: usize = 1024 * 1024;
 /// Articles requested ahead of a sequential reader.
 const READ_AHEAD: usize = 4;
-/// Later parts tried for the geometry when the first ones are missing.
-const PROBES: usize = 4;
+/// Articles tried for the geometry when the first ones are missing.
+pub(crate) const PROBES: usize = 4;
 /// Neighbours tried when a part is not where equal part sizes would put it.
 const MAX_LOCATE_STEPS: usize = 16;
 
@@ -115,12 +115,14 @@ impl MediaReader {
         }))
     }
 
-    /// Learns the size and part layout from one article and serves the rest on demand.
+    /// Learns the size and part layout from one article and serves the rest on demand. Tries
+    /// the first `probes` articles for it.
     pub(crate) async fn open_remote(
         catalog: Arc<SqliteCatalog>,
         pools: Vec<Pool>,
         cache: Arc<ArticleCache>,
         file_id: FileId,
+        probes: usize,
     ) -> Result<Self, ContractError> {
         let mut message_ids: Vec<(i64, i64, String)> = catalog
             .get_file_segments(file_id)?
@@ -150,7 +152,7 @@ impl MediaReader {
             expected: AtomicUsize::new(0),
         };
         let mut failure = None;
-        for index in 0..remote.message_ids.len().min(PROBES) {
+        for index in 0..remote.message_ids.len().min(probes) {
             match remote.article(index).await {
                 Ok(article) => {
                     let len = article.range.end - article.range.start;
@@ -190,6 +192,38 @@ impl MediaReader {
     /// Whether reads may go to a provider.
     pub fn is_remote(&self) -> bool {
         matches!(&*self.0, Source::Remote(_))
+    }
+
+    /// Fetches whole articles from the start of a remote file, `limit` bytes at most unless the
+    /// first article is larger. Dropping the future stops it. Ends early at a missing article.
+    pub(crate) async fn read_start(&self, limit: u64) -> Result<Vec<u8>, ContractError> {
+        let Source::Remote(remote) = &*self.0 else {
+            let len = limit.min(MAX_LOCAL_READ as u64) as usize;
+            return self.read_at(0, len).await.map(Vec::from);
+        };
+        let count = usize::try_from(limit / remote.part_size)
+            .unwrap_or(usize::MAX)
+            .clamp(1, remote.message_ids.len());
+        let mut start = Vec::new();
+        for index in (0..count).step_by(2) {
+            let second = async {
+                match index + 1 < count {
+                    true => Some(remote.article(index + 1).await),
+                    false => None,
+                }
+            };
+            let (first, second) = tokio::join!(remote.article(index), second);
+            for article in [Some(first), second].into_iter().flatten() {
+                match article {
+                    Ok(article) if article.range.start == start.len() as u64 => {
+                        start.extend_from_slice(&article.data);
+                    }
+                    Err(err) if start.is_empty() || !err.is_local() => return Err(err.error),
+                    _ => return Ok(start),
+                }
+            }
+        }
+        Ok(start)
     }
 
     /// Reads verified bytes at `offset`. May return fewer than `max_len`; returns
@@ -259,7 +293,13 @@ impl Remote {
             .get_or_try_init(|| async {
                 self.check_allowed()?;
                 let decoded = fetch_segment(&self.pools, &self.message_ids[index]).await?;
-                let (part, data) = Decoded::yenc(decoded)?;
+                let Decoded::Yenc(part, data) = decoded else {
+                    // The other articles are the same, so none of them is worth a try.
+                    return Err(SegmentError::new(
+                        FailureClass::UserOrConfigAction,
+                        "a uuencoded file has no offsets; download it to open it",
+                    ));
+                };
                 if self.size != 0 && part.file_size != self.size {
                     return Err(SegmentError::new(
                         FailureClass::IntegrityOrSecurity,

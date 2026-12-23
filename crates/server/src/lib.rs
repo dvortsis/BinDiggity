@@ -17,6 +17,7 @@ pub mod scheduler;
 pub mod sse;
 mod startup;
 pub mod static_ui;
+mod thumbnail_api;
 pub mod worker;
 
 pub use api::{AppState, build_router};

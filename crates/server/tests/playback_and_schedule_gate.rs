@@ -85,6 +85,15 @@ impl PlaybackEngine for Engine {
     ) -> Result<u64, ContractError> {
         Ok(at_ms / 2_000 * 2_000)
     }
+    fn still(
+        &self,
+        _: &MediaInput,
+        _: u64,
+        _: bool,
+        _: Duration,
+    ) -> Result<Vec<u8>, ContractError> {
+        Ok(b"\xff\xd8\xff\xe0 a still".to_vec())
+    }
     fn stream(
         &self,
         _: &MediaInput,
@@ -168,6 +177,52 @@ async fn until_running(engine: &Engine, count: usize) {
         "{} workers are running, not {count}",
         engine.running.load(Ordering::SeqCst)
     );
+}
+
+#[tokio::test]
+async fn videos_have_thumbnails_with_their_length_and_a_switch() {
+    let (f, _) = with_engine().await;
+    let c = &f.client;
+    struct Unused;
+    impl bindiggity_server::ThumbnailDecoder for Unused {
+        fn decode_thumbnail(
+            &self,
+            _: &[u8],
+            _: u32,
+            _: Duration,
+        ) -> Result<Vec<u8>, ContractError> {
+            unreachable!()
+        }
+    }
+    f.state
+        .media_coordinator
+        .attach_thumbnail_decoder(Arc::new(Unused));
+    rusqlite::Connection::open(f.root.path().join("catalog/catalog.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE files SET content_type='videos';
+             INSERT INTO file_media_facts(file_id,container,duration_ms,duration_conflict,evidence,read_at_utc)
+             VALUES(1,'matroska',754000,0,'verified_bytes',1)",
+        )
+        .unwrap();
+    let stored = "/api/v1/media/1/thumbnail?edge=512&stored=true";
+    assert_eq!(c.get(stored).await.status, 404);
+    let thumbnail = c.get("/api/v1/media/1/thumbnail?edge=512").await;
+    assert_eq!(thumbnail.status, 200);
+    assert_eq!(thumbnail.header("content-type"), Some("image/jpeg"));
+    assert_eq!(thumbnail.header("x-media-duration-ms"), Some("754000"));
+
+    assert_eq!(c.get(stored).await.body, thumbnail.body);
+
+    let path = "/api/v1/settings/thumbnails";
+    let settings = c.get(path).await.json();
+    assert_eq!(settings["policy"], json!({"remote_stills":true}));
+    assert_eq!(settings["max_fetch_bytes"], 8_000_000);
+    assert_eq!(settings["engine_available"], true);
+    let saved = c.post(path, json!({"remote_stills":false})).await.json();
+    assert_eq!(saved["policy"], json!({"remote_stills":false}));
+    assert_eq!(c.get(path).await.json()["policy"], saved["policy"]);
+    assert_eq!(c.post(path, json!({"other":1})).await.status, 422);
 }
 
 #[tokio::test]

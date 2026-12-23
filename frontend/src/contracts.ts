@@ -1079,6 +1079,8 @@ export interface PlaybackPlanDto {
 }
 export interface PlaybackSeekDto { requested_ms: number; actual_ms: number }
 export interface PlaybackPolicyDto { remux: boolean; transcode: boolean }
+export interface ThumbnailPolicyDto { remote_stills: boolean }
+export interface ThumbnailSettingsDto { policy: ThumbnailPolicyDto; engine_available: boolean; max_fetch_bytes: number }
 export interface PlaybackSettingsDto { policy: PlaybackPolicyDto; engine_available: boolean; engine_detail: string }
 
 export interface QuietHoursDto {

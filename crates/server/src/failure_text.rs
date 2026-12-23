@@ -15,6 +15,18 @@ const NO_FILE: &str = "the post contains text and no file";
 const NO_FILE_TEXT: &str =
     "This post has no file in it. It only contains text, such as a reply that mentions the file.";
 
+/// The engine's wording for a file that cannot be read at any place while it is not downloaded.
+const DOWNLOAD_FIRST: &str = "download it to open it";
+const DOWNLOAD_FIRST_TEXT: &str =
+    "This file was posted in a way that can only be opened after a download. Download it first.";
+
+/// The engine's wording for a file whose posted parts do not cover all of it.
+const INCOMPLETE: [&str; 3] = [
+    "extent map is incomplete",
+    "missing segment in requested range",
+    "incomplete requested range",
+];
+
 /// Stops that the user's own settings caused, by the engine's wording.
 const LIMITS: [(&str, &str); 3] = [
     (
@@ -36,6 +48,9 @@ pub(crate) fn classify(err: &ContractError) -> FailureClass {
         ContractError::InvalidQuery(m) | ContractError::Persistence(m)
             if m.contains("no segments") || m.contains("SourceAbsent") =>
         {
+            FailureClass::SourceAbsent
+        }
+        ContractError::Persistence(m) if INCOMPLETE.iter().any(|text| m.contains(text)) => {
             FailureClass::SourceAbsent
         }
         ContractError::InvalidQuery(_)
@@ -131,6 +146,11 @@ pub(crate) fn common(err: &ContractError) -> String {
         && m.contains(NO_FILE)
     {
         return NO_FILE_TEXT.to_owned();
+    }
+    if let ContractError::Persistence(m) = err
+        && m.contains(DOWNLOAD_FIRST)
+    {
+        return DOWNLOAD_FIRST_TEXT.to_owned();
     }
     if let ContractError::Persistence(m) = err
         && let Some((_, text)) = LIMITS.iter().find(|(detail, _)| m.contains(detail))
@@ -247,6 +267,31 @@ mod tests {
         let damaged = error(DecodeError::Checksum);
         assert!(response(&damaged).contains("is damaged"));
         assert!(download(&damaged, &none).contains("is damaged"));
+    }
+
+    #[test]
+    fn a_post_without_all_its_parts_is_called_incomplete() {
+        for detail in [
+            "reconstructed extent map is incomplete or ambiguous across variants",
+            "missing segment in requested range",
+            "incomplete requested range",
+        ] {
+            let text = response(&failed(detail));
+            assert!(text.contains("no longer have all the articles"), "{text}");
+            let text = download(&failed(detail), &DownloadProgress::default());
+            assert!(text.starts_with("Parts of this file are missing"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_must_be_downloaded_first_says_so() {
+        for detail in [
+            "a uuencoded file has no offsets; download it to open it (UserOrConfigAction)",
+            "this file has no regular part layout; download it to open it",
+        ] {
+            let text = response(&failed(detail));
+            assert!(text.ends_with("Download it first."), "{text}");
+        }
     }
 
     #[test]

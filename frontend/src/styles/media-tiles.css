@@ -4,6 +4,8 @@
   position: relative; display: block; width: 100%; height: 9rem; overflow: hidden;
   container: media-tile / inline-size; background: var(--surface-alt);
 }
+.media-tile > :is(.file-cover, .inspector-tile) { width: 100%; height: 100%; aspect-ratio: auto; }
+.media-tile[data-medium="videos"] > img { position: absolute; inset: 0; }
 .media-tile > img { display: block; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 150ms ease-out; }
 .media-tile > img[data-loaded] { opacity: 1; }
 
@@ -12,4 +14,9 @@
   position: absolute; inset: auto auto 8px 8px; min-height: 0; padding: 3px 8px; border: 0;
   background: rgb(14 17 32 / 78%); color: #fff; pointer-events: none;
 }
+.badge.tile-play { padding: 5px; }
+.tile-play svg { fill: currentColor; }
+.badge.tile-length { inset: auto 8px 8px auto; font-variant-numeric: tabular-nums; }
+/* The number of further files has this corner. */
+.set-cover .tile-length { display: none; }
 @container media-tile (max-width: 7rem) { .badge.tile-badge { display: none; } }

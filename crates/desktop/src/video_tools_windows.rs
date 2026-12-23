@@ -14,8 +14,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, ReOpenFile,
 };
 
-/// Files from memory that are kept on disk for the next seek. As many as can play at once.
-const MAX_COPIES: usize = 2;
+/// Files from memory that are kept on disk for the next seek. As many as can play at once, and
+/// two whose thumbnail is made.
+const MAX_COPIES: usize = 4;
 const COPY_PREFIX: &str = "video-";
 
 /// Starts the tools themselves in the sandbox, because a Windows process cannot become another.

@@ -40,14 +40,14 @@ The catalog is one SQLite database in `<data root>/catalog`, on a local NVMe or 
 
 ### Video playback
 
-The browser plays what it supports by itself. For other files, BinDiggity runs FFmpeg in the same sandbox as the image decoder: without network access, and with only the one file as input. The Docker image contains a small LGPL build with its source and licences under `/app/third-party/ffmpeg/`. The [Linux and Windows downloads](INSTALL.md) contain such a build too. When you build BinDiggity yourself:
+The browser plays what it supports by itself. For other files, BinDiggity runs FFmpeg in the same sandbox as the image decoder: without network access, and with only the one file as input. It also takes the picture that a video shows in lists. The Docker image contains a small LGPL build with its source and licences under `/app/third-party/ffmpeg/`. The [Linux and Windows downloads](INSTALL.md) contain such a build too. When you build BinDiggity yourself:
 
 1. Build it, or use an installed FFmpeg.
    - Linux: [`packaging/ffmpeg/build.sh`](../packaging/ffmpeg/build.sh).
    - Windows: [`packaging/ffmpeg/build-windows.sh`](../packaging/ffmpeg/build-windows.sh) in an MSYS2 UCRT64 shell. The script lists the packages it needs. An installed FFmpeg must be version 6 or later and a static build, because the sandbox cannot read DLLs in most folders.
 2. Set `BINDIGGITY_FFMPEG` to the path of `ffmpeg` (`ffmpeg.exe` on Windows). `ffprobe` must be in the same directory. Without the variable, BinDiggity looks for both next to `bindiggity-app`.
 
-**Settings → Automation → Video playback** shows whether it was found. Repackaging keeps the original picture and sound and is on by default. Conversion re-encodes up to 720p, uses a lot of processor time and is off until you allow it. At most two videos are processed at once. On Windows, a video that is not downloaded is copied to `scratch` in the data folder while it plays, up to 128 MB each for two videos.
+**Settings → Automation → Video playback** shows whether it was found. Repackaging keeps the original picture and sound and is on by default. Conversion re-encodes up to 720p, uses a lot of processor time and is off until you allow it. At most two videos are processed at once. On Windows, a video that is not downloaded is copied to `scratch` in the data folder while it plays, up to 128 MB each for two videos, and so are the first 8 MB while its thumbnail is made.
 
 ### Building from source
 

@@ -7,6 +7,7 @@ import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import { formatBytes } from "./StorageBackupPanel";
 import { ArchiveMembers, CompletenessBadge, FileActions, FileMetadata, FileTypeIcon, PhotoThumbnail, downloadStatus, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
+import { VideoStill } from "./VideoStill";
 import { DuplicateEvidence, MediaFacts } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, ExternalIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
@@ -61,7 +62,9 @@ function Drawer(props: InspectorDrawerProps) {
       <section key={"file-" + item.file_id} aria-label="File Details">
         <button type="button" className="inspector-photo" data-medium={item.content_type} aria-label={"Preview " + fileName(item)}
           onClick={() => props.onViewer(item)}>{item.content_type === "photos" ? <PhotoThumbnail client={props.client} file={item} width={DRAWER_PHOTO} /> :
-            <span className="inspector-tile">{props.showFileTypeIcons === false ? fileName(item) : item.content_type === "videos" ? <PlayIcon /> : <FileTypeIcon file={item} showIcons />}</span>}</button>
+            item.content_type === "videos" ? <VideoStill client={props.client} file={item} width={DRAWER_PHOTO}>
+              <span className="inspector-tile">{props.showFileTypeIcons === false ? fileName(item) : <PlayIcon />}</span></VideoStill> :
+            <span className="inspector-tile">{props.showFileTypeIcons === false ? fileName(item) : <FileTypeIcon file={item} showIcons />}</span>}</button>
         <div className="inspector-summary"><CompletenessBadge file={item} />
           {item.post_date_utc !== null && <span>{relativeAge(item.post_date_utc)}</span>}
           {item.known_bytes !== null && <span>{formatBytes(item.known_bytes)}</span>}</div>

@@ -14,6 +14,8 @@ import type {
   PlaybackPolicyDto,
   PlaybackSeekDto,
   PlaybackSettingsDto,
+  ThumbnailPolicyDto,
+  ThumbnailSettingsDto,
   BackupPolicyDto,
   BackupReceiptDto,
   BackupsResponse,
@@ -131,6 +133,8 @@ export function errorText(err: unknown, fallback: string): string {
   const reason = err.message.replace(ERROR_CATEGORY, "");
   return reason === err.message ? reason : reason.charAt(0).toUpperCase() + reason.slice(1);
 }
+
+export interface VideoStillData { url: string; durationMs: number | null }
 
 export class ApiClient {
   private csrfToken: string;
@@ -411,6 +415,27 @@ export class ApiClient {
 
   thumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 256): string {
     return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}`;
+  }
+
+  /** The caller must revoke `url`. */
+  async getVideoStill(fileId: DecimalId, edge: 256 | 512, signal: AbortSignal): Promise<VideoStillData> {
+    const response = await fetch(this.thumbnailUrl(fileId, edge), { credentials: "same-origin", signal });
+    if (!response.ok) throw new ApiError(response.status, `HTTP ${response.status}`);
+    const length = Number(response.headers.get("X-Media-Duration-Ms"));
+    return { url: URL.createObjectURL(await response.blob()), durationMs: length > 0 ? length : null };
+  }
+
+  /** Only a thumbnail that exists already. It is never made for this. */
+  storedThumbnailUrl(fileId: DecimalId): string {
+    return this.thumbnailUrl(fileId, 512) + "&stored=true";
+  }
+
+  getThumbnailSettings(): Promise<ThumbnailSettingsDto> {
+    return this.request("GET", "/api/v1/settings/thumbnails");
+  }
+
+  saveThumbnailSettings(policy: ThumbnailPolicyDto): Promise<ThumbnailSettingsDto> {
+    return this.request("POST", "/api/v1/settings/thumbnails", policy);
   }
 
   getPlaybackPlan(fileId: DecimalId, codecs: readonly string[], directFailed = false): Promise<PlaybackPlanDto> {
