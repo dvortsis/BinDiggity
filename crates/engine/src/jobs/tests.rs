@@ -957,6 +957,102 @@ async fn newest_posts_missing_from_a_server_are_read_once_more_later() {
 }
 
 #[tokio::test]
+async fn repeated_refreshes_cover_the_whole_group_within_their_limit() {
+    use super::crawl::{CrawlOptions, Reached, UNCONFIRMED_CRAWL_LIMIT};
+    let (sim, pool) = crawl_sim(100, 4, &[], None).await;
+    let dir = unique_temp_dir("refresh");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    let refresh = CrawlOptions {
+        initial_window: Some(10),
+        catch_up: true,
+        max_articles: Some(30),
+        then_older: true,
+        refuse_above: Some(UNCONFIRMED_CRAWL_LIMIT),
+        ..Default::default()
+    };
+    // The newest posts first, then older ones with what is left of the limit.
+    for (floor, reached) in [
+        (71, Reached::More),
+        (41, Reached::More),
+        (11, Reached::More),
+    ] {
+        let done = crawl_options(&db, &pool, refresh).await.unwrap();
+        assert_eq!(done.inserted, 30);
+        assert_eq!(db.covered_ranges(epoch, 1, 100).unwrap(), [(floor, 100)]);
+        let read = done.read_back.unwrap();
+        assert_eq!(
+            (read.reached, read.covered, read.articles),
+            (reached, 101 - floor, 100)
+        );
+        assert!(read.oldest_post_utc.is_some());
+    }
+    drop((sim, pool));
+    // New posts have arrived in the meantime. They come out of the same limit.
+    let (_sim, pool) = crawl_sim(125, 4, &[], None).await;
+    let done = crawl_options(&db, &pool, refresh).await.unwrap();
+    assert_eq!(done.inserted, 30);
+    assert_eq!(db.covered_ranges(epoch, 1, 125).unwrap(), [(6, 125)]);
+    let done = crawl_options(&db, &pool, refresh).await.unwrap();
+    assert_eq!(
+        (done.inserted, done.read_back.unwrap().reached),
+        (5, Reached::Start)
+    );
+    let done = crawl_options(&db, &pool, refresh).await.unwrap();
+    assert_eq!(
+        (done.scanned_articles, done.read_back.unwrap().reached),
+        (0, Reached::Start)
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reading_older_posts_fills_gaps_and_stops_at_the_keep_limit() {
+    use super::crawl::{CrawlOptions, Reached, parse_rfc5322_date_utc};
+    // One post a day from article 1 on, and one with a wrong date among the newest.
+    let date = |n: u64| match n {
+        390 => "Sun, 13 Dec 1998 12:00:00 +0000".to_owned(),
+        n => format!("{} Jan {} 12:00:00 +0000", n % 28 + 1, 2000 + n / 28),
+    };
+    let (_sim, pool) = crawl_sim_dated(1..=400, 2, &[], None, date).await;
+    let dir = unique_temp_dir("keep-limit");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let epoch = bindiggity_contracts::EpochId(1);
+    db.ingest_crawl_batch(epoch, 350, 370, "processed", &[])
+        .unwrap();
+    db.ingest_crawl_batch(epoch, 396, 400, "processed", &[])
+        .unwrap();
+    let limit = date(300);
+    let refresh = CrawlOptions {
+        initial_window: Some(10),
+        catch_up: true,
+        max_articles: Some(1_000),
+        then_older: true,
+        oldest_utc: parse_rfc5322_date_utc(&limit),
+        ..Default::default()
+    };
+    let done = crawl_options(&db, &pool, refresh).await.unwrap();
+    let read = done.read_back.unwrap();
+    assert_eq!(read.reached, Reached::KeepLimit);
+    let known = db.covered_ranges(epoch, 1, 400).unwrap();
+    // Requests under way when the limit is reached are still stored.
+    assert!(known.len() == 1 && known[0].1 == 400, "{known:?}");
+    assert!((200..=300).contains(&known[0].0), "{known:?}");
+    let all = CrawlOptions {
+        oldest_utc: None,
+        ..refresh
+    };
+    let done = crawl_options(&db, &pool, all).await.unwrap();
+    assert_eq!(done.read_back.unwrap().reached, Reached::Start);
+    assert_eq!(db.covered_ranges(epoch, 1, 400).unwrap(), [(1, 400)]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn explicit_window_and_successive_backward_crawls() {
     use super::crawl::{CrawlDirection, CrawlOptions};
     let (_sim, pool) = crawl_sim(24, 4, &[], None).await;

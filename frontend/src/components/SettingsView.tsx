@@ -108,7 +108,7 @@ const SWITCH_EFFECTS: Record<string, string> = {
   offline_mode: "Stops all contact with providers.",
   pause_all: "Pauses all jobs and watch checks.",
   optional_automation: "Turns everything below on or off together, and automatic backups too.",
-  auto_crawl: "More often where more is posted.",
+  auto_crawl: "Reads new posts first, then older ones until each group is covered.",
   auto_prefetch: "Only when nothing you asked for is waiting.",
   auto_maintenance: "Checks the database and keeps it fast. Runs while no job is running.",
   auto_delete_on_block: "When you block a file, its downloaded copy is deleted too. Protected files are kept.",

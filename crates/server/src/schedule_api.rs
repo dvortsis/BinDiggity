@@ -2,9 +2,9 @@
 
 use crate::api::{ApiResult, AppState, json_ok};
 use crate::automation::now as utc_now;
-use crate::scheduler::{current_scan_hold, pause_scans, resume_jobs};
+use crate::scheduler::{current_scan_hold, older_hold, pause_scans, resume_jobs};
 use axum::extract::State;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use bindiggity_contracts::{ContractError, GroupId, ProviderEndpointId};
 use bindiggity_engine::jobs::coordinator::Coordinator;
@@ -21,6 +21,7 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
             "/api/v1/automation/schedule",
             get(schedule).put(update_schedule),
         )
+        .route("/api/v1/automation/refresh", put(update_refresh))
         .route("/api/v1/automation/pause", post(pause))
         .route("/api/v1/automation/resume", post(resume))
 }
@@ -28,6 +29,14 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
 fn view(s: &AppState, schedule: &WorkSchedule) -> Result<Value, ContractError> {
     let store = ScheduleStore(&s.catalog);
     let cadence = store.load_cadence()?;
+    let read_back = store.load_read_back()?;
+    let keep_days = s.catalog.keep_days()?;
+    let reading: Vec<_> = store
+        .open_scans()?
+        .into_iter()
+        .filter(|scan| (scan.older || scan.history) && !scan.paused)
+        .filter_map(|scan| scan.group_id)
+        .collect();
     let groups: Vec<_> = store
         .followed_groups()?
         .into_iter()
@@ -36,6 +45,9 @@ fn view(s: &AppState, schedule: &WorkSchedule) -> Result<Value, ContractError> {
                 "group_id": group.group_id,
                 "group_name": group.group_name,
                 "cadence": cadence.get(&group.group_id),
+                "read_back": read_back.get(&group.group_id),
+                "reading_older": reading.contains(&group.group_id),
+                "keep_days": keep_days.get(&group.group_id),
             })
         })
         .collect();
@@ -48,6 +60,7 @@ fn view(s: &AppState, schedule: &WorkSchedule) -> Result<Value, ContractError> {
     Ok(json!({
         "schedule": schedule,
         "scan_hold": current_scan_hold(s)?,
+        "older_hold": older_hold(s, schedule)?,
         "groups": groups,
         "connections": connections,
         "prefetch": s.media_coordinator.prefetch_status(),
@@ -91,6 +104,26 @@ async fn update_schedule(
     change(&s, |schedule| {
         schedule.quiet_hours = req.quiet_hours;
         schedule.fixed_connections = req.fixed_connections;
+        Ok(())
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshRequest {
+    /// `null` means no limit, so leaving it out is an error.
+    #[serde(deserialize_with = "Option::deserialize")]
+    headers_per_refresh: Option<u64>,
+    read_older: bool,
+}
+
+async fn update_refresh(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<RefreshRequest>,
+) -> ApiResult {
+    change(&s, |schedule| {
+        schedule.headers_per_refresh = req.headers_per_refresh;
+        schedule.read_older = req.read_older;
         Ok(())
     })
 }

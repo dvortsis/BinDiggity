@@ -2,13 +2,14 @@ import { useEffect, useId, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, GroupRemovalPlanDto, NewsgroupDto, ProviderDto } from "../contracts";
 import { GroupCrawl } from "./GroupCrawl";
+import { readBackText, RefreshSettings } from "./CrawlRefresh";
 import { useCrawlQueue } from "./crawlQueue";
 import { Modal } from "./interaction";
 import { formatBytes, formatUtc } from "./format";
 import { ChevronDownIcon, CompassIcon, RefreshIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { useOperation } from "./FileDetails";
-import { ReadStatus } from "./WorkspacePanels";
+import { ReadStatus, useResource } from "./WorkspacePanels";
 
 interface Props {
   onGroupRemoved?: () => void;
@@ -48,6 +49,14 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
   const crawl = useCrawlQueue(client);
   const catalogOperation = useOperation();
   const [nameError, setNameError] = useState("");
+  const schedule = useResource(() => client.getWorkSchedule());
+  const { refresh: refreshSchedule } = schedule;
+  useEffect(() => {
+    if (groups) void refreshSchedule();
+    const timer = window.setInterval(() => { if (!document.hidden) void refreshSchedule(); }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [refreshSchedule, groups]);
+  const readBack = new Map(schedule.data?.groups.map(g => [g.group_id, readBackText(g)]));
   const active = providers?.filter(p => p.role !== "disabled");
   const term = search.trim().toLowerCase();
   const visible = groups?.filter(g => g.group_name.toLowerCase().includes(term) ||
@@ -85,7 +94,7 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
     <div role="tabpanel" hidden={tab !== "catalog"} id={id + "catalog-panel"} aria-labelledby={id + "catalog"} className="groups-own">
     <section className="panel" aria-label="Your groups">{(groups?.length ?? 0) > 5 && <label className="group-search field"><span className="visually-hidden">Search groups</span><input type="search" placeholder="Search your groups" value={search} onChange={e => setSearch(e.target.value)} /></label>}
       {visible && (visible.length ? <ul className="member-list">{visible.map(g => <li key={g.group_id} className="group-row">
-        <GroupMetadata group={g} providers={providers} />
+        <GroupMetadata group={g} providers={providers} readBack={g.followed ? readBack.get(g.group_id) : ""} />
         <div className="row-actions">
           <button type="button" aria-label={`Browse group ${g.group_name}`} onClick={() => onBrowse(g.group_id)}><CompassIcon size={16} />Browse</button>
           {!!active?.length && <button type="button" aria-label={`Crawl ${g.group_name}`} aria-expanded={crawlGroup === g.group_name}
@@ -116,13 +125,16 @@ export function NewsgroupsView({ client, providers, groups, error, refresh, onJo
         {nameError && <p id={id + "-name-error"} role="alert">{nameError}</p>}
         <button className="primary-btn">Follow</button></fieldset></form>}
       {follow && <p>Following {follow.group.group_name}. <button aria-label={"Crawl now " + follow.group.group_name} disabled={operation.busy || !!job} onClick={() => operation.run(async () => {
-        await crawl.queue(follow, {}, queued => { setJob(queued.job_id); onJobChanged(); });
+        await crawl.queue(follow, { refresh: true }, queued => { setJob(queued.job_id); onJobChanged(); });
       })}>Crawl now</button></p>}
       {crawl.prompt}
       {job && <><button type="button" onClick={() => onTransfers(job)}>Show in Queue</button>
         {follow && <button onClick={() => onBrowse(follow.group.group_id)}>Browse {follow.group.group_name}</button>}</>}
       {operation.error && <p role="alert">{operation.error}</p>}
-    </section></div>
+    </section>
+    {schedule.data && <section className="panel" aria-labelledby={id + "-refresh"}><h2 id={id + "-refresh"}>Automatic refresh</h2>
+      <RefreshSettings client={client} data={schedule.data} onSaved={schedule.setData} /></section>}
+    </div>
     {remove && <Removal client={client} group={remove} close={() => setRemove(null)} onRemoved={message => {
       if (follow?.group.group_id === remove.group_id) { setFollow(null); setJob(null); crawl.dismiss(); }
       setRemove(null); refresh(); onJobChanged(); onGroupRemoved?.(); onStatus?.(message);
@@ -141,7 +153,7 @@ function formatHeaderCount(count: number) {
   return count >= 1000 ? compactHeaders.format(count) : count.toLocaleString();
 }
 
-function GroupMetadata({ group, providers }: { group: NewsgroupDto | DirectoryGroupEntryDto; providers?: ProviderDto[] | null }) {
+function GroupMetadata({ group, providers, readBack }: { group: NewsgroupDto | DirectoryGroupEntryDto; providers?: ProviderDto[] | null; readBack?: string }) {
   const stats = group.catalog_stats;
   const count = group.estimated_articles;
   const carriers = providers?.filter(p => group.endpoint_ids?.includes(p.endpoint_id));
@@ -156,6 +168,7 @@ function GroupMetadata({ group, providers }: { group: NewsgroupDto | DirectoryGr
       {stats && fileTypes.filter(([key]) => stats[key] > 0).map(([key, label]) =>
         <span key={key} className="item-count"><b>{stats[key].toLocaleString()}</b> {label}</span>)}
       {!!carriers?.length && <span>On {carriers.map(p => p.name).join(", ")}</span>}
+      {readBack && <span>{readBack}</span>}
     </div>
   </>;
 }
@@ -211,7 +224,7 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
         refresh();
         setRevision(value => value + 1);
         if (crawl) {
-          await largeCrawl.queue(followed, {}, job => {
+          await largeCrawl.queue(followed, { refresh: true }, job => {
             setQueued(job.job_id); onJobChanged();
             onStatus?.(`Queued a crawl for ${g.group_name}.`);
           });

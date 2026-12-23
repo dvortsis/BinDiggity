@@ -271,6 +271,15 @@ impl ScanCadence {
         now_utc >= self.next_due_utc || self.next_due_utc - now_utc > CADENCE_MAX_SECS
     }
 
+    /// A scan that ran ahead of time for older posts also read the new ones. So soon after the
+    /// last scan, their number says nothing about how active the group is.
+    pub fn record_early(&mut self, now_utc: i64, new_articles: u64) {
+        self.error_streak = 0;
+        self.last_completed_utc = Some(now_utc);
+        self.last_new_articles = Some(new_articles);
+        self.next_due_utc = now_utc.saturating_add(self.interval_secs);
+    }
+
     pub fn record(&mut self, now_utc: i64, outcome: ScanOutcome) {
         let wait = match outcome {
             ScanOutcome::Completed { new_articles } => {

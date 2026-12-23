@@ -26,7 +26,7 @@ const SWITCH_LABELS: Record<string, string> = {
   offline_mode: "Offline mode",
   pause_all: "Pause all",
   optional_automation: "Automatic work",
-  auto_crawl: "Scan followed groups for new posts",
+  auto_crawl: "Read the groups you follow",
   auto_prefetch: "Load the next files while you browse",
   auto_backup: "Back up settings every day",
   auto_backup_full: "Back up the full catalog every week",

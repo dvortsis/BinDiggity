@@ -4,10 +4,11 @@
 //! time), optional work, one provider, one group, and one job (already on the job itself).
 //! Something a person opens or starts is never held by quiet hours or by the optional level.
 
-use super::adaptive::ScanCadence;
+use super::adaptive::{CADENCE_MAX_SECS, CADENCE_MIN_SECS, ScanCadence};
+use super::crawl::{Reached, ReadBack};
 use super::persistence;
 use crate::catalog::SqliteCatalog;
-use bindiggity_contracts::{ContractError, GroupId, JobId, ProviderEndpointId};
+use bindiggity_contracts::{ContractError, EpochId, GroupId, JobId, ProviderEndpointId};
 use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,9 +16,20 @@ use std::collections::BTreeMap;
 
 pub(crate) const SCHEDULE_KEY: &str = "work_schedule";
 const CADENCE_KEY: &str = "crawl_cadence";
+/// Belongs to this catalog's newsgroups, so settings backups leave it out.
+pub(crate) const READ_BACK_KEY: &str = "crawl_read_back";
 const ENVELOPE_KEY: &str = "connection_envelopes";
 /// Automatic scans are found again after a restart by this dedupe key prefix.
 const AUTO_SCAN_PREFIX: &str = "auto_crawl:";
+pub const DEFAULT_HEADERS_PER_REFRESH: u64 = 500_000;
+pub const MIN_HEADERS_PER_REFRESH: u64 = 1_000;
+/// Also the most that a crawl reads without the user confirming its size.
+pub const MAX_HEADERS_PER_REFRESH: u64 = super::crawl::UNCONFIRMED_CRAWL_LIMIT;
+/// Without a limit one crawl follows another. Each ends after this many headers, so that new
+/// posts are read in between and other newsgroups get their turn.
+pub const UNLIMITED_PART: u64 = 5_000_000;
+/// Posts past the keep limit are looked at again after this long, in case a gap opened.
+const RECHECK_KEPT_SECS: i64 = 86_400;
 const MINUTES_PER_DAY: u16 = 24 * 60;
 
 /// A daily window in a named time zone. The window is compared with the local clock at the
@@ -97,7 +109,7 @@ impl Pause {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkSchedule {
     pub quiet_hours: QuietHours,
@@ -106,8 +118,72 @@ pub struct WorkSchedule {
     pub optional: Option<Pause>,
     /// Keep the connection count at the user's limit instead of tuning it.
     pub fixed_connections: bool,
+    /// The most headers one refresh of a newsgroup reads. `None` means no limit.
+    pub headers_per_refresh: Option<u64>,
+    /// Go on to older posts once the new ones are read, until the whole newsgroup is covered.
+    pub read_older: bool,
     pub providers: BTreeMap<ProviderEndpointId, Pause>,
     pub groups: BTreeMap<GroupId, Pause>,
+}
+
+impl Default for WorkSchedule {
+    fn default() -> Self {
+        Self {
+            quiet_hours: QuietHours::default(),
+            pause_all_until_utc: None,
+            optional: None,
+            fixed_connections: false,
+            headers_per_refresh: Some(DEFAULT_HEADERS_PER_REFRESH),
+            read_older: true,
+            providers: BTreeMap::new(),
+            groups: BTreeMap::new(),
+        }
+    }
+}
+
+/// How far one newsgroup has been read back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupReadBack {
+    pub epoch_id: EpochId,
+    #[serde(flatten)]
+    pub progress: ReadBack,
+    /// The keep limit that applied.
+    pub keep_days: Option<u32>,
+    pub updated_utc: i64,
+}
+
+impl GroupReadBack {
+    fn unfinished(&self, keep_days: Option<u32>) -> bool {
+        match self.progress.reached {
+            Reached::More => true,
+            Reached::Start => false,
+            // Posts are kept longer than they were.
+            Reached::KeepLimit => keep_days.is_none_or(|days| Some(days) > self.keep_days),
+        }
+    }
+
+    /// When the next part is due, while there is more to read. With a limit, refreshes keep
+    /// the shortest interval between them; without one they follow each other.
+    pub fn next_due_utc(&self, keep_days: Option<u32>, limited: bool) -> Option<i64> {
+        let wait = if limited { CADENCE_MIN_SECS } else { 0 };
+        self.unfinished(keep_days)
+            .then(|| self.updated_utc.saturating_add(wait))
+    }
+
+    pub fn is_due(&self, keep_days: Option<u32>, limited: bool, now_utc: i64) -> bool {
+        self.next_due_utc(keep_days, limited)
+            // A clock that moved backwards must not stop it.
+            .is_some_and(|due| now_utc >= due || due - now_utc > CADENCE_MAX_SECS)
+    }
+
+    /// Whether a refresh should look for older posts at all.
+    pub fn wants_older(&self, epoch: EpochId, keep_days: Option<u32>, now_utc: i64) -> bool {
+        self.epoch_id != epoch
+            || self.unfinished(keep_days)
+            // Costs nothing when nothing is missing, and fills gaps left by a long absence.
+            || self.progress.reached == Reached::Start
+            || (now_utc - self.updated_utc).abs() >= RECHECK_KEPT_SECS
+    }
 }
 
 /// What ended when a schedule was brought up to date.
@@ -126,6 +202,11 @@ pub enum HoldReason {
 }
 
 impl WorkSchedule {
+    /// The most headers that one crawl of a refresh reads.
+    pub fn refresh_size(&self) -> u64 {
+        self.headers_per_refresh.unwrap_or(UNLIMITED_PART)
+    }
+
     /// Why work that nobody asked for right now has to wait, if it does.
     pub fn optional_hold(&self, now_utc: i64) -> Option<HoldReason> {
         if self.optional.as_ref().is_some_and(|p| !p.expired(now_utc)) {
@@ -193,6 +274,8 @@ pub struct OpenScan {
     pub endpoint_id: Option<ProviderEndpointId>,
     pub automatic: bool,
     pub history: bool,
+    /// A refresh that goes on to older posts.
+    pub older: bool,
     pub paused: bool,
 }
 
@@ -233,6 +316,14 @@ impl ScheduleStore<'_> {
 
     pub fn save(&self, schedule: &WorkSchedule) -> Result<(), ContractError> {
         schedule.quiet_hours.validate()?;
+        if schedule
+            .headers_per_refresh
+            .is_some_and(|n| !(MIN_HEADERS_PER_REFRESH..=MAX_HEADERS_PER_REFRESH).contains(&n))
+        {
+            return Err(ContractError::InvalidQuery(format!(
+                "headers per refresh must be between {MIN_HEADERS_PER_REFRESH} and {MAX_HEADERS_PER_REFRESH}, or unlimited"
+            )));
+        }
         write_setting(self.0, SCHEDULE_KEY, schedule)
     }
 
@@ -296,6 +387,7 @@ impl ScheduleStore<'_> {
                         COALESCE(j.dedupe_key,'') GLOB ?1 || '*',
                         COALESCE(json_extract(j.payload_json,'$.direction')='backward',0)
                             OR COALESCE(json_extract(j.payload_json,'$.backfill'),0),
+                        COALESCE(json_extract(j.payload_json,'$.then_older'),0),
                         j.state='paused'
                  FROM durable_jobs j LEFT JOIN numbering_epochs e
                    ON e.epoch_id=CAST(json_extract(j.payload_json,'$.epoch_id') AS INTEGER)
@@ -310,7 +402,8 @@ impl ScheduleStore<'_> {
                 endpoint_id: r.get::<_, Option<i64>>(2)?.map(ProviderEndpointId),
                 automatic: r.get(3)?,
                 history: r.get(4)?,
-                paused: r.get(5)?,
+                older: r.get(5)?,
+                paused: r.get(6)?,
             })
         })
         .and_then(|rows| rows.collect())
@@ -328,6 +421,28 @@ impl ScheduleStore<'_> {
             )
             .map(i64::unsigned_abs)
             .map_err(persistence)
+    }
+
+    pub fn load_read_back(&self) -> Result<BTreeMap<GroupId, GroupReadBack>, ContractError> {
+        read_setting(self.0, READ_BACK_KEY)
+    }
+
+    /// Keeps the oldest date of an earlier crawl when this one read no older posts.
+    pub fn record_read_back(
+        &self,
+        group: GroupId,
+        mut read: GroupReadBack,
+    ) -> Result<(), ContractError> {
+        // Two crawls can finish at once.
+        static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.load_read_back()?;
+        if let Some(old) = all.get(&group).filter(|old| old.epoch_id == read.epoch_id) {
+            let oldest = &mut read.progress.oldest_post_utc;
+            *oldest = oldest.or(old.progress.oldest_post_utc);
+        }
+        all.insert(group, read);
+        write_setting(self.0, READ_BACK_KEY, &all)
     }
 
     pub fn load_cadence(&self) -> Result<BTreeMap<GroupId, ScanCadence>, ContractError> {
@@ -392,6 +507,43 @@ mod tests {
         assert!(quiet(1, 2, "Mars/Olympus").contains(0));
         assert!(QuietHours::default().validate().is_ok());
         assert!(!QuietHours::default().contains(0));
+    }
+
+    #[test]
+    fn a_longer_keep_limit_reopens_a_group_and_a_shorter_one_does_not() {
+        let epoch = EpochId(4);
+        let read = |reached, keep_days| GroupReadBack {
+            epoch_id: epoch,
+            progress: ReadBack {
+                reached,
+                ..Default::default()
+            },
+            keep_days,
+            updated_utc: 1_000,
+        };
+        let limited = read(Reached::KeepLimit, Some(14));
+        assert!(!limited.is_due(Some(14), false, 5_000));
+        assert!(!limited.is_due(Some(7), false, 5_000));
+        assert!(limited.is_due(Some(30), false, 5_000));
+        assert!(limited.is_due(None, false, 5_000));
+        assert!(!limited.wants_older(epoch, Some(14), 5_000));
+        assert!(limited.wants_older(epoch, Some(14), 1_000 + RECHECK_KEPT_SECS));
+        assert!(limited.wants_older(EpochId(5), Some(14), 5_000));
+        assert!(!read(Reached::Start, None).is_due(None, false, 5_000));
+        let more = read(Reached::More, None);
+        assert!(more.is_due(None, false, 1_000));
+        assert!(!more.is_due(None, true, 1_299));
+        assert!(more.is_due(None, true, 1_300));
+    }
+
+    #[test]
+    fn a_schedule_saved_before_the_refresh_limit_gets_the_default_and_null_means_none() {
+        let old: WorkSchedule = serde_json::from_str(r#"{"fixed_connections":true}"#).unwrap();
+        assert_eq!(old.headers_per_refresh, Some(DEFAULT_HEADERS_PER_REFRESH));
+        assert!(old.read_older);
+        let none: WorkSchedule = serde_json::from_str(r#"{"headers_per_refresh":null}"#).unwrap();
+        assert_eq!(none.headers_per_refresh, None);
+        assert_eq!(none.refresh_size(), UNLIMITED_PART);
     }
 
     #[test]
