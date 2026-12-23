@@ -90,6 +90,9 @@ pub async fn retrieve_verified_file(
         )));
     }
     let pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
+    let gap = segments
+        .windows(2)
+        .any(|pair| pair[1].part_number - pair[0].part_number > 1);
     let ids: Vec<String> = segments.into_iter().map(|s| s.message_id).collect();
     let first = match fetch_segment(&pools, &ids[0]).await {
         Err(err) if err.class == FailureClass::IntegrityOrSecurity && ids.len() == 1 => {
@@ -104,6 +107,11 @@ pub async fn retrieve_verified_file(
         && part.file_size > MAX_IN_MEMORY_RETRIEVE_BYTES
     {
         return Err(too_large(part.file_size));
+    }
+    if let Ok(Decoded::Uu(fragment)) = &first
+        && (gap || fragment.name.is_none())
+    {
+        return Err(uu_parts_missing());
     }
     let parts = fetch_all(&pools, &ids, first).await?;
 
@@ -226,6 +234,16 @@ fn whole_part(size: usize) -> Part {
     }
 }
 
+/// Uuencoded parts do not tell their place, so a gap shows only in the numbers of the posts, in
+/// a first part without `begin` or in a last part without `end`.
+fn uu_parts_missing() -> ContractError {
+    SegmentError::new(
+        FailureClass::SourceAbsent,
+        "parts of this uuencoded file are missing",
+    )
+    .error
+}
+
 /// Gives uuencoded parts, which carry no offsets, their place in the file. Requires
 /// `begin` in the first part, `end` in the last and every part in between.
 fn assemble_legacy(parts: Vec<Fetched>) -> Result<Vec<DecodedPart>, ContractError> {
@@ -242,6 +260,7 @@ fn assemble_legacy(parts: Vec<Fetched>) -> Result<Vec<DecodedPart>, ContractErro
             Decoded::Uu(f) if f.name.is_some() == (i == 0) && f.ended == (i == last) => {
                 fragments.push(f.data);
             }
+            Decoded::Uu(f) if i == last && !f.ended => return Err(uu_parts_missing()),
             _ => return Err(SegmentError::from(DecodeError::Format).error),
         }
     }

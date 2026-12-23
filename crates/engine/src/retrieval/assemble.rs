@@ -3,9 +3,10 @@
 use super::fetch::{
     Decoded, PIPELINE_DEPTH, SegmentError, blocking, fetch_batch, fetch_mime, fetch_segment,
 };
+use super::uu_parts_missing;
 use crate::catalog::{FileSegmentRef, SqliteCatalog};
 use crate::nntp::Pool;
-use crate::reconstruction::{DecodeError, Part};
+use crate::reconstruction::{DecodeError, Part, file_crc32_matches};
 use crate::storage::{
     FilesystemIntentManager, PrivateRootManager, StageDigest, StagedExtent, StagedFile,
     digest_stage, pio,
@@ -42,6 +43,7 @@ pub struct DownloadProgress {
 /// One part of the file and the articles that may supply it, preferred first.
 #[derive(Clone)]
 struct PartJob {
+    number: i64,
     message_ids: Vec<String>,
 }
 
@@ -152,10 +154,11 @@ fn plan(segments: Vec<FileSegmentRef>) -> Vec<PartJob> {
             .push((segment.variant_id, segment.message_id));
     }
     parts
-        .into_values()
-        .map(|mut candidates| {
+        .into_iter()
+        .map(|(number, mut candidates)| {
             candidates.sort();
             PartJob {
+                number,
                 message_ids: candidates.into_iter().map(|(_, id)| id).collect(),
             }
         })
@@ -291,7 +294,10 @@ impl Assembly<'_> {
                 }
                 continue;
             }
-            if stage.file_crc32().is_some_and(|crc| crc != digest.crc32) {
+            if stage
+                .file_crc32()
+                .is_some_and(|crc| !file_crc32_matches(crc, digest.crc32))
+            {
                 // Every part matched its own checksum, so there is no telling
                 // which of them does not belong.
                 stage.reset();
@@ -648,6 +654,12 @@ impl Assembly<'_> {
     ) -> Result<(), ContractError> {
         stage.reset();
         run.progress.parts_done = 0;
+        if jobs
+            .windows(2)
+            .any(|pair| pair[1].number - pair[0].number > 1)
+        {
+            return Err(uu_parts_missing());
+        }
         let mut offset = 0;
         let mut ended = false;
         let mut rest = jobs;
@@ -674,6 +686,9 @@ impl Assembly<'_> {
                     }
                 };
                 let first = at_start && i == 0;
+                if first && fragment.name.is_none() {
+                    return Err(uu_parts_missing());
+                }
                 if ended || first != fragment.name.is_some() {
                     return Err(SegmentError::new(
                         FailureClass::IntegrityOrSecurity,
@@ -688,11 +703,7 @@ impl Assembly<'_> {
             }
         }
         if !ended {
-            return Err(SegmentError::new(
-                FailureClass::SourceAbsent,
-                "the last part of this uuencoded file is missing",
-            )
-            .error);
+            return Err(uu_parts_missing());
         }
         Ok(())
     }

@@ -214,6 +214,82 @@ fn binary_subject_parser_separates_file_index_from_part_marker() {
             None,
             "[03/12] - a8f3",
         ),
+        // Parts between the quoted name and the keyword.
+        (
+            r#"topgun1080p [01/01]  "7cb2.mp4" (3/3475) yEnc 2084455281 Bytes"#,
+            (3, 3475),
+            Some("7cb2.mp4"),
+            r#"topgun1080p [01/01] "7cb2.mp4" 2084455281 Bytes"#,
+        ),
+        (
+            r#"Trip (3/12) "beach.jpg"(2/5) - yEnc"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"Trip (3/12) "beach.jpg" -"#,
+        ),
+        (
+            r#""NABNABNAB.7z.023" (3/140) yEnc"#,
+            (3, 140),
+            Some("NABNABNAB.7z.023"),
+            r#""NABNABNAB.7z.023""#,
+        ),
+        (
+            r#"x "DVD_09.ISO.055" (7/68) yEnc 48 Bytes"#,
+            (7, 68),
+            Some("DVD_09.ISO.055"),
+            r#"x "DVD_09.ISO.055" 48 Bytes"#,
+        ),
+        // Without an extension, only if the subject gives the size of the whole file.
+        (
+            r#"a1a2 "a1a2" (3/1076) yEnc 739169567 Bytes"#,
+            (3, 1076),
+            None,
+            r#"a1a2 "a1a2" 739169567 Bytes"#,
+        ),
+        (
+            r#""Holiday 2009" (3/12) yEnc"#,
+            (1, 1),
+            None,
+            r#""Holiday 2009" (3/12)"#,
+        ),
+        (
+            r#""Holiday 2009" (3/12) yEnc 12 photos"#,
+            (1, 1),
+            None,
+            r#""Holiday 2009" (3/12) 12 photos"#,
+        ),
+        // A counter after the keyword still wins, in either form.
+        (
+            r#""beach.jpg" (3/12) yEnc (2/5)"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#""beach.jpg" (3/12)"#,
+        ),
+        (
+            r#""beach.jpg" (3/12) yEnc [2/5]"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#""beach.jpg" (3/12)"#,
+        ),
+        // Not directly after the name, not a counter, or no quoted name.
+        (
+            r#""beach.jpg" set (3/12) yEnc"#,
+            (1, 1),
+            Some("beach.jpg"),
+            r#""beach.jpg" set (3/12)"#,
+        ),
+        (
+            r#""beach.jpg" (new) (3/12) yEnc"#,
+            (1, 1),
+            Some("beach.jpg"),
+            r#""beach.jpg" (new) (3/12)"#,
+        ),
+        (
+            "beach.jpg (3/12) yEnc",
+            (1, 1),
+            Some("beach.jpg"),
+            "beach.jpg (3/12)",
+        ),
         // Part 0 is a description post, not a segment.
         ("Trip info (0/5)", (1, 1), None, "Trip info (0/5)"),
         ("Café (1/2", (1, 1), None, "Café (1/2"),

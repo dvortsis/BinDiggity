@@ -5,8 +5,8 @@ pub mod probe;
 
 use crate::catalog::SqliteCatalog;
 use crate::nntp::{NetworkGovernor, Pool};
-use crate::retrieval::reader::ArticleCache;
 pub use crate::retrieval::reader::MediaReader;
+use crate::retrieval::reader::{ArticleCache, PROBES};
 use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, retrieve_verified_file};
 use crate::storage::PrivateRootManager;
 use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
@@ -23,6 +23,9 @@ use tokio::sync::watch;
 mod thumb_store;
 use thumb_store::ThumbStore;
 pub use thumb_store::thumbnail_type;
+
+mod still;
+pub use still::{MAX_STILL_FETCH, ThumbnailPolicy};
 
 mod prefetch;
 pub use prefetch::{PrefetchHold, PrefetchScope, PrefetchStatus};
@@ -249,6 +252,7 @@ fn is_lasting_failure(err: &ContractError) -> bool {
             "IntegrityOrSecurity",
             "MAX_IN_MEMORY",
             "reconstructed",
+            "download it to open it",
         ]
         .iter()
         .any(|text| reason.contains(text)),
@@ -273,6 +277,7 @@ pub struct MediaCoordinator {
     payloads: Mutex<Cache<FileId>>,
     thumbnails: Mutex<Cache<(FileId, u32)>>,
     failed_thumbnails: FailedThumbnails,
+    stills: tokio::sync::Semaphore,
     prefetch: prefetch::Prefetcher,
     foreground: Foreground,
     articles: Arc<ArticleCache>,
@@ -318,6 +323,7 @@ impl MediaCoordinator {
             payloads: Mutex::new(Cache::new(payload_budget_bytes)),
             thumbnails: Mutex::new(Cache::new(thumbnail_budget_bytes)),
             failed_thumbnails: Default::default(),
+            stills: tokio::sync::Semaphore::new(still::MAX_STILLS),
             prefetch: Default::default(),
             foreground: Default::default(),
             articles: ArticleCache::new(payload_budget_bytes),
@@ -660,6 +666,7 @@ impl MediaCoordinator {
                 pools,
                 self.articles.clone(),
                 file_id,
+                PROBES,
             )
             .await;
         }
@@ -681,7 +688,14 @@ impl MediaCoordinator {
             return Ok(MediaReader::from_file(file, size));
         }
         let pools = self.pools().iter().map(|p| p.as_ref().clone()).collect();
-        MediaReader::open_remote(self.catalog.clone(), pools, self.articles.clone(), file_id).await
+        MediaReader::open_remote(
+            self.catalog.clone(),
+            pools,
+            self.articles.clone(),
+            file_id,
+            PROBES,
+        )
+        .await
     }
 
     pub(crate) fn catalog(&self) -> &Arc<SqliteCatalog> {
@@ -714,6 +728,29 @@ impl MediaCoordinator {
         Ok(result)
     }
 
+    /// A thumbnail that was made before. Fetches and makes nothing.
+    pub async fn stored_thumbnail(
+        &self,
+        file_id: FileId,
+        edge: u32,
+    ) -> Result<Option<Bytes>, ContractError> {
+        self.check_access(file_id)?;
+        let held = self.thumbnails.lock().unwrap().hit((file_id, edge));
+        let stored = match (held, self.thumb_store()) {
+            (None, Some(store)) => {
+                let catalog = self.catalog.clone();
+                blocking(move || {
+                    let (evidence, _) = source_evidence(&catalog, file_id)?;
+                    Ok(store.get(file_id, edge, evidence).map(Arc::new))
+                })
+                .await?
+            }
+            (held, _) => held,
+        };
+        self.check_access(file_id)?;
+        Ok(stored)
+    }
+
     /// From disk, or made from a larger thumbnail, or made from the file itself.
     async fn load_thumbnail(
         &self,
@@ -722,15 +759,17 @@ impl MediaCoordinator {
         edge: u32,
     ) -> Result<Vec<u8>, ContractError> {
         let store = self.thumb_store();
-        let (evidence, encoded) = {
-            let catalog = self.catalog.clone();
-            blocking(move || source_evidence(&catalog, file_id)).await?
-        };
-        let decode = |bytes: Bytes| {
-            let (decoder, store) = (decoder.clone(), store.clone());
+        let (evidence, encoded, video) = {
             let catalog = self.catalog.clone();
             blocking(move || {
-                let thumb = decoder.decode_thumbnail(&bytes, edge, Duration::from_secs(5))?;
+                let (evidence, encoded) = source_evidence(&catalog, file_id)?;
+                Ok((evidence, encoded, is_video(&catalog, file_id)?))
+            })
+            .await?
+        };
+        let keep = {
+            let (store, catalog) = (store.clone(), self.catalog.clone());
+            move |thumb: Vec<u8>| {
                 if let Some(store) = store {
                     store.put(file_id, edge, evidence, &thumb);
                     // A block that came meanwhile has already emptied the store. This runs even
@@ -741,9 +780,15 @@ impl MediaCoordinator {
                     }
                 }
                 Ok(thumb)
+            }
+        };
+        let decode = |bytes: Bytes| {
+            let (decoder, keep) = (decoder.clone(), keep.clone());
+            blocking(move || {
+                keep(decoder.decode_thumbnail(&bytes, edge, Duration::from_secs(5))?)
             })
         };
-        if let Some(store) = store.clone() {
+        if let Some(store) = store {
             let (stored, larger) = blocking(move || {
                 let stored = store.get(file_id, edge, evidence);
                 let larger = (stored.is_none() && edge < LARGEST_THUMBNAIL)
@@ -762,6 +807,14 @@ impl MediaCoordinator {
             }
         }
         self.failed_thumbnails.recall(file_id, Instant::now())?;
+        if video {
+            if edge < LARGEST_THUMBNAIL {
+                // Every size comes from one still, so that the video is read once.
+                let still = self.get_or_create_thumbnail(file_id, LARGEST_THUMBNAIL);
+                return decode(Box::pin(still).await?).await;
+            }
+            return self.load_still(file_id, encoded, keep).await;
+        }
         if encoded > MAX_THUMBNAIL_SOURCE {
             return Err(ContractError::InvalidQuery(
                 "the file is too large for a thumbnail".into(),
@@ -848,6 +901,17 @@ fn source_evidence(catalog: &SqliteCatalog, file_id: FileId) -> Result<(u64, u64
     let digest = hasher.finalize();
     let (first, _) = digest.as_bytes().split_first_chunk().expect("32 bytes");
     Ok((u64::from_be_bytes(*first), size))
+}
+
+fn is_video(catalog: &SqliteCatalog, file_id: FileId) -> Result<bool, ContractError> {
+    catalog.with_reader(|db| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id=? AND content_type='videos')",
+            [file_id.get()],
+            |r| r.get(0),
+        )
+        .map_err(|e| ContractError::Persistence(e.to_string()))
+    })
 }
 
 /// Finalized local copies of `file_id` that still have their recorded size.
@@ -1263,7 +1327,11 @@ mod tests {
     #[test]
     fn only_failures_of_the_post_itself_are_lasting() {
         let persistence = |text: &str| ContractError::Persistence(text.into());
-        for lasting in ["SourceAbsent: article", "IntegrityOrSecurity: checksum"] {
+        for lasting in [
+            "SourceAbsent: article",
+            "IntegrityOrSecurity: checksum",
+            "a uuencoded file has no offsets; download it to open it",
+        ] {
             assert!(is_lasting_failure(&persistence(lasting)));
         }
         for passing in [

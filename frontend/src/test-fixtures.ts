@@ -1,4 +1,4 @@
-import type { BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, WorkScheduleResponse } from "./contracts";
+import type { BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, ThumbnailSettingsDto, WorkScheduleResponse } from "./contracts";
 
 export const workSchedule: WorkScheduleResponse = {
   schedule: {
@@ -12,6 +12,9 @@ export const workSchedule: WorkScheduleResponse = {
   now_utc: 1_700_000_000,
 };
 
+export const thumbnailSettings: ThumbnailSettingsDto = {
+  policy: { remote_stills: true }, engine_available: true, max_fetch_bytes: 8_000_000,
+};
 export const playbackSettings: PlaybackSettingsDto = {
   policy: { remux: true, transcode: false }, engine_available: true, engine_detail: "FFmpeg 6.1",
 };

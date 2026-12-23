@@ -181,7 +181,15 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
           const nonce = fragment.get("bootstrap")!;
           window.history.replaceState(null, "", window.location.pathname + window.location.search);
           setAuthMode("loopback");
-          await client.bootstrapAuth(nonce);
+          try {
+            await client.bootstrapAuth(nonce);
+          } catch (err) {
+            // The desktop icon opens the same link again. A browser that is signed in stays so.
+            const used = err instanceof ApiError && err.code === "bootstrap_consumed";
+            const status = used ? await client.getAuthStatus() : null;
+            if (!status?.csrf_token) throw err;
+            client.setCsrfToken?.(status.csrf_token);
+          }
         } else if (autoLoad && typeof client.getAuthStatus === "function") {
           const status = await client.getAuthStatus();
           if (!current) return;

@@ -225,6 +225,7 @@ dependencies = [
  "bindiggity-server",
  "bindiggity-video-job",
  "blake3",
+ "image",
  "libc",
  "serde",
  "serde_json",

@@ -940,7 +940,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
     let mut settings: Vec<SettingEntry> = select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','catalog_compact_speed') ORDER BY key",
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','catalog_rejoin_early_parts','catalog_compact_speed') ORDER BY key",
             &[],
         )?;
     settings.extend(unchanged_settings(&settings));
@@ -1327,6 +1327,7 @@ pub fn restore_tier_a_bundle(
                 | "legacy_file_job_retry_floor"
                 | super::backup_upkeep::STATUS_KEY
                 | crate::catalog::RETENTION_KEY
+                | crate::catalog::REJOIN_KEY
         ) {
             continue;
         }
@@ -1808,6 +1809,7 @@ mod tests {
 
         assert!(!bundle_json.contains("download_history"));
         assert!(!bundle_json.contains(crate::catalog::RETENTION_KEY));
+        assert!(!bundle_json.contains(crate::catalog::REJOIN_KEY));
 
         // Restore into an unrelated catalog where file 3 does not exist.
         let other =

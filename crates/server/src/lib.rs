@@ -11,12 +11,14 @@ mod library_api;
 mod passwords_api;
 mod playback_api;
 pub mod range;
+mod rejoin;
 pub mod retention;
 mod schedule_api;
 pub mod scheduler;
 pub mod sse;
 mod startup;
 pub mod static_ui;
+mod thumbnail_api;
 pub mod worker;
 
 pub use api::{AppState, build_router};
@@ -223,6 +225,7 @@ async fn serve(
     let automation = automation::spawn(state.clone(), stopping.clone());
     let full_backups = backups_api::spawn(state.clone(), stopping.clone());
     let retention = retention::spawn(state.clone(), stopping.clone());
+    let rejoin = rejoin::spawn(state.clone(), stopping.clone());
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async {
@@ -258,7 +261,7 @@ async fn serve(
     {
         tracing::warn!("scheduler did not stop within 2 s; exiting anyway");
     }
-    let daily_work = async { tokio::join!(automation, retention) };
+    let daily_work = async { tokio::join!(automation, retention, rejoin) };
     if tokio::time::timeout(std::time::Duration::from_secs(5), daily_work)
         .await
         .is_err()

@@ -1,4 +1,4 @@
-use super::{DecodeError, Result};
+use super::{DecodeError, Result, file_crc32_matches};
 use std::{collections::BTreeMap, io::Write, ops::Range};
 
 #[derive(Debug)]
@@ -56,10 +56,11 @@ fn num(s: &str) -> Result<u64> {
 fn required(f: &Fields<'_>, key: &str) -> Result<u64> {
     num(f.get(key).ok_or(DecodeError::Format)?)
 }
+/// Some posting programs print the number without its leading zeros.
 fn checksum(f: &Fields<'_>, key: &str) -> Result<Option<u32>> {
     f.get(key)
         .map(|v| {
-            if v.len() != 8 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !(1..=8).contains(&v.len()) || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(DecodeError::Format);
             }
             u32::from_str_radix(v, 16).map_err(|_| DecodeError::Format)
@@ -160,13 +161,14 @@ impl<W: Write> YencDecoder<W> {
             let part_crc = checksum(&f, "pcrc32")?;
             let file_crc = checksum(&f, "crc32")?;
             let actual = self.crc.clone().finalize();
+            // A part that is the whole file is also checked against the file's checksum.
+            let whole_crc = file_crc.filter(|_| expected == header.part.file_size);
             if part_crc.is_some_and(|crc| crc != actual)
-                || (expected == header.part.file_size && file_crc.is_some_and(|crc| crc != actual))
+                || whole_crc.is_some_and(|crc| !file_crc32_matches(crc, actual))
             {
                 return Err(DecodeError::Checksum);
             }
-            header.part.part_crc32 =
-                part_crc.or(file_crc.filter(|_| expected == header.part.file_size));
+            header.part.part_crc32 = part_crc.or(whole_crc).map(|_| actual);
             header.part.file_crc32 = file_crc;
             self.finished = true;
             return Ok(());
@@ -413,6 +415,67 @@ mod tests {
         assert_eq!(part.name, b"all bytes.bin");
         assert_eq!(part.part_crc32, Some(crc));
         assert_eq!(part.file_crc32, Some(crc));
+    }
+
+    #[test]
+    fn checksums_without_leading_zeros_are_read_and_still_checked() {
+        // Real trailers, whose values are 09524778, 0dd3c6bf and 0853e1db.
+        for (text, value) in [
+            ("9524778", 0x0952_4778),
+            ("dd3c6bf", 0x0dd3_c6bf),
+            ("853E1DB", 0x0853_e1db),
+            ("0", 0),
+        ] {
+            let raw = format!("size=1 pcrc32={text}");
+            let f = fields(raw.as_bytes()).unwrap();
+            assert_eq!(checksum(&f, "pcrc32").unwrap(), Some(value));
+        }
+        for text in ["", "123456789", "0x1234", "-1"] {
+            let raw = format!("size=1 pcrc32={text}");
+            let f = fields(raw.as_bytes()).unwrap();
+            assert!(checksum(&f, "pcrc32").is_err(), "{text}");
+        }
+        // A payload whose own checksum starts with a zero.
+        let (data, crc) = (0u32..)
+            .map(|n| n.to_le_bytes().to_vec())
+            .map(|data| (crc32fast::hash(&data), data))
+            .find(|(crc, _)| crc >> 28 == 0)
+            .map(|(crc, data)| (data, crc))
+            .unwrap();
+        let short = |crc: u32| single_part(&data, format!("=yend size=4 pcrc32={crc:x}"));
+        assert_eq!(decode(&short(crc)).unwrap().0.part_crc32, Some(crc));
+        assert!(matches!(
+            decode(&short(crc ^ 1)),
+            Err(DecodeError::Checksum)
+        ));
+    }
+
+    #[test]
+    fn whole_file_checksum_may_lack_the_final_inversion() {
+        // Declared and real values of files posted by four senders.
+        for (declared, real) in [
+            (0x098b_d045, 0xf674_2fba),
+            (0x411c_00e0, 0xbee3_ff1f),
+            (0xf4b9_752e, 0x0b46_8ad1),
+            (0x2ce7_b06e, 0xd318_4f91),
+            (0xa5d4_ffe9, 0x5a2b_0016),
+        ] {
+            assert!(file_crc32_matches(declared, real));
+            assert!(!file_crc32_matches(declared ^ 1, real));
+        }
+        let data = every_byte(300);
+        let crc = crc32fast::hash(&data);
+        let post =
+            |trailer: String| decode(&single_part(&data, format!("=yend size=300 {trailer}")));
+        let (part, _) = post(format!("crc32={:08x}", !crc)).unwrap();
+        assert_eq!(part.part_crc32, Some(crc));
+        for trailer in [
+            format!("crc32={:08x}", !crc ^ 1),
+            // The programs seen get the checksum of a part right.
+            format!("pcrc32={:08x}", !crc),
+        ] {
+            assert!(matches!(post(trailer), Err(DecodeError::Checksum)));
+        }
     }
 
     #[test]

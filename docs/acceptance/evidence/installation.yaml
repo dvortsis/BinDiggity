@@ -1,0 +1,13 @@
+area: installation
+entries:
+- id: PRD-010
+  status: partial
+  tests: []
+  files:
+  - packaging/docker/compose.yml
+  - packaging/unraid/bindiggity.xml
+  - packaging/linux/install.sh
+  - scripts/test_packages.py
+  - .github/workflows/linux-package.yml
+  - docs/INSTALL.md
+  gap: CI installs and signs in to the Docker, Compose, Unraid template and Linux packages; the Windows installer and portable zip are built separately, and no real Unraid server was used.
