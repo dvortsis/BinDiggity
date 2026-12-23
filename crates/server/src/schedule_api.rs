@@ -2,7 +2,9 @@
 
 use crate::api::{ApiResult, AppState, json_ok};
 use crate::automation::now as utc_now;
-use crate::scheduler::{current_scan_hold, older_hold, pause_scans, resume_jobs};
+use crate::scheduler::{
+    cancel_older_scans, current_scan_hold, older_hold, pause_scans, resume_jobs,
+};
 use axum::extract::State;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -121,11 +123,19 @@ async fn update_refresh(
     State(s): State<Arc<AppState>>,
     Json(req): Json<RefreshRequest>,
 ) -> ApiResult {
+    let mut smaller = false;
     change(&s, |schedule| {
+        let size = schedule.refresh_size();
         schedule.headers_per_refresh = req.headers_per_refresh;
         schedule.read_older = req.read_older;
+        smaller = schedule.refresh_size() < size;
         Ok(())
-    })
+    })?;
+    if smaller || !req.read_older {
+        // What it has read is kept, and the next refresh goes on with the new settings.
+        cancel_older_scans(&s)?;
+    }
+    Ok(json_ok(view(&s, &ScheduleStore(&s.catalog).load()?)?))
 }
 
 #[derive(Clone, Copy, Deserialize)]

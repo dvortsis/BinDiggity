@@ -1053,6 +1053,47 @@ async fn reading_older_posts_fills_gaps_and_stops_at_the_keep_limit() {
 }
 
 #[tokio::test]
+async fn posts_removed_by_a_keep_limit_are_read_again_once_it_is_raised() {
+    use super::crawl::{CrawlOptions, Reached};
+    use crate::catalog::{RetentionCursor, RetentionStep, StepLimit};
+    let (_sim, pool) = crawl_sim(100, 2, &[], None).await;
+    let dir = unique_temp_dir("keep-raised");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let group = bindiggity_contracts::GroupId(1);
+    let refresh = CrawlOptions {
+        initial_window: Some(10),
+        catch_up: true,
+        max_articles: Some(1_000),
+        then_older: true,
+        ..Default::default()
+    };
+    let read = async || crawl_options(&db, &pool, refresh).await.unwrap();
+    assert_eq!(read().await.inserted, 100);
+    // Far enough ahead that every post is too old.
+    let now = 4_000_000_000;
+    for longer in [None, Some(20)] {
+        db.set_retention(group, Some(10)).unwrap();
+        let step = db
+            .retention_step(group, RetentionCursor::default(), now, StepLimit::default())
+            .unwrap();
+        assert!(
+            matches!(step, RetentionStep::Removed { articles: 100, .. }),
+            "{step:?}"
+        );
+        // While the limit stands, and when it gets shorter, they stay away.
+        db.set_retention(group, Some(5)).unwrap();
+        assert_eq!(read().await.scanned_articles, 0);
+        db.set_retention(group, longer).unwrap();
+        let again = read().await;
+        assert_eq!(again.inserted, 100);
+        assert_eq!(again.read_back.unwrap().reached, Reached::Start);
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn explicit_window_and_successive_backward_crawls() {
     use super::crawl::{CrawlDirection, CrawlOptions};
     let (_sim, pool) = crawl_sim(24, 4, &[], None).await;
