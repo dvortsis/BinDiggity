@@ -1,2 +1,3 @@
 # Read by Unix shells, also in a Windows checkout.
 packaging/ffmpeg/* text eol=lf
+packaging/windows/build.sh text eol=lf
