@@ -29,12 +29,20 @@ impl Drop for TestDir {
     }
 }
 
+/// The FFmpeg build that ships for Windows, which CI makes before the tests.
+fn shipped_ffmpeg() -> Option<std::ffi::OsString> {
+    std::env::var_os("BINDIGGITY_TEST_SHIPPED_FFMPEG")
+}
+
 fn self_check(ui: &Path, temporary: &Path) -> Output {
     let mut command = Command::new(APP);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("BINDIGGITY_") {
             command.env_remove(name);
         }
+    }
+    if let Some(ffmpeg) = shipped_ffmpeg() {
+        command.env("BINDIGGITY_FFMPEG", ffmpeg);
     }
     command
         .arg("--self-check")
@@ -67,6 +75,9 @@ fn self_check_reports_each_part_and_leaves_nothing_behind() {
         "Self-check passed.",
     ] {
         assert!(text.contains(line), "{text}\n{errors}");
+    }
+    if shipped_ffmpeg().is_some() {
+        assert!(text.contains("ok: sandboxed FFmpeg "), "{text}\n{errors}");
     }
     assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
 

@@ -9,7 +9,7 @@ pub mod self_check;
 #[cfg(windows)]
 pub mod shell;
 pub mod shell_state;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod video_tools;
 #[cfg(any(target_os = "linux", windows))]
 pub mod worker_broker;

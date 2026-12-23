@@ -39,6 +39,8 @@ pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
     pub pixel_format: String,
+    /// Pictures are stored in another order than they are shown (B-frames).
+    pub reordered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,9 +109,11 @@ pub trait PlaybackEngine: Send + Sync {
         at_ms: u64,
         timeout: Duration,
     ) -> Result<u64, ContractError>;
+    /// A copied picture starts exactly at `start_ms` when [`Self::keyframe_before`] reported it.
     fn stream(
         &self,
         input: &MediaInput,
+        info: &MediaInfo,
         recipe: StreamRecipe,
         start_ms: u64,
     ) -> Result<RunningStream, ContractError>;
@@ -303,6 +307,7 @@ mod tests {
                 width: 1280,
                 height: 720,
                 pixel_format: "yuv420p".into(),
+                reordered: false,
             }),
             audio_codec: audio.map(Into::into),
             ..Default::default()

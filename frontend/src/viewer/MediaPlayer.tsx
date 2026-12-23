@@ -73,11 +73,15 @@ function useLive() {
 }
 
 type Source = { mode: "direct"; url: string } | { mode: "remux" | "transcode"; url: string; base: number };
+/** `id` differs for every opening, so that opening the same address again loads it again. */
+type OpenSource = Source & { id: number };
 
 function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, position }: MediaPlayerProps) {
   const [plan, setPlan] = useState<PlaybackPlanDto | null>(null);
-  const [source, setSource] = useState<Source | null>(() =>
-    prefersDirect(file.extension) ? { mode: "direct", url: client.mediaUrl(file.file_id) } : null);
+  const [source, setSource] = useState<OpenSource | null>(() =>
+    prefersDirect(file.extension) ? { mode: "direct", url: client.mediaUrl(file.file_id), id: 0 } : null);
+  const openings = useRef(0);
+  const open = useCallback((next: Source) => setSource({ ...next, id: ++openings.current }), []);
   const [status, setStatus] = useState<PlaybackStatus>("preparing");
   const [note, setNote] = useState("");
   const [struggling, setStruggling] = useState(false);
@@ -127,6 +131,16 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     video.current.muted = initial.muted;
   }, [source, initial]);
 
+  const failed = status === "unsupported" || status === "unavailable" || status === "blocked" || status === "failed";
+  // A removed element keeps its connection and asks for the rest of its stream, so make it let go.
+  useLayoutEffect(() => {
+    const v = video.current;
+    if (!v || !source) return;
+    // StrictMode replays this effect on the same element.
+    if (!v.hasAttribute("src")) v.src = source.url;
+    return () => { v.removeAttribute("src"); v.load(); };
+  }, [source, failed]);
+
   const openGenerated = useCallback(async (mode: "remux" | "transcode", seconds: number) => {
     const generation = ++seekGeneration.current;
     releaseHold(false);
@@ -135,13 +149,12 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       // A copied stream can only start on a keyframe, so ask where it will really begin.
       const actual = seconds > 0 ? (await client.planSeek(file.file_id, supportedCodecs(), Math.round(seconds * 1000))).actual_ms / 1000 : 0;
       if (generation !== seekGeneration.current || !live.current) return;
-      const next: Source = { mode, base: actual, url: client.playbackStreamUrl(file.file_id, supportedCodecs(), Math.round(actual * 1000)) };
-      setSource(next);
+      open({ mode, base: actual, url: client.playbackStreamUrl(file.file_id, supportedCodecs(), Math.round(actual * 1000)) });
     } catch (err) {
       if (generation !== seekGeneration.current || !live.current) return;
       setTarget(null); setStatus("failed"); setNote(errorText(err, "Could not move to that position."));
     }
-  }, [client, file.file_id, live, releaseHold]);
+  }, [client, file.file_id, live, open, releaseHold]);
 
   const choosePlan = useCallback(async (directFailed: boolean) => {
     const generation = ++seekGeneration.current;
@@ -151,7 +164,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       if (generation !== seekGeneration.current || !live.current) return;
       setPlan(next); setNote(next.reason ?? "");
       if (next.status !== "ready") { setSource(null); setStatus(next.status); return; }
-      if (next.mode === "direct") setSource({ mode: "direct", url: client.mediaUrl(file.file_id) });
+      if (next.mode === "direct") open({ mode: "direct", url: client.mediaUrl(file.file_id) });
       else void openGenerated(next.mode, wanted.current.time);
     } catch (err) {
       if (generation !== seekGeneration.current || !live.current) return;
@@ -159,7 +172,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       setStatus(err instanceof ApiError && err.status === 403 ? "blocked" : "unavailable");
       setNote(err instanceof ApiError ? err.message : "");
     } finally { if (live.current) setBusy(false); }
-  }, [client, file.file_id, live, openGenerated]);
+  }, [client, file.file_id, live, open, openGenerated]);
   useEffect(() => { if (!prefersDirect(file.extension)) void choosePlan(false); }, [choosePlan, file.extension]);
 
   function startHold() {
@@ -210,7 +223,6 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     } else { setStatus("failed"); setNote("The converted stream stopped. Retry, or download the file."); }
   }
 
-  const failed = status === "unsupported" || status === "unavailable" || status === "blocked" || status === "failed";
   const canConvert = plan?.transcode_available && !plan.transcode_enabled;
   async function allowConversion() {
     setBusy(true);
@@ -223,7 +235,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     }
   }
   return <div className="video-player">
-    {source && !failed && <video ref={video} key={source.url} src={source.url} aria-label={fileName(file)} preload={source.mode === "direct" ? "metadata" : "auto"}
+    {source && !failed && <video ref={video} key={source.id} src={source.url} aria-label={fileName(file)} preload={source.mode === "direct" ? "metadata" : "auto"}
       controls={source.mode === "direct"} playsInline
       onLoadedMetadata={e => {
         const v = e.currentTarget;
@@ -261,8 +273,8 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       <p><strong>{STATUS_LABELS[status]}</strong>{note && " · " + note}</p>
       <div className="row-inline"><button type="button" disabled={busy} onClick={() => {
         setStatus("preparing"); setNote("");
-        if (prefersDirect(file.extension) && !plan) setSource({ mode: "direct", url: client.mediaUrl(file.file_id) });
-        else void choosePlan(!!plan);
+        if (prefersDirect(file.extension) && !plan) open({ mode: "direct", url: client.mediaUrl(file.file_id) });
+        else { setSource(null); void choosePlan(!!plan); }
       }}>Retry media</button>
         {status === "unsupported" && canConvert && <button type="button" className="primary-btn" disabled={busy} onClick={allowConversion}>Allow video conversion</button>}</div>
     </div> : <StatusLine status={status} note={status === "seeking" && target !== null ? "Moving to " + formatTime(target) : undefined} />}

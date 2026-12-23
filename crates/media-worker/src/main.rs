@@ -2,8 +2,6 @@
 #[cfg(target_os = "linux")]
 mod linux;
 mod thumbnail;
-#[cfg(target_os = "linux")]
-mod tool;
 #[cfg(windows)]
 mod windows;
 
@@ -67,12 +65,17 @@ fn run() -> io::Result<()> {
         let value = |name: &str| args.windows(2).find(|a| a[0] == name).map(|a| &a[1]);
         if let Some(tool) = value("--tool") {
             let tool = std::path::Path::new(tool);
-            let job: tool::Job = value("--job")
+            let job: bindiggity_video_job::Job = value("--job")
                 .and_then(|job| serde_json::from_slice(job.as_encoded_bytes()).ok())
                 .ok_or_else(|| io::Error::other("invalid job"))?;
-            linux::lockdown(parent, job.limits(), Some(tool))?;
+            linux::lockdown(parent, &linux::tool(job.cpu_seconds()), Some(tool))?;
             emit(&mut io::stdout(), br#"{"status":"SANDBOX_READY"}"#)?;
-            return Err(job.exec(tool));
+            // Returns only when the tool could not be started.
+            return Err(std::os::unix::process::CommandExt::exec(
+                std::process::Command::new(tool)
+                    .args(job.arguments())
+                    .env_clear(),
+            ));
         }
         linux::lockdown(parent, &linux::DECODE, None)?;
     }
