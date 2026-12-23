@@ -403,6 +403,25 @@ pub(super) fn remove_expired_files(tx: &Connection) -> Result<(Vec<FileId>, usiz
     Ok((ids, applied.articles))
 }
 
+/// Remove the files in `temp.prune_eligible`, whose articles other files have taken over.
+pub(super) fn remove_joined_files(tx: &Connection) -> Result<Vec<FileId>, ContractError> {
+    create_step_tables(tx)?;
+    tx.execute_batch(
+        "INSERT INTO removal_files(file_id,shared) SELECT file_id,0 FROM temp.prune_eligible;
+         INSERT INTO removal_sets SELECT DISTINCT set_id FROM removal_files CROSS JOIN set_members USING(file_id);",
+    )
+    .map_err(persistence)?;
+    let (ids, applied) = remove_staged_files(tx)?;
+    if !ids.is_empty() {
+        bump_catalog_revision(tx)?;
+    }
+    if applied.policies > 0 {
+        bump_policy_generation(tx)?;
+    }
+    reset_removal_tables(tx)?;
+    Ok(ids)
+}
+
 struct RemovalBatch {
     applied: AppliedRemoval,
     successful_paths: Vec<String>,

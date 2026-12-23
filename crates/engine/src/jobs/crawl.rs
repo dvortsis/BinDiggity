@@ -104,6 +104,9 @@ pub struct ParsedSubject {
     pub content_type: ContentType,
     /// Numbered `(0/n)`: the text that introduces a posting, not a part of it.
     pub part_zero: bool,
+    /// The part number stands between the quoted filename and `yEnc`, where earlier
+    /// versions did not look for it.
+    pub part_before_yenc: bool,
     /// Carries a part counter such as `(1/12)`.
     pub counted: bool,
 }
@@ -199,7 +202,8 @@ fn parse_counter(token: &str, open: char, close: char) -> Option<(u32, u32)> {
 ///
 /// The convention is `[comment] "filename" yEnc (part/total) [size]`, so the part
 /// marker is the last `(n/m)` that follows the filename and the `yEnc` keyword.
-/// `[n/m]`, and any `(n/m)` before the filename, count files in a posting.
+/// `[n/m]`, and any `(n/m)` before the filename, count files in a posting. If nothing
+/// follows the keyword, `find_early_part_marker` looks before it.
 /// Without any `(n/m)` marker two bracket forms count as parts: directly after
 /// `yEnc`, and, in older posts without the keyword, closing the subject right
 /// after the filename (`photo.jpg [1/2]`).
@@ -228,6 +232,31 @@ fn find_part_marker(subject: &str, after: usize) -> Option<(std::ops::Range<usiz
     let rest = &subject[yenc..];
     let start = yenc + (rest.len() - rest.trim_start().len());
     counter_at(start, '[', ']')
+}
+
+/// The `(part/total)` directly after the quoted filename, which ends at `name_end`, when
+/// `yEnc` only follows later: `"film.mp4" (3/3475) yEnc`.
+fn find_early_part_marker(
+    subject: &str,
+    name_end: usize,
+) -> Option<(std::ops::Range<usize>, (u32, u32))> {
+    let between = subject.get(name_end..find_yenc(subject)?.start)?;
+    let start = name_end + (between.len() - between.trim_start().len());
+    let end = start + between.trim_start().find(')')? + 1;
+    Some((start..end, parse_counter(&subject[start..end], '(', ')')?))
+}
+
+/// Where the last quoted text before `yEnc` ends, if the size of the whole file follows the
+/// keyword: `"a1a2a3" (3/3475) yEnc 739169567 Bytes`. Without an extension the quoted text may
+/// be the title of several files, but the size in the subject then keeps those apart.
+fn end_of_sized_name(subject: &str) -> Option<usize> {
+    let yenc = find_yenc(subject)?;
+    let mut after = subject[yenc.end..].split_whitespace();
+    let sized = after.next()?.parse::<u64>().is_ok_and(|n| n > 0)
+        && after.next()?.eq_ignore_ascii_case("bytes");
+    let close = subject[..yenc.start].rfind('"')?;
+    let open = subject[..close].rfind('"')?;
+    (sized && !subject[open + 1..close].trim().is_empty()).then_some(close + 1)
 }
 
 /// The last standalone `yEnc` keyword.
@@ -272,6 +301,16 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
                     part.parse() == Ok(0u32) && total.parse::<u32>().is_ok()
                 })
         });
+    // Some posters put the parts between the quoted filename and the keyword.
+    let early = if marker.is_some() {
+        None
+    } else if name_end > 0 {
+        find_early_part_marker(subject, name_end)
+    } else {
+        end_of_sized_name(subject).and_then(|end| find_early_part_marker(subject, end))
+    };
+    let part_before_yenc = early.is_some();
+    let marker = marker.or(early);
     let (part_number, total_parts) = marker.as_ref().map_or((1, 1), |(_, counts)| *counts);
     let without_marker = match &marker {
         Some((range, _)) => format!("{} {}", &subject[..range.start], &subject[range.end..]),
@@ -294,6 +333,7 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
     let content_type = classify_extension(filename.as_deref());
     ParsedSubject {
         part_zero,
+        part_before_yenc,
         counted: marker.is_some(),
         filename,
         part_number,
@@ -446,12 +486,18 @@ const QUICK_REQUEST: Duration = Duration::from_secs(3);
 const SLOW_REQUEST: Duration = Duration::from_secs(15);
 const HELD_RANGE_POLL: Duration = Duration::from_millis(500);
 
-fn parse_candidate(row: OverviewRow, now_utc: i64) -> Result<CrawlCandidate, ContractError> {
-    let subject = decode_header_text(&row.subject);
+/// Reads a subject as it stands in the overview or in the catalog.
+pub(crate) fn classify_subject(raw: impl AsRef<[u8]>, bytes: Option<u64>) -> ParsedSubject {
+    let subject = decode_header_text(raw.as_ref());
     let mut parsed = parse_binary_subject(&subject);
-    if is_text_post(&subject, &parsed, row.bytes) {
+    if is_text_post(&subject, &parsed, bytes) {
         parsed.content_type = ContentType::Unidentified;
     }
+    parsed
+}
+
+fn parse_candidate(row: OverviewRow, now_utc: i64) -> Result<CrawlCandidate, ContractError> {
+    let parsed = classify_subject(&row.subject, row.bytes);
     let date_str = String::from_utf8_lossy(&row.date);
     let post_date_utc = parse_rfc5322_date_utc(&date_str);
 
