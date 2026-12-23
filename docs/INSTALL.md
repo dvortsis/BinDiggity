@@ -24,7 +24,14 @@ All of them need a 64-bit Intel or AMD processor (x86-64) and your own Usenet pr
 - **Installer:** download `BinDiggity-0.1.0-windows-x64-setup.exe` and run it. It needs no administrator rights. The file is not signed, so Windows shows a warning: choose **More info**, then **Run anyway**.
 - **Portable:** download `BinDiggity-0.1.0-windows-x64-portable.zip`, unpack it to a folder of your own and start `BinDiggity.exe`.
 
-BinDiggity asks where to keep its data at the first start.
+BinDiggity asks where to keep its data at the first start. Choose a place outside the program's own folder.
+
+| To | Do this |
+|---|---|
+| Close the window, but continue downloads | Just close it. The icon next to the clock opens it again |
+| End BinDiggity | **Quit** in the icon's menu |
+| Update | Run the newer installer. With the portable zip, quit BinDiggity and replace its folder |
+| Remove it | **Installed apps** in Windows. With the portable zip, quit BinDiggity and delete its folder. Your data stays |
 
 ## Linux without Docker
 
@@ -129,7 +136,7 @@ If the log says that permission was denied, run `chown 99:100 /mnt/cache/appdata
 
 ## Build the files yourself
 
-You need Docker and a copy of this repository. The first build takes 10 to 30 minutes.
+For Linux and Docker you need Docker and a copy of this repository. The first build takes 10 to 30 minutes.
 
 ```sh
 # The Docker image, for Docker, Compose and Unraid
@@ -139,3 +146,5 @@ docker build -f packaging/docker/Dockerfile --target linux-download --output pac
 ```
 
 On Unraid, build the image on the server itself, or copy it there with `docker save` and `docker load`.
+
+The Windows files need a Windows PC with the [build tools](DEPLOYMENT.md#building-from-source). The steps are in the [workflow that builds them](../.github/workflows/windows-package.yml).

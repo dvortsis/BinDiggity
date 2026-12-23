@@ -47,13 +47,12 @@ jobs:
     with:
       keep: true
 
-  # The Windows installer and portable zip join here, as the artifact "windows-packages":
-  # windows:
-  #   needs: version
-  #   uses: ./.github/workflows/windows-package.yml
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows-package.yml
 
   collect:
-    needs: [version, linux] # and windows
+    needs: [version, linux, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -66,7 +65,7 @@ jobs:
       - run: |
           cp packaging/docker/compose.yml packaging/docker/example.env packaging/unraid/bindiggity.xml release/
           cd release
-          ls ./*-windows-x64-setup.exe ./*-windows-x64-portable.zip || echo "::warning::The Windows files are missing"
+          ls ./*-linux-x64.tar.gz ./*-windows-x64-setup.exe ./*-windows-x64-portable.zip
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
