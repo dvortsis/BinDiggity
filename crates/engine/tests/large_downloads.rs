@@ -10,13 +10,14 @@ use bindiggity_engine::downloads::{
 };
 use bindiggity_engine::media::MediaCoordinator;
 use bindiggity_engine::nntp::NetworkGovernor;
+use bindiggity_engine::retrieval::retrieve_verified_file;
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::{Server, Synthetic, register, register_synthetic, temp_root};
+use support::{Posted, Server, Synthetic, register, register_synthetic, temp_root};
 
 const PART: usize = 64 * 1024;
 
@@ -708,4 +709,56 @@ async fn pipelined_parts_obey_the_bandwidth_cap() {
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(1200), "{took:?}");
     file.assert_file(&fx.dir.join("downloads/a.bin"));
+}
+
+/// Real posts name the checksum of the whole file in the last part only, and some posting
+/// programs flip all its bits or drop its leading zeros.
+#[tokio::test]
+async fn whole_file_checksum_variants_are_accepted_and_wrong_ones_refused() {
+    let data: Vec<u8> = (0..2_500u32).map(|i| (i * 7 + i / 256) as u8).collect();
+    let real = crc32fast::hash(&data);
+    for (label, declared, accepted) in [
+        ("crc_plain", real, true),
+        ("crc_flipped", !real, true),
+        ("crc_wrong", real ^ 1, false),
+        ("crc_flipped_wrong", !real ^ 1, false),
+    ] {
+        let fx = Fixture::new(label);
+        let posted = Posted::new("photo.jpg", data.clone(), 1000);
+        let id = posted.register(&fx.dir, 1);
+        let mut articles = posted.articles();
+        let (_, last) = articles.last_mut().unwrap();
+        last.truncate(last.len() - 2);
+        last.extend_from_slice(format!(" crc32={declared:x}\r\n").as_bytes());
+        let server = Server::start(
+            Duration::ZERO,
+            Arc::new(move |id| articles.iter().find(|(i, _)| i == id).map(|a| a.1.clone())),
+        )
+        .await;
+        let pool = server.pool(1, 2);
+        let preview = retrieve_verified_file(&fx.catalog, &[&pool], id).await;
+        let download = download_and_publish(
+            &fx.root,
+            &fx.catalog,
+            &[&pool],
+            id,
+            DestinationRoot::Downloads,
+            "photo.jpg",
+        )
+        .await;
+        let path = fx.dir.join("downloads/photo.jpg");
+        if accepted {
+            assert_eq!(preview.unwrap().bytes, data, "{label}");
+            download.unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), data, "{label}");
+        } else {
+            assert!(preview.is_err(), "{label}");
+            let err = download.unwrap_err().to_string();
+            assert!(
+                err.contains("checksum the poster declared"),
+                "{label}: {err}"
+            );
+            assert!(!path.exists());
+        }
+    }
 }

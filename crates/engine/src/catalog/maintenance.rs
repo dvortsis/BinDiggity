@@ -459,7 +459,11 @@ impl SqliteCatalog {
         let exists_sql = match target_kind {
             "file" => "SELECT EXISTS(SELECT 1 FROM files WHERE file_id=?1)",
             "set" => "SELECT EXISTS(SELECT 1 FROM sets WHERE set_id=?1)",
-            other => return Err(persistence(format!("unknown bookmark target kind {other}"))),
+            other => {
+                return Err(ContractError::InvalidQuery(format!(
+                    "unknown bookmark target kind {other}"
+                )));
+            }
         };
         validate_text("bookmark label", label, MAX_NAME_CHARS)?;
         if note.is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS) {
