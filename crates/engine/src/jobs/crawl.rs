@@ -150,7 +150,11 @@ fn classify_extension(filename: Option<&str>) -> ContentType {
     };
     match ext.as_str() {
         "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" => ContentType::Photos,
-        "mkv" | "mp4" | "avi" | "mov" | "webm" | "wmv" | "m4v" => ContentType::Videos,
+        // The formats that the media worker can read.
+        "mkv" | "mp4" | "avi" | "mov" | "webm" | "wmv" | "m4v" | "ts" | "m2ts" | "mts" | "flv"
+        | "f4v" | "mpg" | "mpeg" | "vob" | "asf" | "ogv" | "3gp" | "divx" | "rm" | "rmvb" => {
+            ContentType::Videos
+        }
         "rar" | "zip" | "7z" | "tar" | "gz" | "par2" | "nzb" => ContentType::Archives,
         // Old-style RAR and split ZIP volumes: .r00, .s00, .z01.
         _ if ext.len() == 3
@@ -168,6 +172,22 @@ fn is_known_binary_ext(token: &str) -> bool {
         || token.rsplit_once('.').is_some_and(|(_, ext)| {
             ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("dat")
         })
+}
+
+/// The last quoted text before `yEnc`, which by convention is the filename, whatever its type.
+fn quoted_before_yenc(subject: &str) -> Option<(String, usize)> {
+    let before = &subject[..find_yenc(subject)?.start];
+    let close = before.rfind('"')?;
+    let name = before[before[..close].rfind('"')? + 1..close].trim();
+    let (stem, ext) = name.rsplit_once('.')?;
+    let plausible = !stem.is_empty()
+        && (1..=10).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    // `"Some.Title" photo.jpg yEnc` quotes the title instead.
+    let named_later = before[close + 1..]
+        .split_whitespace()
+        .any(is_known_binary_ext);
+    (plausible && !named_later).then(|| (name.to_owned(), close + 1))
 }
 
 fn parse_counter(token: &str, open: char, close: char) -> Option<(u32, u32)> {
@@ -262,6 +282,12 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
             filename = Some(quoted.to_string());
             name_end = first_q + rel_end + 2;
         }
+    }
+    if filename.is_none()
+        && let Some((name, end)) = quoted_before_yenc(subject)
+    {
+        filename = Some(name);
+        name_end = end;
     }
 
     // With a yEnc keyword, an earlier (n/m) is a file index even without quotes.

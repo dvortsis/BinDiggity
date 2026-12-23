@@ -289,11 +289,79 @@ fn binary_subject_parser_separates_file_index_from_part_marker() {
         ),
     ];
     for (subject, parts, filename, base) in cases {
-        let parsed = parse_binary_subject(subject);
-        assert_eq!((parsed.part_number, parsed.total_parts), parts, "{subject}");
-        assert_eq!(parsed.filename.as_deref(), filename, "{subject}");
-        assert_eq!(parsed.base_subject, base, "{subject}");
+        check(subject, parts, filename, base);
     }
+}
+
+/// The quoted text before `yEnc` is the filename also when the app does not know its type.
+#[test]
+fn binary_subject_parser_keeps_names_of_any_type_before_yenc() {
+    for (subject, parts, filename, base) in [
+        (
+            r#"[5/6] - "a.jpg.sfv" yEnc (1/1)"#,
+            (1, 1),
+            Some("a.jpg.sfv"),
+            r#"[5/6] - "a.jpg.sfv""#,
+        ),
+        (
+            r#"Info "read me.nfo" - 1,2 KB - yEnc (1/3)"#,
+            (1, 3),
+            Some("read me.nfo"),
+            r#"Info "read me.nfo" - 1,2 KB -"#,
+        ),
+        (
+            r#""My Album" "track.mp3" yEnc (2/3)"#,
+            (2, 3),
+            Some("track.mp3"),
+            r#""My Album" "track.mp3""#,
+        ),
+        (
+            r#""film.mkv.001" yEnc"#,
+            (1, 1),
+            Some("film.mkv.001"),
+            r#""film.mkv.001""#,
+        ),
+        // The type of the quoted file counts, not that of a file mentioned earlier.
+        (
+            r#"For film.mkv: "film.srt" yEnc (1/1)"#,
+            (1, 1),
+            Some("film.srt"),
+            r#"For film.mkv: "film.srt""#,
+        ),
+        // Quoted, but not a filename.
+        (
+            r#""Some.Title" photo.jpg yEnc (1/2)"#,
+            (1, 2),
+            Some("photo.jpg"),
+            r#""Some.Title" photo.jpg"#,
+        ),
+        (r#""a8f3b2" yEnc (1/50)"#, (1, 50), None, r#""a8f3b2""#),
+        (r#""Vol. 2" yEnc (1/2)"#, (1, 2), None, r#""Vol. 2""#),
+        (r#""...what?" yEnc (1/2)"#, (1, 2), None, r#""...what?""#),
+        // Without the keyword a quotation can be anything.
+        (
+            r#"Re: "readme.txt" (1/2)"#,
+            (1, 2),
+            None,
+            r#"Re: "readme.txt""#,
+        ),
+    ] {
+        check(subject, parts, filename, base);
+    }
+    for name in ["show.ts", "show.m2ts", "clip.FLV", "clip.mpg", "disc.vob"] {
+        let parsed = parse_binary_subject(&format!(r#"[2/9] - "{name}" yEnc (3/40)"#));
+        assert_eq!(parsed.filename.as_deref(), Some(name));
+        assert_eq!(parsed.content_type, ContentType::Videos, "{name}");
+    }
+    let subtitles = parse_binary_subject(r#"For film.mkv: "film.srt" yEnc (1/1)"#);
+    assert_eq!(subtitles.content_type, ContentType::Unidentified);
+}
+
+fn check(subject: &str, parts: (u32, u32), filename: Option<&str>, base: &str) {
+    let parsed = parse_binary_subject(subject);
+    assert_eq!((parsed.part_number, parsed.total_parts), parts, "{subject}");
+    assert_eq!(parsed.filename.as_deref(), filename, "{subject}");
+    assert_eq!(parsed.base_subject, base, "{subject}");
 }
 
 #[test]

@@ -472,6 +472,12 @@ export interface LocalCopyDto {
   verified_at_utc: number;
 }
 
+export interface DownloadReceiptDto {
+  jobs: DurableJobDto[];
+  /** Files with an unchanged finished copy at their destination, for which no job was needed. */
+  already_downloaded?: { file_id: DecimalId; managed_rel_path: string }[];
+}
+
 export interface CacheStatsDto {
   payload_entries: number;
   payload_bytes: number;
