@@ -227,6 +227,18 @@ fn binary_subject_parser_separates_file_index_from_part_marker() {
             Some("beach.jpg"),
             r#"Trip (3/12) "beach.jpg" -"#,
         ),
+        (
+            r#""NABNABNAB.7z.023" (3/140) yEnc"#,
+            (3, 140),
+            Some("NABNABNAB.7z.023"),
+            r#""NABNABNAB.7z.023""#,
+        ),
+        (
+            r#"x "DVD_09.ISO.055" (7/68) yEnc 48 Bytes"#,
+            (7, 68),
+            Some("DVD_09.ISO.055"),
+            r#"x "DVD_09.ISO.055" 48 Bytes"#,
+        ),
         // Without an extension, only if the subject gives the size of the whole file.
         (
             r#"a1a2 "a1a2" (3/1076) yEnc 739169567 Bytes"#,
