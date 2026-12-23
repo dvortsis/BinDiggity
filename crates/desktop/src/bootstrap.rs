@@ -250,7 +250,7 @@ fn choose_root(
         let volume = Volume::of(&path)?;
         if !volume.has_permissions() && !volume.is_usable_without_permissions() {
             let text = format!(
-                "{} uses {}.\n\nBinDiggity needs a folder on an NTFS or exFAT drive of this \
+                "Drive {} uses {}.\n\nBinDiggity needs a folder on an NTFS or exFAT drive of this \
                  computer. Choose another folder?",
                 volume.drive, volume.file_system
             );
