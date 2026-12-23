@@ -55,6 +55,21 @@ jobs:
         run: |
           (cd frontend && npm ci && npm run build)
           echo "BINDIGGITY_TEST_UI=$(cygpath -w "$PWD/frontend/dist")" >> "$GITHUB_ENV"
+      # A data folder may be on an exFAT drive, which has no permissions and no hard links.
+      - if: runner.os == 'Windows'
+        run: |
+          $disk = "$env:RUNNER_TEMP\exfat.vhdx"
+          @"
+          create vdisk file="$disk" maximum=20480 type=expandable
+          select vdisk file="$disk"
+          attach vdisk
+          create partition primary
+          format fs=exfat quick
+          assign letter=R
+          "@ | Set-Content "$env:RUNNER_TEMP\exfat.txt" -Encoding ascii
+          diskpart /s "$env:RUNNER_TEMP\exfat.txt"
+          if (-not (Test-Path R:\)) { exit 1 }
+          "BINDIGGITY_TEST_EXFAT=R:\" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked --no-fail-fast
 
   traceability-and-frontend:

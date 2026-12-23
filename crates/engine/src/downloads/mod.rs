@@ -9,6 +9,7 @@ use crate::storage::{
 use bindiggity_contracts::{ContractError, FileId};
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadOutcome {
@@ -44,12 +45,19 @@ pub(crate) fn is_untouched(file: &File, copy: &LocalCopyRow) -> bool {
         let modified = meta
             .modified()
             .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|t| i64::try_from(t.as_secs()).ok());
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         meta.is_file()
             && meta.len() == copy.byte_size
-            && modified.is_some_and(|t| t <= copy.verified_at_utc)
+            && modified.is_some_and(|t| written_by(t, copy.verified_at_utc))
     })
+}
+
+/// Whether a file with this modification time was last written at or before `second`. Windows
+/// rounds the time up to an even second on exFAT, which puts a new file up to two seconds ahead.
+fn written_by(modified: Duration, second: i64) -> bool {
+    let rounded = modified.subsec_nanos() == 0 && modified.as_secs().is_multiple_of(2);
+    let ahead = if rounded { 2 } else { 0 };
+    i64::try_from(modified.as_secs()).is_ok_and(|t| t <= second.saturating_add(ahead))
 }
 
 /// Whether `file_id` was downloaded to this path before and that copy is still there. Reads no
@@ -200,4 +208,21 @@ pub async fn download_and_publish_cancellable(
         blake3_hex: digest.blake3_hex,
         byte_size: digest.size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_that_exfat_rounded_up_counts_as_written_before() {
+        let at = |seconds, nanos| Duration::new(seconds, nanos);
+        // Written at 48.34 and verified in second 48: NTFS keeps the time, exFAT says 50.
+        assert!(written_by(at(48, 340_000_000), 48));
+        assert!(written_by(at(50, 0), 48));
+        assert!(!written_by(at(52, 0), 48));
+        assert!(!written_by(at(49, 0), 48));
+        assert!(!written_by(at(49, 1), 48));
+        assert!(!written_by(at(50, 1), 48));
+    }
 }

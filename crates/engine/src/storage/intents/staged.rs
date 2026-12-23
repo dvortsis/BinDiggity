@@ -323,9 +323,9 @@ impl FilesystemIntentManager<'_> {
 
     pub fn create_scratch(&self) -> Result<Scratch, ContractError> {
         let root = self.root.directory.child("downloads", false)?;
-        verify_private(&root.file)?;
+        verify_private(&root)?;
         let staging = root.child(".inflight", true)?;
-        verify_private(&staging.file)?;
+        verify_private(&staging)?;
         let live = self.mark_live(&uuid::Uuid::new_v4().to_string())?;
         let file = staging
             .leaf(&live.id, OpenMode::New)?
@@ -382,9 +382,7 @@ impl FilesystemIntentManager<'_> {
         let Some(file) = staging.leaf(&op.id, OpenMode::Update)? else {
             return Ok(None);
         };
-        if op.identity.file_id_or_ino.is_empty()
-            || query_file_object_identity(&file)? != op.identity
-        {
+        if !op.is_stage(&file)? {
             return Ok(None);
         }
         let length = file.metadata().map_err(persist)?.len();
@@ -462,7 +460,7 @@ impl FilesystemIntentManager<'_> {
             let handle = staging
                 .leaf(&op.id, OpenMode::New)?
                 .ok_or_else(|| persist("missing newly created stage"))?;
-            op.identity = query_file_object_identity(&handle)?;
+            op.identity = op.identify(&staging, &handle)?;
             self.record_identity(&op)?;
             self.catalog
                 .lock()?
@@ -597,9 +595,7 @@ impl FilesystemIntentManager<'_> {
             drop(file);
             staging.sync()?;
             self.mark_publishing(&op)?;
-            if link(&staging, &op.id, &parent, name)? != op.identity {
-                return Err(conflict(&op));
-            }
+            op.publish_name(&staging, &parent, name)?;
             // The digest was just computed from this same file object.
             self.finish(&op, &root, &staging, &parent, Content::JustHashed)?;
             // The copy is published and recorded. A leftover staging name, for example one
@@ -666,7 +662,7 @@ impl FilesystemIntentManager<'_> {
     pub(super) fn sweep_orphans(&self) -> Result<usize, ContractError> {
         let root = self.root.directory.child("downloads", false)?;
         let staging = root.child(".inflight", true)?;
-        verify_private(&staging.file)?;
+        verify_private(&staging)?;
         let mut removed = 0;
         for entry in
             std::fs::read_dir(self.root.path().join("downloads/.inflight")).map_err(persist)?

@@ -26,6 +26,20 @@ All of them need a 64-bit Intel or AMD processor (x86-64) and your own Usenet pr
 
 BinDiggity asks where to keep its data at the first start. Choose a place outside the program's own folder.
 
+| Drive | Data folder |
+|---|---|
+| NTFS, also an encrypted one | Recommended. Only your Windows account can read it |
+| exFAT, such as many external drives and VeraCrypt volumes | Works after a warning, see below |
+| FAT32, or a network drive | Not possible |
+
+**Before you agree to exFAT:**
+
+- exFAT has no permissions. While the drive is connected, every account and program on the computer can read and change BinDiggity's data. Your provider password stays encrypted for your Windows account.
+- exFAT has no journal, so files are damaged more easily when the drive goes away during a write. **Quit** BinDiggity before you dismount or unplug the drive. In VeraCrypt's preferences, leave the option off that forces an automatic dismount although files are open.
+- BinDiggity's backups are in the data folder, so they are on the same drive. Copy one to another drive now and then.
+
+**If the drive is not there** when BinDiggity starts, it asks you to mount or connect it. If it goes away while BinDiggity runs, BinDiggity closes with a message. Mount the drive and start it again; downloads continue.
+
 | To | Do this |
 |---|---|
 | Close the window, but continue downloads | Just close it. The icon next to the clock opens it again |

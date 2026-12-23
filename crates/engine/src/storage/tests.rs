@@ -235,3 +235,208 @@ fn intent_manager_publish_no_clobber_and_reconcile_crash_cases() {
     drop(mgr);
     let _ = fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn intents_publish_and_recover_without_hard_links() {
+    let parent = unique_temp_dir("no_links");
+    let features = volume::Features {
+        hard_links: false,
+        ..volume::Features::ALL
+    };
+    publish_and_recover_by_moving(&parent, |path| {
+        PrivateRootManager::open_on(path, features).unwrap()
+    });
+}
+
+/// CI names an exFAT drive in `BINDIGGITY_TEST_EXFAT`.
+#[cfg(windows)]
+#[test]
+fn a_real_exfat_drive_works_once_the_user_agreed() {
+    let Some(drive) = std::env::var_os("BINDIGGITY_TEST_EXFAT").map(PathBuf::from) else {
+        eprintln!("skipped: BINDIGGITY_TEST_EXFAT is not set");
+        return;
+    };
+    let volume = Volume::of(&drive).unwrap();
+    assert_eq!(volume.file_system, "exFAT");
+    assert!(!volume.has_permissions() && volume.is_usable_without_permissions());
+
+    let parent = drive.join(random_uuid().unwrap());
+    fs::create_dir(&parent).unwrap();
+    let refused = PrivateRootManager::open(&parent.join("UsenetData"));
+    let text = refused.err().expect("nobody agreed").to_string();
+    assert!(text.contains("exFAT"), "{text}");
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+
+    let root = PrivateRootManager::open_without_permissions(&parent.join("Credentials")).unwrap();
+    let id = bindiggity_contracts::ProviderEndpointId::new(1).unwrap();
+    set_endpoint_credentials(
+        &root,
+        id,
+        "host",
+        563,
+        "implicit_tls",
+        "user",
+        "private-pass",
+    )
+    .unwrap();
+    let loaded = load_credentials(&root, None).unwrap();
+    assert_eq!(&*loaded.entries[&id].password, "private-pass");
+    drop(root);
+    publish_and_recover_by_moving(&parent, |path| {
+        PrivateRootManager::open_without_permissions(path).unwrap()
+    });
+}
+
+/// As on exFAT, where a finished file is moved because it cannot have two names.
+fn publish_and_recover_by_moving(
+    parent: &std::path::Path,
+    open: impl Fn(&std::path::Path) -> PrivateRootManager,
+) {
+    let root_path = parent.join("UsenetData");
+    let root = open(&root_path);
+    let uuid = root.root_uuid().to_owned();
+    drop(root);
+    let root = open(&root_path);
+    assert_eq!(root.root_uuid(), uuid, "the marker got its name");
+
+    let catalog = SqliteCatalog::open(&root_path.join("catalog")).unwrap();
+    seed_file_row(&catalog, 100);
+    let file = FileId::new(100).unwrap();
+    let intents = FilesystemIntentManager::new(&root, &catalog);
+    let downloads = root_path.join("downloads");
+    let staging = downloads.join(".inflight");
+    let payload = b"verified-photo-payload-bytes";
+    let publish = |name: &str| {
+        intents.publish(
+            file,
+            DestinationRoot::Downloads,
+            name,
+            Cursor::new(payload.as_slice()),
+        )
+    };
+    let enrolled = |name: &str| -> bool {
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_copies WHERE managed_rel_path=?)",
+                [format!("downloads/{name}")],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    publish("a.jpg").unwrap();
+    assert_eq!(fs::read(downloads.join("a.jpg")).unwrap(), payload);
+    assert!(enrolled("a.jpg"));
+    // exFAT's rounded file times don't make it look changed since.
+    assert!(
+        crate::downloads::already_downloaded(&root, &catalog, file, "downloads/a.jpg").unwrap()
+    );
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+
+    // A file of the user is never replaced.
+    fs::write(downloads.join("mine.jpg"), b"mine").unwrap();
+    assert!(matches!(
+        publish("mine.jpg"),
+        Err(ContractError::ExternalFileConflict(_))
+    ));
+    assert_eq!(fs::read(downloads.join("mine.jpg")).unwrap(), b"mine");
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+
+    // What a crash leaves: the state is `publishing`, and the bytes have one of the names.
+    let crashed = |name: &str| -> String {
+        let id = random_uuid().unwrap();
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "INSERT INTO filesystem_operations
+                 (op_id,file_id,staging_rel_path,dest_root_kind,dest_rel_path,expected_blake3_hex,
+                  expected_size,staged_dev_or_vol,staged_ino_or_file_id,state,updated_at_utc)
+                 VALUES (?1,100,'.inflight/'||?1,'downloads',?2,?3,?4,'name',?1,'publishing',1)",
+                rusqlite::params![
+                    id,
+                    name,
+                    blake3::hash(payload).to_hex().as_str(),
+                    payload.len() as i64
+                ],
+            )
+            .unwrap();
+        id
+    };
+    crashed("moved.jpg");
+    fs::write(downloads.join("moved.jpg"), payload).unwrap();
+    let id = crashed("not-moved.jpg");
+    fs::write(staging.join(id), payload).unwrap();
+    crashed("other-bytes.jpg");
+    fs::write(downloads.join("other-bytes.jpg"), b"something else").unwrap();
+    let id = crashed("taken.jpg");
+    fs::write(staging.join(id), payload).unwrap();
+    fs::write(downloads.join("taken.jpg"), payload).unwrap();
+    crashed("nothing-left.jpg");
+
+    let counts = intents.reconcile_intents().unwrap();
+    assert_eq!(
+        (counts.finalized, counts.conflicts, counts.abandoned),
+        (2, 2, 1)
+    );
+    assert!(enrolled("moved.jpg") && enrolled("not-moved.jpg"));
+    assert_eq!(fs::read(downloads.join("not-moved.jpg")).unwrap(), payload);
+    assert!(!enrolled("other-bytes.jpg") && !enrolled("taken.jpg"));
+    assert_eq!(
+        fs::read(downloads.join("other-bytes.jpg")).unwrap(),
+        b"something else"
+    );
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+
+    // A download that is assembled out of order survives a restart and is then published.
+    let stage = |bytes: &[u8], at: u64, stage: &mut StagedFile| {
+        pio::write_all_at(&stage.file(), bytes, at).unwrap();
+        stage.file().sync_data().unwrap();
+        stage
+            .record(
+                at,
+                StagedExtent {
+                    end: at + bytes.len() as u64,
+                    crc32: crc32fast::hash(bytes),
+                    message_id: format!("part{at}@test"),
+                },
+            )
+            .unwrap();
+        intents.checkpoint_stage(stage).unwrap();
+    };
+    let mut first = intents
+        .open_stage(file, DestinationRoot::Downloads, "big.rar")
+        .unwrap();
+    first.declare(payload.len() as u64, None);
+    stage(&payload[10..], 10, &mut first);
+    drop(first);
+    intents.reconcile_intents().unwrap();
+    let mut resumed = intents.resume_stage(file).unwrap().expect("a kept part");
+    assert_eq!(resumed.covered(), payload.len() as u64 - 10);
+    stage(&payload[..10], 0, &mut resumed);
+    let digest = digest_stage(
+        &resumed.file(),
+        payload.len() as u64,
+        resumed.extents(),
+        &false.into(),
+    )
+    .unwrap();
+    intents.publish_stage(resumed, &digest).unwrap();
+    assert_eq!(fs::read(downloads.join("big.rar")).unwrap(), payload);
+    assert!(enrolled("big.rar"));
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+
+    let (backup, _) = lifecycle::create_tier_b_backup(&root, &catalog).unwrap();
+    let snapshot = root_path.join("backups").join(&backup.rel_path);
+    drop(catalog);
+    let done = lifecycle::restore_tier_b_backup(&root, &snapshot, None).unwrap();
+    assert!(done.previous_catalog.is_some());
+    SqliteCatalog::open(&root_path.join("catalog")).unwrap();
+
+    drop(root);
+    let _ = fs::remove_dir_all(parent);
+}

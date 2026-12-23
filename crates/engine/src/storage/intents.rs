@@ -1,8 +1,8 @@
 use super::directory::{Directory, OpenMode};
 use super::private_root::verify_private;
 use super::{
-    FileObjectIdentity, PrivateRootManager, link, persist, pio, query_file_object_identity,
-    random_uuid, validate_leaf,
+    FileObjectIdentity, PrivateRootManager, link, move_new, persist, pio,
+    query_file_object_identity, random_uuid, validate_leaf,
 };
 use crate::catalog::SqliteCatalog;
 use bindiggity_contracts::{ContractError, FileId};
@@ -109,6 +109,52 @@ impl Intent {
         }
         Ok(())
     }
+
+    /// Which file object the stage is. Without hard links there is no file number to rely on,
+    /// because exFAT derives it from the place of the name. The random name of the stage
+    /// identifies it then, and its digest is what publication relies on.
+    fn identify(
+        &self,
+        staging: &Directory,
+        file: &File,
+    ) -> Result<FileObjectIdentity, ContractError> {
+        if staging.features.hard_links {
+            query_file_object_identity(file)
+        } else {
+            Ok(self.by_name())
+        }
+    }
+
+    fn by_name(&self) -> FileObjectIdentity {
+        FileObjectIdentity {
+            volume_or_dev: "name".into(),
+            file_id_or_ino: self.id.clone(),
+        }
+    }
+
+    /// Whether `file`, opened by the name of the stage, is the one that was written.
+    /// An identity that was never recorded proves nothing.
+    fn is_stage(&self, file: &File) -> Result<bool, ContractError> {
+        Ok(self.identity == self.by_name() || query_file_object_identity(file)? == self.identity)
+    }
+
+    /// Gives the stage its destination name. With hard links it keeps the staging name too,
+    /// until the catalog knows about the copy.
+    fn publish_name(
+        &self,
+        staging: &Directory,
+        parent: &Directory,
+        name: &str,
+    ) -> Result<(), ContractError> {
+        if !staging.features.hard_links {
+            return move_new(staging, &self.id, parent, name);
+        }
+        let linked = link(staging, &self.id, parent, name)?;
+        if self.identity != self.by_name() && linked != self.identity {
+            return Err(conflict(self));
+        }
+        Ok(())
+    }
 }
 
 fn destination<'a>(
@@ -200,10 +246,7 @@ impl<'a> FilesystemIntentManager<'a> {
         match staging.leaf(&op.id, OpenMode::Read)? {
             // The identity is only recorded once the stage file exists; an
             // unrecorded one cannot be proven ours and is left in place.
-            Some(file)
-                if !op.identity.file_id_or_ino.is_empty()
-                    && query_file_object_identity(&file)? == op.identity =>
-            {
+            Some(file) if op.is_stage(&file)? => {
                 drop(file);
                 staging.remove(&op.id)
             }
@@ -214,9 +257,9 @@ impl<'a> FilesystemIntentManager<'a> {
     fn root_dirs(&self, op: &Intent) -> Result<(Arc<Directory>, Arc<Directory>), ContractError> {
         op.check()?;
         let root = self.root.directory.child(&op.kind, false)?;
-        verify_private(&root.file)?;
+        verify_private(&root)?;
         let staging = root.child(".inflight", true)?;
-        verify_private(&staging.file)?;
+        verify_private(&staging)?;
         Ok((root, staging))
     }
 
@@ -226,7 +269,7 @@ impl<'a> FilesystemIntentManager<'a> {
         let mut file = staging
             .leaf(&op.id, OpenMode::New)?
             .ok_or_else(|| persist("missing newly created stage"))?;
-        op.identity = query_file_object_identity(&file)?;
+        op.identity = op.identify(&staging, &file)?;
         self.record_identity(op)?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0; 64 * 1024];
@@ -246,9 +289,7 @@ impl<'a> FilesystemIntentManager<'a> {
         drop(file);
         // Keep the validated parent through publication. Recheck the named
         // destination before enrolling its logical path in the catalog.
-        if link(&staging, &op.id, &parent, name)? != op.identity {
-            return Err(conflict(op));
-        }
+        op.publish_name(&staging, &parent, name)?;
         self.finish(op, &root, &staging, &parent, Content::Unverified)?;
         self.cleanup(op, &staging)?;
         Ok(())
@@ -270,16 +311,20 @@ impl<'a> FilesystemIntentManager<'a> {
                 "destination parent changed".into(),
             ));
         }
-        let stage = staging
-            .leaf(&op.id, OpenMode::Read)?
-            .ok_or_else(|| conflict(op))?;
         let dest = parent
             .leaf(name, OpenMode::Read)?
             .ok_or_else(|| conflict(op))?;
-        if query_file_object_identity(&stage)? != op.identity
-            || query_file_object_identity(&dest)? != op.identity
-            || (content == Content::Unverified && !matches_digest(op, &dest)?)
-        {
+        if staging.features.hard_links {
+            let stage = staging
+                .leaf(&op.id, OpenMode::Read)?
+                .ok_or_else(|| conflict(op))?;
+            if !op.is_stage(&stage)?
+                || query_file_object_identity(&dest)? != query_file_object_identity(&stage)?
+            {
+                return Err(conflict(op));
+            }
+        }
+        if content == Content::Unverified && !matches_digest(op, &dest)? {
             return Err(conflict(op));
         }
         parent.sync()?;
@@ -308,7 +353,7 @@ impl<'a> FilesystemIntentManager<'a> {
 
     fn cleanup(&self, op: &Intent, staging: &Directory) -> Result<bool, ContractError> {
         if let Some(file) = staging.leaf(&op.id, OpenMode::Read)?
-            && query_file_object_identity(&file)? == op.identity
+            && op.is_stage(&file)?
         {
             drop(file);
             staging.remove(&op.id)?;
@@ -379,13 +424,22 @@ impl<'a> FilesystemIntentManager<'a> {
                 let dest = parent.leaf(name, OpenMode::Read)?;
                 let Some(stage) = staging.leaf(&op.id, OpenMode::Read)? else {
                     if dest.is_some() {
-                        return Err(conflict(op));
+                        // A move ends like this if the catalog could not record it. The digest
+                        // shows whether the file is that one.
+                        if staging.features.hard_links || op.identity != op.by_name() {
+                            return Err(conflict(op));
+                        }
+                        self.finish(op, &root, &staging, &parent, Content::Unverified)?;
+                        counts.finalized += 1;
+                        return Ok(());
                     }
                     self.state(op, "abandoned")?;
                     counts.abandoned += 1;
                     return Ok(());
                 };
-                if query_file_object_identity(&stage)? != op.identity {
+                // Without hard links the stage still being there means that it was never moved,
+                // so a file at the destination is another one.
+                if !op.is_stage(&stage)? || (dest.is_some() && !staging.features.hard_links) {
                     return Err(conflict(op));
                 }
                 if dest.is_none() {
@@ -394,9 +448,8 @@ impl<'a> FilesystemIntentManager<'a> {
                         counts.abandoned += 1;
                         return Ok(());
                     }
-                    if link(&staging, &op.id, &parent, name)? != op.identity {
-                        return Err(conflict(op));
-                    }
+                    drop(stage);
+                    op.publish_name(&staging, &parent, name)?;
                 }
                 self.finish(op, &root, &staging, &parent, Content::Unverified)?;
                 counts.finalized += 1;

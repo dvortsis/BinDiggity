@@ -125,7 +125,9 @@ $env:BINDIGGITY_STATIC_DIR = (Resolve-Path '.\frontend\dist').Path
 .\bindiggity-app.exe
 ```
 
-Choose a private, local NTFS root whose parent exists. For interactive selection, unset `BINDIGGITY_DATA_ROOT` and launch `bindiggity-app.exe --pick-root`. Subsequent launches can reuse `%LOCALAPPDATA%\BinDiggity\root.json`. The locator identifies the volume and the private root UUID. Supplying an explicit data root takes precedence. [Windows bootstrap](../crates/desktop/src/bootstrap.rs)
+Choose a private, local NTFS root whose parent exists. An exFAT drive also works, such as a VeraCrypt volume, but it has no permissions, so every account and program on the computer can read and change the data. The app asks about that when you pick the folder. With `BINDIGGITY_DATA_ROOT`, set `BINDIGGITY_ALLOW_DRIVE_WITHOUT_PERMISSIONS=true` to agree. See [Install BinDiggity](INSTALL.md#windows) for what else to know about exFAT. If the drive goes away, `bindiggity-app.exe` ends with an error within about ten seconds.
+
+For interactive selection, unset `BINDIGGITY_DATA_ROOT` and launch `bindiggity-app.exe --pick-root`. Subsequent launches can reuse `%LOCALAPPDATA%\BinDiggity\root.json`. The locator identifies the volume and the private root UUID. Supplying an explicit data root takes precedence. [Windows bootstrap](../crates/desktop/src/bootstrap.rs)
 
 Open the loopback URL for the listener, such as `http://127.0.0.1:8765/`. Paste the contents of the owner-only `<root>/runtime/bootstrap.nonce` into the unlock form. A launcher can also hand off the nonce in the URL fragment `#bootstrap=<nonce>`. The UI removes the fragment and exchanges the one-time nonce for a session. Restart the service to generate a fresh nonce if another unlock is needed.
 

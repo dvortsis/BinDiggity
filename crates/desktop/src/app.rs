@@ -110,7 +110,7 @@ pub fn open_data_root(
     #[cfg_attr(not(windows), expect(unused))] pick: bool,
 ) -> AppResult<PrivateRootManager> {
     if let Some(path) = env_var_os("BINDIGGITY_DATA_ROOT", "SCHMOOZE_DATA_ROOT") {
-        return Ok(PrivateRootManager::open(Path::new(&path))?);
+        return open_root_from_environment(Path::new(&path));
     }
     #[cfg(windows)]
     if let Some(root) = crate::bootstrap::open_configured_root(pick)? {
@@ -126,20 +126,81 @@ pub fn open_data_root(
     Ok(PrivateRootManager::open(path)?)
 }
 
+#[cfg(not(windows))]
+fn open_root_from_environment(path: &Path) -> AppResult<PrivateRootManager> {
+    Ok(PrivateRootManager::open(path)?)
+}
+
+/// Nobody can be asked here, so agreeing to a drive without permissions is a setting.
+#[cfg(windows)]
+fn open_root_from_environment(path: &Path) -> AppResult<PrivateRootManager> {
+    const AGREED: &str = "BINDIGGITY_ALLOW_DRIVE_WITHOUT_PERMISSIONS";
+    if flag(AGREED, env::var(AGREED))? {
+        return Ok(PrivateRootManager::open_without_permissions(path)?);
+    }
+    PrivateRootManager::open(path).map_err(|err| {
+        match bindiggity_engine::storage::Volume::of(path) {
+            Ok(volume) if volume.is_usable_without_permissions() => {
+                format!("{err}. Set {AGREED}=true to use it anyway").into()
+            }
+            _ => err.into(),
+        }
+    })
+}
+
+/// Calls `gone` once if the drive of the data folder is dismounted or unplugged. Every later
+/// read and write would fail, also after the drive is back.
+#[cfg(windows)]
+pub fn watch_drive(
+    root: &PrivateRootManager,
+    gone: impl FnOnce(String) + Send + 'static,
+) -> AppResult<Arc<bindiggity_engine::storage::DriveWatch>> {
+    use std::{thread, time::Duration};
+    let watch = Arc::new(root.drive_watch()?);
+    let text = format!(
+        "The drive with the data folder {} is gone. Mount or connect it again, then start \
+         BinDiggity.",
+        root.path()
+            .display()
+            .to_string()
+            .trim_start_matches(r"\\?\")
+    );
+    thread::spawn({
+        let watch = watch.clone();
+        move || {
+            // One failure can be a passing error, so it takes three in a row.
+            let mut failures = 0;
+            while failures < 3 {
+                thread::sleep(Duration::from_secs(2));
+                failures = if watch.is_gone() { failures + 1 } else { 0 };
+            }
+            gone(text);
+        }
+    });
+    Ok(watch)
+}
+
 /// A misspelt value must not silently read as `false` and lock the operator out
 /// with an unexplained 403, so anything unrecognised is a startup error.
 pub fn hostname_is_dedicated() -> AppResult<bool> {
-    match env_var(
+    flag(
         "BINDIGGITY_HOSTNAME_IS_DEDICATED",
-        "SCHMOOZE_HOSTNAME_IS_DEDICATED",
-    ) {
-        Err(env::VarError::NotPresent) => Ok(false),
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" => Ok(true),
-            "" | "0" | "false" | "no" => Ok(false),
-            _ => Err("BINDIGGITY_HOSTNAME_IS_DEDICATED must be true or false".into()),
-        },
-        Err(_) => Err("BINDIGGITY_HOSTNAME_IS_DEDICATED must be true or false".into()),
+        env_var(
+            "BINDIGGITY_HOSTNAME_IS_DEDICATED",
+            "SCHMOOZE_HOSTNAME_IS_DEDICATED",
+        ),
+    )
+}
+
+fn flag(name: &str, value: Result<String, env::VarError>) -> AppResult<bool> {
+    let value = match value {
+        Err(env::VarError::NotPresent) => return Ok(false),
+        value => value.unwrap_or_else(|_| "?".into()),
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "" | "0" | "false" | "no" => Ok(false),
+        _ => Err(format!("{name} must be true or false").into()),
     }
 }
 

@@ -89,6 +89,12 @@ fn main() -> AppResult<()> {
     logging::to_stderr();
     bindiggity_server::serve_application(bind, static_dir()?, |addr| {
         let root = open_data_root(has_flag("--pick-root"))?;
+        // Nothing can be saved any more, so there is nothing to end in order.
+        #[cfg(windows)]
+        bindiggity_desktop::app::watch_drive(&root, |text| {
+            eprintln!("Error: {text}");
+            std::process::exit(1);
+        })?;
         let mode = deployment_mode(addr, root.path())?;
         initialize(root, mode)
     })
