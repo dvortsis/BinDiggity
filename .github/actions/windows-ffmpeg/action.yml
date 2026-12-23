@@ -1,0 +1,37 @@
+name: FFmpeg for Windows
+description: >-
+  Installs MSYS2 and puts the small FFmpeg that ships into the folder ffmpeg-windows,
+  from the cache if packaging/ffmpeg has not changed.
+inputs:
+  packages:
+    description: More MSYS2 packages for the job
+    default: ""
+outputs:
+  msys2:
+    description: Where MSYS2 is installed
+    value: ${{ steps.msys2.outputs.msys2-location }}
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      with:
+        path: ffmpeg-windows
+        key: ffmpeg-windows-${{ hashFiles('packaging/ffmpeg/*') }}
+    - id: msys2
+      uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+      with:
+        msystem: UCRT64
+        install: >-
+          curl make diffutils tar xz
+          mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-pkgconf
+          mingw-w64-ucrt-x86_64-libvpx mingw-w64-ucrt-x86_64-opus
+          ${{ inputs.packages }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: msys2 {0}
+      run: packaging/ffmpeg/build-windows.sh ffmpeg-windows
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      with:
+        path: ffmpeg-windows
+        key: ${{ steps.cache.outputs.cache-primary-key }}
