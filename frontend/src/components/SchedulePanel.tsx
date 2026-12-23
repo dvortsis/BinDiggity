@@ -84,6 +84,7 @@ function QuietHours({ saved, fixed, busy, save }: {
   const startMinute = timeToMinutes(start);
   const endMinute = timeToMinutes(end);
   const valid = startMinute !== null && endMinute !== null && (!draft.enabled || startMinute !== endMinute);
+  const changed = JSON.stringify({ ...draft, start_minute: startMinute, end_minute: endMinute }) !== JSON.stringify({ ...saved });
   return <form onSubmit={e => {
     e.preventDefault();
     if (valid) save({ ...draft, start_minute: startMinute, end_minute: endMinute }, fixed);
@@ -91,7 +92,7 @@ function QuietHours({ saved, fixed, busy, save }: {
     <fieldset className="provider-fields" disabled={busy}>
       <label className="check-row"><input type="checkbox" checked={draft.enabled} aria-describedby={hint}
         onChange={e => setDraft({ ...draft, enabled: e.target.checked })}/> Keep quiet hours</label>
-      <p id={hint} className="muted">No automatic scans, prefetch or new video thumbnails in this period, by the clock in the chosen time zone. What you open yourself still loads.</p>
+      <p id={hint} className="muted">No automatic scans, loading ahead or new video thumbnails in this period. What you open yourself still loads.</p>
       {draft.enabled && <>
         <label>From<input type="time" required value={start} onChange={e => setStart(e.target.value)}/></label>
         <label>To<input type="time" required value={end} onChange={e => setEnd(e.target.value)}/></label>
@@ -101,7 +102,7 @@ function QuietHours({ saved, fixed, busy, save }: {
           onChange={e => setDraft({ ...draft, hold_queue: e.target.checked })}/> Also hold queued downloads and scans</label>
         {startMinute !== null && startMinute === endMinute && <p role="alert">Choose different start and end times.</p>}
       </>}
-      <button disabled={!valid}>Save Quiet Hours</button>
+      {changed && <button className="primary-btn" disabled={!valid}>Save quiet hours</button>}
     </fieldset></form>;
 }
 
@@ -141,7 +142,7 @@ export function SchedulePanel({ client, providers, onSwitchesChanged }: {
       <ul className="member-list schedule-list">
         <li><span><strong>All work</strong><small>Nothing new starts, including downloads.</small></span>
           {control("all work", { scope: "all" }, allPaused)}</li>
-        <li><span><strong>Automatic work</strong><small>Scans of followed groups and prefetch. Your downloads continue.</small></span>
+        <li><span><strong>Automatic work</strong><small>Scans of followed groups and loading ahead. Your downloads continue.</small></span>
           {control("automatic work", { scope: "optional" }, optional)}</li>
         {data.connections.map(({ endpoint_id, load }) => {
           const name = names.get(endpoint_id) ?? `Provider ${endpoint_id}`;
@@ -151,19 +152,19 @@ export function SchedulePanel({ client, providers, onSwitchesChanged }: {
         })}
       </ul>
       <label className="check-row panel-footer"><input type="checkbox" checked={!fixed_connections} disabled={op.busy}
-        onChange={e => void run(() => client.updateWorkSchedule({ quiet_hours, fixed_connections: !e.target.checked }))}/> Adjust the number of connections to what helps, within your limit</label>
+        onChange={e => void run(() => client.updateWorkSchedule({ quiet_hours, fixed_connections: !e.target.checked }))}/> Use only as many connections as help, within your limit</label>
     </section>
-    <section className="panel"><h2>Quiet Hours</h2>
+    <section className="panel"><h2>Quiet hours</h2>
       <QuietHours key={JSON.stringify(quiet_hours)} saved={quiet_hours} fixed={fixed_connections} busy={op.busy}
         save={(quiet, fixed) => void run(() => client.updateWorkSchedule({ quiet_hours: quiet, fixed_connections: fixed }))}/></section>
-    <section className="panel"><h2>Automatic Scans</h2>
+    <section className="panel"><h2>Automatic scans</h2>
       {data.scan_hold && <p role="status">{SCAN_HOLDS[data.scan_hold]}</p>}
-      {data.groups.length === 0 ? <p>Follow a newsgroup to scan it automatically.</p> :
+      {data.groups.length === 0 ? <p className="empty-note">Follow a newsgroup to scan it automatically.</p> :
         <ul className="member-list schedule-list">{data.groups.map(group => <li key={group.group_id}>
           <span><strong>{group.group_name}</strong><small>{group.cadence ? scanText(group.cadence, data.now_utc) : "Not scanned yet"}
             {group.cadence?.last_new_articles != null && ` · ${group.cadence.last_new_articles.toLocaleString()} new last time`}</small></span>
           {control(group.group_name, { scope: "group", id: group.group_id }, pausedGroups[group.group_id])}</li>)}</ul>}
-      <p className="muted">Prefetch: {data.prefetch.hold ? PREFETCH_HOLDS[data.prefetch.hold] : "ready"}, {data.prefetch.used} of {data.prefetch.used + data.prefetch.unused} files were opened.</p>
+      <p className="muted">Loading ahead: {data.prefetch.hold ? PREFETCH_HOLDS[data.prefetch.hold] : "ready"}. {data.prefetch.used + data.prefetch.unused > 0 && `You opened ${data.prefetch.used.toLocaleString()} of the ${(data.prefetch.used + data.prefetch.unused).toLocaleString()} files it loaded.`}</p>
       <p className="muted">Scans run while BinDiggity runs, also when this window is closed. Scans missed while it was off run once.</p>
     </section></>;
 }

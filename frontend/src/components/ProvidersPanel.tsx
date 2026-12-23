@@ -13,8 +13,8 @@ interface Props {
   onCreated?: (id: string) => void;
 }
 
-const FIELD_LABELS = { name: "Name", host: "Host", port: "Port", tls_mode: "TLS mode", role: "Role", max_connections: "Max connections" } as const;
-const VALUE_LABELS: Record<string, string> = { implicit_tls: "Implicit TLS", starttls: "STARTTLS", primary: "Primary", fill: "Fill", disabled: "Disabled" };
+const FIELD_LABELS = { name: "Name", host: "Host", port: "Port", tls_mode: "Encryption", role: "Role", max_connections: "Most connections" } as const;
+const VALUE_LABELS: Record<string, string> = { implicit_tls: "TLS", starttls: "STARTTLS", primary: "Primary", fill: "Backup (fill)", disabled: "Disabled" };
 const shown = (value: string | number) => VALUE_LABELS[value] ?? String(value);
 /** Changing one of these makes an earlier test result meaningless. */
 const CONNECTION_FIELDS = ["host", "port", "tls_mode", "username", "password", "clear_credentials"];
@@ -28,7 +28,7 @@ function draftSummary({ report, credentials }: DraftTestResponse, keptElsewhere:
   if (credentials === "entered") return { summary: "Signed in with the user name and password you entered. They are not saved yet." };
   if (credentials === "stored") return { summary: "Signed in with the stored user name and password." };
   return { headline: "The server answered, but sign-in was not tested.",
-    summary: keptElsewhere ? "The stored user name and password belong to the earlier host, port and TLS mode. Enter them again to test them."
+    summary: keptElsewhere ? "The stored user name and password belong to the earlier host, port and encryption. Enter them again to test them."
       : report.capabilities.includes("AUTHINFO") ? "This server asks for a user name and password. Enter them and test again." : "No user name was entered." };
 }
 
@@ -151,7 +151,7 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
     const credentials = clearCredentials ? "The stored user name and password will be removed." :
       proposed.username ? "The stored user name and password will be replaced." :
       !editing.has_credentials ? "" :
-      bindingChanged ? "The stored user name and password will be removed, because they belong to the earlier host, port and TLS mode." :
+      bindingChanged ? "The stored user name and password will be removed, because they belong to the earlier host, port and encryption." :
       "The stored user name and password are kept.";
     setReview([`Update ${editing.name}?`, ...(changes.length ? changes : ["Nothing else changed."]), credentials].filter(Boolean).join(" "));
     setError("");
@@ -161,17 +161,17 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
     <div className="panel-heading"><h2 id="provider-heading">Providers</h2>
       {!formOpen && <button type="button" ref={addButton} className="primary-btn" onClick={() => openForm(null)}><PlusIcon size={16} />Add Provider</button>}</div>
     {providers.some(p => p.credentials_locked) &&
-      <p role="alert">Stored credentials are locked. Edit the affected providers and re-enter their credentials.</p>}
+      <p role="alert">Stored sign-in details are locked. Edit the affected providers and enter the user name and password again.</p>}
     {providers.length > 0 && <div className="provider-table"><table className="data-table" aria-label="Configured providers">
-      <thead><tr>{["Name", "Server", "TLS mode", "Role", "Connections", "Credentials", "Actions"].map(title =>
+      <thead><tr>{["Name", "Server", "Encryption", "Role", "Connections", "Sign-in", "Actions"].map(title =>
         <th key={title} scope="col">{title}</th>)}</tr></thead>
       <tbody>{providers.map(p => <tr key={p.endpoint_id} data-editing={editing?.endpoint_id === p.endpoint_id || undefined}>
         <th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{shown(p.tls_mode)}</td><td>{shown(p.role)}</td>
         <td>{p.max_connections}</td><td>{p.credentials_locked ? "Locked" : p.has_credentials ? "Stored" : "None"}</td>
         <td><div className="row-actions"><button type="button" disabled={busy || typeof client.updateProvider !== "function"}
           aria-label={`Edit ${p.name}`} onClick={() => openForm(p)}>Edit</button>
-          <ConfirmButton ariaLabel={`Remove / Disable ${p.name}`} label="Remove / Disable" confirmLabel="Remove / Disable Provider" target={p.endpoint_id}
-            disabled={busy} description={`Remove ${p.name} (${p.host}:${p.port}) and its stored credentials? A provider that is still in use is disabled instead.`}
+          <ConfirmButton ariaLabel={`Remove ${p.name}`} label="Remove" confirmLabel="Remove provider" variant="quiet" target={p.endpoint_id}
+            disabled={busy} description={`Remove ${p.name} (${p.host}:${p.port}) with its stored user name and password? If posts in your catalog still depend on it, it is disabled instead.`}
             onConfirm={() => change(async () => {
               const result = await client.deleteProvider(p.endpoint_id);
               if (editing?.endpoint_id === p.endpoint_id) show(null);
@@ -206,19 +206,19 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
             {fieldErrors.host && <small role="alert" id="provider-host-error">Enter a host name without spaces.</small>}</div>
           <div className="field"><label>Port<input aria-invalid={fieldErrors.port} aria-describedby={fieldErrors.port ? "provider-port-error" : undefined} name="port" type="number" required min="1" max="65535" defaultValue={editing?.port ?? 563} /></label>
             {fieldErrors.port && <small role="alert" id="provider-port-error">Enter a whole-number port from 1 through 65535.</small>}</div>
-          <label>TLS mode<select name="tls_mode" defaultValue={editing?.tls_mode ?? "implicit_tls"}>
-            <option value="implicit_tls">Implicit TLS</option><option value="starttls">STARTTLS</option></select></label>
-          <label>Username<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="username" autoComplete="off"
+          <label>Encryption<select name="tls_mode" defaultValue={editing?.tls_mode ?? "implicit_tls"}>
+            <option value="implicit_tls">TLS (port 563)</option><option value="starttls">STARTTLS (port 119)</option></select></label>
+          <label>User name<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="username" autoComplete="off"
             autoCapitalize="none" spellCheck={false} placeholder={editing?.has_credentials ? "Unchanged" : undefined} disabled={clearCredentials} /></label>
           <label>Password<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="password" type="password" autoComplete="new-password"
             placeholder={editing?.has_credentials ? "Unchanged" : undefined} disabled={clearCredentials} /></label>
-          {fieldErrors.credentials && <small className="field-wide" role="alert" id="provider-credentials-error">Enter both a username and a password.</small>}
+          {fieldErrors.credentials && <small className="field-wide" role="alert" id="provider-credentials-error">Enter both a user name and a password.</small>}
           {(editing?.has_credentials || editing?.credentials_locked) && <label className="check-row field-wide"><input type="checkbox" name="clear_credentials" checked={clearCredentials}
             onChange={e => setClearCredentials(e.target.checked)} /> Remove the stored user name and password</label>}
           <div className="field"><label>Role<select name="role" defaultValue={editing?.role ?? "primary"} aria-describedby="provider-role-hint">
             {["primary", "fill", "disabled"].map(role => <option key={role} value={role}>{shown(role)}</option>)}</select></label>
-            <small id="provider-role-hint" className="muted">A fill provider is only asked for what the primary ones are missing.</small></div>
-          <div className="field"><label>Max connections<input name="max_connections" type="number" required min="1" max="64" aria-describedby="provider-connections-hint"
+            <small id="provider-role-hint" className="muted">A backup provider is only asked for what the primary ones are missing.</small></div>
+          <div className="field"><label>Most connections<input name="max_connections" type="number" required min="1" max="64" aria-describedby="provider-connections-hint"
             defaultValue={editing?.max_connections ?? 4} /></label>
             <small id="provider-connections-hint" className="muted">Stay within what your account allows.</small></div>
           <div className="form-actions field-wide">{editing ? <ConfirmButton label="Save Changes" confirmLabel="Update Provider" variant="default"

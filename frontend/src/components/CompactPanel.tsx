@@ -26,7 +26,7 @@ function minutes(seconds: number): string {
 function refusal(plan: CompactPlanDto): string | null {
   switch (plan.refusal) {
     case "little_to_gain":
-      return "There is too little free space inside the catalog. Compacting is worth it from about 1 GB, and from a tenth of the catalog.";
+      return "Not worth it yet. There should be at least 1 GB to give back, and a tenth of the catalog.";
     case "low_space":
       return `Compacting needs ${formatBytes(plan.needed_bytes)} free for a while, and only ${formatBytes(plan.free_bytes)} is free.`;
     case "unfinished":
@@ -81,11 +81,11 @@ export function CompactPanel({ client, freeSpace, onFinished }: {
   return <section className="panel" aria-labelledby="compact-heading"
     onFocus={() => { hadFocus.current = true; }} onBlur={(e) => { if (e.relatedTarget) hadFocus.current = e.currentTarget.contains(e.relatedTarget); }}>
     <h2 id="compact-heading" ref={heading} tabIndex={-1}>Give space back to the disk</h2>
-    <p className="status-banner">After old posts are removed, the catalog keeps the space for new posts. Compacting gives it back to the disk.</p>
+    <p className="panel-lead">After old posts are removed, the catalog keeps the space for new posts. Compacting gives it back to the disk.</p>
     {data && !running && <dl className="stat-grid compact-stats" aria-label="Compacting the catalog">
       <dt>Catalog now</dt><dd>{formatBytes(data.plan.catalog_bytes)}</dd>
-      <dt>Comes back</dt><dd>{formatBytes(data.plan.reclaimable_bytes)}</dd>
-      <dt>Needs free while it runs</dt><dd>{formatBytes(data.plan.needed_bytes)}</dd>
+      <dt>Given back</dt><dd>{formatBytes(data.plan.reclaimable_bytes)}</dd>
+      <dt>Free space it needs</dt><dd>{formatBytes(data.plan.needed_bytes)}</dd>
       <dt>Takes</dt><dd>{minutes(data.plan.estimated_seconds)}</dd>
     </dl>}
     {running && <div className="compact-progress">

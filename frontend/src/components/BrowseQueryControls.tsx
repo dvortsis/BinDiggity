@@ -76,6 +76,14 @@ function describeSetGate(gate: SetGateExpr): string {
   }
 }
 
+/** The current search in one line, for places where it is about to be saved. */
+export function describeSearch({ ast, phrase, branch }: BrowseQuery): string {
+  const scope = { followed_groups: "followed groups", group: "one group", virtual_groups: "chosen groups", set: "one set" }[ast.scope.scope];
+  return [titleCase(ast.content_type) + " in " + scope, phrase.trim() && `“${phrase.trim()}”`,
+    ...(ast.member_selector?.node === "and" ? ast.member_selector.value : ast.member_selector ? [ast.member_selector] : []).map(describe),
+    branch && describe(branch), ast.set_gate && describeSetGate(ast.set_gate), ast.hide_known_incomplete && "Incomplete files hidden"].filter(Boolean).join(" · ");
+}
+
 function MediaChoice<T extends number | string>({ field, values, value, onChange }: {
   field: AttributeKey; values: readonly T[]; value: number | string; onChange: (value: T | "") => void;
 }) {

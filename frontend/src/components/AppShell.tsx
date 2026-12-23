@@ -190,15 +190,15 @@ export function AppShell(props: AppShellProps) {
   });
 
   const commands: PaletteCommand[] = [
-    ...WORKSPACE_SECTIONS.map(s => ({ label: s.label, keywords: [s.title, s.shortcut].filter(Boolean).join(" "), run: () => navigate(s.id) })),
-    { label: "Search Browse", run: () => setDialog("search") },
-    ...SKINS.map(s => ({ label: "Skin · " + s.name, keywords: s.id, run: () => onAppearanceChange({ skin: s.id }) })),
-    ...(["skin-light", "skin-dark"] as const).map(palette => ({ label: palette === "skin-light" ? "Theme: Skin Light" : "Theme: Skin Dark", keywords: palette, run: () => onAppearanceChange({ palette }) })),
-    { label: "Toggle Offline Mode", disabled: props.offlineMode === undefined || props.switchPending, run: () => props.onSwitch("offline_mode", !props.offlineMode) },
-    { label: "Toggle Pause All", disabled: props.pauseAll === undefined || props.switchPending, run: () => props.onSwitch("pause_all", !props.pauseAll) },
-    { label: "Toggle navigation rail", run: toggleRail },
-    { label: "Toggle Details inspector", run: () => { if (!browsing) navigate("discover"); onInspectorChange(!inspector); } },
-    { label: "Keyboard shortcuts", keywords: "?", run: () => setDialog("shortcuts") },
+    ...WORKSPACE_SECTIONS.map(s => ({ label: s.label, kind: "Page", icon: s.icon, shortcut: s.shortcut, keywords: [s.title, s.shortcut].filter(Boolean).join(" "), run: () => navigate(s.id) })),
+    { label: "Search files", kind: "Search", icon: SearchIcon, shortcut: "/", run: () => setDialog("search") },
+    ...SKINS.map(s => ({ label: s.name + " skin", kind: "Skin", icon: PaletteIcon, keywords: s.id, run: () => onAppearanceChange({ skin: s.id }) })),
+    ...(["skin-light", "skin-dark"] as const).map(palette => ({ label: palette === "skin-light" ? "Light colors" : "Dark colors", kind: "Colors", icon: PaletteIcon, keywords: palette + " theme mode", run: () => onAppearanceChange({ palette }) })),
+    { label: props.offlineMode ? "Turn off offline mode" : "Turn on offline mode", kind: "Action", icon: SettingsIcon, disabled: props.offlineMode === undefined || props.switchPending, run: () => props.onSwitch("offline_mode", !props.offlineMode) },
+    { label: props.pauseAll ? "Resume all work" : "Pause all work", kind: "Action", icon: SettingsIcon, disabled: props.pauseAll === undefined || props.switchPending, run: () => props.onSwitch("pause_all", !props.pauseAll) },
+    { label: "Show or hide the navigation", kind: "Action", icon: PanelLeftIcon, shortcut: "[", run: toggleRail },
+    { label: "Show or hide the details panel", kind: "Action", icon: PanelLeftIcon, shortcut: "i", keywords: "inspector", run: () => { if (!browsing) navigate("discover"); onInspectorChange(!inspector); } },
+    { label: "Keyboard shortcuts", kind: "Help", icon: KeyboardIcon, shortcut: "?", run: () => setDialog("shortcuts") },
   ];
   function railButton(s: SectionDefinition) {
     const library = LIBRARY_SECTIONS[s.id];
@@ -246,19 +246,19 @@ export function AppShell(props: AppShellProps) {
         <span className="utility-label">{sessionLabel}</span><ChevronDownIcon size={16} /></button>
       <section id={sessionId} popover="auto" className="panel header-popover session-popover" aria-label="Session menu">
         <p className="popover-title"><UserIcon size={16} /> {props.sessionMode === "docker" ? "Signed in as admin" : "Local session"}</p>
-        <fieldset className="quick-appearance"><legend><PaletteIcon size={16} /> Quick Appearance</legend>
+        <fieldset className="quick-appearance"><legend className="visually-hidden">Appearance</legend>
           <label>Skin <select value={appearance.skin} onChange={e => onAppearanceChange({ skin: e.target.value as SkinId })}>
             {SKINS.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
-          <label>Theme <select value={appearance.palette} onChange={e => onAppearanceChange({ palette: e.target.value })}>
-            <option value="skin-light">Skin Light</option><option value="skin-dark">Skin Dark</option><ThemeOptions /></select></label>
+          <label>Colors <select value={appearance.palette} onChange={e => onAppearanceChange({ palette: e.target.value })}>
+            <option value="skin-light">Light (from the skin)</option><option value="skin-dark">Dark (from the skin)</option><ThemeOptions /></select></label>
         </fieldset>
         <button type="button" popoverTarget={sessionId} popoverTargetAction="hide" onClick={props.onAppearance}>
-          <PaletteIcon size={16} /> Open Appearance Settings</button>
+          <PaletteIcon size={16} /> All appearance settings</button>
         <button type="button" popoverTarget={sessionId} popoverTargetAction="hide" onClick={() => setDialog("commands")}>
           <SearchIcon size={16} /> Search or run a command</button>
         <button type="button" popoverTarget={sessionId} popoverTargetAction="hide" onClick={() => setDialog("shortcuts")}>
           <KeyboardIcon size={16} /> Keyboard shortcuts</button>
-        {props.onSignOut && <button type="button" disabled={props.signingOut} onClick={props.onSignOut}><LogOutIcon size={16} /> Sign Out</button>}
+        {props.onSignOut && <button type="button" disabled={props.signingOut} onClick={props.onSignOut}><LogOutIcon size={16} /> Sign out</button>}
       </section>
       <button type="button" className="icon-button activity-button" popoverTarget={activityId} aria-label={activity.unread ? `Recent activity (${activity.unread} unread)` : "Recent activity"}
         title="Recent activity"><BellIcon />{activity.unread > 0 && <span className="unread-dot" />}</button>

@@ -64,7 +64,7 @@ function BackupRow({ receipt, rootPath, busy, onRestore, onDelete }: {
       {!isFull(receipt) && receipt.file_present && <ConfirmButton variant="default" label="Restore" ariaLabel={`Restore settings from ${when}`} target={`restore-${receipt.receipt_id}`}
         description={`Restore the settings from ${when}? Rules, searches, bookmarks and settings with the same name are replaced. Newer ones stay.`}
         disabled={busy} onConfirm={onRestore} />}
-      <ConfirmButton label="Delete" ariaLabel={`Delete ${name.toLowerCase()} from ${when}`} target={`delete-${receipt.receipt_id}`}
+      <ConfirmButton variant="quiet" label="Delete" ariaLabel={`Delete ${name.toLowerCase()} from ${when}`} target={`delete-${receipt.receipt_id}`}
         description={`Delete the ${name.toLowerCase()} from ${when}? This cannot be undone.`} disabled={busy} onConfirm={onDelete} />
     </span>
   </li>;
@@ -134,10 +134,10 @@ export function BackupsPanel({ client, switches, pendingSwitch, onSwitch, rootPa
           on("auto_backup_cleanup") && <Keep key={JSON.stringify(data.policy)} policy={data.policy} disabled={op.busy}
             onSave={policy => void act(async () => { setData(await client.saveBackupPolicy(policy)); return "Saved."; })} />)}
       </ul>
-      {waiting && <p role="note">No automatic backup is made now, because Optional Automation is off. Turn it on under Settings, Automation.</p>}
+      {waiting && <p role="note">No automatic backup is made now, because automatic work is off. Turn it on under Settings, Automation.</p>}
       <div className="form-actions backup-actions">
-        <button type="button" className="primary-btn" disabled={op.busy} onClick={() => create("tier_a")}>Back Up Settings Now</button>
-        <button type="button" disabled={op.busy || !!running} onClick={() => create("tier_b")}>Back Up Full Catalog Now</button>
+        <button type="button" className="primary-btn" disabled={op.busy} onClick={() => create("tier_a")}>Back up settings now</button>
+        <button type="button" disabled={op.busy || !!running} onClick={() => create("tier_b")}>Back up full catalog now</button>
       </div>
       <p className="panel-lead">Last settings backup: {last("tier_a")}. Last full backup: {last("tier_b")}.</p>
       {running && <p role="status">Backing up the full catalog since {formatUtc(running.started_at_utc)}. You can keep working.</p>}
@@ -159,7 +159,7 @@ export function BackupsPanel({ client, switches, pendingSwitch, onSwitch, rootPa
         <label className="stacked-label field-wide">Or paste its text
           <textarea rows={5} value={text} disabled={op.busy} onChange={e => setText(e.target.value)} /></label>
       </div>
-      <div className="form-actions"><ConfirmButton variant="default" label="Restore From File" target={text}
+      <div className="form-actions"><ConfirmButton variant="default" label="Restore from file" target={text}
         description="Restore these settings? Rules, searches, bookmarks and settings with the same name are replaced. Newer ones stay."
         disabled={op.busy || !text.trim()} onReview={() => {
           try { JSON.parse(text); setMessage(""); return true; }

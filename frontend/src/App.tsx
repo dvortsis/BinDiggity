@@ -559,7 +559,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} nzbIntake={nzbIntake} focusJob={focusJob}
       {...{ downloadFilter, setDownloadFilter }} selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
-    {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} />}
+    {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
     {section === "settings" && <SettingsView usageRevision={usageRevision} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}

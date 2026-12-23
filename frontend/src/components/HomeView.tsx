@@ -103,8 +103,8 @@ export function HomeView(props: HomeViewProps) {
         <dl className="mini-stats">
           <div><dt><SavedViewsIcon size={18} />Saved searches</dt><dd>{show(searches.data?.searches.length)}</dd></div>
           <div><dt><BookmarkIcon size={18} />Bookmarks</dt><dd>{show(bookmarks.data?.bookmarks.length)}</dd></div>
-          <div><dt><LayersIcon size={18} />Group collections</dt><dd>{show(scopes.data?.scopes.length)}</dd></div>
-          <div><dt><ZapIcon size={18} />New since review</dt><dd>{show(newResults)}</dd></div>
+          <div><dt><LayersIcon size={18} />Collections</dt><dd>{show(scopes.data?.scopes.length)}</dd></div>
+          <div><dt><ZapIcon size={18} />New in collections</dt><dd>{show(newResults)}</dd></div>
         </dl>
       </section>
     </div>
