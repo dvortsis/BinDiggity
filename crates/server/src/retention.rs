@@ -2,6 +2,7 @@
 
 use crate::api::{ApiResult, AppState, invalid, json_ok, sync_policy};
 use crate::automation::now;
+use crate::failure_text::is_catalog_busy;
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -33,6 +34,7 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Hold {
+    Compacting,
     ProtectRule,
     SwitchedOff,
     PauseAll,
@@ -41,6 +43,9 @@ enum Hold {
 }
 
 fn hold(state: &AppState, now: i64) -> Result<Option<Hold>, ContractError> {
+    if state.catalog.is_compacting() {
+        return Ok(Some(Hold::Compacting));
+    }
     if state.catalog.pruning_stopped_by_rule()? {
         return Ok(Some(Hold::ProtectRule));
     }
@@ -148,6 +153,10 @@ impl Cleaner {
             }
             self.retry_at.remove(&id);
             if let Err(err) = clean(state, &group, &clock, stopping) {
+                if is_catalog_busy(&err) {
+                    // Compacting began during a step. The newsgroup stays due.
+                    return Ok(());
+                }
                 tracing::warn!(group = %group.group_name, error = %err, "unable to remove old posts");
                 self.retry_at.insert(id, clock() + RETRY_AFTER_ERROR);
                 state.catalog.record_retention_run(

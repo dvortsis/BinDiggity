@@ -991,9 +991,8 @@ pub fn nzb_export_report(
         ..NzbExportReport::default()
     };
     for id in ids {
-        let handle = catalog.lock()?;
-        let (name, availability, segments, parts, highest, subject, grouped) = handle
-            .conn
+        let reader = catalog.checkout_reader()?;
+        let (name, availability, segments, parts, highest, subject, grouped) = reader
             .prepare_cached(
                 "SELECT f.display_filename,f.availability,count(s.segment_id),
                         count(DISTINCT s.part_number),COALESCE(max(s.part_number),0),
@@ -1023,7 +1022,7 @@ pub fn nzb_export_report(
             })
             .map_err(persistence)?
             .ok_or_else(|| ContractError::InvalidQuery(format!("unknown file_id {id}")))?;
-        drop(handle);
+        drop(reader);
         if segments == 0 {
             report.empty_files.push(id);
             continue;
@@ -1068,8 +1067,7 @@ pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String
          <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
     );
     for id in ids {
-        let handle = catalog.lock()?;
-        let conn = &handle.conn;
+        let conn = catalog.checkout_reader()?;
         let file: Option<(Option<String>, Option<String>, Option<i64>)> = conn
             .query_row(
                 "SELECT normalized_subject,normalized_sender,post_date_utc FROM files WHERE file_id=?1",

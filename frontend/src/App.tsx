@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiClient, ApiError, arrayField, errorText } from "./api";
 import {
-  buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type BookmarkDto, type ContentType,
+  buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type BookmarkDto, type CompactEndedDto, type ContentType,
   type DecimalId, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec, type WatchNoticeDto,
 } from "./contracts";
+import { compactResult } from "./components/CompactPanel";
 import { type AppearancePreferences, applyAppearanceToDocument, loadAppearancePreferences, saveAppearancePreferences } from "./skins";
 import { AppShell, isBrowseSection, LIBRARY_SECTIONS, type WorkspaceSection } from "./components/AppShell";
 import { HomeView } from "./components/HomeView";
@@ -339,6 +340,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const hidden = useResource(() => inventoryResponse(client.listHiddenFiles(), "files"), autoLoad);
   const watches = useResource(() => inventoryResponse(client.listWatches(), "watches"), autoLoad && typeof client.listWatches === "function");
   const [watchRevision, setWatchRevision] = useState(0);
+  /** Percent of the catalog that is compacted, while that is going on. */
+  const [compacting, setCompacting] = useState<number | null>(null);
   const [usageRevision, setUsageRevision] = useState(0);
   const reviewCount = watches.data?.watches.reduce((sum, watch) => sum + watch.new_items, 0) || null;
   const refreshTransfers = useRef(transfers.refresh);
@@ -366,13 +369,21 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       const { tier } = eventData(event) as { tier?: string };
       setStatus(tier === "tier_b" ? "The full catalog backup is finished." : "The daily settings backup was created.");
     });
+    events.addEventListener("compact_progress", event => {
+      const { percent } = eventData(event) as { percent?: number };
+      setCompacting(percent ?? 0);
+    });
+    events.addEventListener("compact_finished", event => {
+      setCompacting(null);
+      setStatus(compactResult(eventData(event) as CompactEndedDto));
+    });
     events.addEventListener("blocked_copies_deleted", event => {
       const { deleted_files, kept_files } = eventData(event) as { deleted_files?: number; kept_files?: number };
       setStatus(`Deleted ${deleted_files ?? 0} downloaded copies of blocked files.` + (kept_files ? ` ${kept_files} could not be deleted.` : ""));
       refreshJobs();
     });
     events.addEventListener("resync_required", () => {
-      watchesChanged(); setUsageRevision(n => n + 1);
+      watchesChanged(); setUsageRevision(n => n + 1); setCompacting(null);
       refreshJobs(); void refreshGroups(); void refreshSwitches(); markCatalogUpdated();
     });
     events.addEventListener("revoked", onExpired);
@@ -498,7 +509,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     catalogCount={isBrowseSection(section) ? page.result?.total_distinct ?? null : null} offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")}
     onProviders={() => settings("Providers")} sessionMode={sessionMode}
-    transfersStale={!!jobsError} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
+    transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
     signingOut={signingOut} statusMessage={status} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <BrowseMetrics followedCount={followedCount} activeCrawls={activeCrawls}
       matching={page.result?.total_distinct ?? null} projection={query.ast.projection} /> : undefined}

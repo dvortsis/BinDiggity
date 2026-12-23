@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::sync::atomic::AtomicBool;
 
-const POLICY_KEY: &str = "backup_policy";
+pub(super) const POLICY_KEY: &str = "backup_policy";
 /// What happened on this machine, so it is left out of settings backups.
 pub(super) const STATUS_KEY: &str = "backup_status";
 const MAX_KEEP: u32 = 100;

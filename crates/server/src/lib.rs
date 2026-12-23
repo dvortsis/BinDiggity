@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod automation;
 pub mod backups_api;
+pub mod compact_api;
 mod failure_text;
 mod library_api;
 mod playback_api;
@@ -238,6 +239,7 @@ async fn serve(
     };
     stopping.store(true, Ordering::Release);
     state.backups.stop();
+    state.compact.stop();
     // Hand running jobs back to the queue and cancel them, so the
     // process exits promptly and the interruption does not spend an attempt.
     if let Err(err) = state.jobs_runner.requeue_for_shutdown() {
@@ -267,6 +269,13 @@ async fn serve(
         .is_err()
     {
         tracing::warn!("the full backup did not stop within 5 s; exiting anyway");
+    }
+    if !state
+        .compact
+        .has_ended(std::time::Duration::from_secs(5))
+        .await
+    {
+        tracing::warn!("compacting did not stop within 5 s; the next start finishes or undoes it");
     }
     if let Err(err) = state.accounts().save() {
         tracing::warn!(error = %err, "unable to save provider usage at shutdown");

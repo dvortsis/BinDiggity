@@ -52,6 +52,8 @@ export interface AppShellProps {
   pauseAll?: boolean;
   switchPending: boolean;
   transfersStale: boolean;
+  /** Percent of the catalog that is compacted, while that is going on. */
+  compacting?: number | null;
   sessionMode?: "loopback" | "docker" | null;
   onAppearance: () => void;
   onProviders: () => void;
@@ -287,6 +289,7 @@ export function AppShell(props: AppShellProps) {
       <a className="footer-item footer-jobs" href="#queue" onClick={e => { e.preventDefault(); navigate("queue"); }}><QueueIcon size={16} />
         {props.jobs ? `${jobCount("running")} running · ${jobCount("queued")} queued · ${jobCount("paused")} paused` : "Queue"}
         {props.transfersStale && " · Stale"}</a>
+      {props.compacting != null && <span className="footer-item footer-compacting">Compacting catalog {props.compacting}%</span>}
       {props.catalogCount !== null && <span className="footer-item footer-catalog">{props.catalogCount.toLocaleString()} catalog results</span>}
       </details>
       <div className="footer-switches">
