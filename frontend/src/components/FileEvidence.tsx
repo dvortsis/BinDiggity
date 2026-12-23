@@ -42,6 +42,12 @@ export function useFileStatuses(client: ApiClient, ids: readonly DecimalId[]): F
   return statuses;
 }
 
+/** A file's size, or about how large it is by its posts until it has been read. Null when nothing is known. */
+export function fileSize(file: Pick<FileRowDto, "known_bytes">, status?: FileStatusDto): string | null {
+  if (file.known_bytes !== null) return formatBytes(file.known_bytes);
+  return status?.posted_bytes ? "~" + formatBytes(status.posted_bytes) : null;
+}
+
 function statusLabels(status: FileStatusDto): [string, string, string][] {
   const labels: [string, string, string][] = [];
   if (status.queued) labels.push(["Queued", "neutral", "A download of this file is waiting or running"]);

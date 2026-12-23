@@ -9,7 +9,7 @@ import { VideoStill } from "./VideoStill";
 import { ConfirmButton } from "./ConfirmButton";
 import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
   ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, DownloadIcon, MoreIcon } from "./Icons";
-import { collapseDuplicates, StatusBadges, useFileStatuses } from "./FileEvidence";
+import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { formatBytes, formatDay, formatUtc, plural, senderName } from "./format";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
@@ -403,7 +403,7 @@ function Results(props: BrowseViewProps & {
     const sender = file ? file.normalized_sender : lead?.normalized_sender ?? null;
     const posted = file ? file.post_date_utc : sample?.reduce<number | null>((max, f) => f.post_date_utc !== null && (max === null || f.post_date_utc > max) ? f.post_date_utc : max, null) ?? null;
     const type = file ? file.extension?.replace(/^\./, "").toUpperCase() || "—" : "Set";
-    const size = file ? file.known_bytes === null ? null : formatBytes(file.known_bytes) : plural(set!.eligible_count, "file");
+    const size = file ? fileSize(file, statuses.get(file.file_id)) : plural(set!.eligible_count, "file");
     const partial = set && set.matching_count < set.eligible_count ? `${set.matching_count.toLocaleString()} of ${set.eligible_count.toLocaleString()} match` : null;
     // Only a problem is worth a badge. Nearly every file is complete and available.
     const problems = file ? <><FileProblems file={file} />{evidenceBadges}</> : partial && <span className="badge badge-info">{partial}</span>;

@@ -11,6 +11,7 @@ import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { LoadMore } from "./LongList";
 import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
+import { fileSize, useFileStatuses } from "./FileEvidence";
 import { formatBytes, formatDay, plural, senderName } from "./format";
 import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, InfoIcon, LayersIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
@@ -123,6 +124,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   onUndoNotice: (notice: UndoNotice) => void }) {
   const { client, request } = props;
   const [pages, setPages] = useState<Record<string, TreePage>>({});
+  const statuses = useFileStatuses(client, Object.values(pages).flatMap(page => page.data?.files.filter(file => file.known_bytes === null).map(file => file.file_id) ?? []));
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [focused, setFocused] = useState<string>();
   const singleChar = useSingleCharacterShortcuts();
@@ -257,7 +259,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
           <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={props.selected.includes(file.file_id)} onChange={() => props.onToggle(file.file_id)} />
           {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
           <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />
-          <span className="item-size">{file.known_bytes !== null && formatBytes(file.known_bytes)}</span>
+          <span className="item-size">{fileSize(file, statuses.get(file.file_id))}</span>
           <span className="item-date">{file.post_date_utc !== null && relativeAge(file.post_date_utc)}</span>
           <button type="button" className="icon-button" title="Details" aria-label={"Details for " + name} onClick={() => props.onInspect(file)}><InfoIcon size={16} /></button>
         </div>;

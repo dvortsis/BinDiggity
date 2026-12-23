@@ -9,7 +9,7 @@ import { exportWarnings, saveNzb } from "./NzbExchange";
 import { formatBytes, formatUtc, plural, senderName } from "./format";
 import { ArchiveMembers, FileActions, FileMetadata, FileProblems, FileTypeIcon, PhotoThumbnail, downloadStatus, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
-import { DuplicateEvidence, MediaFacts } from "./FileEvidence";
+import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, PreviewIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
 
@@ -68,7 +68,7 @@ function Drawer(props: InspectorDrawerProps) {
             <span className="inspector-tile">{props.showFileTypeIcons === false ? fileName(item) : <FileTypeIcon file={item} showIcons />}</span>}</button>
         <div className="inspector-summary"><FileProblems file={item} />{item.extension && <span>{item.extension.toUpperCase()}</span>}
           {item.post_date_utc !== null && <span>{relativeAge(item.post_date_utc)}</span>}
-          {item.known_bytes !== null && <span>{formatBytes(item.known_bytes)}</span>}</div>
+          <FileSize client={props.client} file={item} /></div>
         <FileActions {...props} file={item}><button type="button" onClick={() => props.onViewer(item)}><PreviewIcon size={16} />Open viewer</button></FileActions>
         <h3 className="drawer-subheading">Details</h3>
         <FileMetadata client={props.client} file={item} />
@@ -78,6 +78,12 @@ function Drawer(props: InspectorDrawerProps) {
       </section> : <SetInspector key={item.set_id} {...props} set={item} />}
     {(!item || "set_id" in item) && <Grouping key={props.contentType} {...props} />}
   </aside>;
+}
+
+function FileSize({ client, file }: { client: ApiClient; file: FileRowDto }) {
+  const statuses = useFileStatuses(client, file.known_bytes === null ? [file.file_id] : []);
+  const size = fileSize(file, statuses.get(file.file_id));
+  return size && <span title={file.known_bytes === null ? "By the size of its posts" : undefined}>{size}</span>;
 }
 
 function Grouping({ client, contentType, onStatus, onRefresh, onTransfers }: InspectorDrawerProps) {

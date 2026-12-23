@@ -998,6 +998,8 @@ export interface FileStatusDto {
     | { state: "no_record"; since_utc: number };
   source_key: string | null;
   content_key: string | null;
+  /** Size of the posts, when the file's own size is not known yet. */
+  posted_bytes?: number | null;
 }
 
 export interface DuplicateReportDto {
