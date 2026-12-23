@@ -1,4 +1,5 @@
 mod aggregate;
+mod auto_grouping;
 mod browse;
 #[cfg(test)]
 mod browse_tests;
@@ -39,6 +40,8 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use auto_grouping::forget_files;
+pub use auto_grouping::{GroupingStep, MAX_SET_FILES};
 pub use browse::{AggregateWait, FileBrowsePage, FileBrowseRequest, PopulationSummary};
 pub use containment::{
     CatalogRuntimeConfig, ContainedCatalogHandle, DEFAULT_MIN_FREE_BYTES, SqliteRuntimeInfo,

@@ -42,7 +42,7 @@ fn default_content_type() -> ContentType {
 }
 
 fn default_block_cap() -> usize {
-    500
+    bindiggity_engine::catalog::MAX_SET_FILES
 }
 
 #[derive(Deserialize, Serialize)]
