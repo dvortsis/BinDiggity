@@ -13,6 +13,7 @@ pub mod ntfs_hardlink;
 mod private_root;
 #[cfg(test)]
 mod tests;
+mod volume;
 #[cfg(windows)]
 mod windows_acl;
 
@@ -31,6 +32,9 @@ pub use private_root::{
     ColdBackupMode, DEFAULT_COLD_LEAF, DualRootConfig, PathSlot, PrivateRootManager,
     validate_cold_root,
 };
+
+#[cfg(windows)]
+pub use volume::{DriveWatch, Volume, drive_letter};
 
 use bindiggity_contracts::ContractError;
 pub(crate) use directory::{Directory, OpenMode};
@@ -143,6 +147,37 @@ fn link(
         let handle = dest.file.try_clone().map_err(persist)?.into();
         publish_anchored_to_dir_handle(&source.path, source_leaf, &handle, dest_leaf)
     }
+}
+
+/// Moves a finished file without replacing one. For drives without hard links, where a file
+/// cannot have both names until the catalog knows about the new one.
+fn move_new(
+    source: &Directory,
+    source_leaf: &str,
+    dest: &Directory,
+    dest_leaf: &str,
+) -> Result<(), ContractError> {
+    #[cfg(unix)]
+    {
+        ntfs_hardlink::move_between_handles(&source.file, source_leaf, &dest.file, dest_leaf)?;
+    }
+    #[cfg(windows)]
+    {
+        let handle = dest.file.try_clone().map_err(persist)?.into();
+        ntfs_hardlink::move_anchored_to_dir_handle(&source.path, source_leaf, &handle, dest_leaf)?;
+    }
+    source.sync()?;
+    dest.sync()
+}
+
+/// Gives a file its final name in the same directory without replacing one.
+fn rename_new(dir: &Directory, from: &str, to: &str) -> Result<(), ContractError> {
+    if !dir.features.hard_links {
+        return move_new(dir, from, dir, to);
+    }
+    link(dir, from, dir, to)?;
+    dir.sync()?;
+    dir.remove(from)
 }
 
 fn random_uuid() -> Result<String, ContractError> {

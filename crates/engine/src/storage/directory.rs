@@ -1,4 +1,4 @@
-use super::{persist, validate_leaf};
+use super::{persist, validate_leaf, volume::Features};
 use bindiggity_contracts::ContractError;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -10,6 +10,8 @@ use std::{path::PathBuf, sync::Arc};
 /// without delete sharing while using its pathname to open a child.
 pub(crate) struct Directory {
     pub file: File,
+    /// What the data folder may rely on here. Taken over from the parent folder.
+    pub features: Features,
     #[cfg(windows)]
     pub path: PathBuf,
     #[cfg(windows)]
@@ -40,6 +42,7 @@ impl Directory {
             check_type(&file, true)?;
             Ok(Self {
                 file,
+                features: Features::ALL,
                 path: path.to_owned(),
                 _parent: None,
             })
@@ -52,7 +55,10 @@ impl Directory {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
                 .open(path)
                 .map_err(unsafe_path)?;
-            Ok(Self { file })
+            Ok(Self {
+                file,
+                features: Features::ALL,
+            })
         }
     }
 
@@ -69,6 +75,7 @@ impl Directory {
                 allow_existing(super::windows_acl::create(&path))?;
             }
             let mut child = Self::open(&path)?;
+            child.features = self.features;
             child._parent = Some(self.clone());
             Ok(Arc::new(child))
         }
@@ -96,6 +103,7 @@ impl Directory {
             }
             Ok(std::sync::Arc::new(Self {
                 file: unsafe { File::from_raw_fd(fd) },
+                features: self.features,
             }))
         }
     }

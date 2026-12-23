@@ -288,7 +288,7 @@ fn raw_vault(root: &PrivateRootManager) -> Result<Option<Zeroizing<Vec<u8>>>, Co
     let Some(mut file) = root.runtime.leaf(VAULT, OpenMode::Read)? else {
         return Ok(None);
     };
-    verify_private_file(&file)?;
+    verify_private_file(&root.runtime, &file)?;
     let mut bytes = Zeroizing::new(Vec::new());
     file.read_to_end(&mut bytes).map_err(persist)?;
     Ok(Some(bytes))
@@ -380,7 +380,7 @@ fn write_vault(root: &PrivateRootManager, vault: &CredentialFile) -> Result<(), 
         .leaf(&temp, OpenMode::New)?
         .ok_or_else(locked)?;
     let result = (|| {
-        verify_private_file(&file)?;
+        verify_private_file(&root.runtime, &file)?;
         file.write_all(&bytes).map_err(persist)?;
         file.sync_all().map_err(persist)?;
         drop(file);

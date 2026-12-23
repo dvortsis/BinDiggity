@@ -11,8 +11,11 @@ const APP: &str = env!("CARGO_BIN_EXE_bindiggity-app");
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("bindiggity-installed-{}", uuid::Uuid::new_v4()));
+        Self::on(&std::env::temp_dir())
+    }
+
+    fn on(base: &Path) -> Self {
+        let path = base.join(format!("bindiggity-installed-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -94,16 +97,34 @@ fn self_check_reports_each_part_and_leaves_nothing_behind() {
 #[cfg(windows)]
 #[test]
 fn the_app_window_signs_in_opens_a_viewer_and_quits() {
+    window_check(&TestDir::new(), false);
+}
+
+/// CI names an exFAT drive in `BINDIGGITY_TEST_EXFAT`. It has no permissions and no hard links.
+#[cfg(windows)]
+#[test]
+fn the_app_window_works_with_its_data_on_an_exfat_drive() {
+    match std::env::var_os("BINDIGGITY_TEST_EXFAT") {
+        Some(drive) => window_check(&TestDir::on(drive.as_ref()), true),
+        None => eprintln!("skipped: BINDIGGITY_TEST_EXFAT is not set"),
+    }
+}
+
+#[cfg(windows)]
+fn window_check(dir: &TestDir, without_permissions: bool) {
     let Some(ui) = std::env::var_os("BINDIGGITY_TEST_UI") else {
         eprintln!("skipped: BINDIGGITY_TEST_UI is not set");
         return;
     };
-    let dir = TestDir::new();
     let root = dir.0.join("root");
     let done = Command::new(env!("CARGO_BIN_EXE_BinDiggity"))
         .arg("--window-check")
         .env("BINDIGGITY_STATIC_DIR", ui)
         .env("BINDIGGITY_DATA_ROOT", &root)
+        .env(
+            "BINDIGGITY_ALLOW_DRIVE_WITHOUT_PERMISSIONS",
+            without_permissions.to_string(),
+        )
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&done.stdout);

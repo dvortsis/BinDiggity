@@ -8,17 +8,17 @@ mod view;
 
 use crate::{
     app::{self, AppResult},
-    bootstrap, logging, self_check,
+    bootstrap::{self, RootProblem, TITLE, message},
+    logging, self_check,
     shell_state::{Place, ShellState},
 };
-use bindiggity_engine::storage::PrivateRootManager;
+use bindiggity_engine::storage::{DriveWatch, PrivateRootManager};
 use bindiggity_server::{AuthManager, StopHandle, serve_until_stopped};
 use std::{
     env,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     process::ExitCode,
-    ptr::null_mut,
     sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -31,10 +31,10 @@ use tao::{
 use tray::{Command, Instance, Tray};
 use view::{Browser, Viewers};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
+    IDCONTINUE, IDTRYAGAIN, IDYES, MB_CANCELTRYCONTINUE, MB_DEFBUTTON2, MB_ICONERROR,
+    MB_ICONWARNING, MB_OK, MB_YESNO,
 };
 
-const TITLE: &str = "BinDiggity";
 /// The window appears with its first page, or after this long if the start takes longer.
 const SHOW_ANYWAY: Duration = Duration::from_millis(1500);
 /// The server gives its own parts about 20 seconds to end.
@@ -48,6 +48,7 @@ enum UserEvent {
     Tray(Command),
     Ready(Arc<AuthManager>),
     ServerEnded(Option<String>),
+    DriveGone(String),
     PageLoaded,
     ShowAnyway,
     Background([u8; 3]),
@@ -63,19 +64,6 @@ enum UserEvent {
 
 fn has_flag(flag: &str) -> bool {
     env::args_os().skip(1).any(|arg| arg == flag)
-}
-
-fn message(text: &str, style: u32) -> i32 {
-    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    // SAFETY: both strings are terminated and outlive the call.
-    unsafe {
-        MessageBoxW(
-            null_mut(),
-            wide(text).as_ptr(),
-            wide(TITLE).as_ptr(),
-            style | MB_SETFOREGROUND,
-        )
-    }
 }
 
 /// `--background` starts without showing the window. `--quit` ends a running copy.
@@ -132,10 +120,19 @@ fn open_root() -> AppResult<Option<PrivateRootManager>> {
             Ok(Some(root)) => return Ok(Some(root)),
             Ok(None) => pick = true,
             Err(err) => {
-                let text = err.to_string();
-                if text == bootstrap::CANCELLED {
-                    return Ok(None);
+                match err.downcast_ref() {
+                    Some(RootProblem::Cancelled) => return Ok(None),
+                    Some(RootProblem::DriveMissing(drive)) => {
+                        match ask_for_drive(drive) {
+                            IDTRYAGAIN => pick = false,
+                            IDCONTINUE => pick = true,
+                            _ => return Ok(None),
+                        }
+                        continue;
+                    }
+                    None => {}
                 }
+                let text = err.to_string();
                 if text.contains("exclusive engine lock") {
                     return Err("Another program is using the data folder. If \
                                 bindiggity-app is running, close it first."
@@ -153,7 +150,17 @@ fn open_root() -> AppResult<Option<PrivateRootManager>> {
     }
 }
 
+fn ask_for_drive(drive: &str) -> i32 {
+    let text = format!(
+        "BinDiggity's data folder is on {drive}, which is not there.\n\n\
+         Mount or connect the drive, then choose Try Again.\n\n\
+         Choose Continue to use another data folder."
+    );
+    message(&text, MB_CANCELTRYCONTINUE | MB_ICONWARNING | MB_DEFBUTTON2)
+}
+
 struct Shell {
+    drive: Arc<DriveWatch>,
     port: u16,
     proxy: EventLoopProxy<UserEvent>,
     browser: Option<Browser>,
@@ -184,6 +191,12 @@ fn start(name: &str, instance: Instance) -> AppResult<()> {
     let Some(root) = open_root()? else {
         return Ok(());
     };
+    let drive = app::watch_drive(&root, {
+        let proxy = proxy.clone();
+        move |text| {
+            let _ = proxy.send_event(UserEvent::DriveGone(text));
+        }
+    })?;
     let folder = root.path().to_owned();
     if logging::to_files(&folder.join("logs")).is_err() {
         logging::to_stderr();
@@ -252,6 +265,7 @@ fn start(name: &str, instance: Instance) -> AppResult<()> {
     let check = checking.then(|| check::Check::start(&proxy));
 
     let mut shell = Shell {
+        drive,
         port: addr.port(),
         proxy,
         browser: Some(browser),
@@ -275,6 +289,8 @@ fn start(name: &str, instance: Instance) -> AppResult<()> {
             *control_flow = ControlFlow::Wait;
         }
         match event {
+            // Its files are on the same drive, so it ends too. The drive's own event follows.
+            Event::UserEvent(UserEvent::BrowserEnded) if shell.drive.is_gone() => {}
             Event::UserEvent(UserEvent::BrowserEnded) if !shell.quitting => {
                 let opener = view::viewer_opener(target, &shell.proxy, &shell.viewers, shell.port);
                 shell.reopen_browser(opener);
@@ -367,6 +383,20 @@ impl Shell {
                 }
             }
             UserEvent::ServerEnded(None) if self.quitting => return Some(0),
+            UserEvent::DriveGone(_) if self.quitting => return Some(1),
+            UserEvent::DriveGone(text) => {
+                if self.check.is_some() {
+                    println!("Error: {text}");
+                } else {
+                    message(
+                        &format!("BinDiggity has to close.\n\n{text}"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+                return Some(1);
+            }
+            // The drive's own event follows and says what happened.
+            UserEvent::ServerEnded(_) if self.drive.is_gone() => {}
             UserEvent::ServerEnded(reason) => {
                 let reason = reason.unwrap_or_else(|| "The server stopped.".into());
                 tracing::error!(reason, "the server ended");

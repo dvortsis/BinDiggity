@@ -385,7 +385,7 @@ fn backup_names(
     ))
 }
 
-/// Hashes the staged file, fsyncs it, and links it under its final no-clobber name.
+/// Hashes the staged file, fsyncs it, and gives it its final name without replacing a file.
 fn hash_sync_publish(
     dir: &Directory,
     tmp_leaf: &str,
@@ -398,9 +398,7 @@ fn hash_sync_publish(
     let digest = hash_file(&mut file, stop)?;
     file.sync_all().map_err(persist)?;
     drop(file);
-    super::link(dir, tmp_leaf, dir, final_leaf)?;
-    dir.sync()?;
-    dir.remove(tmp_leaf)?;
+    super::rename_new(dir, tmp_leaf, final_leaf)?;
     Ok(digest)
 }
 
@@ -701,7 +699,7 @@ fn swap_catalog(
                 continue;
             }
             // A hard link costs no space or time for a very large catalog. Fall back to a
-            // copy when `backups/` is on another volume.
+            // copy when `backups/` is on another volume, or the drive has no hard links.
             if std::fs::hard_link(&from, keep.join(name)).is_err() {
                 std::fs::copy(&from, keep.join(name)).map_err(persist)?;
                 std::fs::File::options()

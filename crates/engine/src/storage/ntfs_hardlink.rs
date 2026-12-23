@@ -157,6 +157,25 @@ pub(super) fn publish_between_handles(
     query_file_object_identity(&dest_file)
 }
 
+/// Renames without replacing a file. Only tests ask for it: on Unix the data folder is always
+/// on a file system with hard links.
+#[cfg(unix)]
+pub(super) fn move_between_handles(
+    st_fd: &impl std::os::fd::AsRawFd,
+    staging_name: &str,
+    dst_fd: &impl std::os::fd::AsRawFd,
+    dest_filename: &str,
+) -> Result<(), ContractError> {
+    let moved = publish_between_handles(st_fd, staging_name, dst_fd, dest_filename)?;
+    let name = std::ffi::CString::new(staging_name).map_err(super::persist)?;
+    // SAFETY: the name is terminated and the directory is open.
+    if unsafe { libc::unlinkat(st_fd.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(super::persist(std::io::Error::last_os_error()));
+    }
+    drop(moved);
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn publish_no_clobber_hardlink(
     staging_dir: &Path,
@@ -178,13 +197,15 @@ mod win_impl {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Component, Path};
     use windows_sys::Win32::Foundation::{
-        ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+        ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INVALID_PARAMETER, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, FileBasicInfo,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING,
         SYNCHRONIZE,
     };
 
@@ -195,6 +216,7 @@ mod win_impl {
         Information: usize,
     }
 
+    /// Also the layout of `FILE_RENAME_INFORMATION`.
     #[repr(C)]
     #[allow(non_snake_case)]
     struct FILE_LINK_INFORMATION {
@@ -204,7 +226,12 @@ mod win_impl {
         FileName: [u16; 1],
     }
 
-    const FILE_LINK_INFORMATION_CLASS: u32 = 11;
+    /// How a staged file gets its final name. Each is a class of `NtSetInformationFile`.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Publish {
+        Move = 10,
+        Link = 11,
+    }
     const STATUS_SUCCESS: i32 = 0;
     const STATUS_OBJECT_NAME_COLLISION: i32 = -1073741771; // 0xC0000035
 
@@ -306,9 +333,13 @@ mod win_impl {
             )
         };
         if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // exFAT has only the older, shorter number.
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return query_short_identity(file);
+            }
             return Err(ContractError::Persistence(format!(
-                "GetFileInformationByHandleEx(FileIdInfo) failed: {}",
-                std::io::Error::last_os_error()
+                "GetFileInformationByHandleEx(FileIdInfo) failed: {err}"
             )));
         }
         let hex_id: String = info
@@ -323,12 +354,62 @@ mod win_impl {
         })
     }
 
+    fn query_short_identity(file: &File) -> Result<FileObjectIdentity, ContractError> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+            return Err(ContractError::Persistence(format!(
+                "GetFileInformationByHandle failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(FileObjectIdentity {
+            volume_or_dev: format!("{:#010x}", info.dwVolumeSerialNumber),
+            file_id_or_ino: format!("{:08x}{:08x}", info.nFileIndexHigh, info.nFileIndexLow),
+        })
+    }
+
     pub fn publish_anchored_to_dir_handle(
         staging_dir: &Path,
         staging_name: &str,
         dest_dir_handle: &OwnedHandle,
         dest_filename: &str,
     ) -> Result<FileObjectIdentity, ContractError> {
+        let file = publish(
+            Publish::Link,
+            staging_dir,
+            staging_name,
+            dest_dir_handle,
+            dest_filename,
+        )?;
+        query_file_object_identity(&file)
+    }
+
+    /// Moves the file, for drives without hard links. Never replaces one. The new name is on
+    /// the disk when this returns, because exFAT has no journal that would bring it back.
+    pub fn move_anchored_to_dir_handle(
+        staging_dir: &Path,
+        staging_name: &str,
+        dest_dir_handle: &OwnedHandle,
+        dest_filename: &str,
+    ) -> Result<(), ContractError> {
+        publish(
+            Publish::Move,
+            staging_dir,
+            staging_name,
+            dest_dir_handle,
+            dest_filename,
+        )?
+        .sync_all()
+        .map_err(super::super::persist)
+    }
+
+    fn publish(
+        how: Publish,
+        staging_dir: &Path,
+        staging_name: &str,
+        dest_dir_handle: &OwnedHandle,
+        dest_filename: &str,
+    ) -> Result<File, ContractError> {
         let _staging_handle = validate_dir_no_reparse(staging_dir, Path::new("."))?;
         super::super::validate_leaf(staging_name)?;
         super::super::validate_leaf(dest_filename)?;
@@ -339,12 +420,17 @@ mod win_impl {
             .encode_wide()
             .chain(Some(0))
             .collect();
+        // FILE_WRITE_ATTRIBUTES / SYNCHRONIZE is sufficient for FileLinkInformation,
+        // plus FILE_READ_ATTRIBUTES to query FileIdInfo.
+        let mut access = FILE_READ_ATTRIBUTES | 0x0000_0100 | SYNCHRONIZE;
+        if how == Publish::Move {
+            // DELETE to rename it, FILE_WRITE_DATA to flush it.
+            access |= DELETE | FILE_WRITE_DATA;
+        }
         let src_h = unsafe {
             CreateFileW(
                 wide_src.as_ptr(),
-                // FILE_WRITE_ATTRIBUTES / SYNCHRONIZE is sufficient for FileLinkInformation,
-                // plus FILE_READ_ATTRIBUTES to query FileIdInfo.
-                FILE_READ_ATTRIBUTES | 0x0000_0100 | SYNCHRONIZE,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -418,7 +504,7 @@ mod win_impl {
                 &raw mut iosb,
                 buf.as_ptr().cast(),
                 total_size as u32,
-                FILE_LINK_INFORMATION_CLASS,
+                how as u32,
             )
         };
         if status != STATUS_SUCCESS {
@@ -431,11 +517,10 @@ mod win_impl {
                 )));
             }
             return Err(ContractError::Persistence(format!(
-                "NtSetInformationFile(FileLinkInformation) failed with NTSTATUS {status:#010x}"
+                "giving {dest_filename} its name failed ({how:?}, NTSTATUS {status:#010x})"
             )));
         }
-
-        query_file_object_identity(&src_file)
+        Ok(src_file)
     }
 
     pub fn publish_no_clobber_hardlink(
@@ -452,8 +537,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    publish_anchored_to_dir_handle, publish_no_clobber_hardlink, query_file_object_identity,
-    validate_dir_no_reparse,
+    move_anchored_to_dir_handle, publish_anchored_to_dir_handle, publish_no_clobber_hardlink,
+    query_file_object_identity, validate_dir_no_reparse,
 };
 
 #[cfg(test)]

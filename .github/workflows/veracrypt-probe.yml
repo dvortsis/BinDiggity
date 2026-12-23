@@ -4,21 +4,40 @@ on:
     branches: [claude/project-thread-6tm3hy]
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: veracrypt-probe
   cancel-in-progress: true
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: windows-packages
-          path: packages
-          run-id: 51256706972
-          github-token: ${{ github.token }}
       - run: choco install veracrypt -y --no-progress
+      - run: rustup toolchain install
+      - run: npm ci && npm run build
+        working-directory: frontend
+        shell: bash
+      - run: cargo build -p bindiggity-desktop -p bindiggity-media-worker --bins --locked
       - run: pwsh -File scripts/veracrypt_probe.ps1
+  suite:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - run: rustup toolchain install
+      - shell: bash
+        run: |
+          grep -rl 'PrivateRootManager::open(' crates | grep -v private_root.rs | xargs sed -i 's/PrivateRootManager::open(/PrivateRootManager::open_without_permissions(/'
+          git diff --stat
+      - run: cargo build --workspace --bins --locked
+      - run: cargo test --workspace --locked --no-run
+      - run: |
+          $disk = "$env:RUNNER_TEMP\exfat.vhdx"
+          "create vdisk file=$disk maximum=40960 type=expandable","select vdisk file=$disk","attach vdisk","create partition primary","format fs=exfat quick","assign letter=R" | Set-Content "$env:RUNNER_TEMP\exfat.txt" -Encoding ascii
+          diskpart /s "$env:RUNNER_TEMP\exfat.txt"
+          mkdir R:\t
+          "BINDIGGITY_TEST_EXFAT=R:\" >> $env:GITHUB_ENV
+          "TMP=R:\t" >> $env:GITHUB_ENV
+          "TEMP=R:\t" >> $env:GITHUB_ENV
+      - run: cargo test --workspace --locked --no-fail-fast

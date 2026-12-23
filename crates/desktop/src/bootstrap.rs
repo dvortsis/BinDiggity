@@ -1,8 +1,10 @@
-use bindiggity_engine::storage::PrivateRootManager;
+use crate::app::AppResult;
+use bindiggity_contracts::ContractError;
+use bindiggity_engine::storage::{PrivateRootManager, Volume, drive_letter};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString, c_void},
-    fs,
+    fmt, fs,
     io::{self, Write},
     mem::zeroed,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -20,10 +22,36 @@ use windows_sys::Win32::{
         MOVEFILE_WRITE_THROUGH, MoveFileExW,
     },
     System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+    UI::WindowsAndMessaging::{
+        IDNO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MB_YESNOCANCEL,
+        MessageBoxW,
+    },
 };
 
-/// The error when the user closes the folder dialog without a choice.
-pub const CANCELLED: &str = "data folder selection cancelled";
+pub const TITLE: &str = "BinDiggity";
+
+/// Why there is no data folder, where the application can offer something better than the text.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RootProblem {
+    /// The user closed a dialog without a choice.
+    Cancelled,
+    /// The drive of the saved data folder is not mounted or not connected.
+    DriveMissing(String),
+}
+
+impl fmt::Display for RootProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("no data folder was chosen"),
+            Self::DriveMissing(drive) => write!(
+                f,
+                "the data folder is on {drive}, which is not there. Mount or connect it first"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RootProblem {}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +60,13 @@ pub struct RootLocator {
     #[serde(with = "uuid_text")]
     pub root_uuid: Uuid,
     pub volume_guid: String,
+    /// Written when the drive was formatted. It stays when Windows gives the drive a new GUID,
+    /// which it may do for an encrypted volume that is mounted again.
+    #[serde(default)]
+    pub volume_serial: Option<u32>,
+    /// The user agreed to a drive that cannot keep other accounts out.
+    #[serde(default)]
+    pub without_permissions: bool,
 }
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
@@ -41,7 +76,11 @@ fn terminated(buf: &[u16]) -> &[u16] {
 }
 
 impl RootLocator {
-    pub fn from_directory(root_path: &Path, root_uuid: Uuid) -> io::Result<Self> {
+    pub fn from_directory(
+        root_path: &Path,
+        root_uuid: Uuid,
+        without_permissions: bool,
+    ) -> io::Result<Self> {
         let root_path = root_path.canonicalize()?;
         if !root_path.is_dir() {
             return Err(io::Error::new(
@@ -63,11 +102,29 @@ impl RootLocator {
                 return Err(io::Error::last_os_error());
             }
         }
+        let volume_serial = Volume::of(&root_path)?.serial;
         Ok(Self {
             root_path,
             root_uuid,
             volume_guid: String::from_utf16_lossy(terminated(&guid)),
+            volume_serial: Some(volume_serial),
+            without_permissions,
         })
+    }
+
+    /// Whether both name the same folder on the same drive.
+    fn is_same_place(&self, saved: &Self) -> bool {
+        self.root_path == saved.root_path
+            && (self.volume_guid == saved.volume_guid
+                || (saved.volume_serial.is_some() && self.volume_serial == saved.volume_serial))
+    }
+
+    fn open(&self) -> Result<PrivateRootManager, ContractError> {
+        if self.without_permissions {
+            PrivateRootManager::open_without_permissions(&self.root_path)
+        } else {
+            PrivateRootManager::open(&self.root_path)
+        }
     }
 
     pub fn load(config_dir: &Path) -> io::Result<Self> {
@@ -105,50 +162,140 @@ impl RootLocator {
     }
 }
 
-/// Resolve a persisted selection before opening the catalog. Picking an ordinary
-/// parent lets the engine create UsenetData with its private DACL at creation.
-pub fn open_configured_root(
-    pick_root: bool,
-) -> Result<Option<PrivateRootManager>, Box<dyn std::error::Error>> {
+/// Shows a question or a message, and returns the button that was chosen.
+pub fn message(text: &str, style: u32) -> i32 {
+    // SAFETY: both strings are terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(OsStr::new(text)).as_ptr(),
+            wide(OsStr::new(TITLE)).as_ptr(),
+            style | MB_SETFOREGROUND,
+        )
+    }
+}
+
+fn has_marker(path: &Path) -> io::Result<bool> {
+    Ok(path.join(PrivateRootManager::MARKER).try_exists()?
+        || path.join(PrivateRootManager::LEGACY_MARKER).try_exists()?)
+}
+
+/// Resolve a persisted selection before opening the catalog.
+pub fn open_configured_root(pick_root: bool) -> AppResult<Option<PrivateRootManager>> {
     let app_data = PathBuf::from(
         std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is required for the root locator")?,
     );
     let config_dir = app_data.join("BinDiggity");
-    let has_marker = |path: &Path| -> io::Result<bool> {
-        Ok(path.join(PrivateRootManager::MARKER).try_exists()?
-            || path.join(PrivateRootManager::LEGACY_MARKER).try_exists()?)
-    };
     if pick_root {
-        let selected = Win32RootFolderPicker.pick_root()?.ok_or(CANCELLED)?;
-        let path = if has_marker(&selected)? {
-            selected
-        } else {
-            selected.join("UsenetData")
-        };
-        let root = PrivateRootManager::open(&path)?;
-        let locator = RootLocator::from_directory(root.path(), root.root_uuid().parse()?)?;
-        fs::create_dir_all(&config_dir)?;
-        locator.save(&config_dir)?;
-        return Ok(Some(root));
+        return choose_root(&config_dir, &Win32RootFolderPicker, &mut message).map(Some);
     }
     let locator = RootLocator::load(&config_dir).or_else(|err| match err.kind() {
         io::ErrorKind::NotFound => RootLocator::load(&app_data.join("schmoozeNET")),
         _ => Err(err),
     });
-    let locator = match locator {
-        Ok(locator) => locator,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    match locator {
+        Ok(locator) => open_saved_root(&locator).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn open_saved_root(locator: &RootLocator) -> AppResult<PrivateRootManager> {
+    match Volume::of(&locator.root_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let drive = drive_letter(&locator.root_path).map_or_else(
+                || locator.root_path.display().to_string(),
+                |letter| format!("drive {letter}:"),
+            );
+            return Err(RootProblem::DriveMissing(drive).into());
+        }
+        volume => volume?,
     };
-    let actual = RootLocator::from_directory(&locator.root_path, locator.root_uuid)?;
-    if actual != locator || !has_marker(&actual.root_path)? {
+    if !locator.root_path.try_exists()? {
+        return Err(
+            "The data folder is not where it was. Another drive may have its letter now, \
+             or the folder was moved."
+                .into(),
+        );
+    }
+    let actual = RootLocator::from_directory(
+        &locator.root_path,
+        locator.root_uuid,
+        locator.without_permissions,
+    )?;
+    if !actual.is_same_place(locator) || !has_marker(&actual.root_path)? {
         return Err("saved data root moved or its marker is missing; use --pick-root".into());
     }
-    let root = PrivateRootManager::open(&actual.root_path)?;
+    let root = actual.open()?;
     if root.root_uuid().parse::<Uuid>()? != locator.root_uuid {
         return Err("saved data root UUID differs from its marker; use --pick-root".into());
     }
-    Ok(Some(root))
+    Ok(root)
+}
+
+/// Picking an ordinary parent lets the engine create UsenetData with its private DACL at
+/// creation. The drive is looked at first, so a refused choice leaves nothing behind.
+fn choose_root(
+    config_dir: &Path,
+    picker: &dyn RootFolderPicker,
+    ask: &mut dyn FnMut(&str, u32) -> i32,
+) -> AppResult<PrivateRootManager> {
+    loop {
+        let selected = picker.pick_root()?.ok_or(RootProblem::Cancelled)?;
+        let path = if has_marker(&selected)? {
+            selected
+        } else {
+            selected.join("UsenetData")
+        };
+        let volume = Volume::of(&path)?;
+        if !volume.has_permissions() && !volume.is_usable_without_permissions() {
+            let text = format!(
+                "{} uses {}.\n\nBinDiggity needs a folder on an NTFS or exFAT drive of this \
+                 computer. Choose another folder?",
+                volume.drive, volume.file_system
+            );
+            if ask(&text, MB_YESNO | MB_ICONWARNING) == IDYES {
+                continue;
+            }
+            return Err(RootProblem::Cancelled.into());
+        }
+        if !volume.has_permissions() {
+            let text = no_permissions_warning(&volume);
+            match ask(&text, MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) {
+                IDYES => {}
+                IDNO => continue,
+                _ => return Err(RootProblem::Cancelled.into()),
+            }
+        }
+        let root = if volume.has_permissions() {
+            PrivateRootManager::open(&path)
+        } else {
+            PrivateRootManager::open_without_permissions(&path)
+        }?;
+        let locator = RootLocator::from_directory(
+            root.path(),
+            root.root_uuid().parse()?,
+            !volume.has_permissions(),
+        )?;
+        fs::create_dir_all(config_dir)?;
+        locator.save(config_dir)?;
+        return Ok(root);
+    }
+}
+
+fn no_permissions_warning(volume: &Volume) -> String {
+    let (drive, file_system) = (&volume.drive, &volume.file_system);
+    format!(
+        "Drive {drive} uses {file_system}, which protects BinDiggity's data less well than \
+         NTFS.\n\n\
+         \u{2022} While the drive is connected, every account and program on this computer can \
+         read and change the data folder. Your provider password stays encrypted for your \
+         Windows account.\n\n\
+         \u{2022} If the drive is dismounted or unplugged while BinDiggity runs, files on it \
+         can be damaged. Choose Quit in the menu of BinDiggity's icon next to the clock \
+         first.\n\n\
+         Use drive {drive} anyway? Choose No to pick another folder."
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -299,6 +446,113 @@ mod tests {
             unlock_credentials(&blob, root),
             Err(CredentialsLockedReentryRequired)
         );
+    }
+
+    struct Picks(std::cell::RefCell<Vec<PathBuf>>);
+    impl RootFolderPicker for Picks {
+        fn pick_root(&self) -> io::Result<Option<PathBuf>> {
+            Ok(self.0.borrow_mut().pop())
+        }
+    }
+
+    fn temporary(base: &Path) -> PathBuf {
+        let folder = base.join(format!("bindiggity-bootstrap-{}", Uuid::new_v4()));
+        fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    fn problem(result: AppResult<PrivateRootManager>) -> RootProblem {
+        *result.err().unwrap().downcast::<RootProblem>().unwrap()
+    }
+
+    #[test]
+    fn a_picked_ntfs_folder_opens_again_without_a_question() {
+        let base = temporary(&std::env::temp_dir());
+        let picks = Picks(vec![base.clone()].into());
+        let root = choose_root(&base, &picks, &mut |text, _| panic!("asked: {text}")).unwrap();
+        let uuid = root.root_uuid().to_owned();
+        drop(root);
+        let mut saved = RootLocator::load(&base).unwrap();
+        assert!(!saved.without_permissions);
+        let root = open_saved_root(&saved).unwrap();
+        assert_eq!(root.root_uuid(), uuid);
+        drop(root);
+
+        // Windows may give a drive another GUID, but not another drive the same serial number.
+        saved.volume_guid = "another".into();
+        drop(open_saved_root(&saved).unwrap());
+        saved.volume_serial = saved.volume_serial.map(|serial| serial ^ 1);
+        assert!(open_saved_root(&saved).is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_missing_drive_is_named() {
+        let letter = ('A'..='Z')
+            .rev()
+            .find(|letter| {
+                Volume::of(Path::new(&format!("{letter}:\\")))
+                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+            })
+            .expect("a free drive letter");
+        let saved = RootLocator {
+            root_path: format!(r"\\?\{letter}:\UsenetData").into(),
+            root_uuid: Uuid::new_v4(),
+            volume_guid: String::new(),
+            volume_serial: None,
+            without_permissions: false,
+        };
+        assert_eq!(
+            problem(open_saved_root(&saved)),
+            RootProblem::DriveMissing(format!("drive {letter}:"))
+        );
+    }
+
+    /// CI names an exFAT drive in `BINDIGGITY_TEST_EXFAT`.
+    #[test]
+    fn an_exfat_drive_is_used_only_after_a_yes() {
+        let Some(drive) = std::env::var_os("BINDIGGITY_TEST_EXFAT").map(PathBuf::from) else {
+            eprintln!("skipped: BINDIGGITY_TEST_EXFAT is not set");
+            return;
+        };
+        let config = temporary(&std::env::temp_dir());
+        let ntfs = temporary(&std::env::temp_dir());
+        let exfat = temporary(&drive);
+        let answer = |picks: Vec<&PathBuf>, button: i32| {
+            // The last one is picked first.
+            let picks = Picks(picks.into_iter().rev().cloned().collect::<Vec<_>>().into());
+            let mut asked = Vec::new();
+            let result = choose_root(&config, &picks, &mut |text, _| {
+                asked.push(text.to_owned());
+                button
+            });
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0].contains("exFAT"), "{}", asked[0]);
+            result
+        };
+
+        assert_eq!(problem(answer(vec![&exfat], 2)), RootProblem::Cancelled);
+        assert_eq!(fs::read_dir(&exfat).unwrap().count(), 0);
+        assert!(!config.join("root.json").exists());
+
+        let root = answer(vec![&exfat, &ntfs], IDNO).unwrap();
+        assert!(root.path().starts_with(&ntfs));
+        assert_eq!(fs::read_dir(&exfat).unwrap().count(), 0);
+        drop(root);
+
+        let root = answer(vec![&exfat], IDYES).unwrap();
+        assert_eq!(root.path(), exfat.join("UsenetData"));
+        drop(root);
+        let mut saved = RootLocator::load(&config).unwrap();
+        assert!(saved.without_permissions);
+        drop(open_saved_root(&saved).unwrap());
+        // Without the answer the folder stays closed.
+        saved.without_permissions = false;
+        assert!(open_saved_root(&saved).is_err());
+
+        for folder in [config, ntfs, exfat] {
+            fs::remove_dir_all(folder).unwrap();
+        }
     }
 }
 

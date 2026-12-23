@@ -1,6 +1,6 @@
 use super::directory::{Directory, OpenMode, allow_existing};
-use super::persist;
-use super::random_uuid;
+use super::volume::Features;
+use super::{persist, random_uuid};
 use bindiggity_contracts::ContractError;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -40,8 +40,19 @@ impl PrivateRootManager {
     pub const MARKER: &str = ".bindiggity-root.json";
     pub const LEGACY_MARKER: &str = ".schmoozenet-root.json";
 
-    /// The selected root's parent must already exist.
+    /// The selected root's parent must already exist. On a drive that cannot keep the folder
+    /// private, this fails before it creates anything.
     pub fn open(path: &Path) -> Result<Self, ContractError> {
+        Self::open_on(path, features(path, false)?)
+    }
+
+    /// Also accepts an exFAT drive, where every account and program on the computer can read
+    /// and change the data folder. Only for a user who agreed to that.
+    pub fn open_without_permissions(path: &Path) -> Result<Self, ContractError> {
+        Self::open_on(path, features(path, true)?)
+    }
+
+    pub(super) fn open_on(path: &Path, features: Features) -> Result<Self, ContractError> {
         let path = std::path::absolute(path).map_err(persist)?;
         #[cfg(unix)]
         {
@@ -53,21 +64,23 @@ impl PrivateRootManager {
             super::windows_acl::own_new_files().map_err(persist)?;
             allow_existing(super::windows_acl::create(&path))?;
         }
-        let directory = Arc::new(Directory::open(&path)?);
-        verify_private(&directory.file)?;
+        let mut directory = Directory::open(&path)?;
+        directory.features = features;
+        let directory = Arc::new(directory);
+        verify_private(&directory)?;
         let runtime = directory.child("runtime", true)?;
-        verify_private(&runtime.file)?;
+        verify_private(&runtime)?;
         let lock = runtime
             .leaf("engine.lock", OpenMode::Lock)?
             .ok_or_else(|| persist("missing lock file"))?;
-        verify_private_file(&lock)?;
+        verify_private_file(&runtime, &lock)?;
         // std uses nonblocking flock on Unix and exclusive LockFileEx on Windows.
         lock.try_lock().map_err(|e| {
             ContractError::PrivateRootInvalid(format!("exclusive engine lock: {e}"))
         })?;
         for name in DIRECTORIES {
             let child = directory.child(name, true)?;
-            verify_private(&child.file)?;
+            verify_private(&child)?;
         }
         // Recover from any crash between linking `.bindiggity-root.json` and unlinking `.root-*.tmp`
         // so stale temp links never trip `nlink() == 1` on Unix.
@@ -90,7 +103,7 @@ impl PrivateRootManager {
         };
         let uuid = match marker {
             Some(marker) => {
-                verify_private_file(&marker)?;
+                verify_private_file(&directory, &marker)?;
                 let mut data = Vec::new();
                 marker.take(4097).read_to_end(&mut data).map_err(persist)?;
                 if data.len() > 4096 {
@@ -125,9 +138,7 @@ impl PrivateRootManager {
                     .map_err(persist)?;
                 marker.sync_all().map_err(persist)?;
                 drop(marker);
-                super::link(&directory, &temporary, &directory, Self::MARKER)?;
-                directory.sync()?;
-                directory.remove(&temporary)?;
+                super::rename_new(&directory, &temporary, Self::MARKER)?;
                 id
             }
         };
@@ -167,6 +178,15 @@ impl PrivateRootManager {
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Tells later whether the drive is still there.
+    #[cfg(windows)]
+    pub fn drive_watch(&self) -> std::io::Result<super::DriveWatch> {
+        Ok(super::DriveWatch {
+            folder: self.directory.file.try_clone()?,
+            path: self.path.clone(),
+        })
     }
 }
 
@@ -305,7 +325,7 @@ fn checked_cold_dir(path: &Path) -> Result<PathBuf, ContractError> {
     let path = contained(path)?;
     bindiggity_cold_store::verify_no_reparse_tree(&path).map_err(unsafe_cold)?;
     if path.try_exists().map_err(persist)? {
-        verify_private(&Directory::open(&path)?.file)?;
+        verify_private(&Directory::open(&path)?)?;
     }
     Ok(path)
 }
@@ -340,7 +360,40 @@ fn invalid_marker() -> ContractError {
     )
 }
 
-pub(super) fn verify_private(file: &File) -> Result<(), ContractError> {
+#[cfg(windows)]
+fn features(path: &Path, accept_no_permissions: bool) -> Result<Features, ContractError> {
+    let invalid = |text| Err(ContractError::PrivateRootInvalid(text));
+    let volume = match super::Volume::of(path) {
+        Ok(volume) => volume,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return invalid(format!("there is no drive for {}", path.display()));
+        }
+        Err(err) => return Err(persist(err)),
+    };
+    let (drive, file_system) = (&volume.drive, &volume.file_system);
+    if !volume.has_permissions() && !volume.is_usable_without_permissions() {
+        return invalid(format!(
+            "{drive} uses {file_system}. The data folder needs NTFS or exFAT on a drive of this computer"
+        ));
+    }
+    if !volume.has_permissions() && !accept_no_permissions {
+        return invalid(format!(
+            "{drive} uses {file_system}, which has no permissions, so other accounts and programs on this computer could read and change the data folder"
+        ));
+    }
+    Ok(volume.features)
+}
+
+#[cfg(unix)]
+fn features(_: &Path, _: bool) -> Result<Features, ContractError> {
+    Ok(Features::ALL)
+}
+
+pub(super) fn verify_private(directory: &Directory) -> Result<(), ContractError> {
+    if !directory.features.permissions {
+        return Ok(());
+    }
+    let file = &directory.file;
     #[cfg(windows)]
     {
         super::windows_acl::verify(file)
@@ -359,7 +412,11 @@ pub(super) fn verify_private(file: &File) -> Result<(), ContractError> {
     }
 }
 
-pub(super) fn verify_private_file(file: &File) -> Result<(), ContractError> {
+/// `file` is in `directory`.
+pub(super) fn verify_private_file(directory: &Directory, file: &File) -> Result<(), ContractError> {
+    if !directory.features.permissions {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         super::windows_acl::verify(file)
