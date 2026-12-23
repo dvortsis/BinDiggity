@@ -78,6 +78,63 @@ async fn live_transport_revocation_bound() {
     }
 }
 
+/// Saving a block waits for the disk. The running stream must not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_stops_the_stream_before_it_is_saved() {
+    let f = fixture().await;
+    let media = |millis| {
+        f.state.media.insert_throttled(
+            FileId(1),
+            vec![42; 2 * 1024 * 1024],
+            Duration::from_millis(millis),
+        );
+    };
+    let db = rusqlite::Connection::open(f.root.path().join("catalog/catalog.db")).unwrap();
+
+    // A block that cannot be saved is refused, and the file stays available.
+    media(0);
+    db.execute_batch(
+        "CREATE TRIGGER refuse_rules BEFORE INSERT ON policy_rules
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .unwrap();
+    assert_eq!(
+        f.client
+            .post("/api/v1/files/1/block", json!({}))
+            .await
+            .status,
+        400
+    );
+    assert_eq!(f.client.get("/api/v1/media/1").await.status, 200);
+    db.execute_batch("DROP TRIGGER refuse_rules").unwrap();
+
+    media(25);
+    let mut stream = TcpStream::connect(f.client.addr).await.unwrap();
+    let request = format!(
+        "GET /api/v1/media/1 HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nConnection: close\r\n\r\n",
+        f.client.addr, f.client.cookie
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.read_u8().await.unwrap();
+
+    // Another writer holds the catalog, so the block cannot be saved yet.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut rest = Vec::new();
+    let stopped = async {
+        let ended =
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest)).await;
+        db.execute_batch("ROLLBACK").unwrap();
+        ended
+    };
+    let (blocked, ended) = tokio::join!(f.client.post("/api/v1/files/1/block", json!({})), stopped);
+    assert!(
+        ended.is_ok(),
+        "the stream ran on while the block was being saved"
+    );
+    assert_eq!(blocked.status, 200);
+    assert_eq!(f.client.get("/api/v1/media/1").await.status, 403);
+}
+
 #[tokio::test]
 async fn concurrent_png_preview_thumbnail_download_and_purge() {
     let f = fixture().await;
