@@ -69,6 +69,7 @@ pub struct AppState {
     pub(crate) playback: crate::playback_api::PlaybackSessions,
     /// What stopped automatic scans at the scheduler's last pass.
     pub(crate) scan_hold: std::sync::Mutex<Option<crate::scheduler::ScanHold>>,
+    pub(crate) backups: crate::backups_api::BackupRuns,
 }
 
 impl AppState {
@@ -102,6 +103,7 @@ impl AppState {
             schedule_changes: Default::default(),
             playback: Default::default(),
             scan_hold: Default::default(),
+            backups: Default::default(),
         }))
     }
 
@@ -379,11 +381,6 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/storage/prune/plan", post(plan_prune))
         .route("/api/v1/storage/prune/execute", post(execute_prune))
         .route("/api/v1/storage/maintenance", post(maintenance))
-        .route("/api/v1/backups", get(backups).post(create_backup))
-        .route(
-            "/api/v1/backups/restore-tier-a",
-            post(restore_backup).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
-        )
         .route(
             "/api/v1/settings/profile",
             get(profile).post(update_profile),
@@ -393,6 +390,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/providers/stats", get(provider_stats))
         .route("/api/v1/decision-evidence", get(decision_evidence))
         .route("/api/v1/prefetch", post(prefetch))
+        .merge(crate::backups_api::router())
         .merge(crate::retention::router())
         .merge(crate::schedule_api::router())
         .merge(crate::playback_api::router())
@@ -415,7 +413,7 @@ pub(crate) fn auth_error_response(err: AuthError) -> Response {
         .into_response()
 }
 
-fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+pub(crate) fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (
         status,
         [
@@ -3126,58 +3124,6 @@ async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
     })
     .await
     .map_err(|err| ContractError::Persistence(format!("maintenance task failed: {err}")))?
-}
-
-async fn backups(State(s): State<Arc<AppState>>) -> ApiResult {
-    Ok(json_ok(
-        json!({"receipts":lifecycle::list_backup_receipts(&s.catalog)?}),
-    ))
-}
-
-#[derive(Deserialize)]
-struct BackupRequest {
-    tier: String,
-}
-
-async fn create_backup(
-    State(s): State<Arc<AppState>>,
-    Json(req): Json<BackupRequest>,
-) -> ApiResult {
-    let root = root(&s)?;
-    let (receipt, _) = match req.tier.as_str() {
-        "tier_a" => lifecycle::create_tier_a_backup(&root, &s.catalog)?,
-        "tier_b" => lifecycle::create_tier_b_backup(&root, &s.catalog)?,
-        _ => return Err(invalid("unknown backup tier").into()),
-    };
-    Ok(json_ok(json!({"receipt":receipt})))
-}
-
-#[derive(Deserialize)]
-struct RestoreRequest {
-    bundle_json: String,
-}
-
-async fn restore_backup(
-    State(s): State<Arc<AppState>>,
-    Json(req): Json<RestoreRequest>,
-) -> ApiResult {
-    let _claims = s.jobs_runner.lock_claims();
-    let r = lifecycle::restore_tier_a_bundle(&s.catalog, &req.bundle_json)?;
-    if Coordinator(&s.catalog).is_offline()? {
-        s.jobs_runner.requeue_network_jobs()?;
-    }
-    s.media_coordinator.purge_all();
-    sync_policy(&s)?;
-    s.jobs_runner.notify();
-    let count = r.restored_searches
-        + r.restored_bookmarks
-        + r.restored_scopes
-        + r.restored_rules
-        + r.restored_settings
-        + r.restored_switches;
-    Ok(json_ok(
-        json!({"restored_rows":count,"meta":s.catalog.current_publication_meta()?}),
-    ))
 }
 
 fn profile_dto(name: String, limits: EffectiveLimits) -> ApiResult {

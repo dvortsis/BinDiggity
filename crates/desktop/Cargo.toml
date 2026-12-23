@@ -27,6 +27,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+bindiggity-video-job = { path = "../video-job" }
 tao.workspace = true
 webview2-com.workspace = true
 windows-sys.workspace = true

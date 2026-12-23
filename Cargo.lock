@@ -223,6 +223,7 @@ dependencies = [
  "bindiggity-contracts",
  "bindiggity-engine",
  "bindiggity-server",
+ "bindiggity-video-job",
  "blake3",
  "libc",
  "serde",
@@ -281,6 +282,7 @@ name = "bindiggity-media-worker"
 version = "0.1.0"
 dependencies = [
  "bindiggity-contracts",
+ "bindiggity-video-job",
  "blake3",
  "fast_image_resize",
  "image",
@@ -335,6 +337,13 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "bindiggity-video-job"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

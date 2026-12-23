@@ -370,7 +370,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       const notices = arrayField<WatchNoticeDto>(eventData(event), "watches");
       if (notices.length) setStatus(notices.map(n => `${n.name}: ${n.new_items.toLocaleString()} new ${n.new_items === 1 ? "file" : "files"} to review`).join(". ") + ".");
     });
-    events.addEventListener("backup_created", () => setStatus("The daily backup was created."));
+    events.addEventListener("backup_created", event => {
+      const { tier } = eventData(event) as { tier?: string };
+      setStatus(tier === "tier_b" ? "The full catalog backup is finished." : "The daily settings backup was created.");
+    });
     events.addEventListener("blocked_copies_deleted", event => {
       const { deleted_files, kept_files } = eventData(event) as { deleted_files?: number; kept_files?: number };
       setStatus(`Deleted ${deleted_files ?? 0} downloaded copies of blocked files.` + (kept_files ? ` ${kept_files} could not be deleted.` : ""));

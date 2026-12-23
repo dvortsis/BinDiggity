@@ -1,3 +1,4 @@
+pub mod backup_upkeep;
 pub mod credentials;
 mod directory;
 pub mod hybrid_backup;

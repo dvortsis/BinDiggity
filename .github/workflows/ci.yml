@@ -36,6 +36,45 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
           echo "BINDIGGITY_TEST_FFMPEG=/usr/bin/ffmpeg" >> "$GITHUB_ENV"
+      # On Windows the sandbox tests run the small build that ships. MSYS2's full FFmpeg only
+      # makes the samples.
+      - if: runner.os == 'Windows'
+        id: ffmpeg
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ffmpeg-windows
+          key: ffmpeg-windows-${{ hashFiles('packaging/ffmpeg/*') }}
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          install: >-
+            curl make diffutils tar xz
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libvpx mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-ffmpeg
+      - if: runner.os == 'Windows' && steps.ffmpeg.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: packaging/ffmpeg/build-windows.sh ffmpeg-windows
+      - if: runner.os == 'Windows' && steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ffmpeg-windows
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+      - if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          {
+            echo "BINDIGGITY_TEST_FFMPEG=$(cygpath -w /ucrt64/bin/ffmpeg.exe)"
+            echo "BINDIGGITY_TEST_SHIPPED_FFMPEG=$(cygpath -w "$PWD/ffmpeg-windows/ffmpeg.exe")"
+          } >> "$(cygpath "$GITHUB_ENV")"
+      # For trying it on a PC until there is an installer.
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ffmpeg-windows
+          path: ffmpeg-windows
+          retention-days: 14
       # The app window is tested with the real interface.
       - if: runner.os == 'Windows'
         shell: bash

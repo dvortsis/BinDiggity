@@ -9,7 +9,7 @@ A private, single-user Usenet binaries browser. It crawls newsgroup headers from
 - NZB export is the only handoff to SABnzbd or NZBGet; there is no direct connection to them.
 - The catalog is SQLite only. It is fast to about 100k files per query population and slows beyond that; the RocksDB cold tier that fixes this is built but not connected.
 - Provider passwords are always encrypted at rest on Windows (DPAPI). On Linux and Docker they are encrypted only if you set `BINDIGGITY_VAULT_KEY_FILE`; otherwise file permissions protect them.
-- Videos that the browser cannot play directly are repackaged or converted on Linux and Docker only, not on Windows. Conversion is off until you allow it in Settings.
+- Videos that the browser cannot play directly are repackaged or converted by FFmpeg. The Docker image and the Linux download contain it. On Windows, see [Video playback](docs/DEPLOYMENT.md#video-playback). Conversion is off until you allow it in Settings.
 
 ## Layout
 
@@ -19,6 +19,7 @@ A private, single-user Usenet binaries browser. It crawls newsgroup headers from
 | `crates/engine` | NNTP client, catalog, reconstruction, query, grouping, retrieval, media, jobs, policies, storage |
 | `crates/cold-store` | RocksDB cold tier (built, not yet used by the runtime) |
 | `crates/media-worker` | Sandboxed image decoder (AppContainer + Job Object on Windows; Landlock + seccomp on Linux) |
+| `crates/video-job` | FFmpeg jobs and their arguments, shared by the worker and the launcher |
 | `crates/server` | HTTP, SSE and Range API with same-origin authentication |
 | `crates/desktop` | `bindiggity-app` launcher binary |
 | `frontend` | React + TypeScript + Vite user interface |

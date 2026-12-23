@@ -1,0 +1,2 @@
+# Read by Unix shells, also in a Windows checkout.
+packaging/ffmpeg/* text eol=lf
