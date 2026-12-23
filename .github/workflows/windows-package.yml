@@ -69,7 +69,8 @@ jobs:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
       # Temporary, see above.
       - shell: bash
-        run: sed -i 's/ok: sandboxed FFmpeg/not included: FFmpeg/' scripts/test_windows_packages.py
+        run: |
+          sed -i 's/ok: sandboxed FFmpeg/not included: FFmpeg/' scripts/test_windows_packages.py
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: windows-packages
