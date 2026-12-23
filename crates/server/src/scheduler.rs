@@ -15,7 +15,7 @@ use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::DEFAULT_INITIAL_CRAWL_WINDOW;
 use bindiggity_engine::jobs::schedule::{FollowedGroup, HoldReason, ScheduleStore, WorkSchedule};
 use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
-use bindiggity_engine::nntp::PoolLoad;
+use bindiggity_engine::nntp::{Pool, PoolLoad};
 use bindiggity_engine::storage::lifecycle::disk_is_low;
 use serde::Serialize;
 use serde_json::json;
@@ -58,6 +58,14 @@ struct Tracked {
 struct Tuned {
     envelope: ConnectionEnvelope,
     last: PoolLoad,
+    /// The scheduler's clock when `last` was read.
+    read_at: Duration,
+}
+
+/// Bytes per `SAMPLE_INTERVAL`, so that a late sample does not look like a faster provider.
+fn normalized_bytes(bytes: u64, window: Duration) -> u64 {
+    let scaled = u128::from(bytes) * SAMPLE_INTERVAL.as_millis() / window.as_millis().max(1);
+    u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
 struct Inner {
@@ -120,8 +128,12 @@ impl Scheduler {
     fn pass(&self, elapsed: Duration, wall_utc: i64) -> Result<(), ContractError> {
         let mut inner = self.inner.lock().expect("scheduler lock");
         let now_utc = inner.started_utc + elapsed.as_secs() as i64;
+        // Read at the time that `elapsed` stands for: the catalog can keep the rest of this pass
+        // waiting for seconds while a crawl writes.
+        let pools = self.state.media_coordinator.pools();
+        let loads: Vec<_> = pools.into_iter().map(|pool| (pool.load(), pool)).collect();
         self.end_pauses(now_utc)?;
-        self.tune(&mut inner, elapsed)?;
+        self.tune(&mut inner, elapsed, &loads)?;
         self.scan(&mut inner, now_utc, wall_utc)
     }
 
@@ -151,19 +163,23 @@ impl Scheduler {
         Ok(())
     }
 
-    fn tune(&self, inner: &mut Inner, elapsed: Duration) -> Result<(), ContractError> {
+    fn tune(
+        &self,
+        inner: &mut Inner,
+        elapsed: Duration,
+        pools: &[(PoolLoad, Arc<Pool>)],
+    ) -> Result<(), ContractError> {
         let state = &self.state;
-        let pools = state.media_coordinator.pools();
         let store = ScheduleStore(&state.catalog);
         let schedule = store.load()?;
         if schedule.fixed_connections {
-            for pool in &pools {
+            for (_, pool) in pools {
                 pool.set_active_limit(pool.load().hard_cap);
             }
             inner.tuned.clear();
             return Ok(());
         }
-        let known: HashSet<_> = pools.iter().map(|pool| pool.endpoint_id()).collect();
+        let known: HashSet<_> = pools.iter().map(|(_, pool)| pool.endpoint_id()).collect();
         inner.tuned.retain(|id, _| known.contains(id));
         let sample_due = elapsed >= inner.next_sample;
         if sample_due {
@@ -177,9 +193,8 @@ impl Scheduler {
         };
         let pressure = sample_due && self.storage_hold()?.is_some();
         let mut changes = Vec::new();
-        for pool in &pools {
+        for &(load, ref pool) in pools {
             let id = pool.endpoint_id();
-            let load = pool.load();
             let cap = load.hard_cap as u32;
             let Some(tuned) = inner.tuned.get_mut(&id) else {
                 let settled = match &settled {
@@ -198,6 +213,7 @@ impl Scheduler {
                     Tuned {
                         envelope,
                         last: load,
+                        read_at: elapsed,
                     },
                 );
                 continue;
@@ -205,10 +221,15 @@ impl Scheduler {
             let mut change = tuned.envelope.set_hard_cap(cap);
             if sample_due && change.is_none() {
                 let last = std::mem::replace(&mut tuned.last, load);
+                let window = elapsed.saturating_sub(tuned.read_at);
+                tuned.read_at = elapsed;
                 change = tuned.envelope.observe(
                     elapsed,
                     EnvelopeSample {
-                        useful_bytes: load.bytes_received.saturating_sub(last.bytes_received),
+                        useful_bytes: normalized_bytes(
+                            load.bytes_received.saturating_sub(last.bytes_received),
+                            window,
+                        ),
                         completed: load
                             .completed_commands
                             .saturating_sub(last.completed_commands),
@@ -843,6 +864,13 @@ mod tests {
         assert_eq!(pool.load().active_limit, 4);
     }
 
+    #[test]
+    fn a_late_sample_does_not_look_faster() {
+        assert_eq!(normalized_bytes(3_000, SAMPLE_INTERVAL), 3_000);
+        assert_eq!(normalized_bytes(3_300, SAMPLE_INTERVAL * 11 / 10), 3_000);
+        assert_eq!(normalized_bytes(u64::MAX, Duration::ZERO), u64::MAX);
+    }
+
     /// What holds up the requests to a provider.
     #[derive(Clone)]
     enum Link {
@@ -928,7 +956,7 @@ mod tests {
         let link = if shared {
             Link::Shared(permits.clone())
         } else {
-            Link::Distant(Duration::from_millis(200))
+            Link::Distant(Duration::from_millis(400))
         };
         let pool = Pool::new(
             Endpoint {
@@ -973,9 +1001,16 @@ mod tests {
             }
         });
         let mut limits = Vec::new();
-        // The tuner's clock runs ahead of the real one, so three samples take 2.1 seconds.
+        // The tuner's clock runs ahead of the real one, so three samples take 4.5 seconds.
+        const SPEEDUP: u32 = 20;
+        let start = Instant::now();
         for sample in 0..=samples {
-            f.pass(sample * 30);
+            let elapsed = if shared {
+                SAMPLE_INTERVAL * sample as u32
+            } else {
+                start.elapsed() * SPEEDUP
+            };
+            f.scheduler.pass(elapsed, utc_now()).unwrap();
             limits.push(f.state().media_coordinator.pools()[0].load().active_limit);
             if shared {
                 permits.add_permits(30);
@@ -983,7 +1018,8 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             } else {
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                // From one pass to the next, so that every pass takes a sample.
+                tokio::time::sleep(SAMPLE_INTERVAL / SPEEDUP).await;
             }
         }
         assert!(!crawl.is_finished(), "the crawl ended before the tuner did");

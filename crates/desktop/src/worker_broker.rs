@@ -13,7 +13,7 @@ use std::{
 pub(crate) mod platform;
 #[cfg(windows)]
 #[path = "worker_windows.rs"]
-mod platform;
+pub(crate) mod platform;
 
 struct Worker {
     process: platform::Process,

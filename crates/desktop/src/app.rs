@@ -210,6 +210,7 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
     #[cfg(target_os = "linux")]
     let _verified = crate::container_fs::verify_catalog_directory(&catalog_dir)?;
     let catalog = Arc::new(SqliteCatalog::open(&catalog_dir)?);
+    let scratch = root.path().join("scratch");
     let state = AppState::new(
         catalog,
         AuthManager::new(mode),
@@ -227,19 +228,17 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
     );
     state.reload_provider_pools()?;
     if let Some(worker) = media_worker()? {
-        #[cfg(target_os = "linux")]
-        attach_video_tools(&state, &worker)?;
+        attach_video_tools(&state, &worker, &scratch)?;
         state.attach_thumbnail_decoder(Arc::new(crate::worker_broker::WorkerBroker::new(&worker)?));
     }
     Ok(state)
 }
 
-#[cfg(target_os = "linux")]
-fn attach_video_tools(state: &AppState, worker: &Path) -> AppResult<()> {
+fn attach_video_tools(state: &AppState, worker: &Path, scratch: &Path) -> AppResult<()> {
     let Some(ffmpeg) = ffmpeg()? else {
         return Ok(());
     };
-    match crate::video_tools::VideoTools::new(worker, &ffmpeg) {
+    match crate::video_tools::VideoTools::new(worker, &ffmpeg, scratch) {
         Ok(tools) => state
             .media_coordinator
             .attach_playback_engine(Arc::new(tools)),

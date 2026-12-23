@@ -1,10 +1,10 @@
 //! Playback plans, seeking and generated video streams (`MRC-020` to `MRC-023`).
 
-use crate::api::{ApiError, ApiResult, AppState, json_ok, require_retrieval};
+use crate::api::{ApiError, ApiResult, AppState, json_error, json_ok, require_retrieval};
 use crate::range::apply_base_security_headers;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, Method, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -377,6 +377,13 @@ struct StreamQuery {
     start_ms: u64,
 }
 
+/// A stream is made once and has no positions, so only its beginning can be asked for.
+fn asks_for_the_rest(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::RANGE)
+        .is_some_and(|range| !range.as_bytes().starts_with(b"bytes=0-"))
+}
+
 async fn stream(
     State(s): State<Arc<AppState>>,
     Path(file_id): Path<FileId>,
@@ -387,10 +394,23 @@ async fn stream(
         Ok(session) => session,
         Err(err) => return Ok(crate::api::auth_error_response(err)),
     };
-    let Generated { engine, recipe, .. } = generated(&s, file_id, &query.codecs).await?;
+    if asks_for_the_rest(&headers) {
+        // This is an old media element that lost its connection. It must not replace the stream
+        // that took its place. "416" would tell the element that its video ended normally.
+        return Ok(json_error(
+            StatusCode::CONFLICT,
+            "stream_ended",
+            "this stream has ended",
+        ));
+    }
+    let Generated {
+        engine,
+        info,
+        recipe,
+    } = generated(&s, file_id, &query.codecs).await?;
     let active = admit(&s, (session.token, file_id)).await?;
     let input = open(&s, file_id).await?;
-    let running = work(move || engine.stream(&input, recipe, query.start_ms)).await?;
+    let running = work(move || engine.stream(&input, &info, recipe, query.start_ms)).await?;
     let mut response = Body::from_stream(pump(active, running)).into_response();
     let headers = response.headers_mut();
     apply_base_security_headers(headers);

@@ -56,6 +56,7 @@ entries:
   status: partial
   tests:
   - crates/desktop/src/video_tools_tests.rs::samples_are_inspected_seeked_and_repackaged_in_the_sandbox
+  - crates/desktop/src/video_tools_tests.rs::a_copied_stream_starts_at_the_reported_picture
   - crates/server/tests/playback_and_schedule_gate.rs::seeks_report_the_position_that_can_be_shown
   - "frontend/src/viewer/playback.test.tsx::asks for one seek after a scrub and shows where it really starts"
   - "frontend/src/viewer/playback.test.tsx::ignores the answer to a seek that was overtaken"
@@ -69,24 +70,33 @@ entries:
   - "frontend/src/viewer/playback.test.tsx::speaks up only after repeated stalls"
   - "frontend/src/viewer/playback.test.tsx::holds playback after a stall, and not while a new position is opening (MRC-021)"
   - "frontend/src/viewer/playback.test.tsx::continues a stream that was cut off once, and then reports it"
+  - "frontend/src/viewer/playback.test.tsx::makes the old element let go of its stream when another opens or the player closes"
+  - "frontend/src/viewer/playback.test.tsx::loads the same position again after an error and on retry"
   gap: A slow source leads to a notice that suggests a download. There is no lower-quality conversion to fall back to, and the browser decides how far it loads ahead.
 - id: MRC-022
   status: partial
   tests:
   - crates/engine/src/media/playback.rs::the_least_work_that_plays_is_chosen
   - crates/desktop/src/video_tools_tests.rs::samples_are_inspected_seeked_and_repackaged_in_the_sandbox
+  - crates/desktop/src/video_tools_tests.rs::a_copied_stream_starts_at_the_reported_picture
   - crates/desktop/src/video_tools_tests.rs::a_conversion_plays_from_the_exact_position_and_ends_when_dropped
   - crates/desktop/src/video_tools_tests.rs::files_that_are_not_video_are_refused
   - crates/desktop/src/video_tools_tests.rs::reports_are_read_defensively
+  - crates/desktop/src/video_tools_tests.rs::a_confined_tool_reads_its_input_and_no_path
+  - crates/desktop/src/video_tools_windows.rs::windows_reads_back_the_same_arguments
+  - crates/desktop/src/video_tools_windows.rs::a_file_from_memory_is_written_once_and_leaves_nothing_behind
   - crates/server/tests/playback_and_schedule_gate.rs::plans_follow_the_browser_the_policy_and_blocks
   - crates/server/tests/playback_and_schedule_gate.rs::a_generated_stream_ends_when_replaced_left_or_revoked
+  - crates/server/tests/playback_and_schedule_gate.rs::the_rest_of_an_old_stream_is_refused_and_replaces_nothing
   - crates/server/tests/playback_and_schedule_gate.rs::only_two_videos_are_generated_at_once
   - crates/server/tests/playback_and_schedule_gate.rs::without_an_engine_only_direct_playback_is_offered
   - "frontend/src/viewer/playback.test.tsx::offers conversion, and turns it on only when asked"
   files:
   - packaging/ffmpeg/build.sh
+  - packaging/ffmpeg/build-windows.sh
+  - .github/workflows/ci.yml
   - packaging/ffmpeg/configure-flags.txt
-  gap: Repackaging and conversion work on Linux only; Windows has no confined FFmpeg yet. Two viewers of the same file each run their own worker. The time and output limits have no test.
+  gap: Two viewers of the same file each run their own worker. The time and output limits have no test.
 - id: MRC-023
   status: partial
   tests:

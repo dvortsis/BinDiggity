@@ -16,6 +16,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("probably");
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
@@ -109,6 +110,34 @@ describe("generated streams (MRC-020, MRC-022)", () => {
     await fire("error");
     expect(host.querySelector('[role="alert"]')!.textContent).toContain("The converted stream stopped");
     expect(onEnded).not.toHaveBeenCalled();
+  });
+  it("makes the old element let go of its stream when another opens or the player closes", async () => {
+    await play();
+    const load = vi.mocked(HTMLMediaElement.prototype.load);
+    const first = video();
+    drag(31); await wait(300);
+    const second = video();
+    expect(second).not.toBe(first);
+    expect(first.hasAttribute("src")).toBe(false);
+    expect(load.mock.contexts).toEqual([first]);
+    expect(streamStart()).toBe("30000");
+    act(() => root.render(null));
+    expect(second.hasAttribute("src")).toBe(false);
+    expect(load.mock.contexts).toEqual([first, second]);
+  });
+  it("loads the same position again after an error and on retry", async () => {
+    await play();
+    const first = video();
+    await fire("error");
+    const second = video();
+    expect(second).not.toBe(first);
+    expect(streamStart()).toBe("0");
+    await fire("error");
+    expect(host.querySelector("video")).toBeNull();
+    const retry = Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Retry media")!;
+    await act(async () => retry.click());
+    expect(video()).not.toBe(second);
+    expect(streamStart()).toBe("0");
   });
   it("holds playback after a stall, and not while a new position is opening (MRC-021)", async () => {
     await play();
