@@ -9,6 +9,7 @@ use bindiggity_engine::media::playback::{
 use bindiggity_engine::media::subtitles::{clean_language, clean_tag};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -35,6 +36,8 @@ pub struct VideoTools {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
     description: String,
+    /// The formats that this FFmpeg can decode, by the names that ffprobe reports.
+    decoders: HashSet<String>,
 }
 
 fn unavailable(err: io::Error) -> ContractError {
@@ -87,7 +90,7 @@ struct ReportStream {
     height: u32,
     pix_fmt: String,
     has_b_frames: u32,
-    disposition: std::collections::HashMap<String, u8>,
+    disposition: HashMap<String, u8>,
     tags: ReportTags,
 }
 
@@ -105,7 +108,20 @@ struct ReportFormat {
     duration: Option<String>,
 }
 
-fn parse_report(report: &[u8]) -> Option<MediaInfo> {
+/// The names on lines such as ` D.V.LS h264   H.264 / AVC`, where `D` means that it decodes.
+fn parse_codecs(list: &[u8]) -> HashSet<String> {
+    String::from_utf8_lossy(list)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let decodes = words.next().filter(|flags| flags.len() == 6)?;
+            let name = words.next().filter(|name| *name != "=")?;
+            decodes.starts_with('D').then(|| name.to_owned())
+        })
+        .collect()
+}
+
+fn parse_report(report: &[u8], decoders: &HashSet<String>) -> Option<MediaInfo> {
     let report: Report = serde_json::from_slice(report).ok()?;
     let format = report.format?;
     let mut info = MediaInfo {
@@ -129,6 +145,7 @@ fn parse_report(report: &[u8]) -> Option<MediaInfo> {
         match stream.codec_type.as_str() {
             "video" if !cover && info.video.is_none() => {
                 info.video = Some(VideoInfo {
+                    decodes: decoders.contains(&stream.codec_name),
                     codec: stream.codec_name,
                     width: stream.width,
                     height: stream.height,
@@ -136,7 +153,10 @@ fn parse_report(report: &[u8]) -> Option<MediaInfo> {
                     reordered: stream.has_b_frames > 0,
                 });
             }
-            "audio" if info.audio_codec.is_none() => info.audio_codec = Some(stream.codec_name),
+            "audio" if info.audio_codec.is_none() => {
+                info.audio_decodes = decoders.contains(&stream.codec_name);
+                info.audio_codec = Some(stream.codec_name);
+            }
             "subtitle" if info.subtitles.len() < MAX_SUBTITLES => {
                 info.subtitles.push(SubtitleTrack {
                     stream: stream.index,
@@ -195,6 +215,7 @@ impl VideoTools {
                 .canonicalize()?,
             ffmpeg,
             description: String::new(),
+            decoders: HashSet::new(),
         };
         for tool in [&tools.ffprobe, &tools.ffmpeg] {
             let report = tools.report(
@@ -213,6 +234,16 @@ impl VideoTools {
             };
             let description = format!("FFmpeg {version}");
             tools.description = description;
+        }
+        tools.decoders = parse_codecs(&tools.report(
+            &tools.ffmpeg,
+            &json!({"op":"codecs"}),
+            None,
+            START_TIMEOUT,
+            MAX_REPORT_BYTES,
+        )?);
+        if tools.decoders.is_empty() {
+            return Err(io::Error::other("FFmpeg did not list what it can read"));
         }
         Ok(tools)
     }
@@ -250,7 +281,7 @@ impl PlaybackEngine for VideoTools {
                 MAX_REPORT_BYTES,
             )
             .map_err(unavailable)?;
-        parse_report(&report)
+        parse_report(&report, &self.decoders)
             .ok_or_else(|| ContractError::InvalidQuery("not a readable video file".into()))
     }
 

@@ -57,6 +57,8 @@ impl Quality {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Job {
     Version,
+    /// Lists the formats that this build can read.
+    Codecs,
     Inspect,
     /// Lists pictures of the first video stream in a period of its own clock.
     Pictures {
@@ -120,7 +122,11 @@ impl Job {
     /// Processor time that the job may use.
     pub fn cpu_seconds(self) -> u64 {
         match self {
-            Self::Version | Self::Inspect | Self::Pictures { .. } | Self::Still { .. } => 20,
+            Self::Version
+            | Self::Codecs
+            | Self::Inspect
+            | Self::Pictures { .. }
+            | Self::Still { .. } => 20,
             Self::Subtitles { .. } => 120,
             Self::Stream { video, audio, .. } if video == Video::Vp9 || audio == Audio::Opus => {
                 12 * 60 * 60
@@ -148,6 +154,7 @@ impl Job {
         ];
         match self {
             Self::Version => add(&["-version"]),
+            Self::Codecs => add(&["-hide_banner", "-codecs"]),
             Self::Inspect => {
                 add(&["-v", "quiet"]);
                 add(&input);

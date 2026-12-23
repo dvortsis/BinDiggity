@@ -364,6 +364,11 @@ fn files_that_are_not_video_are_refused() {
 
 #[test]
 fn reports_are_read_defensively() {
+    let decoders = parse_codecs(
+        b"Codecs:\n D..... = Decoding supported\n .E.... = Encoding supported\n -------\n \
+          ..V..S ffv1    FFmpeg video codec #1\n DEV.LS h264    H.264 (decoders: h264)\n",
+    );
+    assert_eq!(decoders, HashSet::from(["h264".to_owned()]));
     let info = parse_report(
         br#"{"streams":[
             {"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
@@ -372,6 +377,7 @@ fn reports_are_read_defensively() {
             {"index":3,"codec_type":"subtitle","codec_name":"subrip","disposition":{"forced":1},
              "tags":{"language":"und","title":" \n"}}],
           "format":{"format_name":"mpegts","start_time":"1.400000"}}"#,
+        &decoders,
     )
     .unwrap();
     assert_eq!(
@@ -383,10 +389,15 @@ fn reports_are_read_defensively() {
             ..Default::default()
         }]
     );
-    assert_eq!(info.video.unwrap().codec, "h264");
+    let video = info.video.unwrap();
+    assert_eq!((video.codec.as_str(), video.decodes), ("h264", true));
+    assert_eq!(
+        (info.audio_codec.as_deref(), info.audio_decodes),
+        (Some("aac"), false)
+    );
     assert_eq!((info.start_ms, info.duration_ms), (1_400, None));
-    assert_eq!(parse_report(b"{}"), None);
-    assert_eq!(parse_report(b"not json"), None);
+    assert_eq!(parse_report(b"{}", &decoders), None);
+    assert_eq!(parse_report(b"not json", &decoders), None);
     assert_eq!(
         parse_pictures(b"0.083,0.000,K__\nN/A,N/A,__\n2.0001,N/A,___\nN/A,4.0,K__\n"),
         [(83, true), (2_001, false), (4_000, true)]

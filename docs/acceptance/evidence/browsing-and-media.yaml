@@ -84,6 +84,7 @@ entries:
   - crates/desktop/src/video_tools_tests.rs::very_long_subtitles_end_with_a_whole_cue
   - crates/engine/src/media/subtitles.rs::cues_move_with_the_start_of_the_stream
   - crates/engine/src/media/subtitles.rs::subtitle_files_of_the_same_upload_are_found
+  - crates/engine/src/media/playback.rs::the_size_comes_from_all_articles_of_one_copy
   - crates/server/tests/playback_and_schedule_gate.rs::subtitles_are_listed_read_once_and_moved_to_the_start_of_the_stream
   - "frontend/src/viewer/playback.test.tsx::shows the chosen track, and moves it with the stream"
   - "frontend/src/viewer/playback.test.tsx::lists picture subtitles but does not choose them"
@@ -123,6 +124,7 @@ entries:
   - "frontend/src/viewer/playback.test.tsx::offers conversion, and turns it on only when asked"
   - crates/engine/src/media/playback.rs::a_chosen_size_converts_and_the_original_never_does
   - crates/engine/src/media/playback.rs::only_sizes_up_to_the_picture_are_offered
+  - crates/engine/src/media/playback.rs::what_the_engine_cannot_read_is_not_offered_for_conversion
   - crates/desktop/src/video_tools_tests.rs::a_smaller_size_gives_a_smaller_picture
   - crates/server/tests/playback_and_schedule_gate.rs::a_chosen_size_is_converted_only_when_that_is_allowed
   - "frontend/src/viewer/playback.test.tsx::converts to the chosen size at the current position, and keeps it for the session"

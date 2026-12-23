@@ -74,9 +74,11 @@ impl PlaybackEngine for Engine {
                 width: 640,
                 height: 480,
                 pixel_format: "yuv420p".into(),
+                decodes: true,
                 reordered: false,
             }),
             audio_codec: Some("aac".into()),
+            audio_decodes: true,
             subtitles: vec![
                 SubtitleTrack {
                     stream: 2,
