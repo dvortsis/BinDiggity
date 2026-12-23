@@ -1,4 +1,4 @@
-use super::{DecodeError, Part, Result};
+use super::{DecodeError, Part, Result, file_crc32_matches};
 use std::{
     collections::{BTreeMap, HashMap},
     io::Write,
@@ -143,7 +143,7 @@ impl ExtentMap {
             for bytes in v.runs.values() {
                 digest.update(bytes);
             }
-            if digest.finalize() != expected {
+            if !file_crc32_matches(expected, digest.finalize()) {
                 for gap in gaps {
                     v.runs.remove(&gap.start);
                 }
@@ -394,6 +394,12 @@ mod tests {
         assert!(!map.is_structurally_complete());
         assert_eq!(map.variants[0].covered, 50);
         assert!(map.extent(0, "<b@x>").is_none());
+
+        // Every bit flipped is the same checksum without its final inversion.
+        let mut flipped = ExtentMap::new(SIZE);
+        insert(&mut flipped, "<a@x>", 0..50, !crc).unwrap();
+        insert(&mut flipped, "<b@x>", 50..100, !crc).unwrap();
+        assert!(flipped.is_structurally_complete());
 
         // Evidence declaring a different whole-file CRC never merges.
         assert_eq!(insert(&mut map, "<b@x>", 50..100, crc).unwrap(), 1);

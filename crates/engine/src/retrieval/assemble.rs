@@ -5,7 +5,7 @@ use super::fetch::{
 };
 use crate::catalog::{FileSegmentRef, SqliteCatalog};
 use crate::nntp::Pool;
-use crate::reconstruction::{DecodeError, Part};
+use crate::reconstruction::{DecodeError, Part, file_crc32_matches};
 use crate::storage::{
     FilesystemIntentManager, PrivateRootManager, StageDigest, StagedExtent, StagedFile,
     digest_stage, pio,
@@ -291,7 +291,10 @@ impl Assembly<'_> {
                 }
                 continue;
             }
-            if stage.file_crc32().is_some_and(|crc| crc != digest.crc32) {
+            if stage
+                .file_crc32()
+                .is_some_and(|crc| !file_crc32_matches(crc, digest.crc32))
+            {
                 // Every part matched its own checksum, so there is no telling
                 // which of them does not belong.
                 stage.reset();

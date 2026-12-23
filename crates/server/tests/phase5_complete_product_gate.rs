@@ -1068,6 +1068,13 @@ async fn policies_jobs_offline_storage_and_restore() {
         .await["bookmark"]
         .clone();
     assert_eq!(bookmark["target_id"], other);
+    c.api(
+        "POST",
+        "bookmarks",
+        Some(json!({"target_kind":"group","target_id":other,"label":"test"})),
+        400,
+    )
+    .await;
     assert_eq!(
         c.api(
             "POST",
