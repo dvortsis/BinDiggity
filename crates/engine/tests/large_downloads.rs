@@ -6,7 +6,7 @@ use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use bindiggity_engine::accounts::{ProviderAccounts, UsagePolicyInput};
 use bindiggity_engine::catalog::{ProviderEndpointInput, SqliteCatalog};
 use bindiggity_engine::downloads::{
-    DownloadControl, download_and_publish, download_and_publish_cancellable,
+    DownloadControl, already_downloaded, download_and_publish, download_and_publish_cancellable,
 };
 use bindiggity_engine::media::MediaCoordinator;
 use bindiggity_engine::nntp::NetworkGovernor;
@@ -109,6 +109,68 @@ async fn parallel_download_falls_back_per_article_and_leaves_no_staging() {
         expected,
         "fill serves only what is needed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_destination_is_checked_before_anything_is_fetched() {
+    let fx = Fixture::new("dl_again");
+    let file = Synthetic::new("song.mp3", 5 * PART as u64, PART);
+    let id = register_synthetic(&fx.dir, 1, &file);
+    let server = Server::start(Duration::ZERO, serve(&file, [])).await;
+    let pool = server.pool(1, 4);
+    let pools = [&pool];
+    let download = |name| {
+        download_and_publish(
+            &fx.root,
+            &fx.catalog,
+            &pools,
+            id,
+            DestinationRoot::Downloads,
+            name,
+        )
+    };
+    let there = || already_downloaded(&fx.root, &fx.catalog, id, "downloads/song.mp3").unwrap();
+    assert!(!there());
+    let first = download("song.mp3").await.unwrap();
+    assert!(first.op_id.is_some() && there());
+    let fetched = server.stats.bodies.load(Ordering::SeqCst);
+
+    let again = download("song.mp3").await.unwrap();
+    assert_eq!((again.op_id, &again.blake3_hex), (None, &first.blake3_hex));
+
+    // Written again with the same content: only the full check can tell.
+    let path = fx.dir.join("downloads/song.mp3");
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    let touch = || {
+        let copy = std::fs::File::options().write(true).open(&path).unwrap();
+        copy.set_modified(later).unwrap();
+    };
+    touch();
+    assert!(!there());
+    assert_eq!(download("song.mp3").await.unwrap().op_id, None);
+
+    // Changed by the user, or somebody else's file: kept, and nothing is fetched for it.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    touch();
+    std::fs::write(fx.dir.join("downloads/other.mp3"), b"mine").unwrap();
+    for name in ["song.mp3", "other.mp3"] {
+        let err = download(name).await.unwrap_err();
+        assert!(
+            matches!(err, ContractError::ExternalFileConflict(_)),
+            "{err}"
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(server.stats.bodies.load(Ordering::SeqCst), fetched);
+    assert_eq!(fx.inflight(), 0);
+
+    // Deleted outside the app: fetched again.
+    std::fs::remove_file(&path).unwrap();
+    assert!(!there());
+    assert!(download("song.mp3").await.unwrap().op_id.is_some());
+    file.assert_file(&path);
 }
 
 #[tokio::test(flavor = "multi_thread")]

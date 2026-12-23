@@ -32,7 +32,7 @@ use bindiggity_engine::storage::{
     ProviderPoolBuildResult, build_draft_pool, build_provider_pools, remove_endpoint_credentials,
     set_endpoint_credentials,
 };
-use bindiggity_engine::{archives, nzb, policies::PolicyEngine, storage::lifecycle};
+use bindiggity_engine::{archives, downloads, nzb, policies::PolicyEngine, storage::lifecycle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -1320,8 +1320,24 @@ pub(crate) fn enqueue_downloads(
     priority: i64,
 ) -> Response {
     let store = JobStore(&state.catalog);
+    let storage = state.media_coordinator.storage_root();
     let mut jobs = Vec::new();
+    let mut already_downloaded = Vec::new();
     for payload in payloads {
+        if !payload.repair
+            && let (Some(root), Some(path)) = (&storage, &payload.dest_rel_path)
+        {
+            let path = format!("downloads/{path}");
+            match downloads::already_downloaded(root, &state.catalog, payload.file_id, &path) {
+                Ok(true) => {
+                    already_downloaded
+                        .push(json!({"file_id": payload.file_id, "managed_rel_path": path}));
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => return contract_err_response(e),
+            }
+        }
         let key = format!("dl:{}", payload.file_id);
         let job = match store
             .enqueue_with_priority(
@@ -1350,7 +1366,10 @@ pub(crate) fn enqueue_downloads(
         jobs.push(job);
     }
     state.jobs_runner.notify();
-    json_with_status(StatusCode::CREATED, json!({"jobs":jobs}))
+    json_with_status(
+        StatusCode::CREATED,
+        json!({"jobs":jobs, "already_downloaded":already_downloaded}),
+    )
 }
 
 pub(crate) fn json_ok(value: Value) -> Response {

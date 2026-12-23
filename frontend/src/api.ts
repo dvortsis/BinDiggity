@@ -29,6 +29,7 @@ import type {
   ContentType,
   DecimalId,
   DecisionEvidenceDto,
+  DownloadReceiptDto,
   DirectorySearchPageDto,
   DirectorySyncResponseDto,
   DurableJobDto,
@@ -469,7 +470,7 @@ export class ApiClient {
     return this.request("GET", "/api/v1/downloads");
   }
 
-  enqueueDownload(fileId: DecimalId, destRelPath?: string): Promise<{ jobs: DurableJobDto[] }> {
+  enqueueDownload(fileId: DecimalId, destRelPath?: string): Promise<DownloadReceiptDto> {
     return this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath });
   }
 
@@ -486,7 +487,7 @@ export class ApiClient {
     return this.request("DELETE", `/api/v1/downloads/partials/${encodeURIComponent(fileId)}`);
   }
 
-  enqueueManifestDownload(manifestId: DecimalId): Promise<{ jobs: DurableJobDto[] }> {
+  enqueueManifestDownload(manifestId: DecimalId): Promise<DownloadReceiptDto> {
     return this.request("POST", "/api/v1/downloads", { manifest_id: manifestId });
   }
 

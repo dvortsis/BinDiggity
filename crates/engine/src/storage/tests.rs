@@ -137,6 +137,8 @@ fn intent_manager_publish_no_clobber_and_reconcile_crash_cases() {
         .unwrap_err();
     assert!(matches!(err, ContractError::ExternalFileConflict(_)));
     assert_eq!(fs::read(&existing_path).unwrap(), payload);
+    let staged = fs::read_dir(root_path.join("downloads/.inflight")).unwrap();
+    assert_eq!(staged.count(), 0, "the refused copy takes up no space");
 
     // 3. Crashed `publishing` intent with MISSING `.inflight` & byte-identical file stays unowned
     let unowned_path = root_path.join("downloads/photos/unowned_same.jpg");
@@ -181,7 +183,8 @@ fn intent_manager_publish_no_clobber_and_reconcile_crash_cases() {
     let counts = intents.reconcile_intents().unwrap();
     assert_eq!(counts.finalized, 1);
     assert_eq!(counts.conflicts, 1);
-    assert_eq!(counts.residuals_removed, 2);
+    // The refused copy of step 2 was removed at once, so only the crashed one is left.
+    assert_eq!(counts.residuals_removed, 1);
     assert!(!stage_file_path.exists());
     assert_eq!(
         fs::read(root_path.join("downloads/photos/recovered_live.jpg")).unwrap(),

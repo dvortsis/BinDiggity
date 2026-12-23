@@ -4,7 +4,7 @@ import type { ActionKind, ContentType, DecimalId, FileRowDto, NewsgroupDto, NzbE
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { ContentTabs, QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping } from "./BrowseQueryControls";
 import { countLabel, publicationKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage } from "./browseCatalog";
-import { CompletenessBadge, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
+import { CompletenessBadge, downloadStatus, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { ConfirmButton } from "./ConfirmButton";
 import { FolderIcon, GroupsIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
@@ -471,7 +471,7 @@ function Results(props: BrowseViewProps & {
             props.onManifest(null); props.onRefresh();
           }} />}
         <button type="button" className="primary-btn" disabled={busy || !["download_matching", "download_entire_set"].includes(manifest.kind)} onClick={() => run(async () => {
-          const r = await client.enqueueManifestDownload(manifest.manifest_id); props.onStatus(`Queued ${r.jobs.length} download jobs.`); props.onRefresh();
+          const r = await client.enqueueManifestDownload(manifest.manifest_id); props.onStatus(downloadStatus(r, `Queued ${r.jobs.length} download jobs.`)); if (r.jobs.length || !r.already_downloaded?.length) props.onRefresh();
         })}>Queue Manifest Downloads</button></div>}
       {totalSelected > 0 && <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
         disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>}

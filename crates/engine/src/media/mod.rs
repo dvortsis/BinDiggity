@@ -957,13 +957,7 @@ fn open_local(
     larger_than: u64,
 ) -> Result<Option<(std::fs::File, u64)>, ContractError> {
     for (file, row) in local_files(catalog, root, file_id)? {
-        let modified = file
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|t| i64::try_from(t.as_secs()).ok());
-        if row.byte_size > larger_than && modified.is_some_and(|t| t <= row.verified_at_utc) {
+        if row.byte_size > larger_than && crate::downloads::is_untouched(&file, &row) {
             return Ok(Some((file, row.byte_size)));
         }
     }
