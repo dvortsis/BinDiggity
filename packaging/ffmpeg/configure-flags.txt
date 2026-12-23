@@ -19,3 +19,7 @@
 --enable-bsf=aac_adtstoasc,extract_extradata,vp9_superframe,av1_frame_merge,h264_mp4toannexb,hevc_mp4toannexb,mpeg4_unpack_bframes
 --enable-protocol=file,pipe
 --enable-filter=scale,format,aresample,aformat,anull,null
+--enable-decoder=subrip,ass,ssa,movtext,webvtt,text
+--enable-encoder=webvtt
+--enable-demuxer=srt,ass,webvtt
+--enable-muxer=webvtt

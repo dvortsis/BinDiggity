@@ -10,9 +10,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use bindiggity_contracts::{ContractError, FileId};
 use bindiggity_engine::media::playback::{
-    MediaInfo, MediaInput, Playback, PlaybackEngine, PlaybackPolicy, RunningStream, StreamRecipe,
-    VideoOutput, choose,
+    InputState, MediaInfo, MediaInput, Picture, Playback, PlaybackEngine, PlaybackPolicy, Quality,
+    RunningStream, StreamRecipe, VideoOutput, choose, picture_plays, sizes,
 };
+use bindiggity_engine::media::subtitles::{MAX_SUBTITLE_FILE_BYTES, shifted, to_utf8};
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,6 +29,9 @@ const MAX_STREAMS: usize = 2;
 const SLOT_WAIT: Duration = Duration::from_secs(5);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CACHED_INFO: usize = 64;
+/// Subtitles of a long film are spread over the whole file, which has to be read once.
+const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_CACHED_SUBTITLES: usize = 8;
 const CHUNK_BYTES: usize = 64 * 1024;
 const MAX_STREAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_STREAM_TIME: Duration = Duration::from_secs(12 * 60 * 60);
@@ -35,6 +39,8 @@ const MAX_STREAM_TIME: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_IDLE: Duration = Duration::from_secs(10 * 60);
 
 type Viewer = (String, FileId);
+/// A video and the id of one of its subtitles.
+type SubtitleKey = (FileId, String);
 
 pub(crate) struct PlaybackSessions {
     slots: Arc<Semaphore>,
@@ -42,6 +48,9 @@ pub(crate) struct PlaybackSessions {
     active: Mutex<HashMap<Viewer, (u64, Arc<Notify>)>>,
     next: AtomicU64,
     info: Mutex<VecDeque<(FileId, Arc<MediaInfo>)>>,
+    /// Whole WebVTT files. Every seek asks for its track again.
+    subtitles: Mutex<VecDeque<(SubtitleKey, Arc<str>)>>,
+    subtitle_slot: Semaphore,
 }
 
 impl Default for PlaybackSessions {
@@ -51,6 +60,8 @@ impl Default for PlaybackSessions {
             active: Mutex::default(),
             next: AtomicU64::new(0),
             info: Mutex::default(),
+            subtitles: Mutex::default(),
+            subtitle_slot: Semaphore::new(1),
         }
     }
 }
@@ -114,6 +125,8 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
         .route("/api/v1/playback/{id}", get(plan))
         .route("/api/v1/playback/{id}/seek", get(seek))
         .route("/api/v1/playback/{id}/stream", get(stream))
+        .route("/api/v1/playback/{id}/subtitles", get(subtitle_list))
+        .route("/api/v1/playback/{id}/subtitles/{track}", get(subtitle))
         .route(
             "/api/v1/settings/playback",
             get(settings).post(save_settings),
@@ -191,6 +204,8 @@ struct PlanQuery {
     codecs: String,
     #[serde(default)]
     direct_failed: bool,
+    #[serde(default)]
+    quality: Picture,
 }
 
 struct Plan<'a> {
@@ -200,6 +215,11 @@ struct Plan<'a> {
     info: Option<&'a MediaInfo>,
     transcode_available: bool,
     transcode_enabled: bool,
+    /// Whether the picture plays without conversion, and the sizes it can be converted to.
+    original_plays: bool,
+    sizes: Vec<Quality>,
+    /// The size of the picture that this plan converts to.
+    converted_to: Option<Quality>,
 }
 
 impl Plan<'_> {
@@ -217,6 +237,9 @@ impl Plan<'_> {
             "height": video.map(|video| video.height),
             "transcode_available": self.transcode_available,
             "transcode_enabled": self.transcode_enabled,
+            "original_plays": self.original_plays,
+            "sizes": self.sizes,
+            "converted_to": self.converted_to,
         }))
     }
 }
@@ -234,6 +257,9 @@ async fn plan(
         info: None,
         transcode_available: false,
         transcode_enabled: policy.transcode,
+        original_plays: true,
+        sizes: Vec::new(),
+        converted_to: None,
     };
     if require_retrieval(&s, file_id).is_err() {
         plan.status = "blocked";
@@ -273,7 +299,9 @@ async fn plan(
     };
     plan.info = Some(&info);
     let codecs: Vec<_> = query.codecs.split(',').collect();
-    match choose(&info, &codecs, query.direct_failed) {
+    plan.original_plays = picture_plays(&info, &codecs);
+    plan.sizes = sizes(&info, &codecs);
+    match choose(&info, &codecs, query.direct_failed, query.quality) {
         Playback::Direct => {}
         Playback::Unsupported(reason) => {
             plan.status = "unsupported";
@@ -286,6 +314,7 @@ async fn plan(
                 "remux"
             };
             plan.transcode_available = recipe.converts();
+            plan.converted_to = (recipe.video == VideoOutput::Vp9).then_some(recipe.quality);
             if !policy.allows(&recipe) {
                 plan.status = "unsupported";
                 plan.reason = Some(if recipe.converts() {
@@ -306,7 +335,12 @@ struct Generated {
 }
 
 /// Decides again from the file itself, so a request cannot ask for work the policy does not allow.
-async fn generated(s: &AppState, file_id: FileId, codecs: &str) -> Result<Generated, ApiError> {
+async fn generated(
+    s: &AppState,
+    file_id: FileId,
+    codecs: &str,
+    picture: Picture,
+) -> Result<Generated, ApiError> {
     require_retrieval(s, file_id)?;
     let engine = s
         .media_coordinator
@@ -316,7 +350,7 @@ async fn generated(s: &AppState, file_id: FileId, codecs: &str) -> Result<Genera
         .await?
         .ok_or(ApiError::Unavailable("download this file first"))?;
     let codecs: Vec<_> = codecs.split(',').collect();
-    match choose(&info, &codecs, true) {
+    match choose(&info, &codecs, true, picture) {
         Playback::Generated(recipe) if PlaybackPolicy::load(&s.catalog)?.allows(&recipe) => {
             Ok(Generated {
                 engine,
@@ -340,6 +374,8 @@ async fn open(s: &AppState, file_id: FileId) -> Result<MediaInput, ApiError> {
 struct SeekQuery {
     #[serde(default)]
     codecs: String,
+    #[serde(default)]
+    quality: Picture,
     t_ms: u64,
 }
 
@@ -352,7 +388,7 @@ async fn seek(
         engine,
         info,
         recipe,
-    } = generated(&s, file_id, &query.codecs).await?;
+    } = generated(&s, file_id, &query.codecs, query.quality).await?;
     let duration = info.duration_ms.ok_or_else(|| {
         ContractError::InvalidQuery("the length of this video is unknown, so it cannot seek".into())
     })?;
@@ -373,6 +409,8 @@ async fn seek(
 struct StreamQuery {
     #[serde(default)]
     codecs: String,
+    #[serde(default)]
+    quality: Picture,
     #[serde(default)]
     start_ms: u64,
 }
@@ -407,7 +445,7 @@ async fn stream(
         engine,
         info,
         recipe,
-    } = generated(&s, file_id, &query.codecs).await?;
+    } = generated(&s, file_id, &query.codecs, query.quality).await?;
     let active = admit(&s, (session.token, file_id)).await?;
     let input = open(&s, file_id).await?;
     let running = work(move || engine.stream(&input, &info, recipe, query.start_ms)).await?;
@@ -420,6 +458,173 @@ async fn stream(
     );
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
     Ok(response)
+}
+
+#[derive(Deserialize)]
+struct SubtitleListQuery {
+    /// Whether a small video may be fetched to look inside it.
+    #[serde(default)]
+    fetch: bool,
+}
+
+/// The subtitles of a video. Without `fetch`, nothing is downloaded to find them: `inside` then
+/// says what looking into the video would take.
+async fn subtitle_list(
+    State(s): State<Arc<AppState>>,
+    Path(file_id): Path<FileId>,
+    Query(query): Query<SubtitleListQuery>,
+) -> ApiResult {
+    require_retrieval(&s, file_id)?;
+    let Some(engine) = s.media_coordinator.playback_engine() else {
+        return Ok(json_ok(
+            json!({"inside":"not_installed","local":false,"tracks":[]}),
+        ));
+    };
+    let catalog = s.catalog.clone();
+    let files = work(move || catalog.subtitle_files(file_id)).await?;
+    let input = s.media_coordinator.input_state(file_id)?;
+    let known = cached_info(&s, file_id);
+    let look = known.is_some() || input == InputState::Ready || query.fetch;
+    let info = match known {
+        Some(info) => Some(info),
+        None if look && input != InputState::TooLarge => {
+            inspect(&s, &engine, file_id).await.unwrap_or_else(|err| {
+                tracing::info!(file_id = %file_id, error = %err, "unable to look for subtitles");
+                None
+            })
+        }
+        None => None,
+    };
+    let inside = match (&info, input) {
+        (Some(_), _) => json!("ready"),
+        (None, InputState::Fetch | InputState::Ready) if look => json!("unavailable"),
+        (None, state) => json!(state),
+    };
+    let mut tracks: Vec<Value> = info
+        .iter()
+        .flat_map(|info| &info.subtitles)
+        .map(|track| {
+            json!({
+                "id": format!("s{}", track.stream), "language": track.language, "title": track.title,
+                "default": track.default, "forced": track.forced, "file": null,
+                "playable": track.is_text(),
+            })
+        })
+        .collect();
+    tracks.extend(
+        files
+            .into_iter()
+            .filter(|file| require_retrieval(&s, file.file_id).is_ok())
+            .map(|file| {
+                json!({
+                    "id": format!("f{}", file.file_id), "language": file.language, "title": null,
+                    "default": false, "forced": file.forced, "file": file.name, "playable": true,
+                })
+            }),
+    );
+    let local = input == InputState::Ready;
+    Ok(json_ok(
+        json!({"inside":inside,"local":local,"tracks":tracks}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct SubtitleQuery {
+    #[serde(default)]
+    start_ms: u64,
+}
+
+/// One subtitle as WebVTT, moved so that it fits a stream that starts at `start_ms`.
+async fn subtitle(
+    State(s): State<Arc<AppState>>,
+    Path((file_id, track)): Path<(FileId, String)>,
+    Query(query): Query<SubtitleQuery>,
+) -> ApiResult {
+    require_retrieval(&s, file_id)?;
+    let track = track
+        .strip_suffix(".vtt")
+        .ok_or(ApiError::Missing("no such subtitles"))?;
+    let (source, number) = match (track.get(..1), track.get(1..).map(str::parse::<i64>)) {
+        (Some(source @ ("s" | "f")), Some(Ok(number))) => (source, number),
+        _ => return Err(ApiError::Missing("no such subtitles")),
+    };
+    let sidecar = (source == "f").then_some(FileId(number));
+    if let Some(sidecar) = sidecar {
+        require_retrieval(&s, sidecar)?;
+    }
+    let key = (file_id, format!("{source}{number}"));
+    let text = match cached_subtitle(&s, &key) {
+        Some(text) => text,
+        None => read_subtitle(&s, key, number, sidecar).await?,
+    };
+    let mut response = shifted(&text, query.start_ms).into_response();
+    let headers = response.headers_mut();
+    apply_base_security_headers(headers);
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/vtt; charset=utf-8"),
+    );
+    Ok(response)
+}
+
+fn cached_subtitle(s: &AppState, key: &SubtitleKey) -> Option<Arc<str>> {
+    let cache = s.playback.subtitles.lock().expect("playback lock");
+    cache
+        .iter()
+        .find(|(known, _)| known == key)
+        .map(|(_, text)| text.clone())
+}
+
+async fn read_subtitle(
+    s: &AppState,
+    key: SubtitleKey,
+    stream: i64,
+    sidecar: Option<FileId>,
+) -> Result<Arc<str>, ApiError> {
+    const MISSING: ApiError = ApiError::Missing("no such subtitles");
+    let engine = s
+        .media_coordinator
+        .playback_engine()
+        .ok_or(ApiError::Unavailable("video conversion is not installed"))?;
+    let _slot = s.playback.subtitle_slot.acquire().await;
+    // Another request may have read it in the meantime.
+    if let Some(text) = cached_subtitle(s, &key) {
+        return Ok(text);
+    }
+    let video = key.0;
+    let (input, stream) = match sidecar {
+        Some(sidecar) => {
+            let catalog = s.catalog.clone();
+            let files = work(move || catalog.subtitle_files(video)).await?;
+            if !files.iter().any(|file| file.file_id == sidecar) {
+                return Err(MISSING);
+            }
+            let bytes = s.media_coordinator.get_or_retrieve(sidecar).await?;
+            if bytes.len() as u64 > MAX_SUBTITLE_FILE_BYTES {
+                return Err(MISSING);
+            }
+            (MediaInput::Memory(Arc::new(to_utf8(&bytes))), None)
+        }
+        None => {
+            let info = inspect(s, &engine, video)
+                .await?
+                .ok_or(ApiError::Unavailable("download this file first"))?;
+            let track = info
+                .subtitles
+                .iter()
+                .find(|track| i64::from(track.stream) == stream && track.is_text())
+                .ok_or(MISSING)?;
+            (open(s, video).await?, Some(track.stream))
+        }
+    };
+    let text = work(move || engine.subtitles(&input, stream, SUBTITLE_TIMEOUT)).await?;
+    let text: Arc<str> = String::from_utf8_lossy(&text).into();
+    let mut cache = s.playback.subtitles.lock().expect("playback lock");
+    if cache.len() == MAX_CACHED_SUBTITLES {
+        cache.pop_front();
+    }
+    cache.push_back((key, text.clone()));
+    Ok(text)
 }
 
 struct ChunkStream(mpsc::Receiver<std::io::Result<Bytes>>);

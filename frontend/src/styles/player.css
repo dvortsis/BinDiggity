@@ -1,0 +1,20 @@
+/* Menus beside the player's controls. */
+.video-player { container: video-player / inline-size; }
+.player-options { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); margin-block-start: var(--space-2); }
+.generated-controls > .player-options { margin: 0; }
+.player-menu-label { display: inline-flex; gap: 6px; }
+.player-menu-value { color: var(--muted); font-variant-numeric: tabular-nums; }
+.player-menu { width: min(17rem, calc(100vw - 1rem)); max-height: min(60dvh, 26rem); overflow: auto; }
+.player-menu > button { display: flex; align-items: flex-start; gap: var(--space-2); width: 100%; text-align: start; white-space: normal; }
+.player-menu > button > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.player-menu > button small { display: block; color: var(--muted); font-weight: 400; }
+.player-menu > button[aria-disabled] { color: var(--muted); cursor: default; }
+.player-menu-mark { flex: none; width: 16px; height: 1.4em; display: grid; place-items: center; }
+.player-menu-note { margin: 0; padding: 6px 10px; color: var(--muted); font-size: .85rem; }
+@container video-player (max-width: 36rem) {
+  .player-menu-label { display: none; }
+}
+
+/* Light text on a scrim, because the picture behind it can have any colour in every skin. */
+.video-player video::cue { background: rgb(14 17 32 / 78%); color: #fff; }
+.viewer-body > header button { flex: none; white-space: nowrap; }

@@ -3,8 +3,10 @@
 use crate::worker_broker::platform::Process;
 use bindiggity_contracts::ContractError;
 use bindiggity_engine::media::playback::{
-    MediaInfo, MediaInput, PlaybackEngine, RunningStream, StreamRecipe, VideoInfo, VideoOutput,
+    MediaInfo, MediaInput, PlaybackEngine, RunningStream, StreamRecipe, SubtitleTrack, VideoInfo,
+    VideoOutput,
 };
+use bindiggity_engine::media::subtitles::{clean_language, clean_tag};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, Read};
@@ -21,6 +23,8 @@ mod platform;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPORT_BYTES: u64 = 1024 * 1024;
+const MAX_SUBTITLES: usize = 64;
+const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024;
 /// How far back to look for a picture that decodes by itself when the container has no index.
 const KEYFRAME_SEARCH_MS: i64 = 60_000;
 /// FFmpeg looks this much earlier than asked (3/23 s) when pictures are stored out of order.
@@ -76,6 +80,7 @@ struct Report {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ReportStream {
+    index: u32,
     codec_type: String,
     codec_name: String,
     width: u32,
@@ -83,6 +88,14 @@ struct ReportStream {
     pix_fmt: String,
     has_b_frames: u32,
     disposition: std::collections::HashMap<String, u8>,
+    tags: ReportTags,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ReportTags {
+    language: String,
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -111,7 +124,8 @@ fn parse_report(report: &[u8]) -> Option<MediaInfo> {
         ..Default::default()
     };
     for stream in report.streams {
-        let cover = stream.disposition.get("attached_pic") == Some(&1);
+        let is = |mark: &str| stream.disposition.get(mark) == Some(&1);
+        let cover = is("attached_pic");
         match stream.codec_type.as_str() {
             "video" if !cover && info.video.is_none() => {
                 info.video = Some(VideoInfo {
@@ -123,6 +137,16 @@ fn parse_report(report: &[u8]) -> Option<MediaInfo> {
                 });
             }
             "audio" if info.audio_codec.is_none() => info.audio_codec = Some(stream.codec_name),
+            "subtitle" if info.subtitles.len() < MAX_SUBTITLES => {
+                info.subtitles.push(SubtitleTrack {
+                    stream: stream.index,
+                    default: is("default"),
+                    forced: is("forced"),
+                    codec: stream.codec_name,
+                    language: clean_language(&stream.tags.language),
+                    title: clean_tag(&stream.tags.title),
+                });
+            }
             _ => {}
         }
     }
@@ -173,7 +197,13 @@ impl VideoTools {
             description: String::new(),
         };
         for tool in [&tools.ffprobe, &tools.ffmpeg] {
-            let report = tools.report(tool, &json!({"op":"version"}), None, START_TIMEOUT)?;
+            let report = tools.report(
+                tool,
+                &json!({"op":"version"}),
+                None,
+                START_TIMEOUT,
+                MAX_REPORT_BYTES,
+            )?;
             let report = String::from_utf8_lossy(&report);
             let mut words = report.split_whitespace();
             let (Some(_), Some("version"), Some(version)) =
@@ -193,11 +223,12 @@ impl VideoTools {
         job: &Value,
         input: Option<&MediaInput>,
         timeout: Duration,
+        limit: u64,
     ) -> io::Result<Vec<u8>> {
         let (process, output) = self.runner.start(tool, job, input)?;
         let (_, report) = before_deadline(process, timeout, move || {
             let mut report = Vec::new();
-            output.take(MAX_REPORT_BYTES).read_to_end(&mut report)?;
+            output.take(limit).read_to_end(&mut report)?;
             Ok(report)
         })?;
         Ok(report)
@@ -216,6 +247,7 @@ impl PlaybackEngine for VideoTools {
                 &json!({"op":"inspect"}),
                 Some(input),
                 timeout,
+                MAX_REPORT_BYTES,
             )
             .map_err(unavailable)?;
         parse_report(&report)
@@ -238,6 +270,7 @@ impl PlaybackEngine for VideoTools {
                 &json!({"op":"pictures","from_ms":from_ms,"to_ms":to_ms}),
                 Some(input),
                 timeout,
+                MAX_REPORT_BYTES,
             )
             .map(|report| parse_pictures(&report))
             .map_err(unavailable)
@@ -283,6 +316,29 @@ impl PlaybackEngine for VideoTools {
             output: Box::new(output),
             stop: Box::new(process),
         })
+    }
+
+    fn subtitles(
+        &self,
+        input: &MediaInput,
+        stream: Option<u32>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ContractError> {
+        let job = json!({"op":"subtitles","stream":stream});
+        let mut text = self
+            .report(&self.ffmpeg, &job, Some(input), timeout, MAX_SUBTITLE_BYTES)
+            .map_err(unavailable)?;
+        if text.len() as u64 == MAX_SUBTITLE_BYTES {
+            // Cut short, so the last cue is not complete.
+            let end = text.windows(2).rposition(|pair| pair == b"\n\n");
+            text.truncate(end.map_or(0, |at| at + 2));
+        }
+        if !text.starts_with(b"WEBVTT") {
+            return Err(ContractError::InvalidQuery(
+                "these subtitles could not be read".into(),
+            ));
+        }
+        Ok(text)
     }
 }
 

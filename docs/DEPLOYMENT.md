@@ -45,6 +45,11 @@ The browser plays what it supports by itself. For other files, BinDiggity runs F
 
 **Settings → Automation → Video playback** shows whether it was found. Repackaging keeps the original picture and sound and is on by default. Conversion re-encodes up to 720p, uses a lot of processor time and is off until you allow it. At most two videos are processed at once. On Windows, a video that is not downloaded is copied to `scratch` in the data folder while it plays, up to 128 MB each for two videos.
 
+The player offers two menus when FFmpeg is there:
+
+- **Subtitles** lists text subtitles inside the video, and subtitle files (`.srt`, `.ass`, `.ssa`, `.vtt`) that the same sender posted beside it under the same name. The last language is chosen again for the next video. Subtitles stored as pictures cannot be shown. Tracks inside a video over 128 MiB need the video to be downloaded.
+- **Quality** converts to 720p, 480p or 360p when conversion is allowed. "Auto" starts with the original where the browser can play it, and goes one size down when the video keeps stopping. It does that only when the server already has the whole video, because a smaller picture does not help while the news server is the slow part.
+
 ### Building from source
 
 `bindiggity-cold-store` statically compiles RocksDB 11.8.1 with a C++ containment shim, and generates bindings with bindgen. To build, install:

@@ -31,6 +31,27 @@ pub struct MediaInfo {
     pub start_ms: i64,
     pub video: Option<VideoInfo>,
     pub audio_codec: Option<String>,
+    pub subtitles: Vec<SubtitleTrack>,
+}
+
+/// A subtitle inside a video. The language and title are untrusted text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SubtitleTrack {
+    pub stream: u32,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub default: bool,
+    pub forced: bool,
+}
+
+const TEXT_SUBTITLES: [&str; 6] = ["subrip", "ass", "ssa", "mov_text", "webvtt", "text"];
+
+impl SubtitleTrack {
+    /// Others are pictures, which would have to be drawn into the video.
+    pub fn is_text(&self) -> bool {
+        TEXT_SUBTITLES.contains(&self.codec.as_str())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -56,8 +77,45 @@ pub enum VideoOutput {
     Copy,
     /// Copied with the tag that browsers expect for HEVC in MP4.
     CopyHevc,
-    /// The one conversion profile: VP9, at most 720 lines and 30 pictures a second.
+    /// Converted to VP9 in the size of the recipe, at most 30 pictures a second.
     Vp9,
+}
+
+/// The only sizes a video is converted to, largest first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    #[default]
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "480p")]
+    P480,
+    #[serde(rename = "360p")]
+    P360,
+}
+
+impl Quality {
+    pub const ALL: [Self; 3] = [Self::P720, Self::P480, Self::P360];
+
+    pub fn lines(self) -> u32 {
+        match self {
+            Self::P720 => 720,
+            Self::P480 => 480,
+            Self::P360 => 360,
+        }
+    }
+}
+
+/// What the viewer asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Picture {
+    /// The least work that plays.
+    #[default]
+    Auto,
+    /// Never converts the picture.
+    Original,
+    #[serde(untagged)]
+    Size(Quality),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +133,8 @@ pub struct StreamRecipe {
     pub container: OutputContainer,
     pub video: VideoOutput,
     pub audio: AudioOutput,
+    /// The size of a converted picture, which also sets the rate of converted sound.
+    pub quality: Quality,
 }
 
 impl StreamRecipe {
@@ -117,6 +177,14 @@ pub trait PlaybackEngine: Send + Sync {
         recipe: StreamRecipe,
         start_ms: u64,
     ) -> Result<RunningStream, ContractError>;
+    /// One text subtitle as WebVTT on the video's own clock. `input` is the video with the number
+    /// of the stream, or a subtitle file in UTF-8.
+    fn subtitles(
+        &self,
+        input: &MediaInput,
+        stream: Option<u32>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ContractError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,45 +236,85 @@ const MP4_VIDEO: [&str; 4] = ["h264", "hevc", "av1", "vp9"];
 const MP4_AUDIO: [&str; 6] = ["aac", "mp3", "opus", "flac", "ac3", "eac3"];
 const WEBM_VIDEO: [&str; 3] = ["vp8", "vp9", "av1"];
 const WEBM_AUDIO: [&str; 2] = ["opus", "vorbis"];
+const NO_CONVERTED_SOUND: &str = "This browser cannot play the converted sound.";
 
-/// Picks the least work that this browser can play. `codecs` are the ones it reported, and
-/// `direct_failed` says that it already failed to play the file as it is.
-pub fn choose(info: &MediaInfo, codecs: &[&str], direct_failed: bool) -> Playback {
+/// Whether the browser can show this picture without converting it.
+pub fn picture_plays(info: &MediaInfo, codecs: &[&str]) -> bool {
+    // Browsers decode only the common 8-bit form of H.264.
+    info.video.as_ref().is_some_and(|video| {
+        codecs.contains(&video.codec.as_str())
+            && (video.codec != "h264"
+                || matches!(video.pixel_format.as_str(), "yuv420p" | "yuvj420p"))
+    })
+}
+
+/// The conversion sizes that are not larger than the picture itself.
+pub fn sizes(info: &MediaInfo, codecs: &[&str]) -> Vec<Quality> {
+    let Some(video) = &info.video else {
+        return Vec::new();
+    };
+    let possible = codecs.contains(&"vp9") && !too_large(video);
+    Quality::ALL
+        .into_iter()
+        .filter(|size| possible && size.lines() <= video.height)
+        .collect()
+}
+
+fn too_large(video: &VideoInfo) -> bool {
+    u64::from(video.width) * u64::from(video.height) > MAX_PIXELS
+}
+
+/// Picks the least work that this browser can play and that gives the picture asked for.
+/// `codecs` are the ones the browser reported, and `direct_failed` says that it already failed to
+/// play the file as it is.
+pub fn choose(
+    info: &MediaInfo,
+    codecs: &[&str],
+    direct_failed: bool,
+    picture: Picture,
+) -> Playback {
     let Some(video) = &info.video else {
         return Playback::Unsupported("No video was found in this file.");
     };
     let plays = |codec: &str| codecs.contains(&codec);
-    // Browsers decode only the common 8-bit form of H.264.
-    let video_plays = plays(&video.codec)
-        && (video.codec != "h264" || matches!(video.pixel_format.as_str(), "yuv420p" | "yuvj420p"));
+    let video_plays = picture_plays(info, codecs);
     let audio = info.audio_codec.as_deref();
     let audio_plays = audio.is_none_or(plays);
     let fits = |videos: &[&str], audios: &[&str]| {
         videos.contains(&video.codec.as_str()) && audio.is_none_or(|codec| audios.contains(&codec))
     };
+    let resize = match picture {
+        // A picture that is small enough already stays as it is.
+        Picture::Size(quality) if quality.lines() <= video.height => Some(quality),
+        _ => None,
+    };
+    if picture == Picture::Original && !video_plays {
+        return Playback::Unsupported("This browser cannot show the original picture.");
+    }
     // WebM is a subset of Matroska, and the probe reports both under one name.
     let browser_container = info.container.split(',').any(|name| match name {
         "mp4" | "ogg" => true,
         "matroska" => fits(&WEBM_VIDEO, &WEBM_AUDIO),
         _ => false,
     });
-    if !direct_failed && browser_container && video_plays && audio_plays {
+    if resize.is_none() && !direct_failed && browser_container && video_plays && audio_plays {
         return Playback::Direct;
     }
-    if u64::from(video.width) * u64::from(video.height) > MAX_PIXELS {
+    if too_large(video) {
         return Playback::Unsupported("The picture is too large to convert.");
     }
-    let copy = if video.codec == "hevc" {
-        VideoOutput::CopyHevc
+    let quality = resize.unwrap_or_default();
+    let opus = if audio.is_some() {
+        AudioOutput::Opus
     } else {
-        VideoOutput::Copy
+        AudioOutput::None
     };
-    let audio_copy = match audio {
-        None => AudioOutput::None,
-        Some("aac") => AudioOutput::CopyAac,
-        Some(_) => AudioOutput::Copy,
-    };
-    if video_plays && audio_plays {
+    if resize.is_none() && video_plays {
+        let copy = if video.codec == "hevc" {
+            VideoOutput::CopyHevc
+        } else {
+            VideoOutput::Copy
+        };
         let container = if fits(&WEBM_VIDEO, &WEBM_AUDIO) {
             Some(OutputContainer::Webm)
         } else if fits(&MP4_VIDEO, &MP4_AUDIO) {
@@ -214,23 +322,21 @@ pub fn choose(info: &MediaInfo, codecs: &[&str], direct_failed: bool) -> Playbac
         } else {
             None
         };
-        if let Some(container) = container {
+        if let Some(container) = container.filter(|_| audio_plays) {
             return Playback::Generated(StreamRecipe {
                 container,
                 video: copy,
-                audio: audio_copy,
+                audio: match audio {
+                    None => AudioOutput::None,
+                    Some("aac") => AudioOutput::CopyAac,
+                    Some(_) => AudioOutput::Copy,
+                },
+                quality,
             });
         }
-    }
-    let opus = if audio.is_some() {
-        AudioOutput::Opus
-    } else {
-        AudioOutput::None
-    };
-    if opus == AudioOutput::Opus && !plays("opus") {
-        return Playback::Unsupported("This browser cannot play the converted sound.");
-    }
-    if video_plays {
+        if opus == AudioOutput::Opus && !plays("opus") {
+            return Playback::Unsupported(NO_CONVERTED_SOUND);
+        }
         return Playback::Generated(StreamRecipe {
             container: if MP4_VIDEO.contains(&video.codec.as_str()) {
                 OutputContainer::Mp4
@@ -239,19 +345,40 @@ pub fn choose(info: &MediaInfo, codecs: &[&str], direct_failed: bool) -> Playbac
             },
             video: copy,
             audio: opus,
+            quality,
         });
     }
     if !plays("vp9") {
         return Playback::Unsupported("This browser cannot play the converted video.");
     }
+    let copied = audio.is_some_and(|codec| plays(codec) && WEBM_AUDIO.contains(&codec));
+    // A smaller size is for a slow connection, so its sound becomes smaller too.
+    let audio = if copied && (quality == Quality::P720 || !plays("opus")) {
+        AudioOutput::Copy
+    } else {
+        opus
+    };
+    if audio == AudioOutput::Opus && !plays("opus") {
+        return Playback::Unsupported(NO_CONVERTED_SOUND);
+    }
     Playback::Generated(StreamRecipe {
         container: OutputContainer::Webm,
         video: VideoOutput::Vp9,
-        audio: match audio {
-            Some(codec) if plays(codec) && WEBM_AUDIO.contains(&codec) => AudioOutput::Copy,
-            _ => opus,
-        },
+        audio,
+        quality,
     })
+}
+
+/// Whether the worker can read a file without a new download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputState {
+    /// Downloaded, or still in memory.
+    Ready,
+    /// Small enough to be fetched whole.
+    Fetch,
+    /// It has to be downloaded first.
+    TooLarge,
 }
 
 impl MediaCoordinator {
@@ -277,19 +404,37 @@ impl MediaCoordinator {
                 return Ok(Some(MediaInput::File(file)));
             }
         }
-        let size = self
-            .catalog
-            .get_file_segments(file_id)?
-            .iter()
-            .map(|segment| segment.range_end)
-            .max()
-            .unwrap_or(0);
+        let size = self.whole_size(file_id)?;
         if size > MAX_IN_MEMORY_RETRIEVE_BYTES {
             return Ok(None);
         }
         self.get_or_retrieve(file_id)
             .await
             .map(|bytes| Some(MediaInput::Memory(bytes)))
+    }
+
+    fn whole_size(&self, file_id: FileId) -> Result<u64, ContractError> {
+        Ok(self
+            .catalog
+            .get_file_segments(file_id)?
+            .iter()
+            .map(|segment| segment.range_end)
+            .max()
+            .unwrap_or(0))
+    }
+
+    /// What [`Self::open_input`] would have to do.
+    pub fn input_state(&self, file_id: FileId) -> Result<InputState, ContractError> {
+        self.check_access(file_id)?;
+        Ok(
+            if self.is_cached(file_id) || !self.finished_copies(file_id)?.is_empty() {
+                InputState::Ready
+            } else if self.whole_size(file_id)? > MAX_IN_MEMORY_RETRIEVE_BYTES {
+                InputState::TooLarge
+            } else {
+                InputState::Fetch
+            },
+        )
     }
 }
 
@@ -319,6 +464,7 @@ mod tests {
             container,
             video,
             audio,
+            quality: Quality::P720,
         })
     }
 
@@ -369,12 +515,75 @@ mod tests {
                 recipe(Webm, V::Vp9, A::Copy),
             ),
         ] {
-            assert_eq!(choose(&info, &CHROME, direct_failed), expected, "{info:?}");
+            assert_eq!(
+                choose(&info, &CHROME, direct_failed, Picture::Auto),
+                expected,
+                "{info:?}"
+            );
         }
         assert_eq!(
-            choose(&info(mkv, "hevc", Some("aac")), &["hevc", "aac"], false),
+            choose(
+                &info(mkv, "hevc", Some("aac")),
+                &["hevc", "aac"],
+                false,
+                Picture::Auto
+            ),
             recipe(Mp4, V::CopyHevc, A::CopyAac)
         );
+    }
+
+    #[test]
+    fn a_chosen_size_converts_and_the_original_never_does() {
+        use AudioOutput as A;
+        let smaller = |info: &MediaInfo, quality| {
+            let chosen = choose(info, &CHROME, false, Picture::Size(quality));
+            let Playback::Generated(recipe) = chosen else {
+                panic!("{chosen:?}")
+            };
+            assert_eq!(
+                (recipe.container, recipe.video, recipe.quality),
+                (OutputContainer::Webm, VideoOutput::Vp9, quality)
+            );
+            recipe.audio
+        };
+        let mp4 = info("mov,mp4", "h264", Some("aac"));
+        assert_eq!(smaller(&mp4, Quality::P480), A::Opus);
+        let webm = info("matroska,webm", "vp9", Some("vorbis"));
+        assert_eq!(smaller(&webm, Quality::P720), A::Copy);
+        assert_eq!(smaller(&webm, Quality::P360), A::Opus);
+        let silent = info("mov,mp4", "h264", None);
+        assert_eq!(smaller(&silent, Quality::P360), A::None);
+        let mut tiny = mp4.clone();
+        tiny.video.as_mut().unwrap().height = 240;
+        assert_eq!(
+            choose(&tiny, &CHROME, false, Picture::Size(Quality::P360)),
+            Playback::Direct
+        );
+
+        let original = |info: &MediaInfo| choose(info, &CHROME, false, Picture::Original);
+        assert_eq!(original(&mp4), Playback::Direct);
+        assert_eq!(
+            original(&info("matroska", "h264", Some("ac3"))),
+            recipe(OutputContainer::Mp4, VideoOutput::Copy, A::Opus)
+        );
+        assert!(matches!(
+            original(&info("avi", "mpeg4", Some("mp3"))),
+            Playback::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn only_sizes_up_to_the_picture_are_offered() {
+        let offered = |height, codecs: &[&str]| {
+            let mut info = info("avi", "mpeg4", None);
+            info.video.as_mut().unwrap().height = height;
+            sizes(&info, codecs)
+        };
+        assert_eq!(offered(1080, &CHROME), Quality::ALL);
+        assert_eq!(offered(576, &CHROME), [Quality::P480, Quality::P360]);
+        assert_eq!(offered(240, &CHROME), []);
+        assert_eq!(offered(1080, &["h264"]), []);
+        assert_eq!(offered(1080, &[]), []);
     }
 
     #[test]
@@ -382,21 +591,21 @@ mod tests {
         let mut ten_bit = info("matroska", "h264", Some("aac"));
         ten_bit.video.as_mut().unwrap().pixel_format = "yuv420p10le".into();
         assert!(matches!(
-            choose(&ten_bit, &CHROME, false),
+            choose(&ten_bit, &CHROME, false, Picture::Auto),
             Playback::Generated(recipe) if recipe.video == VideoOutput::Vp9
         ));
         assert!(matches!(
-            choose(&ten_bit, &["h264", "aac"], false),
+            choose(&ten_bit, &["h264", "aac"], false, Picture::Auto),
             Playback::Unsupported(_)
         ));
         let mut huge = info("avi", "mpeg4", None);
         huge.video.as_mut().unwrap().width = 60_000;
         assert!(matches!(
-            choose(&huge, &CHROME, false),
+            choose(&huge, &CHROME, false, Picture::Auto),
             Playback::Unsupported(_)
         ));
         assert!(matches!(
-            choose(&MediaInfo::default(), &CHROME, false),
+            choose(&MediaInfo::default(), &CHROME, false, Picture::Auto),
             Playback::Unsupported(_)
         ));
     }
@@ -408,6 +617,7 @@ mod tests {
             container: OutputContainer::Mp4,
             video: VideoOutput::Copy,
             audio: AudioOutput::Copy,
+            quality: Quality::P720,
         };
         assert!(policy.allows(&recipe));
         recipe.audio = AudioOutput::Opus;

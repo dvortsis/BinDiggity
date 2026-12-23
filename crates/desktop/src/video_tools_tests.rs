@@ -1,5 +1,5 @@
 use super::*;
-use bindiggity_engine::media::playback::{AudioOutput, OutputContainer, VideoOutput};
+use bindiggity_engine::media::playback::{AudioOutput, OutputContainer, Quality, VideoOutput};
 use std::fs::File;
 use std::process::Command;
 use std::sync::Arc;
@@ -76,6 +76,10 @@ fn memory(path: &Path) -> MediaInput {
     MediaInput::Memory(Arc::new(std::fs::read(path).unwrap()))
 }
 
+fn memory_text(text: &str) -> MediaInput {
+    MediaInput::Memory(Arc::new(text.as_bytes().to_vec()))
+}
+
 fn collect(tools: &VideoTools, input: &MediaInput, recipe: StreamRecipe, start: u64) -> Vec<u8> {
     let info = tools.inspect(input, TIMEOUT).unwrap();
     let RunningStream { mut output, stop } = tools.stream(input, &info, recipe, start).unwrap();
@@ -126,6 +130,7 @@ fn samples_are_inspected_seeked_and_repackaged_in_the_sandbox() {
             container: OutputContainer::Mp4,
             video: VideoOutput::Copy,
             audio: AudioOutput::CopyAac,
+            quality: Quality::P720,
         };
         let all = collect(&tools, &input, recipe, 0);
         assert_eq!(&all[4..8], b"ftyp");
@@ -176,6 +181,7 @@ fn a_copied_stream_starts_at_the_reported_picture() {
                 container: OutputContainer::Mp4,
                 video: VideoOutput::Copy,
                 audio,
+                quality: Quality::P720,
             };
             for at in [0, 4_500, 8_500] {
                 let start = match at {
@@ -207,6 +213,7 @@ fn a_conversion_plays_from_the_exact_position_and_ends_when_dropped() {
         container: OutputContainer::Webm,
         video: VideoOutput::Vp9,
         audio: AudioOutput::Opus,
+        quality: Quality::P720,
     };
     let converted = MediaInput::Memory(Arc::new(collect(&tools, &input, recipe, 7_000)));
     let info = tools.inspect(&converted, TIMEOUT).unwrap();
@@ -220,6 +227,126 @@ fn a_conversion_plays_from_the_exact_position_and_ends_when_dropped() {
     drop(stop);
     let mut rest = Vec::new();
     output.read_to_end(&mut rest).unwrap();
+}
+
+#[test]
+fn a_smaller_size_gives_a_smaller_picture() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let samples = Samples::new("video_size");
+    let tools = tools(&ffmpeg, &samples);
+    let large = ["-t", "1", "-s", "854x480", "-c:v", "mpeg4", "-c:a", "aac"];
+    let input = memory(&samples.make(&ffmpeg, "large.mp4", &large));
+    let recipe = StreamRecipe {
+        container: OutputContainer::Webm,
+        video: VideoOutput::Vp9,
+        audio: AudioOutput::Opus,
+        quality: Quality::P360,
+    };
+    let small = collect(&tools, &input, recipe, 0);
+    let small = tools
+        .inspect(&MediaInput::Memory(Arc::new(small)), TIMEOUT)
+        .unwrap();
+    assert_eq!(small.video.unwrap().height, 360);
+}
+
+/// Cue times and texts, without the markup that a format may keep.
+fn cues(vtt: &[u8]) -> Vec<String> {
+    let text = String::from_utf8(vtt.to_vec()).unwrap();
+    assert!(text.starts_with("WEBVTT"), "{text}");
+    text.lines()
+        .filter(|line| !line.is_empty() && !line.starts_with("WEBVTT"))
+        .map(Into::into)
+        .collect()
+}
+
+#[test]
+fn text_subtitles_become_webvtt_on_the_clock_of_the_video() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let samples = Samples::new("video_subtitles");
+    let tools = tools(&ffmpeg, &samples);
+    let srt = "1\n00:00:01,000 --> 00:00:02,500\nFirst line\nsecond line\n\n2\n00:00:07,250 --> 00:00:08,000\nStraße\n";
+    let file = samples.0.join("sample.srt");
+    std::fs::write(&file, srt).unwrap();
+    let expected = [
+        "00:01.000 --> 00:02.500",
+        "First line",
+        "second line",
+        "00:07.250 --> 00:08.000",
+        "Straße",
+    ];
+    for (name, codec) in [
+        ("subrip.mkv", "srt"),
+        ("styled.mkv", "ass"),
+        ("web.mkv", "webvtt"),
+        ("text.mp4", "mov_text"),
+    ] {
+        let path = samples.0.join(name);
+        let status = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=320x180:rate=25"])
+            .arg("-i")
+            .arg(&file)
+            .args(["-t", "10", "-c:v", "mpeg4", "-c:s", codec])
+            .args(["-metadata:s:s:0", "language=ger"])
+            .args(["-metadata:s:s:0", "title=Full text"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let input = memory(&path);
+        let info = tools.inspect(&input, TIMEOUT).unwrap();
+        let [track] = &info.subtitles[..] else {
+            panic!("{name}: {:?}", info.subtitles)
+        };
+        assert!(track.is_text(), "{track:?}");
+        assert_eq!(track.language.as_deref(), Some("ger"));
+        if name.ends_with("mkv") {
+            assert_eq!(track.title.as_deref(), Some("Full text"));
+        }
+        let vtt = tools
+            .subtitles(&input, Some(track.stream), TIMEOUT)
+            .unwrap();
+        assert_eq!(cues(&vtt), expected, "{name}");
+    }
+
+    // Subtitle files, as they are posted beside a video.
+    let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\an8}First line\\Nsecond line\n";
+    let vtt = "WEBVTT\n\n00:01.000 --> 00:02.500\nFirst line\nsecond line\n";
+    for (text, lines) in [(srt, 5), (ass, 3), (vtt, 3)] {
+        let input = memory_text(text);
+        let vtt = tools.subtitles(&input, None, TIMEOUT).unwrap();
+        assert_eq!(cues(&vtt), expected[..lines]);
+    }
+    // Neither a video nor a playlist is a subtitle file.
+    let video = memory(&samples.0.join("subrip.mkv"));
+    let playlist = memory_text("#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n");
+    for input in [video, playlist] {
+        assert!(tools.subtitles(&input, None, TIMEOUT).is_err());
+    }
+}
+
+#[test]
+fn very_long_subtitles_end_with_a_whole_cue() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let samples = Samples::new("video_long_subtitles");
+    let tools = tools(&ffmpeg, &samples);
+    let line = "x".repeat(200);
+    let mut srt = String::new();
+    for n in 0..25_000 {
+        let (minute, second) = (n / 60, n % 60);
+        srt += &format!(
+            "{}\n{:02}:{:02}:{second:02},000 --> {:02}:{:02}:{second:02},900\n{line}\n\n",
+            n + 1,
+            minute / 60,
+            minute % 60,
+            minute / 60,
+            minute % 60
+        );
+    }
+    let vtt = tools.subtitles(&memory_text(&srt), None, TIMEOUT).unwrap();
+    assert!(vtt.len() as u64 <= MAX_SUBTITLE_BYTES);
+    assert!(vtt.len() as u64 > MAX_SUBTITLE_BYTES - 1_000);
+    assert!(vtt.ends_with(format!("{line}\n\n").as_bytes()));
 }
 
 #[test]
@@ -241,10 +368,21 @@ fn reports_are_read_defensively() {
         br#"{"streams":[
             {"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
             {"codec_type":"video","codec_name":"h264","width":640,"height":480,"pix_fmt":"yuv420p"},
-            {"codec_type":"audio","codec_name":"aac"}],
+            {"codec_type":"audio","codec_name":"aac"},
+            {"index":3,"codec_type":"subtitle","codec_name":"subrip","disposition":{"forced":1},
+             "tags":{"language":"und","title":" \n"}}],
           "format":{"format_name":"mpegts","start_time":"1.400000"}}"#,
     )
     .unwrap();
+    assert_eq!(
+        info.subtitles,
+        [SubtitleTrack {
+            stream: 3,
+            codec: "subrip".into(),
+            forced: true,
+            ..Default::default()
+        }]
+    );
     assert_eq!(info.video.unwrap().codec, "h264");
     assert_eq!((info.start_ms, info.duration_ms), (1_400, None));
     assert_eq!(parse_report(b"{}"), None);
