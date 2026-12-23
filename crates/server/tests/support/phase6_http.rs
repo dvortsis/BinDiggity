@@ -142,4 +142,9 @@ impl Client {
     pub async fn post(&self, path: &str, body: Value) -> HttpResponse {
         self.request("POST", path, Some(body), None).await
     }
+
+    #[allow(dead_code)]
+    pub async fn put(&self, path: &str, body: Value) -> HttpResponse {
+        self.request("PUT", path, Some(body), None).await
+    }
 }

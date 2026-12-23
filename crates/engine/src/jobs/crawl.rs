@@ -56,6 +56,11 @@ pub struct CrawlOptions {
     /// crawl continues from there. A backlog over [`UNCONFIRMED_CRAWL_LIMIT`]
     /// would never reach new posts that way, so it falls back to `initial_window`.
     pub max_articles: Option<u64>,
+    /// After the new articles, spend what is left of `max_articles` on older ones that are
+    /// not on record, newest first. A group is covered by repeating this.
+    pub then_older: bool,
+    /// Where `then_older` stops: articles posted before this would not be kept.
+    pub oldest_utc: Option<i64>,
     /// Refuse to start when the plan holds more articles than this.
     pub refuse_above: Option<u64>,
     pub direction: CrawlDirection,
@@ -93,6 +98,30 @@ pub struct CrawlSummary {
     pub unresolved: usize,
     pub unresolved_stats: OverviewUnresolvedStats,
     pub high_water: Option<u64>,
+    /// How far a crawl with `then_older` has read the group.
+    pub read_back: Option<ReadBack>,
+}
+
+/// Where reading older articles stands.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reached {
+    #[default]
+    More,
+    /// Everything the provider offers is on record.
+    Start,
+    /// Older posts are past the time that posts are kept.
+    KeepLimit,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReadBack {
+    pub reached: Reached,
+    /// Article numbers on record, out of `articles` that the provider offers.
+    pub covered: u64,
+    pub articles: u64,
+    /// Typical date of the oldest articles read by the last crawl that read older ones.
+    pub oldest_post_utc: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +523,8 @@ const MAX_UNRESOLVED_RETRIES_PER_RUN: usize = 8;
 const MAX_REQUEST: u64 = 10_000;
 /// A request answered faster than this spent most of its time waiting.
 const QUICK_REQUEST: Duration = Duration::from_secs(3);
+/// Fewer dated posts than this say too little about how old a part of the group is.
+const DATED_POSTS: usize = 20;
 const SLOW_REQUEST: Duration = Duration::from_secs(15);
 const HELD_RANGE_POLL: Duration = Duration::from_millis(500);
 
@@ -1189,6 +1220,12 @@ impl CatalogWriter {
     }
 }
 
+fn median_date(rows: &[CrawlCandidate]) -> Option<(usize, i64)> {
+    let mut dates: Vec<i64> = rows.iter().filter_map(|row| row.post_date_utc).collect();
+    let middle = dates.len() / 2;
+    (!dates.is_empty()).then(|| (dates.len(), *dates.select_nth_unstable(middle).1))
+}
+
 struct CrawlPlan {
     retries: VecDeque<Range>,
     /// The part of `retries` that fills in numbers missing earlier.
@@ -1202,6 +1239,9 @@ struct CrawlPlan {
     total: u64,
     /// What this crawl answers for. A backward crawl lowers the start as it goes.
     extent: Range,
+    /// Older articles to read once the rest of the plan is done, and where they are.
+    older: Option<(u64, Range)>,
+    reading_older: bool,
 }
 
 enum Page {
@@ -1234,11 +1274,15 @@ impl CrawlPlan {
             page: if opt.grow_requests { 8 } else { 64 },
             total: 0,
             extent: (start, end),
+            older: None,
+            reading_older: false,
         };
         if start > end {
             return Ok(plan);
         }
         let mut covered = w.db.covered_ranges(w.epoch, start, end)?;
+        let group = (start, end);
+        let missing = end - start + 1 - covered.iter().map(|r| r.1 - r.0 + 1).sum::<u64>();
         if !explicit && opt.direction == CrawlDirection::Backward {
             let count = opt.backfill_count.unwrap_or(DEFAULT_INITIAL_CRAWL_WINDOW);
             plan.backward = Some(count);
@@ -1298,19 +1342,30 @@ impl CrawlPlan {
         let end = plan.high;
         plan.low = start;
         plan.extent = (start, end);
-        if start > end {
-            return Ok(plan);
+        let mut new = 0;
+        if start <= end {
+            covered.retain(|r| r.0 <= end);
+            if let Some(last) = covered.last_mut() {
+                last.1 = last.1.min(end);
+            }
+            let occupied: u64 = covered
+                .iter()
+                .filter(|r| r.1 >= start)
+                .map(|r| r.1 - r.0.max(start) + 1)
+                .sum();
+            new = end - start + 1 - occupied;
+            plan.total += new;
         }
-        covered.retain(|r| r.0 <= end);
-        if let Some(last) = covered.last_mut() {
-            last.1 = last.1.min(end);
+        if opt.then_older && !explicit {
+            let left = opt
+                .max_articles
+                .map_or(u64::MAX, |max| max.saturating_sub(plan.total));
+            let older = left.min(missing - new);
+            if older > 0 {
+                plan.total += older;
+                plan.older = Some((older, group));
+            }
         }
-        let occupied: u64 = covered
-            .iter()
-            .filter(|r| r.1 >= start)
-            .map(|r| r.1 - r.0.max(start) + 1)
-            .sum();
-        plan.total += end - start + 1 - occupied;
         Ok(plan)
     }
 
@@ -1391,7 +1446,14 @@ impl CrawlPlan {
         }
         let (lo, hi) = self.extent;
         let Some(gap) = writer.call(move |w| w.unaccounted(lo, hi)).await? else {
-            return Ok(Page::End);
+            let Some((count, group)) = self.older.take() else {
+                return Ok(Page::End);
+            };
+            self.reading_older = true;
+            self.backward = Some(count);
+            (self.low, self.high) = group;
+            self.extent = group;
+            return Box::pin(self.advance(writer)).await;
         };
         (self.low, self.high) = gap;
         let page = self.page(writer).await?;
@@ -1676,7 +1738,11 @@ pub async fn estimate_header_crawl(
     });
     let (plan, speed) = plan.await.map_err(worker_error)??;
     let mut estimate = CrawlEstimate::new(plan.total, speed);
-    if plan.total > 0 && plan.backward.is_none() && plan.extent.0 <= plan.extent.1 {
+    if plan.total > 0
+        && plan.backward.is_none()
+        && plan.older.is_none()
+        && plan.extent.0 <= plan.extent.1
+    {
         estimate.first_article = Some(plan.extent.0);
         estimate.last_article = Some(plan.extent.1);
     }
@@ -1756,6 +1822,10 @@ impl CrawlSession<'_> {
         let mut summary = CrawlSummary::default();
         if info.count == 0 || high == 0 || low > high {
             progress(CrawlProgress::default());
+            summary.read_back = self.options.then_older.then(|| ReadBack {
+                reached: Reached::Start,
+                ..Default::default()
+            });
             return Ok(summary);
         }
         let (first, options) = source
@@ -1832,6 +1902,11 @@ impl CrawlSession<'_> {
         let (mut dispatched, mut next) = (0u64, 0u64);
         let mut pending: Vec<Fetched> = Vec::new();
         let mut failure: Option<ContractError> = None;
+        // Index of the first chunk of older articles.
+        let mut older_from: Option<u64> = None;
+        // Lowest chunk of those with dates, and its typical date.
+        let mut oldest: Option<(u64, i64)> = None;
+        let mut past_keep_limit = false;
         loop {
             self.check_cancel()?;
             // The crawl we wait for may need our connection to finish.
@@ -1913,6 +1988,20 @@ impl CrawlSession<'_> {
                         } else if took > SLOW_REQUEST {
                             request = (size / 2).clamp(self.batch, request);
                         }
+                        if older_from.is_some_and(|from| index >= from)
+                            && let Some((posts, date)) = median_date(&chunk.rows)
+                        {
+                            if oldest.is_none_or(|(number, _)| chunk.range.0 < number) {
+                                oldest = Some((chunk.range.0, date));
+                            }
+                            if posts >= DATED_POSTS.min((size / 2).max(1) as usize) && options.oldest_utc.is_some_and(|t| date < t) {
+                                // What was asked for already is still stored.
+                                past_keep_limit = true;
+                                held = false;
+                                page.clear();
+                                (planning, spare_plan) = (None, None);
+                            }
+                        }
                         ready.insert(index, chunk);
                         clients.extend(client);
                     }
@@ -1937,6 +2026,9 @@ impl CrawlSession<'_> {
                     match more {
                         // Prepare the next page early.
                         Page::Ready(more) => {
+                            if plan.reading_older && older_from.is_none() {
+                                older_from = Some(dispatched + page.len() as u64);
+                            }
                             page.extend(more);
                             spare_plan = Some(plan);
                         }
@@ -1952,13 +2044,28 @@ impl CrawlSession<'_> {
             }
         }
         drop(clients);
-        writer
-            .call(|w| {
+        summary.read_back = writer
+            .call(move |w| {
                 if w.commits > 0 {
                     w.maintain()?;
                     w.db.optimize_catalog()?;
                 }
-                Ok(())
+                if !options.then_older {
+                    return Ok(None);
+                }
+                let articles = high - low + 1;
+                let known = w.db.covered_ranges(w.epoch, low, high)?;
+                let covered = known.iter().map(|r| r.1 - r.0 + 1).sum();
+                Ok(Some(ReadBack {
+                    reached: match past_keep_limit {
+                        _ if covered == articles => Reached::Start,
+                        true => Reached::KeepLimit,
+                        false => Reached::More,
+                    },
+                    covered,
+                    articles,
+                    oldest_post_utc: oldest.map(|o| o.1),
+                }))
             })
             .await?;
         if done < total {

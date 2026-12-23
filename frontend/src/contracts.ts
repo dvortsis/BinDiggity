@@ -19,6 +19,8 @@ export interface HeaderCrawlPayload {
   backfill_count?: number;
   stop_at_catalog_bytes?: number;
   confirmed_headers?: number;
+  /** Read new posts, then older ones, up to the saved limit. */
+  refresh?: boolean;
 }
 
 export interface CrawlEstimateDto {
@@ -1158,6 +1160,18 @@ export type ScanHold =
   | "pause_all" | "offline" | "switched_off" | "optional_paused"
   | "quiet_hours" | "no_provider" | "low_disk" | "backlog";
 
+export type OlderHold = "switched_off" | "low_disk";
+
+export interface GroupReadBackDto {
+  epoch_id: DecimalId;
+  reached: "more" | "start" | "keep_limit";
+  covered: number;
+  articles: number;
+  oldest_post_utc: number | null;
+  keep_days: number | null;
+  updated_utc: number;
+}
+
 export type PrefetchHold =
   | "switched_off" | "profile" | "paused" | "quiet_hours" | "offline"
   | "no_provider" | "requested_work" | "low_disk" | "provider_errors" | "rarely_used";
@@ -1170,9 +1184,14 @@ export interface WorkScheduleResponse {
     providers: Record<DecimalId, PauseDto>;
     groups: Record<DecimalId, PauseDto>;
     fixed_connections: boolean;
+    /** No limit when null. */
+    headers_per_refresh: number | null;
+    read_older: boolean;
   };
   scan_hold: ScanHold | null;
-  groups: Array<{ group_id: DecimalId; group_name: string; cadence: ScanCadenceDto | null }>;
+  older_hold: OlderHold | null;
+  groups: Array<{ group_id: DecimalId; group_name: string; cadence: ScanCadenceDto | null;
+    read_back: GroupReadBackDto | null; reading_older: boolean; keep_days: number | null }>;
   connections: Array<{ endpoint_id: DecimalId; load: { active: number; waiting: number; active_limit: number; hard_cap: number } }>;
   prefetch: { hold: PrefetchHold | null; ready_files: number; ready_bytes: number; used: number; unused: number };
   now_utc: number;

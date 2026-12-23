@@ -54,7 +54,7 @@ Resolved (F-008): the resource profile's connection, batch and concurrent-downlo
 - **Auto extract** lists the contents of a downloaded archive. It never unpacks, because the plan rules out automatic extraction.
 - The cleanup of old posts has its own limits under Settings, Storage, and also waits while optional automation is off.
 - **Optional automation** is the master switch for all automatic work.
-- **Auto crawl** scans followed groups for new posts, every 5 to 60 minutes depending on how much is posted.
+- **Auto crawl** refreshes followed groups: new posts first, every 5 to 60 minutes depending on how much is posted, then older posts, newest first, until the whole group is covered. The user sets the most headers per refresh (1,000 to 10 million, 500,000 at first) or no limit, and can switch older posts off. With a limit, refreshes of a group that has older posts left are 5 minutes apart; without one they follow each other in parts of 5 million headers. Reading older posts stops at the group's limit for keeping posts and while less than 5 GB is free on the catalog's drive, and goes on after a restart.
 - **Auto prefetch** loads the next files of the current view, within the profile's prefetch limit, when nothing that was asked for is waiting.
 
 No switch is marked "Not yet active" any more.

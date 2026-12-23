@@ -833,6 +833,10 @@ export class ApiClient {
     return this.request("PUT", "/api/v1/automation/schedule", settings);
   }
 
+  updateCrawlRefresh(settings: { headers_per_refresh: number | null; read_older: boolean }): Promise<WorkScheduleResponse> {
+    return this.request("PUT", "/api/v1/automation/refresh", settings);
+  }
+
   /** Pauses until resumed by hand when `minutes` is null. */
   pauseWork(scope: PauseScope, minutes: number | null): Promise<WorkScheduleResponse> {
     return this.request("POST", "/api/v1/automation/pause", { ...scope, minutes });

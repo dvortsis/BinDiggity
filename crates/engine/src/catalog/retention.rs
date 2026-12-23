@@ -204,6 +204,12 @@ impl SqliteCatalog {
         })
     }
 
+    /// How many days posts are kept, for the newsgroups that have a limit.
+    pub fn keep_days(&self) -> Result<BTreeMap<GroupId, u32>, ContractError> {
+        let rules = self.with_reader(read_rules)?;
+        Ok(rules.into_iter().map(|(id, r)| (id, r.keep_days)).collect())
+    }
+
     /// Whether a protect rule with search conditions stops all pruning.
     pub fn pruning_stopped_by_rule(&self) -> Result<bool, ContractError> {
         self.with_reader(protect_rule_active)

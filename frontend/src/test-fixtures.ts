@@ -4,9 +4,10 @@ export const workSchedule: WorkScheduleResponse = {
   schedule: {
     quiet_hours: { enabled: false, start_minute: 1320, end_minute: 420, timezone: "UTC", hold_queue: false },
     pause_all_until_utc: null, optional: null, providers: {}, groups: {}, fixed_connections: false,
+    headers_per_refresh: 500_000, read_older: true,
   },
-  scan_hold: null,
-  groups: [{ group_id: "7", group_name: "alt.photos", cadence: null }],
+  scan_hold: null, older_hold: null,
+  groups: [{ group_id: "7", group_name: "alt.photos", cadence: null, read_back: null, reading_older: false, keep_days: null }],
   connections: [{ endpoint_id: "5", load: { active: 1, waiting: 0, active_limit: 4, hard_cap: 20 } }],
   prefetch: { hold: null, ready_files: 0, ready_bytes: 0, used: 3, unused: 1 },
   now_utc: 1_700_000_000,
