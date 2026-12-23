@@ -4,6 +4,7 @@
 //! so no password is ever called right. Values must not reach a log or an error message.
 
 use crate::catalog::SqliteCatalog;
+use crate::jobs::crawl::split_archive;
 use crate::policies::persistence;
 use bindiggity_contracts::{ContractError, FileId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -260,9 +261,13 @@ pub(crate) fn store(
     Ok(true)
 }
 
-/// The name that the volumes of one RAR or ZIP archive share, and whether they are numbered as
-/// `name.part01.rar`. The older style is `name.rar`, `name.r00` or `name.zip`, `name.z01`.
-fn volume_stem(name: &str) -> Option<(&str, bool)> {
+/// The name that the volumes of one archive share, and how they are numbered: `part` for
+/// `name.part01.rar`, `7z` or `zip` for `name.7z.001`, and `old` for `name.rar`, `name.r00` or
+/// `name.zip`, `name.z01`.
+fn volume_stem(name: &str) -> Option<(&str, &'static str)> {
+    if let Some(split) = split_archive(name) {
+        return Some(split);
+    }
     let (base, extension) = name.rsplit_once('.')?;
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let extension = extension.to_ascii_lowercase();
@@ -273,11 +278,11 @@ fn volume_stem(name: &str) -> Option<(&str, bool)> {
             .is_some_and(|p| p.eq_ignore_ascii_case("part"))
         && digits(&part[4..])
     {
-        return Some((stem, true));
+        return Some((stem, "part"));
     }
     let numbered =
         extension.len() == 3 && extension.starts_with(['r', 's', 'z']) && digits(&extension[1..]);
-    (extension == "rar" || extension == "zip" || numbered).then_some((base, false))
+    (extension == "rar" || extension == "zip" || numbered).then_some((base, "old"))
 }
 
 /// The other volumes of an archive that the same sender posted. A set holds them too, but only
@@ -800,7 +805,14 @@ mod tests {
         let [first, second] = [(1, "Show.S01.part1.rar"), (2, "Show.S01.part02.RAR")]
             .map(|(id, name)| post(id, name));
         let old = [(3, "Old.rar"), (4, "Old.r00"), (5, "Old.s01")].map(|(id, name)| post(id, name));
+        let split = [(30, "Cut.7z.001"), (31, "Cut.7Z.002"), (32, "Cut.7z.1000")]
+            .map(|(id, name)| post(id, name));
+        let zip = [(33, "Cut.zip.001"), (34, "Cut.zip.002")].map(|(id, name)| post(id, name));
         let others = [
+            (40, "Cut.7z"),
+            (41, "Cut.zip"),
+            (42, "Cut.7z.01"),
+            (43, "Cut.S02.7z.001"),
             (10, "Show.S01.rar"),
             (11, "Show.S01.part1.zip"),
             (12, "Show.S01.E02.part1.rar"),
@@ -827,10 +839,14 @@ mod tests {
         };
         find(first, "new style");
         find(old[1], "old style");
+        find(split[1], "split 7z");
+        find(zip[0], "split zip");
         find(nameless[0], "unknown sender");
         let has = |id, value: &str| values(&cat, id) == [(value.into(), PasswordSource::TextFile)];
         assert!(has(second, "new style"));
         assert!(old.iter().all(|&id| has(id, "old style")));
+        assert!(split.iter().all(|&id| has(id, "split 7z")));
+        assert!(zip.iter().all(|&id| has(id, "split zip")));
         assert!(others.iter().all(|&id| values(&cat, id).is_empty()));
         assert!(values(&cat, stranger).is_empty() && values(&cat, nameless[1]).is_empty());
         // An export of both volumes carries it, and a volume that is found later shows it too.

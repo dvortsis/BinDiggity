@@ -141,6 +141,16 @@ fn is_text_post(subject: &str, parsed: &ParsedSubject, bytes: Option<u64>) -> bo
     bytes.is_some_and(|n| n < TEXT_POST_BYTES) && (parsed.part_zero || reply && !last_of_many)
 }
 
+/// `name` and `7z` of `name.7z.001`, for the archives that are cut into numbered pieces this way.
+pub(crate) fn split_archive(filename: &str) -> Option<(&str, &'static str)> {
+    let (archive, number) = filename.rsplit_once('.')?;
+    let (stem, format) = archive.rsplit_once('.')?;
+    let format = ["7z", "zip"]
+        .into_iter()
+        .find(|known| format.eq_ignore_ascii_case(known))?;
+    (number.len() >= 3 && number.bytes().all(|b| b.is_ascii_digit())).then_some((stem, format))
+}
+
 fn classify_extension(filename: Option<&str>) -> ContentType {
     let Some(ext) = filename
         .and_then(|f| std::path::Path::new(f).extension()?.to_str())
@@ -163,6 +173,7 @@ fn classify_extension(filename: Option<&str>) -> ContentType {
         {
             ContentType::Archives
         }
+        _ if filename.and_then(split_archive).is_some() => ContentType::Archives,
         _ => ContentType::Unidentified,
     }
 }
