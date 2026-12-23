@@ -31,6 +31,22 @@ COPY --from=ui /build/frontend/node_modules/ frontend/node_modules/
 COPY --from=ffmpeg /out/licences/ /build/ffmpeg-licences/
 RUN python3 scripts/generate_third_party.py --extra /build/ffmpeg-licences/components.json --out /build/third-party
 
+# The same programs as a download for Linux without Docker:
+#   docker build -f packaging/docker/Dockerfile --target linux-download --output <folder> .
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS linux-archive
+COPY LICENSE packaging/linux/ /package/
+COPY --from=rust /build/target/release/bindiggity-app /build/target/release/bindiggity-media-worker /package/
+COPY --from=ffmpeg /out/ffmpeg /out/ffprobe /package/
+COPY --from=ui /build/frontend/dist/ /package/ui/
+COPY --from=rust /build/third-party/ /package/third-party/
+COPY --from=ffmpeg /out/licences/ /package/third-party/ffmpeg/
+COPY Cargo.toml /
+RUN name="BinDiggity-$(sed -n 's/^version = "\(.*\)"/\1/p' /Cargo.toml | head -n 1)-linux-x64" \
+    && chmod -R u=rwX,go=rX /package && mv /package "/$name" && mkdir /out \
+    && tar -C / --owner=0 --group=0 --numeric-owner --sort=name -czf "/out/$name.tar.gz" "$name"
+FROM scratch AS linux-download
+COPY --from=linux-archive /out/ /
+
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 LABEL org.opencontainers.image.source="https://github.com/dvortsis/BinDiggity" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"

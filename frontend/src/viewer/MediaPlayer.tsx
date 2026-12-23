@@ -313,7 +313,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       onChoose={chooseQuality} onOpen={() => void lookAtVideo()} onAllow={() => void allowConversion()} /></>;
   const offerConversion = struggling && choice === "auto" && mayStep && !!plan?.sizes.length && !plan.transcode_enabled;
   return <div className="video-player">
-    {source && !failed && <video ref={video} key={source.id} src={source.url} aria-label={fileName(file)} preload={source.mode === "direct" ? "metadata" : "auto"}
+    {source && !failed && <video ref={video} key={source.id} src={source.url} poster={client.storedThumbnailUrl(file.file_id)} aria-label={fileName(file)} preload={source.mode === "direct" ? "metadata" : "auto"}
       controls={source.mode === "direct"} playsInline
       onLoadedMetadata={e => {
         const v = e.currentTarget;

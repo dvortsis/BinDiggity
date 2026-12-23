@@ -31,6 +31,7 @@ mod media_fields_tests;
 pub(crate) mod message_index;
 pub mod published_cut;
 mod read;
+mod rejoin;
 mod repository;
 mod retention;
 #[cfg(test)]
@@ -48,6 +49,8 @@ pub use ingest::*;
 pub use interface::*;
 pub(crate) use read::content_type_name;
 pub use read::{BrowseSetItem, FilePageWithHierarchy, HierarchyBucket};
+pub(crate) use rejoin::REJOIN_KEY;
+pub use rejoin::{RejoinLimit, RejoinStep};
 pub use repository::{
     CATALOG_BUSY, CheckpointMetrics, CrawlCandidate, DedicatedReader, FileSegmentRef, LocalCopyRow,
     NewsgroupRow, PooledReader, ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow,

@@ -64,6 +64,12 @@ pub enum Job {
         /// Only the first one when absent.
         to_ms: Option<i64>,
     },
+    /// One small JPEG of the first video stream.
+    Still {
+        skip_ms: u64,
+        /// Looks only at pictures that decode by themselves, which is quick and spans more time.
+        key_pictures: bool,
+    },
     Stream {
         container: Container,
         video: Video,
@@ -77,6 +83,12 @@ pub enum Job {
         stream: Option<u32>,
     },
 }
+
+/// Fits a picture in 512 by 512 square pixels without enlarging it. `thumbnail` keeps every
+/// candidate in memory, so the scaling comes first.
+const STILL_SIZE: &str = "scale=\
+w=max(2\\,trunc(min(512\\,max(iw*sar\\,ih))*min(1\\,dar)/2)*2):\
+h=max(2\\,trunc(min(512\\,max(iw*sar\\,ih))*min(1\\,1/dar)/2)*2)";
 
 /// Standard input, opened so that it can be seeked. FFmpeg before 6.0 has no `fd:` protocol.
 #[cfg(not(windows))]
@@ -108,7 +120,7 @@ impl Job {
     /// Processor time that the job may use.
     pub fn cpu_seconds(self) -> u64 {
         match self {
-            Self::Version | Self::Inspect | Self::Pictures { .. } => 20,
+            Self::Version | Self::Inspect | Self::Pictures { .. } | Self::Still { .. } => 20,
             Self::Subtitles { .. } => 120,
             Self::Stream { video, audio, .. } if video == Video::Vp9 || audio == Audio::Opus => {
                 12 * 60 * 60
@@ -165,6 +177,29 @@ impl Job {
                     "csv=p=0",
                     INPUT,
                 ]);
+            }
+            Self::Still {
+                skip_ms,
+                key_pictures,
+            } => {
+                add(&["-nostdin", "-v", "quiet"]);
+                add(&input);
+                // The end of a partly fetched file is half a picture.
+                add(&["-fflags", "+discardcorrupt", "-threads", "4"]);
+                if key_pictures {
+                    add(&["-skip_frame", "nokey"]);
+                }
+                // Even a seek to zero can skip the first pictures.
+                if skip_ms > 0 {
+                    let skip = seconds(i64::try_from(skip_ms).unwrap_or(i64::MAX));
+                    add(&["-ss", &skip]);
+                }
+                let candidates = if key_pictures { 8 } else { 150 };
+                let filter = format!("{STILL_SIZE},thumbnail=n={candidates}");
+                add(&["-i", INPUT, "-map", "0:V:0", "-vf", &filter]);
+                add(&["-frames:v", "1", "-map_metadata", "-1"]);
+                add(&["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "4"]);
+                add(&["-f", "mjpeg", "pipe:1"]);
             }
             Self::Stream {
                 container,

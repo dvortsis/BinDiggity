@@ -295,6 +295,18 @@ impl PlaybackEngine for VideoTools {
             .ok_or_else(|| ContractError::InvalidQuery("no seek point near this position".into()))
     }
 
+    fn still(
+        &self,
+        input: &MediaInput,
+        skip_ms: u64,
+        key_pictures: bool,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ContractError> {
+        let job = json!({"op":"still","skip_ms":skip_ms,"key_pictures":key_pictures});
+        self.report(&self.ffmpeg, &job, Some(input), timeout, MAX_REPORT_BYTES)
+            .map_err(unavailable)
+    }
+
     fn stream(
         &self,
         input: &MediaInput,

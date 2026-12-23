@@ -44,6 +44,8 @@ entries:
 - id: DAT-007
   status: met
   tests:
+  - crates/engine/tests/large_downloads.rs::whole_file_checksum_variants_are_accepted_and_wrong_ones_refused
+  - crates/engine/src/reconstruction/yenc.rs::checksums_without_leading_zeros_are_read_and_still_checked
   - crates/engine/src/reconstruction/extent.rs::interior_gap_is_not_structurally_complete
   - crates/engine/tests/large_downloads.rs::missing_parts_are_kept_and_only_they_are_fetched_after_a_restart
   - crates/engine/src/nntp/tests.rs::empty_group_overview_succeeds_and_truncated_yenc_body_never_completes

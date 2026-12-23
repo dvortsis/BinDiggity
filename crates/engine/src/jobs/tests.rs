@@ -214,6 +214,82 @@ fn binary_subject_parser_separates_file_index_from_part_marker() {
             None,
             "[03/12] - a8f3",
         ),
+        // Parts between the quoted name and the keyword.
+        (
+            r#"topgun1080p [01/01]  "7cb2.mp4" (3/3475) yEnc 2084455281 Bytes"#,
+            (3, 3475),
+            Some("7cb2.mp4"),
+            r#"topgun1080p [01/01] "7cb2.mp4" 2084455281 Bytes"#,
+        ),
+        (
+            r#"Trip (3/12) "beach.jpg"(2/5) - yEnc"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#"Trip (3/12) "beach.jpg" -"#,
+        ),
+        (
+            r#""NABNABNAB.7z.023" (3/140) yEnc"#,
+            (3, 140),
+            Some("NABNABNAB.7z.023"),
+            r#""NABNABNAB.7z.023""#,
+        ),
+        (
+            r#"x "DVD_09.ISO.055" (7/68) yEnc 48 Bytes"#,
+            (7, 68),
+            Some("DVD_09.ISO.055"),
+            r#"x "DVD_09.ISO.055" 48 Bytes"#,
+        ),
+        // Without an extension, only if the subject gives the size of the whole file.
+        (
+            r#"a1a2 "a1a2" (3/1076) yEnc 739169567 Bytes"#,
+            (3, 1076),
+            None,
+            r#"a1a2 "a1a2" 739169567 Bytes"#,
+        ),
+        (
+            r#""Holiday 2009" (3/12) yEnc"#,
+            (1, 1),
+            None,
+            r#""Holiday 2009" (3/12)"#,
+        ),
+        (
+            r#""Holiday 2009" (3/12) yEnc 12 photos"#,
+            (1, 1),
+            None,
+            r#""Holiday 2009" (3/12) 12 photos"#,
+        ),
+        // A counter after the keyword still wins, in either form.
+        (
+            r#""beach.jpg" (3/12) yEnc (2/5)"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#""beach.jpg" (3/12)"#,
+        ),
+        (
+            r#""beach.jpg" (3/12) yEnc [2/5]"#,
+            (2, 5),
+            Some("beach.jpg"),
+            r#""beach.jpg" (3/12)"#,
+        ),
+        // Not directly after the name, not a counter, or no quoted name.
+        (
+            r#""beach.jpg" set (3/12) yEnc"#,
+            (1, 1),
+            Some("beach.jpg"),
+            r#""beach.jpg" set (3/12)"#,
+        ),
+        (
+            r#""beach.jpg" (new) (3/12) yEnc"#,
+            (1, 1),
+            Some("beach.jpg"),
+            r#""beach.jpg" (new) (3/12)"#,
+        ),
+        (
+            "beach.jpg (3/12) yEnc",
+            (1, 1),
+            Some("beach.jpg"),
+            "beach.jpg (3/12)",
+        ),
         // Part 0 is a description post, not a segment.
         ("Trip info (0/5)", (1, 1), None, "Trip info (0/5)"),
         ("Café (1/2", (1, 1), None, "Café (1/2"),
@@ -225,11 +301,79 @@ fn binary_subject_parser_separates_file_index_from_part_marker() {
         ),
     ];
     for (subject, parts, filename, base) in cases {
-        let parsed = parse_binary_subject(subject);
-        assert_eq!((parsed.part_number, parsed.total_parts), parts, "{subject}");
-        assert_eq!(parsed.filename.as_deref(), filename, "{subject}");
-        assert_eq!(parsed.base_subject, base, "{subject}");
+        check(subject, parts, filename, base);
     }
+}
+
+/// The quoted text before `yEnc` is the filename also when the app does not know its type.
+#[test]
+fn binary_subject_parser_keeps_names_of_any_type_before_yenc() {
+    for (subject, parts, filename, base) in [
+        (
+            r#"[5/6] - "a.jpg.sfv" yEnc (1/1)"#,
+            (1, 1),
+            Some("a.jpg.sfv"),
+            r#"[5/6] - "a.jpg.sfv""#,
+        ),
+        (
+            r#"Info "read me.nfo" - 1,2 KB - yEnc (1/3)"#,
+            (1, 3),
+            Some("read me.nfo"),
+            r#"Info "read me.nfo" - 1,2 KB -"#,
+        ),
+        (
+            r#""My Album" "track.mp3" yEnc (2/3)"#,
+            (2, 3),
+            Some("track.mp3"),
+            r#""My Album" "track.mp3""#,
+        ),
+        (
+            r#""film.mkv.001" yEnc"#,
+            (1, 1),
+            Some("film.mkv.001"),
+            r#""film.mkv.001""#,
+        ),
+        // The type of the quoted file counts, not that of a file mentioned earlier.
+        (
+            r#"For film.mkv: "film.srt" yEnc (1/1)"#,
+            (1, 1),
+            Some("film.srt"),
+            r#"For film.mkv: "film.srt""#,
+        ),
+        // Quoted, but not a filename.
+        (
+            r#""Some.Title" photo.jpg yEnc (1/2)"#,
+            (1, 2),
+            Some("photo.jpg"),
+            r#""Some.Title" photo.jpg"#,
+        ),
+        (r#""a8f3b2" yEnc (1/50)"#, (1, 50), None, r#""a8f3b2""#),
+        (r#""Vol. 2" yEnc (1/2)"#, (1, 2), None, r#""Vol. 2""#),
+        (r#""...what?" yEnc (1/2)"#, (1, 2), None, r#""...what?""#),
+        // Without the keyword a quotation can be anything.
+        (
+            r#"Re: "readme.txt" (1/2)"#,
+            (1, 2),
+            None,
+            r#"Re: "readme.txt""#,
+        ),
+    ] {
+        check(subject, parts, filename, base);
+    }
+    for name in ["show.ts", "show.m2ts", "clip.FLV", "clip.mpg", "disc.vob"] {
+        let parsed = parse_binary_subject(&format!(r#"[2/9] - "{name}" yEnc (3/40)"#));
+        assert_eq!(parsed.filename.as_deref(), Some(name));
+        assert_eq!(parsed.content_type, ContentType::Videos, "{name}");
+    }
+    let subtitles = parse_binary_subject(r#"For film.mkv: "film.srt" yEnc (1/1)"#);
+    assert_eq!(subtitles.content_type, ContentType::Unidentified);
+}
+
+fn check(subject: &str, parts: (u32, u32), filename: Option<&str>, base: &str) {
+    let parsed = parse_binary_subject(subject);
+    assert_eq!((parsed.part_number, parsed.total_parts), parts, "{subject}");
+    assert_eq!(parsed.filename.as_deref(), filename, "{subject}");
+    assert_eq!(parsed.base_subject, base, "{subject}");
 }
 
 #[test]

@@ -393,6 +393,93 @@ fn reports_are_read_defensively() {
     );
 }
 
+/// Width, height, and the mean brightness of a part of the picture.
+fn picture(bytes: &[u8]) -> (u32, u32, f64) {
+    let picture = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+        .unwrap()
+        .to_luma8();
+    let sum: u64 = picture.iter().map(|&value| u64::from(value)).sum();
+    let (width, height) = picture.dimensions();
+    (width, height, sum as f64 / f64::from(width * height))
+}
+
+/// Twenty seconds that open with four black ones, in every container and codec that matters.
+/// Each is read whole and cut short, as after fetching only its start.
+#[test]
+fn stills_skip_the_opening_and_keep_the_shape_of_the_picture() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let samples = Samples::new("video_still");
+    let tools = tools(&ffmpeg, &samples);
+    let make = |name: &str, input: &str, output: &str| {
+        let status = Command::new(&ffmpeg)
+            .current_dir(&samples.0)
+            .args(["-v", "error", "-y"])
+            .args(input.split(' ').chain(output.split(' ')))
+            .arg(name)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+        samples.0.join(name)
+    };
+    make(
+        "source.mkv",
+        "-f lavfi -i color=black:s=640x360:r=10:d=4 -f lavfi -i testsrc2=size=640x360:rate=10:d=16",
+        "-filter_complex [0][1]concat=n=2:v=1 -pix_fmt yuv420p -g 20 -c:v mpeg4 -q:v 3",
+    );
+    const PLAIN: &str = "-i source.mkv";
+    const TURNED: &str = "-display_rotation 90 -i source.mkv";
+    const HEVC: &str = "-c:v libx265 -preset ultrafast -pix_fmt yuv420p10le \
+        -x265-params log-level=error:keyint=20";
+    // Television pictures are stored narrower than they are shown.
+    const PAL: &str = "-vf scale=720:576,setsar=64/45 -c:v mpeg2video -g 20";
+    for (name, input, output, size) in [
+        ("plain.mkv", PLAIN, "-c copy", (512, 288)),
+        ("plain.avi", PLAIN, "-c copy", (512, 288)),
+        ("ten_bit.mkv", PLAIN, HEVC, (512, 288)),
+        ("television.ts", PLAIN, PAL, (512, 288)),
+        (
+            "index_first.mp4",
+            PLAIN,
+            "-c copy -movflags faststart",
+            (512, 288),
+        ),
+        (
+            "turned.mp4",
+            TURNED,
+            "-c copy -movflags faststart",
+            (288, 512),
+        ),
+    ] {
+        let whole = std::fs::read(make(name, input, output)).unwrap();
+        let start = whole[..whole.len() * 6 / 10].to_vec();
+        for bytes in [whole, start] {
+            let input = MediaInput::Memory(Arc::new(bytes));
+            for key_pictures in [true, false] {
+                let still = tools.still(&input, 5_000, key_pictures, TIMEOUT).unwrap();
+                assert!(!still.is_empty(), "{name}, {key_pictures}");
+                let (width, height, brightness) = picture(&still);
+                assert_eq!((width, height), size, "{name}");
+                assert!(brightness > 60.0, "{name}: {brightness}");
+            }
+        }
+    }
+
+    let last = make("index_last.mp4", PLAIN, "-c copy");
+    let whole = std::fs::read(&last).unwrap();
+    let start = MediaInput::Memory(Arc::new(whole[..whole.len() / 2].to_vec()));
+    let whole = MediaInput::File(File::open(&last).unwrap());
+    let text = MediaInput::Memory(Arc::new(b"not a video".repeat(1000)));
+    for (input, skip_ms, found) in [
+        (&whole, 5_000, true),
+        (&whole, 60_000, false),
+        (&start, 5_000, false),
+        (&text, 0, false),
+    ] {
+        let still = tools.still(input, skip_ms, false, TIMEOUT).unwrap();
+        assert_eq!(!still.is_empty(), found, "{skip_ms}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn a_confined_tool_reads_its_input_and_no_path() {

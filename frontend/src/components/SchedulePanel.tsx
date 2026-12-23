@@ -91,7 +91,7 @@ function QuietHours({ saved, fixed, busy, save }: {
     <fieldset className="provider-fields" disabled={busy}>
       <label className="check-row"><input type="checkbox" checked={draft.enabled} aria-describedby={hint}
         onChange={e => setDraft({ ...draft, enabled: e.target.checked })}/> Keep quiet hours</label>
-      <p id={hint} className="muted">No automatic scans or prefetch in this period, by the clock in the chosen time zone. What you open yourself still loads.</p>
+      <p id={hint} className="muted">No automatic scans, prefetch or new video thumbnails in this period, by the clock in the chosen time zone. What you open yourself still loads.</p>
       {draft.enabled && <>
         <label>From<input type="time" required value={start} onChange={e => setStart(e.target.value)}/></label>
         <label>To<input type="time" required value={end} onChange={e => setEnd(e.target.value)}/></label>

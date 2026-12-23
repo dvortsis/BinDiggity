@@ -1,0 +1,116 @@
+#!/bin/sh
+# Starts BinDiggity on Linux without Docker and opens it in the browser.
+set -eu
+
+# Fixed places, because the service does not see the settings of your shell.
+program=$(dirname "$(readlink -f "$0")")
+installed=$HOME/.local/lib/bindiggity
+config=$HOME/.config/bindiggity/bindiggity.conf
+
+usage() {
+    cat <<END
+BinDiggity on Linux
+
+  bindiggity open         Open BinDiggity in this computer's browser, signed in
+  bindiggity link         Show a sign-in link. It works once
+  bindiggity new-link     Restart the service and show a new sign-in link
+  bindiggity uninstall    Remove the program. Your data stays
+  bindiggity run          Run in this terminal instead of as a service
+
+Settings:  $config
+Service:   systemctl --user start|stop|restart|status bindiggity
+Log:       journalctl --user -u bindiggity
+END
+}
+
+fail() {
+    echo "$*" >&2
+    exit 1
+}
+
+settings() {
+    if [ -f "$config" ]; then
+        set -a
+        # shellcheck source=/dev/null
+        . "$config"
+        set +a
+    fi
+    export BINDIGGITY_BIND="${BINDIGGITY_BIND:-127.0.0.1:8765}"
+    export BINDIGGITY_DATA_ROOT="${BINDIGGITY_DATA_ROOT:-$HOME/.local/share/bindiggity/UsenetData}"
+    export BINDIGGITY_STATIC_DIR="${BINDIGGITY_STATIC_DIR:-$program/ui}"
+    # Temporary files can reach gigabytes, and /tmp is often in memory.
+    export SQLITE_TMPDIR="${SQLITE_TMPDIR:-$BINDIGGITY_DATA_ROOT}"
+}
+
+# Waits for the application, which can take minutes after an update.
+wait_until_ready() {
+    tries=0
+    until "$program/bindiggity-app" --healthcheck 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge "$1" ]; then
+            echo "BinDiggity does not answer. It is still starting, or it stopped. Its last messages:" >&2
+            journalctl --user -u bindiggity -n 5 -o cat --no-pager >&2 || true
+            exit 1
+        fi
+        sleep 1
+    done
+}
+
+link() {
+    if [ "${BINDIGGITY_MODE:-loopback}" = docker ]; then
+        port=${BINDIGGITY_PUBLIC_PORT:-443}
+        if [ "$port" = 443 ]; then port=; else port=:$port; fi
+        echo "https://${BINDIGGITY_DEDICATED_HOSTNAME:-}$port/"
+    else
+        runtime=$BINDIGGITY_DATA_ROOT/runtime
+        echo "$(cat "$runtime/bootstrap.url")/#bootstrap=$(cat "$runtime/bootstrap.nonce")"
+    fi
+}
+
+uninstall() {
+    [ "$program" = "$installed" ] || fail "Not installed. You can delete $program."
+    systemctl --user disable --now bindiggity 2>/dev/null || true
+    rm -f "$HOME/.config/systemd/user/bindiggity.service" \
+        "$HOME/.local/share/applications/bindiggity.desktop" "$HOME/.local/bin/bindiggity"
+    systemctl --user daemon-reload 2>/dev/null || true
+    rm -rf "$installed"
+    echo "BinDiggity is removed. These stay until you delete them:"
+    echo "  Data:      $BINDIGGITY_DATA_ROOT"
+    echo "  Settings:  $config"
+}
+
+main() {
+    command=${1:-help}
+    [ $# -eq 0 ] || shift
+    settings
+    case $command in
+        run)
+            mkdir -p "$(dirname "$BINDIGGITY_DATA_ROOT")"
+            exec "$program/bindiggity-app" "$@"
+            ;;
+        open)
+            wait_until_ready 10
+            command -v xdg-open >/dev/null || fail "No browser found here. Open this link: $(link)"
+            xdg-open "$(link)"
+            ;;
+        link)
+            wait_until_ready 10
+            link
+            ;;
+        new-link)
+            systemctl --user restart bindiggity
+            wait_until_ready 60
+            link
+            ;;
+        uninstall) uninstall ;;
+        help | -h | --help) usage ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+}
+
+# Read as a whole before it runs, because uninstalling deletes this file.
+main "$@"
+exit

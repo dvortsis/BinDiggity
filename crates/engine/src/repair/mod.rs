@@ -754,7 +754,7 @@ async fn finish(
         .get_local_copy_for_path(file_id, &path)?
         .ok_or_else(|| persistence(format!("missing finalized local copy at {path}")))?;
     Ok(DownloadOutcome {
-        op_id,
+        op_id: Some(op_id),
         managed_rel_path,
         blake3_hex: digest.blake3_hex,
         byte_size: size,

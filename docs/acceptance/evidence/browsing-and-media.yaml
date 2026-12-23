@@ -22,6 +22,14 @@ entries:
   - crates/engine/src/media/prefetch.rs::it_rests_when_the_results_are_rarely_opened
   - crates/engine/src/media/prefetch.rs::blocked_files_are_never_fetched_and_failures_cause_a_rest
   gap: Only whole files that fit the prefetch budget are loaded ahead, and a metered connection is not detected.
+- id: MRC-011
+  status: partial
+  tests:
+  - crates/engine/tests/video_stills.rs::a_large_video_costs_its_first_megabytes_once
+  - crates/engine/tests/video_stills.rs::two_videos_are_read_at_a_time_and_an_unwanted_one_is_dropped
+  - "frontend/src/components/VideoStill.test.tsx::load once the tile has been in view for a moment, and show the length"
+  - "frontend/src/components/VideoStill.test.tsx::load two at a time, and a tile out of view gives up its turn"
+  gap: Photo tiles are only delayed until they come near the window, and result lists are paged rather than virtualized.
 - id: MRC-012
   status: partial
   tests:
@@ -52,6 +60,17 @@ entries:
   - crates/engine/src/media/mod.rs::local_payload_and_thumbnail_eviction_promotion_and_purge
   - "frontend/src/components/PhotoThumbnail.test.tsx::shows a placeholder for a picture that cannot be made"
   gap: A tile that failed has no retry button, and result lists are paged rather than virtualized.
+- id: MRC-016
+  status: partial
+  tests:
+  - crates/desktop/src/video_tools_tests.rs::stills_skip_the_opening_and_keep_the_shape_of_the_picture
+  - crates/engine/src/media/still_tests.rs::the_picture_comes_from_after_the_opening_when_there_is_one
+  - crates/engine/src/media/still_tests.rs::the_end_of_an_mp4_index_is_found_in_the_first_bytes
+  - crates/engine/tests/video_stills.rs::a_video_that_cannot_be_shown_is_given_up_early_and_remembered
+  - crates/engine/tests/video_stills.rs::a_video_without_offsets_costs_one_article
+  - crates/engine/tests/video_stills.rs::nothing_is_fetched_when_the_user_does_not_want_it
+  - crates/server/tests/playback_and_schedule_gate.rs::videos_have_thumbnails_with_their_length_and_a_switch
+  gap: A video that is not downloaded has no still when its index is at the end of the file, when it is AV1, or when it was not posted as yEnc. The timestamp is not part of the key, a still from the start of a file is not marked, and high dynamic range is not converted.
 - id: MRC-020
   status: partial
   tests:

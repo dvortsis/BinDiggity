@@ -107,9 +107,11 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `resumeJob` | `POST /jobs/{jobId}/resume` | Resume paused job. |
 | `cancelJob` | `POST /jobs/{jobId}/cancel` | Confirm Cancel Job for a queued/running/paused job. |
 | `listDownloads` | `GET /downloads` | Read `local_copies` for Local copies and `jobs` for Download jobs. Deduplicate by `job_id` in combined summaries. |
-| `enqueueDownload` | `POST /downloads` | Download a file from Browse, member preview or Viewer. Optional advanced `dest_rel_path`. |
+| `enqueueDownload` | `POST /downloads` | Download a file from Browse, member preview or Viewer. Optional advanced `dest_rel_path`. A file with an unchanged finished copy at its destination gets no job; the receipt lists it in `already_downloaded` and the status says so. |
 | `enqueueManifestDownload` | `POST /downloads` | Queue Manifest Downloads using the frozen `manifest_id`. Show returned jobs. |
 | `deleteLocalCopy` | `DELETE /downloads/{localCopyId}` | Confirm Delete Local Copy against the **copy ID** and managed relative path. |
+| `getVideoStill` | Same URL, read with `fetch` | A picture from a video, with its length in `X-Media-Duration-Ms`. Asked for after 300 ms in view, two at a time, and cancelled when the tile leaves. The video tile stays as the placeholder and as the fallback. |
+| `getThumbnailSettings` / `saveThumbnailSettings` | `GET`/`POST /settings/thumbnails` | "Load video thumbnails while browsing" in the Video playback panel. |
 | `getCacheStats` | `GET /cache/stats` | Entries, bytes and budgets of files in memory, thumbnails in memory and thumbnails on disk. |
 | `purgeCache` | `POST /cache/purge` | Confirm Purge Cache. Update both categories from returned `stats`. |
 | `previewNzb` | `POST /nzb/preview` | Preview local `.nzb` or pasted XML. |
