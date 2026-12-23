@@ -3,7 +3,7 @@ import type { ApiClient } from "../api";
 import type { CrawlDirection, CrawlEstimateDto, DecimalId, NewsgroupDto, ProviderDto } from "../contracts";
 import { roughDuration, useCrawlQueue, type CrawlOptions, type FollowResult } from "./crawlQueue";
 import { useOperation } from "./FileDetails";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 interface Props {
   client: ApiClient;

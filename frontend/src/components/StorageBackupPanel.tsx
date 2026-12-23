@@ -1,3 +1,4 @@
+import { formatBytes, formatUtc } from "./format";
 import { useState } from "react";
 import { type ApiClient, errorText } from "../api";
 import { BackupsPanel } from "./BackupsPanel";
@@ -15,23 +16,6 @@ import type {
 } from "../contracts";
 
 import { useResource } from "./WorkspacePanels";
-
-const UNITS = ["B", "KB", "MB", "GB", "TB"];
-
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "Unknown";
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1000 && unit < UNITS.length - 1) {
-    value /= 1000;
-    unit++;
-  }
-  return `${value.toLocaleString(undefined, { maximumFractionDigits: unit === 0 ? 0 : 2 })} ${UNITS[unit]}`;
-}
-
-export function formatUtc(secs: number): string {
-  return Number.isFinite(secs) ? new Date(secs * 1000).toLocaleString() : "Unknown";
-}
 
 function isDiagnostics(value: unknown): value is StorageDiagnosticsDto {
   const v = value as Partial<StorageDiagnosticsDto> | null;

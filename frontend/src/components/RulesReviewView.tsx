@@ -5,7 +5,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { RefreshIcon } from "./Icons";
 import { fileName, useOperation } from "./FileDetails";
 import { isMemberExpr, normalizePredicateText } from "./queryValidation";
-import { formatUtc } from "./StorageBackupPanel";
+import { formatUtc } from "./format";
 import { humanizeKey } from "./ThemesSettings";
 import type { UndoNotice } from "./UndoToast";
 import { inventoryResponse, ReadStatus, SectionTabs, useResource } from "./WorkspacePanels";

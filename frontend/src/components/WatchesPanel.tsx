@@ -4,7 +4,7 @@ import type { DecimalId, MemberExpr, ReviewItemDto, WatchDto, WatchPayload } fro
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 
 /** A watch checks files, so a set view is watched through its files. */

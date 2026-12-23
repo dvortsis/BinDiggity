@@ -6,7 +6,7 @@ import { ArchivePasswords } from "./ArchivePasswords";
 import { ConfirmButton } from "./ConfirmButton";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 import { ArchiveMembers, CompletenessBadge, FileActions, FileMetadata, FileTypeIcon, PhotoThumbnail, downloadStatus, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { DuplicateEvidence, MediaFacts } from "./FileEvidence";

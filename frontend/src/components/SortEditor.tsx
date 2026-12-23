@@ -27,7 +27,7 @@ export const MAX_SORT_KEYS = 5;
 export const DEFAULT_SORT: SortKey = { field: "post_date_utc", direction: "desc", null_ordering: "unknown_last" };
 
 const labelOf = (key: SortKey) => wordsFor(key.field).label;
-const describeKey = (key: SortKey) => `${labelOf(key)} (${wordsFor(key.field)[key.direction]})`;
+const describeKey = (key: SortKey) => `${labelOf(key)}, ${wordsFor(key.field)[key.direction].toLowerCase()}`;
 
 /** Text for the toolbar button. Later keys are counted, so the button keeps its width. */
 export function sortSummary(keys: readonly SortKey[]) {

@@ -8,7 +8,6 @@ import { compactResult } from "./components/CompactPanel";
 import { type AppearancePreferences, applyAppearanceToDocument, loadAppearancePreferences, saveAppearancePreferences } from "./skins";
 import { AppShell, isBrowseSection, LIBRARY_SECTIONS, type WorkspaceSection } from "./components/AppShell";
 import { HomeView } from "./components/HomeView";
-import { BrowseMetrics } from "./components/BrowseView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
 import { BrowseView, useBrowsePage, type BrowseQuery } from "./components/BrowseView";
 import { publicationKey } from "./components/browseCatalog";
@@ -32,6 +31,13 @@ export { SLIDESHOW_INTERVAL_MS } from "./components/MediaViewerDialog";
 export interface AppProps { client?: ApiClient; autoLoad?: boolean }
 
 const threadStorageKey = "bindiggity.threadLevels";
+const presentationKey = "bindiggity.presentation";
+const PRESENTATIONS: readonly Presentation[] = ["grid", "gallery", "details", "threaded"];
+
+/** The view that was used last. */
+function readPresentation(): Presentation {
+  try { return PRESENTATIONS.find(p => p === localStorage.getItem(presentationKey)) ?? "grid"; } catch { return "grid"; }
+}
 
 function readThreadLevels(config: unknown): ThreadLevelSpec[] | null {
   if (typeof config === "string") {
@@ -308,8 +314,13 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
   const [downloadFilter, setDownloadFilter] = useState(false);
   const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: buildDefaultQueryAst(), phrase: "", branch: null }));
-  const [presentation, setPresentation] = useState<Presentation>("grid");
+  const [presentation, setPresentation] = useState<Presentation>(readPresentation);
+  useEffect(() => {
+    try { localStorage.setItem(presentationKey, presentation); } catch { /* Storage may be disabled. */ }
+  }, [presentation]);
   const [status, setStatus] = useState("");
+  const [resultStatus, setResultStatus] = useState("");
+  const [viewControlsSlot, setViewControlsSlot] = useState<HTMLElement | null>(null);
   const threadPreferences = useThreadLevels(client, autoLoad, setStatus);
   const [catalogUpdatePending, setCatalogUpdatePending] = useState(false);
   const [facetRevision, setFacetRevision] = useState(0);
@@ -318,13 +329,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     setCatalogUpdatePending(true);
     setFacetRevision(revision => revision + 1);
   }, []);
-  const sectionRef = useRef(section);
-  const resultStatus = useRef("");
-  sectionRef.current = section;
-  const setBrowseStatus = useCallback((msg: string) => {
-    if (isBrowseSection(sectionRef.current)) { setStatus(msg); resultStatus.current = msg; }
-  }, []);
-  const page = useBrowsePage(client, query, setBrowseStatus, autoLoad);
+  const page = useBrowsePage(client, query, setResultStatus, autoLoad);
   const snapshot = JSON.stringify(query) + "/" + publicationKey(page.result?.meta);
   const [selection, setSelection] = useState<{ snapshot: string; ids: readonly DecimalId[] } | null>(null);
   const selected = selection?.snapshot === snapshot ? selection.ids : [];
@@ -428,10 +433,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (next === section) return;
     jumpRequest.current++;
     setFocusJob(null); if (!viewerDocked) setViewer(null); setProtect(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
-    if (!isBrowseSection(next)) {
-      setInspectorOpen(false);
-      setStatus(shown => shown === resultStatus.current ? "" : shown);
-    }
+    if (!isBrowseSection(next)) setInspectorOpen(false);
   }
   function navigate(next: WorkspaceSection) {
     leave(next);
@@ -510,17 +512,14 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     page.result?.items.find(r => "set_id" in r && r.set_id === item.set_id) ?? item : item;
   const browsing = isBrowseSection(section);
   const jobsError = "jobsError" in transfers && typeof transfers.jobsError === "string" ? transfers.jobsError : transfers.errors;
-  const activeCrawls = jobsError ? null : transfers.summary?.filter(j => j.kind === "header_crawl" && j.state === "running").length ?? null;
-  const followedCount = groups.data?.groups.filter(g => g.followed).length ?? null;
   return <AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
-    catalogCount={isBrowseSection(section) ? page.result?.total_distinct ?? null : null} offlineMode={offline?.enabled} pauseAll={paused?.enabled}
+    offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")}
     onProviders={() => settings("Providers")} sessionMode={sessionMode}
     transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
-    signingOut={signingOut} statusMessage={status} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
-    pageAside={browsing ? <BrowseMetrics followedCount={followedCount} activeCrawls={activeCrawls}
-      matching={page.result?.total_distinct ?? null} projection={query.ast.projection} /> : undefined}
+    signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
+    pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
@@ -536,7 +535,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={viewJob}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
     {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, catalogUpdatePending }}
-      showContentTabs={section === "discover"} activeCrawls={activeCrawls} followedCount={followedCount}
+      showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
       onQueryChange={changeQuery} onPresentationChange={setPresentation} groups={groups.data?.groups ?? []}
       providerCount={providers.data?.providers.filter(p => p.role !== "disabled").length ?? null} showFileTypeIcons={appearance.showFileTypeIcons}
       onToggleInspector={() => setInspectorOpen(!inspectorOpen)} onSaveSearch={() => navigate("saved")}

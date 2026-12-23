@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, RepairPlanDto } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 const VERDICTS: Record<RepairPlanDto["verdict"], string> = {
   nothing_missing: "Every block appears to be there. A repair would check the data.",

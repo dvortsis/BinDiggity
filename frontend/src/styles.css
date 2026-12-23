@@ -12,26 +12,17 @@
 @import "./styles/skins.css";
 
 :root { --control-border: var(--muted); }
-input, select, textarea, .pill-select { border-color: var(--control-border, var(--border)); }
+input, select, textarea, .pill, .pill-select { border-color: var(--control-border, var(--border)); }
 select { color-scheme: inherit; }
 select option:enabled { background: var(--surface); color: var(--text); }
 select option:disabled, .pill-select select option:disabled { background: var(--surface); color: GrayText; }
-.bulk-bar select { color-scheme: dark; }
-.bulk-bar select option:enabled { background: #1a2138; color: #f4f5fb; }
-.pill-select select { background: inherit; }
 
-.confirm-box .danger-btn:not(:disabled):hover {
-  color: var(--danger); background: var(--surface); border-color: var(--danger);
-}
 .confirm-box .confirm-default-btn, .confirm-box .confirm-default-btn:not(:disabled):hover {
   color: var(--accent-text); background: var(--accent); border-color: var(--accent);
 }
 .nav-rail button[aria-current="page"]:hover { background: var(--rail-active-bg); color: var(--rail-active-text); }
 .data-table .card-actions button:not(:disabled):hover {
   background: var(--accent-soft); color: var(--text); border-color: var(--accent);
-}
-:is(.data-table, .thread-line) input[type="checkbox"] {
-  min-width: 24px; min-height: 24px; width: 24px; height: 24px;
 }
 .view-options-button:is([aria-expanded="true"], :has(+ :popover-open)) {
   background: var(--accent-soft); color: var(--accent-soft-text); border-color: var(--accent);
@@ -108,7 +99,7 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   .nav-rail button, .card-actions button, .category-row button, .segmented-control button,
   .view-toggles button, .menu-popover button, .set-filmstrip button
 )) {
-  background: var(--surface-alt);
+  background: var(--surface);
   border: 1px solid var(--control-border, var(--border));
   font-weight: 600;
 }
@@ -121,23 +112,19 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   .pill, .slide-prev, .slide-next, .kbd-chip, [role="tab"], [aria-pressed="true"],
   .nav-rail button, .card-actions button, .category-row button, .status-footer .switch-button, .bulk-bar button
 )) {
-  background: color-mix(in srgb, var(--accent) 12%, var(--surface-alt));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
   border-color: var(--accent);
 }
-.danger-btn {
-  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
-  color: var(--danger);
-  border: 1px solid color-mix(in srgb, var(--danger) 60%, var(--surface));
-  font-weight: 600;
-}
-.danger-btn:not(:disabled):hover { background: var(--danger); color: var(--surface); border-color: var(--danger); }
+/* The button that asks looks like its neighbours. Only the button that destroys is filled. */
+.danger-btn { background: var(--surface); color: var(--danger); border: 1px solid var(--control-border, var(--border)); font-weight: 600; }
+.danger-btn:not(:disabled):hover { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
+:is(.confirm-box, .dialog-actions) .danger-btn:not(:disabled) { background: var(--danger); color: var(--surface); border-color: var(--danger); }
+:is(.confirm-box, .dialog-actions) .danger-btn:not(:disabled):hover { background: color-mix(in srgb, var(--danger) 88%, var(--text)); }
 
-.badge { border-radius: 999px; font-size: 0.75rem; font-weight: 600; padding: 3px 10px; line-height: 1.3; }
+.badge { font-size: 0.75rem; font-weight: 600; line-height: 1.3; }
 .badge-success {
   background: color-mix(in srgb, var(--accent) 14%, var(--surface));
   color: var(--accent-soft-text);
   border-color: color-mix(in srgb, var(--accent) 45%, var(--surface));
 }
 .badge-muted { color: var(--muted); font-size: 0.78rem; font-weight: 500; }
-
-dialog.group-removal { border: 1px solid var(--border-soft); background: var(--surface); color: var(--text); max-width: min(34rem, calc(100vw - 2rem)); border-radius: var(--panel-radius); padding: calc(var(--panel-pad) + 10px); }

@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react";
 import type { ApiClient } from "../api";
 import type { NewsgroupDto, RetentionHold, RetentionPlanDto, RetentionRuleDto } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
 const REFRESH_MS = 15_000;

@@ -1,17 +1,17 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import type { ApiClient } from "../api";
-import type { ActionKind, ContentType, DecimalId, FileRowDto, NewsgroupDto, NzbExportDto, Presentation, SelectionResponse, SetRowDto, ThreadLevelSpec } from "../contracts";
+import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, NewsgroupDto, NzbExportDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { ContentTabs, QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping } from "./BrowseQueryControls";
 import { countLabel, publicationKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage } from "./browseCatalog";
-import { CompletenessBadge, downloadStatus, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
+import { downloadStatus, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { ConfirmButton } from "./ConfirmButton";
-import { FolderIcon, GroupsIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
-  ChevronLeftIcon, ChevronRightIcon, GaugeIcon } from "./Icons";
+import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
+  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, DownloadIcon, MoreIcon } from "./Icons";
 import { collapseDuplicates, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes, formatDay, formatUtc, plural, senderName } from "./format";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 import { NzbExportResult } from "./NzbExchange";
@@ -33,8 +33,6 @@ export function useBrowsePage(...args: Parameters<typeof useCatalogPage>): Brows
 export type { BrowsePage, BrowseQuery };
 type Row = FileRowDto | SetRowDto;
 export interface BrowseViewProps {
-  activeCrawls: number | null;
-  followedCount: number | null;
   client: ApiClient;
   query: BrowseQuery;
   page: BrowsePage;
@@ -64,29 +62,39 @@ export interface BrowseViewProps {
   initialSelection?: readonly DecimalId[];
   onImportNzb: () => void;
   onManagePresets?: () => void;
+  /** Where the view controls go, beside the page title. */
+  viewControlsSlot?: HTMLElement | null;
   onSelectionChange?: (projection: "sets" | "files", ids: readonly DecimalId[]) => void;
 }
 
-/** Page-header summary. Every figure comes from a loaded inventory; unknown values show a dash. */
-export function BrowseMetrics({ followedCount, matching, activeCrawls, projection }: {
-  followedCount: number | null; matching: number | null; activeCrawls: number | null; projection: "sets" | "files";
-}) {
-  return <dl className="browse-metrics">
-    <div><GroupsIcon /><dt>Followed groups</dt><dd>{followedCount?.toLocaleString() ?? "—"}</dd></div>
-    <div><FileIcon /><dt>Matching {projection}</dt><dd>{matching?.toLocaleString() ?? "—"}</dd></div>
-    <div><GaugeIcon /><dt>Running crawls</dt><dd>{activeCrawls?.toLocaleString() ?? "—"}</dd></div>
-  </dl>;
-}
-
-interface FrozenManifest extends SelectionResponse { kind: ActionKind; count: number; exportIds?: DecimalId[] }
+interface FrozenManifest extends SelectionResponse { kind: ActionKind; count: number }
 const NO_IDS: readonly DecimalId[] = [];
 function rowId(row: Row) { return "file_id" in row ? row.file_id : row.set_id; }
 function rowKey(row: Row) { return ("file_id" in row ? "file:" : "set:") + rowId(row); }
 function rowName(row: Row) { return "file_id" in row ? fileName(row) : row.title ?? "Set " + row.set_id; }
-const kinds = {
-  download_matching: "Download Matching", download_entire_set: "Download Entire Set",
-  export_nzb: "Export NZB", delete_local_copy: "Delete Local Copy",
-} as const;
+/** What a frozen selection will do, before it is started. */
+function describeManifest(m: FrozenManifest) {
+  const left = (m.excluded_blocked_count ?? 0) + (m.excluded_hidden_count ?? 0);
+  const count = Math.max(0, m.count - left);
+  const known = m.known_bytes ? formatBytes(m.known_bytes) : null;
+  const size = m.unknown_size_count ? (known ? `at least ${known}` : "size unknown") : known;
+  return `${m.kind === "delete_local_copy" ? "Delete the downloaded copies of" : "Download"} ${plural(count, "file")}` + (size && m.kind !== "delete_local_copy" ? ` (${size})?` : "?") +
+    (left ? ` ${plural(left, "hidden or blocked file is", "hidden or blocked files are")} left out.` : "");
+}
+/** Columns of the Details table. Their widths are set in the style sheet, because a long list draws only the rows in view. */
+const COLUMNS: { id: string; label: string; field?: AttributeKey; first?: SortKey["direction"] }[] = [
+  { id: "select", label: "Select" }, { id: "name", label: "Name", field: "filename", first: "asc" },
+  { id: "type", label: "Type", field: "extension", first: "asc" }, { id: "size", label: "Size", field: "size_bytes", first: "desc" },
+  { id: "posted", label: "Posted", field: "post_date_utc", first: "desc" }, { id: "sender", label: "Sender", field: "sender", first: "asc" },
+  { id: "status", label: "Status", field: "completeness", first: "asc" }, { id: "actions", label: "Actions" },
+];
+const VIEW_KEY = "bindiggity.browseView";
+function savedView(): { size: number; collapse: boolean } {
+  try {
+    const { size, collapse } = JSON.parse(localStorage.getItem(VIEW_KEY) ?? "{}") as { size?: unknown; collapse?: unknown };
+    return { size: typeof size === "number" && size >= 160 && size <= 340 ? size : 236, collapse: collapse === true };
+  } catch { return { size: 236, collapse: false }; }
+}
 const MEDIA_ICONS: Record<ContentType, typeof ImageIcon> = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
 
 /** A designed tile for media without a decoded thumbnail. */
@@ -145,8 +153,11 @@ export function BrowseView(props: BrowseViewProps) {
   const [levels, setLevels] = useState(props.threadLevels ?? DEFAULT_THREAD_LEVELS);
   useEffect(() => { if (props.threadLevels) setLevels(props.threadLevels); }, [props.threadLevels]);
   const [allTypes, setAllTypes] = useState(false);
-  const [size, setSize] = useState(236);
-  const [collapse, setCollapse] = useState(false);
+  const [{ size, collapse }, setView] = useState(savedView);
+  useEffect(() => {
+    try { localStorage.setItem(VIEW_KEY, JSON.stringify({ size, collapse })); } catch { /* Storage may be disabled. */ }
+  }, [size, collapse]);
+  const [categoriesOpen, setCategoriesOpen] = useState(false);
   const [manifest, setManifest] = useState<FrozenManifest | null>(null);
   const merged = useRef<{ key: string; id: DecimalId } | null>(null);
   const { query, page, showContentTabs = true } = props;
@@ -162,15 +173,16 @@ export function BrowseView(props: BrowseViewProps) {
     ? { role: "tabpanel", "aria-labelledby": "tab-" + query.ast.content_type }
     : { role: "region", "aria-label": titleCase(query.ast.content_type) + " results" }) };
   return <section className="browse-workspace" aria-label="Browse">
-    {props.catalogUpdatePending && <div className="row-inline"><span role="status">New catalog updates available</span>
-      <button onClick={props.onRefresh}>Refresh</button></div>}
+    {props.catalogUpdatePending && <div className="update-note"><span role="status">New files have arrived.</span>
+      <button type="button" className="link-button" onClick={props.onRefresh}>Show them</button></div>}
     {showContentTabs && <ContentTabs counts={props.contentTypeCounts} value={query.ast.content_type} onChange={content_type => {
       if (content_type !== query.ast.content_type) props.onQueryChange({ ...query, branch: null, ast: { ...query.ast, content_type } });
     }} />}
     <div {...panel}>
-      <QueryControls {...props} grouping={grouping} onGrouping={setGrouping} hierarchy={page.result?.hierarchy ?? []} thumbnailSize={size} onThumbnailSize={setSize}
-        collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? setCollapse : undefined} />
-      <CategoryFacetsPanel {...props} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
+      <QueryControls {...props} grouping={grouping} onGrouping={setGrouping} hierarchy={page.result?.hierarchy ?? []} thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
+        categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
+        collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />
+      <CategoryFacetsPanel {...props} open={categoriesOpen} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
       <Results key={snapshot + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice}
@@ -201,20 +213,24 @@ function Results(props: BrowseViewProps & {
     const folded = collapseDuplicates(result?.items ?? [], row => props.collapse && "file_id" in row ? statuses.get(row.file_id) : undefined);
     const copies = folded.hidden;
     const rows = folded.rows.flatMap(row => unfolded.has(rowId(row)) ? [row, ...copies.get(row)?.copies ?? []] : [row]);
-    const headings = new Map<Row,string>();
+    const headings = new Map<Row, { label: string; count: number }>();
     if (query.ast.projection === "sets" || props.grouping === "None") return {items: rows, headings, copies};
     const groups = new Map<string, Row[]>();
     for (const row of rows) {
       if (!("file_id" in row)) continue;
-      const key = props.grouping === "Sender" ? row.normalized_sender :
-        props.grouping === "Date" ? (row.post_date_utc === null ? null : new Date(row.post_date_utc*1000).toLocaleDateString()) :
+      const key = props.grouping === "Sender" ? row.normalized_sender && senderName(row.normalized_sender) :
+        props.grouping === "Date" ? (row.post_date_utc === null ? null : formatDay(row.post_date_utc)) :
         row.normalized_subject?.replace(/\b\d+\s*(?:of|\/)\s*\d+\b/gi, "#/#");
       const label = key || "Unknown";
       if (!groups.has(label)) groups.set(label, []);
       groups.get(label)!.push(row);
     }
-    for (const [label, members] of groups) headings.set(members[0], label + " · " + members.length + " on this page");
-    return {items: [...groups.values()].flat(), headings, copies};
+    // A heading for one file only repeats it. Days stay in order, so they all keep theirs.
+    const alone = props.grouping === "Date" ? [] : [...groups].filter(([, members]) => members.length === 1).map(([, [row]]) => row);
+    const shown = [...groups].filter(([, members]) => members.length > 1 || props.grouping === "Date");
+    for (const [label, members] of shown) headings.set(members[0], { label, count: members.length });
+    if (shown.length && alone.length) headings.set(alone[0], { label: "Not in a group", count: alone.length });
+    return {items: [...shown.flatMap(([, members]) => members), ...alone], headings, copies};
   }, [result, props.grouping, query.ast.projection, props.collapse, statuses, unfolded]);
   const [selected, setSelected] = useState<DecimalId[]>(props.initialSelection);
   const [singletons, setSingletons] = useState<DecimalId[]>([]);
@@ -223,7 +239,7 @@ function Results(props: BrowseViewProps & {
   const flatPagePending = presentation !== "threaded" && (page.loading || !!page.error || !result);
   const [active, setActive] = useState<string | null>(null);
   const [notice, setNotice] = useState<UndoNotice | null>(null);
-  const [kind, setKind] = useState<ActionKind>("download_matching");
+  const bulkMenu = useId();
   const [presetFiles, setPresetFiles] = useState<DecimalId[] | null>(null);
   const [exported, setExported] = useState<{ ids: DecimalId[]; result: NzbExportDto } | null>(null);
   const { run, busy, error } = useOperation();
@@ -239,12 +255,12 @@ function Results(props: BrowseViewProps & {
   const visibleActive = items.some(r => rowKey(r) === active) ? active : items[0] && rowKey(items[0]);
   const scopeGroup = query.ast.scope.scope === "group" ? props.groups.find(g => g.group_id === (query.ast.scope as { value: string }).value)?.group_name : undefined;
   function toggle(id: DecimalId) {
-    setSelected(prev => prev.includes(id) ? prev.filter(value => value !== id) : [...prev, id]); setNotice(null);
+    setSelected(prev => prev.includes(id) ? prev.filter(value => value !== id) : [...prev, id]); setNotice(null); props.onManifest(null);
   }
   function toggleRow(row: Row) {
     if (query.ast.projection === "sets" && "file_id" in row) {
       setSingletons(ids => ids.includes(row.file_id) ? ids.filter(id => id !== row.file_id) : [...ids, row.file_id]);
-      setNotice(null);
+      setNotice(null); props.onManifest(null);
     } else toggle(rowId(row));
   }
   function focus(key: string | null | undefined) {
@@ -264,7 +280,14 @@ function Results(props: BrowseViewProps & {
         setSelected(previous); setSingletons(previousFiles); setActive(previousActive ?? null); focus(previousActive);
       } });
     }
-    setSelected([]); setSingletons([]);
+    setSelected([]); setSingletons([]); props.onManifest(null);
+  }
+  /** Selects or clears every row of this page. */
+  function selectPage(on: boolean) {
+    const files = items.filter((row): row is FileRowDto => "file_id" in row && query.ast.projection === "sets").map(row => row.file_id);
+    const rows = items.filter(row => query.ast.projection === "files" || "set_id" in row).map(rowId);
+    const merge = (old: DecimalId[], page: DecimalId[]) => on ? [...new Set([...old, ...page])] : old.filter(id => !page.includes(id));
+    setSelected(old => merge(old, rows)); setSingletons(old => merge(old, files)); setNotice(null); props.onManifest(null);
   }
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
@@ -302,27 +325,47 @@ function Results(props: BrowseViewProps & {
     }
     e.preventDefault();
   }
-  async function freeze() {
-    let members = selected;
-    if (selectionProjection === "sets" && selected.length) {
-      if (!result) return;
-      members = await resolveSelectionFiles(client, query, result.meta, selected, kind, () => mounted.current);
-    }
+  /** The files behind the selection. Sets are read from the server. */
+  async function selectedFiles(kind: ActionKind): Promise<DecimalId[]> {
+    const members = selectionProjection === "sets" && selected.length && result
+      ? await resolveSelectionFiles(client, query, result.meta, selected, kind, () => mounted.current) : selected;
     const ids = [...new Set([...members, ...singletons])];
+    if (!ids.length) throw new Error("No files match the selection.");
+    return ids;
+  }
+  /** Fixes the exact files on the server. The question that follows names their number and size. */
+  async function freeze(kind: ActionKind) {
+    const ids = await selectedFiles(kind);
     if (!mounted.current) return;
-    if (!ids.length) throw new Error("No eligible files match the selection.");
     const frozen = await client.createSelection(kind, ids);
-    if (mounted.current) props.onManifest({ ...frozen, kind, count: ids.length, exportIds: kind === "export_nzb" ? ids : undefined });
+    if (mounted.current) props.onManifest({ ...frozen, kind, count: ids.length });
+  }
+  async function execute(manifest: FrozenManifest) {
+    if (manifest.kind === "delete_local_copy") {
+      const outcome = await client.executeSelectionManifest(manifest.manifest_id, { confirmed: true });
+      props.onStatus(`Deleted ${plural(outcome.changed, "local copy", "local copies")}.` + (outcome.failed_local_paths?.length ?
+        ` ${outcome.failed_local_paths.length} could not be deleted.` : ""));
+    } else {
+      const receipt = await client.enqueueManifestDownload(manifest.manifest_id);
+      props.onStatus(downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")}.`));
+    }
+    props.onManifest(null);
+    props.onRefresh();
+  }
+  async function download(file: FileRowDto) {
+    const receipt = await client.enqueueDownload(file.file_id);
+    props.onStatus(downloadStatus(receipt, `Queued ${fileName(file)}.`));
   }
   async function exportNzb(ids: DecimalId[], allowIncomplete = false) {
     const result = await client.exportNzb(ids, allowIncomplete);
     setExported({ ids, result });
-    props.onStatus(result.xml === null ? "Some parts are missing. Review the warnings before exporting." : `Exported ${result.file_count} files to NZB.`);
+    props.onStatus(result.xml === null ? "Some parts are missing. Review the warnings before exporting." : `Exported ${plural(result.file_count, "file")} to NZB.`);
   }
   function renderRow(item: Row, index: number) {
     const heading = headings.get(item);
-    return <Fragment key={rowKey(item)}>{heading && (presentation === "details" ? <tr><th colSpan={5}>{heading}</th></tr> :
-      <h3 className="result-group-heading">{heading}</h3>)}
+    const title = heading && <>{heading.label} <span className="item-count">{plural(heading.count, "file")} on this page</span></>;
+    return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading"><th colSpan={COLUMNS.length} scope="colgroup">{title}</th></tr> :
+      <h3 className="result-group-heading">{title}</h3>)}
       {"set_id" in item && presentation !== "details"
         ? <SetCard key={rowId(item)} set={item} index={index} render={renderItem} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />
         : renderItem(item, index)}</Fragment>;
@@ -331,7 +374,6 @@ function Results(props: BrowseViewProps & {
     const id = rowId(item), name = rowName(item);
     const file = "file_id" in item ? item : null;
     const set = "set_id" in item ? item : null;
-    const singleton = file?.is_singleton && query.ast.projection === "sets" ? <span className="badge">Singleton</span> : null;
     const copyInfo = copies.get(item);
     const unfoldedHere = unfolded.has(id);
     const evidenceBadges = file && <><StatusBadges status={statuses.get(file.file_id)} />
@@ -341,21 +383,21 @@ function Results(props: BrowseViewProps & {
     const isSelected = (file && query.ast.projection === "sets" ? singletons : selected).includes(id);
     const check = <input type="checkbox" disabled={busy} aria-label={`Select ${file ? "file" : "set"} ${name}`}
       checked={isSelected} onChange={() => toggleRow(item)} />;
-    const icon = file ? <FileTypeIcon file={file} showIcons={props.showFileTypeIcons} /> : <LayersIcon />;
     const lead = sample?.[0];
     const sender = file ? file.normalized_sender : lead?.normalized_sender ?? null;
     const posted = file ? file.post_date_utc : sample?.reduce<number | null>((max, f) => f.post_date_utc !== null && (max === null || f.post_date_utc > max) ? f.post_date_utc : max, null) ?? null;
-    const source = file ? file.normalized_sender ?? "Unknown sender" : set?.set_tag ?? "Unknown tag";
-    const evidence = file ? [file.extension?.toUpperCase(), file.known_bytes === null ? null : formatBytes(file.known_bytes),
-      file.completeness === "structurally_complete" ? "Complete" : file.completeness.replaceAll("_", " "),
-      file.availability.replaceAll("_", " ")].filter(Boolean).join(" · ") : `${set!.matching_count} matching of ${set!.eligible_count} eligible`;
-    const title = file ? <button type="button" className="file-title" aria-label={`Preview ${name}`}
-      onClick={() => open(item)}>{name}</button> : <span className="set-title">{name}</span>;
+    const type = file ? file.extension?.replace(/^\./, "").toUpperCase() || "—" : "Set";
+    const size = file ? file.known_bytes === null ? null : formatBytes(file.known_bytes) : plural(set!.eligible_count, "file");
+    const partial = set && set.matching_count < set.eligible_count ? `${set.matching_count.toLocaleString()} of ${set.eligible_count.toLocaleString()} match` : null;
+    // Only a problem is worth a badge. Nearly every file is complete and available.
+    const problems = file ? <><FileProblems file={file} />{evidenceBadges}</> : partial && <span className="badge badge-info">{partial}</span>;
+    const title = file ? <button type="button" className="file-title" aria-label={`Preview ${name}`} title={name}
+      onClick={() => open(item)}>{name}</button> : <span className="set-title" title={name}>{name}</span>;
     const actions = <div className="card-actions">
-      {set && <button type="button" aria-label={`Inspect Set ${name}`} onClick={() => open(item)}><InfoIcon size={16} />Inspect Set</button>}
-      {file && <button type="button" aria-label={"Details for " + name} title="Details" onClick={() => props.onInspect(item)}><InfoIcon size={16} /><span className="visually-hidden">Details</span></button>}
-      {set && <button aria-label={`Browse Set Files ${name}`} type="button" onClick={() => props.onQueryChange({ ...query, branch: null,
-        ast: { ...query.ast, projection: "files", scope: { scope: "set", value: id } } })}><FolderIcon size={16} />Browse Set Files</button>}
+      {file && <button type="button" aria-label={"Download " + name} title="Download" disabled={busy} onClick={() => run(() => download(file))}><DownloadIcon size={16} /></button>}
+      {set && <button aria-label={`Browse Set Files ${name}`} title="Browse the files" type="button" onClick={() => props.onQueryChange({ ...query, branch: null,
+        ast: { ...query.ast, projection: "files", scope: { scope: "set", value: id } } })}><FolderIcon size={16} /></button>}
+      <button type="button" aria-label={(set ? "Inspect Set " : "Details for ") + name} title="Details" onClick={() => set ? open(item) : props.onInspect(item)}><InfoIcon size={16} /></button>
     </div>;
     const key = rowKey(item);
     const attrs = { "data-result": id, "data-row-key": key, "data-inspected": props.inspectorOpen && active === key, tabIndex: visibleActive === key ? 0 : -1,
@@ -367,14 +409,15 @@ function Results(props: BrowseViewProps & {
       },
       onFocus: () => { setActive(key); props.onActiveItem(item); },
       onKeyDown: (e: KeyboardEvent<HTMLElement>) => keydown(e, index) };
-    if (presentation === "details") return <tr key={id} {...attrs}><td>{check}</td><th scope="row"><span className="cell-name">{icon} {title} {singleton}{evidenceBadges}</span></th>
-      <td>{source}</td><td>{file ? <span className="cell-status"><CompletenessBadge file={file} />{[file.extension?.toUpperCase(),
-        file.known_bytes === null ? null : formatBytes(file.known_bytes), file.availability.replaceAll("_", " ")].filter(Boolean).join(" · ")}</span> : evidence}</td>
-      <td>{actions}</td></tr>;
-    const facts = file ? [posted !== null ? relativeAge(posted) : null, file.extension?.replace(/^\./, "").toUpperCase(),
-      file.known_bytes === null ? null : formatBytes(file.known_bytes)] :
-      [posted !== null ? relativeAge(posted) : null, `${set!.eligible_count.toLocaleString()} files`,
-        set!.matching_count < set!.eligible_count ? `${set!.matching_count.toLocaleString()} matching` : null];
+    if (presentation === "details") return <tr key={id} {...attrs}><td className="col-select">{check}</td>
+      <th scope="row"><span className="cell-name">{file ? <FileTypeIcon file={file} showIcons={props.showFileTypeIcons} /> : <LayersIcon />}{title}</span></th>
+      <td className="col-type">{type}</td><td className="col-size">{size ?? "—"}</td>
+      <td className="col-posted" title={posted === null ? undefined : formatUtc(posted)}>{posted === null ? "—" : relativeAge(posted)}</td>
+      <td className="col-sender" title={sender ?? undefined}>{sender ? senderName(sender) : set?.set_tag ?? "—"}</td>
+      <td className="col-status"><span className="cell-status">{problems}</span></td>
+      <td className="col-actions">{actions}</td></tr>;
+    const facts = [posted !== null ? relativeAge(posted) : null, file ? type !== "—" && type : null, size].filter(Boolean);
+    const origin = [sender ? senderName(sender) : set && sample === null ? "…" : "Unknown sender", scopeGroup ? null : set?.set_tag].filter(Boolean).join(" · ");
     return <article key={id} {...attrs} ref={cardRef} className="result-card" data-kind={set ? "set" : file!.content_type}>
       <div className="card-media">
         {cover ?? (file && <Thumb file={file} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />)}
@@ -382,16 +425,10 @@ function Results(props: BrowseViewProps & {
         {actions}
       </div>
       <div className="card-body">
-        <div className="card-title-row">{icon}<strong>{title}</strong>{singleton}
-          {file ? <CompletenessBadge file={file} /> : set!.matching_count < set!.eligible_count &&
-            <span className="badge badge-info">{set!.matching_count} of {set!.eligible_count} match</span>}</div>
-        <div className="card-meta">
-          <span>Sender: <b>{sender ?? (set && sample === null ? "…" : "Unknown")}</b></span>
-          {(scopeGroup || set?.set_tag) && <span>{scopeGroup ? "Group" : "Tag"}: <b>{scopeGroup ?? set?.set_tag}</b></span>}
-        </div>
-        {evidenceBadges && <div className="card-evidence">{evidenceBadges}</div>}
-        <div className="card-facts">{facts.filter(Boolean).map((fact, i) => <span key={i}>{fact}</span>)}</div>
-        {file && file.availability !== "available" && <span className="status-banner">Availability: {file.availability.replaceAll("_", " ")}</span>}
+        <strong className="card-title">{title}</strong>
+        <span className="card-origin" title={sender ?? undefined}>{origin}</span>
+        <div className="card-facts">{facts.map((fact, i) => <span key={i}>{fact}</span>)}</div>
+        <div className="card-evidence">{problems}</div>
       </div>
     </article>;
   }
@@ -399,6 +436,9 @@ function Results(props: BrowseViewProps & {
     query.ast.set_gate || query.ast.scope.scope !== "followed_groups" || !query.ast.include_singletons_in_sets);
   const onboarding = props.providerCount === 0 && !hasConstraints;
   const noun = query.ast.projection === "sets" ? ["set", "sets"] : ["file", "files"];
+  const first = ((page.pageNumber ?? 1) - 1) * query.ast.page_size + 1;
+  const selectedOnPage = items.filter(row => (query.ast.projection === "sets" && "file_id" in row ? singletons : selected).includes(rowId(row))).length;
+  const setTitle = (id: DecimalId) => items.map(row => rowId(row) === id && rowName(row)).find(Boolean) || "Set " + id;
   return <div className="browse-results" aria-busy={page.loading} ref={list}>
     {error && <p role="alert">{error}</p>}
     {exported && <div className="panel export-panel">
@@ -406,7 +446,7 @@ function Results(props: BrowseViewProps & {
         onAllow={() => run(() => exportNzb(exported.ids, true))} />
     </div>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selected={selected} onToggle={toggle}
-      snapshot={publicationKey(result?.meta)} /> : page.loading ? <div className="results-skeleton" role="status"><span className="visually-hidden">Loading catalog.</span>
+      snapshot={publicationKey(result?.meta)} /> : page.loading ? <div className="results-skeleton" data-rows={presentation === "details" || undefined} role="status"><span className="visually-hidden">Loading catalog.</span>
       {Array.from({ length: 8 }, (_, i) => <span key={i} aria-hidden="true" />)}</div> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="540" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
@@ -417,69 +457,86 @@ function Results(props: BrowseViewProps & {
         <p>{hasConstraints ? "Try a different search or remove a filter." : onboarding
           ? "Add a Usenet provider, then follow a group to start indexing." : "Follow a group and crawl it, or import an NZB."}</p>
         <div className="row-inline">
-        {query.ast.scope.scope === "group" && <button onClick={props.onFollowGroup}>Crawl Now in Groups</button>}
-        {onboarding && <button className="primary-btn" onClick={props.onProviders}>Add Provider</button>}
-        {hasConstraints ? <button type="button" className="primary-btn" onClick={() => props.onQueryChange(clearBrowseFilters(query))}>Clear Filters</button> : <>
-          {!onboarding && <button type="button" className="primary-btn" onClick={props.onFollowGroup}>Follow Group</button>}<button type="button" onClick={props.onImportNzb}>Import NZB</button>
+        {query.ast.scope.scope === "group" && <button onClick={props.onFollowGroup}>Crawl now in Groups</button>}
+        {onboarding && <button className="primary-btn" onClick={props.onProviders}>Add provider</button>}
+        {hasConstraints ? <button type="button" className="primary-btn" onClick={() => props.onQueryChange(clearBrowseFilters(query))}>Clear filters</button> : <>
+          {!onboarding && <button type="button" className="primary-btn" onClick={props.onFollowGroup}>Follow a group</button>}<button type="button" onClick={props.onImportNzb}>Import NZB</button>
         </>}</div></div> :
-      result && <><p className="result-count"><strong>{countLabel(result)} {result.total_distinct === 1 ? noun[0] : noun[1]}</strong>
-        <span>(showing {items.length.toLocaleString()})</span>{result.pending && <span role="status">Counting…</span>}<span className="muted">Revision {result.meta.catalog_revision}</span></p>
+      result && <><div className="result-count">
+        {presentation !== "details" && <SelectPage total={items.length} selected={selectedOnPage} disabled={busy} onChange={selectPage} />}
+        <span><strong>{result.items.length ? `${first.toLocaleString()}–${(first + result.items.length - 1).toLocaleString()}` : "0"}</strong> of {countLabel(result)} {result.total_distinct === 1 ? noun[0] : noun[1]}</span>
+        {result.pending && <span role="status">Counting…</span>}</div>
       {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
-        <table className="data-table" aria-label="Browse results"><thead><tr>{["Select", "Name", "Sender / tag", "Status", "Actions"].map(h =>
-          <th key={h} scope="col">{h}</th>)}</tr></thead><tbody>{items.map(renderRow)}</tbody></table></div> :
+        <table className="data-table results-table" aria-label="Browse results">
+          <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>
+          <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} sort={query.ast.sort_keys[0]}
+            onSort={key => props.onQueryChange({ ...query, ast: { ...query.ast, sort_keys: [key] } })}>
+            {column.id === "select" && <SelectPage total={items.length} selected={selectedOnPage} disabled={busy} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
+          <tbody>{items.map(renderRow)}</tbody></table></div> :
         <div className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties}>{items.map(renderRow)}</div>}
       </>}
-    {presentation !== "threaded" && result && <nav className="pagination" aria-label="Pages">
-      <button type="button" disabled={page.loading || !!page.error || !page.previous} onClick={() => page.previous?.()}><ChevronLeftIcon size={16} />Previous Page</button>
-      <span>Page {page.pageNumber ?? 1} · {items.length} of {countLabel(result)} results</span>
-      <button type="button" disabled={page.loading || !!page.error || !page.next} onClick={() => page.next?.()}>Next Page<ChevronRightIcon size={16} /></button></nav>}
+    {presentation !== "threaded" && result && (page.previous || page.next) && <nav className="pagination" aria-label="Pages">
+      <button type="button" disabled={page.loading || !!page.error || !page.previous} onClick={() => page.previous?.()}><ChevronLeftIcon size={16} />Previous page</button>
+      <span>Page {page.pageNumber ?? 1}</span>
+      <button type="button" disabled={page.loading || !!page.error || !page.next} onClick={() => page.next?.()}>Next page<ChevronRightIcon size={16} /></button></nav>}
     {(totalSelected > 0 || manifest) && <section aria-label="Bulk selection" className="bulk-bar">
-      <strong className="bulk-count">{totalSelected} selected</strong>
-      <label>Action <select value={kind} disabled={busy} onChange={e => setKind(e.target.value as ActionKind)}>
-        {Object.entries(kinds).map(([k, label]) => <option key={k} value={k}>{label}</option>)}</select></label>
-      <button type="button" className="primary-btn" disabled={busy || !totalSelected || flatPagePending} onClick={() => run(freeze)}>Freeze Selection Manifest</button>
-      {selectionProjection === "sets" && !singletons.length && selected.length >= 2 && <ConfirmButton label="Merge Selected Sets" confirmLabel="Merge Sets"
+      {manifest ? <div className="bulk-question"><p role="status">{describeManifest(manifest)}</p>
+        <button type="button" className={manifest.kind === "delete_local_copy" ? "danger-btn" : "primary-btn"} disabled={busy}
+          onClick={() => run(() => execute(manifest))}>{manifest.kind === "delete_local_copy" ? "Delete copies" : "Start download"}</button>
+        <button type="button" disabled={busy} onClick={() => props.onManifest(null)}>Cancel</button></div> : <>
+      <strong className="bulk-count">{totalSelected.toLocaleString()} selected</strong>
+      <button type="button" className="primary-btn" disabled={busy || flatPagePending} onClick={() => run(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
+      {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || flatPagePending}
+        onClick={() => setPresetFiles(selected)}>Download with preset…</button>}
+      <button type="button" disabled={busy || flatPagePending} onClick={() => run(async () => exportNzb(await selectedFiles("export_nzb")))}>Export NZB</button>
+      <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || flatPagePending}><MoreIcon size={18} /></button>
+      <div popover="auto" id={bulkMenu} className="panel browse-popover menu-popover" aria-label="More actions">
+        {selectionProjection === "sets" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
+          onClick={() => run(() => freeze("download_entire_set"))}>Download whole sets, without the filters…</button>}
+        {selectionProjection === "files" && selected.length > 0 && typeof client.exportFilesCsv === "function" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
+          onClick={() => run(async () => {
+            const link = document.createElement("a");
+            link.href = "data:text/csv;charset=utf-8," + encodeURIComponent(await client.exportFilesCsv(selected));
+            link.download = "bindiggity-files.csv"; link.click();
+            props.onStatus(`Exported the details of ${plural(selected.length, "file")}.`);
+          })}>Export the list as CSV</button>}
+        <button type="button" className="menu-danger" popoverTarget={bulkMenu} popoverTargetAction="hide"
+          onClick={() => run(() => freeze("delete_local_copy"))}>Delete downloaded copies…</button>
+      </div>
+      {selectionProjection === "sets" && !singletons.length && selected.length >= 2 && <ConfirmButton label="Merge sets…" confirmLabel="merge" variant="default"
         target={JSON.stringify(selected)} disabled={busy || page.loading || !!page.error}
-        description={`Merge source sets ${selected.slice(1).join(", ")} into target set ${selected[0]}? Source set identities will be lost.`}
+        description={`Merge ${plural(selected.length, "set")} into “${setTitle(selected[0])}”? The others stop being separate sets.`}
         onConfirm={() => run(async () => {
           const r = await client.mergeSets(selected[0], selected.slice(1));
           if (!mounted.current) return;
           props.onMerged(r.target_set_id, r.meta); setSelected([r.target_set_id]); props.onInspectSet(r.target_set_id); props.onRefresh();
         })} />}
-      {selectionProjection === "files" && selected.length > 0 && <button type="button" disabled={busy || flatPagePending} onClick={() => run(() => exportNzb(selected))}>Export Selected NZB</button>}
-      {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || flatPagePending}
-        onClick={() => setPresetFiles(selected)}>Download with Preset…</button>}
-      {selectionProjection === "files" && selected.length > 0 && typeof client.exportFilesCsv === "function" && <button type="button" disabled={busy || flatPagePending}
-        onClick={() => run(async () => {
-          const link = document.createElement("a");
-          link.href = "data:text/csv;charset=utf-8," + encodeURIComponent(await client.exportFilesCsv(selected));
-          link.download = "bindiggity-files.csv"; link.click();
-          props.onStatus(`Exported details of ${selected.length} files.`);
-        })}>Export Details (CSV)</button>}
-      {manifest && <div className="manifest-receipt"><span>Manifest {manifest.manifest_id} · {manifest.count} files · {manifest.kind} · Digest {manifest.digest_hex}
-        {" "}· Revision {manifest.meta.catalog_revision} · Policy {manifest.meta.policy_generation} · Version {manifest.meta.semantic_version}</span>
-        {manifest.known_bytes !== undefined && <span>Known size {formatBytes(manifest.known_bytes)}</span>}
-        {manifest.unknown_size_count !== undefined && <span>Unknown size {manifest.unknown_size_count.toLocaleString()}</span>}
-        {manifest.excluded_blocked_count !== undefined && <span>Excluded blocked {manifest.excluded_blocked_count.toLocaleString()}</span>}
-        {manifest.excluded_hidden_count !== undefined && <span>Excluded hidden {manifest.excluded_hidden_count.toLocaleString()}</span>}
-        {manifest.exportIds && <button disabled={busy} onClick={() => run(() => exportNzb(manifest.exportIds!))}>Export NZB</button>}
-        {manifest.kind === "delete_local_copy" && <ConfirmButton label="Execute Local Copy Deletion" target={manifest.manifest_id}
-          description={`Delete local copies for manifest ${manifest.manifest_id}?`} onConfirm={async () => {
-            const outcome = await client.executeSelectionManifest(manifest.manifest_id, { confirmed: true });
-            props.onStatus(`Deleted ${outcome.changed} local copies.` + (outcome.failed_local_paths?.length ?
-              ` ${outcome.failed_local_paths.length} paths could not be deleted.` : ""));
-            props.onManifest(null); props.onRefresh();
-          }} />}
-        <button type="button" className="primary-btn" disabled={busy || !["download_matching", "download_entire_set"].includes(manifest.kind)} onClick={() => run(async () => {
-          const r = await client.enqueueManifestDownload(manifest.manifest_id); props.onStatus(downloadStatus(r, `Queued ${r.jobs.length} download jobs.`)); if (r.jobs.length || !r.already_downloaded?.length) props.onRefresh();
-        })}>Queue Manifest Downloads</button></div>}
-      {totalSelected > 0 && <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
-        disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>}
+      <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
+        disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button></>}
     </section>}
     {notice && <UndoToast {...notice} onDismiss={() => setNotice(null)} />}
     {presetFiles && <PresetDownloadDialog client={client} fileIds={presetFiles} onClose={() => setPresetFiles(null)}
       onManage={props.onManagePresets} onQueued={jobs => { props.onStatus(`Queued ${jobs.length} download jobs.`); props.onRefresh(); }} />}
   </div>;
+}
+
+function SelectPage({ total, selected, disabled, onChange }: { total: number; selected: number; disabled: boolean; onChange: (on: boolean) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const some = selected > 0 && selected < total;
+  useLayoutEffect(() => { if (input.current) input.current.indeterminate = some; }, [some]);
+  return <input type="checkbox" ref={input} aria-label="Select all on this page" title="Select all on this page" disabled={disabled || !total}
+    checked={total > 0 && selected === total} onChange={e => onChange(e.target.checked)} />;
+}
+
+function ColumnHead({ column, sort, onSort, children }: {
+  column: typeof COLUMNS[number]; sort?: SortKey; onSort: (key: SortKey) => void; children?: ReactNode;
+}) {
+  const { id, label, field, first = "asc" } = column;
+  const current = field && sort?.field === field ? sort.direction : null;
+  if (!field) return <th scope="col" className={"col-" + id}>{children || null}<span className="visually-hidden">{label}</span></th>;
+  return <th scope="col" className={"col-" + id} aria-sort={current ? (current === "asc" ? "ascending" : "descending") : undefined}>
+    <button type="button" className="sort-head" title={`Sort by ${label.toLowerCase()}`} onClick={() => onSort({ field, null_ordering: "unknown_last",
+      direction: current ? (current === "asc" ? "desc" : "asc") : first })}>{label}{current === "asc" ? <ChevronUpIcon size={14} /> : current === "desc" ? <ChevronDownIcon size={14} /> : null}</button></th>;
 }
 
 function SetCard({ set, index, render, client, showIcons, width }: {

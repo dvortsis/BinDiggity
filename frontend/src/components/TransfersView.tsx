@@ -8,7 +8,7 @@ import { NzbArchivesView } from "./WorkflowViews";
 import { SectionTabs, ReadStatus, useResource } from "./WorkspacePanels";
 import { downloadStatus, useOperation } from "./FileDetails";
 import { ConfirmButton } from "./ConfirmButton";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 import { activeJob, type TransfersInventory, type TransferTab } from "./useTransfers";
 import { HistoryPanel } from "./FileEvidence";
 import { PresetsPanel, PRIORITIES } from "./PresetDownloads";

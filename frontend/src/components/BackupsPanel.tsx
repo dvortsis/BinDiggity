@@ -3,7 +3,7 @@ import type { ApiClient } from "../api";
 import type { AutomationSwitchDto, BackupPolicyDto, BackupReceiptDto, BackupsResponse, BackupKindStatusDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 
 const REFRESH_MS = 15_000;

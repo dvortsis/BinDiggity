@@ -1,7 +1,7 @@
 import type { ApiClient } from "../api";
 import type { PlaybackPolicyDto } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
 const CHOICES: ReadonlyArray<[keyof PlaybackPolicyDto, string, string]> = [

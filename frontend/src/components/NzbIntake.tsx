@@ -3,7 +3,7 @@ import { type ApiClient, errorText } from "../api";
 import type { ContentType, DecimalId, NzbDocument, NzbNewsgroup, NzbPreviewDto } from "../contracts";
 import { UploadIcon } from "./Icons";
 import { readNzbFile } from "./NzbExchange";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 /** The most files one drop or one choice adds. */
 export const MAX_NZB_FILES_AT_ONCE = 20;

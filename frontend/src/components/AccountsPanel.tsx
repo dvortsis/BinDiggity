@@ -5,7 +5,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { ConnectionReport, useStoppableTest } from "./ConnectionTest";
 import { useOperation } from "./FileDetails";
 import { RefreshIcon } from "./Icons";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
 const GB = 1e9;

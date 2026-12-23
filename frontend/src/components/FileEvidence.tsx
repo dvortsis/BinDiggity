@@ -4,7 +4,7 @@ import type { ContentType, DecimalId, FileRowDto, FileStatusDto, MediaFactsDto }
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { mediaFactRows } from "./mediaFields";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 
 /** The server checks at most this many files at once. */

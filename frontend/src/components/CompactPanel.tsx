@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { type ApiClient, errorText } from "../api";
 import type { CompactEndedDto, CompactPlanDto, CompactProgressDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 import { useResource } from "./WorkspacePanels";
 
 const POLL_MS = 1500;

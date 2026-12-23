@@ -8,7 +8,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { Modal } from "./interaction";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const dimensions: Record<FacetDimension, string> = {
@@ -153,8 +153,7 @@ interface FacetProps {
   onStatus?: (message: string) => void; snapshot?: string;
 }
 
-export function CategoryFacetsPanel(props: FacetProps) {
-  const [open, setOpen] = useState(false);
+export function CategoryFacetsPanel({ open, ...props }: FacetProps & { open: boolean }) {
   const [dimension, setDimension] = useState<FacetDimension>("content_type");
   const [revision, refresh] = useState(0);
   const undo = useUndoNotice();
@@ -164,17 +163,14 @@ export function CategoryFacetsPanel(props: FacetProps) {
   }, [currentType]);
   const contentType = dimension === "content_type" ? null : props.query.ast.content_type;
   const request = JSON.stringify({ ...groupedFilter(props.query, contentType), dimensions: [dimension] });
-  return <section className="category-panel panel" aria-label="Categories">
-    <button className="pill" aria-expanded={open} onClick={() => setOpen(!open)}>Categories</button>
-    {open && <>
-      <div className="facet-dimensions" role="group" aria-label="Category dimension">{Object.entries(dimensions).filter(([key]) => !mediaKeys.includes(key) ||
+  return <>{open && <section className="category-panel panel" aria-label="Categories">
+      <div className="facet-dimensions segmented-control" role="group" aria-label="Category dimension">{Object.entries(dimensions).filter(([key]) => !mediaKeys.includes(key) ||
         mediaGroupsFor(props.query.ast.content_type).includes(key as MediaGroupKey)).map(([key, text]) =>
         <button key={key} aria-pressed={key === dimension} onClick={() => setDimension(key as FacetDimension)}>{text}</button>)}</div>
       <FacetBuckets key={JSON.stringify([request, props.snapshot, revision])} {...props} dimension={dimension}
         request={request} contentType={contentType} scope={props.query.ast.scope}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} onRefresh={() => { refresh(n => n + 1); props.onRefresh(); }} />
-    </>}{undo.toast}
-  </section>;
+    </section>}{undo.toast}</>;
 }
 
 function FacetBuckets(props: FacetProps & CategoryContext & { request: string; dimension: FacetDimension }) {

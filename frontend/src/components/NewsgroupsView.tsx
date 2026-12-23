@@ -4,7 +4,7 @@ import type { DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, GroupRe
 import { GroupCrawl } from "./GroupCrawl";
 import { useCrawlQueue } from "./crawlQueue";
 import { Modal } from "./interaction";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { useOperation } from "./FileDetails";
 import { ReadStatus } from "./WorkspacePanels";

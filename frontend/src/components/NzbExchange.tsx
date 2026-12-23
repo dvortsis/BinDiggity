@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { DecimalId, NzbDocument, NzbExportDto, NzbExportReportDto, SupplementalProposalDto } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 /** Above this, an NZB is sent and saved as a file instead of being shown as text. */
 const MAX_SHOWN_XML = 1024 * 1024;

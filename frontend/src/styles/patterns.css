@@ -162,14 +162,6 @@
 /* ---- Home: every card's link sits on the same line. ---- */
 .home-card { grid-template-rows: auto auto 1fr auto; }
 
-/* ---- Browse: the closed category picker is a button, not an empty panel. ---- */
-.category-panel:not(:has(> [aria-expanded="true"])) { padding: 0; border: 0; background: none; box-shadow: none; }
-.category-panel:not(:has(> [aria-expanded="true"]))::before { content: none; }
-/* Six filters, the sort order and Save search share one row down to a 1440 px window. */
-@container canvas (720px <= width < 1300px) {
-  .filter-row .toolbar-end > .toolbar-label, .filter-row > .pill-select > svg:first-child { display: none; }
-}
-
 .usage-card { grid-template-columns: minmax(0, 1fr); }
 .job-details[open] { grid-template-columns: minmax(0, 1fr); }
 .job-details label > input { width: 100%; }

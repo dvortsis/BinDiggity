@@ -9,7 +9,7 @@ import { CompletenessBadge, FileTypeIcon, fileName, PhotoThumbnail, relativeAge 
 import { MEDIA_GROUP_LABELS } from "./mediaFields";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { editableTarget, ignoreKey } from "./interaction";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File Type", extension: "Extension",

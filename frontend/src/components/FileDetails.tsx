@@ -4,7 +4,7 @@ import type { ArchiveEntryDto, DecimalId, DownloadReceiptDto, FileRowDto } from 
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { ConfirmButton } from "./ConfirmButton";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
 import type { UndoNotice } from "./UndoToast";
@@ -45,14 +45,22 @@ export function relativeAge(utcSeconds: number, now = Date.now() / 1000): string
 const COMPLETENESS: Record<string, { label: string; tone: string }> = {
   structurally_complete: { label: "Complete", tone: "success" },
   known_incomplete: { label: "Incomplete", tone: "warning" },
-  unknown: { label: "Unverified", tone: "neutral" },
+  unknown: { label: "Not checked", tone: "neutral" },
 };
 /** Structural completeness from the catalog. It is not a trust or spam judgement. */
 export function CompletenessBadge({ file }: { file: Pick<FileRowDto, "completeness"> }) {
   const entry = COMPLETENESS[file.completeness] ?? { label: file.completeness.replaceAll("_", " "), tone: "neutral" };
   const Icon = entry.tone === "success" ? CheckCircleIcon : entry.tone === "warning" ? AlertIcon : InfoIcon;
-  return <span className={"badge status-badge tone-" + entry.tone} title="Structural completeness"><Icon size={16} />{entry.label}</span>;
+  return <span className={"badge status-badge tone-" + entry.tone} title="Whether every part of the file was posted"><Icon size={16} />{entry.label}</span>;
 }
+
+/** What stands in the way of a file: missing parts, or a provider that no longer has it. Nothing for a good file. */
+export function FileProblems({ file }: { file: Pick<FileRowDto, "completeness" | "availability"> }) {
+  const gone = file.availability !== "available" && file.availability !== "unknown";
+  return <>{file.completeness === "known_incomplete" && <CompletenessBadge file={file} />}
+    {gone && <span className="badge badge-warning status-badge">{sentence(file.availability)}</span>}</>;
+}
+const sentence = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ");
 
 /** The smaller of the two stored sizes that is sharp at `width` CSS pixels on this screen. */
 export function thumbnailEdge(width: number, pixelRatio = window.devicePixelRatio || 1): 256 | 512 {

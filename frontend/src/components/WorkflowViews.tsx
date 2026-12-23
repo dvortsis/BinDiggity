@@ -8,7 +8,7 @@ import type {
 import { ArchivePasswords } from "./ArchivePasswords";
 import { NzbExportResult, SupplementalNzb } from "./NzbExchange";
 import { type BrowseGroup, type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 
 export function validTargetId(value: string) {
   const digits = value.trim().replace(/^0+/, "");
