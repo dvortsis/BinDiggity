@@ -118,6 +118,9 @@ impl Scheduler {
     }
 
     fn tick(&self) -> Result<(), ContractError> {
+        if self.state.catalog.is_compacting() {
+            return Ok(());
+        }
         let elapsed = self.inner.lock().expect("scheduler lock").started.elapsed();
         self.pass(elapsed, utc_now())
     }

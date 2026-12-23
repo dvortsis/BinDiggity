@@ -98,7 +98,7 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   --border-soft: color-mix(in srgb, var(--border) 55%, var(--surface));
 }
 [data-skin="modern"] .home-hero h2 { font-style: normal; font-weight: 750; }
-h1[tabindex="-1"]:focus:not(:focus-visible) { outline: none; box-shadow: none; }
+:is(h1, h2)[tabindex="-1"]:focus:not(:focus-visible) { outline: none; box-shadow: none; }
 
 /* Match the base button's specificity so component and state styles take precedence. */
 :where(main, dialog) button:where(:not(

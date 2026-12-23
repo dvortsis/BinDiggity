@@ -53,6 +53,13 @@ impl BackupRuns {
         self.stop.store(true, Ordering::Release);
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     fn set_running(&self, running: Option<Running>) {
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = running;
     }
@@ -169,6 +176,9 @@ pub fn back_up_catalog(state: &AppState, now: i64) -> Result<(), ContractError> 
         return Ok(());
     };
     let kind = BackupKind::Full;
+    if state.catalog.is_compacting() {
+        return Ok(());
+    }
     if !daily_switch(state, "auto_backup_full")?
         || !backup_upkeep::is_due(&state.catalog, kind, now)?
     {

@@ -70,6 +70,7 @@ pub struct AppState {
     /// What stopped automatic scans at the scheduler's last pass.
     pub(crate) scan_hold: std::sync::Mutex<Option<crate::scheduler::ScanHold>>,
     pub(crate) backups: crate::backups_api::BackupRuns,
+    pub(crate) compact: crate::compact_api::CompactState,
 }
 
 impl AppState {
@@ -104,6 +105,7 @@ impl AppState {
             playback: Default::default(),
             scan_hold: Default::default(),
             backups: Default::default(),
+            compact: Default::default(),
         }))
     }
 
@@ -391,6 +393,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/decision-evidence", get(decision_evidence))
         .route("/api/v1/prefetch", post(prefetch))
         .merge(crate::backups_api::router())
+        .merge(crate::compact_api::router())
         .merge(crate::retention::router())
         .merge(crate::schedule_api::router())
         .merge(crate::playback_api::router())
@@ -1938,6 +1941,9 @@ fn contract_err_response(err: ContractError) -> Response {
         ContractError::StaleRevision => (StatusCode::CONFLICT, "stale_revision"),
         ContractError::ExternalFileConflict(_) => (StatusCode::CONFLICT, "conflict"),
         ContractError::Unauthorized(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        _ if crate::failure_text::is_catalog_busy(&err) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "catalog_busy")
+        }
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
     json_error(status, code, crate::failure_text::response(&err))

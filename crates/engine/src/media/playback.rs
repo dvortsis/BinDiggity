@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
-const POLICY_KEY: &str = "playback_policy";
+pub(crate) const POLICY_KEY: &str = "playback_policy";
 /// Larger pictures are refused instead of decoded.
 const MAX_PIXELS: u64 = 8192 * 4352;
 
@@ -139,7 +139,7 @@ impl Default for PlaybackPolicy {
 
 impl PlaybackPolicy {
     pub fn load(catalog: &SqliteCatalog) -> Result<Self, ContractError> {
-        Ok(crate::settings::read(&catalog.lock()?.conn, POLICY_KEY)?.unwrap_or_default())
+        Ok(crate::settings::read(&*catalog.checkout_reader()?, POLICY_KEY)?.unwrap_or_default())
     }
 
     pub fn save(&self, catalog: &SqliteCatalog) -> Result<(), ContractError> {

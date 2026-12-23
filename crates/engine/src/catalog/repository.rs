@@ -1,7 +1,7 @@
 use super::ingest::IngestCounts;
 use super::{
-    CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, content_type_name,
-    open_contained_read_connection,
+    CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, containment,
+    content_type_name, open_contained_read_connection,
 };
 use bindiggity_contracts::{
     CURRENT_SEMANTIC_VERSION, ContentType, ContractError, EpochId, FileId, GroupId, MembershipId,
@@ -10,7 +10,9 @@ use bindiggity_contracts::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 pub(crate) fn persistence(error: impl std::fmt::Display) -> ContractError {
     ContractError::Persistence(error.to_string())
@@ -58,13 +60,84 @@ pub struct SqliteCatalog {
     thread_revisions: Mutex<Option<ThreadRevisionState>>,
     catalog_dir: PathBuf,
     pub(super) config: CatalogRuntimeConfig,
-    reader_slots: Mutex<Vec<Option<Connection>>>,
-    reader_available: Condvar,
+    readers: Mutex<Readers>,
+    readers_changed: Condvar,
     pub(super) aggregates: super::aggregate::Aggregates,
     /// Held while something writes a second copy of the whole catalog.
     copying: Mutex<()>,
+    /// `WRITABLE`, `COMPACTING` or `CLOSED`.
+    writing: AtomicU8,
     /// Only used while holding the writer.
     pub(crate) messages: super::message_index::Messages,
+}
+
+const WRITABLE: u8 = 0;
+const COMPACTING: u8 = 1;
+/// The catalog could not be opened again after its file was replaced.
+const CLOSED: u8 = 2;
+
+/// Starts the message of every write that is refused while the catalog is compacted.
+pub const CATALOG_BUSY: &str = "CatalogBusy";
+
+struct Readers {
+    /// One entry for each connection of the pool that nobody uses. `None` is opened on demand.
+    idle: Vec<Option<Connection>>,
+    /// Read connections outside the pool.
+    dedicated: usize,
+    /// New readers wait, because the catalog file is being replaced.
+    held: bool,
+}
+
+/// No connection reads the catalog while this exists. Requests for one wait.
+pub(super) struct ReadersClosed<'a>(&'a SqliteCatalog);
+
+impl Drop for ReadersClosed<'_> {
+    fn drop(&mut self) {
+        self.0.readers().held = false;
+        self.0.readers_changed.notify_all();
+    }
+}
+
+/// Every write is refused at once while this exists.
+pub(super) struct WritesRefused<'a>(&'a SqliteCatalog);
+
+impl Drop for WritesRefused<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.writing.compare_exchange(
+            COMPACTING,
+            WRITABLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// A read connection of its own, for work that is too long for the pool.
+pub struct DedicatedReader<'a> {
+    catalog: &'a SqliteCatalog,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for DedicatedReader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("open reader")
+    }
+}
+
+impl std::ops::DerefMut for DedicatedReader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("open reader")
+    }
+}
+
+impl Drop for DedicatedReader<'_> {
+    fn drop(&mut self) {
+        drop(self.conn.take());
+        self.catalog.readers().dedicated -= 1;
+        self.catalog.readers_changed.notify_all();
+    }
 }
 
 #[derive(Debug)]
@@ -167,13 +240,9 @@ impl Drop for PooledReader<'_> {
     fn drop(&mut self) {
         // Closing a connection also rolls back an abandoned transaction.
         let reusable = self.conn.take().filter(|c| c.is_autocommit());
-        let mut slots = self
-            .catalog
-            .reader_slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        slots.push(reusable);
-        self.catalog.reader_available.notify_one();
+        self.catalog.readers().idle.push(reusable);
+        // Not only one, because the wait for idle readers uses the same signal.
+        self.catalog.readers_changed.notify_all();
     }
 }
 
@@ -556,21 +625,35 @@ impl SqliteCatalog {
         catalog_dir: &Path,
         config: CatalogRuntimeConfig,
     ) -> Result<Self, ContractError> {
-        let mut handle = super::containment::open_configured_catalog(catalog_dir, &config)?;
-        let thread_revisions = Self::upgrade(&mut handle.conn, || {
-            Ok(crate::storage::lifecycle::volume_space(catalog_dir)?.1)
-        })?;
+        super::compact::finish_interrupted(catalog_dir)?;
+        let (handle, thread_revisions) = Self::open_writer(catalog_dir, &config)?;
         Ok(Self {
             handle: Mutex::new(handle),
             messages: super::message_index::Messages::new(catalog_dir),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
-            reader_slots: Mutex::new((0..config.read_pool_size).map(|_| None).collect()),
-            reader_available: Condvar::new(),
+            readers: Mutex::new(Readers {
+                idle: (0..config.read_pool_size).map(|_| None).collect(),
+                dedicated: 0,
+                held: false,
+            }),
+            readers_changed: Condvar::new(),
             copying: Mutex::new(()),
+            writing: AtomicU8::new(WRITABLE),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
             config,
         })
+    }
+
+    fn open_writer(
+        catalog_dir: &Path,
+        config: &CatalogRuntimeConfig,
+    ) -> Result<(ContainedCatalogHandle, ThreadRevisionState), ContractError> {
+        let mut handle = containment::open_configured_catalog(catalog_dir, config)?;
+        let thread_revisions = Self::upgrade(&mut handle.conn, || {
+            Ok(crate::storage::lifecycle::volume_space(catalog_dir)?.1)
+        })?;
+        Ok((handle, thread_revisions))
     }
 
     /// Bring the catalog to the current schema in one transaction. Whatever stops it
@@ -760,13 +843,129 @@ impl SqliteCatalog {
         Ok(thread_revisions)
     }
 
-    #[cfg(test)]
     pub(crate) fn catalog_dir(&self) -> &Path {
         &self.catalog_dir
     }
 
-    pub fn open_dedicated_read_connection(&self) -> Result<Connection, ContractError> {
-        open_contained_read_connection(&self.catalog_dir, &self.config)
+    pub(crate) fn db_path(&self) -> PathBuf {
+        self.catalog_dir.join(containment::CATALOG_FILE)
+    }
+
+    fn readers(&self) -> MutexGuard<'_, Readers> {
+        self.readers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn open_dedicated_read_connection(&self) -> Result<DedicatedReader<'_>, ContractError> {
+        let mut readers = self
+            .readers_changed
+            .wait_while(self.readers(), |r| r.held)
+            .unwrap_or_else(|e| e.into_inner());
+        readers.dedicated += 1;
+        drop(readers);
+        let mut reader = DedicatedReader {
+            catalog: self,
+            conn: None,
+        };
+        reader.conn = Some(open_contained_read_connection(
+            &self.catalog_dir,
+            &self.config,
+        )?);
+        Ok(reader)
+    }
+
+    /// Closes every read connection. A reader in use is waited for, and readers that are asked
+    /// for meanwhile wait too, but only for `TRY` at a time so that browsing never stops for long.
+    pub(super) fn close_readers(
+        &self,
+        go_on: impl Fn() -> Result<(), ContractError>,
+    ) -> Result<ReadersClosed<'_>, ContractError> {
+        const TRY: Duration = Duration::from_secs(3);
+        const PAUSE: Duration = Duration::from_secs(2);
+        const GIVE_UP: Duration = Duration::from_secs(300);
+        let started = Instant::now();
+        loop {
+            go_on()?;
+            let mut readers = self.readers();
+            readers.held = true;
+            let closed = ReadersClosed(self);
+            readers = self
+                .readers_changed
+                .wait_timeout_while(readers, TRY, |r| {
+                    r.idle.len() < self.config.read_pool_size || r.dedicated > 0
+                })
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            if readers.idle.len() == self.config.read_pool_size && readers.dedicated == 0 {
+                readers.idle.iter_mut().for_each(|conn| *conn = None);
+                return Ok(closed);
+            }
+            drop(readers);
+            drop(closed);
+            if started.elapsed() > GIVE_UP {
+                return Err(persistence("the catalog stayed in use by a long search"));
+            }
+            std::thread::sleep(PAUSE);
+        }
+    }
+
+    pub(super) fn refuse_writes(&self) -> WritesRefused<'_> {
+        self.writing.store(COMPACTING, Ordering::Release);
+        WritesRefused(self)
+    }
+
+    /// Whether writes are refused because the catalog is being compacted.
+    pub fn is_compacting(&self) -> bool {
+        self.writing.load(Ordering::Acquire) == COMPACTING
+    }
+
+    fn check_writable(&self) -> Result<(), ContractError> {
+        match self.writing.load(Ordering::Acquire) {
+            WRITABLE => Ok(()),
+            COMPACTING => Err(persistence(format!(
+                "{CATALOG_BUSY}: the catalog is being compacted"
+            ))),
+            _ => Err(persistence(
+                "the catalog is closed; it opens again when the application is restarted",
+            )),
+        }
+    }
+
+    /// Closes the writer, lets `replace` work on the closed files, and opens the catalog again.
+    /// When that fails, `undo` puts the files back and the catalog is opened once more.
+    /// Hold `ReadersClosed` and `WritesRefused`.
+    pub(super) fn with_catalog_closed(
+        &self,
+        replace: impl FnOnce() -> Result<(), ContractError>,
+        undo: impl FnOnce() -> Result<(), ContractError>,
+    ) -> Result<(), ContractError> {
+        let mut handle = self
+            .handle
+            .lock()
+            .map_err(|_| persistence("catalog lock poisoned"))?;
+        let unused = Connection::open_in_memory().map_err(persistence)?;
+        if let Err((conn, err)) = std::mem::replace(&mut handle.conn, unused).close() {
+            handle.conn = conn;
+            return Err(persistence(err));
+        }
+        let mut reopen = || {
+            let (opened, revisions) = Self::open_writer(&self.catalog_dir, &self.config)?;
+            *handle = opened;
+            *self
+                .thread_revisions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(revisions);
+            Ok(())
+        };
+        let Err(err) = replace().and_then(|()| reopen()) else {
+            return Ok(());
+        };
+        if let Err(fatal) = undo().and_then(|()| reopen()) {
+            self.writing.store(CLOSED, Ordering::Release);
+            return Err(persistence(format!(
+                "{err}; the catalog could not be opened again: {fatal}"
+            )));
+        }
+        Err(err)
     }
 
     /// Only one copy of the whole catalog is written at a time, because each needs its size in
@@ -784,23 +983,22 @@ impl SqliteCatalog {
     }
 
     pub fn checkout_reader(&self) -> Result<PooledReader<'_>, ContractError> {
-        let slots = self
-            .reader_slots
-            .lock()
-            .map_err(|_| persistence("reader pool poisoned"))?;
-        let mut slots = self
-            .reader_available
-            .wait_while(slots, |s| s.is_empty())
-            .map_err(|_| persistence("reader pool poisoned"))?;
-        let conn = slots.pop().expect("available reader slot");
-        drop(slots);
+        let mut readers = self
+            .readers_changed
+            .wait_while(self.readers(), |r| r.held || r.idle.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        let conn = readers.idle.pop().expect("available reader");
+        drop(readers);
         // The guard returns the capacity even if opening the connection fails.
         let mut reader = PooledReader {
             catalog: self,
             conn,
         };
         if reader.conn.is_none() {
-            reader.conn = Some(self.open_dedicated_read_connection()?);
+            reader.conn = Some(open_contained_read_connection(
+                &self.catalog_dir,
+                &self.config,
+            )?);
         }
         Ok(reader)
     }
@@ -822,6 +1020,15 @@ impl SqliteCatalog {
     }
 
     pub(crate) fn lock(&self) -> Result<CatalogWriter<'_>, ContractError> {
+        self.check_writable()?;
+        let writer = self.writer()?;
+        // Compacting may have started while this waited for its turn.
+        self.check_writable()?;
+        Ok(writer)
+    }
+
+    /// The writer, also while writes are refused.
+    pub(super) fn writer(&self) -> Result<CatalogWriter<'_>, ContractError> {
         let handle = self
             .handle
             .lock()
@@ -964,8 +1171,14 @@ impl SqliteCatalog {
             .map_err(persistence)
     }
 
+    /// Fails when the catalog is not open. Compacting it is not a failure: a health check that
+    /// restarted the application then would only undo the work.
     pub fn runtime_info(&self) -> Result<SqliteRuntimeInfo, ContractError> {
-        Ok(self.lock()?.runtime.clone())
+        let runtime = self.writer()?.runtime.clone();
+        if !self.is_compacting() {
+            self.check_writable()?;
+        }
+        Ok(runtime)
     }
 
     /// Idempotently enrolls a provider endpoint, newsgroup, and active epoch for ingestion.
@@ -1875,8 +2088,8 @@ impl SqliteCatalog {
     }
 
     pub fn local_copies_of(&self, file_id: FileId) -> Result<Vec<LocalCopyRow>, ContractError> {
-        let handle = self.lock()?;
-        let mut stmt = handle.conn.prepare_cached(
+        let reader = self.checkout_reader()?;
+        let mut stmt = reader.prepare_cached(
             "SELECT local_copy_id, file_id, managed_rel_path, blake3_hex, byte_size, state, verified_at_utc
              FROM local_copies WHERE file_id=? ORDER BY local_copy_id DESC"
         ).map_err(persistence)?;

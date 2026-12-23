@@ -296,8 +296,7 @@ fn build_prune_sets(
 impl SqliteCatalog {
     pub fn ui_preferences(&self) -> Result<serde_json::Value, ContractError> {
         let row: Option<String> = self
-            .lock()?
-            .conn
+            .checkout_reader()?
             .query_row(
                 "SELECT user_value_json FROM settings WHERE key='ui_preferences'",
                 [],
