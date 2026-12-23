@@ -154,12 +154,11 @@ pub struct GroupReadBack {
 
 impl GroupReadBack {
     fn unfinished(&self, keep_days: Option<u32>) -> bool {
-        match self.progress.reached {
-            Reached::More => true,
-            Reached::Start => false,
-            // Posts are kept longer than they were.
-            Reached::KeepLimit => keep_days.is_none_or(|days| Some(days) > self.keep_days),
-        }
+        // Posts are kept longer than they were, so removed ones are read again.
+        let kept_longer = self
+            .keep_days
+            .is_some_and(|old| keep_days.is_none_or(|days| days > old));
+        self.progress.reached == Reached::More || kept_longer
     }
 
     /// When the next part is due, while there is more to read. With a limit, refreshes keep
@@ -530,6 +529,7 @@ mod tests {
         assert!(limited.wants_older(epoch, Some(14), 1_000 + RECHECK_KEPT_SECS));
         assert!(limited.wants_older(EpochId(5), Some(14), 5_000));
         assert!(!read(Reached::Start, None).is_due(None, false, 5_000));
+        assert!(read(Reached::Start, Some(14)).is_due(None, false, 5_000));
         let more = read(Reached::More, None);
         assert!(more.is_due(None, false, 1_000));
         assert!(!more.is_due(None, true, 1_299));

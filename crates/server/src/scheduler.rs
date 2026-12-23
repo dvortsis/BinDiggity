@@ -13,7 +13,9 @@ use bindiggity_engine::jobs::adaptive::{
 };
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::DEFAULT_INITIAL_CRAWL_WINDOW;
-use bindiggity_engine::jobs::schedule::{FollowedGroup, HoldReason, ScheduleStore, WorkSchedule};
+use bindiggity_engine::jobs::schedule::{
+    FollowedGroup, HoldReason, ScheduleStore, UNLIMITED_PART, WorkSchedule,
+};
 use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
 use bindiggity_engine::nntp::{Pool, PoolLoad};
 use bindiggity_engine::storage::lifecycle::{disk_is_low, room_for_history};
@@ -90,12 +92,15 @@ struct Inner {
 pub struct Scheduler {
     state: Arc<AppState>,
     inner: Mutex<Inner>,
+    /// What one crawl reads when there is no limit.
+    unlimited_part: u64,
 }
 
 impl Scheduler {
     pub fn new(state: Arc<AppState>) -> Self {
         Self {
             state,
+            unlimited_part: UNLIMITED_PART,
             inner: Mutex::new(Inner {
                 started: Instant::now(),
                 started_utc: utc_now(),
@@ -416,11 +421,15 @@ impl Scheduler {
             let Some(cadence) = cadence.get(&id) else {
                 continue;
             };
-            let older = read_back
-                .get(&id)
-                .filter(|_| !inner.unsettled.contains(&id))
-                .filter(|read| read.is_due(kept(&id), limited, now_utc))
-                .and_then(|read| read.next_due_utc(kept(&id), limited));
+            let older = match read_back.get(&id) {
+                _ if !read_older || inner.unsettled.contains(&id) => None,
+                Some(read) if read.is_due(kept(&id), limited, now_utc) => {
+                    read.next_due_utc(kept(&id), limited)
+                }
+                Some(_) => None,
+                // Another group was reading older posts when this one was first scanned.
+                None => cadence.last_completed_utc,
+            };
             let new = cadence.is_due(now_utc).then_some(cadence.next_due_utc);
             if let Some(since) = new.into_iter().chain(older).min() {
                 due.push((since, new.is_some(), group));
@@ -491,7 +500,7 @@ impl Scheduler {
             if !older && !new_due {
                 continue;
             }
-            let size = schedule.refresh_size();
+            let size = schedule.headers_per_refresh.unwrap_or(self.unlimited_part);
             let next_article = state.catalog.next_new_crawl_start(epoch_id)?;
             let request = json!({
                 "group_id": group_id,
@@ -603,6 +612,19 @@ pub(crate) fn pause_scans(
     Ok(paused)
 }
 
+/// Ends the automatic scans that read older posts.
+pub(crate) fn cancel_older_scans(state: &AppState) -> Result<(), ContractError> {
+    for scan in ScheduleStore(&state.catalog).open_scans()? {
+        if scan.automatic && scan.older && state.jobs_runner.cancel_job(scan.job_id)? {
+            state.events.publish(
+                "job_updated",
+                json!({"job_id":scan.job_id,"state":"cancelled"}),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resume_jobs(state: &AppState, jobs: &[JobId]) -> Result<(), ContractError> {
     for &id in jobs {
         if JobStore(&state.catalog).resume(id)? {
@@ -622,7 +644,7 @@ mod tests {
     use bindiggity_engine::jobs::adaptive::CADENCE_START_SECS;
     use bindiggity_engine::jobs::crawl::{Reached, ReadBack};
     use bindiggity_engine::jobs::schedule::{
-        DEFAULT_HEADERS_PER_REFRESH, GroupReadBack, Pause, QuietHours, UNLIMITED_PART,
+        DEFAULT_HEADERS_PER_REFRESH, GroupReadBack, Pause, QuietHours,
     };
     use bindiggity_engine::nntp::{Endpoint, Pool};
     use std::num::NonZeroUsize;
@@ -702,12 +724,30 @@ mod tests {
             JobStore(&self.state().catalog).list().unwrap()
         }
         fn finish(&self, end: u64) {
+            self.finish_as(end, Reached::Start, 0);
+        }
+        /// Ends the next scan as the worker does, with older posts read up to `reached`.
+        fn finish_as(&self, end: u64, reached: Reached, seconds: u64) {
             let job = JobStore(&self.state().catalog)
                 .claim_next()
                 .unwrap()
                 .unwrap();
             let epoch = serde_json::from_str::<serde_json::Value>(&job.payload_json).unwrap();
+            let older = epoch["then_older"] == json!(true);
+            let group = serde_json::from_value(epoch["group_id"].clone()).unwrap();
             let epoch: EpochId = serde_json::from_value(epoch["epoch_id"].clone()).unwrap();
+            if older {
+                let read = GroupReadBack {
+                    epoch_id: epoch,
+                    progress: ReadBack {
+                        reached,
+                        ..Default::default()
+                    },
+                    keep_days: None,
+                    updated_utc: self.base() + seconds as i64,
+                };
+                self.store().record_read_back(group, read).unwrap();
+            }
             if end > 0 {
                 self.state()
                     .catalog
@@ -766,25 +806,8 @@ mod tests {
     }
 
     impl Fixture {
-        /// Ends the open scan as the worker does, with older posts read up to `reached`.
         fn finish_reading(&self, reached: Reached, seconds: u64) {
-            let epoch_id = self
-                .state()
-                .catalog
-                .ensure_followed_newsgroup(self.endpoint, "alt.binaries.test", true)
-                .unwrap()
-                .1;
-            let read = GroupReadBack {
-                epoch_id,
-                progress: ReadBack {
-                    reached,
-                    ..Default::default()
-                },
-                keep_days: None,
-                updated_utc: self.base() + seconds as i64,
-            };
-            self.store().record_read_back(self.group, read).unwrap();
-            self.finish(100);
+            self.finish_as(100, reached, seconds);
         }
         fn last_request(&self) -> serde_json::Value {
             let scans = self.scans();
@@ -857,6 +880,18 @@ mod tests {
         let open = f.store().open_scans().unwrap();
         assert_eq!(open.len(), 2);
         assert_eq!(open.iter().filter(|scan| scan.older).count(), 1);
+        // The other group gets its turn once the first has finished, not at its next regular scan.
+        f.finish(100);
+        f.finish(100);
+        f.pass(1);
+        let open = f.store().open_scans().unwrap();
+        assert_eq!(open.len(), 1);
+        assert!(open[0].older);
+        // Switching older posts off ends it.
+        cancel_older_scans(f.state()).unwrap();
+        assert!(f.store().open_scans().unwrap().is_empty());
+        f.pass(2);
+        assert!(f.store().open_scans().unwrap().is_empty());
         let g = fixture();
         g.store()
             .save(&WorkSchedule {
@@ -1151,16 +1186,18 @@ mod tests {
         f.state()
             .media_coordinator
             .replace_pools(vec![Arc::new(pool)]);
-        f.set_limit(Some(1_000));
+        // Without a limit, so nothing but the end of one part starts the next.
+        f.set_limit(None);
         let mut covered = Vec::new();
         for start in 0..2 {
-            let scheduler = Scheduler::new(f.scheduler.state.clone());
+            let mut scheduler = Scheduler::new(f.scheduler.state.clone());
+            scheduler.unlimited_part = 1_000;
             let stopping = Arc::new(AtomicBool::new(false));
             let runner = f.state().jobs_runner.spawn_until(stopping.clone());
             for refresh in 0..3_u32 {
                 scheduler
                     .pass(
-                        Duration::from_secs(3_600) * (start * 3 + refresh),
+                        Duration::from_secs(60) + TICK * (start * 3 + refresh),
                         utc_now(),
                     )
                     .unwrap();
