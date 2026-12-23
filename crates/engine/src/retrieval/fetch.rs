@@ -2,7 +2,8 @@
 
 use crate::nntp::{Error as NntpError, Pool, Selector};
 use crate::reconstruction::{
-    DecodeError, MimePayload, Part, UuFragment, decode_mime, decode_uu_fragment, decode_yenc_body,
+    DecodeError, MimeLeaf, MimePayload, Part, UuFragment, decode_mime, decode_uu_fragment,
+    decode_yenc_body,
 };
 use bindiggity_contracts::{ContractError, FailureClass};
 
@@ -187,10 +188,56 @@ pub(super) async fn fetch_segment(
     }))
 }
 
-/// Fetches a single-article MIME post, whose encoding is declared in headers that
-/// `BODY` does not return, and decodes its one attachment.
-pub(super) async fn fetch_mime(pools: &[Pool], message_id: &str) -> Result<Vec<u8>, SegmentError> {
-    let mut last = None;
+/// Finds the attachment that is the file called `wanted`: the one of that name, else the
+/// only one with the same extension, else the only one there is.
+fn pick_attachment(leaves: Vec<MimeLeaf>, wanted: Option<&str>) -> Result<Vec<u8>, DecodeError> {
+    let extension = |name: &str| {
+        name.rsplit_once('.')
+            .map(|(_, extension)| extension.to_lowercase())
+    };
+    // A damaged attachment stays a candidate, so that no other one is taken in its place.
+    let mut files: Vec<MimeLeaf> = leaves
+        .into_iter()
+        .filter(|leaf| match leaf.payload {
+            MimePayload::Binary(_) => true,
+            MimePayload::Text(_) => false,
+            MimePayload::Unsupported(_) | MimePayload::Malformed => leaf.name.is_some(),
+        })
+        .collect();
+    let only = |matches: &dyn Fn(&str) -> bool| {
+        let mut found = files
+            .iter()
+            .enumerate()
+            .filter(|(_, leaf)| leaf.name.as_deref().is_some_and(matches));
+        found.next().filter(|_| found.next().is_none())
+    };
+    let index = match (files.len(), wanted) {
+        (0, _) => return Err(DecodeError::Format),
+        (1, _) => 0,
+        (_, None) => return Err(DecodeError::SeveralFiles),
+        (_, Some(wanted)) => only(&|name| name.to_lowercase() == wanted.to_lowercase())
+            .or_else(|| {
+                let wanted = extension(wanted)?;
+                only(&|name| extension(name).as_ref() == Some(&wanted))
+            })
+            .map(|(index, _)| index)
+            .ok_or(DecodeError::SeveralFiles)?,
+    };
+    match files.swap_remove(index).payload {
+        MimePayload::Binary(data) => Ok(data),
+        _ => Err(DecodeError::Format),
+    }
+}
+
+/// Fetches a single-article MIME post, whose encoding is declared in headers that `BODY`
+/// does not return, and decodes the attachment that is the file called `name`. `undecoded`
+/// says why the body alone was not enough, and is returned when this does not help either.
+pub(super) async fn fetch_mime(
+    pools: &[Pool],
+    message_id: &str,
+    name: Option<&str>,
+    undecoded: SegmentError,
+) -> Result<Vec<u8>, SegmentError> {
     for pool in pools {
         let raw = async {
             let mut client = pool.acquire().await?;
@@ -206,39 +253,19 @@ pub(super) async fn fetch_mime(pools: &[Pool], message_id: &str) -> Result<Vec<u
             Ok(raw)
         }
         .await;
-        let decoded = match raw {
-            Ok(raw) => {
-                blocking(move || -> Result<Vec<u8>, DecodeError> {
-                    let mut files =
-                        decode_mime(&raw)?
-                            .into_iter()
-                            .filter_map(|leaf| match leaf.payload {
-                                MimePayload::Binary(data) => Some(data),
-                                _ => None,
-                            });
-                    match (files.next(), files.next()) {
-                        (Some(data), None) => Ok(data),
-                        // Several attachments: which one is meant is not known.
-                        _ => Err(DecodeError::Format),
-                    }
-                })
-                .await?
-                .map_err(SegmentError::from)
-            }
-            Err(err) => Err(err.into()),
+        let raw = match raw.map_err(SegmentError::from) {
+            Ok(raw) => raw,
+            Err(err) if err.is_local() || err.allowance => continue,
+            Err(_) => break,
         };
-        match decoded {
+        let name = name.map(str::to_owned);
+        match blocking(move || pick_attachment(decode_mime(&raw)?, name.as_deref())).await? {
             Ok(data) => return Ok(data),
-            Err(err) if err.is_local() || err.allowance => {
-                if !last.as_ref().is_some_and(|e: &SegmentError| e.allowance) {
-                    last = Some(err);
-                }
-            }
-            Err(err) => return Err(err),
+            Err(err @ DecodeError::SeveralFiles) => return Err(err.into()),
+            Err(_) => {}
         }
     }
-    Err(last
-        .unwrap_or_else(|| SegmentError::new(FailureClass::TransientRemote, "article unavailable")))
+    Err(undecoded)
 }
 
 /// Fetches up to [`PIPELINE_DEPTH`] articles over one connection of the first
@@ -338,6 +365,44 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wanted_attachment_is_picked_or_none() {
+        let leaf = |name: &str, data: &[u8]| MimeLeaf {
+            name: Some(name.into()),
+            payload: MimePayload::Binary(data.to_vec()),
+        };
+        let post = || vec![leaf("Kabul.MP4", b"video"), leaf("kabul.JPG", b"picture")];
+        let pick = |leaves, name: &str| pick_attachment(leaves, Some(name));
+        assert_eq!(pick(post(), "kabul.mp4").unwrap(), b"video");
+        assert_eq!(pick(post(), "other name.jpg").unwrap(), b"picture");
+        for unclear in [Some("kabul.avi"), Some("kabul"), None] {
+            assert!(matches!(
+                pick_attachment(post(), unclear),
+                Err(DecodeError::SeveralFiles)
+            ));
+        }
+        let mut twins = post();
+        twins.push(leaf("second.mp4", b"other"));
+        assert_eq!(pick(twins, "kabul.mp4").unwrap(), b"video");
+        let mut twins = post();
+        twins.push(leaf("second.mp4", b"other"));
+        assert!(matches!(
+            pick(twins, "x.mp4"),
+            Err(DecodeError::SeveralFiles)
+        ));
+        // Another attachment never stands in for a damaged one.
+        let mut damaged = post();
+        damaged[0].payload = MimePayload::Malformed;
+        assert!(matches!(
+            pick(damaged, "kabul.mp4"),
+            Err(DecodeError::Format)
+        ));
+        assert_eq!(
+            pick(vec![leaf("a.bin", b"only")], "kabul.mp4").unwrap(),
+            b"only"
+        );
+    }
 
     #[test]
     fn text_is_told_from_a_damaged_file() {

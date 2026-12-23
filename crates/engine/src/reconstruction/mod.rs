@@ -26,6 +26,9 @@ pub enum DecodeError {
     /// The article is intact but holds only text.
     #[error("the post contains text and no file")]
     NoFile,
+    /// The article is intact, but none of its attachments is clearly the wanted one.
+    #[error("the post contains several files and none matches the name")]
+    SeveralFiles,
     #[error("declared size or range mismatch")]
     Bounds,
     #[error("CRC32 mismatch")]

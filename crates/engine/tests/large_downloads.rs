@@ -772,13 +772,74 @@ async fn whole_file_checksum_variants_are_accepted_and_wrong_ones_refused() {
             download.unwrap();
             assert_eq!(std::fs::read(path).unwrap(), data, "{label}");
         } else {
-            assert!(preview.is_err(), "{label}");
+            let err = preview.unwrap_err().to_string();
+            assert!(err.contains("IntegrityOrSecurity"), "{label}: {err}");
             let err = download.unwrap_err().to_string();
             assert!(
                 err.contains("checksum the poster declared"),
                 "{label}: {err}"
             );
             assert!(!path.exists());
+        }
+    }
+}
+
+/// A post with a text, a video and a picture, built like the real ones.
+#[tokio::test]
+async fn a_post_with_two_attachments_yields_the_one_that_is_named() {
+    // "AAEC" repeated is 0, 1, 2 repeated, and "/9j/" repeated is ff d8 ff repeated.
+    let attachment = |kind: &str, name: &str, base64: &str| {
+        let line = base64.repeat(15);
+        format!(
+            "--b\r\nContent-Type: {kind}; name=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{line}\r\n{line}\r\n"
+        )
+    };
+    let mut post =
+        b"Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+        --b\r\nContent-Type: text/plain; charset=\"us-ascii\"\r\n\r\nJ\xf6rg\r\n"
+            .to_vec();
+    for part in [
+        attachment("application/octet-stream", "trip.mp4", "AAEC"),
+        attachment("image/jpeg", "trip.jpg", "/9j/"),
+    ] {
+        post.extend_from_slice(part.as_bytes());
+    }
+    post.extend_from_slice(b"--b--\r\n");
+    let server = Server::start(Duration::ZERO, Arc::new(move |_| Some(post.clone()))).await;
+    let pool = server.pool(1, 2);
+    for (name, wanted) in [
+        ("trip.mp4", Some([0u8, 1, 2].repeat(30))),
+        ("trip.jpg", Some([0xffu8, 0xd8, 0xff].repeat(30))),
+        ("trip.avi", None),
+    ] {
+        let fx = Fixture::new("attachments");
+        let id = register(&fx.dir, 1, name, &[("<1@x>".into(), 400)]);
+        let preview = retrieve_verified_file(&fx.catalog, &[&pool], id).await;
+        let download = download_and_publish(
+            &fx.root,
+            &fx.catalog,
+            &[&pool],
+            id,
+            DestinationRoot::Downloads,
+            name,
+        )
+        .await;
+        match wanted {
+            Some(data) => {
+                assert_eq!(preview.unwrap().bytes, data, "{name}");
+                download.unwrap();
+                let saved = std::fs::read(fx.dir.join("downloads").join(name)).unwrap();
+                assert_eq!(saved, data, "{name}");
+            }
+            None => {
+                for err in [
+                    preview.unwrap_err().to_string(),
+                    download.unwrap_err().to_string(),
+                ] {
+                    assert!(err.contains("several files"), "{err}");
+                }
+            }
         }
     }
 }
