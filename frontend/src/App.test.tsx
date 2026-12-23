@@ -366,9 +366,9 @@ describe("BinDiggity browsing & grouping workspace", () => {
     await openSection(root, "Discover");
     await clickAndFlush(byLabel(root, "Details for alpine_02.jpg"));
     await clickAndFlush(button(root, "Hide"));
-    expect(byLabel(root, "Details and Set Inspector").querySelector('[role="alert"]')?.textContent).toContain("simulated hide failure");
+    expect(byLabel(root, "Details and Set inspector").querySelector('[role="alert"]')?.textContent).toContain("simulated hide failure");
 
-    await clickAndFlush(button(root, "Close Details"));
+    await clickAndFlush(button(root, "Close details"));
     const categories = byLabel(root, "Categories");
     await clickAndFlush(button(categories, "Categories"));
     await clickAndFlush(button(byLabel(categories, "Category dimension"), "Sender"));
@@ -424,9 +424,9 @@ describe("BinDiggity browsing & grouping workspace", () => {
     });
     await flushAsync();
 
-    // Inspect Set 10 and invoke Lock Membership, Reject, Reorder, Split with CSRF.
+    // Inspect set 10 and invoke Lock Membership, Reject, Reorder, Split with CSRF.
     const inspectBtn = Array.from(root.querySelectorAll("button")).find(
-      (b) => b.textContent === "Inspect Set",
+      (b) => b.textContent === "Inspect set",
     )!;
     act(() => {
       inspectBtn.click();
@@ -1121,7 +1121,7 @@ describe("Phase 5 complete-product workspace", () => {
     expect(window.localStorage.getItem("bindiggity.density")).toBe("compact");
   });
 
-  it("switches themes, density and resource profile, and drives Offline Mode / Pause All switches", async () => {
+  it("switches themes, density and resource profile, and drives Offline mode / Pause all switches", async () => {
     const { root, calls } = await setupPhase5Workspace();
     const nav = byLabel(root, "Workspace sections");
     expect(nav.tagName).toBe("NAV");
@@ -1136,7 +1136,7 @@ describe("Phase 5 complete-product workspace", () => {
     expect(document.documentElement.dataset.scheme).toBe("light");
     expect(window.localStorage.getItem("bindiggity.theme")).toBe("paper-light");
 
-    const offline = button(root, "Offline Mode");
+    const offline = button(root, "Offline mode");
     expect(offline.getAttribute("aria-pressed")).toBe("false");
     await clickAndFlush(offline);
     expect(lastCall(calls, "POST", "/api/v1/automation/switches/offline_mode")).toMatchObject({
@@ -1144,7 +1144,7 @@ describe("Phase 5 complete-product workspace", () => {
     });
     expect(offline.getAttribute("aria-pressed")).toBe("true");
 
-    const pause = button(root, "Pause All");
+    const pause = button(root, "Pause all");
     await clickAndFlush(pause);
     expect(lastCall(calls, "POST", "/api/v1/automation/switches/pause_all")).toMatchObject({
       csrf: "csrf-p5", body: { enabled: true, reason: "Workspace control" },
@@ -1176,7 +1176,7 @@ describe("Phase 5 complete-product workspace", () => {
     });
     expect(settings.querySelector("dl")?.textContent).toContain("Concurrent downloads6");
 
-    for (const [label, footer] of [["Offline Mode", offline], ["Pause All", pause]] as const) {
+    for (const [label, footer] of [["Offline mode", offline], ["Pause all", pause]] as const) {
       const checkbox = byLabel<HTMLInputElement>(settings, label);
       expect(checkbox.checked).toBe(true);
       await clickAndFlush(checkbox);
@@ -1875,7 +1875,7 @@ describe("provider and newsgroup configuration", () => {
     setFieldValue(input(view, "host"), "news.example.org");
     setFieldValue(input(view, "username"), "reader");
     setFieldValue(input(view, "password"), "secret");
-    await clickAndFlush(button(view, "Add Provider"));
+    await clickAndFlush(button(view, "Add provider"));
     const create = fetchMock.mock.calls.find(([url, init]) => url.endsWith("/providers") && init.method === "POST")!;
     expect(create[1].headers).toMatchObject({ "X-CSRF-Token": "active" });
     expect(JSON.parse(String(create[1].body))).toMatchObject({ port: 563, username: "reader", password: "secret" });
@@ -1883,9 +1883,9 @@ describe("provider and newsgroup configuration", () => {
     await clickAndFlush(button(view, "Edit"));
     expect(input(view, "password").value).toBe("");
     expect(input(view, "username").value).toBe("");
-    await clickAndFlush(button(view, "Save Changes"));
+    await clickAndFlush(button(view, "Save changes"));
     expect(fetchMock.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(0);
-    await clickAndFlush(button(view, "Confirm Update Provider"));
+    await clickAndFlush(button(view, "Confirm Update provider"));
     const update = fetchMock.mock.calls.find(([url, init]) => url.endsWith("/providers/5") && init.method === "PUT")!;
     expect(JSON.parse(String(update[1].body))).toEqual({ name: "News", host: "news.example.org", port: 563,
       tls_mode: "implicit_tls", role: "primary", max_connections: 4 });
@@ -1893,12 +1893,12 @@ describe("provider and newsgroup configuration", () => {
     await clickAndFlush(button(view, "Edit"));
     setFieldValue(input(view, "host"), "new.example.org");
     await clickAndFlush(view.querySelector<HTMLInputElement>('.provider-fields input[type="checkbox"]')!);
-    await clickAndFlush(button(view, "Save Changes"));
+    await clickAndFlush(button(view, "Save changes"));
     const review = view.querySelector(".confirm-box")!;
     expect(review.textContent).toContain("The stored user name and password will be removed.");
     expect(review.textContent).toContain("Host: news.example.org → new.example.org.");
     expect(fetchMock.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(1);
-    await clickAndFlush(button(view, "Confirm Update Provider"));
+    await clickAndFlush(button(view, "Confirm Update provider"));
     const confirmed = fetchMock.mock.calls.filter(([, init]) => init.method === "PUT").at(-1)![1];
     expect(JSON.parse(String(confirmed.body))).toMatchObject({host: "new.example.org", clear_credentials: true});
     expect(confirmed.headers).toMatchObject({"X-CSRF-Token": "active"});

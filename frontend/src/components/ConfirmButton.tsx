@@ -96,7 +96,7 @@ function Confirmation({
     {armed ? <>
       <span id={id}>{description ?? target}</span>
       <button key="confirm" type="button" className={variant === "default" ? "confirm-default-btn" : "danger-btn"}
-        aria-describedby={id} disabled={disabled || busy || pending} onClick={confirm}>{`Confirm ${confirmLabel}`}</button>
+        aria-describedby={id} disabled={disabled || busy || pending} onClick={confirm}><span className="visually-hidden">Confirm </span>{confirmLabel}</button>
       <button key="cancel" type="button" ref={cancelBtn} disabled={pending || busy} onClick={cancel}>Cancel</button>
     </> : <button key="trigger" type="button" ref={triggerBtn} className={variant === "danger" ? "danger-btn" : variant === "quiet" ? "quiet-btn" : "confirm-default-btn"}
       aria-label={ariaLabel} disabled={disabled || busy || pending} onClick={review}>{label}</button>}

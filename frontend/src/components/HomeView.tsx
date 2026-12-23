@@ -60,7 +60,7 @@ export function HomeView(props: HomeViewProps) {
       <article className="home-card" data-state={providerList && enabled && !props.offlineMode ? "ok" : "attention"}>
         <header><span className="home-card-icon"><CheckCircleIcon /></span><h2>Providers</h2></header>
         <p className="home-figure">{show(enabled)}<small> of {show(providerList?.length)} enabled</small></p>
-        <p className="muted">{props.offlineMode ? "Offline Mode is on. Nothing is loaded from your providers." : providers.error || (enabled ? "Ready to load posts." : "Enable a provider to load posts.")}</p>
+        <p className="muted">{props.offlineMode ? "Offline mode is on. Nothing is loaded from your providers." : providers.error || (enabled ? "Ready to load posts." : "Enable a provider to load posts.")}</p>
         <button type="button" className="link-button" onClick={props.onProviders}>Provider settings <ChevronRightIcon size={16} /></button>
       </article>
       <article className="home-card">
@@ -72,7 +72,7 @@ export function HomeView(props: HomeViewProps) {
       <article className="home-card" data-state={crawls("running") ? "busy" : undefined}>
         <header><span className="home-card-icon"><LayersIcon /></span><h2>Crawls</h2></header>
         <p className="home-figure">{show(crawls("running"))}<small> running · {show(crawls("queued"))} queued</small></p>
-        <p className="muted">{props.jobsError || (props.pauseAll ? "Pause All is on. New work will not start." : "Crawls add new posts to your catalog.")}</p>
+        <p className="muted">{props.jobsError || (props.pauseAll ? "Pause all is on. New work will not start." : "Crawls add new posts to your catalog.")}</p>
         <button type="button" className="link-button" onClick={() => props.onNavigate("queue")}>Open Queue <ChevronRightIcon size={16} /></button>
       </article>
       <article className="home-card" data-state={failed ? "attention" : undefined}>

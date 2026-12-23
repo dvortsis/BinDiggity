@@ -294,9 +294,9 @@ describe("authentication and configuration accessibility", () => {
     await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Providers")!.click());
     // The form opens on request once a provider exists.
     expect(main.querySelector("form.provider-form")).toBeNull();
-    await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Add Provider")!.click());
+    await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Add provider")!.click());
     const form = main.querySelector("form.provider-form")!;
-    expect(document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent).toBe("Add Provider");
+    expect(document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent).toBe("Add provider");
     auditControls(form);
     await sectionPage("Groups");
     auditControls(main.querySelector('form[aria-label="Add and follow a group"]')!);

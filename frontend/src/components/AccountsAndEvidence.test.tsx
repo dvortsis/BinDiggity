@@ -92,14 +92,14 @@ describe("CFW-003 provider tests", () => {
     const test = vi.spyOn(client, "testProvider").mockImplementationOnce((_, s) => { signal = s;
       return new Promise((_, reject) => s!.addEventListener("abort", () => reject(new Error("aborted")))); });
     await render(<AccountsPanel client={client} revision="" />);
-    await click("Test Connection");
-    await click("Stop Test");
+    await click("Test connection");
+    await click("Stop test");
     expect(signal?.aborted).toBe(true);
     expect(host.querySelector('[role="alert"]')).toBeNull();
     test.mockResolvedValueOnce({ group_name: "alt.test", report: { ok: false, compressed: false, capabilities: [], stages: [
       { stage: "tls", status: "passed", elapsed_ms: 4, detail: "Certificate valid.", failure_class: null },
       { stage: "sign_in", status: "failed", elapsed_ms: 9, detail: "The provider refused the sign-in.", failure_class: "user_or_config_action" }] } });
-    await click("Test Connection");
+    await click("Test connection");
     expect(host.textContent).toContain("The provider refused the sign-in.");
     expect(host.textContent).toContain("The connection test failed.");
   });

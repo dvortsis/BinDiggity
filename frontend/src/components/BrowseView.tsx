@@ -395,9 +395,9 @@ function Results(props: BrowseViewProps & {
       onClick={() => open(item)}>{name}</button> : <span className="set-title" title={name}>{name}</span>;
     const actions = <div className="card-actions">
       {file && <button type="button" aria-label={"Download " + name} title="Download" disabled={busy} onClick={() => run(() => download(file))}><DownloadIcon size={16} /></button>}
-      {set && <button aria-label={`Browse Set Files ${name}`} title="Browse the files" type="button" onClick={() => props.onQueryChange({ ...query, branch: null,
+      {set && <button aria-label={`Browse set files ${name}`} title="Browse the files" type="button" onClick={() => props.onQueryChange({ ...query, branch: null,
         ast: { ...query.ast, projection: "files", scope: { scope: "set", value: id } } })}><FolderIcon size={16} /></button>}
-      <button type="button" aria-label={(set ? "Inspect Set " : "Details for ") + name} title="Details" onClick={() => set ? open(item) : props.onInspect(item)}><InfoIcon size={16} /></button>
+      <button type="button" aria-label={(set ? "Inspect set " : "Details for ") + name} title="Details" onClick={() => set ? open(item) : props.onInspect(item)}><InfoIcon size={16} /></button>
     </div>;
     const key = rowKey(item);
     const attrs = { "data-result": id, "data-row-key": key, "data-inspected": props.inspectorOpen && active === key, tabIndex: visibleActive === key ? 0 : -1,

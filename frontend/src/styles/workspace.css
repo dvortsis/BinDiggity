@@ -59,7 +59,7 @@
 .session-popover { display: grid; gap: 6px; }
 .session-popover > button { justify-content: flex-start; border-color: transparent; }
 .popover-title { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; font-weight: 700; }
-.quick-appearance { display: grid; gap: 8px; margin: 0 0 4px; padding: 10px; border: 1px solid var(--border-soft); border-radius: var(--control-radius); }
+.quick-appearance { display: grid; gap: 8px; margin: 0 0 4px; padding: 0 0 var(--space-3); border: 0; border-block-end: 1px solid var(--border-soft); }
 .quick-appearance legend { display: flex; align-items: center; gap: 6px; padding: 0 4px; font-weight: 650; font-size: .875rem; }
 .quick-appearance label { display: grid; gap: 4px; font-size: .8rem; font-weight: 600; }
 .mobile-nav { place-items: center; width: 40px; padding: 0; border-color: transparent; background: transparent; color: var(--chrome-text); }

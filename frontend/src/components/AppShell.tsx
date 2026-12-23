@@ -291,7 +291,7 @@ export function AppShell(props: AppShellProps) {
         onToggle={e => { if (narrow) setSummaryOpen(e.currentTarget.open); }}>
       <summary>Transfer summary</summary>
       <span className="footer-item footer-provider"><span className={"connection-dot" + (providersHealthy ? " ok" : "")} aria-hidden="true" />
-        {[primaryProvider?.name, providerDetail, props.offlineMode && "Offline Mode"].filter(Boolean).join(" · ")}</span>
+        {[primaryProvider?.name, providerDetail, props.offlineMode && "Offline mode"].filter(Boolean).join(" · ")}</span>
       <a className="footer-item footer-jobs" href="#queue" onClick={e => { e.preventDefault(); navigate("queue"); }}><QueueIcon size={16} />
         {props.jobs ? (["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
           .map(state => `${jobCount(state)} ${state}`).join(" · ") || "Queue idle" : "Queue"}
@@ -300,9 +300,9 @@ export function AppShell(props: AppShellProps) {
       </details>
       <div className="footer-switches">
         <button type="button" className="switch-button" aria-pressed={props.offlineMode} disabled={props.offlineMode === undefined || props.switchPending}
-          onClick={() => props.onSwitch("offline_mode", !props.offlineMode)}><span className="switch-track" aria-hidden="true" />Offline Mode{props.offlineMode === undefined && " · Unavailable"}</button>
+          onClick={() => props.onSwitch("offline_mode", !props.offlineMode)}><span className="switch-track" aria-hidden="true" />Offline mode{props.offlineMode === undefined && " · Unavailable"}</button>
         <button type="button" className="switch-button" aria-pressed={props.pauseAll} disabled={props.pauseAll === undefined || props.switchPending}
-          onClick={() => props.onSwitch("pause_all", !props.pauseAll)}><span className="switch-track" aria-hidden="true" />Pause All{props.pauseAll === undefined && " · Unavailable"}</button>
+          onClick={() => props.onSwitch("pause_all", !props.pauseAll)}><span className="switch-track" aria-hidden="true" />Pause all{props.pauseAll === undefined && " · Unavailable"}</button>
       </div>
       <div className="footer-status" role="status" aria-live="polite">{props.statusMessage}</div>
     </footer>

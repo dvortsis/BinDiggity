@@ -127,7 +127,7 @@ export async function resolveSelectionFiles(client: ApiClient, query: BrowseQuer
     return [...eligible];
   }
   // A set gate cannot be evaluated in Files projection. Ask for an explicit file selection.
-  if (query.ast.set_gate) throw new Error("Use Browse Set Files and select explicit files for this set filter.");
+  if (query.ast.set_gate) throw new Error("Use Browse set files and select explicit files for this set filter.");
   const files = [...eligible];
   const matches: DecimalId[] = [];
   for (let start = 0; start < files.length; start += MATCH_BATCH) {

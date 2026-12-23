@@ -74,7 +74,7 @@ describe("archive passwords", () => {
     expect(text()).toContain("added by you");
     await click("Remove password mine");
     expect(client.removePassword).not.toHaveBeenCalled();
-    await click("Confirm Remove Password");
+    await click("Confirm Remove password");
     expect(client.removePassword).toHaveBeenCalledWith("7", 1);
     expect(text()).toContain("No password is known.");
   });

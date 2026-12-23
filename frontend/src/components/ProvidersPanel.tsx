@@ -68,7 +68,7 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
   useEffect(() => {
     if (editing || adding) formRef.current?.querySelector<HTMLInputElement>('input[name="name"]')?.focus();
     else if (opener.current) {
-      // The Add Provider button is replaced while the form is open.
+      // The Add provider button is replaced while the form is open.
       restoreFocus(opener.current.isConnected ? opener.current : addButton.current);
       opener.current = null;
     }
@@ -159,7 +159,7 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
   }
   return <section className="panel providers-panel" aria-labelledby="provider-heading" ref={panel}>
     <div className="panel-heading"><h2 id="provider-heading">Providers</h2>
-      {!formOpen && <button type="button" ref={addButton} className="primary-btn" onClick={() => openForm(null)}><PlusIcon size={16} />Add Provider</button>}</div>
+      {!formOpen && <button type="button" ref={addButton} className="primary-btn" onClick={() => openForm(null)}><PlusIcon size={16} />Add provider</button>}</div>
     {providers.some(p => p.credentials_locked) &&
       <p role="alert">Stored sign-in details are locked. Edit the affected providers and enter the user name and password again.</p>}
     {providers.length > 0 && <div className="provider-table"><table className="data-table" aria-label="Configured providers">
@@ -198,7 +198,7 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
             setFieldErrors(fields => ({ ...fields, credentials: false }));
         }}
         onSubmit={event => { event.preventDefault(); if (!editing) void saveProvider(); }}>
-        <h3 id="provider-form-heading">{editing ? `Edit ${editing.name}` : "Add Provider"}</h3>
+        <h3 id="provider-form-heading">{editing ? `Edit ${editing.name}` : "Add provider"}</h3>
         <fieldset disabled={busy} className="provider-fields form-grid">
           <label>Name<input name="name" required pattern=".*\S.*" defaultValue={editing?.name} /></label>
           <div className="field"><label>Host<input aria-invalid={fieldErrors.host} aria-describedby={fieldErrors.host ? "provider-host-error" : undefined} name="host" required pattern="\S+"
@@ -221,12 +221,12 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
           <div className="field"><label>Most connections<input name="max_connections" type="number" required min="1" max="64" aria-describedby="provider-connections-hint"
             defaultValue={editing?.max_connections ?? 4} /></label>
             <small id="provider-connections-hint" className="muted">Stay within what your account allows.</small></div>
-          <div className="form-actions field-wide">{editing ? <ConfirmButton label="Save Changes" confirmLabel="Update Provider" variant="default"
+          <div className="form-actions field-wide">{editing ? <ConfirmButton label="Save changes" confirmLabel="Update provider" variant="default"
             target={editing.endpoint_id + "/" + revision} disabled={busy}
             onReview={reviewProvider} description={review}
-            onConfirm={saveProvider} /> : <button className="primary-btn">Add Provider</button>}
-            {test.running ? <button type="button" onClick={test.stop}>Stop Test</button>
-              : <button type="button" onClick={() => void testDraft()}>Test Connection</button>}
+            onConfirm={saveProvider} /> : <button className="primary-btn">Add provider</button>}
+            {test.running ? <button type="button" onClick={test.stop}>Stop test</button>
+              : <button type="button" onClick={() => void testDraft()}>Test connection</button>}
             {(editing || providers.length > 0) && <button type="button" onClick={() => show(null)}>Cancel</button>}
             {test.running && <span role="status">Testing the connection.</span>}</div>
         </fieldset>

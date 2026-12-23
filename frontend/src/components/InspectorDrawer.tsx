@@ -52,15 +52,15 @@ function Drawer(props: InspectorDrawerProps) {
       });
     };
   }, []);
-  return <aside ref={root} tabIndex={-1} className="inspector-drawer" aria-label="Details and Set Inspector" onKeyDown={e => {
+  return <aside ref={root} tabIndex={-1} className="inspector-drawer" aria-label="Details and Set inspector" onKeyDown={e => {
     if (e.key === "Escape" && !e.defaultPrevented && !e.currentTarget.contains(openPopover())) { e.preventDefault(); props.onClose(); }
   }}>
     <header className="drawer-header"><span className="drawer-icon" aria-hidden="true">{!item ? <FileIcon /> : "file_id" in item ?
         <FileTypeIcon file={item} showIcons={props.showFileTypeIcons !== false} /> : <LayersIcon />}</span>
       <h2 className="grow">{!item ? "Details" : "file_id" in item ? fileName(item) : item.title ?? "Set " + item.set_id}</h2>
-      <button type="button" className="icon-button" title="Close (Esc)" onClick={props.onClose}><CloseIcon /><span className="visually-hidden">Close Details</span></button></header>
+      <button type="button" className="icon-button" title="Close (Esc)" onClick={props.onClose}><CloseIcon /><span className="visually-hidden">Close details</span></button></header>
     {!item ? <p className="empty-note">Select a file or a set to see its details here.</p> : "file_id" in item ?
-      <section key={"file-" + item.file_id} aria-label="File Details">
+      <section key={"file-" + item.file_id} aria-label="File details">
         <button type="button" className="inspector-photo" data-medium={item.content_type} aria-label={"Preview " + fileName(item)}
           onClick={() => props.onViewer(item)}>{item.content_type === "photos" ? <PhotoThumbnail client={props.client} file={item} width={DRAWER_PHOTO} /> :
             item.content_type === "videos" ? <VideoStill client={props.client} file={item} width={DRAWER_PHOTO}>
@@ -187,7 +187,7 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
     [copy[index], copy[index + delta]] = [copy[index + delta], copy[index]];
     setDraft(copy);
   }
-  return <section aria-label="Set Inspector" aria-busy={busy}>
+  return <section aria-label="Set inspector" aria-busy={busy}>
     {currentPhoto && <><div className="set-stage">
       <button className="stage-image" aria-label={"Preview " + fileName(currentPhoto)} onClick={() => onViewer(currentPhoto, ordered, id)}><PhotoThumbnail file={currentPhoto} client={client} width={DRAWER_PHOTO} /></button>
       <span className="slide-position">{position+1} / {photos.length}</span>

@@ -236,7 +236,7 @@ function RuleCard({ client, rule, entries, changed, name }: {
         <button type="button" aria-label={`Add exception to rule ${rule.rule_id}`} disabled={op.busy || !validTargetId(targetId)} onClick={() => op.run(async () => {
           await changed(await client.addPolicyException(rule.rule_id, kind, targetId)); setId(""); setFile(null);
         })}>Add exception</button></div>}
-      <dl className="rule-facts"><div><dt>Rule ID</dt><dd>{numericId(rule.rule_id)}</dd></div><div><dt>Changed</dt><dd>{plural(Math.max(0, rule.rule_revision - 1), "time")}</dd></div>
+      <dl className="rule-facts"><div><dt>Rule ID</dt><dd>{numericId(rule.rule_id)}</dd></div>{rule.rule_revision > 1 && <div><dt>Changed</dt><dd>{plural(rule.rule_revision - 1, "time")}</dd></div>}
         {rule.predicate_json && <div><dt>Conditions as JSON</dt><dd><code>{rule.predicate_json}</code></dd></div>}</dl>
     </details>
     {op.error && <p role="alert">{op.error}</p>}
