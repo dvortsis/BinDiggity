@@ -74,3 +74,13 @@ it("says why nothing is removed", async () => {
   expect(host.querySelector("[role=status]")!.textContent).toContain("a protect rule with search conditions is on");
   expect(host.textContent).toContain("The last cleanup failed and is tried again within an hour: disk full");
 });
+
+it("points to compacting when removed posts left much free space (SRL-026)", async () => {
+  const client = await show({ rules: [], hold: null });
+  expect(host.textContent).not.toContain("given back");
+  await act(async () => root.render(<><RetentionPanel client={client} groups={groups} reusable={12.4e9} />
+    <h2 id="compact-heading" tabIndex={-1}>Give space back to the disk</h2></>));
+  expect(host.textContent).toContain("12.4 GB can be given back to the disk.");
+  await click("Show how");
+  expect(document.activeElement?.id).toBe("compact-heading");
+});

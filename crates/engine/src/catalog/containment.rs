@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const MIN_SQLITE_VERSION_NUMBER: i32 = 3_051_003; // 3.51.3 WAL-reset fix
+pub(super) const CATALOG_FILE: &str = "catalog.db";
 const CONTAINED_VFS_NAME: &CStr = c"bindiggity_contained";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -616,6 +617,8 @@ pub struct CatalogRuntimeConfig {
     pub writer_cache_kib: u32,
     pub read_pool_size: usize,
     pub min_free_bytes: u64,
+    /// Compacting is refused when it would give back less than this.
+    pub compact_min_bytes: u64,
 }
 
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
@@ -628,6 +631,7 @@ impl Default for CatalogRuntimeConfig {
             writer_cache_kib: 65536,
             read_pool_size: 4,
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            compact_min_bytes: 1 << 30,
         }
     }
 }
@@ -741,7 +745,16 @@ fn open_connection(
     catalog_dir: &Path,
     flags: OpenFlags,
 ) -> Result<(Connection, PathBuf), ContractError> {
-    let db_path = catalog_dir.join("catalog.db");
+    open_contained_file(catalog_dir, CATALOG_FILE, flags)
+}
+
+/// Opens any database file in the catalog directory, without the catalog's own settings.
+pub(super) fn open_contained_file(
+    catalog_dir: &Path,
+    leaf: &str,
+    flags: OpenFlags,
+) -> Result<(Connection, PathBuf), ContractError> {
+    let db_path = catalog_dir.join(leaf);
     assert_path_contained_no_reparse(catalog_dir, &db_path)
         .map_err(ContractError::UnsafePathRedirection)?;
 

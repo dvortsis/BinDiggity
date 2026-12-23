@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { type ApiClient, errorText } from "../api";
 import { BackupsPanel } from "./BackupsPanel";
+import { CompactPanel } from "./CompactPanel";
 import { ConfirmButton } from "./ConfirmButton";
 import { RefreshIcon } from "./Icons";
 import { RetentionPanel } from "./RetentionPanel";
@@ -55,6 +56,8 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
     return result;
   });
   const diag = diagnostics.data;
+  const freeInside = diag ? diag.sqlite_freelist_count * diag.sqlite_page_size : null;
+  const worthCompacting = freeInside !== null && freeInside > 2 ** 30 && freeInside >= diag!.catalog_db_bytes / 5;
   const [olderThanDays, setOlderThanDays] = useState("90");
   const [groupId, setGroupId] = useState("");
   const [plan, setPlan] = useState<{ criteria: PruneCriteria; result: PrunePlanDto; revision?: number } | null>(null);
@@ -82,6 +85,7 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
   const rows: [string, string][] = diag ? [
     ["Volume free / total", `${formatBytes(diag.volume_free_bytes)} / ${formatBytes(diag.volume_total_bytes)}`],
     ["Catalog DB", formatBytes(diag.catalog_db_bytes)],
+    ["Free space inside the catalog, reused by new posts", formatBytes(diag.sqlite_freelist_count * diag.sqlite_page_size)],
     ["Catalog WAL", formatBytes(diag.catalog_wal_bytes)],
     ["Catalog SHM", formatBytes(diag.catalog_shm_bytes)],
     ["SQLite allocated (dbstat)", formatBytes(diag.dbstat_allocated_bytes)],
@@ -127,7 +131,7 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
         {!diag && !diagnostics.error && <p role="status">Loading diagnostics…</p>}
       </section>
 
-      <RetentionPanel client={client} groups={groups} />
+      <RetentionPanel client={client} groups={groups} reusable={worthCompacting ? freeInside : 0} />
 
       <section className="panel" aria-labelledby="prune-heading">
         <h2 id="prune-heading">Prune Old Catalog Entries</h2>
@@ -183,6 +187,9 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
           </p>
         )}
       </section>
+
+      <CompactPanel client={client} freeSpace={freeInside}
+        onFinished={() => void diagnostics.refresh()} />
 
       <BackupsPanel client={client} switches={switches.data?.switches ?? []} pendingSwitch={pendingSwitch} onSwitch={onSwitch}
         rootPath={diag?.root_path} onChanged={() => void diagnostics.refresh()} onRestored={() => {

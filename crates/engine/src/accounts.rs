@@ -11,7 +11,7 @@ use bindiggity_contracts::{ContractError, EpochId, FileId, GroupId, ProviderEndp
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-const BANDWIDTH_KEY: &str = "bandwidth_limit";
+pub(crate) const BANDWIDTH_KEY: &str = "bandwidth_limit";
 /// 100 Gbit/s. Anything above it is a typing mistake.
 const MAX_BANDWIDTH: u64 = 12_500_000_000;
 const MAX_ALLOWANCE: u64 = 1 << 50;

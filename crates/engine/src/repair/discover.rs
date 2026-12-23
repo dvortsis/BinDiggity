@@ -70,8 +70,7 @@ fn parse_volume_name(name: &str) -> Option<(&str, Option<u32>)> {
 }
 
 fn volumes_for(catalog: &SqliteCatalog, file: FileId) -> Result<Vec<Volume>, ContractError> {
-    let handle = catalog.lock()?;
-    let conn = &handle.conn;
+    let conn = catalog.checkout_reader()?;
     let (name, sender): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT display_filename,normalized_sender FROM files WHERE file_id=?1",
@@ -198,8 +197,7 @@ fn link_catalog(
     target: FileId,
     files: &mut [Protected],
 ) -> Result<(), ContractError> {
-    let handle = catalog.lock()?;
-    let conn = &handle.conn;
+    let conn = catalog.checkout_reader()?;
     let mut known: HashMap<String, i64> = HashMap::new();
     let add = |known: &mut HashMap<String, i64>, sql: &str| -> Result<(), ContractError> {
         let mut stmt = conn.prepare(sql).map_err(persistence)?;

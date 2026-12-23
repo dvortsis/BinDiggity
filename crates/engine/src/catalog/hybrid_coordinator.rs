@@ -445,9 +445,9 @@ impl HybridCoordinator {
     }
 
     /// Run only the capture phase under the commit/recovery fence.
-    pub(crate) fn at_backup_boundary<T>(
-        &self,
-        capture: impl FnOnce(&SqliteCatalog, &ColdStore) -> Result<T>,
+    pub(crate) fn at_backup_boundary<'a, T>(
+        &'a self,
+        capture: impl FnOnce(&'a SqliteCatalog, &ColdStore) -> Result<T>,
     ) -> Result<T> {
         let writer = self.writer()?;
         self.require_healthy()?;

@@ -9,7 +9,7 @@ use bindiggity_contracts::{ContractError, ProviderEndpointId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-const PROFILE_KEY: &str = "resource_profile";
+pub(crate) const PROFILE_KEY: &str = "resource_profile";
 const MAX_EVIDENCE_ROWS: usize = 200;
 
 /// Switch keys seeded by the migrations; anything else is rejected.
@@ -284,8 +284,7 @@ impl Coordinator<'_> {
     pub fn is_switch_enabled(&self, key: &str) -> Result<bool, ContractError> {
         let enabled: Option<bool> = self
             .0
-            .lock()?
-            .conn
+            .checkout_reader()?
             .query_row(
                 "SELECT enabled FROM automation_switches WHERE switch_key=?1",
                 [key],

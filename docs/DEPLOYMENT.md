@@ -159,6 +159,14 @@ Backups are under **Settings, Storage**. Open **Details** of a backup for its pa
     4. Reconcile with `mark_reconciled` before ingest or jobs run again.
   - **Spanned stores.** A multi-slot `path_slot_mapping` store is not covered by the online path. Stop the engine and copy the hot root and every slot while the store is closed.
 
+## Give space back to the disk
+
+After old posts are removed, the catalog file keeps its size and reuses the space for new posts. To make the file smaller, use **Settings, Storage, Give space back to the disk, Compact catalog**. The panel shows how much comes back, how much free space the copy needs and about how long it takes.
+
+- Crawls, downloads and changes wait while it runs. Browsing continues. You can cancel until the new file is put in place.
+- It is never started automatically, and it needs room for a second, smaller catalog. It does not help when the disk is already full.
+- If the application stops during a run, the next start finishes or undoes it. Leave `catalog.db.compact` and `catalog.db.before-compact` in the `catalog` folder alone until the application has started once.
+
 ## Logs, sessions and limits
 
 - **Logs** are written to standard error (`docker logs`). Set `BINDIGGITY_LOG` to `error`, `warn`, `info` (default), `debug` or `trace`. Startup, shutdown, logins, failed logins, job failures and download recovery are recorded. Subjects, filenames, message-IDs and credentials are not logged.

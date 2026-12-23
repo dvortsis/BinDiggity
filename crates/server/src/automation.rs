@@ -79,6 +79,9 @@ pub(crate) fn spawn(
 
 /// Runs every due task. One failure is logged and does not stop the others.
 pub fn tick(state: &AppState, now: i64, last_maintenance: &mut Option<i64>) {
+    if state.catalog.is_compacting() {
+        return;
+    }
     let report = |task: &str, result: Result<(), ContractError>| {
         if let Err(err) = result {
             tracing::warn!(task, error = %err, "background task failed");
