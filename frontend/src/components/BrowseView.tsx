@@ -13,6 +13,7 @@ import { collapseDuplicates, StatusBadges, useFileStatuses } from "./FileEvidenc
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { formatBytes, formatDay, formatUtc, plural, senderName } from "./format";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
+import { LoadMore, LongList } from "./LongList";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 import { NzbExportResult } from "./NzbExchange";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
@@ -37,6 +38,7 @@ export interface BrowseViewProps {
   query: BrowseQuery;
   page: BrowsePage;
   onQueryChange: (query: BrowseQuery) => void;
+  onPageSize?: (size: number) => void;
   presentation: Presentation;
   onPresentationChange: (presentation: Presentation) => void;
   groups: readonly NewsgroupDto[];
@@ -65,6 +67,11 @@ export interface BrowseViewProps {
   /** Where the view controls go, beside the page title. */
   viewControlsSlot?: HTMLElement | null;
   onSelectionChange?: (projection: "sets" | "files", ids: readonly DecimalId[]) => void;
+}
+
+/** Names a query for its selection, which another page size does not change. */
+export function selectionQueryKey(query: BrowseQuery) {
+  return JSON.stringify({ ...query, ast: { ...query.ast, page_size: 0 } });
 }
 
 interface FrozenManifest extends SelectionResponse { kind: ActionKind; count: number }
@@ -162,7 +169,7 @@ export function BrowseView(props: BrowseViewProps) {
   const merged = useRef<{ key: string; id: DecimalId } | null>(null);
   const { query, page, showContentTabs = true } = props;
   const selectionKind = props.presentation === "threaded" ? "files" : query.ast.projection;
-  const queryKey = JSON.stringify(query);
+  const queryKey = selectionQueryKey(query);
   const selectionScope = JSON.stringify([queryKey, selectionKind, props.presentation === "threaded" && allTypes]);
   const lastSelectionScope = useRef(selectionScope);
   const snapshot = queryKey + "/" + publicationKey(page.result?.meta);
@@ -236,7 +243,7 @@ function Results(props: BrowseViewProps & {
   const [singletons, setSingletons] = useState<DecimalId[]>([]);
   const totalSelected = selected.length + singletons.length;
   const selectionProjection = presentation === "threaded" ? "files" : query.ast.projection;
-  const flatPagePending = presentation !== "threaded" && (page.loading || !!page.error || !result);
+  const flatPagePending = presentation !== "threaded" && ((page.loading && !page.refreshing) || !!page.error || !result);
   const [active, setActive] = useState<string | null>(null);
   const [notice, setNotice] = useState<UndoNotice | null>(null);
   const bulkMenu = useId();
@@ -253,6 +260,7 @@ function Results(props: BrowseViewProps & {
   // The narrowest column the grid allows (`.items-grid` and `.items-gallery` in workspace.css).
   const tileWidth = presentation === "gallery" ? props.size * 1.45 : props.size;
   const visibleActive = items.some(r => rowKey(r) === active) ? active : items[0] && rowKey(items[0]);
+  const pinned = items.findIndex(row => rowKey(row) === visibleActive);
   const scopeGroup = query.ast.scope.scope === "group" ? props.groups.find(g => g.group_id === (query.ast.scope as { value: string }).value)?.group_name : undefined;
   function toggle(id: DecimalId) {
     setSelected(prev => prev.includes(id) ? prev.filter(value => value !== id) : [...prev, id]); setNotice(null); props.onManifest(null);
@@ -263,11 +271,19 @@ function Results(props: BrowseViewProps & {
       setNotice(null); props.onManifest(null);
     } else toggle(rowId(row));
   }
+  const awaited = useRef<string | null>(null);
   function focus(key: string | null | undefined) {
     const entry = Array.from(list.current?.querySelectorAll<HTMLElement>("[data-result]") ?? [])
       .find(el => el.dataset.rowKey === key);
     if (entry) { entry.focus(); entry.scrollIntoView?.({ block: "nearest" }); }
+    // A long list draws only what is near the screen, and always the active row.
+    else if (key && key !== active && items.some(row => rowKey(row) === key)) { awaited.current = key; setActive(key); }
   }
+  useLayoutEffect(() => {
+    if (awaited.current === null || awaited.current !== active) return;
+    awaited.current = null;
+    focus(active);
+  });
   function open(item: Row) {
     setActive(rowKey(item));
     if ("file_id" in item) props.onPreview(item, items.filter((r): r is FileRowDto => "file_id" in r));
@@ -446,7 +462,7 @@ function Results(props: BrowseViewProps & {
         onAllow={() => run(() => exportNzb(exported.ids, true))} />
     </div>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selected={selected} onToggle={toggle}
-      snapshot={publicationKey(result?.meta)} /> : page.loading ? <div className="results-skeleton" data-rows={presentation === "details" || undefined} role="status"><span className="visually-hidden">Loading catalog.</span>
+      snapshot={publicationKey(result?.meta)} /> : page.loading && !page.refreshing ? <div className="results-skeleton" data-rows={presentation === "details" || undefined} role="status"><span className="visually-hidden">Loading catalog.</span>
       {Array.from({ length: 8 }, (_, i) => <span key={i} aria-hidden="true" />)}</div> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="540" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
@@ -467,15 +483,19 @@ function Results(props: BrowseViewProps & {
         <span><strong>{result.items.length ? `${first.toLocaleString()}–${(first + result.items.length - 1).toLocaleString()}` : "0"}</strong> of {countLabel(result)} {result.total_distinct === 1 ? noun[0] : noun[1]}</span>
         {result.pending && <span role="status">Counting…</span>}</div>
       {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
-        <table className="data-table results-table" aria-label="Browse results">
+        <table className="data-table results-table" aria-label="Browse results" aria-rowcount={items.length + headings.size + 1}>
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>
           <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} sort={query.ast.sort_keys[0]}
             onSort={key => props.onQueryChange({ ...query, ast: { ...query.ast, sort_keys: [key] } })}>
             {column.id === "select" && <SelectPage total={items.length} selected={selectedOnPage} disabled={busy} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
-          <tbody>{items.map(renderRow)}</tbody></table></div> :
-        <div className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties}>{items.map(renderRow)}</div>}
+          <LongList kind="details" tableColumns={COLUMNS.length} {...{items, headings}} itemKey={rowKey} render={renderRow} pinned={pinned} /></table></div> :
+        <LongList kind={[presentation, query.ast.projection].join("/")} {...{items, headings}} itemKey={rowKey} render={renderRow} pinned={pinned}
+          className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties} />}
       </>}
-    {presentation !== "threaded" && result && (page.previous || page.next) && <nav className="pagination" aria-label="Pages">
+    {presentation !== "threaded" && result && page.more !== undefined && (page.more || page.moreError) && <div className="pagination" role="group" aria-label="More results">
+      <span role="status">{page.moreError ?? `${items.length.toLocaleString()} of ${countLabel(result)} loaded`}{page.loadingMore && " · Loading more…"}</span>
+      {page.more && <LoadMore auto={!page.moreError} onLoad={page.more}>{page.moreError ? "Try again" : "Load more"}</LoadMore>}</div>}
+    {presentation !== "threaded" && result && page.more === undefined && (page.previous || page.next) && <nav className="pagination" aria-label="Pages">
       <button type="button" disabled={page.loading || !!page.error || !page.previous} onClick={() => page.previous?.()}><ChevronLeftIcon size={16} />Previous page</button>
       <span>Page {page.pageNumber ?? 1}</span>
       <button type="button" disabled={page.loading || !!page.error || !page.next} onClick={() => page.next?.()}>Next page<ChevronRightIcon size={16} /></button></nav>}

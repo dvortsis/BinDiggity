@@ -1,6 +1,6 @@
 //! The ordered walk must return exactly what sorting the whole population would.
 use super::{
-    AggregateWait, CrawlCandidate, FileBrowseRequest, IngestRecord, SqliteCatalog,
+    AggregateWait, BrowseSetItem, CrawlCandidate, FileBrowseRequest, IngestRecord, SqliteCatalog,
     generate_synthetic_corpus,
     test_support::count,
     tests::Fixture,
@@ -897,5 +897,188 @@ fn a_crawl_that_finds_an_nzb_file_moves_it_to_the_crawled_newsgroup() {
     assert_projection(cat, "crawl");
     assert!(cat.file_is_in_group(file, groups[0]).unwrap());
     assert!(!cat.file_is_in_group(file, groups[1]).unwrap());
+    fx.cleanup();
+}
+
+/// A row as the list shows it. Sets keep every number, because each is counted per page.
+fn shown(item: &BrowseSetItem) -> String {
+    match item {
+        BrowseSetItem::Singleton(file) => format!("file {}", file.file_id),
+        BrowseSetItem::Set { row, .. } => format!("{row:?}"),
+    }
+}
+
+/// Sets and the files outside them, a page at a time.
+fn all_set_pages(cat: &SqliteCatalog, request: FileBrowseRequest<'_>) -> (Vec<String>, u64) {
+    let mut cursor: Option<String> = None;
+    let mut rows = Vec::new();
+    loop {
+        let page = cat
+            .browse_sets(
+                FileBrowseRequest {
+                    cursor: cursor.as_deref(),
+                    ..request
+                },
+                NOW,
+            )
+            .unwrap();
+        assert!(page.items.len() <= request.ast.page_size as usize);
+        assert!(page.summary.total_is_exact && !page.summary.pending);
+        rows.extend(page.items.iter().map(shown));
+        assert!(rows.len() < 10_000, "paging does not terminate");
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return (rows, page.summary.total),
+        }
+    }
+}
+
+#[test]
+fn sets_page_like_the_exact_query() {
+    let (fx, groups, _) = catalog(300);
+    let cat = &fx.catalog;
+    // Sets of 1 to 7 files, some files in two sets, some in none, and one set of another type.
+    sql(
+        cat,
+        "INSERT INTO sets(set_id,title,content_type,set_tag,created_revision)
+           SELECT DISTINCT file_id/7+1,'Set '||(file_id/7+1),'photos',
+             CASE WHEN file_id/7%3=0 THEN NULL ELSE 'tag '||(file_id/7%4) END,1
+           FROM files WHERE file_id%7 IN (0,1,2);
+         INSERT INTO set_members(set_id,file_id,ordinal,origin)
+           SELECT file_id/7+1,file_id,file_id%7,'inferred' FROM files
+           WHERE file_id%7<3 OR (file_id/7%2=0 AND file_id%7<6);
+         INSERT OR IGNORE INTO set_members(set_id,file_id,ordinal,origin)
+           SELECT 1,file_id,file_id,'inferred' FROM files WHERE file_id%29=0;
+         UPDATE sets SET content_type='videos' WHERE set_id=5;",
+    );
+    let filter = MemberExpr::Leaf(FieldPredicate::Eq {
+        field: AttributeKey::Extension,
+        value: "png".into(),
+    });
+    let gate = SetGateExpr::AnyMember(filter.clone());
+    let compare = |step: &str| {
+        for sort in sorts().into_iter().step_by(4) {
+            for scope in [
+                QueryScope::FollowedGroups,
+                QueryScope::Group(groups[2]),
+                QueryScope::VirtualGroups(vec![groups[0], groups[2]]),
+            ] {
+                for (singles, selector, branch, gate, search) in [
+                    (true, None, None, None, None),
+                    (false, None, None, Some(&gate), None),
+                    (true, Some(&filter), None, None, None),
+                    (true, None, Some(&filter), None, None),
+                    (true, None, None, None, Some("jpg")),
+                ] {
+                    let ast = QueryAst {
+                        projection: Projection::Sets,
+                        include_singletons_in_sets: singles,
+                        member_selector: selector.cloned(),
+                        set_gate: gate.cloned(),
+                        ..ast(scope.clone(), sort.clone(), 23)
+                    };
+                    assert!(SqliteCatalog::browses_sets_by_position(&ast));
+                    let (_, rules) = PolicyEngine(cat).query_predicate_rules().unwrap();
+                    let whole = QueryAst {
+                        page_size: 100_000,
+                        ..ast.clone()
+                    };
+                    let compiled = crate::query::compile_browse(
+                        &whole,
+                        &crate::query::QueryInputs {
+                            inline_predicate_rules: Some(rules),
+                            search_phrase: search,
+                            branch,
+                            unbounded: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    let expected = cat.execute_browse_sets(&compiled, 0, None).unwrap();
+                    let request = FileBrowseRequest {
+                        ast: &ast,
+                        search_phrase: search,
+                        branch,
+                        cursor: None,
+                    };
+                    let found = all_set_pages(cat, request);
+                    let what = format!("{step}: {ast:?} {branch:?} {search:?}");
+                    assert_eq!(
+                        found.0,
+                        expected.items.iter().map(shown).collect::<Vec<_>>(),
+                        "{what}"
+                    );
+                    assert_eq!(found.1, expected.total_distinct, "{what}");
+                }
+            }
+        }
+    };
+    compare("no rules");
+    sql(
+        cat,
+        "INSERT INTO policy_rules(axis,target_kind,target_id) VALUES('hide','real_set',2);
+         INSERT INTO policy_rules(axis,target_kind,target_id) VALUES('block','logical_file',15);
+         INSERT INTO policy_rules(axis,target_kind,target_id)
+           SELECT 'hide','membership',max(membership_id) FROM set_members;
+         UPDATE catalog_meta SET policy_generation=policy_generation+1;",
+    );
+    compare("hidden set, file and membership");
+    fx.cleanup();
+}
+
+#[test]
+fn a_list_of_sets_goes_on_while_a_crawl_commits() {
+    let (fx, _, epochs) = catalog(200);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "INSERT INTO sets(set_id,title,content_type,created_revision)
+           SELECT DISTINCT file_id/4+1,'Set','photos',1 FROM files WHERE file_id<120;
+         INSERT INTO set_members(set_id,file_id,ordinal,origin)
+           SELECT file_id/4+1,file_id,file_id%4,'inferred' FROM files WHERE file_id<120;",
+    );
+    let query = QueryAst {
+        projection: Projection::Sets,
+        include_singletons_in_sets: true,
+        ..ast(QueryScope::FollowedGroups, sorts()[0].clone(), 9)
+    };
+    let before = all_set_pages(cat, request(&query, None)).0;
+    let mut cursor: Option<String> = None;
+    let mut seen = Vec::new();
+    for step in 0.. {
+        let page = cat
+            .browse_sets(request(&query, cursor.as_deref()), NOW)
+            .unwrap();
+        seen.extend(page.items.iter().map(shown));
+        if step < 3 {
+            ingest(cat, &epochs, 200 + step * 10, 210 + step * 10);
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        seen.iter().collect::<BTreeSet<_>>().len(),
+        seen.len(),
+        "no row repeats"
+    );
+    assert!(
+        before.iter().all(|row| seen.contains(row)),
+        "no row is lost"
+    );
+    sql(
+        cat,
+        "UPDATE catalog_meta SET policy_generation=policy_generation+1;",
+    );
+    let first = cat.browse_sets(request(&query, None), NOW).unwrap();
+    sql(
+        cat,
+        "UPDATE catalog_meta SET policy_generation=policy_generation+1;",
+    );
+    assert!(matches!(
+        cat.browse_sets(request(&query, first.next_cursor.as_deref()), NOW),
+        Err(ContractError::StaleRevision)
+    ));
     fx.cleanup();
 }

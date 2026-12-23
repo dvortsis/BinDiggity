@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { ContentType, DecimalId, FileRowDto, FileStatusDto, MediaFactsDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
@@ -15,13 +15,28 @@ const NONE: FileStatuses = new Map();
 /** Download and duplicate facts for the loaded page. The page stays usable without them. */
 export function useFileStatuses(client: ApiClient, ids: readonly DecimalId[]): FileStatuses {
   const [statuses, setStatuses] = useState(NONE);
-  const key = ids.slice(0, STATUS_BATCH).join(",");
+  const known = useRef<{ client: ApiClient; statuses: FileStatuses }>({ client, statuses: NONE });
+  const key = ids.join(",");
   useEffect(() => {
     if (!key || typeof client.getFileStatuses !== "function") { setStatuses(NONE); return; }
     let current = true;
-    void inventoryResponse(client.getFileStatuses(key.split(",")), "files")
-      .then(result => { if (current) setStatuses(new Map(result.files.map(f => [f.file_id, f]))); })
-      .catch(() => { if (current) setStatuses(NONE); });
+    // An unlimited page grows. Ask only about the files it did not have before.
+    const before = known.current.client === client ? known.current.statuses : NONE;
+    const all = key.split(",");
+    const missing = all.filter(id => !before.has(id));
+    const next = new Map<DecimalId, FileStatusDto>();
+    for (const id of all) { const status = before.get(id); if (status) next.set(id, status); }
+    void (async () => {
+      for (let start = 0; start < missing.length; start += STATUS_BATCH) {
+        const { files } = await inventoryResponse(client.getFileStatuses(missing.slice(start, start + STATUS_BATCH)), "files");
+        if (!current) return;
+        for (const file of files) next.set(file.file_id, file);
+      }
+    })().catch(() => { /* The badges of the other files stay out. */ }).finally(() => {
+      if (!current) return;
+      known.current = { client, statuses: next };
+      setStatuses(next);
+    });
     return () => { current = false; };
   }, [client, key]);
   return statuses;

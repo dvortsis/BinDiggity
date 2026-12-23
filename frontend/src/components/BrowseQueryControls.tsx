@@ -6,6 +6,7 @@ import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberEx
   type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr } from "../contracts";
 import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFieldsFor, VIDEO_CODECS } from "./mediaFields";
 import { ignoreKey } from "./interaction";
+import { PAGE_SIZES, UNLIMITED } from "./pageSize";
 import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
 import { normalizePredicateText } from "./queryValidation";
 import { formatBytes, formatDay } from "./format";
@@ -116,6 +117,8 @@ export interface QueryControlsProps {
   onCollapseDuplicates?: (collapse: boolean) => void;
   /** Where the view controls go: beside the page title. Without it they stand above the filters. */
   viewControlsSlot?: HTMLElement | null;
+  /** Changes the page size and remembers it. Without it, only this query changes. */
+  onPageSize?: (size: number) => void;
 }
 export const PAGE_GROUPINGS = ["None", "Sender", "Subject pattern", "Date"] as const;
 export type PageGrouping = typeof PAGE_GROUPINGS[number];
@@ -136,7 +139,7 @@ function PillSelect({ label, text, icon, active, value, onChange, children }: {
 
 export function QueryControls({ query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
   thumbnailSize, onThumbnailSize, inspectorOpen, onToggleInspector, onSaveSearch, grouping, onGrouping,
-  categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot }: QueryControlsProps) {
+  categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot, onPageSize }: QueryControlsProps) {
   const { ast, phrase, branch } = query;
   const [senderDraft, setSenderDraft] = useState("");
   const senderId = useId();
@@ -145,6 +148,9 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   const filterId = useId();
   const sortId = useId();
   const viewId = useId();
+  const noun = presentation === "threaded" ? "files" : ast.projection;
+  // A saved view can carry a size that is not in the list.
+  const pageSizes = [...new Set([...PAGE_SIZES, ...(ast.page_size === UNLIMITED ? [] : [ast.page_size])])].sort((a, b) => a - b);
   function update(patch: Partial<QueryAst>, resetBranch = false) {
     onQueryChange({ ...query, ast: { ...ast, ...patch }, branch: resetBranch ? null : branch });
   }
@@ -186,6 +192,9 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   const canFold = ast.projection === "files" && !threaded && !!onCollapseDuplicates;
   const viewControls = <div className="view-controls">
     <button type="button" className="pill save-search" title="Save this search" onClick={onSaveSearch}><BookmarkIcon size={16} /><span>Save search</span></button>
+    <PillSelect label={titleCase(noun) + " per page"} value={ast.page_size} onChange={value => (onPageSize ?? (page_size => update({ page_size })))(Number(value))}>
+      {pageSizes.map(size => <option key={size} value={size}>{size.toLocaleString()} per page</option>)}
+      <option value={UNLIMITED}>Unlimited</option></PillSelect>
     {/* Before the toggles, so that they stay under the pointer when this button goes away. */}
     {(thumbnails || canFold) && <><button type="button" className="icon-button view-options-button" popoverTarget={viewId} aria-label="View options"
       title="View options"><SlidersIcon /></button>

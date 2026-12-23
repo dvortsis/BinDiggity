@@ -134,6 +134,9 @@
 .result-group-heading:first-child { margin-block-start: 0; }
 :is(.result-group-heading, .group-row-heading) .item-count { margin-inline-start: var(--space-2); color: var(--muted); font-size: .8125rem; font-weight: 500; }
 
+/* Empty space for the rows of a long list that are far from the screen. */
+.list-space { grid-column: 1 / -1; }
+.browse-results .data-table .list-space td { padding: 0; border: 0; }
 .items-grid, .items-gallery {
   display: grid; gap: var(--space-4);
   grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--thumbnail-size, 236px)), 1fr));
@@ -228,7 +231,7 @@
 .set-cover:not([data-count="4"]) .cover-extra { position: absolute; inset: auto 8px 8px auto; padding: 4px 10px; border-radius: 8px; background: rgb(14 17 32 / 80%); }
 
 /* Details presentation. Fixed widths, because a long list draws only the rows in view and must not shift. */
-.browse-results .table-scroll { padding: 0; overflow: auto; }
+.browse-results .table-scroll { position: relative; padding: 0; overflow: auto; }
 .results-table { table-layout: fixed; min-width: 40rem; }
 .results-table col.col-select { width: 44px; }
 .results-table col.col-type { width: 72px; }

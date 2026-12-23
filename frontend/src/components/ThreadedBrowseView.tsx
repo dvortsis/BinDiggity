@@ -8,6 +8,8 @@ import { bucketLabel, CategoryActions, groupedFilter } from "./CategoryFacetsPan
 import { FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } from "./FileDetails";
 import { MEDIA_GROUP_LABELS } from "./mediaFields";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
+import { LoadMore } from "./LongList";
+import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
 import { formatBytes, formatDay, plural, senderName } from "./format";
 import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, InfoIcon, LayersIcon } from "./Icons";
@@ -262,7 +264,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       })}
       {page?.error ? <div role="alert">{page.error} <button onClick={() => load(path, data?.next_cursor)}>Retry</button></div>
         : page?.loading ? <span role="status">Loading thread…</span>
-        : data?.next_cursor ? <button onClick={() => load(path, data.next_cursor)}>Load more…</button>
+        : data?.next_cursor ? <LoadMore auto={request.page_size === UNLIMITED} onLoad={() => load(path, data.next_cursor)}>Load more…</LoadMore>
         : data && !data.branches.length && !data.files.length && <span>No matching files.</span>}
     </>;
   }
