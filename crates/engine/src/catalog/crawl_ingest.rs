@@ -11,6 +11,7 @@ use super::{
     preserve_file_id_floor,
     repository::{WithoutTriggers, persistence, publication, record_range, validate_bounds},
 };
+use crate::jobs::crawl::{ParsedSubject, classify_subject};
 use bindiggity_contracts::{ContractError, EpochId};
 use rusqlite::{Connection, OptionalExtension, Statement, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
@@ -71,6 +72,13 @@ const LEAVE_NZB_GROUPS: &str = "DELETE FROM file_groups WHERE file_id IN (
         WHERE s.file_id=file_groups.file_id AND ep.group_id=file_groups.group_id)
     RETURNING group_id,kind";
 
+/// Whether a file of one article was stored before the app could read its part number.
+pub(super) fn is_misread(parsed: &ParsedSubject, stored_subject: &str) -> bool {
+    parsed.part_before_yenc
+        && parsed.total_parts > 1
+        && parsed.base_subject.to_lowercase() != stored_subject
+}
+
 /// Files that share a name and sender, newest first, loaded as far as needed.
 struct Family {
     files: Vec<(i64, HashSet<i64>)>,
@@ -81,7 +89,7 @@ struct Family {
 /// Named by filename or, without one, by subject. Then the sender.
 type FamilyKey = (bool, String, Option<String>);
 
-struct Batch<'a> {
+pub(super) struct Batch<'a> {
     epoch: i64,
     group: i64,
     first_new_file: i64,
@@ -97,6 +105,7 @@ struct Batch<'a> {
     match_filename: Statement<'a>,
     match_subject: Statement<'a>,
     parts: Statement<'a>,
+    only_article: Statement<'a>,
     find_sender: Statement<'a>,
     insert_sender: Statement<'a>,
     insert_article: Statement<'a>,
@@ -110,7 +119,7 @@ struct Batch<'a> {
 }
 
 impl<'a> Batch<'a> {
-    fn new(
+    pub(super) fn new(
         db: &'a Connection,
         epoch: i64,
         first_new_file: i64,
@@ -141,6 +150,11 @@ impl<'a> Batch<'a> {
             match_subject: db.prepare(MATCH_MULTIPART_SUBJECT)?,
             parts: db.prepare(
                 "SELECT part_number FROM file_segments WHERE file_id=? AND variant_id=1",
+            )?,
+            only_article: db.prepare(
+                "SELECT a.raw_subject,f.normalized_subject FROM file_segments s
+                 CROSS JOIN articles a ON a.article_id=s.article_id
+                 CROSS JOIN files f ON f.file_id=s.file_id WHERE s.file_id=?",
             )?,
             find_sender: db.prepare("SELECT sender_id FROM senders WHERE normalized_sender=?")?,
             insert_sender: db.prepare("INSERT INTO senders(normalized_sender) VALUES(?)")?,
@@ -271,10 +285,20 @@ impl<'a> Batch<'a> {
                 .query_row(params![self.epoch, key.1, key.2, below], |r| r.get(0))
                 .optional()?;
             if let Some(file) = family.below {
-                let parts = self
+                let parts: HashSet<i64> = self
                     .parts
                     .query_map([file], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
+                // Catalogs from before `single_part` offer wrongly split parts here too.
+                if parts.len() == 1
+                    && parts.contains(&1)
+                    && self.only_article.query_row([file], |r| {
+                        let parsed = classify_subject(r.get_ref(0)?.as_str()?, None);
+                        Ok(is_misread(&parsed, r.get_ref(1)?.as_str()?))
+                    })?
+                {
+                    continue;
+                }
                 family.files.push((file, parts));
             }
         }
@@ -379,6 +403,21 @@ impl<'a> Batch<'a> {
             }
         }
 
+        self.attach(article, stored_article, c, next_file)?;
+        Ok(true)
+    }
+
+    /// Put an article into the file it belongs to, which may be a new one.
+    pub(super) fn attach(
+        &mut self,
+        article: i64,
+        stored_article: bool,
+        c: &CrawlCandidate,
+        next_file: &mut u64,
+    ) -> Result<(), ContractError> {
+        let added_group = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+        let sender = c.sender.as_deref().map(str::to_lowercase);
+        let subject = c.base_subject.to_lowercase();
         let family = (c.total_parts > 1).then(|| match &c.filename {
             Some(name) => (true, name.clone(), sender.clone()),
             None => (false, subject.clone(), sender.clone()),
@@ -445,10 +484,10 @@ impl<'a> Batch<'a> {
                 .map_err(persistence)?;
             self.add_groups(vec![(self.group, kind, file)]);
         }
-        Ok(true)
+        Ok(())
     }
 
-    fn finish(self, db: &Connection) -> rusqlite::Result<()> {
+    pub(super) fn finish(self, db: &Connection) -> rusqlite::Result<()> {
         let mut add = db.prepare(
             "INSERT INTO group_file_counts(group_id,kind,file_count) VALUES(?1,?2,max(?3,0))
              ON CONFLICT(group_id,kind) DO UPDATE SET file_count=file_count+?3",
