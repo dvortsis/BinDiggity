@@ -13,12 +13,13 @@ const importNzb = vi.fn();
 const client = { previewNzb, importNzb } as unknown as ApiClient;
 const onStatus = vi.fn();
 const onImported = vi.fn();
+const onBrowse = vi.fn();
 let root: Root;
 let host: HTMLDivElement;
 
 function Harness() {
   const intake = useNzbIntake(client, { onStatus, onImported });
-  return <><NzbIntakePanel intake={intake} /><NzbDropTarget onFiles={intake.addFiles} /></>;
+  return <><NzbIntakePanel intake={intake} onBrowse={onBrowse} /><NzbDropTarget onFiles={intake.addFiles} /></>;
 }
 function render(node: React.ReactNode) {
   host = document.body.appendChild(document.createElement("div"));
@@ -55,6 +56,23 @@ beforeEach(() => {
   importNzb.mockResolvedValue({ imported_files: 12, imported_articles: 90 });
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); vi.resetAllMocks(); });
+
+describe("finding imported files", () => {
+  it("names a newsgroup that is not followed and opens it on the type of most files", async () => {
+    const file = (content_type: string) => ({ subject: content_type, filename: null, content_type, groups: [], segment_count: 1, declared_bytes: 1 });
+    previewNzb.mockResolvedValue({ file_count: 3, total_segments: 3, total_declared_bytes: 3, unknown_size_files: 0, existing_article_overlaps: 0,
+      files: ["photos", "archives", "archives"].map(file) });
+    importNzb.mockResolvedValueOnce({ imported_files: 3, imported_articles: 3, newsgroup: { group_id: "7", group_name: "alt.new", followed: false } })
+      .mockResolvedValueOnce({ imported_files: 3, imported_articles: 3, newsgroup: { group_id: "8", group_name: "alt.old", followed: true } });
+    render(<Harness />);
+    await drop(nzb("a.nzb"), nzb("b.nzb"));
+    await click("Import all 2 NZB files");
+    expect(rows()[0]).toContain("Listed under alt.new, which you don’t follow.");
+    expect(rows()[1]).not.toContain("Listed under");
+    await click("Browse alt.new for a.nzb");
+    expect(onBrowse).toHaveBeenCalledWith("7", "archives");
+  });
+});
 
 describe("dropping NZB files", () => {
   it("shows the overlay while files are over the window and hides it on leave, drop and Escape", async () => {

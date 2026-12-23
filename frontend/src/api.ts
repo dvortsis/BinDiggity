@@ -44,6 +44,7 @@ import type {
   FilePasswordsDto,
   NzbDocument,
   NzbExportDto,
+  NzbNewsgroup,
   NzbPreviewDto,
   PartialDownloadDto,
   RepairPlanDto,
@@ -605,7 +606,8 @@ export class ApiClient {
     nzb: NzbDocument,
     groupName?: string,
     fileName?: string,
-  ): Promise<{ imported_files: number; imported_articles: number; skipped_duplicates?: number; stored_passwords?: number; meta: QueryPublicationMeta }> {
+  ): Promise<{ imported_files: number; imported_articles: number; skipped_duplicates?: number; stored_passwords?: number;
+    newsgroup?: NzbNewsgroup | null; meta: QueryPublicationMeta }> {
     return this.sendNzb("/api/v1/nzb/import", nzb, { group_name: groupName || null }, fileName);
   }
 

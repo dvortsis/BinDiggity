@@ -281,7 +281,7 @@ pub struct ProviderEndpointRow {
     pub max_connections: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NewsgroupRow {
     pub group_id: GroupId,
     pub group_name: String,
@@ -435,6 +435,82 @@ pub(super) fn preserve_group_epoch_floors(db: &Connection) -> Result<(), Contrac
         space.persist(db, space.floor(db, false)?)?;
     }
     Ok(())
+}
+
+fn is_newsgroup_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+}
+
+/// Files known only from an NZB are in the newsgroups that it names. If the catalog lists none
+/// of them, no list would show the file, so this adds one, without following it. A newsgroup
+/// that a provider carries is preferred. Returns the newsgroup with most of the files.
+pub(crate) fn list_nzb_newsgroup(
+    tx: &Connection,
+    files: &[i64],
+) -> Result<Option<NewsgroupRow>, ContractError> {
+    let mut listed = tx
+        .prepare_cached("SELECT group_id FROM file_groups WHERE file_id=?1")
+        .map_err(persistence)?;
+    let mut named = tx
+        .prepare_cached(
+            "SELECT group_name FROM nzb_file_groups n WHERE file_id=?1
+             ORDER BY NOT EXISTS(SELECT 1 FROM newsgroup_directory d
+                                 WHERE d.group_name=n.group_name),group_name",
+        )
+        .map_err(persistence)?;
+    let mut counts = std::collections::BTreeMap::<i64, usize>::new();
+    for file in files {
+        let mut groups = listed
+            .query_map([file], |r| r.get(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<i64>>>())
+            .map_err(persistence)?;
+        if groups.is_empty() {
+            let names = named
+                .query_map([file], |r| r.get(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
+                .map_err(persistence)?;
+            let Some(name) = names.iter().find(|name| is_newsgroup_name(name)) else {
+                continue;
+            };
+            let id = IdSpace::Group.allocate(tx)?;
+            // A trigger puts every file that names this newsgroup into it.
+            tx.execute(
+                "INSERT INTO newsgroups(group_id,group_name,followed) VALUES(?1,?2,0)",
+                params![id, name],
+            )
+            .map_err(persistence)?;
+            crate::policies::bump_catalog_revision(tx)?;
+            groups.push(id);
+        }
+        for group in groups {
+            *counts.entry(group).or_default() += 1;
+        }
+    }
+    let Some((group, _)) = counts
+        .into_iter()
+        .max_by_key(|(id, files)| (*files, std::cmp::Reverse(*id)))
+    else {
+        return Ok(None);
+    };
+    tx.query_row(
+        "SELECT group_name,followed FROM newsgroups WHERE group_id=?1",
+        [group],
+        |r| {
+            Ok(NewsgroupRow {
+                group_id: GroupId(group),
+                group_name: r.get(0)?,
+                followed: r.get(1)?,
+            })
+        },
+    )
+    .map(Some)
+    .map_err(persistence)
 }
 
 /// An existing group keeps its followed flag during crawl enrollment.
@@ -1573,14 +1649,7 @@ impl SqliteCatalog {
         followed: bool,
     ) -> Result<(GroupId, EpochId), ContractError> {
         let name = group_name.trim();
-        if name.is_empty()
-            || name.len() > 255
-            || name.starts_with('.')
-            || name.ends_with('.')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
-        {
+        if !is_newsgroup_name(name) {
             return Err(ContractError::InvalidQuery("invalid newsgroup name".into()));
         }
         let mut handle = self.lock()?;

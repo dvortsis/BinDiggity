@@ -1425,6 +1425,7 @@ async fn archive_passwords_are_kept_found_and_removed() {
         .api("POST", "nzb/import", Some(request.clone()), 200)
         .await;
     assert_eq!(imported["stored_passwords"], 2);
+    assert_eq!(imported["newsgroup"]["group_name"], "alt.binaries.photos");
     let again = c.api("POST", "nzb/import", Some(request), 200).await;
     assert_eq!(again["stored_passwords"], 0);
 

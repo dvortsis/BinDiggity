@@ -125,6 +125,7 @@ entries:
   - crates/engine/src/nzb/mod.rs::passwords_come_with_an_import_and_go_out_with_an_export
   - crates/engine/src/passwords.rs::finds_text_files_of_the_same_post_only
   - crates/engine/src/passwords.rs::shares_passwords_within_a_set_and_removes_them_everywhere
+  - crates/engine/src/passwords.rs::shares_passwords_between_the_volumes_of_an_ungrouped_archive
   - crates/server/tests/phase5_complete_product_gate.rs::archive_passwords_are_kept_found_and_removed
   - frontend/src/components/ArchivePasswords.test.tsx::shows where each password came from and offers Remove only for stored ones
   gap: Original names that a post reports for obfuscated files are not collected. A password is never tried, because no archive is opened.

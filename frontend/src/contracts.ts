@@ -472,6 +472,9 @@ export interface LocalCopyDto {
   verified_at_utc: number;
 }
 
+/** The newsgroup under which most files of an imported NZB are listed. */
+export interface NzbNewsgroup { group_id: DecimalId; group_name: string; followed: boolean }
+
 export interface DownloadReceiptDto {
   jobs: DurableJobDto[];
   /** Files with an unchanged finished copy at their destination, for which no job was needed. */

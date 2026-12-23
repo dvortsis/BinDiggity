@@ -7,7 +7,7 @@ import type {
 } from "../contracts";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { NzbExportResult, SupplementalNzb } from "./NzbExchange";
-import { type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
+import { type BrowseGroup, type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
 import { formatBytes, formatUtc } from "./StorageBackupPanel";
 
 export function validTargetId(value: string) {
@@ -54,10 +54,11 @@ export interface NzbArchivesViewProps {
   intake: NzbIntake;
   selectedFileIds: DecimalId[];
   onTransfersChanged?: () => void;
+  onBrowseGroup: BrowseGroup;
 }
 
 /** NZB intake (preview/import), export, supplemental attach, and archive member inspection. */
-export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersChanged }: NzbArchivesViewProps) {
+export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersChanged, onBrowseGroup }: NzbArchivesViewProps) {
   const attachable = useReadEntries(intake);
   const [exported, setExported] = useState<NzbExportDto | null>(null);
   const [jobId, setJobId] = useState("");
@@ -99,7 +100,7 @@ export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersCh
     <div className="section-columns">
       <p className="status-banner section-message" aria-live="polite">{message}</p>
 
-      <NzbIntakePanel intake={intake} />
+      <NzbIntakePanel intake={intake} onBrowse={onBrowseGroup} />
 
       <section className="panel" aria-labelledby="nzb-export-heading">
         <h2 id="nzb-export-heading">Export &amp; Supplemental NZB</h2>

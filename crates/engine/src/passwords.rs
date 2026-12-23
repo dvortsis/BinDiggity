@@ -260,7 +260,69 @@ pub(crate) fn store(
     Ok(true)
 }
 
-/// The file and the other files of its sets.
+/// The name that the volumes of one RAR or ZIP archive share, and whether they are numbered as
+/// `name.part01.rar`. The older style is `name.rar`, `name.r00` or `name.zip`, `name.z01`.
+fn volume_stem(name: &str) -> Option<(&str, bool)> {
+    let (base, extension) = name.rsplit_once('.')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let extension = extension.to_ascii_lowercase();
+    if extension == "rar"
+        && let Some((stem, part)) = base.rsplit_once('.')
+        && part
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("part"))
+        && digits(&part[4..])
+    {
+        return Some((stem, true));
+    }
+    let numbered =
+        extension.len() == 3 && extension.starts_with(['r', 's', 'z']) && digits(&extension[1..]);
+    (extension == "rar" || extension == "zip" || numbered).then_some((base, false))
+}
+
+/// The other volumes of an archive that the same sender posted. A set holds them too, but only
+/// once the grouping has run.
+fn volumes_of(conn: &Connection, file: FileId) -> Result<Vec<i64>, ContractError> {
+    let known: Option<(String, String)> = conn
+        .prepare_cached(
+            "SELECT display_filename,normalized_sender FROM files WHERE file_id=?1
+               AND content_type='archives' AND display_filename IS NOT NULL
+               AND normalized_sender<>''",
+        )
+        .and_then(|mut q| {
+            q.query_row([file.get()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+        })
+        .map_err(persistence)?;
+    let Some((name, sender)) = known else {
+        return Ok(Vec::new());
+    };
+    let Some(volume) = volume_stem(&name).filter(|(stem, _)| !stem.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    // `/` is the character after `.`, so this reads the names that begin with the stem and a dot.
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT file_id,display_filename FROM files INDEXED BY idx_files_browse_name
+             WHERE content_type='archives' AND content_type<>'unidentified'
+               AND display_filename>?1||'.' AND display_filename<?1||'/'
+               AND normalized_sender=?2 LIMIT ?3",
+        )
+        .map_err(persistence)?;
+    let rows = stmt
+        .query_map(params![volume.0, sender, MAX_SET_FILES], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(persistence)?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, other)| volume_stem(other) == Some(volume))
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// The file, the other files of its sets and the other volumes of its archive.
 fn with_its_set(conn: &Connection, file: FileId) -> Result<Vec<i64>, ContractError> {
     let exists: bool = conn
         .query_row(
@@ -280,10 +342,14 @@ fn with_its_set(conn: &Connection, file: FileId) -> Result<Vec<i64>, ContractErr
              JOIN set_members m ON m.set_id=t.set_id WHERE t.file_id=?1 LIMIT ?2",
         )
         .map_err(persistence)?;
-    stmt.query_map([file.get(), MAX_SET_FILES], |r| r.get(0))
-        .map_err(persistence)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(persistence)
+    let mut files = stmt
+        .query_map([file.get(), MAX_SET_FILES], |r| r.get(0))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(persistence)?;
+    files.extend(volumes_of(conn, file)?);
+    files.sort_unstable();
+    files.dedup();
+    Ok(files)
 }
 
 fn first_subject(conn: &Connection, file: FileId) -> Result<Option<String>, ContractError> {
@@ -576,7 +642,7 @@ mod tests {
                  VALUES({id},'{kind}',{name},lower('{subject}'),'poster','unknown','unknown',1);
                  INSERT INTO articles(article_id,message_id,raw_subject) VALUES({id},'<{id}@x>','{subject}');
                  INSERT INTO file_segments(file_id,article_id,part_number,variant_id,range_start,range_end) VALUES({id},{id},1,1,0,0);",
-                kind = if name.is_some_and(|n| n.ends_with(".rar")) { "archives" } else { "unidentified" },
+                kind = if name.is_some_and(|n| !n.ends_with(".nfo") && !n.ends_with(".txt")) { "archives" } else { "unidentified" },
                 name = name.map_or("NULL".into(), |n| format!("'{n}'")),
             ))
             .unwrap();
@@ -725,6 +791,57 @@ mod tests {
             source_name: None,
         };
         assert!(!format!("{password:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn shares_passwords_between_the_volumes_of_an_ungrouped_archive() {
+        let cat = catalog("passwords_volumes");
+        let post = |id, name: &str| file(&cat, id, Some(name), name);
+        let [first, second] = [(1, "Show.S01.part1.rar"), (2, "Show.S01.part02.RAR")]
+            .map(|(id, name)| post(id, name));
+        let old = [(3, "Old.rar"), (4, "Old.r00"), (5, "Old.s01")].map(|(id, name)| post(id, name));
+        let others = [
+            (10, "Show.S01.rar"),
+            (11, "Show.S01.part1.zip"),
+            (12, "Show.S01.E02.part1.rar"),
+            (13, "Show.S010.part1.rar"),
+            (14, "Old.jpg.rar"),
+            (15, "Old.par2"),
+        ]
+        .map(|(id, name)| post(id, name));
+        let stranger = post(20, "Show.S01.part3.rar");
+        let nameless = [
+            post(21, "Show.S01.part4.rar"),
+            post(22, "Show.S01.part5.rar"),
+        ];
+        cat.lock()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "UPDATE files SET normalized_sender='someone else' WHERE file_id=20;
+                 UPDATE files SET normalized_sender=NULL WHERE file_id IN (21,22);",
+            )
+            .unwrap();
+        let find = |id, value: &str| {
+            add(&cat, id, &[value.into()], PasswordSource::TextFile, None).unwrap()
+        };
+        find(first, "new style");
+        find(old[1], "old style");
+        find(nameless[0], "unknown sender");
+        let has = |id, value: &str| values(&cat, id) == [(value.into(), PasswordSource::TextFile)];
+        assert!(has(second, "new style"));
+        assert!(old.iter().all(|&id| has(id, "old style")));
+        assert!(others.iter().all(|&id| values(&cat, id).is_empty()));
+        assert!(values(&cat, stranger).is_empty() && values(&cat, nameless[1]).is_empty());
+        // An export of both volumes carries it, and a volume that is found later shows it too.
+        let both = shared(&cat.lock().unwrap().conn, &[1, 2]).unwrap();
+        assert_eq!(both.as_deref(), Some("new style"));
+        assert!(has(post(6, "Show.S01.part03.rar"), "new style"));
+        let id = list(&cat, second).unwrap().passwords[0]
+            .password_id
+            .unwrap();
+        assert!(remove(&cat, second, id).unwrap());
+        assert!(values(&cat, first).is_empty());
     }
 
     #[test]

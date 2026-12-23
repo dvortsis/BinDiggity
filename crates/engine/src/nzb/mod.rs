@@ -5,7 +5,7 @@
 //! Exports carry only Usenet metadata: never credentials, provider hosts, or filesystem paths.
 
 use crate::catalog::message_index::Messages;
-use crate::catalog::{SqliteCatalog, content_type_name};
+use crate::catalog::{NewsgroupRow, SqliteCatalog, content_type_name};
 use crate::jobs::crawl::parse_binary_subject;
 use crate::passwords::{self, PasswordSource};
 use crate::policies::{persistence, publication_meta};
@@ -86,6 +86,8 @@ pub struct NzbImportOutcome {
     pub skipped_duplicates: usize,
     /// Archive passwords that the catalog did not have yet.
     pub stored_passwords: usize,
+    /// The newsgroup under which most of the files are listed.
+    pub newsgroup: Option<NewsgroupRow>,
     pub file_ids: Vec<FileId>,
     pub meta: QueryPublicationMeta,
 }
@@ -833,8 +835,9 @@ pub fn import_nzb_into_catalog(
         )
         .map_err(persistence)?;
     }
-    let mut stored_passwords = 0;
     known_ids.extend(file_ids.iter().map(|id| id.get()));
+    let newsgroup = crate::catalog::list_nzb_newsgroup(&tx, &known_ids)?;
+    let mut stored_passwords = 0;
     for (value, source) in named_passwords(&nzb, file_name) {
         stored_passwords += usize::from(passwords::store(&tx, &value, source, None, &known_ids)?);
     }
@@ -845,6 +848,7 @@ pub fn import_nzb_into_catalog(
         imported_segments,
         skipped_duplicates,
         stored_passwords,
+        newsgroup,
         file_ids,
         meta,
     })
@@ -1440,6 +1444,11 @@ mod tests {
             db.execute_file_query_page(&request, 0).unwrap().items.len()
         };
         assert_eq!(shown(QueryScope::FollowedGroups), 0);
+        // The newsgroup was not in the catalog, so the import listed it without following it.
+        let listed = db.list_newsgroups().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].followed);
+        assert_eq!(shown(QueryScope::Group(listed[0].group_id)), 1);
         let (_, group, _) = db
             .ensure_provider_group_epoch("primary", "news.example", 563, "alt.binaries.test")
             .unwrap();
@@ -1472,6 +1481,60 @@ mod tests {
         assert_eq!(shown(QueryScope::Group(group)), 0);
         assert_eq!(shown(QueryScope::Group(other)), 1);
         assert_eq!(matches(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_import_lists_a_newsgroup_only_for_files_that_no_list_would_show() {
+        let (db, dir) = catalog("nzb_groups");
+        let import = |name: &str, id: &str, groups: &[&str]| {
+            let named: String = groups
+                .iter()
+                .map(|g| format!("<group>{g}</group>"))
+                .collect();
+            let doc = nzb(&[(&format!("\"{name}\" yEnc (1/1)"), &[(1, id)])])
+                .replace("<group>alt.binaries.test</group>", &named);
+            import_nzb_into_catalog(&db, doc.as_bytes(), None)
+                .unwrap()
+                .newsgroup
+                .map(|g| (g.group_name, g.followed))
+        };
+        let names = || {
+            let rows = db.list_newsgroups().unwrap();
+            rows.into_iter().map(|g| g.group_name).collect::<Vec<_>>()
+        };
+        db.ensure_provider_group_epoch("primary", "news.example", 563, "alt.known")
+            .unwrap();
+        db.set_group_followed(db.list_newsgroups().unwrap()[0].group_id, true)
+            .unwrap();
+        let known = Some(("alt.known".to_owned(), true));
+        assert_eq!(import("a.jpg", "a@x", &["alt.a", "alt.known"]), known);
+        assert_eq!(names(), ["alt.known"]);
+        // Only a usable name is listed, and one is enough.
+        let new = Some(("alt.b".to_owned(), false));
+        assert_eq!(import("b.jpg", "b@x", &["alt b", "alt.b", "alt.c"]), new);
+        assert_eq!(import("c.jpg", "c@x", &["not a group"]), None);
+        assert_eq!(names(), ["alt.known", "alt.b"]);
+
+        // Imported by an earlier version, which left it out of every list.
+        db.lock()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "DELETE FROM file_groups WHERE group_id=(SELECT group_id FROM newsgroups WHERE group_name='alt.b');
+                 DELETE FROM newsgroups WHERE group_name='alt.b';",
+            )
+            .unwrap();
+        let revision = crate::catalog::CatalogReadRepository::current_publication_meta(&db)
+            .unwrap()
+            .catalog_revision;
+        assert_eq!(import("b.jpg", "b@x", &["alt.b"]), new);
+        assert!(
+            crate::catalog::CatalogReadRepository::current_publication_meta(&db)
+                .unwrap()
+                .catalog_revision
+                > revision
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

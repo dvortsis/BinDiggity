@@ -13,6 +13,7 @@
 .panel > .nzb-note ~ .member-list { margin-block: var(--space-3); }
 .nzb-name { overflow-wrap: anywhere; }
 .inventory-row > .grow > .nzb-error { color: var(--danger); }
+.inventory-row > .grow > .link-button { overflow-wrap: anywhere; text-align: start; }
 .nzb-details { flex: 1 1 100%; min-width: 0; }
 .nzb-details > summary, .nzb-paste > summary { width: fit-content; font-size: .875rem; }
 .nzb-preview { display: grid; gap: var(--space-3); margin-block-start: var(--space-3); min-width: 0; }

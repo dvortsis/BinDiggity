@@ -54,7 +54,8 @@ pub use repository::{
     SelectionStats, SqliteCatalog,
 };
 pub(crate) use repository::{
-    allocate_file_id, current_manifest_action, file_id_floor, preserve_file_id_floor,
+    allocate_file_id, current_manifest_action, file_id_floor, list_nzb_newsgroup,
+    preserve_file_id_floor,
 };
 pub(crate) use retention::RETENTION_KEY;
 pub use retention::{

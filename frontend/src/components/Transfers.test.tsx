@@ -35,7 +35,7 @@ function view(client: Partial<ApiClient>, mode: "queue" | "downloads", over: Par
   const inventory = { jobs: [job({})], downloads: { jobs: [], local_copies: [], partials: [] }, summary: null, busy: false, errors: "", jobsError: "",
     downloadsError: "", jobsStale: false, downloadsStale: false, refresh: vi.fn(), reconcileJob: vi.fn(), ...over } as unknown as TransfersInventory;
   render(<TransfersView client={client as ApiClient} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake} downloadFilter={false}
-    setDownloadFilter={vi.fn()} selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} focusJob={null} />);
+    setDownloadFilter={vi.fn()} selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} onBrowseGroup={vi.fn()} focusJob={null} />);
   return inventory;
 }
 const plan: RepairPlanDto = { file_id: "31", verdict: "possible", block_size: 1_000_000, total_blocks: 100, missing_blocks: 3, recovery_blocks: 8,

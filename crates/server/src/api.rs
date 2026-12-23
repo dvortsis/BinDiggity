@@ -2830,6 +2830,7 @@ async fn import_nzb(
             "imported_articles": out.imported_segments,
             "skipped_duplicates": out.skipped_duplicates,
             "stored_passwords": out.stored_passwords,
+            "newsgroup": out.newsgroup,
             "meta": out.meta,
         })))
     })
