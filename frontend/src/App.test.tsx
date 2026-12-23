@@ -1739,6 +1739,19 @@ describe("session lifecycle", () => {
     expect(fetchMock.mock.calls.find(([url]) => url.endsWith("/query"))?.[1].headers).toMatchObject({ "X-CSRF-Token": "desktop-token" });
   });
 
+  it("stays signed in when a used sign-in link is opened again", async () => {
+    history.replaceState(null, "", "/#bootstrap=used");
+    onTestFinished(() => history.replaceState(null, "", "/"));
+    const fetchMock = sessionServer(url => {
+      if (url.endsWith("/bootstrap")) return Response.json({ error: "bootstrap_consumed" }, { status: 401 });
+      if (url.endsWith("/auth/status")) return Response.json({ authenticated: true, mode: "loopback", csrf_token: "kept" });
+    });
+    const root = mountApp(new ApiClient());
+    await flushAsync();
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(fetchMock.mock.calls.find(([url]) => url.endsWith("/query"))?.[1].headers).toMatchObject({ "X-CSRF-Token": "kept" });
+  });
+
   it("shows restart guidance when the bootstrap nonce was already consumed", async () => {
     history.replaceState(null, "", "/#bootstrap=used");
     onTestFinished(() => history.replaceState(null, "", "/"));
