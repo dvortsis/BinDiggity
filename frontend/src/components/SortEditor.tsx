@@ -78,21 +78,21 @@ export function SortEditor({ keys, mediaFields = [], onChange }: {
         <select aria-label={`${name} unknown values`} value={key.null_ordering}
           onChange={e => update(index, { null_ordering: e.target.value as SortKey["null_ordering"] })}>
           <option value="unknown_last">Unknown last</option><option value="unknown_first">Unknown first</option></select>
-        <span className="sort-actions">
+        {rows.length > 1 && <span className="sort-actions">
           <button type="button" className="icon-button" data-control="up" aria-label={`Move ${name} up`} disabled={!index}
             onClick={() => move(index, index - 1, "up")}><ChevronUpIcon size={16} /></button>
           <button type="button" className="icon-button" data-control="down" aria-label={`Move ${name} down`} disabled={index === rows.length - 1}
             onClick={() => move(index, index + 1, "down")}><ChevronDownIcon size={16} /></button>
-          <button type="button" className="icon-button" aria-label={`Remove ${name} from sort`} disabled={rows.length === 1}
+          <button type="button" className="icon-button" aria-label={`Remove ${name} from sort`}
             onClick={() => { focusAfter.current = { index: Math.max(0, index - 1), control: "field" }; onChange(rows.filter((_, i) => i !== index)); }}>
             <CloseIcon size={16} /></button>
-        </span>
+        </span>}
       </li>;
     })}</ol>
     <button type="button" disabled={rows.length >= MAX_SORT_KEYS || !unused.length}
       onClick={() => {
         focusAfter.current = { index: rows.length, control: "field" };
         onChange([...rows, { field: unused[0], direction: "asc", null_ordering: "unknown_last" }]);
-      }}><PlusIcon size={16} />Add sort key</button>
+      }}><PlusIcon size={16} />Then sort by…</button>
   </div>;
 }
