@@ -45,7 +45,7 @@ const INCOMPLETE: [&str; 3] = [
 ];
 
 /// Stops that the user's own settings caused, by the engine's wording.
-const LIMITS: [(&str, &str); 3] = [
+const LIMITS: [(&str, &str); 5] = [
     (
         "provider usage allowance reached",
         "The provider account has reached the data allowance you set. Finished work is kept. Raise or reset the allowance in Settings, or add another provider, then try again.",
@@ -57,6 +57,14 @@ const LIMITS: [(&str, &str); 3] = [
     (
         "offline mode enabled",
         "Offline mode is on, so nothing was requested from your provider. Turn it off in Settings, then try again.",
+    ),
+    (
+        "thumbnails of videos that are not downloaded are switched off",
+        "Thumbnails are off for videos that you have not downloaded. Turn on \"Load video thumbnails while browsing\" in Settings, or download the video.",
+    ),
+    (
+        "optional work is paused",
+        "No new video thumbnails are loaded while work is paused or during quiet hours. You can still open the video.",
     ),
 ];
 
@@ -268,6 +276,15 @@ mod tests {
             "provider accounts are reserved for requested downloads",
         ));
         assert!(text.contains("Allow previews and prefetch"), "{text}");
+        let text = response(&failed(
+            "thumbnails of videos that are not downloaded are switched off",
+        ));
+        assert!(
+            text.contains("Load video thumbnails while browsing"),
+            "{text}"
+        );
+        let text = response(&failed("optional work is paused"));
+        assert!(text.contains("quiet hours"), "{text}");
     }
 
     #[test]

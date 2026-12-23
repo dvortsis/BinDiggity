@@ -307,6 +307,11 @@ impl PlaybackEngine for VideoTools {
             .map_err(unavailable)
     }
 
+    #[cfg(windows)]
+    fn drop_unused_copies(&self) {
+        self.runner.drop_unused_copies();
+    }
+
     fn stream(
         &self,
         input: &MediaInput,
