@@ -151,6 +151,9 @@
 .result-count .muted { margin-inline-start: auto; font-size: .8rem; }
 .result-group-heading { grid-column: 1 / -1; margin: 10px 0 0; font-size: 1rem; color: var(--muted); }
 
+/* Empty space for the rows of a long list that are far from the screen. */
+.list-space { grid-column: 1 / -1; }
+.browse-results .data-table .list-space td { padding: 0; border: 0; }
 .items-grid, .items-gallery {
   display: grid; gap: 18px;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--thumbnail-size, 236px)), 1fr));
@@ -250,7 +253,7 @@
 .set-cover:not([data-count="4"]) .cover-extra { position: absolute; inset: auto 8px 8px auto; padding: 4px 10px; border-radius: 9px; background: rgb(14 17 32 / 80%); }
 
 /* Details and threaded presentations */
-.browse-results .table-scroll { padding: 0; overflow: auto; }
+.browse-results .table-scroll { position: relative; padding: 0; overflow: auto; }
 .browse-results .data-table [data-result] { cursor: pointer; }
 .browse-results .data-table [data-result]:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
 .browse-results .data-table :is([data-inspected="true"], [data-selected]) { background: var(--accent-soft); }

@@ -34,6 +34,7 @@ mod read;
 mod rejoin;
 mod repository;
 mod retention;
+mod set_browse;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
@@ -64,3 +65,4 @@ pub(crate) use retention::RETENTION_KEY;
 pub use retention::{
     GroupRetention, RetentionCursor, RetentionPlan, RetentionRule, RetentionStep, StepLimit,
 };
+pub use set_browse::SetBrowsePage;

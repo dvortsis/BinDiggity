@@ -29,7 +29,8 @@ entries:
   - crates/engine/tests/video_stills.rs::two_videos_are_read_at_a_time_and_an_unwanted_one_is_dropped
   - "frontend/src/components/VideoStill.test.tsx::load once the tile has been in view for a moment, and show the length"
   - "frontend/src/components/VideoStill.test.tsx::load two at a time, and a tile out of view gives up its turn"
-  gap: Photo tiles are only delayed until they come near the window, and result lists are paged rather than virtualized.
+  - "frontend/src/components/LongList.test.tsx::draws the rows near the screen and the one with the focus"
+  gap: Photo tiles are only delayed until they come near the window. The threaded view draws every row that is open.
 - id: MRC-012
   status: partial
   tests:

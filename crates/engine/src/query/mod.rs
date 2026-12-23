@@ -38,6 +38,10 @@ pub struct QueryInputs<'a> {
     pub inline_predicate_rules: Option<Vec<(i64, String)>>,
     /// Look only at these files, by primary key, instead of the whole scope.
     pub candidates: Option<&'a [FileId]>,
+    /// For the sets projection: look only at these sets, by primary key.
+    pub sets: Option<&'a [i64]>,
+    /// For the sets projection: return only the ordered `set_id`s.
+    pub set_ids_only: bool,
     /// Which table leads the scan. This never changes the result, only its cost.
     #[doc(hidden)]
     pub drive: Drive,
@@ -57,6 +61,8 @@ pub enum Drive {
     Ids,
     /// Collect the full-text matches first.
     Search,
+    /// Collect the members of sets first: all that a list of sets needs.
+    Members,
 }
 
 #[derive(Default)]
@@ -250,7 +256,7 @@ fn scoped_ctes(
     mode: PopulationMode,
 ) -> Result<String, ContractError> {
     // A leading ID list must not lose to the content type index.
-    let unindexed = if inputs.drive == Drive::Files {
+    let unindexed = if inputs.drive == Drive::Files && inputs.sets.is_none() {
         ""
     } else {
         "+"
@@ -282,6 +288,7 @@ fn scoped_ctes(
                 ids.join(",")
             )
         }
+        (Drive::Members, _) => " AND raw.file_id IN (SELECT file_id FROM set_members)".to_owned(),
         _ => String::new(),
     };
     // `file_groups` holds the newsgroups of crawled and NZB files alike, except that it knows
@@ -382,7 +389,7 @@ fn scoped_ctes(
     let search = if let Some(phrase) = inputs.search_phrase {
         let literal = format!("\"{}\"", phrase.replace('"', "\"\""));
         let literal = c.text(&literal);
-        if inputs.drive == Drive::Ids || inputs.candidates.is_some() {
+        if inputs.drive == Drive::Ids || inputs.candidates.is_some() || inputs.sets.is_some() {
             // One index probe per candidate, not the full match list per batch.
             format!(
                 "EXISTS (SELECT 1 FROM files_fts WHERE files_fts MATCH {literal} AND files_fts.rowid=raw.file_id)"
@@ -509,7 +516,13 @@ fn compile(
     )?;
     let set_scope = match ast.scope {
         QueryScope::Set(id) => format!("s.set_id={}", c.integer(id.get())),
-        _ => "1".to_owned(),
+        _ => match inputs.sets {
+            Some(sets) => format!(
+                "s.set_id IN (SELECT value FROM json_each({}))",
+                c.text(&serde_json::Value::from(sets).to_string())
+            ),
+            None => "1".to_owned(),
+        },
     };
     let honor =
         inputs.resolved_predicate_denials.is_some() || inputs.inline_predicate_rules.is_some();
@@ -598,6 +611,16 @@ fn compile(
             } else {
                 order
             };
+            if inputs.set_ids_only {
+                sql.push_str(&format!(
+                    " SELECT s.set_id {from_sets} ORDER BY {order}{limit_clause}"
+                ));
+                return Ok(CompiledQueryRequest {
+                    ast: ast.clone(),
+                    sql,
+                    params: c.params,
+                });
+            }
             sql.push_str(&format!(" SELECT s.set_id,s.title,s.content_type,s.set_tag,
                 (SELECT count(*) FROM set_members m WHERE m.set_id=s.set_id) AS total_authorized_count,
                 count(*) AS eligible_count,sum(f.selected) AS matching_count,

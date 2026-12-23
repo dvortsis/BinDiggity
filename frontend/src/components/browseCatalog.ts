@@ -3,6 +3,7 @@ import { ApiError, errorText, type ApiClient } from "../api";
 import type { ActionKind, CountState, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
 import { CURRENT_SEMANTIC_VERSION } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
+import { UNLIMITED } from "./pageSize";
 
 export interface BrowsePage {
   result: QueryResponse | null;
@@ -11,6 +12,26 @@ export interface BrowsePage {
   previous: (() => void) | null;
   next: (() => void) | null;
   retry: () => void;
+  /** Set for an unlimited page only: reads the next files into the same list. */
+  more?: (() => void) | null;
+  loadingMore?: boolean;
+  /** Why the next files could not be read. `more` tries again. */
+  moreError?: string | null;
+  /** The list is read again in place, so its rows stay on screen. */
+  refreshing?: boolean;
+}
+
+function rowKey(row: QueryResponse["items"][number]) { return "file_id" in row ? "file:" + row.file_id : "set:" + row.set_id; }
+
+function showing(result: QueryResponse) {
+  return `Showing ${result.items.length.toLocaleString()} of ${countLabel(result)} results.`;
+}
+
+/** A crawl can move a file while the list is read, so a later part can repeat a row. */
+function appendPage(list: QueryResponse, next: QueryResponse): QueryResponse {
+  const seen = new Set(list.items.map(rowKey));
+  // The counts and the publication stay those of the first part: the list is still the same one.
+  return { ...list, items: [...list.items, ...next.items.filter(row => !seen.has(rowKey(row)))], next_cursor: next.next_cursor };
 }
 
 /** A crawl or download can commit while a first page is read. The page has no position to lose, so read it again. */
@@ -31,9 +52,13 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
   const sameQuery = page.identity === identity;
   const cursor = sameQuery ? page.history[page.index] : null;
   const [revision, setRevision] = useState(0);
-  const [read, setRead] = useState<{ identity: string; result: QueryResponse | null; loading: boolean; error: string | null }>({
-    identity, result: null, loading: true, error: null,
+  const [read, setRead] = useState<{ identity: string; cursor: string | null; result: QueryResponse | null; loading: boolean; error: string | null }>({
+    identity, cursor: null, result: null, loading: true, error: null,
   });
+  const unlimited = query.ast.page_size === UNLIMITED;
+  const [tail, setTail] = useState<{ loading: boolean; error: string | null; stale?: boolean }>({ loading: false, error: null });
+  const list = useRef<{ identity: string; result: QueryResponse } | null>(null);
+  list.current = read.result && { identity: read.identity, result: read.result };
   const recovery = useRef<string | null>(null);
   const latest = useRef({ query, onStatus });
   latest.current = { query, onStatus };
@@ -43,8 +68,11 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     let active = true;
     const { ast, phrase, branch } = latest.current.query;
     const request = (token: string | null) => client.queryCatalog({ ast, search_phrase: phrase, branch, cursor: token });
+    // A reload of an unlimited list brings back as many rows as it had, so the place in it is kept.
+    const wanted = unlimited && list.current?.identity === identity ? list.current.result.items.length : 0;
+    setTail({ loading: false, error: null });
     if (!sameQuery) setPage({ identity, history: [null], index: 0 });
-    setRead(prev => ({ identity, result: prev.identity === identity ? prev.result : null, loading: true, error: null }));
+    setRead(prev => ({ identity, cursor: prev.cursor, result: prev.identity === identity ? prev.result : null, loading: true, error: null }));
     async function load() {
       try {
         if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
@@ -54,17 +82,24 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
           latest.current.onStatus("Still searching…");
           result = await request(result.next_cursor);
         }
+        while (active && result.items.length < wanted && result.next_cursor) {
+          try { result = appendPage(result, await request(result.next_cursor)); }
+          catch (err) {
+            if (err instanceof ApiError && err.status === 409) break; // A shorter list is better than none.
+            throw err;
+          }
+        }
         if (!active) return;
-        setRead({ identity, result, loading: false, error: null });
+        setRead({ identity, cursor, result, loading: false, error: null });
         latest.current.onStatus(recovery.current === identity ? "Catalog updated. Reloaded page 1." :
-          `Showing ${result.items.length.toLocaleString()} of ${countLabel(result)} results.`);
+          showing(result));
         recovery.current = null;
         await count(result);
       } catch (err) {
         if (!active) return;
         if (cursor !== null && err instanceof ApiError && err.status === 409) {
           // Resetting the cursor schedules exactly one first-page request, with the same query.
-          setRead({ identity, result: null, loading: true, error: null });
+          setRead({ identity, cursor: null, result: null, loading: true, error: null });
           recovery.current = identity;
           setPage({ identity, history: [null], index: 0 });
         } else {
@@ -79,16 +114,45 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         try {
           const { total_distinct, total_is_exact, pending, hierarchy } =
             await client.queryCatalogSummary({ ast, search_phrase: phrase, branch });
-          current = { ...result, total_distinct, total_is_exact, pending, hierarchy };
+          const counted = { total_distinct, total_is_exact, pending, hierarchy };
+          current = { ...result, ...counted };
+          // Keep the rows that were read into the list meanwhile.
+          if (active && !pending) setRead(prev => prev.identity === identity && prev.result ? { ...prev, result: { ...prev.result, ...counted } } : prev);
         } catch { return; } // The page stays usable with its approximate count.
-        if (active && !current.pending) setRead(prev => prev.identity === identity ? { ...prev, result: current } : prev);
       }
     }
     void load();
     return () => { active = false; };
   }, [client, identity, cursor, revision, autoLoad]);
+  const position = useRef("");
+  position.current = [identity, revision].join("/");
+  async function loadMore() {
+    const from = list.current?.result.next_cursor;
+    if (!from || tail.loading || read.loading) return;
+    const started = position.current;
+    const { ast, phrase, branch } = query;
+    setTail({ loading: true, error: null });
+    try {
+      const next = await client.queryCatalog({ ast, search_phrase: phrase, branch, cursor: from });
+      if (position.current !== started) return;
+      const grown = appendPage(list.current!.result, next);
+      setRead(prev => prev.result?.next_cursor === from ? { ...prev, result: { ...prev.result, items: grown.items, next_cursor: grown.next_cursor } } : prev);
+      onStatus(showing(grown));
+      setTail({ loading: false, error: null });
+    } catch (err) {
+      if (position.current !== started) return;
+      // Hide or block rules changed, or this kind of query cannot go on after a crawl. A crawl can
+      // cause that again and again, so the reader chooses when to read the list again.
+      if (err instanceof ApiError && err.status === 409) setTail({ loading: false, stale: true, error: "The catalog changed, so this list has to be read again before it can go on." });
+      else setTail({ loading: false, error: errorText(err, "Could not load more results.") });
+    }
+  }
   if (read.identity !== identity) return { result: null, loading: true, error: null, previous: null, next: null, retry };
-  return { ...read, retry,
+  const view = { result: read.result, loading: read.loading, error: read.error, retry,
+    refreshing: read.loading && !!read.result && read.cursor === cursor };
+  if (unlimited) return { ...view, previous: null, next: null, loadingMore: tail.loading, moreError: tail.error,
+    more: read.result?.next_cursor && !read.loading && !tail.loading ? tail.stale ? retry : () => void loadMore() : null };
+  return { ...view,
     previous: sameQuery && page.index > 0 && !read.loading ? () => setPage(p => ({ ...p, index: p.index - 1 })) : null,
     next: read.result?.next_cursor && sameQuery && !read.loading ? () => {
       const history = [...page.history.slice(0, page.index + 1), read.result!.next_cursor];

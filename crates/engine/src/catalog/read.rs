@@ -68,7 +68,7 @@ fn read_set_row(row: &Row<'_>) -> rusqlite::Result<CatalogSetRow> {
     })
 }
 
-fn sql_args(request: &CompiledQueryRequest) -> Vec<Value> {
+pub(super) fn sql_args(request: &CompiledQueryRequest) -> Vec<Value> {
     request
         .params
         .iter()
@@ -289,6 +289,17 @@ pub enum BrowseSetItem {
     },
     Singleton(CatalogFileRow),
 }
+pub(super) fn browse_set_item(r: &Row<'_>) -> rusqlite::Result<BrowseSetItem> {
+    if r.get::<_, bool>("is_singleton")? {
+        return Ok(BrowseSetItem::Singleton(file_row(r)?));
+    }
+    Ok(BrowseSetItem::Set {
+        row: read_set_row(r)?,
+        user_confirmed: r.get("user_confirmed")?,
+        membership_locked: r.get("membership_locked")?,
+        sequence_locked: r.get("sequence_locked")?,
+    })
+}
 impl SqliteCatalog {
     pub fn visible_file(&self, id: FileId) -> Result<Option<CatalogFileRow>, ContractError> {
         let reader = self.checkout_reader()?;
@@ -311,17 +322,7 @@ impl SqliteCatalog {
             "is_singleton,result_id",
             offset,
             expected,
-            |r| {
-                if r.get::<_, bool>("is_singleton")? {
-                    return Ok(BrowseSetItem::Singleton(file_row(r)?));
-                }
-                Ok(BrowseSetItem::Set {
-                    row: read_set_row(r)?,
-                    user_confirmed: r.get("user_confirmed")?,
-                    membership_locked: r.get("membership_locked")?,
-                    sequence_locked: r.get("sequence_locked")?,
-                })
-            },
+            browse_set_item,
         )
     }
 

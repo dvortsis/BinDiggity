@@ -10,8 +10,9 @@ import { AppShell, isBrowseSection, LIBRARY_SECTIONS, type WorkspaceSection } fr
 import { HomeView } from "./components/HomeView";
 import { BrowseMetrics } from "./components/BrowseView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
-import { BrowseView, useBrowsePage, type BrowseQuery } from "./components/BrowseView";
+import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "./components/BrowseView";
 import { publicationKey } from "./components/browseCatalog";
+import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
 import { MediaViewerDialog } from "./components/MediaViewerDialog";
 import { DetachedViewer } from "./viewer/DetachedViewer";
@@ -307,10 +308,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [transferTab, setTransferTab] = useState<Exclude<TransferTab, "Queue">>("Local copies");
   const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
   const [downloadFilter, setDownloadFilter] = useState(false);
-  const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: buildDefaultQueryAst(), phrase: "", branch: null }));
+  const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
   const [presentation, setPresentation] = useState<Presentation>("grid");
   const [status, setStatus] = useState("");
   const threadPreferences = useThreadLevels(client, autoLoad, setStatus);
+  const setPageSize = useCallback((page_size: number) => setQuery(previous => ({ ...previous, ast: { ...previous.ast, page_size } })), []);
+  const { pageSize, savePageSize } = usePageSizePreference(client, autoLoad, setPageSize, setStatus);
   const [catalogUpdatePending, setCatalogUpdatePending] = useState(false);
   const [facetRevision, setFacetRevision] = useState(0);
   const contentTypeCounts = useContentTypeCounts(client, autoLoad, query, facetRevision);
@@ -325,7 +328,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (isBrowseSection(sectionRef.current)) { setStatus(msg); resultStatus.current = msg; }
   }, []);
   const page = useBrowsePage(client, query, setBrowseStatus, autoLoad);
-  const snapshot = JSON.stringify(query) + "/" + publicationKey(page.result?.meta);
+  const snapshot = selectionQueryKey(query) + "/" + publicationKey(page.result?.meta);
   const [selection, setSelection] = useState<{ snapshot: string; ids: readonly DecimalId[] } | null>(null);
   const selected = selection?.snapshot === snapshot ? selection.ids : [];
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -448,7 +451,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   function viewJob(id: DecimalId) { showTransfers("Queue"); setDownloadFilter(false); setFocusJob(id); }
   function changeQuery(next: BrowseQuery) { setCatalogUpdatePending(false); setItem(null); setInspectorOpen(false); setSelection(null); setQuery(next); }
   function browseScope(scope: QueryScope, type = query.ast.content_type) {
-    changeQuery({ ast: { ...buildDefaultQueryAst(type), scope }, phrase: "", branch: null });
+    changeQuery({ ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null });
     const target = isBrowseSection(section) ? section : "discover";
     leave(target); setSection(target);
   }
@@ -537,7 +540,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
     {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, catalogUpdatePending }}
       showContentTabs={section === "discover"} activeCrawls={activeCrawls} followedCount={followedCount}
-      onQueryChange={changeQuery} onPresentationChange={setPresentation} groups={groups.data?.groups ?? []}
+      onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={setPresentation} groups={groups.data?.groups ?? []}
       providerCount={providers.data?.providers.filter(p => p.role !== "disabled").length ?? null} showFileTypeIcons={appearance.showFileTypeIcons}
       onToggleInspector={() => setInspectorOpen(!inspectorOpen)} onSaveSearch={() => navigate("saved")}
       onActiveItem={setItem} onInspect={inspect} onInspectSet={inspectSet}
@@ -553,7 +556,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "saved" && <SavedViewsPanel {...threadPreferences} {...{client, query, presentation, contentTypeCounts}} onLoad={(ast, layout, threadConfig?: string | ThreadLevelSpec[] | null) => {
       const levels = readThreadLevels(threadConfig);
       if (levels) threadPreferences.onThreadLevelsChange(levels);
-      changeQuery({ ast, phrase: "", branch: null }); setPresentation(layout); navigate("discover");
+      changeQuery({ ast: { ...ast, page_size: savedViewPageSize(ast.page_size, pageSize) }, phrase: "", branch: null }); setPresentation(layout); navigate("discover");
     }} onJump={jump} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
       onOpenFile={id => void openFile(id)} />}
     {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}
