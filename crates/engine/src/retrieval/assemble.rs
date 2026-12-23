@@ -261,7 +261,7 @@ impl Assembly<'_> {
         }
         // A second round only happens when bytes on disk were damaged.
         for _ in 0..2 {
-            let encoding = self.fetch_missing(&jobs, stage, report).await?;
+            let encoding = self.fetch_missing(file_id, &jobs, stage, report).await?;
             let (file, size, extents) = (
                 stage.file(),
                 stage.size().unwrap_or(0),
@@ -315,6 +315,7 @@ impl Assembly<'_> {
 
     async fn fetch_missing(
         &self,
+        file_id: FileId,
         jobs: &[PartJob],
         stage: &mut StagedFile,
         report: &mut (dyn FnMut(DownloadProgress) + Send),
@@ -377,10 +378,11 @@ impl Assembly<'_> {
                 }
                 Err(err) if err.class == FailureClass::IntegrityOrSecurity && jobs.len() == 1 => {
                     let id = first.message_ids[0].clone();
-                    let Ok(data) = self.unless_cancelled(fetch_mime(&self.pools, &id)).await?
-                    else {
-                        return Err(err.error);
-                    };
+                    let name = self.catalog.get_file_display_filename(file_id)?;
+                    let data = self
+                        .unless_cancelled(fetch_mime(&self.pools, &id, name.as_deref(), err))
+                        .await?
+                        .map_err(|e| e.error)?;
                     self.append(stage, &mut run, 0, data, &id).await?;
                     return Ok(Encoding::Legacy);
                 }

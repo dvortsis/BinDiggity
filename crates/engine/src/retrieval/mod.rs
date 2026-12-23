@@ -93,10 +93,10 @@ pub async fn retrieve_verified_file(
     let ids: Vec<String> = segments.into_iter().map(|s| s.message_id).collect();
     let first = match fetch_segment(&pools, &ids[0]).await {
         Err(err) if err.class == FailureClass::IntegrityOrSecurity && ids.len() == 1 => {
-            match fetch_mime(&pools, &ids[0]).await {
-                Ok(data) => Ok(Decoded::Yenc(whole_part(data.len()), data)),
-                Err(_) => Err(err),
-            }
+            let name = catalog.get_file_display_filename(file_id)?;
+            fetch_mime(&pools, &ids[0], name.as_deref(), err)
+                .await
+                .map(|data| Decoded::Yenc(whole_part(data.len()), data))
         }
         other => other,
     };
@@ -123,7 +123,7 @@ pub async fn retrieve_verified_file(
         let (em, vid) = map.get_or_insert_with(|| (ExtentMap::new(part.file_size), 0));
         *vid = em
             .insert(*vid, id, &part, &data)
-            .map_err(|e| ContractError::Persistence(format!("extent insert failed: {e}")))?;
+            .map_err(|e| SegmentError::from(e).error)?;
     }
 
     let Some((em, vid)) = map else {
@@ -132,9 +132,11 @@ pub async fn retrieve_verified_file(
     };
     if !em.is_structurally_complete() || !em.is_variant_complete(vid) {
         return Err(failure.unwrap_or_else(|| {
-            ContractError::Persistence(
-                "reconstructed extent map is incomplete or ambiguous across variants".into(),
+            SegmentError::new(
+                FailureClass::IntegrityOrSecurity,
+                "the parts do not make up one complete file",
             )
+            .error
         }));
     }
 
