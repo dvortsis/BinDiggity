@@ -330,6 +330,10 @@ fn publish_and_recover_by_moving(
     publish("a.jpg").unwrap();
     assert_eq!(fs::read(downloads.join("a.jpg")).unwrap(), payload);
     assert!(enrolled("a.jpg"));
+    // exFAT's rounded file times don't make it look changed since.
+    assert!(
+        crate::downloads::already_downloaded(&root, &catalog, file, "downloads/a.jpg").unwrap()
+    );
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
 
     // A file of the user is never replaced.
