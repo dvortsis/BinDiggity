@@ -4,9 +4,10 @@ on:
   workflow_call:
   workflow_dispatch:
   push:
-    branches: [main, claude/project-thread-6tm3hy]
+    branches: [main]
   pull_request:
     paths:
+      - .github/actions/windows-ffmpeg/**
       - .github/workflows/windows-package.yml
       - crates/desktop/**
       - packaging/ffmpeg/**
@@ -23,24 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
       - id: ffmpeg
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: ./.github/actions/windows-ffmpeg
         with:
-          path: ffmpeg-windows
-          key: ffmpeg-windows-${{ hashFiles('packaging/ffmpeg/*') }}
-      - id: msys2
-        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
-        with:
-          msystem: UCRT64
-          install: >-
-            curl make diffutils tar xz
-            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-libvpx mingw-w64-ucrt-x86_64-opus
-            mingw-w64-ucrt-x86_64-nsis
-      # Temporary: a first run without FFmpeg, until its Windows build is in main.
-      - shell: bash
-        run: |
-          mkdir -p ffmpeg-windows/licences && echo '[]' > ffmpeg-windows/licences/components.json
-          sed -i '/ffprobe.exe/d' packaging/windows/build.sh
+          packages: mingw-w64-ucrt-x86_64-nsis
       - run: npm ci && npm run build
         working-directory: frontend
         shell: bash
@@ -49,7 +35,7 @@ jobs:
       - name: Package
         shell: bash
         env:
-          MSYS2: ${{ steps.msys2.outputs.msys2-location }}
+          MSYS2: ${{ steps.ffmpeg.outputs.msys2 }}
         run: |
           PATH="$PATH:$(cygpath "$MSYS2")/ucrt64/bin"
           packaging/windows/build.sh target/release frontend/dist ffmpeg-windows packages
@@ -67,10 +53,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
-      # Temporary, see above.
-      - shell: bash
-        run: |
-          sed -i 's/ok: sandboxed FFmpeg/not included: FFmpeg/' scripts/test_windows_packages.py
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: windows-packages
