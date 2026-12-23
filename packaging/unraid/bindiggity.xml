@@ -2,13 +2,19 @@
 <Container version="2">
   <Name>BinDiggity</Name>
   <Repository>ghcr.io/dvortsis/bindiggity:0.1.0</Repository>
+  <Registry>https://github.com/dvortsis/BinDiggity/pkgs/container/bindiggity</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
-  <ExtraParams>--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --tmpfs=/tmp --publish=127.0.0.1:8080:8080</ExtraParams>
-  <Overview>Private, local-first Usenet binaries browser and downloader. Requires a dedicated HTTPS hostname and stable local SSD bind mount for UsenetData/catalog (never Unraid Mover or SMB/NFS).</Overview>
-  <Config Name="UsenetData Private Root" Target="/var/lib/bindiggity/UsenetData" Default="/mnt/cache/appdata/bindiggity/UsenetData" Mode="rw" Description="Stable local SSD directory for private catalog, credentials, cache, and config." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/bindiggity/UsenetData</Config>
-  <Config Name="Admin hash file" Target="/run/secrets/bindiggity_admin_hash" Default="/mnt/cache/appdata/bindiggity/admin.hash" Mode="ro" Description="Existing Argon2id PHC hash file readable by UID 10001." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/bindiggity/admin.hash</Config>
-  <Config Name="Admin hash path in container" Target="BINDIGGITY_ADMIN_PASSWORD_HASH_FILE" Default="/run/secrets/bindiggity_admin_hash" Description="Read-only admin hash mount." Type="Variable" Display="advanced" Required="true" Mask="false">/run/secrets/bindiggity_admin_hash</Config>
-  <Config Name="Dedicated HTTPS hostname" Target="BINDIGGITY_DEDICATED_HOSTNAME" Default="" Description="Bare DNS name assigned exclusively to BinDiggity." Type="Variable" Display="always" Required="true" Mask="false"/>
-  <Config Name="Confirm hostname is dedicated" Target="BINDIGGITY_HOSTNAME_IS_DEDICATED" Default="false" Description="Set true after reserving this hostname across all ports." Type="Variable" Display="always" Required="true" Mask="false">false</Config>
+  <Support>https://github.com/dvortsis/BinDiggity/issues</Support>
+  <Project>https://github.com/dvortsis/BinDiggity</Project>
+  <Overview>Private Usenet binaries browser and downloader. It needs a reverse proxy with HTTPS and a hostname of its own. Installation steps: https://github.com/dvortsis/BinDiggity/blob/main/docs/INSTALL.md</Overview>
+  <Category>Downloaders:</Category>
+  <Icon>https://raw.githubusercontent.com/dvortsis/BinDiggity/main/frontend/public/branding/favicons/favicon-192.png</Icon>
+  <ExtraParams>--user=99:100 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --tmpfs=/tmp --pids-limit=256 --stop-timeout=20</ExtraParams>
+  <Config Name="Data folder" Target="/var/lib/bindiggity" Default="/mnt/cache/appdata/bindiggity" Mode="rw" Description="On an SSD pool, written as /mnt/POOL/..., and never moved by the Mover. Paths under /mnt/user and network shares are refused. BinDiggity keeps everything in the folder UsenetData inside it." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/bindiggity</Config>
+  <Config Name="Port for the reverse proxy" Target="8080" Default="8765" Mode="tcp" Description="Your reverse proxy forwards to this port. Opening it directly in a browser does not work." Type="Port" Display="always" Required="true" Mask="false">8765</Config>
+  <Config Name="Hostname" Target="BINDIGGITY_DEDICATED_HOSTNAME" Default="" Description="The name you open in the browser, such as usenet.example.org. Without https:// and without a port." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Hostname is used for nothing else" Target="BINDIGGITY_HOSTNAME_IS_DEDICATED" Default="false" Description="Set to true once no other application uses this hostname, on any port. Sign-in is refused until then." Type="Variable" Display="always" Required="true" Mask="false">false</Config>
+  <Config Name="Password hash" Target="BINDIGGITY_ADMIN_PASSWORD_HASH" Default="" Description="Not the password itself. The installation steps have the command that makes it. It starts with $argon2id$." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Public HTTPS port" Target="BINDIGGITY_PUBLIC_PORT" Default="" Description="Only if the address in the browser has a port, such as 8443." Type="Variable" Display="advanced" Required="false" Mask="false"/>
 </Container>

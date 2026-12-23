@@ -1,28 +1,23 @@
+# Runs BinDiggity from its image. Save this file and example.env (as .env) in one folder.
+# The steps are in docs/INSTALL.md.
 services:
   bindiggity:
-    # Not published yet. "docker compose up --build" builds it here under the same name.
-    image: ghcr.io/dvortsis/bindiggity:0.1.0
-    build:
-      context: ../..
-      dockerfile: packaging/docker/Dockerfile
+    image: ghcr.io/dvortsis/bindiggity:${BINDIGGITY_VERSION:-0.1.0}
     restart: unless-stopped
     # Shutdown re-queues the running job and waits up to 8 s for it to stop.
     stop_grace_period: 20s
     pids_limit: 256
-    user: "10001:10001"
+    user: ${BINDIGGITY_USER:-10001:10001}
     read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     tmpfs: ["/tmp"]
-    ports: ["127.0.0.1:8080:8080"]
+    # For a reverse proxy on this machine. It has to pass on the original Host header.
+    ports: ["127.0.0.1:${BINDIGGITY_PORT:-8080}:8080"]
     environment:
-      BINDIGGITY_DEDICATED_HOSTNAME: ${BINDIGGITY_DEDICATED_HOSTNAME:-${SCHMOOZE_DEDICATED_HOSTNAME:?Set the dedicated HTTPS hostname}}
-      BINDIGGITY_HOSTNAME_IS_DEDICATED: ${BINDIGGITY_HOSTNAME_IS_DEDICATED:-${SCHMOOZE_HOSTNAME_IS_DEDICATED:-false}}
-      # The public HTTPS port is independent of the internal listener on 8080.
-      BINDIGGITY_PUBLIC_PORT:
-      SCHMOOZE_PUBLIC_PORT:
+      BINDIGGITY_DEDICATED_HOSTNAME: ${BINDIGGITY_DEDICATED_HOSTNAME:?Set it in the .env file}
+      BINDIGGITY_HOSTNAME_IS_DEDICATED: ${BINDIGGITY_HOSTNAME_IS_DEDICATED:-false}
+      BINDIGGITY_PUBLIC_PORT: ${BINDIGGITY_PUBLIC_PORT:-443}
       BINDIGGITY_ADMIN_PASSWORD_HASH_FILE: /run/secrets/bindiggity_admin_hash
       # Encrypts provider credentials saved in the app. Uncomment with the secret below.
       # BINDIGGITY_VAULT_KEY_FILE: /run/secrets/bindiggity_vault_key
@@ -30,14 +25,33 @@ services:
       - bindiggity_admin_hash
       # - bindiggity_vault_key
     volumes:
-      - type: bind
-        source: ${BINDIGGITY_DATA_PATH:-${SCHMOOZE_DATA_PATH:-./UsenetData}}
-        target: /var/lib/bindiggity/UsenetData
-        bind:
-          create_host_path: false
+      - ${BINDIGGITY_DATA_PATH:-data}:/var/lib/bindiggity/UsenetData
+
+  # Adds HTTPS for people without a reverse proxy. COMPOSE_PROFILES=https in .env starts it.
+  https:
+    image: caddy:2.11.9
+    profiles: [https]
+    restart: unless-stopped
+    command: >-
+      caddy reverse-proxy ${BINDIGGITY_HTTPS_OPTIONS:-}
+      --from https://${BINDIGGITY_DEDICATED_HOSTNAME}:${BINDIGGITY_PUBLIC_PORT:-443}
+      --to bindiggity:8080
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["80:80", "${BINDIGGITY_PUBLIC_PORT:-443}:${BINDIGGITY_PUBLIC_PORT:-443}"]
+    volumes:
+      - https:/data
+      - https-config:/config
+
+volumes:
+  data:
+  https:
+  https-config:
 
 secrets:
   bindiggity_admin_hash:
-    file: ${BINDIGGITY_ADMIN_HASH_PATH:-${SCHMOOZE_ADMIN_HASH_PATH:-/etc/bindiggity/admin.hash}}
+    file: ${BINDIGGITY_ADMIN_HASH_PATH:-./admin.hash}
   # bindiggity_vault_key:
   #   file: ${BINDIGGITY_VAULT_KEY_PATH:?Set the vault key file}

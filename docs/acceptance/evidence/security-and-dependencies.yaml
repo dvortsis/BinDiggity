@@ -95,7 +95,9 @@ entries:
   - packaging/docker/compose.yml
   - packaging/docker/Dockerfile
   - packaging/unraid/bindiggity.xml
-  gap: The container runs as UID 10001 with all capabilities dropped and a read-only root; CI starts the image that way but does not run the whole application in it.
+  - scripts/test_packages.py
+  - .github/workflows/linux-package.yml
+  gap: CI signs in to the container started from the packaging Compose file and from the Unraid template, as an unprivileged user with all capabilities dropped and a read-only root; neither was tried on a real Unraid server.
 - id: SEC-022
   status: partial
   tests:
