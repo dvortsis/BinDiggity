@@ -16,7 +16,7 @@ The rail groups its entries as shown below. Entries with a key keep `Alt+1`…`A
 |---|---|---|---|
 | `Alt+1` | **Home** | Home | Overview: provider, group, crawl and download status cards, the next setup step, recent jobs, saved-view counts and quick links. |
 | `Alt+2` | **Discover** | Discover | Find, inspect and act on media. Photos, Videos, Archives and Unidentified tabs. Sets/Files projection. Group by Sender, Subject pattern, Sequence or Date. Grid, Gallery, Details and Threaded view toggles with thumbnail size. Filter pills, sort, applied chips, hierarchy, pagination, bulk selection, File Details, Set Inspector, Media Viewer, slideshow and archive members. |
-| `Alt+3` | **Groups** | Groups | Group inventory, followed state, provider picker, Follow a newsgroup, Crawl now and Browse. |
+| `Alt+3` | **Groups** | Groups | Group inventory, followed state, provider picker, Add a group by name, Crawl now and Browse. |
 | — | **Photos**, **Videos**, **Archives** | Photos / Videos / Archives | The Discover surface preset to one content type, without the content tabs. |
 | `Alt+4` | **Saved views** | Saved views | Saved searches, Bookmarks and Virtual scopes. |
 | `Alt+5` | **Queue** | Queue | Running/queued/paused/failed/completed counts. All jobs and Download jobs filters, measured progress, pause/resume/cancel, errors and Job Details with supplemental NZB. |
@@ -95,7 +95,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | Client member | Transport | Owning surface and result |
 |---|---|---|
 | `listGroups` | `GET /groups` | Newsgroups, Browse scope picker, group counts and optional prune group. |
-| `createGroup` | `POST /groups` | Follow a newsgroup with `endpoint_id`, `group_name`, `followed:true`. Keep returned `group` and `epoch_id`. |
+| `createGroup` | `POST /groups` | Add a group by name with `endpoint_id`, `group_name`, `followed:true`. Keep returned `group` and `epoch_id`. |
 | `listProviders` | `GET /providers` | Provider settings, group provider picker and configured count. |
 | `createProvider` | `POST /providers` | Add Provider. Reconcile returned provider and credential-lock state. |
 | `testProviderDraft` | `POST /providers/test` | Test the entered provider settings before saving. Nothing is stored. |
