@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { CrawlEstimateDto, DurableJobDto, HeaderCrawlPayload } from "../contracts";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 export type FollowResult = Awaited<ReturnType<ApiClient["createGroup"]>>;
 export type CrawlOptions = Omit<HeaderCrawlPayload, "group_name" | "group_id" | "epoch_id" | "confirmed_headers">;

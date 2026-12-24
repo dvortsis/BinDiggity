@@ -1,7 +1,7 @@
 import type { ApiClient } from "../api";
 import type { PlaybackPolicyDto } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
 const CHOICES: ReadonlyArray<[keyof PlaybackPolicyDto, string, string]> = [
@@ -24,7 +24,7 @@ export function PlaybackPanel({ client }: { client: ApiClient }) {
   const thumbnails = useResource(() => client.getThumbnailSettings());
   const op = useOperation();
   const { data } = settings;
-  return <section className="panel"><h2>Video playback</h2>
+  return <section className="panel"><h2>Videos</h2>
     <ReadStatus {...settings} loading={!data && !settings.error} retry={settings.refresh}/>
     {data && <><ul className="member-list">{CHOICES.map(([key, label, detail]) => <Choice key={key} id={key} label={label} detail={detail}
       checked={data.policy[key]} disabled={op.busy || !data.engine_available}

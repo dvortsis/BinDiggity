@@ -3,12 +3,13 @@ import { type ApiClient, arrayField, errorText } from "../api";
 import type {
   ArchiveEntryDto,
   DecimalId,
+  DurableJobDto,
   NzbExportDto,
 } from "../contracts";
-import { ArchivePasswords } from "./ArchivePasswords";
 import { NzbExportResult, SupplementalNzb } from "./NzbExchange";
 import { type BrowseGroup, type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, plural } from "./format";
+import { jobStateLabel, jobTitle } from "./TransfersView";
 
 export function validTargetId(value: string) {
   const digits = value.trim().replace(/^0+/, "");
@@ -17,18 +18,16 @@ export function validTargetId(value: string) {
 
 /** `onEncrypted` leads from an encrypted member to the passwords below the table. */
 export function ArchiveEntriesTable({ entries, onEncrypted }: { entries: ArchiveEntryDto[]; onEncrypted?: () => void }) {
-  if (entries.length === 0) return <p className="status-banner">No archive members recorded.</p>;
+  if (entries.length === 0) return <p className="status-banner">This archive lists no files.</p>;
   return (
-    <table className="data-table" aria-label="Archive members">
+    <table className="data-table" aria-label="Files in the archive">
       <thead>
-        <tr><th scope="col">Member</th><th scope="col">Format</th><th scope="col">Size</th><th scope="col">Packed</th><th scope="col">Encrypted</th></tr>
+        <tr><th scope="col">File</th><th scope="col">Format</th><th scope="col">Size</th><th scope="col">Packed</th><th scope="col">Encrypted</th></tr>
       </thead>
       <tbody>
         {entries.map((e) => (
           <tr key={e.entry_id}>
-            <td>{e.member_path}<details><summary>Member details</summary>
-              <small>Entry {e.entry_id} · File {e.file_id} · Observed {formatUtc(e.observed_at_utc)}</small>
-            </details></td>
+            <td>{e.member_path}</td>
             <td>{e.format}</td>
             <td>{e.uncompressed_bytes === null ? "Unknown" : formatBytes(e.uncompressed_bytes)}</td>
             <td>{e.compressed_bytes === null ? "Unknown" : formatBytes(e.compressed_bytes)}</td>
@@ -51,23 +50,23 @@ export async function loadArchiveEntries(client: ApiClient, fileId: DecimalId, f
 
 export interface NzbArchivesViewProps {
   client: ApiClient;
+  jobs: readonly DurableJobDto[];
   intake: NzbIntake;
   selectedFileIds: DecimalId[];
   onTransfersChanged?: () => void;
   onBrowseGroup: BrowseGroup;
 }
 
-/** NZB intake (preview/import), export, supplemental attach, and archive member inspection. */
-export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersChanged, onBrowseGroup }: NzbArchivesViewProps) {
+/** NZB import, export, and completing a download from another NZB. */
+export function NzbArchivesView({ client, jobs, intake, selectedFileIds, onTransfersChanged, onBrowseGroup }: NzbArchivesViewProps) {
   const attachable = useReadEntries(intake);
   const [exported, setExported] = useState<NzbExportDto | null>(null);
-  const [jobId, setJobId] = useState("");
-  const [archiveFileId, setArchiveFileId] = useState("");
-  const [entries, setEntries] = useState<ArchiveEntryDto[] | null>(null);
+  const [chosenJob, setJobId] = useState<DecimalId | null>(null);
+  // A finished download has every part.
+  const open = jobs.filter(job => job.kind === "file_download" && job.state !== "succeeded");
+  const jobId = open.find(job => job.job_id === chosenJob)?.job_id ?? open[0]?.job_id ?? "";
   const [message, setMessage] = useState("");
 
-  const archiveRevision = useRef(0);
-  const [inspectPending, setInspectPending] = useState(false);
   const [exportPending, setExportPending] = useState(false);
   const selection = selectedFileIds.join(",");
   const selectionRef = useRef(selection);
@@ -82,7 +81,7 @@ export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersCh
     try {
       await action(report);
     } catch (err) {
-      report(`Error: ${errorText(err, failure)}`);
+      report(errorText(err, failure));
     }
   };
 
@@ -92,61 +91,37 @@ export function NzbArchivesView({ client, intake, selectedFileIds, onTransfersCh
       const res = await client.exportNzb(selectedFileIds, allowIncomplete);
       if (selectionRef.current !== selection) return;
       setExported(res);
-      report(res.xml === null ? "Some parts are missing. Review the warnings before exporting." : `Exported ${res.file_count} file(s) to NZB`);
-    }, "NZB export failed", () => selectionRef.current === selection).finally(() => setExportPending(false));
+      report(res.xml === null ? "Some parts are missing. Read the warnings before you export." : `Exported ${plural(res.file_count, "file")}.`);
+    }, "The NZB could not be made.", () => selectionRef.current === selection).finally(() => setExportPending(false));
   }
 
   return (
     <div className="section-columns">
-      <p className="status-banner section-message" aria-live="polite">{message}</p>
+      <p className={message ? "status-banner section-message" : "visually-hidden"} aria-live="polite">{message}</p>
 
       <NzbIntakePanel intake={intake} onBrowse={onBrowseGroup} />
 
+      <div className="panel-column">
       <section className="panel" aria-labelledby="nzb-export-heading">
-        <h2 id="nzb-export-heading">Export &amp; Supplemental NZB</h2>
-        <p className="status-banner">Selected files in Browse: {selectedFileIds.length}</p>
-        <button type="button" disabled={selectedFileIds.length === 0 || exportPending} onClick={() => exportSelected(false)}>Export Selected NZB</button>
+        <h2 id="nzb-export-heading">Export as NZB</h2>
+        <p className="panel-lead">{selectedFileIds.length ? `${plural(selectedFileIds.length, "file")} selected in Discover.` : "Select files in Discover first. An NZB lists where their posts are."}</p>
+        <button type="button" disabled={selectedFileIds.length === 0 || exportPending} onClick={() => exportSelected(false)}>Export selected files</button>
         {exported && <NzbExportResult result={exported} busy={exportPending} onAllow={() => exportSelected(true)} />}
-        <h3>Attach to download job</h3>
-        <p className="status-banner">Adds missing parts from an NZB in the list to a download.</p>
-        <div className="field-row">
-          {attachable.read.length > 1 && <label>NZB to attach<select value={attachable.entry?.id} onChange={e => attachable.choose(Number(e.target.value))}>
-            {attachable.read.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select></label>}
-          <label>Supplemental job ID<input aria-invalid={!!jobId && !validTargetId(jobId)}
-            aria-describedby={jobId && !validTargetId(jobId) ? "job-id-error" : undefined} aria-label="Supplemental job ID" type="text" inputMode="numeric" value={jobId}
-            onChange={(e) => setJobId(e.target.value)} placeholder="Job ID" /></label>
-          {jobId && !validTargetId(jobId) && <small id="job-id-error">Enter a job ID from 1 through 9223372036854775807.</small>}
-        </div>
-        <SupplementalNzb client={client} jobId={jobId.trim()} nzb={attachable.entry?.nzb ?? ""} disabled={!validTargetId(jobId)}
-          onAttached={text => { feedbackRevision.current++; setMessage(text); onTransfersChanged?.(); }} />
       </section>
-
-      <details className="panel"><summary>Advanced archive lookup</summary>
-        <h2>Archive Member Inspector</h2>
+      <section className="panel" aria-labelledby="nzb-attach-heading">
+        <h2 id="nzb-attach-heading">Complete a download</h2>
+        <p className="panel-lead">Another NZB of the same post can hold articles that a download is missing.
+          {!attachable.read.length && " Add that NZB to the list first."}{!open.length && " No download is waiting for missing parts."}</p>
+        {attachable.read.length > 0 && open.length > 0 && <>
         <div className="field-row">
-          <label>Archive file ID<input aria-invalid={!!archiveFileId && !validTargetId(archiveFileId)}
-            aria-describedby={archiveFileId && !validTargetId(archiveFileId) ? "archive-id-error" : undefined} aria-label="Archive file ID" type="text" inputMode="numeric" value={archiveFileId}
-            onChange={e => { archiveRevision.current++; setArchiveFileId(e.target.value); setEntries(null); }} placeholder="File ID" /></label>
-          {archiveFileId && !validTargetId(archiveFileId) && <small id="archive-id-error">Enter a file ID from 1 through 9223372036854775807.</small>}
-          {([false, true] as const).map((force) => (
-            <button key={String(force)} type="button" disabled={inspectPending || !validTargetId(archiveFileId)}
-              onClick={() => {
-                const revision = ++archiveRevision.current;
-                setInspectPending(true);
-                void guard(async report => {
-                const list = await loadArchiveEntries(client, archiveFileId.trim(), force);
-                if (revision !== archiveRevision.current) return;
-                setEntries(list);
-                report(`Archive ${archiveFileId.trim()}: ${list.length} member(s)`);
-              }, "Archive inspection failed", () => revision === archiveRevision.current).finally(() => setInspectPending(false));
-              }}>
-              {force ? "Re-inspect Archive" : "List Members"}
-            </button>
-          ))}
+          {attachable.read.length > 1 && <label>NZB<select aria-label="NZB to attach" value={attachable.entry?.id} onChange={e => attachable.choose(Number(e.target.value))}>
+            {attachable.read.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select></label>}
+          <label>Download<select value={jobId} onChange={e => setJobId(e.target.value)}>
+            {open.map(job => <option key={job.job_id} value={job.job_id}>{jobTitle(job)} ({jobStateLabel(job.state).toLowerCase()})</option>)}</select></label>
         </div>
-        {entries && <ArchiveEntriesTable entries={entries} />}
-        {entries && <ArchivePasswords client={client} fileId={archiveFileId.trim()} encrypted={entries.some(e => e.encrypted)} />}
-      </details>
+        <SupplementalNzb client={client} jobId={jobId} nzb={attachable.entry?.nzb ?? ""}
+          onAttached={text => { feedbackRevision.current++; setMessage(text); onTransfersChanged?.(); }} /></>}
+      </section></div>
     </div>
   );
 }

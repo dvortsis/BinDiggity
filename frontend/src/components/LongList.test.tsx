@@ -65,7 +65,7 @@ function Browse({ query }: { query: BrowseQuery }) {
   const page = useBrowsePage(client, query, vi.fn());
   const nothing = vi.fn();
   return <BrowseView client={client} query={query} page={page} onQueryChange={nothing} presentation="details" onPresentationChange={nothing}
-    groups={[]} activeCrawls={0} followedCount={0} providerCount={1} showFileTypeIcons inspectorOpen={false} onToggleInspector={nothing}
+    groups={[]} providerCount={1} showFileTypeIcons inspectorOpen={false} onToggleInspector={nothing}
     onSaveSearch={nothing} onActiveItem={nothing} onInspect={nothing} onInspectSet={nothing} onPreview={nothing} onRefresh={page.retry}
     onStatus={nothing} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} />;
 }
@@ -81,8 +81,9 @@ it("goes on loading an unlimited list until it ends, and shows no page buttons",
   await act(async () => root.render(<Browse query={unlimited} />));
   await vi.waitFor(() => expect(read.mock.calls.map(([r]) => r.cursor)).toEqual([null, "a", "b"]));
   await act(async () => {});
-  expect(host.querySelector(".pagination")!.textContent).toBe("1,000 of 1,000 results");
-  expect(button("Next Page")).toBeUndefined();
+  expect(host.querySelector(".result-count")!.textContent).toBe("1–1,000 of 1,000 files");
+  expect(host.querySelector(".pagination")).toBeNull();
+  expect(button("Next page")).toBeUndefined();
   expect(host.querySelectorAll("[data-result]").length).toBeLessThan(200);
 });
 
@@ -96,7 +97,7 @@ it("keeps an unlimited list when more of it cannot be read, and reads it again o
   expect(host.querySelector(".pagination")!.textContent).toContain("The catalog changed");
   expect(host.querySelectorAll("[data-result]")).toHaveLength(10);
   expect(read).toHaveBeenCalledTimes(2);
-  await act(async () => button("Load Again")!.click());
+  await act(async () => button("Try again")!.click());
   expect(read.mock.calls.at(-1)![0].cursor).toBeNull();
   expect(host.querySelectorAll("[data-result]")).toHaveLength(16);
 });

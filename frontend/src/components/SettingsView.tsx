@@ -8,8 +8,9 @@ import { RefreshIcon } from "./Icons";
 import { PlaybackPanel } from "./PlaybackPanel";
 import { SchedulePanel } from "./SchedulePanel";
 import { ShortcutReference } from "./ShortcutsDialog";
-import { formatUtc, StorageBackupPanel } from "./StorageBackupPanel";
-import { DARK_THEMES, LIGHT_THEMES, LIMIT_FIELDS, RESOURCE_PROFILES, ThemeSwatch, humanizeKey } from "./ThemesSettings";
+import { formatUtc } from "./format";
+import { StorageBackupPanel } from "./StorageBackupPanel";
+import { DARK_THEMES, LIGHT_THEMES, LIMIT_FIELDS, RESOURCE_PROFILES, ThemeSwatch, humanizeKey, switchLabel } from "./ThemesSettings";
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, SectionTabs, useResource } from "./WorkspacePanels";
 
@@ -30,19 +31,20 @@ function Appearance({ appearance, onAppearanceChange: change }: AppearanceProps)
           <span className="mini-rail"/><span className="mini-header"/><span className="mini-results"><i/><i/><i/></span>
         </span><strong>{skin.name}</strong></button>;
     })}</div></section>
-    <section className="panel"><h2>Palette</h2><div className="row-inline">{(["skin-light", "skin-dark"] as const).map(palette =>
+    <section className="panel"><h2>Colors</h2><p className="panel-lead">Use the skin's own colors, or pick a palette for every skin.</p>
+      <h3>The skin's own colors</h3><div className="row-inline">{(["skin-light", "skin-dark"] as const).map(palette =>
       <button key={palette} aria-pressed={appearance.palette === palette} onClick={() => change({ palette })}>
-        {palette === "skin-light" ? "Skin Light" : "Skin Dark"}</button>)}</div>
+        {palette === "skin-light" ? "Light" : "Dark"}</button>)}</div>
       {([["Light", LIGHT_THEMES], ["Dark", DARK_THEMES]] as const).map(([label, themes]) => <section key={label}>
-        <h3>{label} ({themes.length})</h3><div className="theme-gallery">{themes.map(t => <ThemeSwatch key={t.id} theme={t}
+        <h3>{label} palettes</h3><div className="theme-gallery">{themes.map(t => <ThemeSwatch key={t.id} theme={t}
           selected={appearance.palette === t.id} onSelect={() => change({ palette: t.id })} />)}</div></section>)}</section>
     <section className="panel"><h2>Display</h2><div className="field-row"><label>Density <select value={appearance.density}
       onChange={e => change({ density: e.target.value as AppearancePreferences["density"] })}>
       {["compact", "comfortable", "spacious"].map(d => <option key={d} value={d}>{humanizeKey(d)}</option>)}</select></label>
-      <label>Font Size <select value={appearance.fontScale} onChange={e => change({ fontScale: e.target.value as FontScale })}>
+      <label>Text size <select value={appearance.fontScale} onChange={e => change({ fontScale: e.target.value as FontScale })}>
         {Object.keys(FONT_SCALES).map(s => <option key={s} value={s}>{s}%</option>)}</select></label>
-      <label className="check-row"><input type="checkbox" checked={appearance.showFileTypeIcons} onChange={e => change({ showFileTypeIcons: e.target.checked })}/> Show file type icons</label>
-      <label className="check-row"><input type="checkbox" checked={appearance.showItemCounts} onChange={e => change({ showItemCounts: e.target.checked })}/> Show item counts</label>
+      <label className="check-row"><input type="checkbox" checked={appearance.showFileTypeIcons} onChange={e => change({ showFileTypeIcons: e.target.checked })}/> File type icons</label>
+      <label className="check-row"><input type="checkbox" checked={appearance.showItemCounts} onChange={e => change({ showItemCounts: e.target.checked })}/> Item counts in the navigation</label>
     </div></section>
     <div className="row-inline"><button type="button" onClick={() => change(defaultAppearancePreferences())}>Reset all appearance settings</button></div>
   </div>;
@@ -72,8 +74,8 @@ function ProfileForm({ confirmed, save }: {
     const value = Number(limits[key]);
     return /^\d+$/.test(limits[key]) && Number.isSafeInteger(value) && value >= min && value <= max;
   });
-  return <><p>Current profile · <strong>{humanizeKey(confirmed.profile_name)}</strong></p>
-    <dl className="stat-grid">{LIMIT_FIELDS.map(({key, label}) => <div className="stat-row" key={key}><dt>{label}</dt><dd>{confirmed.effective_limits[key]}</dd></div>)}</dl>
+  const changed = profile !== confirmed.profile_name || (profile === "custom" && LIMIT_FIELDS.some(({key}) => limits[key] !== String(confirmed.effective_limits[key])));
+  return <><p className="panel-lead">How much BinDiggity does at once. Pick what matters most to you now, or set the limits yourself.</p>
     <form onSubmit={e => {
       e.preventDefault();
       if (profile === "custom" && !valid) return;
@@ -86,7 +88,7 @@ function ProfileForm({ confirmed, save }: {
         setLimits(limitDraft(saved.effective_limits));
       });
     }}>
-      <fieldset className="provider-fields" disabled={op.busy}><label>Resource profile<select value={profile} onChange={e => setProfile(e.target.value as ResourceProfile)}>
+      <fieldset className="provider-fields" disabled={op.busy}><label>Profile<select value={profile} onChange={e => setProfile(e.target.value as ResourceProfile)}>
         {RESOURCE_PROFILES.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}</select></label>
         {profile === "custom" && LIMIT_FIELDS.map(({key, label}) => {
           const [min, max] = LIMIT_BOUNDS[key];
@@ -95,7 +97,9 @@ function ProfileForm({ confirmed, save }: {
             aria-describedby={id} required value={limits[key]} onChange={e => setLimits({ ...limits, [key]: e.target.value })}/></label>
             <small id={id} className="muted">Allowed range: {min}–{max}</small></div>;
         })}
-        <button disabled={profile === "custom" && !valid}>Apply Profile</button></fieldset></form>
+        {changed && <button className="primary-btn" disabled={profile === "custom" && !valid}>Apply profile</button>}</fieldset></form>
+    {profile !== "custom" && <dl className="stat-grid" aria-label="Limits now">{LIMIT_FIELDS.map(({key, label}) => <div className="stat-row" key={key}><dt>{label}</dt><dd>{confirmed.effective_limits[key].toLocaleString()}</dd></div>)}</dl>}
+    {changed && profile !== "custom" && <p className="muted">These are the limits of the {humanizeKey(confirmed.profile_name).toLowerCase()} profile. They change when you apply.</p>}
     {op.error && <p role="alert">{op.error}</p>}</>;
 }
 
@@ -103,17 +107,16 @@ function ProfileForm({ confirmed, save }: {
 const SWITCH_EFFECTS: Record<string, string> = {
   offline_mode: "Stops all contact with providers.",
   pause_all: "Pauses all jobs and watch checks.",
-  optional_automation: "Master switch for the automatic work below. Off stops all of it.",
-  auto_crawl: "Reads new posts in the groups you follow, then older ones until each group is covered.",
-  auto_prefetch: "Loads the next few files while you browse, when nothing you asked for is waiting.",
-  auto_backup: "Backs up your settings, rules and saved searches once a day.",
-  auto_backup_full: "Makes a full copy of the catalog once a week, while no job is running. Each is as large as the catalog.",
-  auto_backup_cleanup: "Removes old automatic backups once newer ones are in place. Choose how many to keep under Storage.",
-  auto_maintenance: "Tidies the catalog database once a day while no job is running.",
-  auto_delete_on_block: "Deletes the downloaded copy when you block a file.",
-  auto_extract: "Lists the contents of each downloaded archive. Nothing is unpacked.",
+  optional_automation: "Turns everything below on or off together, and automatic backups too.",
+  auto_crawl: "Reads new posts first, then older ones until each group is covered.",
+  auto_prefetch: "Only when nothing you asked for is waiting.",
+  auto_maintenance: "Checks the database and keeps it fast. Runs while no job is running.",
+  auto_delete_on_block: "When you block a file, its downloaded copy is deleted too. Protected files are kept.",
+  auto_extract: "Nothing is unpacked.",
 };
 
+/** The order of the automatic work, the most used first. */
+const ORDER = ["auto_crawl", "auto_prefetch", "auto_extract", "auto_delete_on_block", "auto_maintenance"];
 const MASTER_SWITCH = "optional_automation";
 
 function SwitchRow({ item, disabled, onSwitch }: { item: AutomationSwitchDto; disabled: boolean; onSwitch: (key: string, enabled: boolean) => void }) {
@@ -121,13 +124,16 @@ function SwitchRow({ item, disabled, onSwitch }: { item: AutomationSwitchDto; di
   return <li className="setting" title={"Changed " + formatUtc(item.updated_at_utc)}>
     <input id={id} type="checkbox" checked={item.enabled} disabled={disabled} aria-describedby={id + "-effect"}
       onChange={e => onSwitch(item.switch_key, e.target.checked)} />
-    <label htmlFor={id}>{humanizeKey(item.switch_key)}</label>
+    <label htmlFor={id}>{switchLabel(item.switch_key)}</label>
     <small id={id + "-effect"}>{SWITCH_EFFECTS[item.switch_key]}</small></li>;
 }
 
 type Switches = ReturnType<typeof useResource<{switches: AutomationSwitchDto[]}>>;
-function Automation({ client, providers, switches, pendingSwitch, onSwitch }: {
+/** These have their own controls: backups under Storage, and Pause all beside the other pauses. */
+const SHOWN_ELSEWHERE = ["pause_all", "auto_backup", "auto_backup_full", "auto_backup_cleanup"];
+function Automation({ client, providers, switches, pendingSwitch, onSwitch, setTab }: {
   client: ApiClient; providers: Providers; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
+  setTab: (tab: SettingsTab) => void;
 }) {
   const profile = useResource(async () => {
     const result = await client.getProfileSettings();
@@ -138,16 +144,18 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch }: {
   const rows = new Map(switches.data?.switches.map(s => [s.switch_key, s]));
   const row = (s: AutomationSwitchDto) => <SwitchRow key={s.switch_key} item={s} disabled={pendingSwitch !== null} onSwitch={onSwitch} />;
   const master = rows.get(MASTER_SWITCH);
-  const dependents = [...rows.values()].filter(s => s.switch_key.startsWith("auto_"));
-  const general = [...rows.values()].filter(s => s !== master && !dependents.includes(s));
+  const dependents = [...rows.values()].filter(s => s.switch_key.startsWith("auto_") && !SHOWN_ELSEWHERE.includes(s.switch_key))
+    .sort((a, b) => (ORDER.indexOf(a.switch_key) + 1 || 99) - (ORDER.indexOf(b.switch_key) + 1 || 99));
+  const general = [...rows.values()].filter(s => s !== master && !dependents.includes(s) && !SHOWN_ELSEWHERE.includes(s.switch_key));
   return <div className="section-columns"><div className="panel-column">
-    <section className="panel"><h2>Automation Switches</h2><ReadStatus {...switches} loading={!switches.data && !switches.error} retry={switches.refresh}/>
-    {rows.size === 0 && switches.data && <p className="empty-note">No automation switches reported.</p>}
+    <section className="panel"><h2>What runs by itself</h2><ReadStatus {...switches} loading={!switches.data && !switches.error} retry={switches.refresh}/>
+    {rows.size === 0 && switches.data && <p className="empty-note">No switches were reported.</p>}
     {rows.size > 0 && <ul className="member-list">{general.map(row)}
       {master && row(master)}{dependents.length > 0 && <li className="switch-dependents" data-off={master && !master.enabled || undefined}>
-        <ul className="member-list" aria-label="Automatic work">{dependents.map(row)}</ul></li>}</ul>}</section>
+        <ul className="member-list" aria-label="Automatic work">{dependents.map(row)}</ul></li>}</ul>}
+    <p className="panel-footer muted">Automatic backups are set up under <button type="button" className="link-button" onClick={() => setTab("Storage")}>Storage</button>.</p></section>
     <PlaybackPanel client={client}/>
-    <section className="panel"><h2>Resource Profile</h2>
+    <section className="panel"><h2>Resource profile</h2>
     <ReadStatus {...profile} loading={!profile.data && !profile.error} retry={profile.refresh} />
     {profile.data && <ProfileForm confirmed={profile.data} save={async (profile_name, custom_limits) => {
       const saved = await client.updateProfileSettings({ profile_name, custom_limits });
@@ -170,18 +178,18 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
       await Promise.all([providers.refresh(), stats.refresh()]);
     }}/>
     <AccountsPanel client={client} revision={JSON.stringify([usageRevision, providers.data?.providers])} />
-    {(endpoints.size > 0 || stats.error) && <section className="panel"><div className="panel-heading"><h2>Provider Contribution</h2>
-      <button disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} />Refresh Activity</button></div>
-      <p className="panel-lead">What each provider has added to your catalog, and which ranges are still open.</p>
+    {(endpoints.size > 0 || stats.error) && <section className="panel"><div className="panel-heading"><h2>What each provider added</h2>
+      <button className="icon-button" aria-label="Refresh activity" title="Refresh" disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} /></button></div>
+      <p className="panel-lead">Posts are read in ranges of article numbers. A range stays open until all of it is read.</p>
       <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
       {!endpoints.size && (stats.data || stats.error) && <p>Statistics unavailable.</p>}
       {!!endpoints.size && <div className="table-scroll"><table className="data-table" aria-label="Provider contribution"><thead><tr>
-        {["Provider", "Endpoint", "Role", "Max connections", "Epochs", "Locations", "Unscanned/partial", "Unresolved", "Pruned"].map(s => <th key={s} scope="col">{s}</th>)}
+        <th scope="col">Provider</th>{["Posts found", "Open ranges", "Ranges with errors", "Ranges cleaned up", "Numbering periods"].map(s => <th key={s} scope="col" className="numeric">{s}</th>)}
       </tr></thead><tbody>{[...endpoints.values()].map(p => {
         const s = records.get(p.endpoint_id);
-        const values = s && [s.epoch_count, s.location_count, s.unscanned_or_partial_ranges, s.unresolved_ranges, s.pruned_ranges];
-        return <tr key={p.endpoint_id}><th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{humanizeKey(p.role)}</td><td>{p.max_connections}</td>
-          {values?.some(Number.isFinite) ? values.map((v,i) => <td key={i}>{Number.isFinite(v) ? v : "Unavailable"}</td>) :
+        const values = s && [s.location_count, s.unscanned_or_partial_ranges, s.unresolved_ranges, s.pruned_ranges, s.epoch_count];
+        return <tr key={p.endpoint_id}><th scope="row">{p.name}</th>
+          {values?.some(Number.isFinite) ? values.map((v,i) => <td key={i} className="numeric">{Number.isFinite(v) ? v.toLocaleString() : "Unknown"}</td>) :
             <td colSpan={5}>Statistics unavailable.</td>}</tr>;
       })}</tbody></table></div>}</section>}</>;
 }
@@ -195,8 +203,7 @@ interface SettingsProps extends AppearanceProps {
   groups: NewsgroupDto[]; catalogRevision?: number; onCatalogChanged: () => void;
 }
 export function SettingsView(props: SettingsProps) {
-  const { tab, setTab, appearance } = props;
-  const retro = appearance.skin === "retro-90s" || appearance.skin === "retro-futuristic";
+  const { tab, setTab } = props;
   return <SectionTabs label="Settings" tabs={tabs} value={tab} change={setTab}>
     {tab === "Appearance" && <Appearance {...props}/>}
     {tab === "Providers" && <Providers {...props}/>}
@@ -204,9 +211,10 @@ export function SettingsView(props: SettingsProps) {
     {tab === "Storage" && <StorageBackupPanel {...props}/>}
     {tab === "Shortcuts" && <section className="panel"><h2>Keyboard shortcuts</h2><ShortcutReference /></section>}
     {tab === "About" && <section className="panel about-panel"><img src="/branding/logos/about-logo.webp" alt="" />
-      <div><h2>BinDiggity</h2><p><em>No diggity. Just binaries.</em></p>
+      <div><h2>BinDiggity</h2><p className="muted">Version {__APP_VERSION__}</p><p><em>No diggity. Just binaries.</em></p>
       <p>BinDiggity keeps your catalog, preferences and downloads in your private data directory.
-        The runtime uses no AI or machine learning libraries, models or services.</p>
+        It uses no AI or machine learning libraries, models or services.</p>
+      <p>Free software under the GNU General Public License, version 3 or later.</p>
       </div></section>}
   </SectionTabs>;
 }

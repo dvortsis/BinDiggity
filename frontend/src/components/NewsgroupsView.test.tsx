@@ -71,7 +71,7 @@ async function openCrawlOptions(followed = true) {
     state: "queued", payload_json: "{}", dedupe_key: null, attempts: 0, max_attempts: 3,
     failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
   const callbacks = mount(client, { ...group, followed });
-  await click("Crawl options");
+  await click("Crawl…");
   return { create, enqueue, estimate, callbacks };
 }
 
@@ -79,11 +79,11 @@ it("queues the selected recent window and full group on the confirmed epoch", as
   const { create, enqueue } = await openCrawlOptions();
   changeCrawlOption("What to crawl", "newest");
   changeCrawlOption("Number of headers", "250000");
-  await click("Crawl Now");
-  expect(button("Crawl Now").disabled).toBe(true);
+  await click("Crawl now");
+  expect(button("Crawl now").disabled).toBe(true);
   changeCrawlOption("What to crawl", "full");
-  expect(host.textContent).not.toContain("View job 19 in Queue");
-  await click("Crawl Now");
+  expect(host.textContent).not.toContain("Show in Queue");
+  await click("Crawl now");
   expect(enqueue.mock.calls).toEqual([
     [{ kind: "header_crawl", payload: { ...crawlIds, initial_window: 250000 } }],
     [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0 } }],
@@ -93,7 +93,7 @@ it("queues the selected recent window and full group on the confirmed epoch", as
 
 it("continues from the last crawl by default for a followed group", async () => {
   const { enqueue } = await openCrawlOptions();
-  await click("Crawl Now");
+  await click("Crawl now");
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, refresh: true } }]]);
 });
 
@@ -101,27 +101,27 @@ it("asks before a very large crawl and sends the size that was confirmed", async
   const { enqueue, estimate, callbacks } = await openCrawlOptions();
   estimate.mockResolvedValue(huge);
   changeCrawlOption("What to crawl", "full");
-  await click("Crawl Now");
+  await click("Crawl now");
   expect(host.textContent).toContain("174,200,000,000 headers");
   expect(host.textContent).toContain("about 202 days");
   expect(document.activeElement).toBe(button("Cancel"));
   await click("Cancel");
   expect(host.textContent).not.toContain("174,200,000,000 headers");
   expect(enqueue).not.toHaveBeenCalled();
-  await click("Crawl Now");
+  await click("Crawl now");
   await click("Start large crawl");
   expect(enqueue.mock.calls).toEqual([
     [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0, confirmed_headers: huge.headers } }],
   ]);
   expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
-  expect(host.textContent).toContain("View job 19 in Queue");
+  expect(host.textContent).toContain("Show in Queue");
   expect(host.textContent).not.toContain("174,200,000,000 headers");
 });
 
 it("queues without a confirmation when the size cannot be read, leaving the limit to the server", async () => {
   const { enqueue, estimate } = await openCrawlOptions();
   estimate.mockRejectedValue(new Error("provider offline"));
-  await click("Crawl Now");
+  await click("Crawl now");
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, refresh: true } }]]);
 });
 
@@ -167,13 +167,13 @@ it("reports progress while the provider looks for the dates", async () => {
 it("crawls whole local days, including the last one", async () => {
   const { enqueue } = await openCrawlOptions();
   changeCrawlOption("What to crawl", "dates");
-  expect(button("Crawl Now").disabled).toBe(true);
+  expect(button("Crawl now").disabled).toBe(true);
   changeCrawlOption("From", "2026-12-20");
   changeCrawlOption("To (optional)", "2026-12-19");
-  expect(button("Crawl Now").disabled).toBe(true);
+  expect(button("Crawl now").disabled).toBe(true);
   expect(host.textContent).toContain("The last day must not be before the first.");
   changeCrawlOption("To (optional)", "2026-12-21");
-  await click("Crawl Now");
+  await click("Crawl now");
   const local = (day: number) => new Date(2026, 11, day).getTime() / 1000;
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, since_utc: local(20), until_utc: local(22) } }]]);
 });
@@ -181,23 +181,23 @@ it("crawls whole local days, including the last one", async () => {
 it("blocks invalid custom ranges before following and queues inclusive bounds", async () => {
   const { create, enqueue } = await openCrawlOptions(false);
   changeCrawlOption("What to crawl", "range");
-  changeCrawlOption("Range start", "0");
-  changeCrawlOption("Range end", "8");
-  expect(button("Follow and Crawl").disabled).toBe(true);
-  changeCrawlOption("Range start", "9");
-  expect(button("Follow and Crawl").disabled).toBe(true);
-  expect(host.textContent).toContain("Range end must be at least range start");
-  await click("Follow and Crawl");
+  changeCrawlOption("First article", "0");
+  changeCrawlOption("Last article", "8");
+  expect(button("Follow and crawl").disabled).toBe(true);
+  changeCrawlOption("First article", "9");
+  expect(button("Follow and crawl").disabled).toBe(true);
+  expect(host.textContent).toContain("The last must not be below the first.");
+  await click("Follow and crawl");
   expect(create).not.toHaveBeenCalled();
   expect(enqueue).not.toHaveBeenCalled();
-  changeCrawlOption("Range end", "9");
-  await click("Follow and Crawl");
+  changeCrawlOption("Last article", "9");
+  await click("Follow and crawl");
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, range_start: 9, range_end: 9 } }]]);
 });
 
 it("queues older headers directly for a followed group with the selected count", async () => {
   const { create, enqueue } = await openCrawlOptions();
-  changeCrawlOption("Older header count", "1000000");
+  changeCrawlOption("Load older posts", "1000000");
   await click("Crawl older headers");
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: group.group_name, followed: true });
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, direction: "backward", backfill_count: 1000000 } }]]);
@@ -206,7 +206,7 @@ it("queues older headers directly for a followed group with the selected count",
 it("allows a default backfill immediately after following and queuing a forward crawl", async () => {
   const { create, enqueue, callbacks } = await openCrawlOptions(false);
   expect(host.textContent).not.toContain("Crawl older headers");
-  await click("Follow and Crawl");
+  await click("Follow and crawl");
   await click("Crawl older headers");
   expect(enqueue.mock.calls).toEqual([
     [{ kind: "header_crawl", payload: { ...crawlIds, initial_window: 50000 } }],
@@ -214,7 +214,7 @@ it("allows a default backfill immediately after following and queuing a forward 
   ]);
   expect(create).toHaveBeenCalledOnce();
   expect(callbacks.onJobChanged).toHaveBeenCalledTimes(2);
-  await click("View job 19 in Queue");
+  await click("Show in Queue");
   expect(callbacks.onTransfers).toHaveBeenCalledWith("19");
 });
 
@@ -223,15 +223,15 @@ it("syncs descriptions only after the user opts in", async () => {
   vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [], total: 0, last_synced_utc: 1 });
   const sync = vi.spyOn(client, "syncGroupDirectory").mockResolvedValue({ endpoints: [] });
   mount(client);
-  await click("Group Directory");
-  const descriptions = checkbox("Fetch group descriptions (slower)");
+  await click("Find groups");
+  const descriptions = checkbox("Also load descriptions (slower)");
   expect(descriptions.checked).toBe(false);
-  await click("Sync Directory");
+  await click("Update now");
   expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ include_descriptions: false }));
   act(() => descriptions.click());
-  await click("Sync Directory");
+  await click("Update now");
   expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ include_descriptions: true }));
-  expect(host.textContent).toContain("Last synced");
+  expect(host.textContent).toContain("Last updated");
 });
 
 it("debounces directory searches and shows only available metadata for each group", async () => {
@@ -242,7 +242,7 @@ it("debounces directory searches and shows only available metadata for each grou
       photos: 4, videos: 0, archives: 1, unidentified: 0, total_files: 5, observed_articles: 6 } }],
     total: 2, last_synced_utc: null });
   mount(client);
-  await click("Group Directory");
+  await click("Find groups");
   const panel = host.querySelector('[role="tabpanel"]:not([hidden])')!;
   const input = panel.querySelector<HTMLInputElement>('input[type="search"]')!;
   act(() => {
@@ -257,20 +257,24 @@ it("debounces directory searches and shows only available metadata for each grou
   expect(unknown.textContent).not.toMatch(/\d photos|videos|archives|unidentified/i);
   expect(indexed.textContent).toContain("Indexed photos");
   expect(indexed.textContent).toContain("4 photos");
-  expect(indexed.textContent).toContain("1 archives");
+  expect(indexed.textContent).toContain("1 archive");
 });
 
 it("pages directory results and returns to the first page when filtering", async () => {
   const client = new ApiClient();
   const search = vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [entry], total: 26, last_synced_utc: null });
   mount(client);
-  await click("Group Directory");
+  await click("Find groups");
   await click("Next");
   expect(search).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 25, limit: 25 }));
   expect(button("Next").disabled).toBe(true);
-  await act(async () => checkbox("Indexed only").click());
+  await act(async () => {
+    const show = host.querySelector<HTMLSelectElement>('select[aria-label="Show"]')!;
+    show.value = "indexed";
+    show.dispatchEvent(new Event("change", { bubbles: true }));
+  });
   expect(search).toHaveBeenLastCalledWith(expect.objectContaining({ crawled_only: true, offset: 0 }));
-  expect(button("Prev").disabled).toBe(true);
+  expect(button("Previous").disabled).toBe(true);
 });
 
 it("follows and crawls using the epoch returned for the group's available provider", async () => {
@@ -283,12 +287,12 @@ it("follows and crawls using the epoch returned for the group's available provid
     state: "queued", payload_json: "{}", dedupe_key: null, attempts: 0, max_attempts: 3,
     failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
   const callbacks = mount(client);
-  await click("Group Directory");
-  await click("Follow & Crawl");
+  await click("Find groups");
+  await click("Follow and crawl");
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: group.group_name, followed: true });
   expect(enqueue).toHaveBeenCalledWith({ kind: "header_crawl", payload: { ...crawlIds, refresh: true } });
   expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
-  await click("View job 19 in Queue");
+  await click("Show the crawl in Queue");
   expect(callbacks.onTransfers).toHaveBeenCalledWith("19");
 });
 
@@ -320,16 +324,16 @@ it("reviews exact removal metrics and confirms with both deletion options off by
       deleted_sets: 3, shared_files_preserved: 4, deleted_file_ids: [], deleted_local_paths: [],
       meta: { semantic_version: 1, catalog_revision: 2, policy_generation: 1 } });
     const callbacks = mount(client);
-    await click("Remove & Delete…");
+    await click("Remove…");
     expect(plan).toHaveBeenCalledWith("7");
     expect(remove).not.toHaveBeenCalled();
     expect(Array.from(host.querySelectorAll("dialog dd"), dd => dd.textContent)).toEqual(["11","22","3","4","5","6","7","8 (9 KB)"]);
-    expect(checkbox("Also delete downloaded files on disk").checked).toBe(false);
-    expect(checkbox("Include protected & bookmarked files in group deletion").checked).toBe(false);
+    expect(checkbox("Also delete the downloaded files from disk").checked).toBe(false);
+    expect(checkbox("Also remove protected and bookmarked files").checked).toBe(false);
     await click("Cancel");
-    expect(document.activeElement).toBe(button("Remove & Delete…"));
-    await click("Remove & Delete…");
-    await click("Confirm removal");
+    expect(document.activeElement).toBe(button("Remove…"));
+    await click("Remove…");
+    await click("Remove group");
     expect(remove).toHaveBeenCalledWith("7", { confirmed: true, delete_local_copies: false, override_protections: false });
     expect(callbacks.refresh).toHaveBeenCalledOnce();
     expect(callbacks.onJobChanged).toHaveBeenCalledOnce();

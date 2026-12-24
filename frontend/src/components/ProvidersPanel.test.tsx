@@ -50,7 +50,7 @@ describe("CFW-003 testing a provider before it is saved", () => {
     await type("host", "news.example.org");
     await type("username", "reader");
     await type("password", "secret");
-    await click("Test Connection");
+    await click("Test connection");
     expect(test.mock.calls[0][0]).toMatchObject({ endpoint_id: undefined, host: "news.example.org", port: 563,
       tls_mode: "implicit_tls", username: "reader", password: "secret" });
     expect(create).not.toHaveBeenCalled();
@@ -67,7 +67,7 @@ describe("CFW-003 testing a provider before it is saved", () => {
     await type("host", "news.example.org");
     await type("username", "reader");
     await type("password", "wrong");
-    await click("Test Connection");
+    await click("Test connection");
     expect(result()?.textContent).toContain("The connection test failed.");
     expect(result()?.textContent).toContain("Check the user name and password.");
     await type("password", "right");
@@ -76,19 +76,19 @@ describe("CFW-003 testing a provider before it is saved", () => {
 
   it("needs a host and a complete login before it contacts anything", async () => {
     const { test } = await mount();
-    await click("Test Connection");
+    await click("Test connection");
     await type("host", "news.example.org");
     await type("username", "reader");
-    await click("Test Connection");
+    await click("Test connection");
     expect(test).not.toHaveBeenCalled();
-    expect(host.querySelector('[role="alert"]')?.textContent).toBe("Enter both a username and a password.");
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("Enter both a user name and a password.");
   });
 
   it("does not claim a sign-in that was not tested", async () => {
     const { test } = await mount();
     test.mockResolvedValue({ report: report(true, [stage("dns", "passed")], ["AUTHINFO"]), credentials: "none" });
     await type("host", "news.example.org");
-    await click("Test Connection");
+    await click("Test connection");
     expect(result()?.textContent).toContain("sign-in was not tested");
     expect(result()?.textContent).not.toContain("The connection works.");
   });
@@ -98,7 +98,7 @@ describe("CFW-003 testing a provider before it is saved", () => {
     test.mockResolvedValue({ report: passed, credentials: "none" });
     await click("Edit Primary");
     await type("host", "other.example.org");
-    await click("Test Connection");
+    await click("Test connection");
     expect(test.mock.calls[0][0]).toMatchObject({ endpoint_id: "7", host: "other.example.org" });
     expect(result()?.textContent).toContain("belong to the earlier host");
     expect(update).not.toHaveBeenCalled();
@@ -109,10 +109,10 @@ describe("CFW-003 testing a provider before it is saved", () => {
     test.mockImplementation((_draft, signal) => new Promise((_, reject) =>
       signal!.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError")))));
     await type("host", "news.example.org");
-    await click("Test Connection");
+    await click("Test connection");
     expect(host.textContent).toContain("Testing the connection.");
-    await click("Stop Test");
-    expect(button("Test Connection")).toBeTruthy();
+    await click("Stop test");
+    expect(button("Test connection")).toBeTruthy();
     expect(result()).toBeNull();
     expect(host.querySelector('[role="alert"]')).toBeNull();
   });
@@ -121,10 +121,10 @@ describe("CFW-003 testing a provider before it is saved", () => {
 it("opens the form on request, and returns focus to the button that opened it", async () => {
   await mount([saved]);
   expect(host.querySelector("form")).toBeNull();
-  button("Add Provider").focus();
-  await click("Add Provider");
+  button("Add provider").focus();
+  await click("Add provider");
   expect(document.activeElement).toBe(host.querySelector('[name="name"]'));
   await click("Cancel");
   expect(host.querySelector("form")).toBeNull();
-  expect(document.activeElement?.textContent).toBe("Add Provider");
+  expect(document.activeElement?.textContent).toBe("Add provider");
 });

@@ -1,6 +1,7 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, GalleryIcon, ThreadedIcon, FilterIcon, LayersIcon,
-  UserIcon, TagIcon, CalendarIcon, DatabaseIcon, ShieldIcon, ChevronDownIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon } from "./Icons";
+  UserIcon, TagIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon } from "./Icons";
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
   type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr } from "../contracts";
 import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFieldsFor, VIDEO_CODECS } from "./mediaFields";
@@ -8,6 +9,7 @@ import { ignoreKey } from "./interaction";
 import { PAGE_SIZES, UNLIMITED } from "./pageSize";
 import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
 import { normalizePredicateText } from "./queryValidation";
+import { formatBytes, formatDay } from "./format";
 
 export interface BrowseQuery {
   ast: QueryAst;
@@ -38,20 +40,27 @@ export function ContentTabs({ value, onChange, counts }: {
         const next = contentTypes[(step + contentTypes.length) % contentTypes.length];
         onChange(next); document.getElementById("tab-" + next)?.focus();
       }}><Icon size={18} />{titleCase(type)}{counts?.[type] !== undefined &&
-        <span className="tab-count item-count">({counts[type].toLocaleString()})</span>}</button>; })}
+        <span className="tab-count item-count">{counts[type].toLocaleString()}</span>}</button>; })}
   </div>;
 }
 
-const fieldLabels: Partial<Record<AttributeKey, string>> = { post_date_utc: "Posted", size_bytes: "Size", completeness: "Completeness", ...MEDIA_LABELS };
+const fieldLabels: Partial<Record<AttributeKey, string>> = { post_date_utc: "Posted", size_bytes: "Size", completeness: "Completeness",
+  group_name: "Group", content_type: "File type", set_tag: "Set tag", ...MEDIA_LABELS };
+const COMPLETENESS_FILTERS = [["structurally_complete", "Complete"], ["known_incomplete", "Incomplete"], ["unknown", "Not checked"]] as const;
+function describeValue(field: AttributeKey, value: string | number) {
+  if (isMediaAttribute(field)) return formatMediaValue(field, value);
+  if (field === "post_date_utc") return formatDay(Number(value));
+  if (field === "size_bytes") return formatBytes(Number(value));
+  return COMPLETENESS_FILTERS.find(([key]) => field === "completeness" && key === value)?.[1] ?? String(value);
+}
 function describe(expr: MemberExpr): string {
   if (expr.node === "leaf") {
     const p = expr.value;
-    if (isMediaAttribute(p.field)) {
-      const words = { eq: "is", contains: "contains", gte_i64: "at least", lte_i64: "at most", is_unknown: "not read yet",
-        is_not_applicable: "does not apply", has_conflict: "in conflict", none_in_collection: "not in" }[p.op];
-      return [MEDIA_LABELS[p.field], words, "value" in p ? formatMediaValue(p.field, p.value) : ""].join(" ").trim();
-    }
-    return [fieldLabels[p.field] ?? titleCase(p.field), p.op.replaceAll("_", " ").replace(" i64", ""), "value" in p ? p.value : ""].join(" ").trim();
+    const date = p.field === "post_date_utc";
+    const words = { eq: "is", contains: "contains", gte_i64: date ? "since" : "at least", lte_i64: date ? "until" : "at most",
+      is_unknown: isMediaAttribute(p.field) ? "not read yet" : "unknown", is_not_applicable: "does not apply", has_conflict: "in conflict",
+      none_in_collection: "not in" }[p.op];
+    return [fieldLabels[p.field] ?? titleCase(p.field), words, "value" in p ? describeValue(p.field, p.value) : ""].join(" ").trim();
   }
   if (expr.node === "not") return "Not (" + describe(expr.value) + ")";
   return expr.value.map(describe).join(" " + expr.node.toUpperCase() + " ");
@@ -66,6 +75,14 @@ function describeSetGate(gate: SetGateExpr): string {
     case "not": return "Not (" + describeSetGate(gate.value) + ")";
     default: return "(" + gate.value.map(describeSetGate).join(" " + gate.node.toUpperCase() + " ") + ")";
   }
+}
+
+/** The current search in one line, for places where it is about to be saved. */
+export function describeSearch({ ast, phrase, branch }: BrowseQuery): string {
+  const scope = { followed_groups: "followed groups", group: "one group", virtual_groups: "chosen groups", set: "one set" }[ast.scope.scope];
+  return [titleCase(ast.content_type) + " in " + scope, phrase.trim() && `“${phrase.trim()}”`,
+    ...(ast.member_selector?.node === "and" ? ast.member_selector.value : ast.member_selector ? [ast.member_selector] : []).map(describe),
+    branch && describe(branch), ast.set_gate && describeSetGate(ast.set_gate), ast.hide_known_incomplete && "Incomplete files hidden"].filter(Boolean).join(" · ");
 }
 
 function MediaChoice<T extends number | string>({ field, values, value, onChange }: {
@@ -93,25 +110,36 @@ export interface QueryControlsProps {
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onSaveSearch: () => void;
+  categoriesOpen: boolean;
+  onToggleCategories: () => void;
   collapseDuplicates?: boolean;
   /** Absent when duplicate facts are unavailable. */
   onCollapseDuplicates?: (collapse: boolean) => void;
+  /** Where the view controls go: beside the page title. Without it they stand above the filters. */
+  viewControlsSlot?: HTMLElement | null;
   /** Changes the page size and remembers it. Without it, only this query changes. */
   onPageSize?: (size: number) => void;
 }
-export type PageGrouping = "None" | "Sender" | "Subject pattern" | "Date";
-const GROUPINGS = [
-  { label: "Sender", icon: UserIcon }, { label: "Subject pattern", icon: TagIcon },
-  { label: "Sequence", icon: LayersIcon }, { label: "Date", icon: CalendarIcon },
-] as const;
+export const PAGE_GROUPINGS = ["None", "Sender", "Subject pattern", "Date"] as const;
+export type PageGrouping = typeof PAGE_GROUPINGS[number];
+const SEQUENCE = "Sequence";
 const PRESENTATIONS = [
   { id: "grid", label: "Grid view", icon: GridIcon }, { id: "gallery", label: "Gallery view", icon: GalleryIcon },
   { id: "details", label: "Details view", icon: ListIcon }, { id: "threaded", label: "Threaded view", icon: ThreadedIcon },
 ] as const;
 
+/** A drop-down that sits in a row of buttons. The label is spoken, and shown when `text` is given. */
+function PillSelect({ label, text, icon, active, value, onChange, children }: {
+  label: string; text?: string; icon?: ReactNode; active?: boolean; value: string | number; onChange: (value: string) => void; children: ReactNode;
+}) {
+  return <label className="pill pill-select" data-active={active || undefined}>{icon}
+    {text && <span className="pill-label">{text}</span>}
+    <select aria-label={label} value={value} onChange={e => onChange(e.target.value)}>{children}</select><ChevronDownIcon size={16} /></label>;
+}
+
 export function QueryControls({ query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
   thumbnailSize, onThumbnailSize, inspectorOpen, onToggleInspector, onSaveSearch, grouping, onGrouping,
-  collapseDuplicates = false, onCollapseDuplicates, onPageSize }: QueryControlsProps) {
+  categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot, onPageSize }: QueryControlsProps) {
   const { ast, phrase, branch } = query;
   const [senderDraft, setSenderDraft] = useState("");
   const senderId = useId();
@@ -140,12 +168,15 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     const s = selectors.find(s => s.node === "leaf" && s.value.field === field && s.value.op === op);
     return s?.node === "leaf" && "value" in s.value ? s.value.value : "";
   }
-  function choose(label: typeof GROUPINGS[number]["label"]) {
-    const pressed = label === "Sequence" ? ast.projection === "sets" : ast.projection === "files" && grouping === label;
-    // A pressed choice toggles back to ungrouped files.
-    const sets = label === "Sequence" && !pressed;
-    onGrouping(pressed || label === "Sequence" ? "None" : label);
+  function chooseGrouping(value: string) {
+    const sets = value === SEQUENCE;
+    onGrouping(PAGE_GROUPINGS.find(g => g === value) ?? "None");
     if (ast.projection !== (sets ? "sets" : "files")) update({ projection: sets ? "sets" : "files" }, true);
+  }
+  function chooseScope(mode: string) {
+    if (mode === "group" && groups.length) update({ scope: { scope: "group", value: groups[0].group_id } }, true);
+    else if (mode === "virtual_groups") update({ scope: { scope: "virtual_groups", value: groups.map(g => g.group_id) } }, true);
+    else update({ scope: { scope: "followed_groups" } }, true);
   }
   const sender = filterValue("sender", "eq");
   const posted = filterValue("post_date_utc", "gte_i64");
@@ -156,66 +187,59 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   const savedGroups = ast.scope.scope === "virtual_groups" &&
     (ast.scope.value.length !== listed.size || ast.scope.value.some(id => !listed.has(id))) ? ast.scope.value : null;
   const chips = !!(phrase || selectors.length || ast.hide_known_incomplete || branch || ast.set_gate || !ast.include_singletons_in_sets || ast.scope.scope !== "followed_groups");
+  const threaded = presentation === "threaded";
+  const thumbnails = presentation === "grid" || presentation === "gallery";
+  const canFold = ast.projection === "files" && !threaded && !!onCollapseDuplicates;
+  const viewControls = <div className="view-controls">
+    <button type="button" className="pill save-search" title="Save this search" onClick={onSaveSearch}><BookmarkIcon size={16} /><span>Save search</span></button>
+    <PillSelect label={titleCase(noun) + " per page"} value={ast.page_size} onChange={value => (onPageSize ?? (page_size => update({ page_size })))(Number(value))}>
+      {pageSizes.map(size => <option key={size} value={size}>{size.toLocaleString()} per page</option>)}
+      <option value={UNLIMITED}>Unlimited</option></PillSelect>
+    {/* Before the toggles, so that they stay under the pointer when this button goes away. */}
+    {(thumbnails || canFold) && <><button type="button" className="icon-button view-options-button" popoverTarget={viewId} aria-label="View options"
+      title="View options"><SlidersIcon /></button>
+    <section popover="auto" id={viewId} className="panel browse-popover" aria-label="View options">
+      <h3>View options</h3>
+      {thumbnails && <label className="size-slider">Thumbnail size
+        <span><ImageIcon size={16} /><input type="range" min="160" max="340" value={thumbnailSize} aria-valuetext={thumbnailSize + " pixels"}
+          onChange={e => onThumbnailSize(e.target.valueAsNumber)} /><ImageIcon size={20} /></span></label>}
+      {canFold && <div className="setting"><input type="checkbox" id={viewId + "fold"} aria-describedby={viewId + "fold-help"} checked={collapseDuplicates}
+        onChange={e => onCollapseDuplicates(e.target.checked)} />
+        <label htmlFor={viewId + "fold"}>Fold identical files shown</label>
+        <small id={viewId + "fold-help"}>Folds the same post and files with the same content. Files that only have similar names stay apart.</small></div>}
+    </section></>}
+    <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>
+      <button type="button" key={id} aria-label={label} title={label} aria-pressed={presentation === id}
+        onClick={() => onPresentationChange(id)}><Icon /></button>)}</div>
+    <button type="button" className="icon-button" aria-label="Details" aria-keyshortcuts="i" aria-expanded={inspectorOpen}
+      title="Details panel (i)" onClick={onToggleInspector}><PanelRightIcon /></button>
+  </div>;
   return <div className="query-controls">
-    <div className="toolbar-row">
-      {presentation !== "threaded" && <div className="browse-grouping" role="group" aria-label="Group by"><span className="toolbar-label">Group by:</span>
-        <div className="pill-group">{GROUPINGS.map(({ label, icon: Icon }) =>
-          <button type="button" className="pill" key={label} aria-pressed={label === "Sequence" ? ast.projection === "sets" : ast.projection === "files" && grouping === label}
-            onClick={() => choose(label)}><Icon size={18} />{label}</button>)}</div>
-      </div>}
-      <div className="toolbar-end">
-        <label className="pill pill-select" title="Unlimited keeps loading while you scroll"><ListIcon size={16} /><select aria-label={`${titleCase(noun)} per page`} value={ast.page_size}
-          onChange={e => (onPageSize ?? (page_size => update({ page_size })))(Number(e.target.value))}>
-          {pageSizes.map(size => <option key={size} value={size}>{size.toLocaleString()} per page</option>)}
-          <option value={UNLIMITED}>Unlimited</option></select><ChevronDownIcon size={16} /></label>
-        {/* Before the toggles, so that the toggles stay under the pointer when this button goes away. */}
-        {presentation !== "threaded" && <><button type="button" className="icon-button view-options-button" popoverTarget={viewId} aria-label="View options"
-          title={`View options · ${titleCase(ast.projection)}`}><SlidersIcon /></button>
-        <section popover="auto" id={viewId} className="panel browse-popover" aria-label="View options">
-          <h3>View options</h3>
-          <div className="popover-field"><span>Show</span>
-            <div className="segmented-control" role="group" aria-label="Projection">
-              {(["sets", "files"] as const).map(projection => <button type="button" key={projection} aria-pressed={ast.projection === projection}
-                onClick={() => { onGrouping("None"); update({ projection }, true); }}>{titleCase(projection)}</button>)}
-            </div></div>
-          {(presentation === "grid" || presentation === "gallery")
-            ? <label className="size-slider">Thumbnail size
-              <span><ImageIcon size={16} /><input type="range" min="160" max="340" value={thumbnailSize} aria-valuetext={thumbnailSize + " pixels"}
-                onChange={e => onThumbnailSize(e.target.valueAsNumber)} /><ImageIcon size={20} /></span></label>
-            : <p className="muted">Thumbnail size applies to Grid and Gallery.</p>}
-          {ast.projection === "files" && onCollapseDuplicates && <><label className="check-row"><input type="checkbox" checked={collapseDuplicates}
-            onChange={e => onCollapseDuplicates(e.target.checked)} /> Fold identical files on this page</label>
-            <p className="muted">Folds the same post, or files with the same verified content. Similar names are never folded.</p></>}
-        </section></>}
-        <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>
-          <button type="button" key={id} aria-label={label} title={label} aria-pressed={presentation === id}
-            onClick={() => onPresentationChange(id)}><Icon /></button>)}</div>
-        <button type="button" className="icon-button" aria-label="Details" aria-keyshortcuts="i" aria-expanded={inspectorOpen}
-          title="Details inspector (i)" onClick={onToggleInspector}><PanelRightIcon /></button>
-      </div>
-    </div>
+    {viewControlsSlot ? createPortal(viewControls, viewControlsSlot) : viewControls}
     <div className="toolbar-row filter-row" role="group" aria-label="Browse controls">
       <button type="button" className="pill pill-menu" popoverTarget={filterId}><FilterIcon size={16} />Filters
         {(selectors.length > 0 || ast.hide_known_incomplete) && <span className="pill-count" aria-hidden="true">{selectors.length + Number(ast.hide_known_incomplete)}</span>}
         <ChevronDownIcon size={16} /></button>
-      <section popover="auto" id={filterId} className="panel browse-popover" aria-label="Filters">
+      <section popover="auto" id={filterId} className="panel browse-popover filter-popover" aria-label="Filters">
         <h3>Filters</h3>
-        <form onSubmit={e => {
+        <form className="filter-text" onSubmit={e => {
           e.preventDefault();
           if (contains.trim()) {
             setSelectors([...selectors, { node: "leaf", value: { op: "contains", field, value: normalizePredicateText(field, contains.trim()) } }]);
             setContains("");
           }
         }}>
-          <label>Filter Field <select value={field} onChange={e => setField(e.target.value as AttributeKey)}>
+          <label>Look in <select aria-label="Filter field" value={field} onChange={e => setField(e.target.value as AttributeKey)}>
             {filterFields.map(f => <option value={f} key={f}>{titleCase(f)}</option>)}</select></label>
           <label>Contains <input value={contains} onChange={e => setContains(e.target.value)} /></label>
-          <button type="submit" className="primary-btn" disabled={!contains.trim()}>Apply filter</button>
+          <button type="submit" disabled={!contains.trim()}>Add</button>
         </form>
+        <label>Completeness <select aria-label="File completeness" value={filterValue("completeness", "eq")} onChange={e => quickFilter("completeness", "eq", e.target.value)}>
+          <option value="">Any</option>{COMPLETENESS_FILTERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <label className="check-row"><input type="checkbox" checked={ast.hide_known_incomplete} onChange={e => update({ hide_known_incomplete: e.target.checked })} />
-          Hide Known Incomplete</label>
-        {presentation !== "threaded" && ast.projection === "sets" && <label className="check-row"><input type="checkbox" checked={ast.include_singletons_in_sets}
-          onChange={e => update({ include_singletons_in_sets: e.target.checked })} /> Include singletons</label>}
+          Hide incomplete files</label>
+        {!threaded && ast.projection === "sets" && <label className="check-row"><input type="checkbox" checked={ast.include_singletons_in_sets}
+          onChange={e => update({ include_singletons_in_sets: e.target.checked })} /> Include files that belong to no sequence</label>}
         {mediaFields.length > 0 && <fieldset className="media-filters"><legend>Read from the file</legend>
           <label>Minimum resolution <MediaChoice field="pixel_count" values={[500_000, 2_000_000, 8_000_000]}
             value={filterValue("pixel_count", "gte_i64")} onChange={v => quickFilter("pixel_count", "gte_i64", v)} /></label>
@@ -229,57 +253,53 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
             <label>Audio codec <MediaChoice field="audio_codec" values={AUDIO_CODECS}
               value={filterValue("audio_codec", "eq")} onChange={v => quickFilter("audio_codec", "eq", v)} /></label>
           </>}
-          <p className="muted">Only files that were previewed or downloaded have these values. Other files do not match.</p>
+          <p className="muted">Only files that you previewed or downloaded have these values.</p>
         </fieldset>}
       </section>
-      <label className="pill pill-select"><LayersIcon size={16} /><span className="visually-hidden">Scope</span><select aria-label="Scope" value={savedGroups ? "saved_groups" : ast.scope.scope} onChange={e => {
-        const mode = e.target.value;
-        if (mode === "group" && groups.length) update({ scope: { scope: "group", value: groups[0].group_id } }, true);
-        else if (mode === "virtual_groups") update({ scope: { scope: "virtual_groups", value: groups.map(g => g.group_id) } }, true);
-        else update({ scope: { scope: "followed_groups" } }, true);
-      }}>
+      <PillSelect label="Scope" icon={<GroupsIcon size={16} />} active={ast.scope.scope !== "followed_groups"} value={savedGroups ? "saved_groups" : ast.scope.scope} onChange={chooseScope}>
         {savedGroups && <option value="saved_groups">Saved groups ({savedGroups.map(id => groups.find(g => g.group_id === id)?.group_name ?? "#" + id).join(", ") || "none"})</option>}
         <option value="followed_groups">Followed groups</option>
         <option disabled={!groups.length} value="group">Single group</option>
         <option disabled={!groups.length} value="virtual_groups">All listed groups</option>
         {ast.scope.scope === "set" && <option value="set">Set {ast.scope.value}</option>}
-      </select><ChevronDownIcon size={16} /></label>
-      {ast.scope.scope === "group" && <label className="pill pill-select"><span className="visually-hidden">Group</span><select aria-label="Group" value={ast.scope.value}
-        onChange={e => update({ scope: { scope: "group", value: e.target.value } }, true)}>
-        {groups.map(g => <option value={g.group_id} key={g.group_id}>{g.group_name}</option>)}
-      </select><ChevronDownIcon size={16} /></label>}
-      {!groups.length && <small className="muted">Group scopes require a listed newsgroup.</small>}
-      <button type="button" className="pill pill-menu" popoverTarget={senderId} data-active={!!sender || undefined}><UserIcon size={16} />{sender ? `Sender: ${sender}` : "Any sender"}<ChevronDownIcon size={16} /></button>
+      </PillSelect>
+      {ast.scope.scope === "group" && <PillSelect label="Group" active value={ast.scope.value}
+        onChange={value => update({ scope: { scope: "group", value } }, true)}>
+        {groups.map(g => <option value={g.group_id} key={g.group_id}>{g.group_name}</option>)}</PillSelect>}
+      <button type="button" className="pill pill-menu" popoverTarget={senderId} data-active={!!sender || undefined}><UserIcon size={16} />
+        <span className="pill-text">{sender ? `Sender: ${sender}` : "Any sender"}</span><ChevronDownIcon size={16} /></button>
       <form popover="auto" id={senderId} className="panel browse-popover" onSubmit={e => { e.preventDefault(); quickFilter("sender","eq",senderDraft.trim()); e.currentTarget.hidePopover?.(); }}>
         <label>Sender name<input value={senderDraft} onChange={e => setSenderDraft(e.target.value)} list={senderId + "-names"} /></label>
         <datalist id={senderId + "-names"}>{hierarchy.find(h => h.key === "sender")?.buckets.map(b => b.value && <option key={b.value} value={b.value}/>)}</datalist>
         <button type="submit" className="primary-btn">Apply sender</button></form>
-      <label className="pill pill-select" data-active={posted !== "" || undefined}><CalendarIcon size={16} /><select aria-label="Posted within" value={posted ? "applied" : ""}
-        onChange={e => quickFilter("post_date_utc","gte_i64",e.target.value ? Math.floor(Date.now()/1000) - Number(e.target.value)*86400 : "")}>
-        <option value="">Any age</option>{posted !== "" && <option disabled value="applied">Since {new Date(Number(posted)*1000).toLocaleDateString()}</option>}
-        {[1,7,30,90].map(d => <option key={d} value={d}>Last {d} days</option>)}</select><ChevronDownIcon size={16} /></label>
-      <label className="pill pill-select" data-active={minimumSize !== "" || undefined}><DatabaseIcon size={16} /><select aria-label="Minimum file size" value={minimumSize} onChange={e => quickFilter("size_bytes","gte_i64",e.target.value ? Number(e.target.value) : "")}>
+      <PillSelect label="Posted within" icon={<CalendarIcon size={16} />} active={posted !== ""} value={posted ? "applied" : ""}
+        onChange={value => quickFilter("post_date_utc", "gte_i64", value ? Math.floor(Date.now()/1000) - Number(value)*86400 : "")}>
+        <option value="">Any age</option>{posted !== "" && <option disabled value="applied">Since {formatDay(Number(posted))}</option>}
+        {[1,7,30,90].map(d => <option key={d} value={d}>{d === 1 ? "Last day" : `Last ${d} days`}</option>)}</PillSelect>
+      <PillSelect label="Minimum file size" icon={<DatabaseIcon size={16} />} active={minimumSize !== ""} value={minimumSize}
+        onChange={value => quickFilter("size_bytes", "gte_i64", value ? Number(value) : "")}>
         <option value="">Any size</option>{minimumSize !== "" && !sizePresets.some(mb => mb * 1000000 === minimumSize) &&
-          <option value={minimumSize}>At least {minimumSize.toLocaleString()} bytes</option>}{sizePresets.map(mb => <option key={mb} value={mb*1000000}>At least {mb} MB</option>)}</select><ChevronDownIcon size={16} /></label>
-      <label className="pill pill-select" data-active={filterValue("completeness","eq") !== "" || undefined}><ShieldIcon size={16} /><select aria-label="File completeness" value={filterValue("completeness","eq")} onChange={e => quickFilter("completeness","eq",e.target.value)}>
-        <option value="">Any completeness</option><option value="structurally_complete">Structurally complete</option><option value="known_incomplete">Known incomplete</option><option value="unknown">Unknown completeness</option></select><ChevronDownIcon size={16} /></label>
+          <option value={minimumSize}>At least {formatBytes(Number(minimumSize))}</option>}{sizePresets.map(mb => <option key={mb} value={mb*1000000}>At least {formatBytes(mb * 1_000_000)}</option>)}</PillSelect>
+      <button type="button" className="pill" aria-expanded={categoriesOpen} data-active={categoriesOpen || undefined} onClick={onToggleCategories}><TagIcon size={16} />Categories</button>
       <div className="toolbar-end">
-        <span className="toolbar-label">Sort:</span>
+        {!threaded && <PillSelect label="Group by" text="Group by" icon={<LayersIcon size={16} />} active={ast.projection === "sets" || grouping !== "None"}
+          value={ast.projection === "sets" ? SEQUENCE : grouping} onChange={chooseGrouping}>
+          <option value="None">None</option><option value="Sender">Sender</option><option value="Subject pattern">Subject pattern</option>
+          <option value={SEQUENCE}>Sequence</option><option value="Date">Date</option></PillSelect>}
         <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={sortDescription(ast.sort_keys)}>
-          <SortIcon size={16} />{sortSummary(ast.sort_keys)}<ChevronDownIcon size={16} /></button>
+          <SortIcon size={16} /><span className="pill-label">Sort</span>{sortSummary(ast.sort_keys)}<ChevronDownIcon size={16} /></button>
         <div popover="auto" id={sortId} className="panel browse-popover" aria-label="Sort options">
           <SortEditor mediaFields={mediaFields} keys={ast.sort_keys} onChange={sort_keys => update({ sort_keys })} /></div>
-        <button type="button" className="pill" onClick={onSaveSearch}><BookmarkIcon size={16} />Save search…</button>
       </div>
     </div>
     {chips && <div className="filter-chips" aria-label="Applied filters" role="group">
-      {phrase && <button className="chip" aria-label={"Remove search " + phrase} onClick={() => onQueryChange({ ...query, phrase: "" })}>“{phrase}” <CloseIcon size={16} /></button>}
-      {selectors.map((s, i) => <button className="chip" key={i} aria-label={"Remove " + describe(s)}
-        onClick={() => setSelectors(selectors.filter((_, j) => i !== j))}>{describe(s)} <CloseIcon size={16} /></button>)}
-      {ast.hide_known_incomplete && <button className="chip" onClick={() => update({ hide_known_incomplete: false })}>Remove Hide Known Incomplete <CloseIcon size={16} /></button>}
-      {ast.set_gate && <button className="chip" onClick={() => update({ set_gate: null })} aria-label={"Remove set filter: " + describeSetGate(ast.set_gate)}>{describeSetGate(ast.set_gate)} <CloseIcon size={16} /></button>}
-      {!ast.include_singletons_in_sets && <button className="chip" onClick={() => update({ include_singletons_in_sets: true })}>Remove singleton exclusion <CloseIcon size={16} /></button>}
-      {branch && <button className="chip" onClick={() => onQueryChange({ ...query, branch: null })}>Clear Branch · {describe(branch)} <CloseIcon size={16} /></button>}
+      {phrase && <button type="button" className="chip" aria-label={"Remove search " + phrase} onClick={() => onQueryChange({ ...query, phrase: "" })}>“{phrase}” <CloseIcon size={14} /></button>}
+      {selectors.map((s, i) => <button type="button" className="chip" key={i} aria-label={"Remove " + describe(s)}
+        onClick={() => setSelectors(selectors.filter((_, j) => i !== j))}>{describe(s)} <CloseIcon size={14} /></button>)}
+      {ast.hide_known_incomplete && <button type="button" className="chip" aria-label="Show incomplete files again" onClick={() => update({ hide_known_incomplete: false })}>Incomplete files hidden <CloseIcon size={14} /></button>}
+      {ast.set_gate && <button type="button" className="chip" onClick={() => update({ set_gate: null })} aria-label={"Remove set filter: " + describeSetGate(ast.set_gate)}>{describeSetGate(ast.set_gate)} <CloseIcon size={14} /></button>}
+      {!ast.include_singletons_in_sets && <button type="button" className="chip" aria-label="Include files that belong to no sequence" onClick={() => update({ include_singletons_in_sets: true })}>Only sequences <CloseIcon size={14} /></button>}
+      {branch && <button type="button" className="chip" aria-label={"Remove category " + describe(branch)} onClick={() => onQueryChange({ ...query, branch: null })}>{describe(branch)} <CloseIcon size={14} /></button>}
       <button type="button" className="link-button" onClick={() => onQueryChange(clearBrowseFilters(query))}>Clear all</button>
     </div>}
   </div>;

@@ -61,7 +61,7 @@ it("says why automatic scans wait and how connections are used (AID-013, AID-014
   await schedule({ ...workSchedule, scan_hold: "low_disk", prefetch: { ...workSchedule.prefetch, hold: "quiet_hours" } });
   expect(host.textContent).toContain("Stopped because the disk is almost full.");
   expect(host.textContent).toContain("1 of 4 connections in use, your limit is 20");
-  expect(host.textContent).toContain("waiting for quiet hours to end, 3 of 4 files were opened");
+  expect(host.textContent).toContain("Loading ahead: waiting for quiet hours to end. You opened 3 of the 4 files it loaded.");
 });
 
 it("saves the headers per refresh, or no limit, and shows how far back each group is read", async () => {
@@ -77,21 +77,22 @@ it("saves the headers per refresh, or no limit, and shows how far back each grou
   const save = vi.spyOn(client, "updateCrawlRefresh").mockImplementation(async s => ({ ...workSchedule, schedule: { ...workSchedule.schedule, ...s } }));
   const form = () => host.querySelector<HTMLFormElement>('form[aria-label="Headers per refresh"]')!;
   const count = () => form().querySelector<HTMLInputElement>('input[type="number"]')!;
-  const submit = () => form().querySelector("button")!;
+  const submit = () => form().querySelector("button");
   const type = (value: string) => act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(count(), value);
     count().dispatchEvent(new Event("input", { bubbles: true }));
   });
-  expect(submit().disabled).toBe(true);
+  // Nothing to save yet.
+  expect(submit()).toBeNull();
   await type("10");
-  expect(submit().disabled).toBe(true);
+  expect(submit()!.disabled).toBe(true);
   expect(form().textContent).toContain("Enter a whole number from 1,000 to 10,000,000");
   await type("250000");
-  await act(async () => submit().click());
+  await act(async () => submit()!.click());
   expect(save).toHaveBeenLastCalledWith({ headers_per_refresh: 250000, read_older: true });
   await act(async () => form().querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
   expect(count().disabled).toBe(true);
-  await act(async () => submit().click());
+  await act(async () => submit()!.click());
   expect(save).toHaveBeenLastCalledWith({ headers_per_refresh: null, read_older: true });
 });
 
@@ -126,13 +127,13 @@ it("adds, orders and removes sort keys and keeps the focus in the list (PRD-003)
     return <SortEditor keys={value} onChange={setValue} />;
   }
   await act(async () => root.render(<Host />));
-  const add = () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Add sort key")!;
+  const add = () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Then sort by…")!;
   await act(async () => add().click());
   await choose("Sort key 2", "size_bytes");
   await choose("Size direction", "desc");
   await choose("Size unknown values", "unknown_first");
   expect(keys[1]).toEqual({ field: "size_bytes", direction: "desc", null_ordering: "unknown_first" });
-  expect(sortSummary(keys)).toBe("Date (Newest) +1");
+  expect(sortSummary(keys)).toBe("Date, newest +1");
   await act(async () => labelled("Move Size up").click());
   expect(keys.map(key => key.field)).toEqual(["size_bytes", "post_date_utc"]);
   expect(host.querySelector("ol")!.contains(document.activeElement)).toBe(true);

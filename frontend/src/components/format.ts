@@ -1,0 +1,33 @@
+const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
+
+/** A size with three digits at most, so that sizes below each other are easy to compare. */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "Unknown";
+  let value = bytes;
+  let unit = 0;
+  while (value >= 999.5 && unit < UNITS.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  const maximumFractionDigits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toLocaleString(undefined, { maximumFractionDigits })} ${UNITS[unit]}`;
+}
+
+/** A moment in the user's time zone, to the minute. */
+export function formatUtc(secs: number): string {
+  return Number.isFinite(secs) ? new Date(secs * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "Unknown";
+}
+
+export function formatDay(secs: number): string {
+  return Number.isFinite(secs) ? new Date(secs * 1000).toLocaleDateString(undefined, { dateStyle: "medium" }) : "Unknown";
+}
+
+/** The readable part of a posted sender, such as "Name" in `Name <name@example.com>` or `name@example.com (Name)`. */
+export function senderName(sender: string): string {
+  const named = /^\s*"?([^"<]*?)"?\s*<[^>]*>\s*$/.exec(sender)?.[1] || /^\s*\S+@\S+\s*\((.+)\)\s*$/.exec(sender)?.[1];
+  return named?.trim() || sender.trim();
+}
+
+export function plural(count: number, one: string, many = one + "s"): string {
+  return `${count.toLocaleString()} ${count === 1 ? one : many}`;
+}

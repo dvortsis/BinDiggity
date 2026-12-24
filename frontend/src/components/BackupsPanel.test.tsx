@@ -93,7 +93,7 @@ it("explains why an automatic backup was not made", async () => {
 
 it("says that automatic work is off", async () => {
   await show({}, ["auto_backup"]);
-  expect(host.textContent).toContain("because Optional Automation is off");
+  expect(host.textContent).toContain("because automatic work is off");
 });
 
 it("restores a settings backup and deletes a backup only after a question", async () => {
@@ -119,6 +119,6 @@ it("offers no restore for a missing file, and no second full backup while one ru
   await show({ receipts: [{ ...settings, file_present: false }], running: { origin: "auto", started_at_utc: 1_700_000_000 } });
   expect(host.textContent).toContain("The file is missing or was changed.");
   expect([...host.querySelectorAll("button")].some(b => b.textContent === "Restore")).toBe(false);
-  expect(button("Back Up Full Catalog Now").disabled).toBe(true);
+  expect(button("Back up full catalog now").disabled).toBe(true);
   expect(host.textContent).toContain("Backing up the full catalog since");
 });

@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react";
 import type { ApiClient } from "../api";
 import type { NewsgroupDto, RetentionHold, RetentionPlanDto, RetentionRuleDto } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
 const REFRESH_MS = 15_000;
@@ -11,7 +11,7 @@ const MAX_DAYS = 36_500;
 const HOLDS: Record<RetentionHold, string> = {
   compacting: "Waiting, because the catalog is being compacted.",
   protect_rule: "Nothing is removed now, because a protect rule with search conditions is on. Turn it off under Rules to let the cleanup run. Rules that protect single files do not stop it.",
-  switched_off: "Waiting, because Optional automation is off. Turn it on under Settings, Automation to let the cleanup run.",
+  switched_off: "Waiting, because automatic work is off. Turn it on under Settings, Automation to let the cleanup run.",
   pause_all: "Waiting, because all work is paused.",
   optional_paused: "Waiting, because automatic work is paused.",
   quiet_hours: "Waiting for quiet hours to end.",
@@ -48,8 +48,8 @@ export function RetentionPanel({ client, groups, reusable = 0 }: {
   const change = (update: () => void) => { update(); setPreview(null); };
 
   return <section className="panel" aria-labelledby={ids + "title"}>
-    <h2 id={ids + "title"}>Automatic Cleanup</h2>
-    <p id={ids + "about"} className="status-banner">Once a day, removes posts older than the limit you set for a newsgroup. Downloaded, bookmarked, protected and queued files stay, and so do posts without a date. A post that is also in another newsgroup stays until that newsgroup's limit passes too.</p>
+    <h2 id={ids + "title"}>Remove old posts automatically</h2>
+    <p id={ids + "about"} className="panel-lead">Once a day, posts older than a newsgroup's limit are removed. Downloaded, bookmarked, protected and queued files stay. So do posts without a date, and posts that another newsgroup still keeps.</p>
     <ReadStatus {...retention} loading={!data && !retention.error} retry={refresh} />
     {data?.hold && (data.rules.length > 0 || preview) && <p role="status">{HOLDS[data.hold]}</p>}
     {data && (data.rules.length ? <ul className="member-list schedule-list">{data.rules.map(rule => <li key={rule.group_id}>
@@ -58,8 +58,8 @@ export function RetentionPanel({ client, groups, reusable = 0 }: {
         <button type="button" disabled={op.busy} aria-label={`Change cleanup of ${rule.group_name}`}
           onClick={() => change(() => { setGroupId(rule.group_id); setKeep(String(rule.keep_days)); })}>Change</button>
         <button type="button" disabled={op.busy} aria-label={`Turn off cleanup of ${rule.group_name}`}
-          onClick={() => op.run(async () => { setPreview(null); setData(await client.setRetention(rule.group_id, null)); })}>Turn Off</button>
-      </span></li>)}</ul> : <p className="empty-note">Off. No newsgroup has a limit.</p>)}
+          onClick={() => op.run(async () => { setPreview(null); setData(await client.setRetention(rule.group_id, null)); })}>Turn off</button>
+      </span></li>)}</ul> : <p className="empty-note">Off. No newsgroup has a limit yet.</p>)}
     {reusable > 0 && <p>{formatBytes(reusable)} can be given back to the disk.{" "}
       <button type="button" className="link-button" onClick={() => document.getElementById("compact-heading")?.focus()}>Show how</button></p>}
     <form onSubmit={event => {
@@ -75,7 +75,7 @@ export function RetentionPanel({ client, groups, reusable = 0 }: {
         <label>Keep posts for (days) <input type="number" min={1} max={MAX_DAYS} step={1} disabled={op.busy} value={keep}
           aria-invalid={!valid || undefined} aria-describedby={valid ? undefined : ids + "error"}
           onChange={e => change(() => setKeep(e.target.value))} /></label>
-        {!preview && <button disabled={op.busy || !group || !valid}>Preview Cleanup</button>}
+        {!preview && <button disabled={op.busy || !group || !valid}>Preview</button>}
       </div>
       {!valid && <p id={ids + "error"} role="alert">Enter a whole number from 1 through 36,500 days.</p>}
     </form>
@@ -87,7 +87,7 @@ export function RetentionPanel({ client, groups, reusable = 0 }: {
         setData(await client.setRetention(preview.group.group_id, preview.keepDays));
         setPreview(null);
         setGroupId("");
-      })}>Turn On Cleanup</button>
+      })}>Turn on</button>
       <button type="button" disabled={op.busy} onClick={() => setPreview(null)}>Cancel</button>
     </div>}
     {op.error && <p role="alert">{op.error}</p>}

@@ -7,8 +7,8 @@ export const MEDIA_LABELS: Record<MediaAttribute, string> = {
   audio_sample_rate: "Audio sample rate", audio_channels: "Audio channels",
 };
 export const MEDIA_GROUP_LABELS: Record<MediaGroupKey, string> = {
-  resolution_bucket: "Resolution", duration_bucket: "Duration", aspect_ratio: "Aspect Ratio", video_codec: "Video Codec",
-  audio_codec: "Audio Codec", frame_rate: "Frame Rate", audio_sample_rate: "Audio Sample Rate", audio_channels: "Audio Channels",
+  resolution_bucket: "Resolution", duration_bucket: "Duration", aspect_ratio: "Aspect ratio", video_codec: "Video codec",
+  audio_codec: "Audio codec", frame_rate: "Frame rate", audio_sample_rate: "Audio sample rate", audio_channels: "Audio channels",
 };
 export const VIDEO_CODECS = ["h264", "hevc", "av1", "vp9", "vp8", "mpeg4", "mjpeg"];
 export const AUDIO_CODECS = ["aac", "ac3", "eac3", "dts", "mp3", "opus", "flac", "alac", "pcm"];

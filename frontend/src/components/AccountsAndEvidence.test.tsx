@@ -6,7 +6,7 @@ import { buildDefaultQueryAst, type FileStatusDto, type MediaFactsDto, type Prov
 import { AccountsPanel } from "./AccountsPanel";
 import { type BrowseQuery } from "./BrowseQueryControls";
 import { bucketLabel } from "./CategoryFacetsPanel";
-import { collapseDuplicates, MediaFacts } from "./FileEvidence";
+import { collapseDuplicates, fileSize, MediaFacts } from "./FileEvidence";
 import { formatMediaValue, mediaFactRows, mediaFieldsFor } from "./mediaFields";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { isMemberExpr } from "./queryValidation";
@@ -53,7 +53,7 @@ describe("CFW-002 and CFW-017 usage and bandwidth", () => {
     await render(<AccountsPanel client={client} revision="" />);
     expect(host.textContent).toContain("Allowance used up");
     await field("Data allowance (GB)", "3.5");
-    await click("Save Allowance");
+    await click("Save allowance");
     expect(save).toHaveBeenCalledWith("7", { allowance_bytes: 3.5e9, reported_remaining_bytes: null, reset_at_utc: null,
       reset_timezone: null, allow_optional: false });
   });
@@ -63,8 +63,8 @@ describe("CFW-002 and CFW-017 usage and bandwidth", () => {
     const save = vi.spyOn(client, "setBandwidth").mockResolvedValue({
       policy: { bytes_per_sec: 2_500_000, until_utc: null, then_bytes_per_sec: null }, effective_bytes_per_sec: 2_500_000 });
     await render(<AccountsPanel client={client} revision="" />);
-    await field("Bandwidth cap (MB per second)", "2.5");
-    await click("Apply Bandwidth Cap");
+    await field("Speed limit (MB per second)", "2.5");
+    await click("Save speed limit");
     expect(save).toHaveBeenCalledWith({ bytes_per_sec: 2_500_000, until_utc: null, then_bytes_per_sec: null });
     expect(host.textContent).toContain("2.5 MB/s");
   });
@@ -77,11 +77,11 @@ describe("CFW-003 provider tests", () => {
     const speed = vi.spyOn(client, "testProviderThroughput").mockResolvedValue({ report: { received_bytes: 5e7, elapsed_ms: 1000,
       bytes_per_second: 5e7, articles_read: 60, articles_missing: 0, ended_by: "bytes", bandwidth_cap: null, connection_limit: 4, error: null } });
     await render(<AccountsPanel client={client} revision="" />);
-    await click("Test Speed");
+    await click("Test speed");
     expect(host.textContent).toContain("Download up to 50 MB from Block account?");
     expect(connection).not.toHaveBeenCalled();
     expect(speed).not.toHaveBeenCalled();
-    await click("Confirm Start Speed Test");
+    await click("Confirm Start speed test");
     expect(speed).toHaveBeenCalledWith("7", { max_bytes: 5e7, max_seconds: 15, connections: 2, confirmed: true, allow_fill: true }, expect.any(AbortSignal));
     expect(host.textContent).toContain("50 MB/s");
   });
@@ -92,14 +92,14 @@ describe("CFW-003 provider tests", () => {
     const test = vi.spyOn(client, "testProvider").mockImplementationOnce((_, s) => { signal = s;
       return new Promise((_, reject) => s!.addEventListener("abort", () => reject(new Error("aborted")))); });
     await render(<AccountsPanel client={client} revision="" />);
-    await click("Test Connection");
-    await click("Stop Test");
+    await click("Test connection");
+    await click("Stop test");
     expect(signal?.aborted).toBe(true);
     expect(host.querySelector('[role="alert"]')).toBeNull();
     test.mockResolvedValueOnce({ group_name: "alt.test", report: { ok: false, compressed: false, capabilities: [], stages: [
       { stage: "tls", status: "passed", elapsed_ms: 4, detail: "Certificate valid.", failure_class: null },
       { stage: "sign_in", status: "failed", elapsed_ms: 9, detail: "The provider refused the sign-in.", failure_class: "user_or_config_action" }] } });
-    await click("Test Connection");
+    await click("Test connection");
     expect(host.textContent).toContain("The provider refused the sign-in.");
     expect(host.textContent).toContain("The connection test failed.");
   });
@@ -184,7 +184,7 @@ describe("CFW-014 media fields", () => {
     const probe = vi.spyOn(client, "probeMediaFacts").mockResolvedValue({ facts });
     await render(<MediaFacts client={client} fileId="5" contentType="videos" />);
     expect(probe).not.toHaveBeenCalled();
-    await click("Read Media Properties");
+    await click("Read from the file");
     expect(host.textContent).toContain("1,920 × 1,080 px");
   });
 });
@@ -200,13 +200,21 @@ describe("CFW-017 destination presets", () => {
     const close = vi.fn(), queued = vi.fn();
     await render(<PresetDownloadDialog client={client} fileIds={["1", "2"]} onClose={close} onQueued={queued} />);
     expect(host.textContent).toContain("1 file will be queued. 1 left out.");
-    await click("Queue Downloads");
+    await click("Download");
     expect(queue).toHaveBeenCalledWith(4, [{ file_id: "1", dest_rel_path: "alt/a.jpg" }]);
     expect(host.textContent).toContain("The destinations changed.");
     expect(preview).toHaveBeenCalledTimes(2);
     expect(close).not.toHaveBeenCalled();
-    await click("Queue Downloads");
+    await click("Download");
     expect(queued).toHaveBeenCalledWith([]);
     expect(close).toHaveBeenCalled();
   });
+});
+
+it("marks a size that comes from the posts as approximate and prefers the known one", () => {
+  const posted = { posted_bytes: 1_500_000_000 } as FileStatusDto;
+  expect(fileSize({ known_bytes: 2048 }, posted)).not.toContain("~");
+  expect(fileSize({ known_bytes: null }, posted)).toMatch(/^~1\.\d* GB$/);
+  expect(fileSize({ known_bytes: null }, { posted_bytes: null } as FileStatusDto)).toBeNull();
+  expect(fileSize({ known_bytes: null })).toBeNull();
 });

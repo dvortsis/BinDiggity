@@ -12,7 +12,8 @@ export interface ConfirmButtonProps {
   onConfirm: () => void | Promise<void>;
   disabled?: boolean;
   busy?: boolean;
-  variant?: "danger" | "default";
+  /** "quiet" is for actions repeated on every row. The question itself still looks dangerous. */
+  variant?: "danger" | "default" | "quiet";
 }
 
 export function ConfirmButton(props: ConfirmButtonProps) {
@@ -94,10 +95,10 @@ function Confirmation({
   return <span className={armed ? "confirm-box row-inline" : "confirm-inline"}>
     {armed ? <>
       <span id={id}>{description ?? target}</span>
-      <button key="confirm" type="button" className={variant === "danger" ? "danger-btn" : "confirm-default-btn"}
-        aria-describedby={id} disabled={disabled || busy || pending} onClick={confirm}>{`Confirm ${confirmLabel}`}</button>
+      <button key="confirm" type="button" className={variant === "default" ? "confirm-default-btn" : "danger-btn"}
+        aria-describedby={id} disabled={disabled || busy || pending} onClick={confirm}><span className="visually-hidden">Confirm </span>{confirmLabel}</button>
       <button key="cancel" type="button" ref={cancelBtn} disabled={pending || busy} onClick={cancel}>Cancel</button>
-    </> : <button key="trigger" type="button" ref={triggerBtn} className={variant === "danger" ? "danger-btn" : "confirm-default-btn"}
+    </> : <button key="trigger" type="button" ref={triggerBtn} className={variant === "danger" ? "danger-btn" : variant === "quiet" ? "quiet-btn" : "confirm-default-btn"}
       aria-label={ariaLabel} disabled={disabled || busy || pending} onClick={review}>{label}</button>}
     {error && <span role="alert">{error}</span>}
   </span>;

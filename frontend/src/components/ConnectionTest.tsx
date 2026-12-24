@@ -27,7 +27,7 @@ const STAGES: Record<string, string> = { local_limits: "Free connection", dns: "
 const HINTS: Record<string, string> = {
   dns: "Check the host name.",
   connect: "Check the host and port. A firewall can also block this port.",
-  tls: "Check that the port matches the TLS mode. Port 563 normally uses implicit TLS, and port 119 uses STARTTLS.",
+  tls: "Check that the port matches the encryption. Port 563 normally uses TLS, and port 119 uses STARTTLS.",
   sign_in: "Check the user name and password. A provider can also refuse when all of the account's connections are in use.",
 };
 
@@ -45,7 +45,7 @@ export function ConnectionReport({ report, name, summary, headline = "The connec
     <div className="table-scroll"><table className="data-table" aria-label={"Connection test for " + name}><thead><tr>
       {["Step", "Result", "Time", "Detail"].map(h => <th key={h} scope="col">{h}</th>)}</tr></thead>
       <tbody>{stages.map(s => <tr key={s.stage}><th scope="row">{STAGES[s.stage] ?? s.stage}</th>
-        <td><span className={"badge tone-" + (s.status === "passed" ? "success" : "warning")}>{s.status}</span></td>
+        <td><span className={"badge tone-" + (s.status === "passed" ? "success" : "warning")}>{s.status === "passed" ? "Passed" : s.status === "failed" ? "Failed" : s.status}</span></td>
         <td className="numeric">{s.elapsed_ms.toLocaleString()} ms</td><td>{s.detail}</td></tr>)}</tbody></table></div>
     {report.capabilities.length > 0 && <details><summary>Server capabilities</summary><p>{report.capabilities.join(", ")}</p></details>}
   </div>;

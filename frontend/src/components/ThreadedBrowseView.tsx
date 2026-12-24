@@ -1,27 +1,32 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
 import { DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type DecimalId, type FileRowDto, type MemberExpr,
   type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesRequest, type ThreadNodesResponse,
   type ThreadPathSegment, type ThreadSortBy } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { bucketLabel, CategoryActions, groupedFilter } from "./CategoryFacetsPanel";
-import { CompletenessBadge, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } from "./FileDetails";
+import { FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } from "./FileDetails";
 import { MEDIA_GROUP_LABELS } from "./mediaFields";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { LoadMore } from "./LongList";
 import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
-import { formatBytes } from "./StorageBackupPanel";
+import { fileSize, useFileStatuses } from "./FileEvidence";
+import { formatBytes, formatDay, plural, senderName } from "./format";
+import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, InfoIcon, LayersIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
-const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File Type", extension: "Extension",
-  sender: "Sender", release_set: "Release / Set", subject_pattern: "Subject Pattern", date_day: "Date", date_month: "Month",
-  age_bucket: "Age", size_bucket: "Size", completeness: "Completeness", availability: "Availability", set_tag: "Set Tag",
+const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
+  sender: "Sender", release_set: "Set", subject_pattern: "Subject pattern", date_day: "Date", date_month: "Month",
+  age_bucket: "Age", size_bucket: "Size", completeness: "Completeness", availability: "Availability", set_tag: "Set tag",
   ...MEDIA_GROUP_LABELS };
-const sorts: Record<ThreadSortBy, string> = { count: "Count", label: "Label", latest_date: "Newest", total_bytes: "Total Size" };
+const sorts: Record<ThreadSortBy, { label: string; asc: string; desc: string }> = {
+  count: { label: "Number of files", asc: "Fewest", desc: "Most" }, label: { label: "Name", asc: "A–Z", desc: "Z–A" },
+  latest_date: { label: "Date", asc: "Oldest", desc: "Newest" }, total_bytes: { label: "Total size", asc: "Smallest", desc: "Largest" },
+};
 const presets: [string, ThreadGroupKey[]][] = [
   ["Group › Sender › Set › Extension", DEFAULT_THREAD_LEVELS.map(l => l.key)],
-  ["File Type › Extension › Sender", ["content_type", "extension", "sender"]],
+  ["File type › Extension › Sender", ["content_type", "extension", "sender"]],
   ["Date › Group › Subject", ["date_day", "group_name", "subject_pattern"]],
 ];
 function levelFor(key: ThreadGroupKey): ThreadLevelSpec {
@@ -29,6 +34,7 @@ function levelFor(key: ThreadGroupKey): ThreadLevelSpec {
 }
 
 function Pipeline({ levels, change }: { levels: ThreadLevelSpec[]; change: (levels: ThreadLevelSpec[]) => void }) {
+  const id = useId();
   const dragged = useRef<number | null>(null);
   const list = useRef<HTMLOListElement>(null);
   const nextFocus = useRef<number | null>(null);
@@ -47,34 +53,38 @@ function Pipeline({ levels, change }: { levels: ThreadLevelSpec[]; change: (leve
   function update(index: number, patch: Partial<ThreadLevelSpec>) {
     change(levels.map((level, i) => i === index ? { ...level, ...patch } : level));
   }
-  return <div className="thread-pipeline">
+  return <><button type="button" className="pill pill-menu" popoverTarget={id} aria-label="Thread levels"><LayersIcon size={16} />
+      <span className="pill-label">Levels</span><span className="pill-text">{levels.map(level => labels[level.key]).join(" › ")}</span><ChevronDownIcon size={16} /></button>
+    <div id={id} popover="auto" className="panel browse-popover level-editor" aria-label="Thread levels">
     <ol aria-label="Thread levels" ref={list}>{levels.map((level, index) => {
       const name = labels[level.key];
       const occurrence = levels.slice(0, index).filter(l => l.key === level.key).length;
-      return <li key={level.key + occurrence} tabIndex={0} draggable aria-label={name + " level"} aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight"
+      return <li key={level.key + occurrence} tabIndex={0} draggable aria-label={name + " level"} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
         onDragStart={e => { dragged.current = index; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", level.key); }}
         onDragOver={e => { if (dragged.current !== null) e.preventDefault(); }} onDragEnd={() => { dragged.current = null; }}
         onDrop={e => { e.preventDefault(); if (dragged.current !== null) move(dragged.current, index); dragged.current = null; }}
         onKeyDown={e => {
-          if (e.target !== e.currentTarget || !e.altKey || e.ctrlKey || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
-          e.preventDefault(); move(index, index + (e.key === "ArrowLeft" ? -1 : 1));
+          if (e.target !== e.currentTarget || !e.altKey || e.ctrlKey || !["ArrowUp", "ArrowDown"].includes(e.key)) return;
+          e.preventDefault(); move(index, index + (e.key === "ArrowUp" ? -1 : 1));
         }}>
         <strong>{name}</strong>
-        <button aria-label={"Move " + name + " left"} disabled={!index} onClick={() => move(index, index - 1)}>←</button>
-        <button aria-label={"Move " + name + " right"} disabled={index === levels.length - 1} onClick={() => move(index, index + 1)}>→</button>
         <select aria-label={"Sort " + name} value={level.sort_by} onChange={e => update(index, { sort_by: e.target.value as ThreadSortBy })}>
-          {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
-        <button aria-label={name + " sort direction " + level.direction} onClick={() => update(index, { direction: level.direction === "asc" ? "desc" : "asc" })}>
-          {level.direction === "asc" ? "Asc" : "Desc"}</button>
-        {levels.length > 1 && <button aria-label={"Remove " + name} onClick={() => change(levels.filter((_, i) => i !== index))}>×</button>}
+          {Object.entries(sorts).map(([value, words]) => <option key={value} value={value}>{words.label}</option>)}</select>
+        <select aria-label={name + " sort direction"} value={level.direction} onChange={e => update(index, { direction: e.target.value as ThreadLevelSpec["direction"] })}>
+          <option value="asc">{sorts[level.sort_by].asc}</option><option value="desc">{sorts[level.sort_by].desc}</option></select>
+        <span className="sort-actions">
+          <button type="button" className="icon-button" aria-label={"Move " + name + " up"} disabled={!index} onClick={() => move(index, index - 1)}><ChevronUpIcon size={16} /></button>
+          <button type="button" className="icon-button" aria-label={"Move " + name + " down"} disabled={index === levels.length - 1} onClick={() => move(index, index + 1)}><ChevronDownIcon size={16} /></button>
+          <button type="button" className="icon-button" aria-label={"Remove " + name} disabled={levels.length === 1} onClick={() => change(levels.filter((_, i) => i !== index))}><CloseIcon size={16} /></button>
+        </span>
       </li>;
     })}</ol>
-    <select aria-label="Add level" value="" disabled={levels.length >= 6} onChange={e => change([...levels, levelFor(e.target.value as ThreadGroupKey)])}>
-      <option value="" disabled>+ Add level</option>{THREAD_GROUP_KEYS.map(key =>
+    <div className="level-editor-foot"><select aria-label="Add level" value="" disabled={levels.length >= 6} onChange={e => change([...levels, levelFor(e.target.value as ThreadGroupKey)])}>
+      <option value="" disabled>Add a level…</option>{THREAD_GROUP_KEYS.map(key =>
         <option key={key} value={key} disabled={levels.some(l => l.key === key)}>{labels[key]}</option>)}</select>
     <select aria-label="Thread preset" value="" onChange={e => change(presets[Number(e.target.value)][1].map(levelFor))}>
-      <option value="" disabled>Presets</option>{presets.map(([label], i) => <option key={label} value={i}>{label}</option>)}</select>
-  </div>;
+      <option value="" disabled>Use a preset…</option>{presets.map(([label], i) => <option key={label} value={i}>{label}</option>)}</select></div>
+    </div></>;
 }
 
 interface ThreadProps {
@@ -99,10 +109,10 @@ export function ThreadedBrowseView(props: ThreadProps) {
     leaf_sort_keys: query.ast.sort_keys, page_size: query.ast.page_size };
   const reload = () => reset(n => n + 1);
   return <section className="threaded-browser panel" aria-label="Threaded browse">
-    <Pipeline levels={levels} change={next => { setLevels(next); props.onThreadLevelsChange?.(next); }} />
-    <label><input type="checkbox" checked={allTypes} onChange={e => {
+    <div className="panel-toolbar"><Pipeline levels={levels} change={next => { setLevels(next); props.onThreadLevelsChange?.(next); }} />
+    <label className="check-label"><input type="checkbox" checked={allTypes} onChange={e => {
       setLocalAllTypes(e.target.checked); props.onAllTypesChange?.(e.target.checked);
-    }} /> Thread across all file types</label>
+    }} /> Include all file types</label></div>
     <ThreadTree key={JSON.stringify([request, props.snapshot, epoch])} {...props} request={request} reload={reload}
       onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} onRefresh={() => { reload(); props.onRefresh(); }} />
     {undo.toast}
@@ -114,6 +124,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   onUndoNotice: (notice: UndoNotice) => void }) {
   const { client, request } = props;
   const [pages, setPages] = useState<Record<string, TreePage>>({});
+  const statuses = useFileStatuses(client, Object.values(pages).flatMap(page => page.data?.files.filter(file => file.known_bytes === null).map(file => file.file_id) ?? []));
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [focused, setFocused] = useState<string>();
   const singleChar = useSingleCharacterShortcuts();
@@ -224,15 +235,16 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
           onFocus={e => { if (e.target.closest('[role="treeitem"]') === e.currentTarget) setFocused(id); }}
           onKeyDown={e => navigate(e, next)}>
           <div className="thread-line">
-            <button aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>{open ? "▾" : "▸"} {label}</button>
-            <span className="item-count">{node.file_count.toLocaleString()} files</span><span>{formatBytes(node.total_known_bytes)}</span>
-            <span>{node.latest_post_date_utc === null ? "Unknown date" : new Date(node.latest_post_date_utc * 1000).toLocaleDateString()}</span>
+            <button type="button" className="thread-toggle" title={label} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
+              {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{node.key === "sender" ? senderName(label) : label}</span></button>
+            <span className="item-count">{plural(node.file_count, "file")}</span><span className="item-size">{node.total_known_bytes > 0 && formatBytes(node.total_known_bytes)}</span>
+            <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
             {node.predicate && <CategoryActions {...props} scope={setId ? { scope: "set", value: setId } : request.scope}
               extraScope={next.filter(s => !s.set_id).length > predicates.length ? "thread levels without a file predicate" :
                 setId && request.scope.scope !== "followed_groups" ? "the outer browse scope beyond this set" : undefined}
               policyScopeNote={setId ? "The rule also includes matching files outside this set." : undefined}
               contentType={request.content_type} predicates={[predicate]} label={label} />}
-            {node.set_id && <button onClick={() => props.onInspectSet(node.set_id!)}>Inspect Set</button>}
+            {node.set_id && <button type="button" className="quiet-btn" onClick={() => props.onInspectSet(node.set_id!)}>Set details</button>}
           </div>
           {open && <div role="group">{renderPage(next, predicates)}</div>}
         </div>;
@@ -246,10 +258,10 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
           onFocus={() => { setFocused(id); props.onActiveItem?.(file); }} onKeyDown={e => navigate(e, path, file, data.files)}>
           <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={props.selected.includes(file.file_id)} onChange={() => props.onToggle(file.file_id)} />
           {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
-          <button onClick={() => props.onPreview(file, data.files)}>{name}</button><CompletenessBadge file={file} />
-          <span>{file.known_bytes === null ? "Unknown size" : formatBytes(file.known_bytes)}</span>
-          <span>{file.post_date_utc === null ? "Unknown date" : relativeAge(file.post_date_utc)}</span>
-          <button aria-label={"Details for " + name} onClick={() => props.onInspect(file)}>Details</button>
+          <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />
+          <span className="item-size">{fileSize(file, statuses.get(file.file_id))}</span>
+          <span className="item-date">{file.post_date_utc !== null && relativeAge(file.post_date_utc)}</span>
+          <button type="button" className="icon-button" title="Details" aria-label={"Details for " + name} onClick={() => props.onInspect(file)}><InfoIcon size={16} /></button>
         </div>;
       })}
       {page?.error ? <div role="alert">{page.error} <button onClick={() => load(path, data?.next_cursor)}>Retry</button></div>

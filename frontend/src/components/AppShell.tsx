@@ -17,16 +17,16 @@ export interface SectionDefinition {
 }
 // Rail order. Alt+number shortcuts follow the order of the sections that carry one.
 export const WORKSPACE_SECTIONS: readonly SectionDefinition[] = [
-  { id: "home", label: "Home", title: "Home", subtitle: "Your providers, groups, crawls and transfers at a glance.", icon: HomeIcon, group: 0, shortcut: "Alt+1" },
-  { id: "discover", label: "Discover", title: "Browse Usenet", subtitle: "Find, preview, and download binaries from your indexed Usenet groups.", icon: CompassIcon, group: 0, shortcut: "Alt+2" },
-  { id: "groups", label: "Groups", title: "Groups", subtitle: "Follow newsgroups, choose a provider and crawl their headers.", icon: GroupsIcon, group: 0, shortcut: "Alt+3" },
-  { id: "photos", label: "Photos", title: "Photos", subtitle: "Every indexed photo in the current scope.", icon: ImageIcon, group: 0 },
-  { id: "videos", label: "Videos", title: "Videos", subtitle: "Every indexed video in the current scope.", icon: VideoIcon, group: 0 },
-  { id: "archives", label: "Archives", title: "Archives", subtitle: "Every indexed archive in the current scope.", icon: ArchiveIcon, group: 0 },
-  { id: "saved", label: "Saved views", title: "Saved views", subtitle: "Return to saved searches, bookmarks and virtual scopes.", icon: SavedViewsIcon, group: 0, shortcut: "Alt+4" },
-  { id: "queue", label: "Queue", title: "Queue", subtitle: "Crawls, downloads and grouping work, with measured progress.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
-  { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Managed local copies, NZB import and export, and the media cache.", icon: DownloadIcon, group: 1, shortcut: "Alt+6" },
-  { id: "rules", label: "Rules", title: "Rules & review", subtitle: "Review and change visibility, retrieval and protection decisions.", icon: RulesIcon, group: 2, shortcut: "Alt+7" },
+  { id: "home", label: "Home", title: "Home", subtitle: "What is new, what is running and what needs you.", icon: HomeIcon, group: 0, shortcut: "Alt+1" },
+  { id: "discover", label: "Discover", title: "Discover", subtitle: "Find, preview and download files from your newsgroups.", icon: CompassIcon, group: 0, shortcut: "Alt+2" },
+  { id: "groups", label: "Groups", title: "Groups", subtitle: "Follow newsgroups and load their headers.", icon: GroupsIcon, group: 0, shortcut: "Alt+3" },
+  { id: "photos", label: "Photos", title: "Photos", subtitle: "All photos in the chosen groups.", icon: ImageIcon, group: 0 },
+  { id: "videos", label: "Videos", title: "Videos", subtitle: "All videos in the chosen groups.", icon: VideoIcon, group: 0 },
+  { id: "archives", label: "Archives", title: "Archives", subtitle: "All archives in the chosen groups.", icon: ArchiveIcon, group: 0 },
+  { id: "saved", label: "Saved views", title: "Saved views", subtitle: "Saved searches, bookmarks and watches.", icon: SavedViewsIcon, group: 0, shortcut: "Alt+4" },
+  { id: "queue", label: "Queue", title: "Queue", subtitle: "Crawls, downloads and grouping, with their progress.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
+  { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Downloaded files, NZB import and export, and presets.", icon: DownloadIcon, group: 1, shortcut: "Alt+6" },
+  { id: "rules", label: "Rules", title: "Rules & review", subtitle: "Files you hid, blocked or protected, and the rules that do it.", icon: RulesIcon, group: 2, shortcut: "Alt+7" },
   { id: "settings", label: "Settings", title: "Settings", subtitle: "Appearance, providers, automation, storage and shortcuts.", icon: SettingsIcon, group: 2, shortcut: "Alt+8" },
 ];
 const SHORTCUT_SECTIONS = WORKSPACE_SECTIONS.filter(s => s.shortcut);
@@ -46,7 +46,6 @@ export interface AppShellProps {
   hiddenCount: number | null;
   /** Unreviewed files found by watches. */
   reviewCount?: number | null;
-  catalogCount: number | null;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
   offlineMode?: boolean;
   pauseAll?: boolean;
@@ -63,6 +62,8 @@ export interface AppShellProps {
   onSignOut?: () => void;
   signingOut?: boolean;
   statusMessage: string;
+  /** What the result list shows. It is announced, but it is not an event worth a place in the footer. */
+  resultMessage?: string;
   inspectorOpen: boolean;
   onInspectorChange: (open: boolean) => void;
   pageAside?: ReactNode;
@@ -136,7 +137,12 @@ export function AppShell(props: AppShellProps) {
     onSectionChange(id);
     requestAnimationFrame(() => heading.current?.focus());
   }, [onSectionChange]);
-  useLayoutEffect(() => { heading.current?.focus(); }, [section]);
+  const shownSection = useRef(section);
+  useLayoutEffect(() => {
+    // Not on the first page: nobody has moved yet, and the ring around the title would only puzzle.
+    if (shownSection.current !== section) heading.current?.focus();
+    shownSection.current = section;
+  }, [section]);
   const closeRail = useCallback(() => {
     setRailOpen(false);
     requestAnimationFrame(() => {
@@ -184,15 +190,15 @@ export function AppShell(props: AppShellProps) {
   });
 
   const commands: PaletteCommand[] = [
-    ...WORKSPACE_SECTIONS.map(s => ({ label: s.label, keywords: [s.title, s.shortcut].filter(Boolean).join(" "), run: () => navigate(s.id) })),
-    { label: "Search Browse", run: () => setDialog("search") },
-    ...SKINS.map(s => ({ label: "Skin · " + s.name, keywords: s.id, run: () => onAppearanceChange({ skin: s.id }) })),
-    ...(["skin-light", "skin-dark"] as const).map(palette => ({ label: palette === "skin-light" ? "Theme: Skin Light" : "Theme: Skin Dark", keywords: palette, run: () => onAppearanceChange({ palette }) })),
-    { label: "Toggle Offline Mode", disabled: props.offlineMode === undefined || props.switchPending, run: () => props.onSwitch("offline_mode", !props.offlineMode) },
-    { label: "Toggle Pause All", disabled: props.pauseAll === undefined || props.switchPending, run: () => props.onSwitch("pause_all", !props.pauseAll) },
-    { label: "Toggle navigation rail", run: toggleRail },
-    { label: "Toggle Details inspector", run: () => { if (!browsing) navigate("discover"); onInspectorChange(!inspector); } },
-    { label: "Keyboard shortcuts", keywords: "?", run: () => setDialog("shortcuts") },
+    ...WORKSPACE_SECTIONS.map(s => ({ label: s.label, kind: "Page", icon: s.icon, shortcut: s.shortcut, keywords: [s.title, s.shortcut].filter(Boolean).join(" "), run: () => navigate(s.id) })),
+    { label: "Search files", kind: "Search", icon: SearchIcon, shortcut: "/", run: () => setDialog("search") },
+    ...SKINS.map(s => ({ label: s.name + " skin", kind: "Skin", icon: PaletteIcon, keywords: s.id, run: () => onAppearanceChange({ skin: s.id }) })),
+    ...(["skin-light", "skin-dark"] as const).map(palette => ({ label: palette === "skin-light" ? "Light colors" : "Dark colors", kind: "Colors", icon: PaletteIcon, keywords: palette + " theme mode", run: () => onAppearanceChange({ palette }) })),
+    { label: props.offlineMode ? "Turn off offline mode" : "Turn on offline mode", kind: "Action", icon: SettingsIcon, disabled: props.offlineMode === undefined || props.switchPending, run: () => props.onSwitch("offline_mode", !props.offlineMode) },
+    { label: props.pauseAll ? "Resume all work" : "Pause all work", kind: "Action", icon: SettingsIcon, disabled: props.pauseAll === undefined || props.switchPending, run: () => props.onSwitch("pause_all", !props.pauseAll) },
+    { label: "Show or hide the navigation", kind: "Action", icon: PanelLeftIcon, shortcut: "[", run: toggleRail },
+    { label: "Show or hide the details panel", kind: "Action", icon: PanelLeftIcon, shortcut: "i", keywords: "inspector", run: () => { if (!browsing) navigate("discover"); onInspectorChange(!inspector); } },
+    { label: "Keyboard shortcuts", kind: "Help", icon: KeyboardIcon, shortcut: "?", run: () => setDialog("shortcuts") },
   ];
   function railButton(s: SectionDefinition) {
     const library = LIBRARY_SECTIONS[s.id];
@@ -203,7 +209,7 @@ export function AppShell(props: AppShellProps) {
         ? count + (library ? " matching files" : s.id === "rules" ? " hidden files" : " active or queued jobs") : undefined}
       aria-current={section === s.id ? "page" : undefined} title={s.shortcut ? `${s.label} (${s.shortcut})` : s.label}
       aria-keyshortcuts={s.shortcut} onClick={() => navigate(s.id)}><s.icon /><span className="rail-label">{s.label}</span>
-      {showCount && <span className="rail-count">{count}</span>}</button>;
+      {showCount && <span className="rail-count" data-attention={!library || undefined}>{count.toLocaleString()}</span>}</button>;
   }
   return <div className="app-shell" data-rail-collapsed={collapsed} data-rail-open={railOpen} data-inspector-open={inspector}
     data-inspector-overlay={inspectorOverlay}>
@@ -240,19 +246,19 @@ export function AppShell(props: AppShellProps) {
         <span className="utility-label">{sessionLabel}</span><ChevronDownIcon size={16} /></button>
       <section id={sessionId} popover="auto" className="panel header-popover session-popover" aria-label="Session menu">
         <p className="popover-title"><UserIcon size={16} /> {props.sessionMode === "docker" ? "Signed in as admin" : "Local session"}</p>
-        <fieldset className="quick-appearance"><legend><PaletteIcon size={16} /> Quick Appearance</legend>
+        <fieldset className="quick-appearance"><legend className="visually-hidden">Appearance</legend>
           <label>Skin <select value={appearance.skin} onChange={e => onAppearanceChange({ skin: e.target.value as SkinId })}>
             {SKINS.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
-          <label>Theme <select value={appearance.palette} onChange={e => onAppearanceChange({ palette: e.target.value })}>
-            <option value="skin-light">Skin Light</option><option value="skin-dark">Skin Dark</option><ThemeOptions /></select></label>
+          <label>Colors <select value={appearance.palette} onChange={e => onAppearanceChange({ palette: e.target.value })}>
+            <option value="skin-light">Light (from the skin)</option><option value="skin-dark">Dark (from the skin)</option><ThemeOptions /></select></label>
         </fieldset>
         <button type="button" popoverTarget={sessionId} popoverTargetAction="hide" onClick={props.onAppearance}>
-          <PaletteIcon size={16} /> Open Appearance Settings</button>
+          <PaletteIcon size={16} /> All appearance settings</button>
         <button type="button" popoverTarget={sessionId} popoverTargetAction="hide" onClick={() => setDialog("commands")}>
           <SearchIcon size={16} /> Search or run a command</button>
         <button type="button" popoverTarget={sessionId} popoverTargetAction="hide" onClick={() => setDialog("shortcuts")}>
           <KeyboardIcon size={16} /> Keyboard shortcuts</button>
-        {props.onSignOut && <button type="button" disabled={props.signingOut} onClick={props.onSignOut}><LogOutIcon size={16} /> Sign Out</button>}
+        {props.onSignOut && <button type="button" disabled={props.signingOut} onClick={props.onSignOut}><LogOutIcon size={16} /> Sign out</button>}
       </section>
       <button type="button" className="icon-button activity-button" popoverTarget={activityId} aria-label={activity.unread ? `Recent activity (${activity.unread} unread)` : "Recent activity"}
         title="Recent activity"><BellIcon />{activity.unread > 0 && <span className="unread-dot" />}</button>
@@ -285,21 +291,22 @@ export function AppShell(props: AppShellProps) {
         onToggle={e => { if (narrow) setSummaryOpen(e.currentTarget.open); }}>
       <summary>Transfer summary</summary>
       <span className="footer-item footer-provider"><span className={"connection-dot" + (providersHealthy ? " ok" : "")} aria-hidden="true" />
-        {[primaryProvider?.name, providerDetail, props.offlineMode && "Offline Mode"].filter(Boolean).join(" · ")}</span>
+        {[primaryProvider?.name, providerDetail, props.offlineMode && "Offline mode"].filter(Boolean).join(" · ")}</span>
       <a className="footer-item footer-jobs" href="#queue" onClick={e => { e.preventDefault(); navigate("queue"); }}><QueueIcon size={16} />
-        {props.jobs ? `${jobCount("running")} running · ${jobCount("queued")} queued · ${jobCount("paused")} paused` : "Queue"}
+        {props.jobs ? (["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
+          .map(state => `${jobCount(state)} ${state}`).join(" · ") || "Queue idle" : "Queue"}
         {props.transfersStale && " · Stale"}</a>
       {props.compacting != null && <span className="footer-item footer-compacting">Compacting catalog {props.compacting}%</span>}
-      {props.catalogCount !== null && <span className="footer-item footer-catalog">{props.catalogCount.toLocaleString()} catalog results</span>}
       </details>
       <div className="footer-switches">
         <button type="button" className="switch-button" aria-pressed={props.offlineMode} disabled={props.offlineMode === undefined || props.switchPending}
-          onClick={() => props.onSwitch("offline_mode", !props.offlineMode)}><span className="switch-track" aria-hidden="true" />Offline Mode{props.offlineMode === undefined && " · Unavailable"}</button>
+          onClick={() => props.onSwitch("offline_mode", !props.offlineMode)}><span className="switch-track" aria-hidden="true" />Offline mode{props.offlineMode === undefined && " · Unavailable"}</button>
         <button type="button" className="switch-button" aria-pressed={props.pauseAll} disabled={props.pauseAll === undefined || props.switchPending}
-          onClick={() => props.onSwitch("pause_all", !props.pauseAll)}><span className="switch-track" aria-hidden="true" />Pause All{props.pauseAll === undefined && " · Unavailable"}</button>
+          onClick={() => props.onSwitch("pause_all", !props.pauseAll)}><span className="switch-track" aria-hidden="true" />Pause all{props.pauseAll === undefined && " · Unavailable"}</button>
       </div>
       <div className="footer-status" role="status" aria-live="polite">{props.statusMessage}</div>
     </footer>
+    <div className="visually-hidden" role="status" aria-live="polite">{props.resultMessage}</div>
     {covered && <div className="visually-hidden" role="status" aria-live="polite">{props.statusMessage}</div>}
     {props.overlays}
     {(dialog === "commands" || dialog === "search") && <CommandPalette key={dialog} commands={commands} searchMode={dialog === "search"}
