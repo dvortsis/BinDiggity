@@ -9,15 +9,23 @@ use super::grouping_ops::{
     KEPT_SET, alloc_monotonic_ids, cleanup_deleted_membership_policy, delete_set, parse_stored_key,
     stored_key,
 };
+use super::read::content_type_name;
 use super::repository::{persistence, publication};
 use crate::grouping::{Evidence, GroupKey, keys, sort_members};
-use bindiggity_contracts::{ContractError, FileId};
+use crate::settings;
+use bindiggity_contracts::{ContentType, ContractError, FileId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// More files than this with the same key are left as they are. Nobody pages through such
 /// a set, and each new member would mean reading all of them again.
 pub const MAX_SET_FILES: usize = 100_000;
+
+/// The version of the rules that this catalog was grouped by. File IDs and sets belong to
+/// one catalog, so settings backups leave it out.
+pub(crate) const RULES_KEY: &str = "catalog_grouping_rules";
+/// Raise this when `grouping::keys` gives other keys. Every file is then looked at again.
+const RULES: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GroupingStep {
@@ -62,10 +70,13 @@ pub(crate) fn forget_files(tx: &Connection, ids: &str) -> Result<(), ContractErr
 }
 
 fn read_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<(FileId, String, Evidence)> {
+    let kind: String = row.get(1)?;
+    let archive = kind == content_type_name(ContentType::Archives);
     Ok((
         FileId(row.get(0)?),
-        row.get(1)?,
+        kind,
         Evidence {
+            archive,
             collection_id: None,
             filename: row.get(2)?,
             subject: row.get(3)?,
@@ -187,6 +198,59 @@ impl Regrouping<'_> {
                     self.waiting.insert((kind.to_owned(), key));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// A set whose key this file no longer supports comes from earlier rules. It goes on under
+    /// the new key that all its members share. Otherwise it is worked out again, which ends
+    /// it unless the user worked with it.
+    fn update_key(&mut self, kind: &str, place: &Place, old: &GroupKey) -> rusqlite::Result<()> {
+        let old_stored = stored_key(kind, old);
+        let mut shared: Option<BTreeSet<GroupKey>> = None;
+        {
+            let mut members = self.tx.prepare_cached(
+                "SELECT f.file_id,f.content_type,f.display_filename,f.normalized_subject,f.normalized_sender
+                 FROM set_members m CROSS JOIN files f ON f.file_id=m.file_id WHERE m.set_id=?",
+            )?;
+            let mut rows = members.query([place.set])?;
+            while let Some(row) = rows.next()? {
+                let mut supported = BTreeSet::from_iter(keys(&read_file(row)?.2));
+                if let Some(shared) = &shared {
+                    supported.retain(|key| shared.contains(key));
+                }
+                supported.retain(|key| key.succeeds(old));
+                let done = supported.is_empty();
+                shared = Some(supported);
+                if done {
+                    break;
+                }
+            }
+        }
+        for new in shared.into_iter().flatten() {
+            let stored = stored_key(kind, &new);
+            if stored_set(self.tx, &stored)?.is_some() {
+                continue;
+            }
+            self.tx.execute(
+                "UPDATE set_group_keys SET group_key=? WHERE set_id=?",
+                params![stored, place.set],
+            )?;
+            self.tx.execute(
+                "UPDATE OR REPLACE grouping_rejections SET group_key=? WHERE group_key=?",
+                [&stored, &old_stored],
+            )?;
+            // A title that somebody changed stays.
+            self.tx.execute(
+                "UPDATE sets SET title=? WHERE set_id=? AND title IS ?",
+                params![new.display_title(), place.set, old.display_title()],
+            )?;
+            self.changed = true;
+            self.waiting.insert((kind.to_owned(), new));
+            return Ok(());
+        }
+        if !place.fixed {
+            self.waiting.insert((kind.to_owned(), old.clone()));
         }
         Ok(())
     }
@@ -415,6 +479,16 @@ impl SqliteCatalog {
     /// Groups the next files in one short transaction. Stopping between steps loses nothing.
     pub fn grouping_step(&self, limit: usize) -> Result<GroupingStep, ContractError> {
         let mut handle = self.lock()?;
+        if settings::read(&handle.conn, RULES_KEY)? != Some(RULES) {
+            let tx = handle
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(persistence)?;
+            tx.execute("UPDATE grouping_progress SET after_file_id=0", [])
+                .map_err(persistence)?;
+            settings::write(&tx, RULES_KEY, &RULES.to_string())?;
+            tx.commit().map_err(persistence)?;
+        }
         let waiting = "SELECT p.after_file_id FROM grouping_progress p
             WHERE p.after_file_id<(SELECT max(file_id) FROM files)";
         let Some(after) = handle
@@ -454,8 +528,17 @@ impl SqliteCatalog {
             changed: false,
         };
         let mut rows = Vec::new();
+        let mut seen = HashSet::new();
         for (id, kind, evidence) in &files {
-            for key in keys(evidence) {
+            let supported = keys(evidence);
+            for place in places(&tx, kind, *id).map_err(persistence)? {
+                if let Some(old) = place.key.as_ref().filter(|key| !supported.contains(key))
+                    && seen.insert(place.set)
+                {
+                    work.update_key(kind, &place, old).map_err(persistence)?;
+                }
+            }
+            for key in supported {
                 rows.push((hash(&stored_key(kind, &key)), id.get()));
                 work.waiting.insert((kind.clone(), key));
             }

@@ -78,7 +78,7 @@ fn counter(text: &str) -> Option<(usize, &str, &str)> {
 }
 
 /// Whether every word is a number or a unit of size, as in `734003` or `57.6 KB`.
-fn is_size(text: &str) -> bool {
+pub(super) fn is_size(text: &str) -> bool {
     !text.contains('/')
         && text
             .split(|c: char| !c.is_alphanumeric())
@@ -86,11 +86,45 @@ fn is_size(text: &str) -> bool {
             .all(|word| {
                 let unit = word.trim_start_matches(|c: char| c.is_ascii_digit());
                 [
-                    "", "b", "k", "kb", "mb", "gb", "kib", "mib", "gib", "bytes", "yenc",
+                    "", "b", "k", "kb", "mb", "gb", "kib", "mib", "gib", "byte", "bytes", "kbyte",
+                    "kbytes", "mbyte", "mbytes", "gbyte", "gbytes", "yenc",
                 ]
                 .iter()
                 .any(|known| unit.eq_ignore_ascii_case(known))
             })
+}
+
+/// Stands for the filename while the rest of the subject is read.
+const NAME: char = '\u{1}';
+
+/// Drops a word that only introduces the counter after it, as in `trip - file 03 of 12`.
+fn drop_counter_word(kept: &mut String, bracketed: bool) {
+    let text = kept.trim_end();
+    let start = text.rfind(|c: char| !c.is_alphanumeric()).map_or(0, |at| {
+        at + text[at..].chars().next().map_or(0, char::len_utf8)
+    });
+    let is = |known: &&str| text[start..].eq_ignore_ascii_case(known);
+    let introduces = is(&"file")
+        || (!bracketed
+            && [
+                "files", "image", "img", "photo", "pic", "picture", "part", "no", "nr",
+            ]
+            .iter()
+            .any(is));
+    if introduces && text[..start].contains(char::is_alphanumeric) {
+        kept.truncate(start);
+    }
+}
+
+/// The title of a post whose filenames start with it: `artist - album` in `artist - album - 01.jpg`.
+fn title_in_name(filename: &str) -> Option<SubjectParts> {
+    let name = filename.to_lowercase();
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(stem, _)| stem);
+    let (title, rest) = stem.rsplit_once(" - ")?;
+    let parts = read(title, None);
+    (!parts.title.is_empty() && !rest.trim().is_empty()).then_some(parts)
 }
 
 pub(super) fn read(subject: &str, filename: Option<&str>) -> SubjectParts {
@@ -104,17 +138,11 @@ pub(super) fn read(subject: &str, filename: Option<&str>) -> SubjectParts {
         }
         while let Some(at) = find_name(&lower, &name) {
             let end = at + name.len();
-            // What follows the name is often only its size.
-            let after = if is_size(&lower[end..]) {
-                lower.len()
-            } else {
-                end
-            };
-            if !text.is_char_boundary(at) || !text.is_char_boundary(after) {
+            if !text.is_char_boundary(at) || !text.is_char_boundary(end) {
                 text.clone_from(&lower);
             }
             for text in [&mut text, &mut lower] {
-                text.replace_range(at..after, " ");
+                text.replace_range(at..end, NAME.encode_utf8(&mut [0; 4]));
             }
             parts.names_file = true;
         }
@@ -126,6 +154,7 @@ pub(super) fn read(subject: &str, filename: Option<&str>) -> SubjectParts {
             || !kept.ends_with(|c: char| c.is_alphanumeric() || c == '/' || c == '-');
         if starts && let Some((length, index, total)) = counter(rest) {
             parts.counter = Some((index.to_owned(), total.to_owned()));
+            drop_counter_word(&mut kept, !next.is_ascii_digit());
             kept.push(' ');
             rest = &rest[length..];
         } else {
@@ -133,14 +162,28 @@ pub(super) fn read(subject: &str, filename: Option<&str>) -> SubjectParts {
             rest = &rest[next.len_utf8()..];
         }
     }
+    // What follows the name is often only its size.
+    if let Some((before, after)) = kept.rsplit_once(NAME)
+        && is_size(after)
+    {
+        kept.truncate(before.len());
+    }
     let words: Vec<_> = kept
-        .split_whitespace()
-        .filter(|word| !word.eq_ignore_ascii_case("yenc") && !matches!(*word, "\"\"" | "[]" | "()"))
+        .split(|c: char| c.is_whitespace() || c == NAME)
+        .filter(|word| {
+            !word.eq_ignore_ascii_case("yenc")
+                && !matches!(*word, "" | "\"\"" | "[]" | "()" | "[" | "]" | "(" | ")")
+        })
         .collect();
     let title = words.join(" ");
     let title = title.trim_matches(|c: char| c.is_whitespace() || SEPARATORS.contains(&c));
     if title.contains(char::is_alphanumeric) {
         parts.title = title.to_owned();
+    } else if parts.names_file
+        && let Some(named) = filename.and_then(title_in_name)
+    {
+        parts.title = named.title;
+        parts.counter = parts.counter.or(named.counter);
     }
     parts
 }
@@ -242,6 +285,37 @@ mod tests {
         );
         // Text with a different length in lower case.
         assert_eq!(title("\u{130}zmir - 1a.jpg", "1a.jpg"), "i\u{307}zmir");
+    }
+
+    #[test]
+    fn the_title_can_stand_in_the_filename() {
+        let name = "Found online - Norman Rockwell - 4pwqa9p.jpg";
+        let parts = read(&format!("[02/18] \"{name}\" yenc (1/1)"), Some(name));
+        assert_eq!(parts.title, "found online - norman rockwell");
+        // The part number is the last counter only when nothing took it out before.
+        let parts = read(&format!("[02/18] \"{name}\""), Some(name));
+        assert_eq!(parts.counter, Some(("02".into(), "18".into())));
+        assert_eq!(title("\"beach-1.jpg\"", "beach-1.jpg"), "");
+        assert_eq!(title("trip - \"a - b.jpg\"", "a - b.jpg"), "trip");
+    }
+
+    #[test]
+    fn sizes_and_words_before_a_counter_are_no_title() {
+        let name = "gb crewe station a signal box notice.jpg";
+        for size in [
+            "723.4 kbytes",
+            "(1,2 MBytes)",
+            "- 57.6 KB yenc",
+            "734003 bytes",
+        ] {
+            assert_eq!(title(&format!("{name} {size}"), name), "", "{size}");
+            assert_eq!(title(&format!("rail - {name} {size} [3/12]"), name), "rail");
+        }
+        let f104 = "f-104 - file 01 of 64 - tf-104g_2.jpg";
+        assert_eq!(title(f104, "tf-104g_2.jpg"), "f-104");
+        assert_eq!(title("trip file [1/9] a.jpg", "a.jpg"), "trip");
+        assert_eq!(title("my photo [1/9] a.jpg", "a.jpg"), "my photo");
+        assert_eq!(title("profile 1 of 9 a.jpg", "a.jpg"), "profile");
     }
 
     #[test]
