@@ -11,9 +11,12 @@ import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { LoadMore } from "./LongList";
 import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
+import { openMenu } from "./contextMenu";
+import { rowEntries } from "./rowEntries";
+import { useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { formatBytes, formatDay, plural, senderName } from "./format";
-import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, InfoIcon, LayersIcon } from "./Icons";
+import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
@@ -128,6 +131,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [focused, setFocused] = useState<string>();
   const singleChar = useSingleCharacterShortcuts();
+  const menus = useItemMenus();
   const root = useRef<HTMLDivElement>(null);
   const snapshot = useRef<string | undefined>(undefined);
   const generation = useRef(0);
@@ -233,9 +237,10 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         return <div role="treeitem" aria-label={label} aria-level={next.length} aria-expanded={open}
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !index) ? 0 : -1} key={id}
           onFocus={e => { if (e.target.closest('[role="treeitem"]') === e.currentTarget) setFocused(id); }}
-          onKeyDown={e => navigate(e, next)}>
+          onKeyDown={e => navigate(e, next)} onContextMenu={e => openMenu(e, () => [
+            menus.filter && node.predicate && !setId && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) }, "separator", ...rowEntries(e.currentTarget)], label)}>
           <div className="thread-line">
-            <button type="button" className="thread-toggle" title={label} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
+            <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
               {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{node.key === "sender" ? senderName(label) : label}</span></button>
             <span className="item-count">{plural(node.file_count, "file")}</span><span className="item-size">{node.total_known_bytes > 0 && formatBytes(node.total_known_bytes)}</span>
             <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
@@ -255,7 +260,8 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         return <div role="treeitem" className="thread-line" aria-label={name} aria-level={path.length + 1}
           aria-selected={props.selected.includes(file.file_id)}
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !data.branches.length && !fileIndex) ? 0 : -1} key={id}
-          onFocus={() => { setFocused(id); props.onActiveItem?.(file); }} onKeyDown={e => navigate(e, path, file, data.files)}>
+          onFocus={() => { setFocused(id); props.onActiveItem?.(file); }} onKeyDown={e => navigate(e, path, file, data.files)}
+          onContextMenu={e => menus.file(e, file, { sequence: data.files, select: { selected: props.selected.includes(file.file_id), disabled: props.busy, toggle: () => props.onToggle(file.file_id) } })}>
           <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={props.selected.includes(file.file_id)} onChange={() => props.onToggle(file.file_id)} />
           {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
           <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />

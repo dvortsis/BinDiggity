@@ -4,8 +4,9 @@ import { SKINS, type AppearancePreferences, type SkinId } from "../skins";
 import { ThemeOptions } from "./ThemesSettings";
 import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, RulesIcon, SettingsIcon, SearchIcon,
   PanelLeftIcon, PaletteIcon, LogOutIcon, HomeIcon, ImageIcon, VideoIcon, ArchiveIcon, BellIcon, UserIcon,
-  ChevronDownIcon, CheckCircleIcon, AlertIcon, KeyboardIcon } from "./Icons";
+  ChevronDownIcon, CheckCircleIcon, AlertIcon, KeyboardIcon, RefreshIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
+import { usePageMenu } from "./contextMenu";
 import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { editableTarget, ignoreKey, openPopover, useMediaQuery, MODAL_SELECTOR } from "./interaction";
 
@@ -55,6 +56,7 @@ export interface AppShellProps {
   compacting?: number | null;
   sessionMode?: "loopback" | "docker" | null;
   onAppearance: () => void;
+  onClickSettings?: () => void;
   onProviders: () => void;
   onSwitch: (key: "offline_mode" | "pause_all", enabled: boolean) => void;
   onSearch: (literal: string) => void;
@@ -200,6 +202,17 @@ export function AppShell(props: AppShellProps) {
     { label: "Show or hide the details panel", kind: "Action", icon: PanelLeftIcon, shortcut: "i", keywords: "inspector", run: () => { if (!browsing) navigate("discover"); onInspectorChange(!inspector); } },
     { label: "Keyboard shortcuts", kind: "Help", icon: KeyboardIcon, shortcut: "?", run: () => setDialog("shortcuts") },
   ];
+  usePageMenu(() => [
+    { label: "Search files", icon: SearchIcon, hint: singleChar ? "/" : undefined, run: () => setDialog("search") },
+    { label: "Run a command", icon: KeyboardIcon, hint: "Ctrl+K", run: () => setDialog("commands") },
+    "separator",
+    browsing && { label: "Preview pane", checked: inspector, hint: singleChar ? "I" : undefined, run: () => onInspectorChange(!inspector) },
+    !narrow && { label: "Wide navigation", checked: !collapsed, hint: singleChar ? "[" : undefined, run: toggleRail },
+    "separator",
+    !!props.onClickSettings && { label: "Choose what a click does…", icon: SettingsIcon, run: props.onClickSettings },
+    { label: "Keyboard shortcuts", hint: singleChar ? "?" : undefined, run: () => setDialog("shortcuts") },
+    { label: "Reload BinDiggity", icon: RefreshIcon, run: () => window.location.reload() },
+  ]);
   function railButton(s: SectionDefinition) {
     const library = LIBRARY_SECTIONS[s.id];
     const count = library ? props.contentTypeCounts?.[library] :

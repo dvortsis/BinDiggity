@@ -18,8 +18,8 @@ export function useSingleCharacterShortcuts() {
   return useSyncExternalStore(subscribe, enabled, () => true);
 }
 const groups = {
-  Everywhere: [["Ctrl+K", "Search or run a command"], ["/", "Search the catalog"], ["Alt+1 to Alt+8", "Open Home, Discover, Groups, Saved views, Queue, Downloads, Rules or Settings, in this order"], ["[", "Show or hide the navigation"], ["?", "Open this list"]],
-  "Discover": [["j / k", "Next or previous result"], ["Arrow keys", "Move between results"], ["Space / x", "Select or clear the result"], ["Enter", "Open the file or set"], ["i", "Show or hide the details panel"], ["Escape", "Close the panel on top, or clear the selection"]],
+  Everywhere: [["Ctrl+K", "Search or run a command"], ["/", "Search the catalog"], ["Alt+1 to Alt+8", "Open Home, Discover, Groups, Saved views, Queue, Downloads, Rules or Settings, in this order"], ["[", "Show or hide the navigation"], ["Menu key or Shift+F10", "Open the right-click menu of what has the focus"], ["?", "Open this list"]],
+  "Discover": [["j / k", "Next or previous result"], ["Arrow keys", "Move between results"], ["Space / x", "Select or clear the result"], ["Enter", "Do the same as a click, as chosen in Settings, Browsing"], ["i", "Show or hide the details panel"], ["Escape", "Close the panel on top, or clear the selection"]],
   Tabs: [["Left / Right", "Previous or next tab"], ["Home / End", "First or last tab"]],
   Player: [["Left / Right", "Previous or next file, and stop the slideshow"], ["f", "Enter or leave full screen"], ["d", "Dock the player beside the results, or expand it"], ["Escape", "Leave full screen, or close the player"]],
 };

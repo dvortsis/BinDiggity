@@ -8,11 +8,15 @@ import { NzbArchivesView } from "./WorkflowViews";
 import { SectionTabs, ReadStatus, useResource } from "./WorkspacePanels";
 import { downloadStatus, relativeAge, useOperation } from "./FileDetails";
 import { ConfirmButton } from "./ConfirmButton";
+import { openMenu, type MenuAction } from "./contextMenu";
+import { copyText } from "./editMenu";
+import { useItemMenus } from "./itemMenus";
+import { rowEntries } from "./rowEntries";
 import { formatBytes, formatUtc } from "./format";
 import { activeJob, type TransfersInventory, type TransferTab } from "./useTransfers";
 import { HistoryPanel } from "./FileEvidence";
 import { PresetsPanel, PRIORITIES } from "./PresetDownloads";
-import { AlertIcon, ChevronDownIcon, ChevronUpIcon, DownloadIcon, FolderIcon, GroupsIcon, LayersIcon, PauseIcon, PlayIcon, QueueIcon, RefreshIcon } from "./Icons";
+import { AlertIcon, ChevronDownIcon, ChevronUpIcon, DownloadIcon, FolderIcon, GroupsIcon, LayersIcon, PauseIcon, PlayIcon, PreviewIcon, QueueIcon, RefreshIcon } from "./Icons";
 
 const KIND_LABELS: Record<string, string> = {
   header_crawl: "Crawl", file_retrieve: "File retrieval",
@@ -64,11 +68,19 @@ export function jobFailureText(job: DurableJobDto) {
   }
 }
 
+/** Opens the file of a job or a downloaded copy, for its menu. */
+function useOpenFile(client: ApiClient) {
+  const { openFile } = useItemMenus();
+  return (id: DecimalId | null | undefined): MenuAction | null => openFile && id ? { label: "Open the file", icon: PreviewIcon,
+    run: async () => openFile("viewer", await client.getFile(id)) } : null;
+}
+
 function JobRow({ job, client, refresh, status, reconcile, focus }: {
   job: DurableJobDto; client: ApiClient; refresh: () => void; status: (s: string) => void;
   reconcile: (job: DurableJobDto) => void; focus: boolean;
 }) {
   const row = useRef<HTMLLIElement>(null);
+  const openFile = useOpenFile(client);
   useEffect(() => { if (focus) row.current?.focus(); }, [focus]);
   const [nzb, setNzb] = useState<NzbDocument>("");
   const [open, setOpen] = useState(false);
@@ -95,7 +107,9 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
   const title = jobTitle(job);
   const kind = target?.repair ? "PAR2 repair" : jobLabel(job);
   const finished = job.state === "succeeded" || job.state === "cancelled";
-  return <li ref={row} tabIndex={-1} className="job-row" data-state={job.state} data-focused={focus || undefined}>
+  return <li ref={row} tabIndex={-1} className="job-row" data-state={job.state} data-focused={focus || undefined} onContextMenu={e => openMenu(e, () => [
+    openFile(target?.fileId), "separator", ...rowEntries(e.currentTarget),
+    hasFailure && { label: "Copy the error message", run: () => copyText(job.last_error ?? jobFailureText(job)) }], title)}>
     <span className="job-kind-icon" aria-hidden="true"><Icon size={18} /></span>
     <div className="job-identity"><strong title={title}>{title}</strong>
       <small title={formatUtc(job.updated_at_utc)}>{title !== kind && kind + " · "}{relativeAge(job.updated_at_utc)}{job.attempts > 1 && ` · Attempt ${job.attempts} of ${job.max_attempts}`}</small></div>
@@ -161,7 +175,8 @@ function CopyRow({ copy, client, refresh, onStatus, onCatalogChanged }: {
 }) {
   const [open, setOpen] = useState(false);
   const path = copy.managed_rel_path;
-  return <li className="copy-row">
+  const openFile = useOpenFile(client);
+  return <li className="copy-row" onContextMenu={e => openMenu(e, () => [openFile(copy.file_id), "separator", ...rowEntries(e.currentTarget)], path)}>
     <span className="job-kind-icon" aria-hidden="true"><FolderIcon size={18} /></span>
     <div className="job-identity"><strong title={path}>{path}</strong><small title={formatUtc(copy.verified_at_utc)}>Checked {relativeAge(copy.verified_at_utc)}</small></div>
     {copy.state !== "finalized" && copy.state !== "verified" ? <span className="state-pill" data-state={copy.state}>{jobStateLabel(copy.state)}</span> : <span />}
