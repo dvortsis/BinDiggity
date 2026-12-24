@@ -541,7 +541,7 @@ impl ScopeSize {
 }
 
 /// Number of full-text matches if there are few enough to collect.
-fn matches(db: &Connection, search: Option<&str>) -> Result<Option<u64>, ContractError> {
+pub(super) fn matches(db: &Connection, search: Option<&str>) -> Result<Option<u64>, ContractError> {
     let Some(phrase) = search else {
         return Ok(None);
     };
@@ -789,6 +789,21 @@ fn within<T>(
     })
 }
 
+/// The rows of these files, which the caller has checked, in the same order.
+pub(super) fn file_rows(
+    db: &Connection,
+    ids: &[i64],
+) -> Result<Vec<CatalogFileRow>, ContractError> {
+    let mut row = db
+        .prepare_cached(
+            "SELECT *,0 AS is_personally_hidden,0 AS is_personally_blocked FROM files WHERE file_id=?",
+        )
+        .map_err(persistence)?;
+    ids.iter()
+        .map(|id| row.query_row([id], file_row).map_err(persistence))
+        .collect()
+}
+
 struct Summary {
     total: u64,
     hierarchy: Vec<Vec<HierarchyBucket>>,
@@ -828,17 +843,7 @@ impl SqliteCatalog {
             _ => (None, shown),
         };
         let page = spec.page(&tx, &size, &req.ast.sort_keys, after, skip, limit)?;
-        let mut items = Vec::with_capacity(page.ids.len());
-        {
-            let mut row = tx
-                .prepare_cached(
-                    "SELECT *,0 AS is_personally_hidden,0 AS is_personally_blocked FROM files WHERE file_id=?",
-                )
-                .map_err(persistence)?;
-            for id in &page.ids {
-                items.push(row.query_row([id], file_row).map_err(persistence)?);
-            }
-        }
+        let items = file_rows(&tx, &page.ids)?;
         let rows = shown + items.len() as u64;
         let next_cursor = page.next.map(|p| Cursor::format(&meta, &p, rows));
         let summary = self.summary(&tx, spec, &size, &meta, &req.ast.hierarchy_keys, wait)?;
@@ -899,7 +904,7 @@ impl SqliteCatalog {
         Ok((meta, summary))
     }
 
-    fn browse_spec(
+    pub(super) fn browse_spec(
         &self,
         db: &Connection,
         req: &FileBrowseRequest<'_>,

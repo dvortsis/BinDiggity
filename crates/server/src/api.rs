@@ -16,7 +16,7 @@ use bindiggity_contracts::{
     ProviderEndpointId, QueryAst, QueryPublicationMeta, SetId,
 };
 use bindiggity_engine::catalog::{
-    AggregateWait, CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest,
+    AggregateWait, BrowseSetItem, CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest,
     DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
     ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, facets::FacetQueryRequest,
     threaded::ThreadNodesRequest,
@@ -774,21 +774,23 @@ async fn query_summary(
     Json(payload): Json<QueryPayload>,
 ) -> ApiResult {
     let (ast, search_phrase, branch, _) = payload.into_parts();
-    if !SqliteCatalog::browses_by_position(&ast) {
+    let request = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: search_phrase.as_deref(),
+        branch: branch.as_ref(),
+        cursor: None,
+    };
+    let wait = AggregateWait {
+        small: SUMMARY_WAIT,
+        large: SUMMARY_WAIT,
+    };
+    let (meta, summary) = if SqliteCatalog::browses_sets_by_position(&ast) {
+        s.catalog.browse_sets_summary(request, wait)?
+    } else if SqliteCatalog::browses_by_position(&ast) {
+        s.catalog.browse_summary(request, wait)?
+    } else {
         return Err(invalid("this query always returns its counts with the page").into());
-    }
-    let (meta, summary) = s.catalog.browse_summary(
-        FileBrowseRequest {
-            ast: &ast,
-            search_phrase: search_phrase.as_deref(),
-            branch: branch.as_ref(),
-            cursor: None,
-        },
-        AggregateWait {
-            small: SUMMARY_WAIT,
-            large: SUMMARY_WAIT,
-        },
-    )?;
+    };
     let mut body = summary_fields(summary);
     body["meta"] = json!(meta);
     Ok(json_ok(body))
@@ -819,6 +821,33 @@ async fn query_matches(
     Ok(json_ok(json!({ "meta": meta, "file_ids": file_ids })))
 }
 
+fn serialize_set_item(item: &BrowseSetItem) -> Value {
+    match item {
+        BrowseSetItem::Singleton(file) => {
+            let mut dto = serialize_file_row(file);
+            dto["is_singleton"] = json!(true);
+            dto
+        }
+        BrowseSetItem::Set {
+            row,
+            user_confirmed,
+            membership_locked,
+            sequence_locked,
+        } => json!({
+            "user_confirmed": user_confirmed,
+            "membership_locked": membership_locked,
+            "sequence_locked": sequence_locked,
+            "set_id": row.set_id,
+            "title": row.title,
+            "content_type": row.content_type,
+            "set_tag": row.set_tag,
+            "total_authorized_count": row.total_authorized_count,
+            "eligible_count": row.eligible_count,
+            "matching_count": row.matching_count,
+        }),
+    }
+}
+
 async fn query_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -838,6 +867,24 @@ async fn query_handler(
                 cursor: cursor.as_deref(),
             },
         );
+    }
+    if SqliteCatalog::browses_sets_by_position(&ast) {
+        let request = FileBrowseRequest {
+            ast: &ast,
+            search_phrase: search_phrase.as_deref(),
+            branch: branch.as_ref(),
+            cursor: cursor.as_deref(),
+        };
+        return match state.catalog.browse_sets(request, AggregateWait::default()) {
+            Ok(page) => {
+                let mut body = summary_fields(page.summary);
+                body["meta"] = json!(page.meta);
+                body["next_cursor"] = json!(page.next_cursor);
+                body["items"] = page.items.iter().map(serialize_set_item).collect();
+                json_ok(body)
+            }
+            Err(err) => contract_err_response(err),
+        };
     }
     let (offset, expected_snapshot) = match parse_cursor(cursor.as_deref()) {
         Ok(parsed) => parsed,
@@ -900,25 +947,7 @@ async fn query_handler(
             {
                 Ok(page) => {
                     let next_cursor = format_cursor(&page.meta, page.next_cursor);
-                    let items: Vec<Value> = page
-                        .items
-                        .into_iter()
-                        .map(|item| match item {
-                            bindiggity_engine::catalog::BrowseSetItem::Singleton(file)=>{
-                                let mut dto=serialize_file_row(&file);dto["is_singleton"]=json!(true);dto
-                            }
-                            bindiggity_engine::catalog::BrowseSetItem::Set{row:r,user_confirmed,membership_locked,sequence_locked}=>json!({
-                                "user_confirmed":user_confirmed,"membership_locked":membership_locked,"sequence_locked":sequence_locked,
-                                "set_id": r.set_id,
-                                "title": r.title,
-                                "content_type": r.content_type,
-                                "set_tag": r.set_tag,
-                                "total_authorized_count": r.total_authorized_count,
-                                "eligible_count": r.eligible_count,
-                                "matching_count": r.matching_count,
-                            })
-                        })
-                        .collect();
+                    let items: Vec<Value> = page.items.iter().map(serialize_set_item).collect();
                     json_ok(json!({
                         "meta": page.meta,
                         "total_distinct": page.total_distinct,

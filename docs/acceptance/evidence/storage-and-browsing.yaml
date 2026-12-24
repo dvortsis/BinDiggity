@@ -31,6 +31,9 @@ entries:
   - crates/engine/src/catalog/browse_tests.rs::paging_continues_while_a_crawl_commits
   - crates/engine/src/catalog/browse_tests.rs::a_browse_request_evaluates_its_population_once
   - crates/engine/src/catalog/browse_tests.rs::slow_counts_never_hold_the_page
+  - crates/engine/src/catalog/browse_tests.rs::sets_page_like_the_exact_query
+  - crates/engine/src/catalog/browse_tests.rs::a_list_of_sets_goes_on_while_a_crawl_commits
+  - "frontend/src/components/LongList.test.tsx::goes on loading an unlimited list until it ends, and shows no page buttons"
   - crates/engine/src/catalog/browse_tests.rs::reads_finish_while_a_crawl_commit_holds_the_writer
   - crates/server/src/api.rs::a_blocked_handler_leaves_the_runtime_running
   files:

@@ -10,6 +10,9 @@ use bindiggity_contracts::*;
 use rusqlite::{Connection, functions::FunctionFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
 
+/// The largest page a tree level returns, the same as the largest one the interface offers.
+const MAX_PAGE: u32 = 5_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadGroupKey {
@@ -138,7 +141,7 @@ impl ThreadNodesRequest {
     }
 
     fn limit(&self) -> i64 {
-        i64::from(self.page_size.unwrap_or(50).clamp(1, 200))
+        i64::from(self.page_size.unwrap_or(50).clamp(1, MAX_PAGE))
     }
 
     fn spec(&self, rules: &[(i64, String)]) -> PopulationSpec {

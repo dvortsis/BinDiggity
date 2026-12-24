@@ -140,6 +140,8 @@
 
 /* Canvas */
 .app-shell > main {
+  /* Holds the visually hidden labels of its rows, which otherwise make the whole window scroll. */
+  position: relative;
   grid-area: main;
   /* The rounded corner is painted, not clipped: a clipped scroller corner leaks through some compositors. */
   background:
