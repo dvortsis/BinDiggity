@@ -2432,11 +2432,14 @@ fn catalog_changed(state: &AppState, meta: &QueryPublicationMeta) {
 struct SetFilesRequest {
     file_ids: Vec<FileId>,
     title: Option<String>,
+    set_tag: Option<String>,
 }
 
 /// Puts the chosen files together into a new set.
 async fn create_set(State(s): State<Arc<AppState>>, Json(req): Json<SetFilesRequest>) -> ApiResult {
-    let (set_id, meta) = s.catalog.create_set(&req.file_ids, req.title.as_deref())?;
+    let (set_id, meta) =
+        s.catalog
+            .create_set(&req.file_ids, req.title.as_deref(), req.set_tag.as_deref())?;
     catalog_changed(&s, &meta);
     Ok(json_with_status(
         StatusCode::CREATED,

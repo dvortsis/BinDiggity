@@ -74,7 +74,7 @@ async function facets() {
   await render(<CategoryFacetsPanel {...props} open={false} />);
   expect(queryFacets).not.toHaveBeenCalled();
   await render(<CategoryFacetsPanel {...props} open />);
-  expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["content_type"], content_type: null }));
+  expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["sender"], content_type: "archives", sort_by: "count", ascending: false, limit: 100 }));
   await field("Category dimension", "extension");
   expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["extension"], content_type: "archives",
     search_phrase: "sample", scope: q.ast.scope, hide_known_incomplete: true, member_selector: { node: "and", value: [q.ast.member_selector, q.branch] } }));
@@ -262,23 +262,4 @@ it("keeps singleton and set identities distinct and confirms a frozen local-copy
   expect(execute).not.toHaveBeenCalled();
   await click("Delete copies"); expect(execute).toHaveBeenCalledWith("13", { confirmed: true });
   expect(onRefresh).toHaveBeenCalledOnce(); expect(host.querySelector(".bulk-question")).toBeNull();
-});
-
-it("groups files under what their subjects share, not under each filename", async () => {
-  const named = (id: string, name: string, pattern: string) => ({ ...file, file_id: id, display_filename: name,
-    normalized_subject: `${pattern} - ${name}`, subject_pattern: pattern });
-  const props: BrowseViewProps = { client, query,
-    page: { result: { meta, total_distinct: 4, next_cursor: null, hierarchy: [], items: [named("1", "1a.zip", "elegant ladies retro"),
-      named("2", "x.zip", "garden party"), named("3", "1-17.zip", "elegant ladies retro"), named("4", "y.zip", "garden party")] },
-      loading: false, error: null, previous: null, next: null, retry: vi.fn() }, onRefresh: vi.fn(),
-    presentation: "details", onPresentationChange: vi.fn(), onQueryChange: vi.fn(),
-    groups: [], providerCount: 1, showFileTypeIcons: true, inspectorOpen: false, onToggleInspector: vi.fn(), onSaveSearch: vi.fn(),
-    onActiveItem: vi.fn(), onInspect: vi.fn(), onInspectSet: vi.fn(), onPreview: vi.fn(), onStatus: vi.fn(),
-    onFollowGroup: vi.fn(), onProviders: vi.fn(), onImportNzb: vi.fn() };
-  await render(<BrowseView {...props} />);
-  await field("Group by", "Subject pattern");
-  const order = Array.from(host.querySelectorAll("[data-result]")).map(row => row.getAttribute("data-result"));
-  expect(order).toEqual(["1", "3", "2", "4"]);
-  expect(host.textContent).toContain("elegant ladies retro 2 files shown");
-  expect(host.textContent).not.toContain("elegant ladies retro - 1a.zip");
 });

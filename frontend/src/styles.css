@@ -62,9 +62,8 @@ select option:disabled, .pill-select select option:disabled { background: var(--
 @media (768px <= width < 1000px) { .footer-provider { max-width: min(100%, 14rem); } }
 .command-palette { margin-block-start: 12dvh; max-height: 82dvh; }
 
-.set-stage .stage-image { position: relative; }
-.set-stage .stage-image:focus-visible { outline: 2px solid white; outline-offset: -4px; }
-.set-stage .stage-image:focus-visible::after {
+.set-stage .inspector-photo:focus-visible { outline: 2px solid white; outline-offset: -4px; }
+.set-stage .inspector-photo:focus-visible::after {
   content: ""; position: absolute; inset: 0; border: 2px solid black; pointer-events: none;
 }
 :root :is(.top-bar, .nav-rail, .status-footer) :focus-visible {
@@ -73,7 +72,7 @@ select option:disabled, .pill-select select option:disabled { background: var(--
 @media (forced-colors: active) {
   :root { --control-border: ButtonText !important; }
   :root :is(.top-bar, .nav-rail, .status-footer) :focus-visible,
-  .set-stage .stage-image:focus-visible { outline-color: Highlight; }
+  .set-stage .inspector-photo:focus-visible { outline-color: Highlight; }
 }
 
 :root[data-skin="retro-futuristic"] .app-shell[data-inspector-overlay="true"] > .inspector-drawer,
@@ -94,7 +93,7 @@ select option:disabled, .pill-select select option:disabled { background: var(--
 
 /* Match the base button's specificity so component and state styles take precedence. */
 :where(main, dialog) button:where(:not(
-  .primary-btn, .danger-btn, .link-button, .link-btn, .stage-image, .skin-card, .theme-swatch,
+  .primary-btn, .danger-btn, .link-button, .link-btn, .inspector-photo, .skin-card, .theme-swatch,
   .pill, .slide-prev, .slide-next, .kbd-chip, [role="tab"], .status-footer .switch-button,
   .nav-rail button, .card-actions button, .category-row button, .segmented-control button,
   .view-toggles button, .menu-popover button, .set-filmstrip button
@@ -108,7 +107,7 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   background: transparent;
 }
 :where(main, dialog) button:not(:disabled):hover:where(:not(
-  .primary-btn, .danger-btn, .link-button, .link-btn, .stage-image, .skin-card, .theme-swatch,
+  .primary-btn, .danger-btn, .link-button, .link-btn, .inspector-photo, .skin-card, .theme-swatch,
   .pill, .slide-prev, .slide-next, .kbd-chip, [role="tab"], [aria-pressed="true"],
   .nav-rail button, .card-actions button, .category-row button, .status-footer .switch-button, .bulk-bar button
 )) {

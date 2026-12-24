@@ -66,22 +66,29 @@ export function PreviewFrame({ children }: { children: (size: PreviewSize) => Re
   </div>;
 }
 
-/** The preview of one file. A photo opens in the viewer, and a video plays in place. */
-export function FilePreview({ client, file, showIcons, onOpen, onSessionCheck }: {
+interface FilePreviewProps {
   client: ApiClient; file: FileRowDto; showIcons: boolean;
   /** Opens the large viewer. */
   onOpen: () => void;
   onSessionCheck?: () => void;
-}) {
+}
+
+/** The preview of one file, with the bar that sizes it. */
+export function FilePreview(props: FilePreviewProps) {
+  return <PreviewFrame>{size => <FileStage {...props} size={size} />}</PreviewFrame>;
+}
+
+/** One file as large as the preview. A photo opens in the viewer, and a video plays in place. */
+export function FileStage({ client, file, showIcons, onOpen, onSessionCheck, size }: FilePreviewProps & { size: PreviewSize }) {
   const [playing, setPlaying] = useState<DecimalId | null>(null);
   const position = useRef<(() => PlaybackPosition | undefined) | null>(null);
   const name = fileName(file);
   const video = file.content_type === "videos";
   const icon = <span className="inspector-tile">{!showIcons ? name : video ? <PlayIcon /> : <FileTypeIcon file={file} showIcons />}</span>;
-  return <PreviewFrame>{size => video && playing === file.file_id
+  return video && playing === file.file_id
     ? <MediaPlayer client={client} file={file} autoPlay details={false} position={position} onSessionCheck={() => onSessionCheck?.()} />
     : <button type="button" className="inspector-photo" data-preview="" data-medium={file.content_type} aria-label={(video ? "Play " : "Preview ") + name}
       title={video ? "Play here" : "Open in the viewer"} onClick={() => video ? setPlaying(file.file_id) : onOpen()}>
       {file.content_type === "photos" ? <PanePhoto client={client} file={file} size={size} /> :
-        video ? <VideoStill client={client} file={file} width={size.width}>{icon}</VideoStill> : icon}</button>}</PreviewFrame>;
+        video ? <VideoStill client={client} file={file} width={size.width}>{icon}</VideoStill> : icon}</button>;
 }

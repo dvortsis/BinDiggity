@@ -369,8 +369,8 @@ describe("BinDiggity browsing & grouping workspace", () => {
     expect(byLabel(root, "Details and Set inspector").querySelector('[role="alert"]')?.textContent).toContain("simulated hide failure");
 
     await clickAndFlush(button(root, "Close details"));
-    await clickAndFlush(button(root, "Categories"));
-    const categories = root.querySelector<HTMLElement>('section[aria-label="Categories"]')!;
+    await clickAndFlush(button(root, "Counts"));
+    const categories = root.querySelector<HTMLElement>('section[aria-label="Counts"]')!;
     setFieldValue(byLabel<HTMLSelectElement>(categories, "Category dimension"), "sender");
     await flushAsync();
     const bucketBtn = Array.from(categories.querySelectorAll(".facet-list button")).find((b) =>
@@ -417,7 +417,7 @@ describe("BinDiggity browsing & grouping workspace", () => {
     expect(byLabel(root, "Details view").getAttribute("aria-pressed")).toBe("true");
     expect(root.querySelector("table.data-table")).not.toBeNull();
 
-    setFieldValue(byLabel<HTMLSelectElement>(root, "Group by"), "Sequence");
+    setFieldValue(byLabel<HTMLSelectElement>(root, "Group by"), "sets");
     await flushAsync();
 
     // Inspect set 10 and invoke Lock Membership, Reject, Reorder, Split with CSRF.
@@ -431,8 +431,8 @@ describe("BinDiggity browsing & grouping workspace", () => {
 
     await disclose(root, "Name, tag and locks");
     const drawer = root.querySelector(".inspector-drawer")!;
-    await clickAndFlush(drawer.querySelector<HTMLButtonElement>('[aria-label="Next set photo"]')!);
-    expect(drawer.querySelector(".slide-position")?.textContent).toBe("2 / 2");
+    await clickAndFlush(drawer.querySelector<HTMLButtonElement>('[aria-label="Next file of the set"]')!);
+    expect(drawer.querySelector(".slide-position")?.textContent).toBe("2 of 2");
     await clickAndFlush(drawer.querySelector<HTMLButtonElement>(".set-retrieval button")!);
     await clickAndFlush([...drawer.querySelectorAll("button")].find(b => b.textContent?.startsWith("Confirm "))!);
     expect(calls.filter(c => c.url === "/api/v1/selections").at(-1)?.body).toEqual({
@@ -1538,7 +1538,7 @@ describe("keyboard-first workspace", () => {
     await clickAndFlush(byLabel(root, "Collapse the menu bar"));
     expect(bar.querySelector("button, select")).toBeNull();
     expect(controls(top()!)).toEqual(inBar);
-    for (const label of ["Content type", "View", "Filters", "Categories", "Grouping", "Save search", "Details", "Show the full menu bar"]) {
+    for (const label of ["Content type", "View", "Filters", "Counts", "Grouping", "Save search", "Details", "Show the full menu bar"]) {
       expect(top()!.querySelector(`:scope > button[aria-label="${label}"]`), label).toBeTruthy();
     }
     expect(pageTitle(root)).toBe("Discover");
@@ -1715,7 +1715,7 @@ describe("reversible and confirmed workspace actions", () => {
     }
     await clickAndFlush(byLabel(root, "Details for p1.jpg"));
     await confirm("Block", "Confirm Block file", "/api/v1/files/301/block", {});
-    setFieldValue(byLabel<HTMLSelectElement>(root, "Group by"), "Sequence");
+    setFieldValue(byLabel<HTMLSelectElement>(root, "Group by"), "sets");
     await flushAsync();
     for (const id of ["10", "11"]) await clickAndFlush(byLabel(root, "Select set Set " + id));
     await confirm("Merge sets…", "Confirm merge", "/api/v1/sets/merge", {target_set_id: "10", source_set_ids: ["11"]});

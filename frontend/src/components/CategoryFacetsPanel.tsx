@@ -1,8 +1,8 @@
 /// <reference types="vite/client" />
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { errorText, type ApiClient } from "../api";
 import { MEDIA_GROUP_KEYS } from "../contracts";
-import type { CategoryDeletePlanDto, ContentType, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope } from "../contracts";
+import type { CategoryDeletePlanDto, ContentType, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope, ThreadSortBy } from "../contracts";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
 import { ConfirmButton } from "./ConfirmButton";
 import { ChevronDownIcon } from "./Icons";
@@ -10,27 +10,41 @@ import { useOperation } from "./FileDetails";
 import { Modal } from "./interaction";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
 import { formatBytes, plural, senderName } from "./format";
+import { groupValueLabel, segments, withinGroup } from "./grouping";
+import { patternFact } from "./itemMenus";
 import { useLiveRefresh } from "./liveRefresh";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const dimensions: Record<FacetDimension, string> = {
-  content_type: "File type", extension: "Extension", group_name: "Group", sender: "Sender",
-  age_bucket: "Age", date_day: "Date", size_bucket: "Size", completeness: "Completeness",
+  sender: "Sender", subject_pattern: "Subject pattern", group_name: "Newsgroup", date_day: "Date", date_month: "Month",
+  extension: "Extension", content_type: "File type", size_bucket: "Size", age_bucket: "Age", completeness: "Completeness",
   availability: "Availability", set_tag: "Set tag", set_status: "Set status", ...MEDIA_GROUP_LABELS,
 };
 
 const mediaKeys: readonly string[] = MEDIA_GROUP_KEYS;
 /** Media categories hold raw numbers, such as 23976 for 23.976 fps. */
 export function bucketLabel(key: string, bucket: { value: string | null; label: string }): string {
+  if (key === "date_day" || key === "date_month") return groupValueLabel(key, bucket.value, bucket.label);
   return bucket.value !== null && mediaKeys.includes(key) ? formatMediaValue(key as FacetDimension & MediaGroupKey, bucket.label) : bucket.label;
 }
 
-export function groupedFilter({ ast, phrase, branch }: BrowseQuery, content_type: ContentType | null) {
+/** What the values of each attribute are called, for the line that counts them. */
+const VALUES: Partial<Record<FacetDimension, [string, string]>> = { sender: ["sender", "senders"], subject_pattern: ["subject", "subjects"], group_name: ["newsgroup", "newsgroups"],
+  date_day: ["day", "days"], date_month: ["month", "months"], extension: ["extension", "extensions"], set_tag: ["tag", "tags"] };
+const ORDERS = [
+  { id: "most", label: "Most files", sort_by: "count", ascending: false }, { id: "largest", label: "Largest", sort_by: "total_bytes", ascending: false },
+  { id: "newest", label: "Newest file", sort_by: "latest_date", ascending: false }, { id: "name", label: "Name, A–Z", sort_by: "label", ascending: true },
+  { id: "fewest", label: "Fewest files", sort_by: "count", ascending: true },
+] as const satisfies readonly { id: string; label: string; sort_by: ThreadSortBy; ascending: boolean }[];
+/** Read at first, and added by each "Show more". */
+const PAGE = 100;
+
+export function groupedFilter({ ast, phrase, branch, within }: BrowseQuery, content_type: ContentType | null) {
   const member_selector: MemberExpr | null = branch && ast.member_selector
     ? { node: "and", value: [ast.member_selector, branch] } : branch ?? ast.member_selector;
   return { scope: ast.scope, content_type, member_selector, search_phrase: phrase.trim() || null,
     hide_known_incomplete: ast.hide_known_incomplete, evaluated_at_utc_secs: ast.evaluated_at_utc_secs,
-    timezone_offset_secs: ast.timezone_offset_secs };
+    timezone_offset_secs: ast.timezone_offset_secs, ...(within?.length && { within: segments(within) }) };
 }
 
 export interface CategoryContext {
@@ -157,21 +171,33 @@ interface FacetProps {
 }
 
 export function CategoryFacetsPanel({ open, ...props }: FacetProps & { open: boolean }) {
-  const [dimension, setDimension] = useState<FacetDimension>("content_type");
+  const [dimension, setDimension] = useState<FacetDimension>("sender");
+  const [order, setOrder] = useState<typeof ORDERS[number]["id"]>("most");
+  const [draft, setDraft] = useState("");
+  const [containing, setContaining] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setContaining(draft.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [draft]);
   const [revision, refresh] = useState(0);
   const undo = useUndoNotice();
   const currentType = props.query.ast.content_type;
   useEffect(() => {
-    setDimension(old => mediaKeys.includes(old) && !mediaGroupsFor(currentType).includes(old as MediaGroupKey) ? "content_type" : old);
+    setDimension(old => mediaKeys.includes(old) && !mediaGroupsFor(currentType).includes(old as MediaGroupKey) ? "sender" : old);
   }, [currentType]);
   const contentType = dimension === "content_type" ? null : props.query.ast.content_type;
-  const request = JSON.stringify({ ...groupedFilter(props.query, contentType), dimensions: [dimension] });
-  return <>{open && <section className="category-panel panel" aria-label="Categories">
-      <div className="panel-toolbar"><label className="pill pill-select"><span className="pill-label">Show by</span>
+  const request = JSON.stringify({ ...groupedFilter(props.query, contentType), dimensions: [dimension],
+    sort_by: ORDERS.find(o => o.id === order)!.sort_by, ascending: ORDERS.find(o => o.id === order)!.ascending, containing: containing || null });
+  return <>{open && <section className="category-panel panel" aria-label="Counts">
+      <div className="panel-toolbar"><label className="pill pill-select"><span className="pill-label">Count by</span>
         <select aria-label="Category dimension" value={dimension} onChange={e => setDimension(e.target.value as FacetDimension)}>{Object.entries(dimensions).filter(([key]) => !mediaKeys.includes(key) ||
         mediaGroupsFor(props.query.ast.content_type).includes(key as MediaGroupKey)).map(([key, text]) =>
           <option key={key} value={key}>{text}</option>)}</select><ChevronDownIcon size={16} /></label>
-        <p className="muted">Hide and Block apply to your whole catalog, also to files that arrive later. Delete removes the files that match now.</p></div>
+        <label className="pill pill-select"><span className="pill-label">Order</span><select aria-label="Order of the counts" value={order} onChange={e => setOrder(e.target.value as typeof order)}>
+          {ORDERS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}</select><ChevronDownIcon size={16} /></label>
+        <input type="search" className="facet-search" aria-label="Find in the counts" placeholder={`Find a ${VALUES[dimension]?.[0] ?? "value"}`} value={draft} onChange={e => setDraft(e.target.value)} />
+        </div>
+      <p className="muted">Click a name to see only its files. Hide and Block apply to your whole catalog, also to files that arrive later. Delete removes the files that match now.</p>
       <FacetBuckets key={JSON.stringify([request, props.snapshot, revision])} {...props} dimension={dimension}
         request={request} contentType={contentType} scope={props.query.ast.scope}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} onRefresh={() => { refresh(n => n + 1); props.onRefresh(); }} />
@@ -179,36 +205,42 @@ export function CategoryFacetsPanel({ open, ...props }: FacetProps & { open: boo
 }
 
 function named(result: FacetQueryResponse, dimension: FacetDimension): FacetBucketDto[] {
-  return (result.facets.find(group => group.dimension === dimension)?.buckets ?? []).map(bucket => ({ ...bucket, label: bucketLabel(dimension, bucket) }));
+  return (result.facets.find(group => group.dimension === dimension)?.buckets ?? []).map(bucket => ({ ...bucket, label: bucketLabel(dimension, bucket),
+    predicate: dimension === "subject_pattern" ? patternFact(bucket.value)?.expr ?? null : bucket.predicate }));
 }
 
 function FacetBuckets(props: FacetProps & CategoryContext & { request: string; dimension: FacetDimension }) {
   const { client, request, dimension, query, onQueryChange } = props;
   const [buckets, setBuckets] = useState<FacetBucketDto[]>();
+  const [total, setTotal] = useState(0);
+  const [limit, setLimit] = useState(PAGE);
   const [limitToFilters, setLimitToFilters] = useState(false);
   const [checked, setChecked] = useState<FacetBucketDto[]>([]);
   const [error, setError] = useState("");
   const [attempt, retry] = useState(0);
+  const read = (count: number) => client.queryFacets({ ...JSON.parse(request), limit: count });
+  function show(result: FacetQueryResponse) {
+    const next = named(result, dimension);
+    setBuckets(next);
+    setTotal(result.facets.find(group => group.dimension === dimension)?.total_values ?? next.length);
+    setChecked(old => old.flatMap(bucket => next.find(b => b.value === bucket.value) ?? []));
+  }
   useEffect(() => {
     let active = true;
     setError("");
-    const read = async () => {
-      let result = await client.queryFacets(JSON.parse(request));
+    const wait = async () => {
+      let result = await read(limit);
       // Each request waits on the server until the counts are ready or ten seconds have passed.
-      while (active && result.pending) result = await client.queryFacets(JSON.parse(request));
+      while (active && result.pending) result = await read(limit);
       return result;
     };
-    read().then(result => {
-      if (active) setBuckets(named(result, dimension));
-    }).catch(err => { if (active) setError(errorText(err, "Could not load categories.")); });
+    wait().then(result => { if (active) show(result); }).catch(err => { if (active) setError(errorText(err, "Could not load the counts.")); });
     return () => { active = false; };
-  }, [client, request, dimension, attempt]);
+  }, [client, request, dimension, attempt, limit]);
   const { request: refresh } = useLiveRefresh(async () => {
-    const result = await client.queryFacets(JSON.parse(request));
+    const result = await read(limit);
     if (result.pending) return false;
-    const next = named(result, dimension);
-    setBuckets(next);
-    setChecked(old => old.flatMap(bucket => next.find(b => JSON.stringify(b.value) === JSON.stringify(bucket.value)) ?? []));
+    show(result);
     return true;
   }, !!buckets && !error);
   const tick = useRef(props.catalogTick);
@@ -226,25 +258,35 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
     onQueryChange({ ...query, ast: { ...query.ast, content_type },
       branch: (!multiple || limitToFilters) && query.branch ? { node: "and", value: [query.branch, branch] } : branch });
   }
+  const subjects = dimension === "subject_pattern";
+  /** A subject pattern is no filter, but the list can be limited to exactly its files. */
+  function showOnly(bucket: FacetBucketDto) {
+    if (subjects) onQueryChange(withinGroup(query, { key: "subject_pattern", value: bucket.value, set_id: null, label: bucket.label })); else filter([bucket]);
+  }
+  const most = Math.max(1, ...(buckets ?? []).map(bucket => bucket.file_count));
+  const [one, many] = VALUES[dimension] ?? ["value", "values"];
+  const note = subjects ? { policyScopeNote: "The rule goes by the text, so it covers every subject that contains it." } : {};
   return <>
     {error ? <p role="alert">{error} <button onClick={() => retry(n => n + 1)}>Retry</button></p>
-      : !buckets ? <p role="status">Loading categories…</p> : !buckets.length && <p>No matching categories.</p>}
+      : !buckets ? <p role="status">Counting…</p> : !buckets.length && <p>Nothing to count here.</p>}
     {!!checked.length && <div className="category-bar" role="group" aria-label="Selected categories">
       <strong>{checked.length} selected</strong>{(dimension !== "content_type" || checked.length === 1) &&
         <button title={limitToFilters ? "Narrow the current branch" : "Replace the current branch with the selected categories"} onClick={() => filter(checked, true)}>Filter selected</button>}
-      <CategoryActions {...props} multiple limitToFilters={limitToFilters} predicates={checked.map(b => b.predicate!)} label={checked.map(b => b.label).join(", ")} />
+      <CategoryActions {...props} {...note} multiple limitToFilters={limitToFilters} predicates={checked.map(b => b.predicate!)} label={checked.map(b => b.label).join(", ")} />
       {(query.branch || query.ast.member_selector || query.ast.hide_known_incomplete || props.contentType) &&
         <label className="check-label"><input type="checkbox" checked={limitToFilters} onChange={e => setLimitToFilters(e.target.checked)} />
           Only files that also match my filters</label>}
     </div>}
-    <ul className="facet-list">{buckets?.map(bucket => <li key={JSON.stringify(bucket.value)}>
+    {!!buckets?.length && <p className="facet-total">{plural(Math.max(total, buckets.length), one, many)}</p>}
+    <ul className="facet-list">{buckets?.map(bucket => <li key={JSON.stringify(bucket.value)} style={{ "--share": bucket.file_count / most } as CSSProperties}>
       {bucket.predicate && <input type="checkbox" aria-label={"Select " + bucket.label} checked={checked.includes(bucket)}
         onChange={e => setChecked(e.target.checked ? [...checked, bucket] : checked.filter(b => b !== bucket))} />}
-      {bucket.predicate ? <button type="button" className="link-button" data-menu-label="Show only these" title={bucket.label} aria-label={bucket.label} onClick={() => filter([bucket])}>
+      {bucket.predicate || (subjects && bucket.value) ? <button type="button" className="link-button" data-menu-label="Show only these" title={bucket.label} aria-label={bucket.label} onClick={() => showOnly(bucket)}>
         {dimension === "sender" ? senderName(bucket.label) : bucket.label}</button> : <span>{bucket.label}</span>}
       <span className="item-count">{plural(bucket.file_count, "file")}</span>
       <span className="item-size">{bucket.total_known_bytes > 0 && formatBytes(bucket.total_known_bytes)}</span>
-      {bucket.predicate && <CategoryActions {...props} predicates={[bucket.predicate]} label={bucket.label} />}
+      {bucket.predicate && <CategoryActions {...props} {...note} predicates={[bucket.predicate]} label={bucket.label} />}
     </li>)}</ul>
+    {!!buckets && buckets.length < total && <button type="button" className="quiet-btn" onClick={() => setLimit(buckets.length + PAGE)}>Show more ({(total - buckets.length).toLocaleString()} left)</button>}
   </>;
 }

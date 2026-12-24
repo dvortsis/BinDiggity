@@ -4,7 +4,10 @@ entries:
   status: partial
   tests:
   - "frontend/src/components/SchedulePanel.test.tsx::adds, orders and removes sort keys and keeps the focus in the list (PRD-003)"
-  gap: Sort keys and thread levels are fully configurable, but the Group by buttons offer four fixed groupings.
+  - "frontend/src/components/GroupsAndSets.test.tsx::groups by two attributes on the server, with the counts of whole groups"
+  - "frontend/src/components/GroupsAndSets.test.tsx::counts by subject, and shows exactly the files of one"
+  - crates/server/tests/phase3_browsing_grouping_gate.rs::grouped_lists_counts_and_hand_made_sets_over_http
+  gap: Results group by at most two attributes, and the threaded view by six. A saved search does not keep how the results were grouped.
 - id: PRD-004
   status: partial
   tests:

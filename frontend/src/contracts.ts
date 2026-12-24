@@ -193,6 +193,9 @@ export interface QueryResponse extends CountState {
   next_cursor: string | null;
   items: (FileRowDto | SetRowDto)[];
   hierarchy: HierarchyGroup[];
+  /** Only for a grouped list. */
+  headings?: GroupHeadingDto[];
+  total_groups?: number;
 }
 
 export type ActionKind =
@@ -288,7 +291,7 @@ export interface GroupRemovalOutcomeDto {
   meta: QueryPublicationMeta;
 }
 
-export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "date_day" |
+export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "subject_pattern" | "date_day" | "date_month" |
   "age_bucket" | "size_bucket" | "completeness" | "availability" | "set_status" | "set_tag" | MediaGroupKey;
 
 export interface FacetBucketDto {
@@ -303,6 +306,8 @@ export interface FacetBucketDto {
 export interface FacetGroupDto {
   dimension: FacetDimension;
   buckets: FacetBucketDto[];
+  /** How many values there are, also those that this answer leaves out. */
+  total_values?: number;
 }
 
 interface GroupedQueryFilter {
@@ -313,11 +318,19 @@ interface GroupedQueryFilter {
   hide_known_incomplete: boolean;
   evaluated_at_utc_secs: number;
   timezone_offset_secs: number;
+  /** Only files in these groups. */
+  within?: ThreadPathSegment[];
 }
 
 export interface FacetQueryRequest extends GroupedQueryFilter {
   dimensions: FacetDimension[];
   limit?: number;
+  offset?: number;
+  /** Most files first unless given. */
+  sort_by?: ThreadSortBy;
+  ascending?: boolean;
+  /** Only values that contain this text. */
+  containing?: string | null;
 }
 
 export interface FacetQueryResponse {
@@ -380,6 +393,48 @@ export interface ThreadPathSegment {
   key: ThreadGroupKey;
   value: string | null;
   set_id: DecimalId | null;
+}
+
+/** A heading above files that have a value in common. */
+export interface GroupHeadingDto extends ThreadPathSegment {
+  /** Names the group. It stays the same on every page and after a crawl. */
+  path: string[];
+  label: string;
+  /** Files that share their value with no other file. */
+  single: boolean;
+  /** Counts every file of the group, not only those on the page. */
+  file_count: number;
+  total_known_bytes: number;
+  latest_post_date_utc: number | null;
+  predicate: MemberExpr | null;
+  /** The heading stands before this item of the page. */
+  at: number;
+  closed: boolean;
+  /** The group began on an earlier page. */
+  continued: boolean;
+}
+
+export interface GroupedListOptions {
+  /** At most two. Without any, the answer is a plain list of the files in `within`. */
+  levels: ThreadLevelSpec[];
+  within: ThreadPathSegment[];
+  evaluated_at_utc_secs: number;
+  timezone_offset_secs: number;
+  /** Whether groups are closed, except those that `toggled` names. */
+  closed?: boolean;
+  toggled?: string[][];
+}
+
+/** A set that a file belongs to. */
+export interface FileSetDto {
+  set_id: DecimalId;
+  title: string | null;
+  content_type: ContentType;
+  /** Put together by the user, not found automatically. */
+  hand_made: boolean;
+  files: number;
+  /** Which of these files this one is, from 1. */
+  position: number;
 }
 
 export interface ThreadBranchNodeDto extends ThreadPathSegment, FacetBucketDto {

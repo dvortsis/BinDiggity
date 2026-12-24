@@ -138,6 +138,7 @@ impl SqliteCatalog {
         &self,
         file_ids: &[FileId],
         title: Option<&str>,
+        tag: Option<&str>,
     ) -> Result<(SetId, QueryPublicationMeta), ContractError> {
         let ids: BTreeSet<FileId> = file_ids.iter().copied().collect();
         if ids.len() > MAX_SET_FILES {
@@ -154,8 +155,8 @@ impl SqliteCatalog {
                 .or_else(|| shared_title(&files));
             let set = alloc_monotonic_ids(tx, "set_id", 1)?;
             tx.execute(
-                "INSERT INTO sets(set_id,title,content_type,user_confirmed,created_revision) VALUES(?,?,?,1,?)",
-                params![set, title, kind, revision],
+                "INSERT INTO sets(set_id,title,content_type,set_tag,user_confirmed,created_revision) VALUES(?,?,?,?,1,?)",
+                params![set, title, kind, tag.map(str::trim).filter(|t| !t.is_empty()), revision],
             )
             .and_then(|_| {
                 tx.execute(

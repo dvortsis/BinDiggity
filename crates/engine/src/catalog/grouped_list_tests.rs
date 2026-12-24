@@ -441,7 +441,7 @@ fn cross_posts_are_listed_once_and_bad_requests_are_refused() {
 
     // Files of a set follow its own sequence.
     let photos: Vec<_> = flat(cat, &list).iter().map(|f| f.file_id).take(3).collect();
-    let (set, _) = cat.create_set(&photos, Some("Chosen")).unwrap();
+    let (set, _) = cat.create_set(&photos, Some("Chosen"), None).unwrap();
     let sequence = [photos[2], photos[0], photos[1]];
     cat.reorder_set_members(set, &sequence).unwrap();
     let sort = sorted(AttributeKey::PostDateUtc, SortDirection::Desc);

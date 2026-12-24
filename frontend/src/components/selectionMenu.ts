@@ -2,7 +2,7 @@ import type { ApiClient } from "../api";
 import type { DecimalId } from "../contracts";
 import type { MenuEntries } from "./contextMenu";
 import { plural } from "./format";
-import { BanIcon, CloseIcon, DownloadIcon, EyeOffIcon, TrashIcon } from "./Icons";
+import { BanIcon, CloseIcon, DownloadIcon, EyeOffIcon, LayersIcon, TrashIcon } from "./Icons";
 import type { UndoNotice } from "./UndoToast";
 
 /** Each file gets a rule of its own, which takes the server a moment. */
@@ -18,6 +18,7 @@ export interface SelectionMenuProps {
   disabled: boolean;
   onDownload: () => void;
   onPreset?: () => void;
+  onCollect?: () => void;
   onExportNzb: () => void;
   onExportCsv?: () => void;
   onDeleteCopies: () => void;
@@ -35,6 +36,8 @@ export function selectionEntries({ client, count, fileIds, disabled, ...on }: Se
     on.onPreset && { label: "Download with a preset…", disabled, run: on.onPreset },
     { label: "Export as NZB", disabled, run: on.onExportNzb },
     on.onExportCsv && { label: "Export the list as CSV", disabled, run: on.onExportCsv },
+    "separator",
+    on.onCollect && { label: "Put together in a set…", icon: LayersIcon, disabled, run: on.onCollect },
     "separator",
     some && { label: `Hide ${what}`, icon: EyeOffIcon, disabled, run: async () => {
       for (const id of some) await client.hideFile(id);

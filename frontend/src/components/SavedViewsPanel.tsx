@@ -5,6 +5,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { readSavedQuery } from "./queryValidation";
+import { groupExpr } from "./itemMenus";
 import { describeSearch, type BrowseQuery } from "./BrowseQueryControls";
 import { watchInput, WatchesPanel } from "./WatchesPanel";
 import { humanizeKey } from "./ThemesSettings";
@@ -43,9 +44,10 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   const existingSearch = kind === "search" ? searches.data?.searches.find(s => s.name === title) : undefined;
   const existingScope = kind === "collection" ? scopes.data?.scopes.find(s => s.name === title) : undefined;
   const existingId = existingSearch?.search_id ?? existingScope?.scope_id;
-  const blocked = kind === "watch" && query.ast.set_gate ? "Remove the set filter from the search first. A watch checks single files." : "";
+  const blocked = kind === "watch" && query.ast.set_gate ? "Remove the set filter from the search first. A watch checks single files."
+    : kind === "watch" && query.within?.some(group => !groupExpr(group)) ? "Remove the chosen group from the search first. A watch cannot look for it." : "";
   const saveDisabled = op.busy || !title || !!blocked || (kind === "search" ? !searches.data : kind === "collection" && !scopes.data);
-  const omitted = kind !== "watch" && [query.phrase && "the search words", query.branch && "the chosen category"].filter(Boolean).join(" and ");
+  const omitted = kind !== "watch" && [query.phrase && "the search words", query.branch && "the chosen category", query.within?.length && "the chosen group"].filter(Boolean).join(" and ");
 
   function load(json: string, layout: string, threadConfig?: string | null) {
     void op.run(async () => onLoad(readSavedQuery(json), ["grid", "details", "threaded", "gallery"].includes(layout) ? layout as Presentation : "grid", threadConfig ?? null));

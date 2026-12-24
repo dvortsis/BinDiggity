@@ -8,24 +8,23 @@ const MAX_SETTLING = 12;
 /** Screens kept drawn above and below the visible one. */
 const MARGIN = 1.5;
 
-export interface Block { start: number; end: number; rows: number; headings: number }
+export interface Block { start: number; end: number; rows: number }
 
-/** Splits items into blocks that each begin on a new row of a grid with this many columns. */
-export function splitBlocks(count: number, columns: number, hasHeading: (index: number) => boolean): Block[] {
+/** Splits items into blocks that each begin on a new row of a grid with this many columns. A wide item has a row to itself. */
+export function splitBlocks(count: number, columns: number, isWide: (index: number) => boolean): Block[] {
   const blocks: Block[] = [];
   let block: Block | null = null;
   let column = 0;
   for (let index = 0; index < count; index++) {
-    const heading = hasHeading(index);
-    if (heading) column = 0;
+    const wide = isWide(index);
+    if (wide) column = 0;
     if (!block || (column === 0 && block.end - block.start >= BLOCK_ITEMS)) {
-      block = { start: index, end: index, rows: 0, headings: 0 };
+      block = { start: index, end: index, rows: 0 };
       blocks.push(block);
     }
-    if (heading) block.headings++;
     if (column === 0) block.rows++;
     block.end = index + 1;
-    column = (column + 1) % columns;
+    column = wide ? 0 : (column + 1) % columns;
   }
   return blocks;
 }
@@ -52,20 +51,22 @@ export function useViewportCheck(check: (moved: boolean) => void) {
 /** The height of a row for each kind of list, so that a reloaded list keeps its scroll position. */
 const rowHeights = new Map<string, number>();
 
+const NONE = () => false;
+
 /**
  * Draws only the rows near the screen, and empty space of the same height for the others, so that
  * a page of thousands of files stays as quick as a short one. `pinned` is always drawn, because it
  * holds the keyboard focus.
  */
-export function LongList<T>({ kind, table = false, items, itemKey, headings, render, pinned, className, style }: {
+export function LongList<T>({ kind, table = false, items, itemKey, isWide = NONE, render, pinned, className, style }: {
   /** Lists of one kind have rows of about the same height. */
   kind: string;
   /** Draws a table body, and not a list that may be a grid. */
   table?: boolean;
   items: readonly T[];
   itemKey: (item: T) => string;
-  /** The items that `render` draws a heading element in front of. */
-  headings: ReadonlyMap<T, unknown>;
+  /** Items that take a whole row of a grid, such as headings. */
+  isWide?: (item: T) => boolean;
   render: (item: T, index: number) => ReactNode;
   pinned: number;
   className?: string;
@@ -76,10 +77,10 @@ export function LongList<T>({ kind, table = false, items, itemKey, headings, ren
   const layout = useRef({ columns: 1, width: 0, gap: 0, first: 0, last: 0, heights: new Map<string, number>(), row: 0, settling: 0 });
   // The values that this render draws with. The check below compares the page with them.
   const { columns, first: drawnFirst, last: drawnLast } = layout.current;
-  const blocks = useMemo(() => splitBlocks(items.length, columns, index => headings.has(items[index])), [items, headings, columns]);
+  const blocks = useMemo(() => splitBlocks(items.length, columns, index => isWide(items[index])), [items, isWide, columns]);
   const whole = items.length <= WINDOW_ABOVE;
   const rowHeight = layout.current.row || rowHeights.get(kind) || (table ? 53 : 300);
-  const blockKey = (block: Block) => itemKey(items[block.start]) + "/" + (block.end - block.start) + "/" + block.headings;
+  const blockKey = (block: Block) => itemKey(items[block.start]) + "/" + (block.end - block.start) + "/" + block.rows;
   const heightOf = (block: Block) => layout.current.heights.get(blockKey(block)) ?? block.rows * rowHeight;
   const pinnedBlock = blocks.findIndex(block => pinned >= block.start && pinned < block.end);
   const drawn = (index: number) => whole || index === pinnedBlock || (index >= drawnFirst && index <= drawnLast);
@@ -100,7 +101,7 @@ export function LongList<T>({ kind, table = false, items, itemKey, headings, ren
       if (state.settling++ < MAX_SETTLING) redraw(); // The blocks begin on other rows now. Measure them after they are drawn again.
       return;
     }
-    // Measure what is drawn. Each block has one element for each item and heading; the others have one spacer for each run.
+    // Measure what is drawn. Each block has one element for each item; the others have one spacer for each run.
     let child = element.firstElementChild as HTMLElement | null;
     for (let i = 0; i < blocks.length && child;) {
       if (!drawn(i)) {
@@ -111,7 +112,7 @@ export function LongList<T>({ kind, table = false, items, itemKey, headings, ren
       const block = blocks[i];
       const top = child;
       let bottom = child;
-      for (let n = block.end - block.start + block.headings; n > 0 && child; n--) {
+      for (let n = block.end - block.start; n > 0 && child; n--) {
         bottom = child;
         child = child.nextElementSibling as HTMLElement | null;
       }

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ApiClient, ApiError, arrayField, errorText } from "./api";
 import {
   buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type BookmarkDto, type CompactEndedDto, type ContentType,
-  type DecimalId, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec, type WatchNoticeDto,
+  type DecimalId, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec, type ThreadPathSegment, type WatchNoticeDto,
 } from "./contracts";
 import { compactResult } from "./components/CompactPanel";
 import { type AppearancePreferences, applyAppearanceToDocument, loadAppearancePreferences, saveAppearancePreferences } from "./skins";
@@ -15,6 +15,7 @@ import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./compon
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { ContextMenuHost } from "./components/contextMenu";
 import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
+import { segments } from "./components/grouping";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
 import { MediaViewerDialog } from "./components/MediaViewerDialog";
 import { fileName } from "./components/FileDetails";
@@ -119,6 +120,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
   const [counts, setCounts] = useState<Partial<Record<ContentType, number>>>();
   const { scope, member_selector, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs } = query.ast;
   const { phrase, branch } = query;
+  const within = JSON.stringify(segments(query.within));
   useEffect(() => {
     if (!autoLoad || typeof client.queryFacets !== "function") return;
     let current = true;
@@ -128,6 +130,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
       scope, content_type: null, search_phrase: phrase || null,
       member_selector: selector && branchFilter ? { node: "and", value: [selector, branchFilter] } : selector ?? branchFilter,
       hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, dimensions: ["content_type"],
+      ...(within !== "[]" && { within: JSON.parse(within) as ThreadPathSegment[] }),
     }).then(result => {
       if (!current) return;
       const facet = result.facets.find(group => group.dimension === "content_type");
@@ -140,7 +143,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
       setCounts(next);
     }).catch(() => { if (current) setCounts(undefined); });
     return () => { current = false; };
-  }, [client, autoLoad, scope, phrase, member_selector, branch, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, revision]);
+  }, [client, autoLoad, scope, phrase, member_selector, branch, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, within, revision]);
   return counts;
 }
 
@@ -347,6 +350,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const selected = selection?.snapshot === snapshot ? selection.ids : [];
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [item, setItem] = useState<InspectorItem | null>(null);
+  const [setStart, setSetStart] = useState<{ set: DecimalId; file: DecimalId } | null>(null);
   const [viewer, setViewer] = useState<{file: FileRowDto; sequence?: readonly FileRowDto[]; setId?: DecimalId; resume?: ViewerState} | null>(null);
   const [viewerDocked, setViewerDocked] = useState(false);
   const [protect, setProtect] = useState<FileRowDto | null>(null);
@@ -460,9 +464,13 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     else { setTransferTab(tab); navigate("downloads"); }
   }
   function viewJob(id: DecimalId) { showTransfers("Queue"); setDownloadFilter(false); setFocusJob(id); }
-  function changeQuery(next: BrowseQuery) { setItem(null); setInspectorOpen(false); setSelection(null); setQuery(next); }
+  function changeQuery(next: BrowseQuery) {
+    // Another grouping shows the same files, so what is selected and inspected stays.
+    if (selectionQueryKey(next) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
+    setQuery(next);
+  }
   function browseScope(scope: QueryScope, type = query.ast.content_type) {
-    changeQuery({ ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null });
+    changeQuery({ ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null, levels: query.levels });
     const target = isBrowseSection(section) ? section : "discover";
     leave(target); setSection(target);
   }
@@ -479,9 +487,16 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   }
   function openViewer(file: FileRowDto, sequence?: readonly FileRowDto[], setId?: DecimalId) { setViewer({ file, sequence, setId }); }
   function inspect(next: InspectorItem) { setItem(next); setInspectorOpen(true); }
-  function inspectSet(id: DecimalId) {
-    inspect(page.result?.items.find((r): r is SetRowDto => "set_id" in r && r.set_id === id) ??
-      { set_id: id, content_type: query.ast.content_type });
+  function inspectSet(id: DecimalId, file?: DecimalId) {
+    setSetStart(file === undefined ? null : { set: id, file });
+    const listed = page.result?.items.find((r): r is SetRowDto => "set_id" in r && r.set_id === id);
+    const content_type = query.ast.content_type;
+    inspect(listed ?? { set_id: id, content_type });
+    // A list of files does not say what their sets are called. The files of the set are shown meanwhile.
+    if (!listed) client.queryCatalog({ ast: { ...buildDefaultQueryAst(content_type), projection: "sets", scope: { scope: "set", value: id } } }).then(({ items }) => {
+      const found = items.find((r): r is SetRowDto => "set_id" in r && r.set_id === id);
+      if (found && mounted.current) setItem(now => now && "set_id" in now && !("file_id" in now) && now.set_id === id ? found : now);
+    }).catch(() => { /* The set keeps its number for a name. */ });
   }
   async function jump(bookmark: BookmarkDto) {
     const version = ++jumpRequest.current;
@@ -530,7 +545,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     } catch (err) { setStatus(errorText(err, `Could not open ${fileName(file)}.`)); }
   }
   async function openSetAs(how: SetClick, set: SetTarget) {
-    if (how === "pane") inspectSet(set.set_id);
+    if (how === "pane") { uncover(); if (!browsing) navigate("discover"); inspectSet(set.set_id); }
     else if (how === "files") changeQuery({ ...query, branch: null, ast: { ...query.ast, projection: "files", scope: { scope: "set", value: set.set_id } } });
     else if (how === "viewer") {
       try {
@@ -546,7 +561,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     page.result?.items.find(r => "set_id" in r && r.set_id === item.set_id) ?? item : item;
   const browsing = isBrowseSection(section);
   const jobsError = "jobsError" in transfers && typeof transfers.jobsError === "string" ? transfers.jobsError : transfers.errors;
-  const menuServices = { ...actions, clicks, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
+  const menuServices = { ...actions, clicks, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
     uncover();
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
@@ -560,7 +575,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
-    scrollKey={browsing ? selectionQueryKey(query) + "/" + (page.pageNumber ?? 1) : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
+    scrollKey={browsing ? selectionQueryKey(query) + JSON.stringify(query.levels ?? []) + "/" + (page.pageNumber ?? 1) : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
@@ -570,7 +585,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     </>}
     drawer={<InspectorDrawer {...actions} open={inspectorOpen} item={inspectedItem} contentType={query.ast.content_type}
       showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer} onSessionCheck={checkMediaSession}
-      onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} onTransfers={viewJob} onOpenQueue={() => showTransfers("Queue")}
+      onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} setStart={setStart} onTransfers={viewJob} onOpenQueue={() => showTransfers("Queue")}
       groupName={query.ast.scope.scope === "group" ? groups.data?.groups.find(g => g.group_id === (query.ast.scope as {value: string}).value)?.group_name : undefined} />}>
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={viewJob}

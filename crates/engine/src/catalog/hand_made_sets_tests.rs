@@ -16,7 +16,18 @@ fn chosen_files_stay_together_and_return_when_the_set_ends() {
     assert_eq!(before.len(), 2);
 
     let chosen = ids(&[garden[3], trains[0], garden[1], garden[1]]);
-    let (made, _) = fx.db.create_set(&chosen, Some("  Best of  ")).unwrap();
+    let (made, _) = fx
+        .db
+        .create_set(&chosen, Some("  Best of  "), Some(" My sets "))
+        .unwrap();
+    let tag: String = (fx.db.checkout_reader().unwrap())
+        .query_row(
+            "SELECT set_tag FROM sets WHERE set_id=?",
+            [made.get()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tag, "My sets");
     // A set of one file ends. The chosen ones follow their names.
     assert_eq!(
         fx.titles(),
@@ -110,13 +121,13 @@ fn a_set_takes_its_title_from_the_files_and_refuses_mixed_kinds() {
     let mut fx = Fixture::new("hand-refused");
     let garden = fx.post("garden party", &["1.jpg", "2.jpg"]);
     let clip = fx.add("videos", LLOYD, "garden party - 1.mp4", "1.mp4");
-    let (made, _) = fx.db.create_set(&ids(&garden), None).unwrap();
+    let (made, _) = fx.db.create_set(&ids(&garden), None, None).unwrap();
     assert_eq!(fx.titles()[0].0, "garden party");
     let revision = fx.db.current_publication_meta().unwrap();
     for result in [
-        fx.db.create_set(&ids(&[garden[0], clip]), None).err(),
-        fx.db.create_set(&[], None).err(),
-        fx.db.create_set(&ids(&[999]), None).err(),
+        fx.db.create_set(&ids(&[garden[0], clip]), None, None).err(),
+        fx.db.create_set(&[], None, None).err(),
+        fx.db.create_set(&ids(&[999]), None, None).err(),
         fx.db.add_set_members(made, &ids(&[clip])).err(),
         fx.db.add_set_members(SetId(999), &ids(&garden)).err(),
     ] {
@@ -127,7 +138,7 @@ fn a_set_takes_its_title_from_the_files_and_refuses_mixed_kinds() {
     // A file can be in several sets that the user made.
     let (second, _) = fx
         .db
-        .create_set(&ids(&garden[..1]), Some("Second"))
+        .create_set(&ids(&garden[..1]), Some("Second"), None)
         .unwrap();
     let sets = fx.db.sets_of_file(FileId(garden[0])).unwrap();
     assert_eq!(

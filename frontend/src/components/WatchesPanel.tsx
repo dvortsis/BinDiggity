@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { DecimalId, MemberExpr, ReviewItemDto, WatchDto, WatchPayload } from "../contracts";
+import { groupExpr } from "./itemMenus";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { ConfirmButton } from "./ConfirmButton";
 import { ChevronDownIcon } from "./Icons";
@@ -10,7 +11,7 @@ import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 
 /** A watch checks files, so a set view is watched through its files. */
 export function watchInput(query: BrowseQuery, name: string, include_existing: boolean): WatchPayload {
-  const parts = [query.ast.member_selector, query.branch].filter((part): part is MemberExpr => part !== null);
+  const parts = [query.ast.member_selector, query.branch, ...(query.within ?? []).map(groupExpr)].filter((part): part is MemberExpr => part !== null);
   return { name, include_existing, search_phrase: query.phrase.trim() || null, query_ast: { ...query.ast, projection: "files",
     member_selector: parts.length > 1 ? { node: "and", value: parts } : parts[0] ?? null } };
 }
