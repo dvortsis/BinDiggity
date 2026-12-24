@@ -218,16 +218,15 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
   z-index: var(--z-drawer);
 }
 /* Arrows to the top and the bottom of a long page, above its lower right corner. */
-.jump-buttons { grid-area: main; align-self: end; justify-self: end; z-index: 4; display: grid; gap: var(--space-2); margin: 0 24px 16px 0; }
+.jump-buttons { grid-area: main; align-self: end; justify-self: end; z-index: 4; display: grid; gap: var(--space-2); margin: 0 24px max(16px, var(--jump-lift, 0px)) 0; }
 .jump-buttons .icon-button {
   width: 40px; height: 40px; border-radius: 50%; background: var(--surface); color: var(--text);
   border: 1px solid var(--control-border, var(--border)); box-shadow: 0 6px 18px rgb(10 14 30 / 22%);
 }
 .jump-buttons .icon-button:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
-.app-shell:has(.undo-toast) .jump-buttons { margin-block-end: 88px; }
+.app-shell:has(.undo-toast) .jump-buttons { margin-block-end: max(88px, var(--jump-lift, 0px)); }
 .app-shell:has(.viewer-docked) .jump-buttons { justify-self: start; margin-inline: 24px 0; }
-@media (width < 1100px) { .app-shell:has(.bulk-bar) .jump-buttons { margin-block-end: 128px; } }
-@media (width < 768px) { .jump-buttons { margin: 0 12px 12px 0; } }
+@media (width < 768px) { .jump-buttons { margin-inline-end: 12px; } }
 /* The bar between two areas that changes their sizes. */
 .resize-handle { position: relative; z-index: 2; touch-action: none; user-select: none; -webkit-user-select: none; }
 .resize-handle[aria-orientation="vertical"] { width: 12px; cursor: col-resize; }

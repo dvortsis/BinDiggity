@@ -123,6 +123,22 @@ describe("arrows to the ends of a long page", () => {
     scroll(8500);
     expect(labels()).toEqual(["Go to the top"]);
   });
+
+  it("stand above a wide bar of selected files, and beside a small one", () => {
+    const { host, page, scroll } = show(9000);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+    vi.spyOn(page, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 600, 500));
+    const bar = document.createElement("section");
+    bar.className = "bulk-bar";
+    page.append(bar);
+    const lift = () => host.querySelector<HTMLElement>(".jump-buttons")!.style.getPropertyValue("--jump-lift");
+    const box = vi.spyOn(bar, "getBoundingClientRect").mockReturnValue(new DOMRect(20, 500, 560, 88));
+    scroll(4000);
+    expect(lift()).toBe("108px");
+    box.mockReturnValue(new DOMRect(150, 500, 300, 88));
+    scroll(4100);
+    expect(lift()).toBe("");
+  });
 });
 
 describe("recent searches", () => {
