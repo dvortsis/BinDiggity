@@ -15,8 +15,6 @@ pub struct Evidence {
     pub filename: Option<String>,
     pub subject: Option<String>,
     pub sender: Option<String>,
-    /// Posters of archives can use another sender for each volume.
-    pub archive: bool,
 }
 
 /// The order is the precedence used when a file supports several profiles.
@@ -29,7 +27,8 @@ pub enum GroupKey {
     StemAndSubject(String, String),
     /// One poster's numbered filenames.
     SenderStem(String, String),
-    /// Numbered filenames of archives, and of files without a sender.
+    /// Volumes of an archive, whose posters can use another sender for each, and numbered
+    /// filenames without a sender.
     NumberedStem(String),
     Subject(String),
     SenderFilename(String, String),
@@ -119,6 +118,15 @@ pub struct GroupingResult {
 fn numbered(stem: &str) -> Option<(&str, &str)> {
     let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
     (prefix.len() < stem.len()).then(|| (prefix, &stem[prefix.len()..]))
+}
+
+/// Whether this is a volume such as `name.part03.rar`. The other forms, such as `name.r03`,
+/// have no number in the stem.
+fn is_volume(filename: &str) -> bool {
+    let name = filename.to_ascii_lowercase();
+    name.strip_suffix(".rar")
+        .and_then(numbered)
+        .is_some_and(|(prefix, _)| prefix.ends_with(".part"))
 }
 
 fn stem(filename: &str) -> &str {
@@ -238,7 +246,7 @@ pub fn keys(e: &Evidence) -> Vec<GroupKey> {
                 if let Some((title, _)) = &counted {
                     keys.push(GroupKey::StemAndSubject(key.clone(), title.clone()));
                 }
-                keys.push(match sender.filter(|_| !e.archive) {
+                keys.push(match sender.filter(|_| !is_volume(filename)) {
                     Some(sender) => GroupKey::SenderStem(sender.to_lowercase(), key),
                     None => GroupKey::NumberedStem(key),
                 });

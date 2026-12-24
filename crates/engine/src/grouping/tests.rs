@@ -163,13 +163,12 @@ fn group_key_encode_decode_round_trips_all_variants() {
 }
 
 /// Sizes of the groups, for files given as sender, filename and subject.
-fn sizes(files: &[(&str, String, String)], archive: bool) -> Vec<usize> {
+fn sizes(files: &[(&str, String, String)]) -> Vec<usize> {
     let files = catalog(
         files
             .iter()
             .map(|(sender, name, subject)| Evidence {
                 sender: Some((*sender).into()),
-                archive,
                 ..file(name, subject)
             })
             .collect(),
@@ -191,7 +190,7 @@ fn short_names_are_titles_when_something_supports_them() {
             .collect()
     };
     for title in ["f-104 - file 0# of 64", "a-10 [#/64]", "f-16", "xy (#/9)"] {
-        assert_eq!(sizes(&post(title), false), [3], "{title}");
+        assert_eq!(sizes(&post(title)), [3], "{title}");
     }
     for title in [
         "re: photo # of 9",
@@ -201,7 +200,7 @@ fn short_names_are_titles_when_something_supports_them() {
         "image 12",
         "57 kb",
     ] {
-        assert!(sizes(&post(title), false).is_empty(), "{title}");
+        assert!(sizes(&post(title)).is_empty(), "{title}");
     }
 }
 
@@ -220,7 +219,7 @@ fn the_title_in_a_quoted_filename_names_the_post() {
     };
     let mut files = post("norman rockwell", 18);
     files.extend(post("edgar degas", 18));
-    assert_eq!(sizes(&files, false), [4, 4]);
+    assert_eq!(sizes(&files), [4, 4]);
 }
 
 #[test]
@@ -236,12 +235,21 @@ fn filenames_alone_do_not_join_different_senders() {
         named("ann", "maxresdefault.jpg"),
         named("ann", "maxresdefault1.jpg"),
     ];
-    assert_eq!(sizes(&files, false), [2, 2]);
+    assert_eq!(sizes(&files), [2, 2]);
     // The volumes of one archive can have a sender each.
-    assert_eq!(sizes(&files[..5], true), [5]);
+    let volumes = [
+        named("ann", "tower.part1.rar"),
+        named("bob", "tower.part2.rar"),
+        named("cid", "tower.part3.rar"),
+        named("ann", "test2.nzb"),
+        named("bob", "test4.nzb"),
+        named("ann", "tower1.rar"),
+        named("bob", "tower2.rar"),
+    ];
+    assert_eq!(sizes(&volumes), [3]);
     // The same title and count in the subject are enough.
     let counted =
         |sender: &'static str, n: u32| (sender, format!("tower{n}.jpg"), format!("Tower [{n}/3]"));
     let files = [counted("ann", 1), counted("bob", 2), counted("cid", 3)];
-    assert_eq!(sizes(&files, false), [3]);
+    assert_eq!(sizes(&files), [3]);
 }

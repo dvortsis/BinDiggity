@@ -98,13 +98,15 @@ pub(super) fn is_size(text: &str) -> bool {
 const NAME: char = '\u{1}';
 
 /// Drops a word that only introduces the counter after it, as in `trip - file 03 of 12`.
-fn drop_counter_word(kept: &mut String, bracketed: bool) {
+/// Returns whether the word was "file", so that a filename is likely to follow.
+fn drop_counter_word(kept: &mut String, bracketed: bool) -> bool {
     let text = kept.trim_end();
     let start = text.rfind(|c: char| !c.is_alphanumeric()).map_or(0, |at| {
         at + text[at..].chars().next().map_or(0, char::len_utf8)
     });
     let is = |known: &&str| text[start..].eq_ignore_ascii_case(known);
-    let introduces = is(&"file")
+    let names_file = is(&"file");
+    let introduces = names_file
         || (!bracketed
             && [
                 "files", "image", "img", "photo", "pic", "picture", "part", "no", "nr",
@@ -113,7 +115,9 @@ fn drop_counter_word(kept: &mut String, bracketed: bool) {
             .any(is));
     if introduces && text[..start].contains(char::is_alphanumeric) {
         kept.truncate(start);
+        return names_file;
     }
+    false
 }
 
 /// The title of a post whose filenames start with it: `artist - album` in `artist - album - 01.jpg`.
@@ -154,9 +158,17 @@ pub(super) fn read(subject: &str, filename: Option<&str>) -> SubjectParts {
             || !kept.ends_with(|c: char| c.is_alphanumeric() || c == '/' || c == '-');
         if starts && let Some((length, index, total)) = counter(rest) {
             parts.counter = Some((index.to_owned(), total.to_owned()));
-            drop_counter_word(&mut kept, !next.is_ascii_digit());
+            let name_follows = drop_counter_word(&mut kept, !next.is_ascii_digit());
             kept.push(' ');
             rest = &rest[length..];
+            // `trip - file 3 of 5 - on the beach.jpg`: without quotes only the last word of the
+            // filename is known, but all of it stands here.
+            if name_follows
+                && rest.starts_with(" - ")
+                && let Some(at) = rest.find(NAME)
+            {
+                rest = &rest[at..];
+            }
         } else {
             kept.push(next);
             rest = &rest[next.len_utf8()..];
@@ -313,6 +325,9 @@ mod tests {
         }
         let f104 = "f-104 - file 01 of 64 - tf-104g_2.jpg";
         assert_eq!(title(f104, "tf-104g_2.jpg"), "f-104");
+        let apple = "century series f-104 - file 3 of 5 - peeling an apple 104.jpg";
+        assert_eq!(title(apple, "104.jpg"), "century series f-104");
+        assert_eq!(title("trip 3 of 5 - rome - a.jpg", "a.jpg"), "trip - rome");
         assert_eq!(title("trip file [1/9] a.jpg", "a.jpg"), "trip");
         assert_eq!(title("my photo [1/9] a.jpg", "a.jpg"), "my photo");
         assert_eq!(title("profile 1 of 9 a.jpg", "a.jpg"), "profile");
