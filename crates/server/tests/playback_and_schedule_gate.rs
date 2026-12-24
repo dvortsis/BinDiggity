@@ -553,6 +553,26 @@ async fn pauses_and_quiet_hours_hold_automatic_scans() {
     let before = before.json();
     assert_eq!(before["groups"][0]["group_name"], "alt.test");
 
+    assert_eq!(before["schedule"]["headers_per_refresh"], 500_000);
+    for (limit, status) in [
+        (json!(2_000), 200),
+        (json!(null), 200),
+        (json!(10), 400),
+        (json!(20_000_000), 400),
+    ] {
+        let body = json!({"headers_per_refresh": limit, "read_older": true});
+        let saved = c.put("/api/v1/automation/refresh", body).await;
+        assert_eq!(saved.status, status, "{limit}");
+        if status == 200 {
+            assert_eq!(saved.json()["schedule"]["headers_per_refresh"], limit);
+        }
+    }
+    // Leaving the limit out must not switch it off.
+    let missing = c
+        .put("/api/v1/automation/refresh", json!({"read_older": true}))
+        .await;
+    assert!((400..500).contains(&missing.status));
+
     let paused = c
         .post(
             "/api/v1/automation/pause",

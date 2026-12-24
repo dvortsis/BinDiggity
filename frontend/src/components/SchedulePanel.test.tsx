@@ -64,6 +64,37 @@ it("says why automatic scans wait and how connections are used (AID-013, AID-014
   expect(host.textContent).toContain("waiting for quiet hours to end, 3 of 4 files were opened");
 });
 
+it("saves the headers per refresh, or no limit, and shows how far back each group is read", async () => {
+  const read_back = { epoch_id: "3", reached: "more" as const, covered: 420, articles: 1000,
+    oldest_post_utc: 1_699_000_000, keep_days: null, updated_utc: 1_700_000_000 };
+  const client = await schedule({ ...workSchedule, groups: [
+    { ...workSchedule.groups[0], read_back },
+    { ...workSchedule.groups[0], group_id: "8", read_back: { ...read_back, reached: "keep_limit", keep_days: 21 }, keep_days: 21 },
+    { ...workSchedule.groups[0], group_id: "9", read_back: { ...read_back, reached: "start" } }] });
+  expect(host.textContent).toContain("42% of the newsgroup");
+  expect(host.textContent).toContain("Read back to your limit of 21 days");
+  expect(host.textContent).toContain("The whole newsgroup has been read");
+  const save = vi.spyOn(client, "updateCrawlRefresh").mockImplementation(async s => ({ ...workSchedule, schedule: { ...workSchedule.schedule, ...s } }));
+  const form = () => host.querySelector<HTMLFormElement>('form[aria-label="Headers per refresh"]')!;
+  const count = () => form().querySelector<HTMLInputElement>('input[type="number"]')!;
+  const submit = () => form().querySelector("button")!;
+  const type = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(count(), value);
+    count().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(submit().disabled).toBe(true);
+  await type("10");
+  expect(submit().disabled).toBe(true);
+  expect(form().textContent).toContain("Enter a whole number from 1,000 to 10,000,000");
+  await type("250000");
+  await act(async () => submit().click());
+  expect(save).toHaveBeenLastCalledWith({ headers_per_refresh: 250000, read_older: true });
+  await act(async () => form().querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+  expect(count().disabled).toBe(true);
+  await act(async () => submit().click());
+  expect(save).toHaveBeenLastCalledWith({ headers_per_refresh: null, read_older: true });
+});
+
 it("saves the playback policy, and not without an engine (MRC-022)", async () => {
   const client = new ApiClient();
   const get = vi.spyOn(client, "getPlaybackSettings").mockResolvedValue(playbackSettings);

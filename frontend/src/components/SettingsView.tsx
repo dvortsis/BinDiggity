@@ -104,7 +104,7 @@ const SWITCH_EFFECTS: Record<string, string> = {
   offline_mode: "Stops all contact with providers.",
   pause_all: "Pauses all jobs and watch checks.",
   optional_automation: "Master switch for the automatic work below. Off stops all of it.",
-  auto_crawl: "Scans the groups you follow for new posts, more often where more is posted.",
+  auto_crawl: "Reads new posts in the groups you follow, then older ones until each group is covered.",
   auto_prefetch: "Loads the next few files while you browse, when nothing you asked for is waiting.",
   auto_backup: "Backs up your settings, rules and saved searches once a day.",
   auto_backup_full: "Makes a full copy of the catalog once a week, while no job is running. Each is as large as the catalog.",

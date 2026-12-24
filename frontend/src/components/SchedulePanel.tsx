@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import type { ApiClient } from "../api";
 import type { PauseDto, PauseScope, PrefetchHold, ProviderDto, QuietHoursDto, ScanHold, WorkScheduleResponse } from "../contracts";
+import { readBackText, RefreshSettings } from "./CrawlRefresh";
 import { useOperation } from "./FileDetails";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
@@ -158,10 +159,12 @@ export function SchedulePanel({ client, providers, onSwitchesChanged }: {
         save={(quiet, fixed) => void run(() => client.updateWorkSchedule({ quiet_hours: quiet, fixed_connections: fixed }))}/></section>
     <section className="panel"><h2>Automatic Scans</h2>
       {data.scan_hold && <p role="status">{SCAN_HOLDS[data.scan_hold]}</p>}
+      <RefreshSettings client={client} data={data} onSaved={setData} />
       {data.groups.length === 0 ? <p>Follow a newsgroup to scan it automatically.</p> :
         <ul className="member-list schedule-list">{data.groups.map(group => <li key={group.group_id}>
           <span><strong>{group.group_name}</strong><small>{group.cadence ? scanText(group.cadence, data.now_utc) : "Not scanned yet"}
-            {group.cadence?.last_new_articles != null && ` · ${group.cadence.last_new_articles.toLocaleString()} new last time`}</small></span>
+            {group.cadence?.last_new_articles != null && ` · ${group.cadence.last_new_articles.toLocaleString()} new last time`}</small>
+            {readBackText(group) && <small>{readBackText(group)}</small>}</span>
           {control(group.group_name, { scope: "group", id: group.group_id }, pausedGroups[group.group_id])}</li>)}</ul>}
       <p className="muted">Prefetch: {data.prefetch.hold ? PREFETCH_HOLDS[data.prefetch.hold] : "ready"}, {data.prefetch.used} of {data.prefetch.used + data.prefetch.unused} files were opened.</p>
       <p className="muted">Scans run while BinDiggity runs, also when this window is closed. Scans missed while it was off run once.</p>

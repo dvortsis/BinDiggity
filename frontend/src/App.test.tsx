@@ -1656,7 +1656,7 @@ function sessionServer(route: SessionRoute) {
       "/api/v1/query": { meta: META, total_distinct: 0, items: [], hierarchy: [], next_cursor: null },
       "/api/v1/groups": { groups: [] }, "/api/v1/providers": { providers: [] },
       "/api/v1/jobs": { jobs: [] }, "/api/v1/downloads": { jobs: [], local_copies: [] },
-      "/api/v1/cache/stats": cacheStats,
+      "/api/v1/cache/stats": cacheStats, "/api/v1/automation/schedule": workSchedule,
     };
     return Response.json(defaults[url] ?? {});
   });
@@ -1840,7 +1840,7 @@ describe("provider and newsgroup configuration", () => {
     expect(view.textContent).toContain("View job 88 in Queue");
     const posts = requests.mock.calls.filter(([, init]) => init.method === "POST");
     expect(posts.filter(([url]) => url.endsWith("/groups"))).toHaveLength(1);
-    const payload = { group_id: "7", group_name: "alt.test.photos", epoch_id: "91" };
+    const payload = { group_id: "7", group_name: "alt.test.photos", epoch_id: "91", refresh: true };
     expect(posts.filter(([url]) => url.endsWith("/jobs")).map(([, init]) => JSON.parse(String(init.body)).payload))
       .toEqual([payload, payload]);
   });
@@ -1913,7 +1913,7 @@ describe("provider and newsgroup configuration", () => {
     await clickAndFlush(button(view, "Browse Group"));
     expect(JSON.parse(String(fetchMock.mock.calls.filter(([url]) => url.endsWith("/query")).at(-1)![1].body)).ast.scope).toEqual({scope: "group", value: "7"});
     await openSection(root, "Settings", "Providers");
-    expect(bodyFor("/api/v1/jobs")).toEqual({ kind: "header_crawl", payload: { group_name: "alt.test", group_id: "7", epoch_id: "8" } });
+    expect(bodyFor("/api/v1/jobs")).toEqual({ kind: "header_crawl", payload: { group_name: "alt.test", group_id: "7", epoch_id: "8", refresh: true } });
     await clickAndFlush(button(view, "Remove / Disable"));
     expect(fetchMock.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(0);
     await clickAndFlush(button(view, "Confirm Remove / Disable Provider"));

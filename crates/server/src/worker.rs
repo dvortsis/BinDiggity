@@ -15,7 +15,7 @@ use bindiggity_engine::jobs::crawl::{
     CrawlDirection, CrawlOptions, CrawlProgress, CrawlSizing, DEFAULT_INITIAL_CRAWL_WINDOW,
     UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl, run_header_crawl_with_progress,
 };
-use bindiggity_engine::jobs::schedule::ScheduleStore;
+use bindiggity_engine::jobs::schedule::{GroupReadBack, ScheduleStore};
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use bindiggity_engine::media::MediaCoordinator;
 use bindiggity_engine::repair::repair_and_publish;
@@ -179,6 +179,12 @@ struct CrawlRequest {
     /// Catch up by at most this many articles. Automatic scans send it.
     #[serde(default)]
     max_articles: Option<u64>,
+    /// Then go on to older posts with what is left of `max_articles`.
+    #[serde(default)]
+    then_older: bool,
+    /// Read what an automatic refresh reads: new posts, then older ones, up to the saved limit.
+    #[serde(default)]
+    refresh: bool,
     /// The size the user saw and accepted for a crawl over the limit.
     #[serde(default)]
     confirmed_headers: Option<u64>,
@@ -202,6 +208,29 @@ impl CrawlRequest {
         Ok((group_id, epoch_id))
     }
 
+    /// The options, and for how many days posts of the group are kept.
+    fn resolve(
+        mut self,
+        catalog: &SqliteCatalog,
+    ) -> Result<(CrawlOptions, Option<u32>), ContractError> {
+        if self.refresh {
+            let schedule = ScheduleStore(catalog).load()?;
+            let most = schedule.refresh_size();
+            self.max_articles = Some(most);
+            self.initial_window = Some(DEFAULT_INITIAL_CRAWL_WINDOW.min(most));
+            self.then_older = schedule.read_older;
+        }
+        let keep_days = match self.group_id {
+            Some(group) if self.then_older => catalog.keep_days()?.get(&group).copied(),
+            _ => None,
+        };
+        let options = CrawlOptions {
+            oldest_utc: keep_days.map(|days| crate::automation::now() - i64::from(days) * 86_400),
+            ..self.options()
+        };
+        Ok((options, keep_days))
+    }
+
     fn options(&self) -> CrawlOptions {
         let full = self.backfill || self.initial_window == Some(0);
         CrawlOptions {
@@ -209,6 +238,8 @@ impl CrawlRequest {
                 .then(|| self.initial_window.unwrap_or(DEFAULT_INITIAL_CRAWL_WINDOW)),
             catch_up: !full && (self.initial_window.is_none() || self.max_articles.is_some()),
             max_articles: self.max_articles.filter(|_| !full),
+            then_older: self.then_older && !full && self.max_articles.is_some(),
+            oldest_utc: None,
             // New posts keep arriving after the user confirmed a size.
             refuse_above: Some(
                 self.confirmed_headers
@@ -919,13 +950,15 @@ impl JobRunner {
         }
         req.group_id = req.group_id.or(GroupId::new(i64::MAX));
         let (group_id, epoch_id) = req.target()?;
+        let group_name = req.group_name.clone();
+        let (options, _) = req.resolve(&self.catalog)?;
         let sizing = estimate_header_crawl(
             &self.catalog,
             pool,
-            &req.group_name,
+            &group_name,
             group_id,
             epoch_id,
-            req.options(),
+            options,
             Duration::from_secs(4),
         )
         .await?;
@@ -953,7 +986,8 @@ impl JobRunner {
             .first()
             .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
         let (profile, limits) = Coordinator(&self.catalog).get_profile()?;
-        let options = req.options();
+        let (group_name, chunk_size) = (req.group_name.clone(), req.chunk_size);
+        let (options, keep_days) = req.resolve(&self.catalog)?;
         // Progress writes wait for the catalog writer, which a crawl keeps busy.
         // Do them off the async runtime and only ever write the latest value.
         let (report, mut latest) = tokio::sync::watch::channel(CrawlProgress::default());
@@ -1020,11 +1054,10 @@ impl JobRunner {
         let summary = run_header_crawl_with_progress(
             &self.catalog,
             pool,
-            &req.group_name,
+            &group_name,
             group_id,
             epoch_id,
-            req.chunk_size
-                .map_or(u64::from(limits.batch_size), |n| n as u64),
+            chunk_size.map_or(u64::from(limits.batch_size), |n| n as u64),
             Some(signal),
             CrawlOptions {
                 max_fetch_workers: Some(limits.max_connections_per_provider as usize),
@@ -1041,6 +1074,18 @@ impl JobRunner {
         drop(finished);
         let _ = reporter.await;
         let summary = summary?;
+        if let Some(progress) = summary.read_back {
+            ScheduleStore(&self.catalog).record_read_back(
+                group_id,
+                GroupReadBack {
+                    epoch_id,
+                    progress,
+                    keep_days,
+                    updated_utc: crate::automation::now(),
+                },
+            )?;
+            self.events.publish("automation_updated", json!({}));
+        }
         let mut meta = json!(self.catalog.current_publication_meta()?);
         if summary.unresolved_stats.total != 0 {
             meta["unresolved_stats"] = json!(summary.unresolved_stats);

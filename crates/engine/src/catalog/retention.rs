@@ -204,6 +204,12 @@ impl SqliteCatalog {
         })
     }
 
+    /// How many days posts are kept, for the newsgroups that have a limit.
+    pub fn keep_days(&self) -> Result<BTreeMap<GroupId, u32>, ContractError> {
+        let rules = self.with_reader(read_rules)?;
+        Ok(rules.into_iter().map(|(id, r)| (id, r.keep_days)).collect())
+    }
+
     /// Whether a protect rule with search conditions stops all pruning.
     pub fn pruning_stopped_by_rule(&self) -> Result<bool, ContractError> {
         self.with_reader(protect_rule_active)
@@ -238,7 +244,8 @@ impl SqliteCatalog {
         })
     }
 
-    /// `None` turns the rule off. A new or changed rule is due at once.
+    /// `None` turns the rule off. A new or changed rule is due at once. When posts are kept for
+    /// longer than before, crawls read the removed ones again.
     pub fn set_retention(
         &self,
         group_id: GroupId,
@@ -247,6 +254,10 @@ impl SqliteCatalog {
         let rule = keep_days.map(checked_rule).transpose()?;
         self.change_rules(|db, rules| {
             require_group(db, group_id)?;
+            let old = rules.get(&group_id).map(|rule| rule.keep_days);
+            if old.is_some_and(|old| keep_days.is_none_or(|days| days > old)) {
+                forget_pruned_ranges(db, group_id)?;
+            }
             match rule {
                 None => {
                     rules.remove(&group_id);
@@ -375,6 +386,17 @@ impl SqliteCatalog {
             next,
         })
     }
+}
+
+/// Removed posts count as never read, like any other gap in the group.
+fn forget_pruned_ranges(db: &Connection, group_id: GroupId) -> Result<(), ContractError> {
+    db.execute(
+        "DELETE FROM crawl_ranges WHERE state='pruned'
+           AND epoch_id IN (SELECT epoch_id FROM numbering_epochs WHERE group_id=?)",
+        [group_id.get()],
+    )
+    .map(drop)
+    .map_err(persistence)
 }
 
 fn checked_rule(keep_days: u32) -> Result<RetentionRule, ContractError> {
