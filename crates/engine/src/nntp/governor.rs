@@ -246,25 +246,80 @@ impl Tap {
     }
 }
 
+/// Who a connection is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Use {
+    /// Crawls, downloads and prefetch. Automatic tuning decides how many they get.
+    #[default]
+    Background,
+    /// Pictures and videos on someone's screen. Only the user's limit holds them back, so that
+    /// they neither wait for a crawl nor slow it down.
+    Viewer,
+}
+
+/// How long a provider's refusal keeps the number of connections below what it refused.
+const CROWDED_FOR: Duration = Duration::from_secs(15 * 60);
+
+struct Waiter {
+    ticket: u64,
+    use_: Use,
+}
+
 #[derive(Default)]
 struct SlotState {
     active: usize,
-    /// Tickets of blocked callers, oldest first.
-    waiting: VecDeque<u64>,
+    /// Those of `active` that are not for a viewer.
+    background: usize,
+    /// Blocked callers, oldest first.
+    waiting: VecDeque<Waiter>,
     next_ticket: u64,
     /// Upper bound set by the user.
     hard: usize,
-    /// Lower bound that automatic tuning may choose. Never raises `hard`.
+    /// Lower bound for background work that automatic tuning may choose. Never raises `hard`.
     soft: usize,
+    /// What the provider accepted when it refused a viewer's connection, and when that was.
+    crowded: Option<(usize, Instant)>,
 }
 
 impl SlotState {
-    fn limit(&self) -> usize {
-        self.hard.min(self.soft).max(1)
+    /// The most connections in all.
+    fn ceiling(&self) -> usize {
+        self.crowded
+            .filter(|(_, since)| since.elapsed() < CROWDED_FOR)
+            .map_or(self.hard, |(accepted, _)| self.hard.min(accepted))
+            .max(1)
     }
 
-    fn free(&self) -> usize {
-        self.limit().saturating_sub(self.active)
+    /// The most connections for background work.
+    fn limit(&self) -> usize {
+        self.ceiling().min(self.soft).max(1)
+    }
+
+    /// Which of the waiting callers can go on once `released` background connections are free,
+    /// and what is left after them, in all and for background work.
+    fn admit(&self, released: usize) -> (Vec<u64>, usize, usize) {
+        let mut free = (self.ceiling() + released).saturating_sub(self.active);
+        let mut background = (self.limit() + released).saturating_sub(self.background);
+        let mut admitted = Vec::new();
+        for waiter in &self.waiting {
+            if free == 0 {
+                break;
+            }
+            if waiter.use_ == Use::Background {
+                if background == 0 {
+                    continue;
+                }
+                background -= 1;
+            }
+            free -= 1;
+            admitted.push(waiter.ticket);
+        }
+        (admitted, free, background.min(free))
+    }
+
+    fn occupy(&mut self, use_: Use) {
+        self.active += 1;
+        self.background += usize::from(use_ == Use::Background);
     }
 }
 
@@ -284,7 +339,7 @@ impl Drop for Waiting<'_> {
         let was_waiting = {
             let mut state = self.0.lock();
             let before = state.waiting.len();
-            state.waiting.retain(|ticket| *ticket != self.1);
+            state.waiting.retain(|waiter| waiter.ticket != self.1);
             state.waiting.len() < before
         };
         if was_waiting {
@@ -310,10 +365,19 @@ impl Slots {
         self.state.lock().expect("connection slot lock")
     }
 
-    /// Returns `(active, waiting, effective limit, hard limit)`.
+    /// Returns `(active, waiting, limit for background work, hard limit)`.
     pub fn load(&self) -> (usize, usize, usize, usize) {
         let state = self.lock();
         (state.active, state.waiting.len(), state.limit(), state.hard)
+    }
+
+    /// The most connections that one use may hold.
+    pub fn limit(&self, use_: Use) -> usize {
+        let state = self.lock();
+        match use_ {
+            Use::Background => state.limit(),
+            Use::Viewer => state.ceiling(),
+        }
     }
 
     pub fn set_hard(&self, limit: usize) {
@@ -333,34 +397,50 @@ impl Slots {
         self.changed.notify_waiters();
     }
 
-    /// Slots that a new caller would get at once.
-    pub fn spare(&self) -> usize {
-        let state = self.lock();
-        state.free().saturating_sub(state.waiting.len())
+    /// The provider refused the connection in `slot`: do with fewer for a while.
+    pub fn refused(&self, slot: Slot) {
+        {
+            let mut state = self.lock();
+            let accepted = state.active.saturating_sub(1).max(1);
+            state.crowded = Some((accepted, Instant::now()));
+        }
+        drop(slot);
     }
 
-    /// Takes a slot only when another one stays free.
+    /// Slots that new background work would get at once.
+    pub fn spare(&self) -> usize {
+        self.lock().admit(0).2
+    }
+
+    /// Whether someone waits who could go on if one background connection was given up.
+    pub fn contended(&self) -> bool {
+        !self.lock().admit(1).0.is_empty()
+    }
+
+    /// Takes a slot for background work only when another one stays free for it.
     pub fn take_beyond_last(self: &Arc<Self>) -> Option<Slot> {
         let mut state = self.lock();
-        if state.free().saturating_sub(state.waiting.len()) < 2 {
+        let (_, free, background) = state.admit(0);
+        if background.min(free) < 2 {
             return None;
         }
-        state.active += 1;
-        Some(Slot(self.clone()))
+        state.occupy(Use::Background);
+        Some(Slot(self.clone(), Use::Background))
     }
 
     /// Callers are served in order, so a crawl that hands over its slot and asks again cannot
     /// overtake the user who was waiting for it.
-    pub async fn take(self: &Arc<Self>) -> Slot {
+    pub async fn take(self: &Arc<Self>, use_: Use) -> Slot {
         let ticket = {
             let mut state = self.lock();
-            if state.free() > state.waiting.len() {
-                state.active += 1;
-                return Slot(self.clone());
+            let (_, free, background) = state.admit(0);
+            if free > 0 && (use_ == Use::Viewer || background > 0) {
+                state.occupy(use_);
+                return Slot(self.clone(), use_);
             }
             let ticket = state.next_ticket;
             state.next_ticket += 1;
-            state.waiting.push_back(ticket);
+            state.waiting.push_back(Waiter { ticket, use_ });
             ticket
         };
         let _waiting = Waiting(self, ticket);
@@ -371,11 +451,10 @@ impl Slots {
             changed.as_mut().enable();
             {
                 let mut state = self.lock();
-                let position = state.waiting.iter().position(|t| *t == ticket);
-                if let Some(index) = position.filter(|index| *index < state.free()) {
-                    state.waiting.remove(index);
-                    state.active += 1;
-                    return Slot(self.clone());
+                if state.admit(0).0.contains(&ticket) {
+                    state.waiting.retain(|waiter| waiter.ticket != ticket);
+                    state.occupy(use_);
+                    return Slot(self.clone(), use_);
                 }
             }
             changed.await;
@@ -383,11 +462,15 @@ impl Slots {
     }
 }
 
-pub(super) struct Slot(Arc<Slots>);
+pub(super) struct Slot(Arc<Slots>, Use);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.lock().active -= 1;
+        {
+            let mut state = self.0.lock();
+            state.active -= 1;
+            state.background -= usize::from(self.1 == Use::Background);
+        }
         self.0.changed.notify_waiters();
     }
 }
@@ -455,11 +538,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slot_limit_changes_apply_to_waiters_without_dropping_holders() {
         let slots = Arc::new(Slots::new(2));
-        let a = slots.take().await;
-        let _b = slots.take().await;
+        let a = slots.take(Use::Background).await;
+        let _b = slots.take(Use::Background).await;
         slots.set_hard(1);
         drop(a);
-        let blocked = tokio::time::timeout(Duration::from_secs(1), slots.take()).await;
+        let blocked =
+            tokio::time::timeout(Duration::from_secs(1), slots.take(Use::Background)).await;
         assert!(blocked.is_err());
         assert_eq!(
             slots.load(),
@@ -469,7 +553,7 @@ mod tests {
         slots.set_soft(5);
         assert_eq!(slots.load().2, 1, "tuning cannot pass the user's limit");
         slots.set_hard(2);
-        let _c = slots.take().await;
+        let _c = slots.take(Use::Background).await;
     }
 
     /// Polls once.
@@ -483,21 +567,62 @@ mod tests {
     #[tokio::test]
     async fn a_released_slot_goes_to_the_oldest_waiter() {
         let slots = Arc::new(Slots::new(1));
-        let crawl = slots.take().await;
-        let mut user = Box::pin(slots.take());
+        let crawl = slots.take(Use::Background).await;
+        let mut user = Box::pin(slots.take(Use::Background));
         assert!(blocked(&mut user).await);
         drop(crawl);
         // The crawl asks again before the user's task runs.
-        let mut crawl = Box::pin(slots.take());
+        let mut crawl = Box::pin(slots.take(Use::Background));
         assert!(blocked(&mut crawl).await);
         let served = user.await;
         assert!(slots.take_beyond_last().is_none());
         // A caller that gives up does not hold back the ones behind it.
-        let mut next = Box::pin(slots.take());
+        let mut next = Box::pin(slots.take(Use::Background));
         assert!(blocked(&mut next).await);
         drop(crawl);
         drop(served);
         next.await;
         assert_eq!((slots.load().1, slots.spare()), (0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn viewers_and_background_work_do_not_wait_for_each_other() {
+        let slots = Arc::new(Slots::new(4));
+        slots.set_soft(2);
+        let crawl = slots.take_beyond_last().unwrap();
+        assert!(slots.take_beyond_last().is_none(), "one stays free");
+        let _other = slots.take(Use::Background).await;
+        let mut download = Box::pin(slots.take(Use::Background));
+        assert!(blocked(&mut download).await);
+        // The download that waits for a background slot is not in the way.
+        let first = slots.take(Use::Viewer).await;
+        let _second = slots.take(Use::Viewer).await;
+        let mut third = Box::pin(slots.take(Use::Viewer));
+        assert!(blocked(&mut third).await, "the user's limit holds");
+        assert!(slots.contended());
+        drop(first);
+        let third = third.await;
+        drop(crawl);
+        let _download = download.await;
+        assert_eq!(slots.load(), (4, 0, 2, 4));
+        drop(third);
+        assert!(!slots.contended());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_holds_viewers_back_for_a_while() {
+        let slots = Arc::new(Slots::new(8));
+        slots.set_soft(1);
+        let _crawl = slots.take(Use::Background).await;
+        let _first = slots.take(Use::Viewer).await;
+        let refused = slots.take(Use::Viewer).await;
+        slots.refused(refused);
+        assert_eq!(slots.limit(Use::Viewer), 2);
+        let mut next = Box::pin(slots.take(Use::Viewer));
+        assert!(blocked(&mut next).await);
+        drop(next);
+        tokio::time::advance(CROWDED_FOR).await;
+        assert_eq!(slots.limit(Use::Viewer), 8);
+        let _next = slots.take(Use::Viewer).await;
     }
 }

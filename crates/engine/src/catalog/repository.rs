@@ -55,8 +55,19 @@ pub struct SelectionStats {
     pub excluded_hidden_count: usize,
 }
 
+fn integrity_conflict(file_id: FileId, stored: &str, found: &str) -> ContractError {
+    persistence(format!(
+        "integrity conflict for structurally_complete file_id {}: stored hash {stored} != {found}",
+        file_id.get()
+    ))
+}
+
 pub struct SqliteCatalog {
     handle: Mutex<ContainedCatalogHandle>,
+    /// Held by whoever gets the writer next. A crawl asks for the writer again right after giving
+    /// it back, and without this it would often win against someone who has waited longer.
+    next_writer: Mutex<()>,
+    runtime: SqliteRuntimeInfo,
     thread_revisions: Mutex<Option<ThreadRevisionState>>,
     catalog_dir: PathBuf,
     pub(super) config: CatalogRuntimeConfig,
@@ -99,7 +110,7 @@ impl Drop for ReadersClosed<'_> {
 }
 
 /// Every write is refused at once while this exists.
-pub(super) struct WritesRefused<'a>(&'a SqliteCatalog);
+pub(crate) struct WritesRefused<'a>(&'a SqliteCatalog);
 
 impl Drop for WritesRefused<'_> {
     fn drop(&mut self) {
@@ -704,7 +715,9 @@ impl SqliteCatalog {
         super::compact::finish_interrupted(catalog_dir)?;
         let (handle, thread_revisions) = Self::open_writer(catalog_dir, &config)?;
         Ok(Self {
+            runtime: handle.runtime.clone(),
             handle: Mutex::new(handle),
+            next_writer: Mutex::new(()),
             messages: super::message_index::Messages::new(catalog_dir),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
@@ -994,7 +1007,7 @@ impl SqliteCatalog {
         }
     }
 
-    pub(super) fn refuse_writes(&self) -> WritesRefused<'_> {
+    pub(crate) fn refuse_writes(&self) -> WritesRefused<'_> {
         self.writing.store(COMPACTING, Ordering::Release);
         WritesRefused(self)
     }
@@ -1115,10 +1128,12 @@ impl SqliteCatalog {
 
     /// The writer, also while writes are refused.
     pub(super) fn writer(&self) -> Result<CatalogWriter<'_>, ContractError> {
+        let turn = self.next_writer.lock().unwrap_or_else(|e| e.into_inner());
         let handle = self
             .handle
             .lock()
             .map_err(|_| persistence("catalog lock poisoned"))?;
+        drop(turn);
         let initial_changes = handle
             .conn
             .is_autocommit()
@@ -1260,11 +1275,10 @@ impl SqliteCatalog {
     /// Fails when the catalog is not open. Compacting it is not a failure: a health check that
     /// restarted the application then would only undo the work.
     pub fn runtime_info(&self) -> Result<SqliteRuntimeInfo, ContractError> {
-        let runtime = self.writer()?.runtime.clone();
         if !self.is_compacting() {
             self.check_writable()?;
         }
-        Ok(runtime)
+        Ok(self.runtime.clone())
     }
 
     /// Idempotently enrolls a provider endpoint, newsgroup, and active epoch for ingestion.
@@ -2120,12 +2134,11 @@ impl SqliteCatalog {
         if existing_completeness == "structurally_complete"
             && existing_hash.as_deref().is_some_and(|h| h != blake3_hex)
         {
-            return Err(persistence(format!(
-                "integrity conflict for structurally_complete file_id {}: stored hash {} != {}",
-                file_id.get(),
+            return Err(integrity_conflict(
+                file_id,
                 existing_hash.as_deref().unwrap_or_default(),
-                blake3_hex
-            )));
+                blake3_hex,
+            ));
         }
         let changed = tx
             .execute(
@@ -2152,6 +2165,64 @@ impl SqliteCatalog {
         let meta = publication(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
         Ok(meta)
+    }
+
+    /// Records digest and size of files that were put together and verified, in one transaction
+    /// with what `also` writes. Files that are gone or known to be complete are left alone.
+    pub(crate) fn record_opened_files(
+        &self,
+        verified: &[(FileId, &str, u64)],
+        also: impl FnOnce(&Connection) -> Result<(), ContractError>,
+    ) -> Result<(), ContractError> {
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let mut changed = 0;
+        for (file_id, blake3_hex, bytes) in verified {
+            changed += tx
+                .prepare_cached(
+                    "UPDATE files SET blake3_hex=?2, known_bytes=?3,
+                        completeness='structurally_complete', availability='available'
+                     WHERE file_id=?1
+                       AND (completeness<>'structurally_complete' OR blake3_hex IS NULL
+                         OR blake3_hex=?2 AND (known_bytes IS NOT ?3 OR availability<>'available'))",
+                )
+                .and_then(|mut q| q.execute(params![file_id.get(), blake3_hex, *bytes as i64]))
+                .map_err(persistence)?;
+        }
+        if changed > 0 {
+            tx.execute(
+                "UPDATE catalog_meta SET catalog_revision=catalog_revision+1 WHERE id=1",
+                [],
+            )
+            .map_err(persistence)?;
+        }
+        also(&tx)?;
+        tx.commit().map_err(persistence)
+    }
+
+    /// Fails when `file_id` is known to be complete with another digest.
+    pub(crate) fn check_digest(
+        &self,
+        file_id: FileId,
+        blake3_hex: &str,
+    ) -> Result<(), ContractError> {
+        let stored: Option<String> = self
+            .checkout_reader()?
+            .query_row(
+                "SELECT blake3_hex FROM files
+                 WHERE file_id=?1 AND completeness='structurally_complete' AND blake3_hex<>?2",
+                params![file_id.get(), blake3_hex],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)?;
+        match stored {
+            Some(stored) => Err(integrity_conflict(file_id, &stored, blake3_hex)),
+            None => Ok(()),
+        }
     }
 
     pub fn list_local_copies(&self) -> Result<Vec<LocalCopyRow>, ContractError> {

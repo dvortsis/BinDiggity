@@ -148,7 +148,7 @@ export function SchedulePanel({ client, providers, onSwitchesChanged }: {
         {data.connections.map(({ endpoint_id, load }) => {
           const name = names.get(endpoint_id) ?? `Provider ${endpoint_id}`;
           return <li key={endpoint_id}><span><strong>{name}</strong>
-            <small>{load.active} of {load.active_limit} connections in use, your limit is {load.hard_cap}</small></span>
+            <small>{load.active} of {load.hard_cap} connections in use. Crawls and downloads use up to {load.active_limit} for now.</small></span>
             {control(name, { scope: "provider", id: endpoint_id }, pausedProviders[endpoint_id])}</li>;
         })}
       </ul>

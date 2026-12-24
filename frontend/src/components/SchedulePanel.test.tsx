@@ -60,7 +60,7 @@ it("pauses one group for the chosen time and resumes it (AID-018)", async () => 
 it("says why automatic scans wait and how connections are used (AID-013, AID-014)", async () => {
   await schedule({ ...workSchedule, scan_hold: "low_disk", prefetch: { ...workSchedule.prefetch, hold: "quiet_hours" } });
   expect(host.textContent).toContain("Stopped because the disk is almost full.");
-  expect(host.textContent).toContain("1 of 4 connections in use, your limit is 20");
+  expect(host.textContent).toContain("1 of 20 connections in use. Crawls and downloads use up to 4 for now.");
   expect(host.textContent).toContain("Loading ahead: waiting for quiet hours to end. You opened 3 of the 4 files it loaded.");
 });
 

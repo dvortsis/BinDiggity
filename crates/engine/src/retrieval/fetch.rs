@@ -138,17 +138,25 @@ pub(super) async fn fetch_segment(
     let mut last = None;
     for pool in pools {
         for _ in 0..ATTEMPTS_PER_POOL {
-            let mut body = None;
-            let result = match pool.acquire().await {
+            let (result, body) = match pool.acquire().await {
+                // On its own task, because an article that is given up halfway takes the
+                // connection with it, and a new one takes longer than the rest of the article.
                 Ok(mut client) => {
-                    client
-                        .bodies(&[message_id], MAX_ARTICLE_BYTES, |_, outcome| {
-                            body = Some(outcome);
-                            std::future::ready(())
-                        })
-                        .await
+                    let id = message_id.to_owned();
+                    let read = tokio::spawn(async move {
+                        let mut body = None;
+                        let result = client
+                            .bodies(&[&id], MAX_ARTICLE_BYTES, |_, outcome| {
+                                body = Some(outcome);
+                                std::future::ready(())
+                            })
+                            .await;
+                        (result, body)
+                    });
+                    read.await
+                        .map_err(|e| SegmentError::new(FailureClass::InternalPersistence, e))?
                 }
-                Err(err) => Err(err),
+                Err(err) => (Err(err), None),
             };
             let outcome = match (result, body) {
                 (_, Some(outcome)) => outcome,

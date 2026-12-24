@@ -1203,8 +1203,8 @@ async fn media_thumbnail_handler(
             )
                 .into_response();
             // Making a still often reads the length too, so the tile gets both at once.
-            if let Ok(Some(row)) = bindiggity_engine::media::facts::media_facts(&state.catalog, id)
-                && let Some(ms) = row.facts.duration_ms
+            if let Ok(Some(facts)) = state.media_coordinator.known_facts(id)
+                && let Some(ms) = facts.duration_ms
             {
                 response
                     .headers_mut()

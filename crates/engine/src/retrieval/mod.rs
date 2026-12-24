@@ -73,10 +73,28 @@ fn too_large(size: u64) -> ContractError {
     ))
 }
 
+/// [`fetch_verified_file`], and records in the catalog that the file is complete.
+pub async fn retrieve_verified_file(
+    catalog: &SqliteCatalog,
+    pools: &[&Pool],
+    file_id: FileId,
+) -> Result<VerifiedPayload, ContractError> {
+    let payload = fetch_verified_file(catalog, pools, file_id).await?;
+    catalog.mark_file_reconstructed(
+        file_id,
+        &payload.blake3_hex,
+        payload.bytes.len() as u64,
+        "structurally_complete",
+        "available",
+    )?;
+    Ok(payload)
+}
+
 /// Fetches every segment for `file_id` across `pools` (primary -> fill fallback on `SourceAbsent`,
 /// `TransientRemote`, or segment-level `IntegrityOrSecurity`; never `UserOrConfigAction`),
-/// verifies CRC32 + variant-isolated `ExtentMap` completeness, computes BLAKE3, and updates `files` in `SqliteCatalog`.
-pub async fn retrieve_verified_file(
+/// verifies CRC32 + variant-isolated `ExtentMap` completeness, computes BLAKE3, and compares it
+/// with the digest recorded for a complete file. Writes nothing to the catalog.
+pub(crate) async fn fetch_verified_file(
     catalog: &SqliteCatalog,
     pools: &[&Pool],
     file_id: FileId,
@@ -152,13 +170,7 @@ pub async fn retrieve_verified_file(
     em.write_variant(vid, &mut bytes)
         .map_err(|e| ContractError::Persistence(format!("variant write failed: {e}")))?;
     let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
-    catalog.mark_file_reconstructed(
-        file_id,
-        &blake3_hex,
-        bytes.len() as u64,
-        "structurally_complete",
-        "available",
-    )?;
+    catalog.check_digest(file_id, &blake3_hex)?;
 
     Ok(VerifiedPayload {
         file_id,

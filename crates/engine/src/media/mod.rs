@@ -8,9 +8,10 @@ use crate::catalog::SqliteCatalog;
 use crate::nntp::{NetworkGovernor, Pool};
 pub use crate::retrieval::reader::MediaReader;
 use crate::retrieval::reader::{ArticleCache, PROBES};
-use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, retrieve_verified_file};
+use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, fetch_verified_file};
 use crate::storage::PrivateRootManager;
 use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
+use probe::MediaFacts;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -27,6 +28,9 @@ pub use thumb_store::thumbnail_type;
 
 mod still;
 pub use still::{MAX_STILL_FETCH, ThumbnailPolicy};
+
+mod notes;
+use notes::{Note, Notes};
 
 mod prefetch;
 pub use prefetch::{PrefetchHold, PrefetchScope, PrefetchStatus};
@@ -282,6 +286,7 @@ pub struct MediaCoordinator {
     prefetch: prefetch::Prefetcher,
     foreground: Foreground,
     articles: Arc<ArticleCache>,
+    notes: Arc<Notes>,
 }
 
 /// Retrieval that a person is waiting for.
@@ -311,6 +316,12 @@ impl Drop for ForegroundGuard<'_> {
     }
 }
 
+impl Drop for MediaCoordinator {
+    fn drop(&mut self) {
+        self.notes.close();
+    }
+}
+
 impl MediaCoordinator {
     pub fn new(
         catalog: Arc<SqliteCatalog>,
@@ -318,6 +329,7 @@ impl MediaCoordinator {
         thumbnail_budget_bytes: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
+            notes: Notes::new(&catalog),
             catalog,
             governor: Arc::default(),
             sources: Mutex::default(),
@@ -400,6 +412,7 @@ impl MediaCoordinator {
         let ids: std::collections::HashSet<_> = file_ids.iter().copied().collect();
         self.failed_thumbnails.purge(|id| ids.contains(&id));
         self.prefetch.forget(|id| ids.contains(&id));
+        self.notes.forget(|id| ids.contains(&id));
         self.payloads.lock().unwrap().purge(|id| ids.contains(&id));
         self.articles.purge(|id| ids.contains(&id));
         self.thumbnails
@@ -535,8 +548,8 @@ impl MediaCoordinator {
             } else {
                 None
             };
-            let bytes = match local {
-                Some(bytes) => bytes,
+            let (bytes, verified) = match local {
+                Some(bytes) => (bytes, None),
                 None => {
                     if crate::jobs::coordinator::Coordinator(&self.catalog).is_offline()? {
                         return Err(ContractError::Persistence(
@@ -551,11 +564,18 @@ impl MediaCoordinator {
                         };
                         return Err(ContractError::Persistence(reason.into()));
                     }
-                    let refs: Vec<_> = pools.iter().map(Arc::as_ref).collect();
+                    // Someone looks at everything but what is fetched in advance.
+                    let pools: Vec<_> = pools
+                        .iter()
+                        .map(|pool| match purpose {
+                            Purpose::Prefetch { .. } => pool.as_ref().clone(),
+                            Purpose::Requested | Purpose::Optional => pool.for_viewer(),
+                        })
+                        .collect();
+                    let refs: Vec<_> = pools.iter().collect();
                     let started = Instant::now();
-                    let bytes = retrieve_verified_file(&self.catalog, &refs, file_id)
-                        .await?
-                        .bytes;
+                    let payload = fetch_verified_file(&self.catalog, &refs, file_id).await?;
+                    let bytes = payload.bytes;
                     if purpose == Purpose::Requested {
                         let wait = started.elapsed().as_millis() as u64 * MIB
                             / (bytes.len() as u64).max(MIB);
@@ -565,7 +585,8 @@ impl MediaCoordinator {
                         }
                         waits.push_back(wait);
                     }
-                    bytes
+                    let size = bytes.len() as u64;
+                    (bytes, Some((payload.blake3_hex, size)))
                 }
             };
             if matches!(purpose, Purpose::Prefetch { limit } if bytes.len() as u64 > limit) {
@@ -574,7 +595,8 @@ impl MediaCoordinator {
                 ));
             }
             self.check_access(file_id)?;
-            self.note_media_facts(file_id, &mut std::io::Cursor::new(&bytes));
+            let facts = probe::probe_media(&mut std::io::Cursor::new(&bytes));
+            self.notes.add(file_id, Note { verified, facts });
             Ok(Arc::new(bytes))
         })
         .await;
@@ -596,6 +618,20 @@ impl MediaCoordinator {
         {
             tracing::warn!(file_id = %file_id, error = %err, "unable to store media metadata");
         }
+    }
+
+    /// What the file's header says, also when it is not in the catalog yet.
+    pub fn known_facts(&self, file_id: FileId) -> Result<Option<MediaFacts>, ContractError> {
+        if let Some(facts) = self.notes.facts(file_id) {
+            return Ok(Some(facts));
+        }
+        Ok(facts::media_facts(&self.catalog, file_id)?.map(|row| row.facts))
+    }
+
+    /// Waits until the catalog holds what was learned from the files opened so far. While it is
+    /// being compacted that has to wait, and this returns at once.
+    pub async fn settle_notes(&self) {
+        self.notes.settle().await;
     }
 
     /// Path below the data folder and size of each finished local copy.
@@ -664,7 +700,7 @@ impl MediaCoordinator {
             return Ok(MediaReader::from_file(file, size));
         }
         if declared > whole && !pools.is_empty() {
-            let pools = pools.iter().map(|p| p.as_ref().clone()).collect();
+            let pools = pools.iter().map(|p| p.for_viewer()).collect();
             return MediaReader::open_remote(
                 self.catalog.clone(),
                 pools,
@@ -691,7 +727,7 @@ impl MediaCoordinator {
         {
             return Ok(MediaReader::from_file(file, size));
         }
-        let pools = self.pools().iter().map(|p| p.as_ref().clone()).collect();
+        let pools = self.pools().iter().map(|p| p.for_viewer()).collect();
         MediaReader::open_remote(
             self.catalog.clone(),
             pools,
@@ -843,6 +879,7 @@ impl MediaCoordinator {
 
     pub fn purge_all(&self) {
         self.prefetch.forget(|_| true);
+        self.notes.forget(|_| true);
         self.payloads.lock().unwrap().purge(|_| true);
         self.articles.purge(|_| true);
         self.thumbnails.lock().unwrap().purge(|_| true);

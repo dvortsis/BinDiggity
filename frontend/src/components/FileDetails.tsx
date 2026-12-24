@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import { type ApiClient, errorText } from "../api";
 import type { ArchiveEntryDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
 import { ArchivePasswords } from "./ArchivePasswords";
@@ -7,6 +7,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
+import { loadInView, takeTurns } from "./inView";
 import type { UndoNotice } from "./UndoToast";
 
 export function fileName(file: FileRowDto) {
@@ -67,6 +68,31 @@ export function thumbnailEdge(width: number, pixelRatio = window.devicePixelRati
   return width * pixelRatio > 256 ? 512 : 256;
 }
 
+/** The browser has six connections to the server and live updates hold one. Slow pictures must leave one for the rest of the page. */
+const loadPhoto = takeTurns(4);
+/** Tiles that scroll past faster than this ask for nothing. */
+const SETTLE_MS = 100;
+/** About one row of tiles, which is then there when it comes into view. */
+const AHEAD_PX = 250;
+
+/** Whether the picture of a tile may be asked for: in its turn, and only until the tile leaves the view. */
+function usePhotoTurn(tile: RefObject<HTMLElement | null>, needed: boolean, settleMs: number) {
+  const everywhere = typeof IntersectionObserver === "undefined";
+  const [turn, setTurn] = useState(false);
+  const settle = useRef(settleMs);
+  settle.current = settleMs;
+  useEffect(() => {
+    if (!needed || everywhere || !tile.current) return;
+    return loadInView(tile.current, settle.current, signal => {
+      loadPhoto(() => new Promise<void>(finished => {
+        signal.addEventListener("abort", () => { setTurn(false); finished(); });
+        setTurn(true);
+      }), signal).catch(() => { /* It left the view before its turn. */ });
+    }, AHEAD_PX);
+  }, [tile, needed, everywhere]);
+  return everywhere || turn;
+}
+
 /** `width` is about how wide the picture is shown, in CSS pixels. */
 export function PhotoThumbnail({ client, file, width }: { client: ApiClient; file: FileRowDto; width: number }) {
   const [failed, setFailed] = useState<readonly string[]>([]);
@@ -76,9 +102,15 @@ export function PhotoThumbnail({ client, file, width }: { client: ApiClient; fil
   // A list may have stored the smaller size already, which is better than nothing.
   const smaller = edge === 512 ? client.storedThumbnailUrl(file.file_id, 256) : wanted;
   const url = failed.includes(wanted) ? smaller : wanted;
-  if (failed.includes(url)) return <span className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span>;
-  return <span className="media-tile">
-    <img loading="lazy" className="photo-thumbnail" src={url} alt={fileName(file)} data-loaded={loadedId === file.file_id || undefined}
+  const unavailable = failed.includes(url);
+  const loaded = loadedId === file.file_id;
+  const tile = useRef<HTMLSpanElement>(null);
+  // A tile that already showed a picture is being looked at, so its next one does not wait.
+  const turn = usePhotoTurn(tile, !loaded && !unavailable, loadedId === null ? SETTLE_MS : 0);
+  if (unavailable) return <span ref={tile} className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span>;
+  // Without a source the browser gives up the request, which leaves its place to a tile in view.
+  return <span ref={tile} className="media-tile">
+    <img loading="lazy" className="photo-thumbnail" src={turn || loaded ? url : undefined} alt={fileName(file)} data-loaded={loaded || undefined}
       onLoad={() => setLoadedId(file.file_id)} onError={() => setFailed(urls => [...urls, url])} />
     {file.extension?.replace(/^\./, "").toLowerCase() === "gif" && <span className="badge tile-badge" aria-hidden="true">GIF</span>}
   </span>;
