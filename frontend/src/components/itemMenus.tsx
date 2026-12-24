@@ -1,19 +1,21 @@
 import { createContext, useContext, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import type { DecimalId, FileRowDto, MemberExpr, SetRowDto } from "../contracts";
-import { titleCase } from "./BrowseQueryControls";
+import type { ContentType, DecimalId, FileRowDto, GroupHeadingDto, MemberExpr, SetRowDto } from "../contracts";
+import { titleCase, type BrowseQuery } from "./BrowseQueryControls";
 import type { FileClick, SetClick, ClickActions } from "./clickActions";
 import { ask, openMenu, type MenuAction, type MenuEntries } from "./contextMenu";
 import { copyText } from "./editMenu";
 import { downloadStatus, fileName, type FileActionHandlers } from "./FileDetails";
 import { formatDay, plural, senderName } from "./format";
-import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, ExternalIcon, EyeOffIcon, FileIcon, FilterIcon, FolderIcon,
+import { GROUP_LABELS, groupValueLabel, headingLabel, samePath, withinGroup, type WithinGroup } from "./grouping";
+import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, ExternalIcon, EyeOffIcon, FileIcon, FilterIcon, FolderIcon, LayersIcon,
   PanelRightIcon, PreviewIcon, ShieldIcon, TrashIcon } from "./Icons";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { normalizePredicateText } from "./queryValidation";
+import { SetDialog, type FilesForSet } from "./SetDialog";
 
 /** Something that a file has in common with others, and that a search or a rule can look for. */
-export interface Fact { kind: "sender" | "subject" | "extension" | "day"; label: string; /** To follow "Everything ". */ phrase: string; expr: MemberExpr; copy?: string }
+export interface Fact { kind: "sender" | "subject" | "extension" | "day" | "group"; label: string; /** To follow "Everything ". */ phrase: string; expr: MemberExpr; copy?: string }
 
 /** Shorter words are part of too many subjects. */
 const SHORTEST_SUBJECT = 4;
@@ -26,9 +28,7 @@ export function senderFact(sender: string | null | undefined): Fact | null {
 /** The title that the files of one post share. It is only offered where it stands in the subject as it is, because that is what is looked for. */
 export function subjectFact(file: Described): Fact | null {
   const title = file.subject_pattern?.trim();
-  if (!title || title.length < SHORTEST_SUBJECT || !file.normalized_subject?.includes(title)) return null;
-  return { kind: "subject", label: `Subject “${short(title)}”`, phrase: `with “${title}” in the subject`, copy: title,
-    expr: { node: "leaf", value: { op: "contains", field: "subject", value: title } } };
+  return title && file.normalized_subject?.includes(title) ? patternFact(title) : null;
 }
 export function factsOf(file: Described): Fact[] {
   const extension = file.extension && normalizePredicateText("extension", file.extension.replace(/^\./, ""));
@@ -40,6 +40,34 @@ export function factsOf(file: Described): Fact[] {
     start !== null ? { kind: "day", label: `Posted on ${formatDay(start)}`, phrase: `posted on ${formatDay(start)}`, expr: { node: "and", value: [
       { node: "leaf", value: { op: "gte_i64", field: "post_date_utc", value: start } },
       { node: "leaf", value: { op: "lte_i64", field: "post_date_utc", value: end } }] } } satisfies Fact : null].filter(fact => fact !== null);
+}
+/** Everything that shares a subject pattern, or null when it is too short to look for. */
+export function patternFact(title: string | null): Fact | null {
+  return title && title.length >= SHORTEST_SUBJECT ? { kind: "subject", label: `Subject “${short(title)}”`, phrase: `with “${title}” in the subject`, copy: title,
+    expr: { node: "leaf", value: { op: "contains", field: "subject", value: title } } } : null;
+}
+/** A chosen group as a filter, for a search that is kept. Null where no filter can say it. */
+export const groupExpr = ({ key, value }: WithinGroup): MemberExpr | null => key === "subject_pattern" ? patternFact(value)?.expr ?? null : null;
+/** What the files under a heading have in common. `file` is one of them, where the list shows one. */
+export function headingFacts(heading: GroupHeadingDto, file?: Described | null): (Fact | null)[] {
+  if (heading.single || heading.value === null) return [];
+  if (heading.key === "sender") return [senderFact(heading.value)];
+  if (heading.key === "subject_pattern") return [file ? subjectFact(file) : patternFact(heading.value)];
+  const label = `${GROUP_LABELS[heading.key]} “${short(headingLabel(heading))}”`;
+  return [heading.predicate && { kind: heading.key === "extension" ? "extension" : "group", label, phrase: `with ${label.charAt(0).toLowerCase() + label.slice(1)}`, expr: heading.predicate }];
+}
+/** Limits the list to one group. A group inside another one brings that one along. */
+export function onlyGroup(query: BrowseQuery, heading: GroupHeadingDto, headings: readonly GroupHeadingDto[]): BrowseQuery {
+  const around = headings.filter(other => other.path.length < heading.path.length && samePath(other.path, heading.path.slice(0, other.path.length)));
+  // A group can begin on an earlier page, but its heading is repeated on each.
+  return [...around, heading].reduce((next, group) => limitTo(next, group), query);
+}
+/** Limits the list to the files with a value. A filter does that where one can, because everything else understands filters. */
+export function limitTo(query: BrowseQuery, group: Pick<GroupHeadingDto, "key" | "value" | "set_id" | "label" | "predicate">): BrowseQuery {
+  const { key, value, set_id, label, predicate } = group;
+  if (!predicate) return withinGroup(query, { key, value, set_id, label: groupValueLabel(key, value, label) });
+  return { ...query, levels: (query.levels ?? []).filter(level => level.key !== key),
+    ast: { ...query.ast, projection: "files", member_selector: withFilter(query.ast.member_selector, predicate) } };
 }
 function short(text: string) { return text.length > 40 ? text.slice(0, 39).trimEnd() + "…" : text; }
 
@@ -58,6 +86,8 @@ export interface MenuServices extends FileActionHandlers {
   clicks?: ClickActions;
   onOpenFile?: (how: FileClick, file: FileRowDto, sequence?: readonly FileRowDto[], setId?: DecimalId) => void;
   onOpenSet?: (how: SetClick, set: SetTarget) => void;
+  /** The kind of files that the list shows. */
+  contentType?: ContentType;
   /** Absent where there is no list to filter. */
   onFilter?: (expr: MemberExpr) => void;
 }
@@ -78,7 +108,9 @@ interface ItemMenus {
   file: (event: MouseEvent, file: FileRowDto, options?: FileMenuOptions) => void;
   set: (event: MouseEvent, set: SetTarget, options?: { lead?: FileRowDto; select?: Selecting; extra?: MenuEntries }) => void;
   /** For a heading or a row that stands for one value, such as a sender. */
-  facts: (event: MouseEvent, facts: readonly (Fact | null)[], label: string) => void;
+  facts: (event: MouseEvent, facts: readonly (Fact | null)[], label: string, own: MenuEntries) => void;
+  /** Asks for a set to put files in. */
+  collect?: (files: FilesForSet) => void;
   filter?: (expr: MemberExpr) => void;
   openFile?: MenuServices["onOpenFile"];
 }
@@ -91,19 +123,26 @@ export function ItemMenusProvider({ services, children }: { services: MenuServic
   const latest = useRef(services);
   latest.current = services;
   const [presetFor, setPresetFor] = useState<FileRowDto | null>(null);
+  const [collecting, setCollecting] = useState<FilesForSet | null>(null);
   const filters = !!services.onFilter, opens = !!services.onOpenFile;
   // The menus read the services when they open, so that rows need not be drawn again when a service changes.
   const menus = useMemo<ItemMenus>(() => ({
-    file: (event, file, options = {}) => openMenu(event, () => fileEntries(latest.current, file, options, () => setPresetFor(file)), fileName(file)),
+    file: (event, file, options = {}) => openMenu(event, () => fileEntries(latest.current, file, options, { preset: () => setPresetFor(file), collect: setCollecting }), fileName(file)),
     set: (event, set, options = {}) => openMenu(event, () => setEntries(latest.current, set, options), set.title ?? "Set " + set.set_id),
-    facts: (event, facts, label) => openMenu(event, () => {
+    facts: (event, facts, label, own) => openMenu(event, () => {
       const known = facts.filter(fact => fact !== null);
-      return [...filterEntries(latest.current, known), "separator", ...ruleEntries(latest.current, known), "separator", copyEntries(known)];
+      return [...own, "separator", ...filterEntries(latest.current, known).slice(1), ...ruleEntries(latest.current, known), "separator", copyEntries(known)];
     }, label),
+    collect: setCollecting,
     filter: filters ? expr => latest.current.onFilter?.(expr) : undefined,
     openFile: opens ? (...args) => latest.current.onOpenFile?.(...args) : undefined,
   }), [filters, opens]);
   return <Menus.Provider value={menus}>{children}
+    {collecting && <SetDialog client={services.client} files={collecting} contentType={collecting.contentType ?? services.contentType ?? "photos"} onClose={() => setCollecting(null)} onDone={(id, message, undo) => {
+      if (undo) services.onUndoNotice({ message, onUndo: async () => { await undo(); services.onRefresh(); } }); else services.onStatus(message);
+      services.onRefresh();
+      services.onOpenSet?.("pane", { set_id: id, content_type: collecting.contentType ?? services.contentType ?? "photos" });
+    }} />}
     {presetFor && <PresetDownloadDialog client={services.client} fileIds={[presetFor.file_id]} onClose={() => setPresetFor(null)} onQueued={jobs => {
       services.onStatus(`Queued ${plural(jobs.length, "download")} for ${fileName(presetFor)}.`); services.onRefresh();
     }} />}
@@ -133,7 +172,7 @@ async function applyRule({ client, onStatus, onUndoNotice, onRefresh }: MenuServ
 /** Hide and Block, for the thing itself and for what it has in common with others. */
 function ruleEntries(services: MenuServices, facts: readonly Fact[], own?: { hide: MenuAction; block: MenuAction }): MenuEntries {
   // A rule for one day would say nothing about what comes later.
-  const lasting = facts.filter(fact => fact.kind !== "day");
+  const lasting = facts.filter(fact => fact.kind !== "day" && fact.kind !== "group");
   return [
     { label: "Hide", icon: EyeOffIcon, entries: [own?.hide, "separator", ...lasting.map(fact => ({ label: fact.label, run: () => applyRule(services, "hide", fact) }))] },
     { label: "Block", icon: BanIcon, entries: [own?.block, "separator", ...lasting.map((fact): MenuAction => ({ label: fact.label, confirm: {
@@ -176,7 +215,8 @@ function clickHint<T>(how: T, click: T | undefined, double: T | undefined) {
 }
 
 /** Everything that can be done with one file. */
-export function fileEntries(services: MenuServices, file: FileRowDto, options: FileMenuOptions, onPreset: () => void): MenuEntries {
+export function fileEntries(services: MenuServices, file: FileRowDto, options: FileMenuOptions,
+  dialogs: { preset: () => void; collect: (files: FilesForSet) => void }): MenuEntries {
   const { client, clicks, onOpenFile, onStatus, onRefresh, onUndoNotice, onProtect } = services;
   const id = file.file_id, name = fileName(file);
   const facts = factsOf(file);
@@ -191,7 +231,7 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
     ] : []),
     "separator", ...(options.extra ?? []), "separator",
     { label: "Download", icon: DownloadIcon, hint: clickHint("download", clicks?.file, clicks?.file_double), run: () => downloadFile(services, file) },
-    typeof client.previewPreset === "function" && { label: "Download with a preset…", run: onPreset },
+    typeof client.previewPreset === "function" && { label: "Download with a preset…", run: dialogs.preset },
     { label: "Export as NZB", run: () => exportNzb(services, [id], name) },
     "separator",
     ...filterEntries(services, facts),
@@ -206,6 +246,7 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
     }),
     "separator",
     selectEntry(options.select),
+    { label: "Put in a set…", icon: LayersIcon, run: () => dialogs.collect({ files: async () => [id], count: 1, contentType: file.content_type, title: file.subject_pattern ?? "" }) },
     bookmark(services, "file", id, name),
     { label: "Protect…", icon: ShieldIcon, run: () => onProtect(file) },
     copyEntries(facts, [{ label: "File name", run: () => copyText(name) },

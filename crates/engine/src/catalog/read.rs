@@ -466,6 +466,19 @@ impl CatalogReadRepository for SqliteCatalog {
         set_id: SetId,
         content_type: ContentType,
     ) -> Result<Vec<(CatalogMembershipRow, CatalogFileRow)>, ContractError> {
+        self.eligible_members(set_id, content_type, 0, None)
+    }
+}
+
+impl SqliteCatalog {
+    /// Members in order, at most `limit` of them after the first `offset`.
+    pub fn eligible_members(
+        &self,
+        set_id: SetId,
+        content_type: ContentType,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<Vec<(CatalogMembershipRow, CatalogFileRow)>, ContractError> {
         let reader = self.checkout_reader()?;
         reader.prepare(
             "SELECT f.*,m.membership_id,m.set_id,m.ordinal,0 AS is_personally_hidden,0 AS is_personally_blocked
@@ -475,8 +488,13 @@ impl CatalogReadRepository for SqliteCatalog {
                      (p.target_kind='logical_file' AND p.target_id=f.file_id) OR
                      (p.target_kind='membership' AND p.target_id=m.membership_id) OR
                      (p.target_kind='real_set' AND p.target_id=m.set_id)))
-             ORDER BY m.ordinal,m.membership_id"
-        ).and_then(|mut q| q.query_map(params![set_id.get(),content_type_name(content_type)], |row| {
+             ORDER BY m.ordinal,m.membership_id LIMIT ? OFFSET ?"
+        ).and_then(|mut q| q.query_map(params![
+            set_id.get(),
+            content_type_name(content_type),
+            limit.map_or(-1, |n| n.min(i64::MAX as usize) as i64),
+            offset.min(i64::MAX as usize) as i64
+        ], |row| {
             let file = file_row(row)?;
             Ok((CatalogMembershipRow {
                 membership_id: MembershipId(row.get("membership_id")?), set_id,

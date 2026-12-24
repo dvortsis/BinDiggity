@@ -375,7 +375,8 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Menu bar | `.page-bar`, `.query-controls` | Title, tabs and filters of a results page stay while `main` scrolls. `--page-bar-height` on `main` is their height, for anything that sticks below them. |
 | Icon menus | `IconMenu`, `MenuChoices` | The same controls in the bar at the very top, while the menu bar is collapsed. A new control is written once in `QueryControls` and placed in both. |
 | Adjustable size | `ResizeHandle`, `useStored` | A bar that is dragged or moved with the arrow keys. A double click restores the automatic size. The size is remembered in the browser. |
-| Preview | `PreviewFrame`, `FilePreview`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
+| Heading of a group | `.group-heading` | A button that opens and closes the group, its name, the count of the whole group, and a menu. A group inside another one is indented. The count never means only the files on the page. |
+| Preview | `PreviewFrame`, `FilePreview`, `FileStage`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 
 Rules that apply to every screen:
 

@@ -19,7 +19,7 @@ use bindiggity_engine::catalog::{
     AggregateWait, BrowseSetItem, CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest,
     DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
     ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, facets::FacetQueryRequest,
-    threaded::ThreadNodesRequest,
+    grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
 };
 use bindiggity_engine::grouping::subject_pattern;
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
@@ -318,7 +318,13 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/query/summary", post(query_summary))
         .route("/api/v1/query/matches", post(query_matches))
         .route("/api/v1/query/facets", post(query_facets))
+        .route("/api/v1/query/grouped", post(query_grouped))
+        .route("/api/v1/query/grouped/files", post(query_grouped_files))
         .route("/api/v1/query/thread-nodes", post(thread_nodes))
+        .route("/api/v1/sets", post(create_set))
+        .route("/api/v1/sets/{id}/add-members", post(add_set_members))
+        .route("/api/v1/sets/{id}/dissolve", post(dissolve_set))
+        .route("/api/v1/files/{id}/sets", get(sets_of_file))
         .route("/api/v1/categories/policy", post(category_policy))
         .route("/api/v1/categories/delete/plan", post(category_delete_plan))
         .route(
@@ -2188,6 +2194,9 @@ async fn grouping_refresh_handler(
 #[derive(Deserialize)]
 struct SetMembersQuery {
     content_type: Option<ContentType>,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
 }
 
 async fn set_members_handler(
@@ -2204,7 +2213,10 @@ async fn set_members_handler(
         Err(resp) => return resp,
     };
     let ct = query.content_type.unwrap_or(ContentType::Photos);
-    match state.catalog.list_eligible_members(set_id, ct) {
+    match state
+        .catalog
+        .eligible_members(set_id, ct, query.offset, query.limit)
+    {
         Ok(rows) => {
             let members: Vec<Value> = rows
                 .into_iter()
@@ -2410,6 +2422,51 @@ async fn set_split_handler(
         }
         Err(err) => contract_err_response(err),
     }
+}
+
+fn catalog_changed(state: &AppState, meta: &QueryPublicationMeta) {
+    state.events.publish("catalog_updated", json!(meta));
+}
+
+#[derive(Deserialize)]
+struct SetFilesRequest {
+    file_ids: Vec<FileId>,
+    title: Option<String>,
+    set_tag: Option<String>,
+}
+
+/// Puts the chosen files together into a new set.
+async fn create_set(State(s): State<Arc<AppState>>, Json(req): Json<SetFilesRequest>) -> ApiResult {
+    let (set_id, meta) =
+        s.catalog
+            .create_set(&req.file_ids, req.title.as_deref(), req.set_tag.as_deref())?;
+    catalog_changed(&s, &meta);
+    Ok(json_with_status(
+        StatusCode::CREATED,
+        json!({ "set_id": set_id, "meta": meta }),
+    ))
+}
+
+async fn add_set_members(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<SetId>,
+    Json(req): Json<SetFilesRequest>,
+) -> ApiResult {
+    let (added, meta) = s.catalog.add_set_members(id, &req.file_ids)?;
+    catalog_changed(&s, &meta);
+    Ok(json_ok(
+        json!({ "set_id": id, "added": added, "meta": meta }),
+    ))
+}
+
+async fn dissolve_set(State(s): State<Arc<AppState>>, Path(id): Path<SetId>) -> ApiResult {
+    let meta = s.catalog.dissolve_set(id)?;
+    catalog_changed(&s, &meta);
+    Ok(json_ok(json!({ "set_id": id, "meta": meta })))
+}
+
+async fn sets_of_file(State(s): State<Arc<AppState>>, Path(id): Path<FileId>) -> ApiResult {
+    Ok(json_ok(json!({ "sets": s.catalog.sets_of_file(id)? })))
 }
 
 async fn file_hide_toggle(
@@ -2636,6 +2693,63 @@ async fn query_facets(
 ) -> ApiResult {
     Ok(json_ok(json!(s.catalog.browse_facets(&req, SUMMARY_WAIT)?)))
 }
+
+#[derive(Deserialize)]
+struct GroupedRequest {
+    query: QueryPayload,
+    #[serde(flatten)]
+    options: GroupedOptions,
+    /// The path of one group, for a request about its files.
+    #[serde(default)]
+    group: Vec<String>,
+}
+
+/// One page of files under the headings of their groups.
+async fn query_grouped(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<GroupedRequest>,
+) -> ApiResult {
+    let (ast, search_phrase, branch, cursor) = req.query.into_parts();
+    let request = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: search_phrase.as_deref(),
+        branch: branch.as_ref(),
+        cursor: cursor.as_deref(),
+    };
+    let page = s.catalog.browse_grouped(request, &req.options)?;
+    let items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
+    Ok(json_ok(json!({
+        "meta": page.meta,
+        "items": items,
+        "headings": page.headings,
+        "next_cursor": page.next_cursor,
+        "total_distinct": page.total,
+        "total_is_exact": page.total_is_exact,
+        "total_groups": page.groups,
+        "pending": page.pending,
+        "hierarchy": [],
+    })))
+}
+
+/// The files of one group, for actions on all of them.
+async fn query_grouped_files(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<GroupedRequest>,
+) -> ApiResult {
+    let (ast, search_phrase, branch, _) = req.query.into_parts();
+    let request = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: search_phrase.as_deref(),
+        branch: branch.as_ref(),
+        cursor: None,
+    };
+    let ids = s.catalog.grouped_files(request, &req.options, &req.group)?;
+    Ok(json_ok(json!({
+        "pending": ids.is_none(),
+        "file_ids": ids.unwrap_or_default(),
+    })))
+}
+
 async fn thread_nodes(
     State(s): State<Arc<AppState>>,
     Json(req): Json<ThreadNodesRequest>,

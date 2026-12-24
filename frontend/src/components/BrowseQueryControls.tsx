@@ -1,12 +1,14 @@
 import { useId, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, GalleryIcon, ThreadedIcon, FilterIcon, LayersIcon,
-  UserIcon, TagIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon } from "./Icons";
+  UserIcon, CountsIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon } from "./Icons";
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
-  type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr } from "../contracts";
+  type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr, type ThreadGroupKey, type ThreadLevelSpec } from "../contracts";
 import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFieldsFor, VIDEO_CODECS } from "./mediaFields";
 import { ignoreKey } from "./interaction";
+import { GROUP_LABELS, GROUP_ORDERS, groupKeysFor, levelFor, orderOf, type WithinGroup } from "./grouping";
 import { PAGE_SIZES, UNLIMITED } from "./pageSize";
+import { MY_SETS } from "./SetDialog";
 import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
 import { normalizePredicateText } from "./queryValidation";
 import { formatBytes, formatDay } from "./format";
@@ -15,9 +17,13 @@ export interface BrowseQuery {
   ast: QueryAst;
   phrase: string;
   branch: MemberExpr | null;
+  /** What the files are grouped by, from the outside in. At most two attributes. */
+  levels?: ThreadLevelSpec[];
+  /** Only files in these groups. A filter cannot name some of them, such as a subject pattern. */
+  within?: WithinGroup[];
 }
 export function clearBrowseFilters(query: BrowseQuery): BrowseQuery {
-  return { phrase: "", branch: null, ast: { ...query.ast, scope: { scope: "followed_groups" },
+  return { ...query, phrase: "", branch: null, within: [], ast: { ...query.ast, scope: { scope: "followed_groups" },
     member_selector: null, set_gate: null, hide_known_incomplete: false, include_singletons_in_sets: true } };
 }
 
@@ -78,11 +84,11 @@ function describeSetGate(gate: SetGateExpr): string {
 }
 
 /** The current search in one line, for places where it is about to be saved. */
-export function describeSearch({ ast, phrase, branch }: BrowseQuery): string {
+export function describeSearch({ ast, phrase, branch, within }: BrowseQuery): string {
   const scope = { followed_groups: "followed groups", group: "one group", virtual_groups: "chosen groups", set: "one set" }[ast.scope.scope];
   return [titleCase(ast.content_type) + " in " + scope, phrase.trim() && `“${phrase.trim()}”`,
     ...(ast.member_selector?.node === "and" ? ast.member_selector.value : ast.member_selector ? [ast.member_selector] : []).map(describe),
-    branch && describe(branch), ast.set_gate && describeSetGate(ast.set_gate), ast.hide_known_incomplete && "Incomplete files hidden"].filter(Boolean).join(" · ");
+    branch && describe(branch), ...(within ?? []).map(group => `${GROUP_LABELS[group.key]} is ${group.label}`), ast.set_gate && describeSetGate(ast.set_gate), ast.hide_known_incomplete && "Incomplete files hidden"].filter(Boolean).join(" · ");
 }
 
 function MediaChoice<T extends number | string>({ field, values, value, onChange }: {
@@ -97,8 +103,6 @@ function MediaChoice<T extends number | string>({ field, values, value, onChange
 }
 
 export interface QueryControlsProps {
-  grouping: PageGrouping;
-  onGrouping: (grouping: PageGrouping) => void;
   query: BrowseQuery;
   onQueryChange: (query: BrowseQuery) => void;
   groups: readonly NewsgroupDto[];
@@ -124,9 +128,10 @@ export interface QueryControlsProps {
   /** Changes the page size and remembers it. Without it, only this query changes. */
   onPageSize?: (size: number) => void;
 }
-export const PAGE_GROUPINGS = ["None", "Sender", "Subject pattern", "Date"] as const;
-export type PageGrouping = typeof PAGE_GROUPINGS[number];
-const SEQUENCE = "Sequence";
+/** One card for each set, in place of its files. */
+const SETS = "sets", OWN_SETS = "own_sets";
+/** The attributes that say something about most files stand first in the menu. */
+const COMMON_GROUPS: readonly ThreadGroupKey[] = ["sender", "subject_pattern", "release_set", "date_day", "date_month", "group_name", "extension", "size_bucket"];
 const PRESENTATIONS = [
   { id: "grid", label: "Grid view", icon: GridIcon }, { id: "gallery", label: "Gallery view", icon: GalleryIcon },
   { id: "details", label: "Details view", icon: ListIcon }, { id: "threaded", label: "Threaded view", icon: ThreadedIcon },
@@ -176,7 +181,7 @@ function PillSelect({ label, text, icon, active, value, onChange, children }: {
 }
 
 export function QueryControls({ query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
-  thumbnailSize, onThumbnailSize, inspectorOpen, onToggleInspector, onSaveSearch, grouping, onGrouping,
+  thumbnailSize, onThumbnailSize, inspectorOpen, onToggleInspector, onSaveSearch,
   categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot, onPageSize,
   toolbar, showContentTabs = false, contentTypeCounts }: QueryControlsProps) {
   const { ast, phrase, branch } = query;
@@ -207,11 +212,20 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     const s = selectors.find(s => s.node === "leaf" && s.value.field === field && s.value.op === op);
     return s?.node === "leaf" && "value" in s.value ? s.value.value : "";
   }
+  const levels = ast.projection === "files" ? query.levels ?? [] : [];
+  const ownSets = ast.projection === "sets" && ast.set_gate?.node === "set_tag_eq" && ast.set_gate.value === MY_SETS;
+  /** Groups the files, or shows sets in their place. */
   function chooseGrouping(value: string) {
-    const sets = value === SEQUENCE;
-    onGrouping(PAGE_GROUPINGS.find(g => g === value) ?? "None");
-    if (ast.projection !== (sets ? "sets" : "files")) update({ projection: sets ? "sets" : "files" }, true);
+    const sets = value === SETS || value === OWN_SETS;
+    // Sets cannot be limited to a group of files, so the groups of the list take the place of their cards.
+    if (value === SETS && query.within?.length) { changeLevels([levelFor("release_set")]); return; }
+    const second = levels[1]?.key === value ? undefined : levels[1];
+    const next = sets || !value ? [] : [levelFor(value as ThreadGroupKey), ...(second ? [second] : [])];
+    const was = ast.projection === "sets";
+    onQueryChange({ ...query, levels: next, ...(sets && { within: [] }), branch: sets === was ? branch : null, ast: { ...ast, projection: sets ? "sets" : "files",
+      ...(value === OWN_SETS ? { set_gate: { node: "set_tag_eq", value: MY_SETS }, include_singletons_in_sets: false } : ownSets && { set_gate: null, include_singletons_in_sets: true }) } });
   }
+  function changeLevels(next: ThreadLevelSpec[]) { onQueryChange({ ...query, levels: next }); }
   function chooseScope(mode: string) {
     if (mode === "group" && groups.length) update({ scope: { scope: "group", value: groups[0].group_id } }, true);
     else if (mode === "virtual_groups") update({ scope: { scope: "virtual_groups", value: groups.map(g => g.group_id) } }, true);
@@ -225,7 +239,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   const listed = new Set(groups.map(group => group.group_id));
   const savedGroups = ast.scope.scope === "virtual_groups" &&
     (ast.scope.value.length !== listed.size || ast.scope.value.some(id => !listed.has(id))) ? ast.scope.value : null;
-  const chips = !!(phrase || selectors.length || ast.hide_known_incomplete || branch || ast.set_gate || !ast.include_singletons_in_sets || ast.scope.scope !== "followed_groups");
+  const chips = !!(phrase || query.within?.length || selectors.length || ast.hide_known_incomplete || branch || (!ownSets && (ast.set_gate || !ast.include_singletons_in_sets)) || ast.scope.scope !== "followed_groups");
   const threaded = presentation === "threaded";
   const thumbnails = presentation === "grid" || presentation === "gallery";
   const ContentIcon = CONTENT_ICONS[ast.content_type];
@@ -327,18 +341,38 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       <option value="">Any size</option>{minimumSize !== "" && !sizePresets.some(mb => mb * 1000000 === minimumSize) &&
         <option value={minimumSize}>At least {formatBytes(Number(minimumSize))}</option>}{sizePresets.map(mb => <option key={mb} value={mb*1000000}>At least {formatBytes(mb * 1_000_000)}</option>)}</PillSelect>
   </>;
-  const groupControl = !threaded && <PillSelect label="Group by" text="Group by" icon={<LayersIcon size={16} />} active={ast.projection === "sets" || grouping !== "None"}
-    value={ast.projection === "sets" ? SEQUENCE : grouping} onChange={chooseGrouping}>
-    <option value="None">None</option><option value="Sender">Sender</option><option value="Subject pattern">Subject pattern</option>
-    <option value={SEQUENCE}>Sequence</option><option value="Date">Date</option></PillSelect>;
-  const sortEditor = <SortEditor mediaFields={mediaFields} keys={ast.sort_keys} onChange={sort_keys => update({ sort_keys })} />;
+  const groupOptions = (without?: ThreadGroupKey) => {
+    const keys = groupKeysFor(ast.content_type).filter(key => key !== without);
+    const option = (key: ThreadGroupKey) => <option key={key} value={key}>{GROUP_LABELS[key]}</option>;
+    return <>{COMMON_GROUPS.filter(key => keys.includes(key)).map(option)}<optgroup label="More">{keys.filter(key => !COMMON_GROUPS.includes(key)).map(option)}</optgroup></>;
+  };
+  const cards = ast.projection === "sets";
+  const groupControl = !threaded && <>
+    <PillSelect label="Group by" text="Group by" icon={<LayersIcon size={16} />} active={cards || levels.length > 0}
+      value={ownSets ? OWN_SETS : cards ? SETS : levels[0]?.key ?? ""} onChange={chooseGrouping}>
+      <option value="">None</option><optgroup label="Sets as cards"><option value={SETS}>Sequence, one card each</option><option value={OWN_SETS}>My sets</option></optgroup>
+      {groupOptions()}</PillSelect>
+    {levels.length > 0 && <PillSelect label="Then group by" text="then by" active={levels.length > 1} value={levels[1]?.key ?? ""}
+      onChange={value => changeLevels(value ? [levels[0], levelFor(value as ThreadGroupKey)] : [levels[0]])}>
+      <option value="">Nothing else</option>{groupOptions(levels[0].key)}</PillSelect>}
+  </>;
+  const sortEditor = <>
+    {!threaded && levels.map((level, index) => <label className="group-order" key={level.key}>Order of the {GROUP_LABELS[level.key].toLowerCase()} groups
+      <select value={orderOf(level)} onChange={e => {
+        const { sort_by, direction } = GROUP_ORDERS.find(order => order.id === e.target.value)!;
+        changeLevels(levels.map((old, i) => i === index ? { ...old, sort_by, direction } : old));
+      }}>{GROUP_ORDERS.map(order => <option key={order.id} value={order.id}>{order.label}</option>)}</select></label>)}
+    {!threaded && levels.length > 0 && <h3>Files in a group</h3>}
+    <SortEditor mediaFields={mediaFields} keys={ast.sort_keys} onChange={sort_keys => update({ sort_keys })} /></>;
   const appliedFilters = chips && <div className="filter-chips" aria-label="Applied filters" role="group">
     {phrase && <button type="button" className="chip" aria-label={"Remove search " + phrase} onClick={() => onQueryChange({ ...query, phrase: "" })}>“{phrase}” <CloseIcon size={14} /></button>}
     {selectors.map((s, i) => <button type="button" className="chip" key={i} aria-label={"Remove " + describe(s)}
       onClick={() => setSelectors(selectors.filter((_, j) => i !== j))}>{describe(s)} <CloseIcon size={14} /></button>)}
+    {query.within?.map(group => <button type="button" className="chip" key={group.key} aria-label={`Remove ${GROUP_LABELS[group.key]} is ${group.label}`}
+      onClick={() => onQueryChange({ ...query, within: query.within!.filter(other => other !== group) })}>{GROUP_LABELS[group.key]} is {group.label} <CloseIcon size={14} /></button>)}
     {ast.hide_known_incomplete && <button type="button" className="chip" aria-label="Show incomplete files again" onClick={() => update({ hide_known_incomplete: false })}>Incomplete files hidden <CloseIcon size={14} /></button>}
-    {ast.set_gate && <button type="button" className="chip" onClick={() => update({ set_gate: null })} aria-label={"Remove set filter: " + describeSetGate(ast.set_gate)}>{describeSetGate(ast.set_gate)} <CloseIcon size={14} /></button>}
-    {!ast.include_singletons_in_sets && <button type="button" className="chip" aria-label="Include files that belong to no sequence" onClick={() => update({ include_singletons_in_sets: true })}>Only sequences <CloseIcon size={14} /></button>}
+    {ast.set_gate && !ownSets && <button type="button" className="chip" onClick={() => update({ set_gate: null })} aria-label={"Remove set filter: " + describeSetGate(ast.set_gate)}>{describeSetGate(ast.set_gate)} <CloseIcon size={14} /></button>}
+    {!ast.include_singletons_in_sets && !ownSets && <button type="button" className="chip" aria-label="Include files that belong to no sequence" onClick={() => update({ include_singletons_in_sets: true })}>Only sequences <CloseIcon size={14} /></button>}
     {branch && <button type="button" className="chip" aria-label={"Remove category " + describe(branch)} onClick={() => onQueryChange({ ...query, branch: null })}>{describe(branch)} <CloseIcon size={14} /></button>}
     <button type="button" className="link-button" onClick={() => onQueryChange(clearBrowseFilters(query))}>Clear all</button>
   </div>;
@@ -352,8 +386,8 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       {appliedFilters}{scopeControls}{ageAndSize}
       <form className="sender-filter" onSubmit={e => { e.preventDefault(); quickFilter("sender", "eq", senderDraft.trim()); }}>{senderFields}</form>
       {textFilter}</IconMenu>
-    <button type="button" className="icon-button" aria-label="Categories" title="Categories" aria-expanded={categoriesOpen} onClick={onToggleCategories}><TagIcon /></button>
-    {groupControl && <IconMenu label="Grouping" icon={<LayersIcon />} active={ast.projection === "sets" || grouping !== "None"}>{groupControl}</IconMenu>}
+    <button type="button" className="icon-button" aria-label="Counts" title="Counts by sender, subject and more" aria-expanded={categoriesOpen} onClick={onToggleCategories}><CountsIcon /></button>
+    {groupControl && <IconMenu label="Grouping" icon={<LayersIcon />} active={cards || levels.length > 0}>{groupControl}</IconMenu>}
     <IconMenu label={sortDescription(ast.sort_keys)} title="Sort" icon={<SortIcon />}>{sortEditor}</IconMenu>
     <button type="button" className="icon-button" aria-label="Save search" title="Save this search" onClick={onSaveSearch}><BookmarkIcon /></button>
     {detailsButton}
@@ -377,7 +411,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       <form popover="auto" id={senderId} className="panel browse-popover" onSubmit={e => { e.preventDefault(); quickFilter("sender","eq",senderDraft.trim()); e.currentTarget.hidePopover?.(); }}>
         {senderFields}</form>
       {ageAndSize}
-      <button type="button" className="pill" aria-expanded={categoriesOpen} data-active={categoriesOpen || undefined} onClick={onToggleCategories}><TagIcon size={16} />Categories</button>
+      <button type="button" className="pill" aria-expanded={categoriesOpen} data-active={categoriesOpen || undefined} onClick={onToggleCategories}><CountsIcon size={16} />Counts</button>
       <div className="toolbar-end">
         {groupControl}
         <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={sortDescription(ast.sort_keys)}>

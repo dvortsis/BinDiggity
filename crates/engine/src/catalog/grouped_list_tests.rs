@@ -1,0 +1,471 @@
+use super::*;
+use crate::catalog::{
+    browse_tests::{NOW, ast, catalog, sql},
+    facets::{FacetDimension, FacetQueryRequest},
+};
+use crate::policies::PolicyEngine;
+use std::collections::BTreeMap;
+
+fn level(key: ThreadGroupKey, sort_by: ThreadSortBy, direction: SortDirection) -> ThreadLevelSpec {
+    ThreadLevelSpec {
+        key,
+        sort_by,
+        direction,
+    }
+}
+
+fn by(keys: &[ThreadGroupKey]) -> GroupedOptions {
+    GroupedOptions {
+        levels: keys
+            .iter()
+            .map(|&key| level(key, ThreadSortBy::Count, SortDirection::Desc))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn sorted(field: AttributeKey, direction: SortDirection) -> Vec<SortKey> {
+    vec![SortKey {
+        field,
+        direction,
+        null_ordering: NullOrdering::UnknownLast,
+    }]
+}
+
+fn request(ast: &QueryAst) -> FileBrowseRequest<'_> {
+    FileBrowseRequest {
+        ast,
+        search_phrase: None,
+        branch: None,
+        cursor: None,
+    }
+}
+
+/// Every page of a list: all headings that begin a group, with the files under each.
+fn walk(
+    cat: &SqliteCatalog,
+    ast: &QueryAst,
+    options: &GroupedOptions,
+) -> Vec<(GroupHeading, Vec<CatalogFileRow>)> {
+    let mut found: Vec<(GroupHeading, Vec<CatalogFileRow>)> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = cat
+            .browse_grouped(
+                FileBrowseRequest {
+                    cursor: cursor.as_deref(),
+                    ..request(ast)
+                },
+                options,
+            )
+            .unwrap();
+        assert!(!page.pending && page.total_is_exact);
+        let closed = page.headings.iter().filter(|h| h.closed).count();
+        assert!(page.items.len() + closed <= ast.page_size as usize);
+        let mut headings = page.headings.into_iter().peekable();
+        for (at, item) in page.items.into_iter().enumerate() {
+            while let Some(heading) = headings.next_if(|h| h.at == at) {
+                push(&mut found, heading);
+            }
+            found.last_mut().unwrap().1.push(item);
+        }
+        for heading in headings {
+            push(&mut found, heading);
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return found;
+        }
+    }
+}
+
+/// A group that goes on from the page before has its heading again.
+fn push(found: &mut Vec<(GroupHeading, Vec<CatalogFileRow>)>, heading: GroupHeading) {
+    if heading.continued {
+        assert!(found.iter().any(|(h, _)| h.path == heading.path));
+    } else {
+        found.push((heading, Vec::new()));
+    }
+}
+
+fn flat(cat: &SqliteCatalog, ast: &QueryAst) -> Vec<CatalogFileRow> {
+    let ast = QueryAst {
+        page_size: 5_000,
+        ..ast.clone()
+    };
+    cat.browse_files(request(&ast), NOW).unwrap().items
+}
+
+fn sender(row: &CatalogFileRow) -> Option<String> {
+    row.normalized_sender.clone()
+}
+
+#[test]
+fn two_levels_hold_the_same_files_as_the_plain_list_on_every_page_size() {
+    let (fx, _, _) = catalog(400);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET normalized_sender='poster '||(file_id%5) WHERE file_id%2=0;
+         UPDATE files SET normalized_sender=NULL WHERE file_id%14=0;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    for sort in [
+        sorted(AttributeKey::PostDateUtc, SortDirection::Desc),
+        sorted(AttributeKey::SizeBytes, SortDirection::Asc),
+        sorted(AttributeKey::Filename, SortDirection::Desc),
+        vec![],
+    ] {
+        let mut previous = None;
+        for page_size in [1, 7, 1_000] {
+            let ast = ast(QueryScope::FollowedGroups, sort.clone(), page_size);
+            let options = by(&[ThreadGroupKey::Sender, ThreadGroupKey::Extension]);
+            let found = walk(cat, &ast, &options);
+            let all = flat(cat, &ast);
+            let mut expected: BTreeMap<_, Vec<FileId>> = BTreeMap::new();
+            let mut of_sender: BTreeMap<_, u64> = BTreeMap::new();
+            for row in &all {
+                *of_sender.entry(sender(row)).or_default() += 1;
+            }
+            for row in &all {
+                let single = of_sender[&sender(row)] == 1;
+                let key = if single {
+                    (None, None, true)
+                } else {
+                    (sender(row), row.extension.clone(), false)
+                };
+                expected.entry(key).or_default().push(row.file_id);
+            }
+            let mut outer = None;
+            let mut seen = 0;
+            let mut last_count = u64::MAX;
+            for (heading, files) in &found {
+                if heading.path.len() == 1 {
+                    assert!(heading.single || heading.file_count <= last_count);
+                    last_count = heading.file_count;
+                    outer = Some(heading);
+                }
+                if files.is_empty() {
+                    continue;
+                }
+                let outer = outer.unwrap();
+                let extension = heading.value.clone().filter(|_| heading.path.len() == 2);
+                let key = (outer.value.clone(), extension, outer.single);
+                let ids: Vec<_> = files.iter().map(|f| f.file_id).collect();
+                assert_eq!(ids, expected[&key], "order and content of {key:?}");
+                assert_eq!(heading.file_count, ids.len() as u64);
+                let bytes: u64 = files.iter().filter_map(|f| f.known_bytes).sum();
+                assert_eq!(heading.total_known_bytes, bytes);
+                if let Some(count) = of_sender.get(&outer.value).filter(|_| !outer.single) {
+                    assert_eq!(outer.file_count, *count);
+                }
+                seen += ids.len();
+            }
+            assert_eq!(seen, all.len());
+            let ids: Vec<_> = (found.iter().flat_map(|(_, f)| f))
+                .map(|f| f.file_id)
+                .collect();
+            assert_eq!(*previous.get_or_insert_with(|| ids.clone()), ids);
+        }
+    }
+}
+
+#[test]
+fn closed_groups_take_one_row_and_open_again_where_they_were() {
+    let (fx, _, _) = catalog(300);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET normalized_sender='poster '||(file_id%5);
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let sort = sorted(AttributeKey::PostDateUtc, SortDirection::Desc);
+    for page_size in [1, 3, 500] {
+        let ast = ast(QueryScope::FollowedGroups, sort.clone(), page_size);
+        let mut options = by(&[ThreadGroupKey::Sender, ThreadGroupKey::Extension]);
+        let open = walk(cat, &ast, &options);
+        let senders: Vec<_> = (open.iter())
+            .filter(|(h, _)| h.path.len() == 1)
+            .map(|(h, _)| h.path.clone())
+            .collect();
+        assert_eq!(senders.len(), 5);
+
+        options.closed = true;
+        let closed = walk(cat, &ast, &options);
+        let paths: Vec<_> = closed.iter().map(|(h, _)| h.path.clone()).collect();
+        assert_eq!(paths, senders);
+        assert!(closed.iter().all(|(h, files)| h.closed && files.is_empty()));
+
+        // One sender open, and in it one extension.
+        let inner = open.iter().map(|(h, _)| &h.path);
+        let mut inner = inner.filter(|p| p.len() == 2 && p[0] == senders[2][0]);
+        let inner = inner.next_back().unwrap().clone();
+        options.toggled = HashSet::from([senders[2].clone(), inner.clone()]);
+        let one = walk(cat, &ast, &options);
+        for (heading, files) in &one {
+            let before = &open.iter().find(|(h, _)| h.path == heading.path).unwrap().1;
+            assert_eq!(
+                heading.closed,
+                heading.path != inner && heading.path != senders[2]
+            );
+            let shown = if heading.path == inner {
+                &before[..]
+            } else {
+                &[]
+            };
+            assert!(files == shown);
+        }
+
+        options.closed = false;
+        options.toggled = HashSet::from([senders[0].clone()]);
+        let rest = walk(cat, &ast, &options);
+        assert!(rest[0].0.closed && rest[0].1.is_empty());
+        let skipped = open.iter().position(|(h, _)| h.path == senders[1]).unwrap();
+        let shown = |list: &[(GroupHeading, Vec<CatalogFileRow>)]| -> Vec<_> {
+            list.iter()
+                .map(|(h, files)| (h.path.clone(), files.clone()))
+                .collect()
+        };
+        assert!(shown(&rest[1..]) == shown(&open[skipped..]));
+    }
+}
+
+#[test]
+fn a_crawl_between_pages_neither_repeats_nor_skips_files() {
+    let (fx, _, _) = catalog(200);
+    let cat = &fx.catalog;
+    let sort = sorted(AttributeKey::PostDateUtc, SortDirection::Desc);
+    let ast = ast(QueryScope::FollowedGroups, sort, 20);
+    let options = by(&[ThreadGroupKey::DateDay]);
+    let first = cat.browse_grouped(request(&ast), &options).unwrap();
+    let last = first.items.last().unwrap().file_id;
+    // A new file that belongs before the last one shown.
+    sql(
+        cat,
+        &format!(
+            "UPDATE files SET post_date_utc=(SELECT max(post_date_utc) FROM files) WHERE file_id=
+                (SELECT max(file_id) FROM files WHERE content_type='photos' AND file_id<>{});
+             UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+            last.get()
+        ),
+    );
+    let req = FileBrowseRequest {
+        cursor: first.next_cursor.as_deref(),
+        ..request(&ast)
+    };
+    let second = cat.browse_grouped(req, &options).unwrap();
+    let all = cat
+        .browse_grouped(
+            request(&QueryAst {
+                page_size: 5_000,
+                ..ast.clone()
+            }),
+            &options,
+        )
+        .unwrap();
+    let at = all.items.iter().position(|f| f.file_id == last).unwrap();
+    assert_eq!(second.items[..], all.items[at + 1..][..second.items.len()]);
+    assert!(!second.items.is_empty());
+
+    // What the user hides disappears at once, and pages from before no longer apply.
+    PolicyEngine(cat)
+        .create_rule("hide", "logical_file", Some(last.get()), None)
+        .unwrap();
+    let hidden = cat.browse_grouped(request(&ast), &options).unwrap();
+    assert!(hidden.items.iter().all(|f| f.file_id != last));
+    assert_eq!(hidden.total, all.total - 1);
+    let req = FileBrowseRequest {
+        cursor: first.next_cursor.as_deref(),
+        ..request(&ast)
+    };
+    let stale = cat.browse_grouped(req, &options);
+    assert!(matches!(stale, Err(ContractError::StaleRevision)));
+}
+
+#[test]
+fn subjects_are_counted_paged_searched_and_opened_as_a_filter() {
+    let (fx, _, _) = catalog(300);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET normalized_subject=CASE file_id%4
+            WHEN 0 THEN 'garden party - '||file_id||'.jpg' WHEN 1 THEN 'steam trains - '||file_id||'.jpg'
+            ELSE 'unique title '||char(97+file_id%26)||char(97+file_id/26)||' - 1.jpg' END,
+            display_filename=file_id||'.jpg';
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let sort = sorted(AttributeKey::PostDateUtc, SortDirection::Desc);
+    let ast = ast(QueryScope::FollowedGroups, sort, 25);
+    let mut facets = FacetQueryRequest {
+        scope: ast.scope.clone(),
+        content_type: Some(ast.content_type),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        dimensions: vec![FacetDimension::SubjectPattern],
+        limit: Some(3),
+        offset: 0,
+        sort_by: None,
+        ascending: false,
+        containing: None,
+        within: vec![],
+    };
+    let read = |req: &FacetQueryRequest| {
+        let mut found = cat.browse_facets(req, LIST_WAIT).unwrap();
+        assert!(!found.pending);
+        found.facets.remove(0)
+    };
+    let top = read(&facets);
+    assert!(top.total_values > 20 && top.buckets.len() == 3);
+    facets.offset = 3;
+    let next = read(&facets);
+    assert_eq!(next.total_values, top.total_values);
+    assert!(top.buckets[2].file_count >= next.buckets[0].file_count);
+    assert!(top.buckets.iter().all(|b| b.value != next.buckets[0].value));
+    facets.offset = 0;
+    facets.containing = Some(" Garden ".into());
+    let garden = read(&facets);
+    assert_eq!((garden.total_values, garden.buckets.len()), (1, 1));
+    let garden = &garden.buckets[0];
+
+    // The plain list below one subject has exactly the files that were counted.
+    let options = GroupedOptions {
+        within: vec![ThreadPathSegment {
+            key: ThreadGroupKey::SubjectPattern,
+            value: garden.value.clone(),
+            set_id: None,
+        }],
+        ..Default::default()
+    };
+    let page = cat.browse_grouped(request(&ast), &options).unwrap();
+    assert_eq!(page.total, garden.file_count);
+    assert!(page.headings.is_empty() && page.next_cursor.is_some());
+    assert!((page.items.iter()).all(|f| f.file_id.get() % 4 == 0));
+    // Its own filter does not limit the subjects, but limits other counts.
+    facets.containing = None;
+    facets.within = options.within.clone();
+    assert_eq!(read(&facets).total_values, top.total_values);
+    facets.dimensions = vec![FacetDimension::ContentType];
+    facets.limit = None;
+    let photos = read(&facets).buckets.remove(0);
+    assert_eq!(photos.file_count, garden.file_count);
+
+    // Subjects with one file share a last heading, and the action on a group gets its files.
+    let options = by(&[ThreadGroupKey::SubjectPattern, ThreadGroupKey::Sender]);
+    let found = walk(cat, &ast, &options);
+    let last = found.last().unwrap();
+    assert!(last.0.single && last.0.label == "Only one file each");
+    assert_eq!(last.0.file_count, last.1.len() as u64);
+    let (heading, _) = (found.iter())
+        .find(|(h, _)| h.value == garden.value && h.path.len() == 1)
+        .unwrap();
+    let ids = cat
+        .grouped_files(request(&ast), &options, &heading.path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ids.len() as u64, garden.file_count);
+    assert!(ids.iter().all(|id| id.get() % 4 == 0));
+}
+
+#[test]
+fn sizes_sort_by_size_and_months_can_be_opened_as_a_filter() {
+    let (fx, _, _) = catalog(300);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET known_bytes=CASE file_id%4 WHEN 0 THEN 10 WHEN 1 THEN 5000000
+            WHEN 2 THEN 50000000 ELSE 5000000000 END,
+            post_date_utc=1700000000+(file_id%9)*864000;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let ast = ast(QueryScope::FollowedGroups, vec![], 1_000);
+    let options = GroupedOptions {
+        levels: vec![
+            level(
+                ThreadGroupKey::DateMonth,
+                ThreadSortBy::Label,
+                SortDirection::Desc,
+            ),
+            level(
+                ThreadGroupKey::SizeBucket,
+                ThreadSortBy::Label,
+                SortDirection::Asc,
+            ),
+        ],
+        timezone_offset_secs: -7 * 3600,
+        ..Default::default()
+    };
+    let found = walk(cat, &ast, &options);
+    let months: Vec<_> = found.iter().filter(|(h, _)| h.path.len() == 1).collect();
+    let names: Vec<_> = months.iter().map(|(h, _)| h.label.as_str()).collect();
+    assert_eq!(names, ["2024-02", "2024-01", "2023-12", "2023-11"]);
+    for (month, _) in months {
+        let sizes: Vec<_> = (found.iter())
+            .filter(|(h, _)| h.path.len() == 2 && h.path[0] == month.path[0])
+            .map(|(h, _)| h.label.as_str())
+            .collect();
+        let all = ["<1MB", "1-10MB", "10-100MB", ">=1GB"];
+        let present: Vec<_> = all.into_iter().filter(|s| sizes.contains(s)).collect();
+        assert_eq!(sizes, present);
+        let branch = month.predicate.as_ref();
+        let req = FileBrowseRequest {
+            branch,
+            ..request(&ast)
+        };
+        let total = cat.browse_files(req, NOW).unwrap().summary.total;
+        assert_eq!(total, month.file_count);
+    }
+}
+
+#[test]
+fn cross_posts_are_listed_once_and_bad_requests_are_refused() {
+    let (fx, groups, _) = catalog(200);
+    let cat = &fx.catalog;
+    let list = ast(QueryScope::FollowedGroups, vec![], 50);
+    let found = walk(cat, &list, &by(&[ThreadGroupKey::GroupName]));
+    let ids: Vec<_> = found
+        .iter()
+        .flat_map(|(_, f)| f)
+        .map(|f| f.file_id)
+        .collect();
+    let unique: HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len());
+    assert_eq!(ids.len(), flat(cat, &list).len());
+    let both = found
+        .iter()
+        .find(|(h, _)| h.label.contains(", "))
+        .expect("cross-posts");
+    assert!(both.0.predicate.is_none());
+
+    // Files of a set follow its own sequence.
+    let photos: Vec<_> = flat(cat, &list).iter().map(|f| f.file_id).take(3).collect();
+    let (set, _) = cat.create_set(&photos, Some("Chosen"), None).unwrap();
+    let sequence = [photos[2], photos[0], photos[1]];
+    cat.reorder_set_members(set, &sequence).unwrap();
+    let sort = sorted(AttributeKey::PostDateUtc, SortDirection::Desc);
+    let dated = ast(QueryScope::FollowedGroups, sort, 50);
+    let found = walk(cat, &dated, &by(&[ThreadGroupKey::ReleaseSet]));
+    let (heading, files) = found.iter().find(|(h, _)| h.set_id == Some(set)).unwrap();
+    assert_eq!(heading.label, "Chosen");
+    assert_eq!(
+        files.iter().map(|f| f.file_id).collect::<Vec<_>>(),
+        sequence
+    );
+
+    for options in [
+        by(&[ThreadGroupKey::Sender, ThreadGroupKey::Sender]),
+        by(&[
+            ThreadGroupKey::Sender,
+            ThreadGroupKey::Extension,
+            ThreadGroupKey::DateDay,
+        ]),
+    ] {
+        assert!(cat.browse_grouped(request(&list), &options).is_err());
+    }
+    // Scopes other than sets only: a set has its own order.
+    let one = ast(QueryScope::Group(groups[0]), vec![], 50);
+    let options = by(&[ThreadGroupKey::Sender]);
+    assert!(cat.browse_grouped(request(&one), &options).is_ok());
+}

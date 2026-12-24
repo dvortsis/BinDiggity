@@ -772,3 +772,196 @@ async fn phase3_pagination_hierarchy_grouping_corrections_hide_and_job_runner_ga
 
     runner_handle.abort();
 }
+
+#[tokio::test]
+async fn grouped_lists_counts_and_hand_made_sets_over_http() {
+    let tmp = TempDir::new("grouped");
+    let root_path = tmp.0.join("UsenetData");
+    let _root = PrivateRootManager::open(&root_path).unwrap();
+    let catalog = Arc::new(SqliteCatalog::open(&root_path.join("catalog")).unwrap());
+    let (_, _, epoch_id) = catalog
+        .ensure_provider_group_epoch("p1", "news.example", 563, "alt.binaries.photos")
+        .unwrap();
+    let names = ["garden", "garden", "trains", "garden", "trains"];
+    let records: Vec<IngestRecord> = (1i64..)
+        .zip(names)
+        .map(|(id, title)| IngestRecord {
+            message_id: Some(format!("<g-{id}@example.test>")),
+            subject: format!("{title} party - \"{id}.jpg\" yEnc (1/1)"),
+            sender: Some(
+                if id < 4 {
+                    "alice@example.test"
+                } else {
+                    "bob@example.test"
+                }
+                .into(),
+            ),
+            post_date_utc: Some(1_797_163_200 + id),
+            declared_bytes: Some(2048),
+            epoch_id,
+            article_number: id,
+            observed_at_utc: 1_797_163_200,
+            file_id: FileId(id),
+            filename: Some(format!("{id}.jpg")),
+            content_type: ContentType::Photos,
+            known_bytes: Some(2048),
+            part_number: 1,
+            range_start: 0,
+            range_end: 2048,
+        })
+        .collect();
+    catalog.ingest_batch(&records).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = format!("127.0.0.1:{}", addr.port());
+    let origin = format!("http://{host}");
+    let nonce = random_256bit_hex();
+    let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+        expected_host: host.clone(),
+        expected_origin: origin.clone(),
+        bootstrap_nonce: nonce.clone(),
+    });
+    let state = AppState::new(
+        catalog.clone(),
+        auth,
+        EventBus::new(64),
+        MediaRegistry::new(),
+    )
+    .unwrap();
+    let app = build_router(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let visitor = [("Host", host.as_str()), ("Origin", origin.as_str())];
+    let nonce = json!({ "nonce": nonce }).to_string();
+    let boot = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/bootstrap",
+        &visitor,
+        Some(nonce.as_bytes()),
+    )
+    .await;
+    let cookie = boot
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let boot_json = boot.json();
+    let user = [
+        visitor[0],
+        visitor[1],
+        ("Cookie", cookie),
+        ("X-CSRF-Token", boot_json["csrf_token"].as_str().unwrap()),
+    ];
+    let without_token = [visitor[0], visitor[1], ("Cookie", cookie)];
+
+    let ast = QueryAst {
+        hierarchy_keys: vec![],
+        ..base_ast(Projection::Files, 10)
+    };
+    let levels = json!([
+        { "key": "sender", "sort_by": "count", "direction": "desc" },
+        { "key": "subject_pattern", "sort_by": "count", "direction": "desc" }
+    ]);
+    let grouped = json!({
+        "query": { "ast": ast }, "levels": levels,
+        "evaluated_at_utc_secs": 1_797_163_300, "timezone_offset_secs": 0
+    });
+    let mut group = grouped.clone();
+    group["group"] = json!(["=alice@example.test", "=garden party"]);
+    let subjects = json!({
+        "scope": ast.scope, "content_type": "photos", "hide_known_incomplete": false,
+        "evaluated_at_utc_secs": 0, "timezone_offset_secs": 0,
+        "dimensions": ["subject_pattern"], "limit": 1, "containing": "PARTY"
+    });
+    let requests = [
+        ("POST", "/api/v1/query/grouped", Some(grouped)),
+        ("POST", "/api/v1/query/grouped/files", Some(group)),
+        ("POST", "/api/v1/query/facets", Some(subjects)),
+        (
+            "POST",
+            "/api/v1/sets",
+            Some(json!({ "file_ids": ["5", "1"], "title": "Mine" })),
+        ),
+        ("GET", "/api/v1/files/5/sets", None),
+    ];
+    let mut answers = Vec::new();
+    for (method, path, body) in &requests {
+        let body = body.as_ref().map(Value::to_string);
+        let body = body.as_deref().map(str::as_bytes);
+        assert_eq!(
+            send_http(addr, method, path, &visitor, body).await.status,
+            401,
+            "{path}"
+        );
+        if *method == "POST" {
+            let refused = send_http(addr, method, path, &without_token, body).await;
+            assert_eq!(refused.status, 403, "{path}");
+        }
+        let answer = send_http(addr, method, path, &user, body).await;
+        assert!(answer.status < 300, "{path} {}", answer.json());
+        answers.push(answer.json());
+    }
+    let [page, files, counts, made, sets] = &answers[..] else {
+        unreachable!()
+    };
+    assert_eq!(page["total_distinct"], 5);
+    assert_eq!(page["total_groups"], 2);
+    let headings: Vec<_> = (page["headings"].as_array().unwrap().iter())
+        .map(|h| {
+            (
+                h["label"].as_str().unwrap(),
+                h["file_count"].as_u64().unwrap(),
+                h["at"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        headings,
+        [
+            ("alice@example.test", 3, 0),
+            ("garden party", 2, 0),
+            ("Only one file each", 1, 2),
+            ("bob@example.test", 2, 3),
+        ]
+    );
+    assert_eq!(files["file_ids"], json!(["1", "2"]));
+    assert_eq!(counts["facets"][0]["total_values"], 2);
+    assert_eq!(counts["facets"][0]["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(counts["facets"][0]["buckets"][0]["file_count"], 3);
+    let set = made["set_id"].as_str().unwrap();
+    assert_eq!(sets["sets"][0]["set_id"], set);
+    assert_eq!(sets["sets"][0]["position"], 2);
+    assert_eq!(sets["sets"][0]["hand_made"], true);
+
+    let add = json!({ "file_ids": ["2", "1"] }).to_string();
+    let add = Some(add.as_bytes());
+    let path = format!("/api/v1/sets/{set}/add-members");
+    assert_eq!(
+        send_http(addr, "POST", &path, &visitor, add).await.status,
+        401
+    );
+    assert_eq!(
+        send_http(addr, "POST", &path, &user, add).await.json()["added"],
+        1
+    );
+    let part = format!("/api/v1/sets/{set}/members?offset=1&limit=1");
+    let part = send_http(addr, "GET", &part, &user, None).await.json();
+    assert_eq!(part["members"].as_array().unwrap().len(), 1);
+    assert_eq!(part["members"][0]["file_id"], "2");
+    let end = format!("/api/v1/sets/{set}/dissolve");
+    assert_eq!(
+        send_http(addr, "POST", &end, &visitor, Some(b"{}"))
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        send_http(addr, "POST", &end, &user, Some(b"{}"))
+            .await
+            .status,
+        200
+    );
+    let after = send_http(addr, "GET", "/api/v1/files/5/sets", &user, None).await;
+    assert_eq!(after.json()["sets"], json!([]));
+}

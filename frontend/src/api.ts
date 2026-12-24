@@ -38,6 +38,8 @@ import type {
   EffectiveLimitsDto,
   FacetQueryRequest,
   FacetQueryResponse,
+  FileSetDto,
+  GroupedListOptions,
   FileRowDto,
   GroupRemovalOutcomeDto,
   GroupRemovalPlanDto,
@@ -237,6 +239,23 @@ export class ApiClient {
     });
   }
 
+  /** Files under the headings of their groups. */
+  queryGrouped(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; cursor?: string | null },
+    options: GroupedListOptions): Promise<QueryResponse> {
+    return this.request("POST", "/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null }, ...options });
+  }
+
+  /** Every file of one group, in the order of the list. */
+  async queryGroupedFiles(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null },
+    options: GroupedListOptions, group: string[]): Promise<DecimalId[]> {
+    for (;;) {
+      const answer = await this.request<{ pending: boolean; file_ids: DecimalId[] }>("POST", "/api/v1/query/grouped/files",
+        { query: { ...query, search_phrase: query.search_phrase || null }, ...options, group });
+      // Each request waits on the server until the list is ready or ten seconds have passed.
+      if (!answer.pending) return answer.file_ids;
+    }
+  }
+
   /** Which of up to 1,000 files the query matches. */
   matchFiles(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }, file_ids: readonly DecimalId[]):
     Promise<{ meta: QueryPublicationMeta; file_ids: DecimalId[] }> {
@@ -277,11 +296,32 @@ export class ApiClient {
   listSetMembers(
     setId: DecimalId,
     contentType: ContentType,
+    page?: { offset: number; limit: number },
   ): Promise<{ set_id: DecimalId; members: SetMemberDto[] }> {
     return this.request(
       "GET",
-      `/api/v1/sets/${encodeURIComponent(setId)}/members?content_type=${encodeURIComponent(contentType)}`,
+      `/api/v1/sets/${encodeURIComponent(setId)}/members?content_type=${encodeURIComponent(contentType)}` +
+        (page ? `&offset=${page.offset}&limit=${page.limit}` : ""),
     );
+  }
+
+  /** The sets that a file belongs to, those that the user made first. */
+  listFileSets(fileId: DecimalId): Promise<{ sets: FileSetDto[] }> {
+    return this.request("GET", `/api/v1/files/${encodeURIComponent(fileId)}/sets`);
+  }
+
+  /** Puts files together into a new set. Without a title it gets the one that their subjects share. */
+  createSet(fileIds: readonly DecimalId[], title?: string, setTag?: string): Promise<{ set_id: DecimalId; meta: QueryPublicationMeta }> {
+    return this.request("POST", "/api/v1/sets", { file_ids: fileIds, title: title || null, set_tag: setTag || null });
+  }
+
+  addSetMembers(setId: DecimalId, fileIds: readonly DecimalId[]): Promise<{ set_id: DecimalId; added: number; meta: QueryPublicationMeta }> {
+    return this.request("POST", `/api/v1/sets/${encodeURIComponent(setId)}/add-members`, { file_ids: fileIds });
+  }
+
+  /** Takes a set apart that the user made. Its files stay in the catalog. */
+  dissolveSet(setId: DecimalId): Promise<{ set_id: DecimalId; meta: QueryPublicationMeta }> {
+    return this.request("POST", `/api/v1/sets/${encodeURIComponent(setId)}/dissolve`);
   }
 
   lockSet(

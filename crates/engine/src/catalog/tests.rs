@@ -1456,6 +1456,7 @@ fn browse_threads_and_facets_see_committed_data_while_writer_is_active() {
         leaf_sort_keys: vec![],
         cursor: None,
         page_size: Some(1),
+        within: vec![],
     };
     let facets = FacetQueryRequest {
         scope: ast.scope,
@@ -1467,6 +1468,11 @@ fn browse_threads_and_facets_see_committed_data_while_writer_is_active() {
         timezone_offset_secs: 0,
         dimensions: vec![FacetDimension::Extension],
         limit: None,
+        offset: 0,
+        sort_by: None,
+        ascending: false,
+        containing: None,
+        within: vec![],
     };
     std::thread::scope(|scope| {
         let mut writer = cat.lock().unwrap();

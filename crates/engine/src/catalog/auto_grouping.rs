@@ -177,6 +177,69 @@ struct Regrouping<'a> {
     changed: bool,
 }
 
+/// Works out again the sets that could hold these files.
+pub(super) fn regroup_files(
+    tx: &Transaction<'_>,
+    revision: i64,
+    files: &[FileId],
+) -> Result<(), ContractError> {
+    let mut work = Regrouping::new(tx, revision);
+    for file in files {
+        let found = tx
+            .prepare_cached(
+                "SELECT file_id,content_type,display_filename,normalized_subject,normalized_sender
+                 FROM files WHERE file_id=?",
+            )
+            .and_then(|mut stmt| stmt.query_row([file.get()], read_file).optional())
+            .map_err(persistence)?;
+        if let Some((_, kind, evidence)) = found {
+            let supported = keys(&evidence).into_iter();
+            work.waiting
+                .extend(supported.map(|key| (kind.clone(), key)));
+        }
+    }
+    work.finish()
+}
+
+/// Takes files that the user put into the set `into` out of the sets that were found
+/// automatically. A set that the user worked with keeps them.
+pub(super) fn leave_automatic_sets(
+    tx: &Transaction<'_>,
+    revision: i64,
+    kind: &str,
+    files: &BTreeSet<FileId>,
+    into: i64,
+) -> Result<(), ContractError> {
+    let mut work = Regrouping::new(tx, revision);
+    for &file in files {
+        for place in places(tx, kind, file).map_err(persistence)? {
+            if let Some(key) = place.key.filter(|_| place.set != into && !place.fixed) {
+                work.remove_membership(place.membership)?;
+                work.waiting.insert((kind.to_owned(), key));
+            }
+        }
+    }
+    work.finish()
+}
+
+impl<'a> Regrouping<'a> {
+    fn new(tx: &'a Transaction<'a>, revision: i64) -> Self {
+        Self {
+            tx,
+            revision,
+            waiting: BTreeSet::new(),
+            changed: false,
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), ContractError> {
+        while let Some((kind, key)) = self.waiting.pop_first() {
+            self.regroup(&kind, &key)?;
+        }
+        Ok(())
+    }
+}
+
 impl Regrouping<'_> {
     /// Files that left a set can join a weaker one.
     fn release(&mut self, kind: &str, left: &GroupKey, files: &[FileId]) -> rusqlite::Result<()> {
@@ -517,12 +580,7 @@ impl SqliteCatalog {
             .catalog_revision
             .checked_add(1)
             .ok_or_else(|| persistence("catalog revision overflow"))?;
-        let mut work = Regrouping {
-            tx: &tx,
-            revision,
-            waiting: BTreeSet::new(),
-            changed: false,
-        };
+        let mut work = Regrouping::new(&tx, revision);
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
         for (id, kind, evidence) in &files {
@@ -549,9 +607,7 @@ impl SqliteCatalog {
                 insert.execute(row).map_err(persistence)?;
             }
         }
-        while let Some((kind, key)) = work.waiting.pop_first() {
-            work.regroup(&kind, &key)?;
-        }
+        work.finish()?;
         let changed = work.changed;
         if changed {
             tx.execute(
@@ -574,4 +630,4 @@ impl SqliteCatalog {
 
 #[cfg(test)]
 #[path = "auto_grouping_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -99,6 +99,11 @@ fn wal_readers_browse_facets_and_threads_during_crawl() {
         timezone_offset_secs: 0,
         dimensions: vec![FacetDimension::Extension],
         limit: Some(1),
+        offset: 0,
+        sort_by: None,
+        ascending: false,
+        containing: None,
+        within: vec![],
     };
     let threads = ThreadNodesRequest {
         scope: ast.scope,
@@ -117,6 +122,7 @@ fn wal_readers_browse_facets_and_threads_during_crawl() {
         leaf_sort_keys: vec![],
         cursor: None,
         page_size: Some(1),
+        within: vec![],
     };
     // Pin one WAL reader across commits. The public queries must use the other pool slot
     // and see complete batches, even while this original snapshot remains readable.

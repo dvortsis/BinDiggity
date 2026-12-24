@@ -27,12 +27,12 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove(); localStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("begins every block on a new row", () => {
-  // The heading at 50 ends a row early.
+  // The headings at 0 and 50 have rows of their own.
   const blocks = splitBlocks(100, 3, index => index === 0 || index === 50);
   expect(blocks).toEqual([
-    { start: 0, end: 42, rows: 14, headings: 1 },
-    { start: 42, end: 83, rows: 14, headings: 1 },
-    { start: 83, end: 100, rows: 6, headings: 0 },
+    { start: 0, end: 40, rows: 14 },
+    { start: 40, end: 81, rows: 15 },
+    { start: 81, end: 100, rows: 7 },
   ]);
   expect(splitBlocks(0, 3, () => false)).toEqual([]);
 });
@@ -43,8 +43,8 @@ async function scrollTo(y: number) {
   await act(async () => { document.dispatchEvent(new Event("scroll")); await new Promise(done => requestAnimationFrame(done)); });
 }
 it("draws the rows near the screen and the one with the focus", async () => {
-  const items = Array.from({ length: 5000 }, (_, i) => i), headings = new Map();
-  await act(async () => root.render(<table><LongList kind="numbers" table items={items} headings={headings} itemKey={String} pinned={0}
+  const items = Array.from({ length: 5000 }, (_, i) => i);
+  await act(async () => root.render(<table><LongList kind="numbers" table items={items} itemKey={String} pinned={0}
     render={n => <tr key={n} data-n={n}><td>{n}</td><td /></tr>} /></table>));
   expect(drawn().length).toBeLessThan(200);
   expect(drawn()[0]).toBe(0);

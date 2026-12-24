@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
-import type { ContentType, DecimalId, FileRowDto, SetMemberDto, SetRowDto } from "../contracts";
-import { openPopover } from "./interaction";
+import type { ContentType, DecimalId, FileRowDto, FileSetDto, SetMemberDto, SetRowDto } from "../contracts";
+import { editableTarget, ignoreKey, openPopover } from "./interaction";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ConfirmButton } from "./ConfirmButton";
 import { useItemMenus } from "./itemMenus";
@@ -9,13 +9,15 @@ import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import { formatBytes, formatUtc, plural, senderName } from "./format";
 import { ArchiveMembers, FileActions, FileMetadata, FileProblems, FileTypeIcon, PhotoThumbnail, downloadStatus, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
-import { FilePreview, PanePhoto, PreviewFrame } from "./PanePreview";
+import { FilePreview, FileStage, PreviewFrame } from "./PanePreview";
 import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, PreviewIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
 
-/** About the width of a picture in the filmstrip, in CSS pixels. */
+/** The least width of a picture in the filmstrip, in CSS pixels. A wider pane shows more of them. */
 const FILMSTRIP_PHOTO = 72;
+/** Enough files to begin with. The others of a large set are read after them, in larger parts. */
+const FIRST_MEMBERS = 500, MORE_MEMBERS = 10_000;
 
 type InspectorSet = Pick<SetRowDto, "set_id" | "content_type"> & Partial<SetRowDto>;
 export type InspectorItem = FileRowDto | InspectorSet;
@@ -27,7 +29,10 @@ export interface InspectorDrawerProps extends FileActionHandlers {
   onClose: () => void;
   onViewer: (file: FileRowDto, sequence?: readonly FileRowDto[], setId?: DecimalId) => void;
   onBrowseSet: (setId: DecimalId) => void;
-  onInspectSet: (setId: DecimalId) => void;
+  /** `file` is the one to begin with. */
+  onInspectSet: (setId: DecimalId, file?: DecimalId) => void;
+  /** The file that a set begins with in the pane. */
+  setStart?: { set: DecimalId; file: DecimalId } | null;
   onTransfers: (id: DecimalId) => void;
   onOpenQueue: () => void;
   /** Asks whether the session is still valid, after a video did not load. */
@@ -72,6 +77,7 @@ function Drawer(props: InspectorDrawerProps) {
         <div className="inspector-summary"><FileProblems file={item} />{item.extension && <span>{item.extension.toUpperCase()}</span>}
           {item.post_date_utc !== null && <span>{relativeAge(item.post_date_utc)}</span>}
           <FileSize client={props.client} file={item} /></div>
+        <SetsOfFile key={"sets-" + item.file_id} client={props.client} file={item} onInspectSet={props.onInspectSet} />
         <FileActions {...props} file={item}><button type="button" onClick={() => props.onViewer(item)}><PreviewIcon size={16} />Open viewer</button></FileActions>
         <h3 className="drawer-subheading">Details</h3>
         <FileMetadata client={props.client} file={item} />
@@ -81,6 +87,21 @@ function Drawer(props: InspectorDrawerProps) {
       </section> : <SetInspector key={item.set_id} {...props} set={item} />}
     {(!item || "set_id" in item) && <Grouping key={props.contentType} {...props} />}
   </aside>;
+}
+
+/** The sets that a file belongs to. Each opens at this file, to go on from there. */
+function SetsOfFile({ client, file, onInspectSet }: Pick<InspectorDrawerProps, "client" | "onInspectSet"> & { file: FileRowDto }) {
+  const [sets, setSets] = useState<FileSetDto[]>([]);
+  useEffect(() => {
+    if (typeof client.listFileSets !== "function") return;
+    let current = true;
+    // Moving through a list passes many files. The preview is useful without this.
+    const timer = window.setTimeout(() => client.listFileSets(file.file_id).then(({ sets }) => { if (current) setSets(sets.filter(set => set.files > 1)); }).catch(() => {}), 150);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [client, file.file_id]);
+  return <>{sets.map(set => <button type="button" className="set-of-file" key={set.set_id} onClick={() => onInspectSet(set.set_id, file.file_id)}
+    title="Step through all files of this set here"><LayersIcon size={18} /><span className="grow"><strong>{set.title ?? "Set " + set.set_id}</strong>
+      <small>{set.position.toLocaleString()} of {plural(set.files, "file")}</small></span><ChevronRightIcon size={18} /></button>)}</>;
 }
 
 function FileSize({ client, file }: { client: ApiClient; file: FileRowDto }) {
@@ -122,7 +143,7 @@ function SetNotes({client, id, title}: {client: ApiClient; id: DecimalId; title:
       <button disabled={op.busy || !notes.data || draft === null}>Save note</button></form>{op.error && <p role="alert">{op.error}</p>}</>;
 }
 
-function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet, onInspectSet, onTransfers, onOpenQueue, groupName }:
+function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onViewer, onBrowseSet, onInspectSet, onTransfers, onOpenQueue, groupName, showFileTypeIcons, onSessionCheck }:
   InspectorDrawerProps & { set: InspectorSet }) {
   const menus = useItemMenus();
   const id = set.set_id;
@@ -144,7 +165,12 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
   const [fetchError, setFetchError] = useState("");
   const [version, setVersion] = useState(0);
   const [tab,setTab] = useState<"Details"|"Sequence"|"Files"|"Notes">("Details");
-  const [slide,setSlide] = useState(0);
+  /** Whether every file of the set was read. */
+  const [complete, setComplete] = useState(false);
+  const [shown, setShown] = useState<DecimalId | null>(setStart?.set === id ? setStart.file : null);
+  useEffect(() => { if (setStart?.set === id) setShown(setStart.file); }, [setStart, id]);
+  const [handMade, setHandMade] = useState(false);
+  const [stageWidth, setStageWidth] = useState(0);
   const [incompleteExport, setIncompleteExport] = useState<string | null>(null);
   const [queuedJob,setQueuedJob] = useState<DecimalId | null>(null);
   const mounted = useRef(false);
@@ -154,9 +180,24 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
     mounted.current = true;
     let current = true;
     setMembers(null); setDraft(null); setSplit([]); setFetchError("");
-    client.listSetMembers(id, set.content_type).then(r => {
-      if (current) setMembers(r.members);
-    }).catch(err => { if (current) setFetchError(errorText(err, "Could not load the files of this set.")); });
+    setComplete(false);
+    const load = async () => {
+      let all: SetMemberDto[] = [];
+      for (let limit = FIRST_MEMBERS; current; limit = MORE_MEMBERS) {
+        const { members } = await client.listSetMembers(id, set.content_type, { offset: all.length, limit });
+        if (!current) return;
+        const known = new Set(all.map(m => m.membership_id));
+        all = [...all, ...members.filter(m => !known.has(m.membership_id))];
+        setMembers(all);
+        if (members.length < limit) break;
+      }
+      if (!current) return;
+      setComplete(true);
+      if (!all.length || typeof client.listFileSets !== "function") return;
+      // Without the answer, only the button that takes the set apart is missing.
+      client.listFileSets(all[0].file_id).then(({ sets }) => { if (current) setHandMade(sets.some(s => s.set_id === id && s.hand_made)); }).catch(() => {});
+    };
+    load().catch(err => { if (current) setFetchError(errorText(err, "Could not load the files of this set.")); });
     return () => { current = false; mounted.current = false; };
   }, [client, id, set.content_type, version]);
   function edit(action: () => Promise<void>) {
@@ -179,14 +220,43 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
     });
   }
   const ordered = draft ?? members ?? [];
-  const photos = ordered.filter(m => m.content_type === "photos");
-  const position = Math.min(slide, photos.length - 1);
-  const currentPhoto = photos[position];
-  const stripStart = Math.max(0, Math.min(position - 2, photos.length - 5));
-  const bytes = members?.length && members.every(m => m.known_bytes !== null)
+  const position = Math.max(0, ordered.findIndex(m => m.file_id === shown));
+  const current: SetMemberDto | undefined = ordered[position];
+  const total = Math.max(ordered.length, complete ? 0 : set.eligible_count ?? 0);
+  const inStrip = Math.max(5, Math.min(15, Math.floor(stageWidth / (FILMSTRIP_PHOTO + 6))));
+  const stripStart = Math.max(0, Math.min(position - Math.floor(inStrip / 2), ordered.length - inStrip));
+  const step = (to: number) => { if (ordered[to]) setShown(ordered[to].file_id); };
+  const root = useRef<HTMLElement>(null);
+  const stepKey = useRef<(event: KeyboardEvent) => void>(() => {});
+  stepKey.current = event => {
+    const to = { ArrowLeft: position - 1, ArrowRight: position + 1, Home: 0, End: ordered.length - 1 }[event.key];
+    const target = event.target as Element;
+    if (to === undefined || !ordered.length || ignoreKey(event, true) || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+      editableTarget(target) || target.closest("[role='tablist'], [popover], [role='separator'], video, .media-player")) return;
+    event.preventDefault();
+    step(to);
+  };
+  useEffect(() => {
+    // The pane has the focus when it opens, so the keys work there at once.
+    const pane = root.current?.closest<HTMLElement>("aside");
+    const listener = (event: KeyboardEvent) => stepKey.current(event);
+    pane?.addEventListener("keydown", listener);
+    return () => pane?.removeEventListener("keydown", listener);
+  }, []);
+  useLayoutEffect(() => {
+    if (!root.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setStageWidth(root.current?.clientWidth ?? 0));
+    observer.observe(root.current);
+    return () => observer.disconnect();
+  }, []);
+  /** The menu of a file in the set, with what only applies there. */
+  const fileMenu = (e: React.MouseEvent, m: SetMemberDto) => menus.file(e, m, { sequence: ordered, setId: id, extra: [
+    { label: "Take out of this set", icon: CloseIcon, run: () => edit(async () => { await client.rejectSetMember(id, m.file_id); onStatus(`Took ${fileName(m)} out of ${name}.`); refreshMembers(); }) },
+  ] });
+  const bytes = complete && members?.length && members.every(m => m.known_bytes !== null)
     ? members.reduce((sum,m) => sum + m.known_bytes!, 0) : null;
   const senders = [...new Set(ordered.map(m => m.normalized_sender).filter(sender => sender !== null))];
-  const complete = ordered.filter(m => m.completeness === "structurally_complete").length;
+  const whole = ordered.filter(m => m.completeness === "structurally_complete").length;
   const ordinals = (members ?? []).map(m => m.ordinal).sort((a, b) => a - b);
   const contiguous = ordinals.length > 0 && ordinals.every((value, i) => value === ordinals[0] + i);
   const newest = ordered.reduce<number | null>((max, m) => m.post_date_utc !== null && (max === null || m.post_date_utc > max) ? m.post_date_utc : max, null);
@@ -197,18 +267,22 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
     [copy[index], copy[index + delta]] = [copy[index + delta], copy[index]];
     setDraft(copy);
   }
-  return <section aria-label="Set inspector" aria-busy={busy}>
-    {currentPhoto && <><PreviewFrame>{size => <div className="set-stage" data-preview="" onContextMenu={e => menus.file(e, currentPhoto, { sequence: ordered, setId: id })}>
-      <button className="stage-image" aria-label={"Preview " + fileName(currentPhoto)} onClick={() => onViewer(currentPhoto, ordered, id)}><PanePhoto file={currentPhoto} client={client} size={size} /></button>
-      <span className="slide-position">{position+1} / {photos.length}</span>
-      <button className="slide-prev" aria-label="Previous set photo" disabled={!position} onClick={() => setSlide(position-1)}><ChevronLeftIcon /></button>
-      <button className="slide-next" aria-label="Next set photo" disabled={position===photos.length-1} onClick={() => setSlide(position+1)}><ChevronRightIcon /></button></div>}</PreviewFrame>
-      <div className="set-filmstrip" aria-label="Set photos">{photos.slice(stripStart, stripStart + 5).map(m =>
-        <button key={m.membership_id} onContextMenu={e => menus.file(e, m, { sequence: ordered, setId: id })} aria-label={"Show " + fileName(m)} aria-pressed={m===currentPhoto} onClick={() => setSlide(photos.indexOf(m))}><PhotoThumbnail file={m} client={client} width={FILMSTRIP_PHOTO} /></button>)}</div></>}
-    {!currentPhoto && members !== null && <div className="set-stage set-stage-empty" aria-hidden="true">
+  return <section ref={root} aria-label="Set inspector" aria-busy={busy}>
+    {current && <><PreviewFrame>{size => <div className="set-stage" data-preview="" onContextMenu={e => fileMenu(e, current)}>
+      <FileStage key={current.file_id} client={client} file={current} showIcons={showFileTypeIcons !== false} size={size} onOpen={() => onViewer(current, ordered, id)} onSessionCheck={onSessionCheck} />
+      {ordered.length > 1 && <><span className="slide-position" role="status">{(position + 1).toLocaleString()} of {total.toLocaleString()}</span>
+      <button type="button" className="slide-prev" aria-label="Previous file of the set" title="Previous (←)" disabled={!position} onClick={() => step(position - 1)}><ChevronLeftIcon /></button>
+      <button type="button" className="slide-next" aria-label="Next file of the set" title="Next (→)" disabled={position === ordered.length - 1} onClick={() => step(position + 1)}><ChevronRightIcon /></button></>}</div>}</PreviewFrame>
+      {ordered.length > 1 && <div className="set-filmstrip" role="group" aria-label="Files of the set" style={{ gridTemplateColumns: `repeat(${inStrip}, minmax(0, 1fr))` }}>{ordered.slice(stripStart, stripStart + inStrip).map(m =>
+        <button type="button" key={m.membership_id} onContextMenu={e => fileMenu(e, m)} aria-label={"Show " + fileName(m)} title={fileName(m)} aria-pressed={m === current} onClick={() => setShown(m.file_id)}>
+          {m.content_type === "photos" ? <PhotoThumbnail file={m} client={client} width={FILMSTRIP_PHOTO} /> :
+            <span className="strip-tile">{m.content_type === "videos" ? <PlayIcon /> : <FileTypeIcon file={m} showIcons={showFileTypeIcons !== false} />}<small>{m.ordinal}</small></span>}</button>)}</div>}
+      <p className="stage-caption"><button type="button" className="link-button" title="Open in the viewer" onClick={() => onViewer(current, ordered, id)}>{fileName(current)}</button>
+        <span className="muted">{[current.known_bytes !== null && formatBytes(current.known_bytes), current.post_date_utc !== null && relativeAge(current.post_date_utc)].filter(Boolean).join(" · ")}</span></p></>}
+    {!current && members !== null && <div className="set-stage set-stage-empty" aria-hidden="true">
       {set.content_type === "videos" ? <PlayIcon /> : set.content_type === "photos" ? <ImageIcon /> : <FolderIcon />}</div>}
     <div className="set-retrieval"><div className="split-button"><ConfirmButton label={"Download set" + (bytes === null ? "" : " · " + formatBytes(bytes))}
-      confirmLabel="Download" disabled={busy || !members?.length} target={JSON.stringify(members?.map(m => m.file_id))}
+      confirmLabel="Download" disabled={busy || !complete || !members?.length} target={JSON.stringify(members?.map(m => m.file_id))}
       variant="default" description={`Download ${plural(members?.length ?? 0, "file")} from ${name}?`}
       onConfirm={async () => {
         if (!members?.length) return;
@@ -220,7 +294,7 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
       }}/>
       <button type="button" ref={menuTrigger} className="split-toggle" popoverTarget={menuId} aria-label="More download options"><ChevronDownIcon size={16} /></button>
       <div id={menuId} popover="auto" className="panel browse-popover menu-popover" aria-label="Set download options">
-        <button type="button" disabled={busy || !members?.length} onClick={() => run(async () => {
+        <button type="button" disabled={busy || !complete || !members?.length} onClick={() => run(async () => {
           const ids = [...new Set(members!.map(m => m.file_id))];
           const r = await client.exportNzb(ids, incompleteExport === name);
           if (r.xml === null) {
@@ -238,7 +312,7 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
       </div></div>
       <button className="queue-button" onClick={() => queuedJob ? onTransfers(queuedJob) : onOpenQueue()}><QueueIcon size={16} />{queuedJob ? "Show in Queue" : "Queue"}</button></div>
     <SectionTabs label="Set information" value={tab} tabs={["Details","Sequence","Files","Notes"] as const} change={setTab}
-      labels={{ Sequence: "Order", Files: members ? `Files (${members.length})` : "Files" }}>
+      labels={{ Sequence: "Order", Files: members ? `Files (${total.toLocaleString()})` : "Files" }}>
     {tab === "Details" && <><div className="row-inline">
       {confirmed && <span className="badge">Confirmed</span>}
       {membershipLocked && <span className="badge">Files locked</span>}
@@ -247,22 +321,22 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
       <div><dt><UserIcon size={18} />Sender</dt><dd>{senders.map(senderName).join(", ") || "Unknown"}</dd></div>
       {groupName && <div><dt><GroupsIcon size={18} />Group</dt><dd>{groupName}</dd></div>}
       <div><dt><CalendarIcon size={18} />Age</dt><dd>{newest === null ? "Unknown" : <>{relativeAge(newest)} <span className="muted">({formatUtc(newest)})</span></>}</dd></div>
-      <div><dt><FileIcon size={18} />Files</dt><dd>{members?.length ?? "—"}</dd></div>
+      <div><dt><FileIcon size={18} />Files</dt><dd>{members ? total.toLocaleString() : "—"}</dd></div>
       <div><dt><DatabaseIcon size={18} />Total size</dt><dd>{bytes === null ? "Unknown" : formatBytes(bytes)}</dd></div>
-      <div><dt><ShieldIcon size={18} />Completeness</dt><dd>{members ? <span className={"badge status-badge tone-" + (members.length && complete === members.length ? "success" : "warning")}>
-        {members.length && complete === members.length ? <CheckCircleIcon size={16} /> : <AlertIcon size={16} />}
-        {complete} of {members.length} complete</span> : "—"}</dd></div>
+      <div><dt><ShieldIcon size={18} />Completeness</dt><dd>{members && complete ? <span className={"badge status-badge tone-" + (members.length && whole === members.length ? "success" : "warning")}>
+        {members.length && whole === members.length ? <CheckCircleIcon size={16} /> : <AlertIcon size={16} />}
+        {whole} of {members.length} complete</span> : "—"}</dd></div>
       <div><dt><TagIcon size={18} />Tag</dt><dd>{set.set_tag ?? "None"}</dd></div>
       <div><dt><LayersIcon size={18} />Set ID</dt><dd>{id}</dd></div></dl>
-    {members && members.length > 0 && <div className="integrity-cards">
+    {complete && members && members.length > 0 && <div className="integrity-cards">
       <div className="integrity-card" data-ok={contiguous}><LayersIcon />
         <div><strong>{contiguous ? "No numbers missing" : "Some numbers are missing"}: {ordinals[0]}–{ordinals[ordinals.length - 1]}</strong>
           <span>{contiguous ? "The files follow each other without a gap." : `${ordinals.length} files for ${ordinals[ordinals.length - 1] - ordinals[0] + 1} positions.`}</span></div>
         {contiguous ? <CheckCircleIcon /> : <AlertIcon />}</div>
-      <div className="integrity-card" data-ok={complete === members.length}><ShieldIcon />
-        <div><strong>{complete === members.length ? "All files complete" : "Not all files are complete"}</strong>
-          <span className="integrity-summary">{complete} of {members.length} files have every part</span></div>
-        {complete === members.length ? <CheckCircleIcon /> : <AlertIcon />}</div>
+      <div className="integrity-card" data-ok={whole === members.length}><ShieldIcon />
+        <div><strong>{whole === members.length ? "All files complete" : "Not all files are complete"}</strong>
+          <span className="integrity-summary">{whole} of {members.length} files have every part</span></div>
+        {whole === members.length ? <CheckCircleIcon /> : <AlertIcon />}</div>
     </div>}
     {set.content_type === "archives" && members?.[0] && <ArchivePasswords client={client} fileId={members[0].file_id} />}
     {set.matching_count != null && <p className="muted">{set.matching_count} of {set.eligible_count} files match your filters</p>}
@@ -272,16 +346,21 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
         const existing = (await client.listBookmarks()).bookmarks.some(b => b.target_kind === "set" && b.target_id === id);
         if (!existing) await client.createBookmark({ target_kind: "set", target_id: id, label: name });
         onStatus("Bookmarked " + name);
-      })}><BookmarkIcon size={16} />Bookmark</button></div>
+      })}><BookmarkIcon size={16} />Bookmark</button>
+      {handMade && <ConfirmButton label="Take the set apart" variant="default" confirmLabel="Take apart" target={id} disabled={busy}
+        description={`Take ${name} apart? Its files stay in the catalog.`} onConfirm={() => run(async () => {
+          await client.dissolveSet(id);
+          onStatus(`${name} was taken apart.`); onClose(); onRefresh();
+        })} />}</div>
     </>}
     {tab === "Notes" && <SetNotes client={client} id={id} title={name}/>}
     {fetchError ? <><p role="alert">{fetchError}</p><button onClick={() => setVersion(n => n + 1)}>Try again</button></> :
       members === null ? <p role="status">Loading files…</p> : !members.length ? <p>This set has no files to show.</p> :
-      <>{(tab === "Files" || tab === "Sequence") && <ol className="member-list">{ordered.map(m => <li key={m.membership_id} onContextMenu={e => menus.file(e, m, { sequence: ordered, setId: id })}>
+      <>{(tab === "Files" || tab === "Sequence") && <ol className="member-list">{ordered.map(m => <li key={m.membership_id} onContextMenu={e => fileMenu(e, m)}>
           {tab === "Sequence" && <>{m.ordinal} · </>}<button type="button" aria-label={"View " + fileName(m)}
             onClick={() => onViewer(m, ordered, id)}>{fileName(m)}</button> · {[m.known_bytes == null ? "Size unknown" : formatBytes(m.known_bytes), m.availability === "available" ? null : m.availability.replaceAll("_", " ")].filter(Boolean).join(" · ")}
       </li>)}</ol>}
-      {tab === "Sequence" && <details><summary>Edit this set</summary><fieldset disabled={busy}><legend className="visually-hidden">Edit this set</legend>
+      {tab === "Sequence" && complete && <details><summary>Edit this set</summary><fieldset disabled={busy}><legend className="visually-hidden">Edit this set</legend>
         <ol className="member-list">{ordered.map((m, i) => <li className="row-inline" key={m.membership_id}>
           <label><input type="checkbox" checked={split.includes(m.file_id)} onChange={e =>
             setSplit(e.target.checked ? [...split, m.file_id] : split.filter(fid => fid !== m.file_id))} /> {fileName(m)}</label>

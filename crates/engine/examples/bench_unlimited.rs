@@ -400,6 +400,7 @@ fn read_under_ingest(
         leaf_sort_keys: vec![],
         cursor: None,
         page_size: Some(50),
+        within: vec![],
     };
     let counting = Instant::now();
     let root = cat.query_thread_nodes(&tree, &rules)?;

@@ -2,16 +2,16 @@ use super::*;
 use crate::catalog::test_support::{count, seed_epoch, unique_temp_dir};
 use bindiggity_contracts::{ContentType, SetId};
 
-const LLOYD: &str = "lloyd <vernonn@mail.com>";
+pub(in crate::catalog) const LLOYD: &str = "lloyd <vernonn@mail.com>";
 
-struct Fixture {
+pub(in crate::catalog) struct Fixture {
     dir: std::path::PathBuf,
-    db: SqliteCatalog,
+    pub(in crate::catalog) db: SqliteCatalog,
     next: i64,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Self {
+    pub(in crate::catalog) fn new(label: &str) -> Self {
         let dir = unique_temp_dir(label);
         let db = SqliteCatalog::open(&dir).unwrap();
         seed_epoch(&db);
@@ -22,7 +22,13 @@ impl Fixture {
         self.db.lock().unwrap().conn.execute_batch(sql).unwrap();
     }
 
-    fn add(&mut self, kind: &str, sender: &str, subject: &str, name: &str) -> i64 {
+    pub(in crate::catalog) fn add(
+        &mut self,
+        kind: &str,
+        sender: &str,
+        subject: &str,
+        name: &str,
+    ) -> i64 {
         let id = self.next;
         self.next += 1;
         self.db
@@ -39,14 +45,14 @@ impl Fixture {
     }
 
     /// Photos of one post, with the subjects of the screenshots.
-    fn post(&mut self, title: &str, names: &[&str]) -> Vec<i64> {
+    pub(in crate::catalog) fn post(&mut self, title: &str, names: &[&str]) -> Vec<i64> {
         names
             .iter()
             .map(|name| self.add("photos", LLOYD, &format!("{title} - {name}"), name))
             .collect()
     }
 
-    fn group(&self, limit: usize) -> bool {
+    pub(in crate::catalog) fn group(&self, limit: usize) -> bool {
         let mut changed = false;
         loop {
             let step = self.db.grouping_step(limit).unwrap();
@@ -58,7 +64,7 @@ impl Fixture {
     }
 
     /// Key, title and members in order of every set.
-    fn sets(&self) -> Vec<(String, String, String)> {
+    pub(in crate::catalog) fn sets(&self) -> Vec<(String, String, String)> {
         self.db
             .lock()
             .unwrap()
@@ -75,22 +81,22 @@ impl Fixture {
             .unwrap()
     }
 
-    fn titles(&self) -> Vec<(String, String)> {
+    pub(in crate::catalog) fn titles(&self) -> Vec<(String, String)> {
         self.sets().into_iter().map(|(_, t, m)| (t, m)).collect()
     }
 
-    fn set_of(&self, file: i64) -> SetId {
+    pub(in crate::catalog) fn set_of(&self, file: i64) -> SetId {
         let sql = format!("SELECT set_id FROM set_members WHERE file_id={file}");
         SetId(count(&self.db, &sql))
     }
 
-    fn close(self) {
+    pub(in crate::catalog) fn close(self) {
         drop(self.db);
         std::fs::remove_dir_all(self.dir).unwrap();
     }
 }
 
-fn set(title: &str, members: &str) -> (String, String) {
+pub(in crate::catalog) fn set(title: &str, members: &str) -> (String, String) {
     (title.into(), members.into())
 }
 
