@@ -170,12 +170,16 @@ function OpenMenu({ request, onChoose, onClose }: { request: Request; onChoose: 
   useEffect(() => {
     const outside = (event: Event) => { if (!(event.target instanceof Node && root.current?.contains(event.target))) close.current(false); };
     const leave = () => close.current(false);
-    document.addEventListener("pointerdown", outside, true);
+    // The menu stays until the press has been handled: a dialog that sees it open does not take the press for its own.
+    let closing: number | undefined;
+    const press = (event: Event) => { window.clearTimeout(closing); closing = window.setTimeout(outside, 0, event); };
+    document.addEventListener("pointerdown", press, true);
     document.addEventListener("wheel", outside, { capture: true, passive: true });
     window.addEventListener("resize", leave);
     window.addEventListener("blur", leave);
     return () => {
-      document.removeEventListener("pointerdown", outside, true);
+      window.clearTimeout(closing);
+      document.removeEventListener("pointerdown", press, true);
       document.removeEventListener("wheel", outside, true);
       window.removeEventListener("resize", leave);
       window.removeEventListener("blur", leave);

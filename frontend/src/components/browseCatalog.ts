@@ -3,6 +3,7 @@ import { ApiError, errorText, type ApiClient } from "../api";
 import type { ActionKind, CountState, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
 import { CURRENT_SEMANTIC_VERSION } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
+import { useLiveRefresh } from "./liveRefresh";
 import { UNLIMITED } from "./pageSize";
 
 export interface BrowsePage {
@@ -19,9 +20,19 @@ export interface BrowsePage {
   moreError?: string | null;
   /** The list is read again in place, so its rows stay on screen. */
   refreshing?: boolean;
+  /** Reads the list again in the background and adds what is new, without moving what is on screen. */
+  refresh?: () => void;
+  /** New rows that belong above the reader's place. `count` is Infinity when there
+   *  are more than were read, and null when only a full reload can show them. */
+  waiting?: { count: number | null; show: () => void } | null;
+  /** The view says here where the reader is in the list. */
+  place?: { current: (() => Place) | null };
 }
 
-function rowKey(row: QueryResponse["items"][number]) { return "file_id" in row ? "file:" + row.file_id : "set:" + row.set_id; }
+/** The reader sees the start of the list, or has this row at the top. Without a row, every new row waits. */
+export type Place = "top" | { row: string | null };
+
+export function rowKey(row: QueryResponse["items"][number]) { return "file_id" in row ? "file:" + row.file_id : "set:" + row.set_id; }
 
 function showing(result: QueryResponse) {
   return `Showing ${result.items.length.toLocaleString()} of ${countLabel(result)} results.`;
@@ -32,6 +43,38 @@ function appendPage(list: QueryResponse, next: QueryResponse): QueryResponse {
   const seen = new Set(list.items.map(rowKey));
   // The counts and the publication stay those of the first part: the list is still the same one.
   return { ...list, items: [...list.items, ...next.items.filter(row => !seen.has(rowKey(row)))], next_cursor: next.next_cursor };
+}
+
+/** The most rows that a list keeps up to date. Rows after them stay as they were read. */
+const LIVE_ROWS = 5000;
+
+/**
+ * Adds what is new in `fresh`, the first part of the same list read again. Rows that belong above the
+ * reader's place wait, so that nothing moves under the pointer. `size` is the page size, or null for
+ * a list that has no pages. `waiting` is Infinity when more rows wait than were read.
+ */
+export function mergeLive(shown: QueryResponse, fresh: QueryResponse, place: Place, size: number | null): { result: QueryResponse; waiting: number } {
+  const counts = fresh.pending ? { total_distinct: shown.total_distinct, total_is_exact: false, pending: shown.pending, hierarchy: shown.hierarchy } : {};
+  const whole = { ...fresh, ...counts };
+  if (!shown.items.length || (place === "top" && size !== null && (fresh.items.length >= size || !fresh.next_cursor))) return { result: whole, waiting: 0 };
+  const known = new Set(shown.items.map(rowKey)), read = new Set(fresh.items.map(rowKey));
+  let lastRead = shown.items.length - 1;
+  while (lastRead >= 0 && !read.has(rowKey(shown.items[lastRead]))) lastRead--;
+  const isNew = (row: QueryResponse["items"][number]) => !known.has(rowKey(row));
+  if (lastRead < 0 && fresh.next_cursor) {
+    // So much is new that the two parts do not meet. Joining them would leave a hole.
+    return place === "top" ? { result: whole, waiting: 0 }
+      : { result: { ...whole, items: shown.items, next_cursor: shown.next_cursor }, waiting: Infinity };
+  }
+  // What follows the last row read again was pushed out of that part. In a complete list it is gone.
+  const rest = fresh.next_cursor ? shown.items.slice(lastRead + 1) : [];
+  let items = fresh.items;
+  if (place !== "top") {
+    const at = fresh.items.findIndex(row => rowKey(row) === place.row);
+    items = fresh.items.filter((row, index) => !isNew(row) || (at >= 0 && index > at));
+  }
+  return { result: { ...whole, items: [...items, ...rest], next_cursor: rest.length ? shown.next_cursor : fresh.next_cursor },
+    waiting: fresh.items.length - items.length };
 }
 
 /** A crawl or download can commit while a first page is read. The page has no position to lose, so read it again. */
@@ -46,7 +89,7 @@ async function firstPageRetries<T>(read: () => Promise<T>, firstPage: boolean, s
 }
 
 // Keep one owner of the catalog page so the shell, inspector and viewer see the same publication.
-export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (message: string) => void, autoLoad = true): BrowsePage {
+export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (message: string) => void, autoLoad = true, live = true): BrowsePage {
   const identity = JSON.stringify(query);
   const [page, setPage] = useState({ identity, history: [null] as (string | null)[], index: 0 });
   const sameQuery = page.identity === identity;
@@ -59,6 +102,8 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
   const [tail, setTail] = useState<{ loading: boolean; error: string | null; stale?: boolean }>({ loading: false, error: null });
   const list = useRef<{ identity: string; result: QueryResponse } | null>(null);
   list.current = read.result && { identity: read.identity, result: read.result };
+  const [waiting, setWaiting] = useState<number | null>(0);
+  const place = useRef<(() => Place) | null>(null);
   const recovery = useRef<string | null>(null);
   const latest = useRef({ query, onStatus });
   latest.current = { query, onStatus };
@@ -71,6 +116,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     // A reload of an unlimited list brings back as many rows as it had, so the place in it is kept.
     const wanted = unlimited && list.current?.identity === identity ? list.current.result.items.length : 0;
     setTail({ loading: false, error: null });
+    setWaiting(0);
     if (!sameQuery) setPage({ identity, history: [null], index: 0 });
     setRead(prev => ({ identity, cursor: prev.cursor, result: prev.identity === identity ? prev.result : null, loading: true, error: null }));
     async function load() {
@@ -125,7 +171,31 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     return () => { active = false; };
   }, [client, identity, cursor, revision, autoLoad]);
   const position = useRef("");
-  position.current = [identity, revision].join("/");
+  position.current = [identity, cursor, revision].join("/");
+  const { request: refresh, now: refreshNow } = useLiveRefresh(async () => {
+    if (read.loading || tail.loading) return false;
+    if (!list.current) { retry(); return true; }
+    const started = position.current;
+    const { ast, phrase, branch } = query;
+    const page_size = unlimited ? Math.min(LIVE_ROWS, Math.max(UNLIMITED, list.current.result.items.length)) : ast.page_size;
+    try {
+      const fresh = await client.queryCatalog({ ast: { ...ast, page_size }, search_phrase: phrase, branch, cursor });
+      const shown = list.current?.result;
+      if (position.current !== started || !shown) return true;
+      // Hide or block rules can remove any row, also those that are not read again here.
+      if (fresh.meta.policy_generation !== shown.meta.policy_generation) { retry(); return true; }
+      if (!fresh.items.length && fresh.next_cursor) return false; // The server has not found the first match yet.
+      const merged = mergeLive(shown, fresh, place.current?.() ?? "top", unlimited ? null : ast.page_size);
+      setRead(prev => prev.result === shown ? { ...prev, result: merged.result } : prev);
+      setWaiting(merged.waiting);
+      return !fresh.pending && fresh.total_is_exact !== false;
+    } catch (err) {
+      if (cursor === null || !(err instanceof ApiError) || err.status !== 409) return false;
+      // This kind of query can only be read from its start after a change.
+      if (position.current === started) setWaiting(null);
+      return true;
+    }
+  }, live && autoLoad);
   async function loadMore() {
     const from = list.current?.result.next_cursor;
     if (!from || tail.loading || read.loading) return;
@@ -147,8 +217,8 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       else setTail({ loading: false, error: errorText(err, "Could not load more results.") });
     }
   }
-  if (read.identity !== identity) return { result: null, loading: true, error: null, previous: null, next: null, retry };
-  const view = { result: read.result, loading: read.loading, error: read.error, retry,
+  if (read.identity !== identity) return { result: null, loading: true, error: null, previous: null, next: null, retry, refresh, place };
+  const view = { refresh, place, waiting: waiting === 0 ? null : { count: waiting, show: waiting === null ? retry : refreshNow }, result: read.result, loading: read.loading, error: read.error, retry,
     refreshing: read.loading && !!read.result && read.cursor === cursor };
   if (unlimited) return { ...view, previous: null, next: null, loadingMore: tail.loading, moreError: tail.error,
     more: read.result?.next_cursor && !read.loading && !tail.loading ? tail.stale ? retry : () => void loadMore() : null };
@@ -160,14 +230,15 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     } : null };
 }
 
+/** Changes when rows that are already shown may have to go. A crawl only adds files and does not change it. */
+export function policyKey(meta: QueryPublicationMeta | undefined) {
+  return meta && [meta.semantic_version, meta.policy_generation].join("/");
+}
+
 /** The total as far as it is known: "1,234", "about 1,234" or "up to 1,234". */
 export function countLabel(result: { total_distinct: number } & CountState): string {
   const total = result.total_distinct.toLocaleString();
   return result.total_is_exact !== false ? total : (result.pending ? "up to " : "about ") + total;
-}
-
-export function publicationKey(meta: QueryPublicationMeta | undefined) {
-  return meta && [meta.semantic_version, meta.catalog_revision, meta.policy_generation].join("/");
 }
 
 const MATCH_BATCH = 1000;

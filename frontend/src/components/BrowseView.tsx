@@ -2,8 +2,8 @@ import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
 import type { ApiClient } from "../api";
 import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, NewsgroupDto, NzbExportDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
-import { ContentTabs, QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping } from "./BrowseQueryControls";
-import { countLabel, publicationKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage } from "./browseCatalog";
+import { QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping, type ToolbarPlace } from "./BrowseQueryControls";
+import { countLabel, policyKey, rowKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage, type Place } from "./browseCatalog";
 import { downloadStatus, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { loadInView, takeTurns } from "./inView";
@@ -18,7 +18,7 @@ import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./F
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { formatBytes, formatDay, formatUtc, plural, senderName } from "./format";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
-import { LoadMore, LongList } from "./LongList";
+import { LoadMore, LongList, useViewportCheck } from "./LongList";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 import { NzbExportResult } from "./NzbExchange";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
@@ -50,7 +50,8 @@ export interface BrowseViewProps {
   providerCount: number | null;
   showFileTypeIcons: boolean;
   showContentTabs?: boolean;
-  catalogUpdatePending?: boolean;
+  /** Changes when the catalog does. */
+  catalogTick?: number;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
   threadLevels?: ThreadLevelSpec[];
   onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
@@ -75,6 +76,8 @@ export interface BrowseViewProps {
   onManagePresets?: () => void;
   /** Where the view controls go, beside the page title. */
   viewControlsSlot?: HTMLElement | null;
+  /** Where the tabs and filters go, and whether they are icon menus. Without it they stand above the results. */
+  toolbar?: ToolbarPlace;
   onSelectionChange?: (projection: "sets" | "files", ids: readonly DecimalId[]) => void;
 }
 
@@ -86,7 +89,6 @@ export function selectionQueryKey(query: BrowseQuery) {
 interface FrozenManifest extends SelectionResponse { kind: ActionKind; count: number }
 const NO_IDS: readonly DecimalId[] = [];
 function rowId(row: Row) { return "file_id" in row ? row.file_id : row.set_id; }
-function rowKey(row: Row) { return ("file_id" in row ? "file:" : "set:") + rowId(row); }
 function rowName(row: Row) { return "file_id" in row ? fileName(row) : row.title ?? "Set " + row.set_id; }
 /** What a frozen selection will do, before it is started. */
 function leftOut(m: FrozenManifest) { return (m.excluded_blocked_count ?? 0) + (m.excluded_hidden_count ?? 0); }
@@ -182,30 +184,30 @@ export function BrowseView(props: BrowseViewProps) {
   const queryKey = selectionQueryKey(query);
   const selectionScope = JSON.stringify([queryKey, selectionKind, props.presentation === "threaded" && allTypes]);
   const lastSelectionScope = useRef(selectionScope);
-  const snapshot = queryKey + "/" + publicationKey(page.result?.meta);
+  const snapshot = queryKey + "/" + policyKey(page.result?.meta);
   useEffect(() => {
     if (merged.current?.key === snapshot) merged.current = null;
   }, [snapshot]);
-  const panel = { id: "browse-content-panel", tabIndex: 0, ...(showContentTabs
+  const panel = { id: "browse-content-panel", tabIndex: 0, ...(showContentTabs && !props.toolbar?.collapsed
     ? { role: "tabpanel", "aria-labelledby": "tab-" + query.ast.content_type }
     : { role: "region", "aria-label": titleCase(query.ast.content_type) + " results" }) };
   return <section className="browse-workspace" aria-label="Browse">
-    {props.catalogUpdatePending && <div className="update-note"><span role="status">New files have arrived.</span>
-      <button type="button" className="link-button" onClick={props.onRefresh}>Show them</button></div>}
-    {showContentTabs && <ContentTabs counts={props.contentTypeCounts} value={query.ast.content_type} onChange={content_type => {
-      if (content_type !== query.ast.content_type) props.onQueryChange({ ...query, branch: null, ast: { ...query.ast, content_type } });
-    }} />}
+    <QueryControls {...props} showContentTabs={showContentTabs} grouping={grouping} onGrouping={setGrouping} hierarchy={page.result?.hierarchy ?? []}
+      thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
+      categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
+      collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />
     <div {...panel}>
-      <QueryControls {...props} grouping={grouping} onGrouping={setGrouping} hierarchy={page.result?.hierarchy ?? []} thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
-        categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
-        collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />
       <CategoryFacetsPanel {...props} open={categoriesOpen} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
       <Results key={snapshot + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice}
         onSelectionChange={(projection, ids) => { lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids); }} grouping={grouping} collapse={collapse} size={size} manifest={manifest} onManifest={setManifest}
         initialSelection={merged.current?.key === snapshot ? [merged.current.id] : lastSelectionScope.current === selectionScope ? [...(props.initialSelection ?? [])] : []}
-        onMerged={(id, meta) => { merged.current = { key: queryKey + "/" + publicationKey(meta), id }; }} />
+        onMerged={(id, meta) => {
+          // The results only start anew, and need the selection back, when a rule names one of the sets.
+          const key = queryKey + "/" + policyKey(meta);
+          if (key !== snapshot) merged.current = { key, id };
+        }} />
     </div>{undo.toast}
   </section>;
 }
@@ -281,6 +283,35 @@ function Results(props: BrowseViewProps & {
       setNotice(null); props.onManifest(null);
     } else toggle(rowId(row));
   }
+  const { place, waiting } = page;
+  function readPlace(): Place {
+    const rows = Array.from(list.current?.querySelectorAll<HTMLElement>("[data-result]") ?? []);
+    const main = list.current?.closest("main");
+    // Bars that stick to the top cover the rows behind them.
+    const edge = main ? main.getBoundingClientRect().top + (parseFloat(getComputedStyle(main).scrollPaddingTop) || 0) : 0;
+    const row = rows.find(el => el.getBoundingClientRect().bottom > edge)?.dataset.rowKey;
+    if (!row || !items.length || row === rowKey(items[0])) return "top";
+    // In groups made from the rows of the page, a new row can land anywhere.
+    return { row: props.grouping === "None" ? row : null };
+  }
+  useLayoutEffect(() => {
+    if (!place) return;
+    place.current = readPlace;
+    return () => { place.current = null; };
+  });
+  useViewportCheck(() => { if (waiting?.count && readPlace() === "top") waiting.show(); });
+  /** The row that a selection with Shift reaches from: the last one that was used. */
+  const rangeStart = useRef<string | null>(null);
+  /** Ctrl selects one more row, and Shift every row up to this one. Without them the click opens the row. */
+  function selectByClick(event: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }, item: Row) {
+    if (busy || !(event.shiftKey || event.ctrlKey || event.metaKey)) { rangeStart.current = rowKey(item); return false; }
+    const to = items.indexOf(item);
+    const from = items.findIndex(row => rowKey(row) === (rangeStart.current ?? visibleActive));
+    if (event.shiftKey && from >= 0) selectRows(items.slice(Math.min(from, to), Math.max(from, to) + 1), true);
+    else { toggleRow(item); rangeStart.current = rowKey(item); }
+    setActive(rowKey(item));
+    return true;
+  }
   const awaited = useRef<string | null>(null);
   function focus(key: string | null | undefined) {
     const entry = Array.from(list.current?.querySelectorAll<HTMLElement>("[data-result]") ?? [])
@@ -314,6 +345,7 @@ function Results(props: BrowseViewProps & {
   /** The row of the last single click. A click can change the list, and the second one would then open another row. */
   const clicked = useRef<string | null>(null);
   function click(event: React.MouseEvent, item: Row) {
+    if (selectByClick(event, item)) { clicked.current = null; return; }
     if (event.detail > 1) return;
     clicked.current = rowKey(item);
     open(item);
@@ -352,21 +384,23 @@ function Results(props: BrowseViewProps & {
     setSelected([]); setSingletons([]); props.onManifest(null);
   }
   /** Selects or clears every row of this page. */
-  function selectPage(on: boolean) {
-    const files = items.filter((row): row is FileRowDto => "file_id" in row && query.ast.projection === "sets").map(row => row.file_id);
-    const rows = items.filter(row => query.ast.projection === "files" || "set_id" in row).map(rowId);
+  function selectPage(on: boolean) { selectRows(items, on); }
+  function selectRows(some: readonly Row[], on: boolean) {
+    const files = some.filter((row): row is FileRowDto => "file_id" in row && query.ast.projection === "sets").map(row => row.file_id);
+    const rows = some.filter(row => query.ast.projection === "files" || "set_id" in row).map(rowId);
     const merge = (old: DecimalId[], page: DecimalId[]) => on ? [...new Set([...old, ...page])] : old.filter(id => !page.includes(id));
     setSelected(old => merge(old, rows)); setSingletons(old => merge(old, files)); setNotice(null); props.onManifest(null);
   }
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
-      if (event.key !== "Escape" || ignoreKey(event) || event.altKey || event.ctrlKey || event.shiftKey ||
-        busy || !totalSelected || editableTarget(event.target) || openPopover() || document.querySelector(MODAL_SELECTOR)) return;
+      const all = event.key.toLowerCase() === "a" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && presentation !== "threaded" && items.length > 0;
+      if (!all && (event.key !== "Escape" || ignoreKey(event) || event.altKey || event.ctrlKey || event.shiftKey || !totalSelected)) return;
+      if (busy || editableTarget(event.target) || openPopover() || document.querySelector(MODAL_SELECTOR)) return;
       const main = list.current?.closest("main");
       if (!main || main.inert || !(event.target === document || event.target === document.body || main === event.target ||
         (event.target instanceof Node && list.current?.contains(event.target)))) return;
       event.preventDefault();
-      clearSelection();
+      if (all) selectPage(true); else clearSelection();
     }
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
@@ -379,6 +413,7 @@ function Results(props: BrowseViewProps & {
     const item = items[index];
     if (e.key === " " || (singleChar && e.key === "x")) { if (!busy) toggleRow(item); }
     else if (e.key === "Enter") open(item);
+    else if (e.key === "Home" || e.key === "End") focus(rowKey(items[e.key === "Home" ? 0 : items.length - 1]));
     else {
       let stride = 1;
       const grid = presentation === "grid" || presentation === "gallery";
@@ -444,7 +479,7 @@ function Results(props: BrowseViewProps & {
   function renderRow(item: Row, index: number) {
     const heading = headings.get(item);
     const title = heading && <>{heading.label} <span className="item-count">{plural(heading.count, "file")} shown</span></>;
-    return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading" onContextMenu={e => headingMenu(e, item, heading.label)}><th colSpan={COLUMNS.length} scope="colgroup">{title}</th></tr> :
+    return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading" onContextMenu={e => headingMenu(e, item, heading.label)}><th colSpan={2} scope="rowgroup">{title}</th>{COLUMNS.slice(2).map(column => <td key={column.id} className={"col-" + column.id} />)}</tr> :
       <h3 className="result-group-heading" onContextMenu={e => headingMenu(e, item, heading.label)}>{title}</h3>)}
       {"set_id" in item
         ? <SetCard key={rowId(item)} set={item} index={index} render={renderItem} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />
@@ -462,7 +497,10 @@ function Results(props: BrowseViewProps & {
         onClick={() => setUnfolded(old => { const next = new Set(old); if (!next.delete(id)) next.add(id); return next; })}>+{copyInfo.copies.length} {copyInfo.copies.length === 1 ? "copy" : "copies"}</button>}</>;
     const isSelected = (file && query.ast.projection === "sets" ? singletons : selected).includes(id);
     const check = <input type="checkbox" disabled={busy} aria-label={`Select ${file ? "file" : "set"} ${name}`}
-      checked={isSelected} onChange={() => toggleRow(item)} />;
+      checked={isSelected} onChange={event => {
+        const { shiftKey } = event.nativeEvent as globalThis.MouseEvent;
+        if (!shiftKey || !selectByClick({ shiftKey, ctrlKey: false, metaKey: false }, item)) { toggleRow(item); rangeStart.current = rowKey(item); }
+      }} />;
     const lead = sample?.[0];
     const sender = file ? file.normalized_sender : lead?.normalized_sender ?? null;
     const posted = file ? file.post_date_utc : sample?.reduce<number | null>((max, f) => f.post_date_utc !== null && (max === null || f.post_date_utc > max) ? f.post_date_utc : max, null) ?? null;
@@ -492,6 +530,8 @@ function Results(props: BrowseViewProps & {
         if (event.target instanceof Element && !event.target.closest("button:not(.file-title), input, label, a, select, summary")) doubleClick(item);
       },
       onContextMenu: (event: React.MouseEvent<HTMLElement>) => rowMenu(event, item, isSelected, lead),
+      // Shift would mark the text between the two rows.
+      onMouseDown: (event: React.MouseEvent<HTMLElement>) => { if (event.shiftKey) event.preventDefault(); },
       onFocus: () => { setActive(key); props.onActiveItem(item); },
       onKeyDown: (e: KeyboardEvent<HTMLElement>) => keydown(e, index) };
     if (presentation === "details") return <tr key={id} {...attrs} ref={cardRef as React.Ref<HTMLTableRowElement>}><td className="col-select">{check}</td>
@@ -522,16 +562,21 @@ function Results(props: BrowseViewProps & {
   const onboarding = props.providerCount === 0 && !hasConstraints;
   const noun = query.ast.projection === "sets" ? ["set", "sets"] : ["file", "files"];
   const first = ((page.pageNumber ?? 1) - 1) * query.ast.page_size + 1;
+  // A count from before the last files arrived can be smaller than what is shown.
+  const last = result?.items.length ? first + result.items.length - 1 : 0;
   const selectedOnPage = items.filter(row => (query.ast.projection === "sets" && "file_id" in row ? singletons : selected).includes(rowId(row))).length;
   const setTitle = (id: DecimalId) => items.map(row => rowId(row) === id && rowName(row)).find(Boolean) || "Set " + id;
   return <div className="browse-results" aria-busy={page.loading} ref={list}>
+    <div className="new-rows" data-rows={presentation === "details" || undefined} role="status">{waiting && presentation !== "threaded" && <button type="button" className="primary-btn" onClick={() => {
+      list.current?.closest("main")?.scrollTo({ top: 0 }); waiting.show();
+    }}><ChevronUpIcon size={16} />{waiting.count === null ? "Show new files" : waiting.count === Infinity ? "New " + noun[1] : plural(waiting.count, "new " + noun[0])}</button>}</div>
     {error && <p role="alert">{error}</p>}
     {exported && <div className="panel export-panel">
       <NzbExportResult result={exported.result} busy={busy} onDismiss={() => setExported(null)}
         onAllow={() => run(() => exportNzb(exported.ids, true))} />
     </div>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selected={selected} onToggle={toggle}
-      snapshot={publicationKey(result?.meta)} /> : page.loading && !page.refreshing ? <div className="results-skeleton" data-rows={presentation === "details" || undefined} role="status"><span className="visually-hidden">Loading catalog.</span>
+      snapshot={policyKey(result?.meta)} /> : page.loading && !page.refreshing ? <div className="results-skeleton" data-rows={presentation === "details" || undefined} role="status"><span className="visually-hidden">Loading catalog.</span>
       {Array.from({ length: 8 }, (_, i) => <span key={i} aria-hidden="true" />)}</div> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="540" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
@@ -549,7 +594,7 @@ function Results(props: BrowseViewProps & {
         </>}</div></div> :
       result && <><div className="result-count">
         {presentation !== "details" && <SelectPage total={items.length} selected={selectedOnPage} disabled={busy} onChange={selectPage} />}
-        <span><strong>{result.items.length ? `${first.toLocaleString()}–${(first + result.items.length - 1).toLocaleString()}` : "0"}</strong> of {countLabel(result)} {result.total_distinct === 1 ? noun[0] : noun[1]}</span>
+        <span><strong>{result.items.length ? `${first.toLocaleString()}–${last.toLocaleString()}` : "0"}</strong> of {countLabel({ ...result, total_distinct: Math.max(result.total_distinct, last) })} {result.total_distinct === 1 ? noun[0] : noun[1]}</span>
         {result.pending && <span role="status">Counting…</span>}</div>
       {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
         <table className="data-table results-table" aria-label="Browse results" aria-rowcount={items.length + headings.size + 1}>
@@ -557,7 +602,7 @@ function Results(props: BrowseViewProps & {
           <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} sort={query.ast.sort_keys[0]}
             onSort={key => props.onQueryChange({ ...query, ast: { ...query.ast, sort_keys: [key] } })}>
             {column.id === "select" && <SelectPage total={items.length} selected={selectedOnPage} disabled={busy} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
-          <LongList kind="details" tableColumns={COLUMNS.length} {...{items, headings}} itemKey={rowKey} render={renderRow} pinned={pinned} /></table></div> :
+          <LongList kind="details" table {...{items, headings}} itemKey={rowKey} render={renderRow} pinned={pinned} /></table></div> :
         <LongList kind={[presentation, query.ast.projection].join("/")} {...{items, headings}} itemKey={rowKey} render={renderRow} pinned={pinned}
           className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties} />}
       </>}

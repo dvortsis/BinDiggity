@@ -63,6 +63,9 @@ describe("menus", () => {
     rightClick(host.querySelector("i")!);
     expect(labels()).toEqual(["Outer"]);
     act(() => { document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })); });
+    // Still there while the press is handled, so that a dialog below does not close as well.
+    expect(labels()).toEqual(["Outer"]);
+    await act(async () => { await new Promise(done => setTimeout(done, 1)); });
     expect(items()).toEqual([]);
     rightClick(button);
     await choose("Inner");
