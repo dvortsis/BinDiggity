@@ -547,7 +547,7 @@ function SelectPage({ total, selected, disabled, onChange }: { total: number; se
   const input = useRef<HTMLInputElement>(null);
   const some = selected > 0 && selected < total;
   useLayoutEffect(() => { if (input.current) input.current.indeterminate = some; }, [some]);
-  return <input type="checkbox" ref={input} aria-label="Select all files shown" title="Select all files shown" disabled={disabled || !total}
+  return <input type="checkbox" ref={input} aria-label="Select all shown" title="Select all shown" disabled={disabled || !total}
     checked={total > 0 && selected === total} onChange={e => onChange(e.target.checked)} />;
 }
 
