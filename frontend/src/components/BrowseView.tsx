@@ -2,7 +2,7 @@ import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
 import type { ApiClient } from "../api";
 import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, NewsgroupDto, NzbExportDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
-import { ContentTabs, QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping } from "./BrowseQueryControls";
+import { QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type PageGrouping, type ToolbarPlace } from "./BrowseQueryControls";
 import { countLabel, policyKey, rowKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage, type Place } from "./browseCatalog";
 import { downloadStatus, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
@@ -68,6 +68,8 @@ export interface BrowseViewProps {
   onManagePresets?: () => void;
   /** Where the view controls go, beside the page title. */
   viewControlsSlot?: HTMLElement | null;
+  /** Where the tabs and filters go, and whether they are icon menus. Without it they stand above the results. */
+  toolbar?: ToolbarPlace;
   onSelectionChange?: (projection: "sets" | "files", ids: readonly DecimalId[]) => void;
 }
 
@@ -178,17 +180,15 @@ export function BrowseView(props: BrowseViewProps) {
   useEffect(() => {
     if (merged.current?.key === snapshot) merged.current = null;
   }, [snapshot]);
-  const panel = { id: "browse-content-panel", tabIndex: 0, ...(showContentTabs
+  const panel = { id: "browse-content-panel", tabIndex: 0, ...(showContentTabs && !props.toolbar?.collapsed
     ? { role: "tabpanel", "aria-labelledby": "tab-" + query.ast.content_type }
     : { role: "region", "aria-label": titleCase(query.ast.content_type) + " results" }) };
   return <section className="browse-workspace" aria-label="Browse">
-    {showContentTabs && <ContentTabs counts={props.contentTypeCounts} value={query.ast.content_type} onChange={content_type => {
-      if (content_type !== query.ast.content_type) props.onQueryChange({ ...query, branch: null, ast: { ...query.ast, content_type } });
-    }} />}
+    <QueryControls {...props} showContentTabs={showContentTabs} grouping={grouping} onGrouping={setGrouping} hierarchy={page.result?.hierarchy ?? []}
+      thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
+      categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
+      collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />
     <div {...panel}>
-      <QueryControls {...props} grouping={grouping} onGrouping={setGrouping} hierarchy={page.result?.hierarchy ?? []} thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
-        categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
-        collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />
       <CategoryFacetsPanel {...props} open={categoriesOpen} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
       <Results key={snapshot + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
@@ -401,7 +401,7 @@ function Results(props: BrowseViewProps & {
   function renderRow(item: Row, index: number) {
     const heading = headings.get(item);
     const title = heading && <>{heading.label} <span className="item-count">{plural(heading.count, "file")} shown</span></>;
-    return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading"><th colSpan={COLUMNS.length} scope="colgroup">{title}</th></tr> :
+    return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading"><th colSpan={2} scope="rowgroup">{title}</th>{COLUMNS.slice(2).map(column => <td key={column.id} className={"col-" + column.id} />)}</tr> :
       <h3 className="result-group-heading">{title}</h3>)}
       {"set_id" in item
         ? <SetCard key={rowId(item)} set={item} index={index} render={renderItem} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />
@@ -479,7 +479,7 @@ function Results(props: BrowseViewProps & {
   const selectedOnPage = items.filter(row => (query.ast.projection === "sets" && "file_id" in row ? singletons : selected).includes(rowId(row))).length;
   const setTitle = (id: DecimalId) => items.map(row => rowId(row) === id && rowName(row)).find(Boolean) || "Set " + id;
   return <div className="browse-results" aria-busy={page.loading} ref={list}>
-    <div className="new-rows" role="status">{waiting && presentation !== "threaded" && <button type="button" className="primary-btn" onClick={() => {
+    <div className="new-rows" data-rows={presentation === "details" || undefined} role="status">{waiting && presentation !== "threaded" && <button type="button" className="primary-btn" onClick={() => {
       list.current?.closest("main")?.scrollTo({ top: 0 }); waiting.show();
     }}><ChevronUpIcon size={16} />{waiting.count === null ? "Show new files" : waiting.count === Infinity ? "New " + noun[1] : plural(waiting.count, "new " + noun[0])}</button>}</div>
     {error && <p role="alert">{error}</p>}
@@ -514,7 +514,7 @@ function Results(props: BrowseViewProps & {
           <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} sort={query.ast.sort_keys[0]}
             onSort={key => props.onQueryChange({ ...query, ast: { ...query.ast, sort_keys: [key] } })}>
             {column.id === "select" && <SelectPage total={items.length} selected={selectedOnPage} disabled={busy} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
-          <LongList kind="details" tableColumns={COLUMNS.length} {...{items, headings}} itemKey={rowKey} render={renderRow} pinned={pinned} /></table></div> :
+          <LongList kind="details" table {...{items, headings}} itemKey={rowKey} render={renderRow} pinned={pinned} /></table></div> :
         <LongList kind={[presentation, query.ast.projection].join("/")} {...{items, headings}} itemKey={rowKey} render={renderRow} pinned={pinned}
           className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties} />}
       </>}

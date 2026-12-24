@@ -25,6 +25,7 @@ import { SavedViewsPanel } from "./components/SavedViewsPanel";
 import { SettingsView, type SettingsTab } from "./components/SettingsView";
 import { TransfersView } from "./components/TransfersView";
 import { useUndoNotice } from "./components/UndoToast";
+import { useStored } from "./components/stored";
 import { useTransfers, type TransferTab } from "./components/useTransfers";
 import { inventoryResponse, useResource } from "./components/WorkspacePanels";
 
@@ -322,6 +323,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [status, setStatus] = useState("");
   const [resultStatus, setResultStatus] = useState("");
   const [viewControlsSlot, setViewControlsSlot] = useState<HTMLElement | null>(null);
+  const [toolbarBar, setToolbarBar] = useState<HTMLElement | null>(null);
+  const [toolbarTop, setToolbarTop] = useState<HTMLElement | null>(null);
+  const [toolbarCollapsed, setToolbarCollapsed] = useStored("bindiggity.menuBarCollapsed", stored => stored === "true");
   const threadPreferences = useThreadLevels(client, autoLoad, setStatus);
   const setPageSize = useCallback((page_size: number) => setQuery(previous => ({ ...previous, ast: { ...previous.ast, page_size } })), []);
   const { pageSize, savePageSize } = usePageSizePreference(client, autoLoad, setPageSize, setStatus);
@@ -522,6 +526,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
     signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
+    toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
+    toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
@@ -530,7 +536,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       <NzbDropTarget onFiles={files => { nzbIntake.addFiles(files); showTransfers("NZB"); }} />
     </>}
     drawer={<InspectorDrawer {...actions} open={inspectorOpen} item={inspectedItem} contentType={query.ast.content_type}
-      showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer}
+      showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer} onSessionCheck={checkMediaSession}
       onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} onTransfers={viewJob} onOpenQueue={() => showTransfers("Queue")}
       groupName={query.ast.scope.scope === "group" ? groups.data?.groups.find(g => g.group_id === (query.ast.scope as {value: string}).value)?.group_name : undefined} />}>
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsError={jobsError}
@@ -538,6 +544,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
     {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts }} catalogTick={facetRevision}
       showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
+      toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
       onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={setPresentation} groups={groups.data?.groups ?? []}
       providerCount={providers.data?.providers.filter(p => p.role !== "disabled").length ?? null} showFileTypeIcons={appearance.showFileTypeIcons}
       onToggleInspector={() => setInspectorOpen(!inspectorOpen)} onSaveSearch={() => navigate("saved")}

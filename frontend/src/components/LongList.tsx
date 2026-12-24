@@ -57,11 +57,11 @@ const rowHeights = new Map<string, number>();
  * a page of thousands of files stays as quick as a short one. `pinned` is always drawn, because it
  * holds the keyboard focus.
  */
-export function LongList<T>({ kind, tableColumns, items, itemKey, headings, render, pinned, className, style }: {
+export function LongList<T>({ kind, table = false, items, itemKey, headings, render, pinned, className, style }: {
   /** Lists of one kind have rows of about the same height. */
   kind: string;
-  /** Draws a table body with this many columns, and not a list that may be a grid. */
-  tableColumns?: number;
+  /** Draws a table body, and not a list that may be a grid. */
+  table?: boolean;
   items: readonly T[];
   itemKey: (item: T) => string;
   /** The items that `render` draws a heading element in front of. */
@@ -78,7 +78,6 @@ export function LongList<T>({ kind, tableColumns, items, itemKey, headings, rend
   const { columns, first: drawnFirst, last: drawnLast } = layout.current;
   const blocks = useMemo(() => splitBlocks(items.length, columns, index => headings.has(items[index])), [items, headings, columns]);
   const whole = items.length <= WINDOW_ABOVE;
-  const table = tableColumns !== undefined;
   const rowHeight = layout.current.row || rowHeights.get(kind) || (table ? 53 : 300);
   const blockKey = (block: Block) => itemKey(items[block.start]) + "/" + (block.end - block.start) + "/" + block.headings;
   const heightOf = (block: Block) => layout.current.heights.get(blockKey(block)) ?? block.rows * rowHeight;
@@ -165,7 +164,8 @@ export function LongList<T>({ kind, tableColumns, items, itemKey, headings, rend
     let height = 0;
     while (i < blocks.length && !drawn(i)) height += heightOf(blocks[i++]);
     const key = "space-" + from, space = { height: Math.max(0, height - layout.current.gap) };
-    content.push(table ? <tr key={key} className="list-space" aria-hidden="true"><td colSpan={tableColumns} style={space} /></tr>
+    // One cell: a cell that spans columns hidden in a narrow window takes their width from the names.
+    content.push(table ? <tr key={key} className="list-space" aria-hidden="true"><td style={space} /></tr>
       : <div key={key} className="list-space" aria-hidden="true" style={space} />);
   }
   return table ? <tbody ref={root as React.RefObject<HTMLTableSectionElement>}>{content}</tbody>

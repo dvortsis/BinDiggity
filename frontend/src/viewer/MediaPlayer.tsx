@@ -22,12 +22,15 @@ export interface MediaPlayerProps {
   autoPlay?: boolean;
   onSessionCheck: () => void;
   onEnded?: () => void;
+  /** Without them, the place that shows the player lists the details itself. */
+  details?: boolean;
   /** Filled with a reader for the current position, for a handoff to another window. */
   position: RefObject<(() => PlaybackPosition | undefined) | null>;
 }
 
 export function MediaPlayer(props: MediaPlayerProps) {
   const { client, file } = props;
+  if (props.details === false) return <div className="media-stage">{file.content_type === "photos" ? <PhotoStage {...props} /> : <VideoStage {...props} />}</div>;
   const playable = file.content_type === "photos" || file.content_type === "videos";
   return <div className="media-stage">
     {file.content_type === "photos" ? <PhotoStage {...props} /> : file.content_type === "videos" ? <VideoStage {...props} /> : null}
