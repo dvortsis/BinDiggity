@@ -502,8 +502,8 @@ function Results(props: BrowseViewProps & {
       <button type="button" className="group-toggle" aria-expanded={!heading.closed} aria-label={`${heading.closed ? "Open" : "Close"} group ${label}`}
         onClick={() => page.folds?.toggle(heading.path, !heading.closed)}>{heading.closed ? <ChevronRightIcon size={16} /> : <ChevronDownIcon size={16} />}
         <span className="group-label" title={heading.value ?? undefined}>{label}</span></button>
-      <span className="item-count">{[plural(heading.file_count, "file"), heading.total_known_bytes > 0 && formatBytes(heading.total_known_bytes),
-        heading.continued && "continued"].filter(Boolean).join(" · ")}</span>
+      <span className="item-count">{plural(heading.file_count, "file")}{heading.total_known_bytes > 0 && <span className="group-size"> · {formatBytes(heading.total_known_bytes)}</span>}
+        {heading.continued && " · continued"}</span>
       <button type="button" className="icon-button" aria-label={"More actions for group " + label} title="More actions" aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
     </div>;
     const attrs = { "data-level": heading.path.length, onContextMenu: (event: React.MouseEvent) => headingMenu(event, heading) };

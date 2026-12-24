@@ -215,6 +215,10 @@
 .group-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* In a narrow column the name keeps its room, and the count gives way. */
 .group-heading .item-count { flex: 0 1000 auto; min-width: 3.5rem; overflow: hidden; text-overflow: ellipsis; }
+@container canvas (max-width: 520px) {
+  .group-heading .group-size { display: none; }
+  .group-heading .group-label { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+}
 .group-heading > .icon-button { flex: none; border-color: transparent; background: transparent; }
 .group-heading > .icon-button:hover { background: var(--surface-alt); }
 .result-group-heading[data-level="2"] { border-block-end: 0; }
