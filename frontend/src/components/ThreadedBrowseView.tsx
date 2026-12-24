@@ -16,7 +16,7 @@ import { openMenu } from "./contextMenu";
 import { rowEntries } from "./rowEntries";
 import { useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
-import { formatBytes, formatDay, plural, senderName } from "./format";
+import { formatDay, plural, senderName, totalSize } from "./format";
 import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
@@ -279,7 +279,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
           <div className="thread-line">
             <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
               {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{node.key === "sender" ? senderName(label) : label}</span></button>
-            <span className="item-count">{plural(node.file_count, "file")}</span><span className="item-size">{node.total_known_bytes > 0 && formatBytes(node.total_known_bytes)}</span>
+            <span className="item-count">{plural(node.file_count, "file")}</span><span className="item-size">{totalSize(node)}</span>
             <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
             {node.predicate && <CategoryActions {...props} scope={setId ? { scope: "set", value: setId } : request.scope}
               extraScope={next.filter(s => !s.set_id).length > predicates.length ? "thread levels without a file predicate" :

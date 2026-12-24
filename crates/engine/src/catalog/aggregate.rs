@@ -50,6 +50,8 @@ struct Entry {
     value: Value,
     meta: QueryPublicationMeta,
     cost: Duration,
+    /// When it was asked for, by the clock of the state.
+    started: u64,
     finished: Instant,
     used: u64,
 }
@@ -67,6 +69,8 @@ struct State {
     /// Outcome of a job that failed, for the callers still waiting on it.
     failed: HashMap<Key, String>,
     clock: u64,
+    /// When the user last changed a set.
+    edited: u64,
     /// Jobs that hold a connection.
     connected: usize,
     /// No job may open a connection, because the catalog file is being replaced.
@@ -140,6 +144,14 @@ impl Aggregates {
         closed
     }
 
+    /// The user changed something and wants to see it, so results from before are made anew
+    /// as soon as they are asked for. Call it after the change is committed.
+    pub fn edited(&self) {
+        let mut state = self.shared.lock();
+        state.clock += 1;
+        state.edited = state.clock;
+    }
+
     /// Number of computations started.
     #[cfg(test)]
     pub fn runs(&self) -> u64 {
@@ -180,6 +192,7 @@ impl Aggregates {
         let mut state = shared.lock();
         state.clock += 1;
         let clock = state.clock;
+        let edited = state.edited;
         let mut stale = None;
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.used = clock;
@@ -197,7 +210,9 @@ impl Aggregates {
             if entry.cost > CHEAP {
                 // A crawl publishes many revisions a minute. Refresh at most a
                 // tenth of the time rather than once per revision.
-                if entry.finished.elapsed() < MIN_REFRESH.max(entry.cost * 10) {
+                if entry.started > edited
+                    && entry.finished.elapsed() < MIN_REFRESH.max(entry.cost * 10)
+                {
                     return Ok(Some(found));
                 }
                 stale = Some(found);
@@ -322,7 +337,7 @@ fn run<T: Held + Send + Sync + 'static>(
         Ok((value, meta, started.elapsed()))
     }));
     let mut state = shared.lock();
-    state.running.remove(&key);
+    let started = state.running.remove(&key).map_or(0, |r| r.started);
     state.clock += 1;
     let used = state.clock;
     match result {
@@ -345,6 +360,7 @@ fn run<T: Held + Send + Sync + 'static>(
                     value: Arc::new(value),
                     meta,
                     cost,
+                    started,
                     finished: Instant::now(),
                     used,
                 },

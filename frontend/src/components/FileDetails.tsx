@@ -118,18 +118,20 @@ export function PhotoThumbnail({ client, file, width }: { client: ApiClient; fil
 
 export function FileMetadata({ client, file }: { client: ApiClient; file: FileRowDto }) {
   // The list carries the subject folded for matching. The posted one is read for this file alone.
-  const [posted, setPosted] = useState<{ id: DecimalId; subject: string } | null>(null);
+  const [read, setRead] = useState<{ id: DecimalId; subject?: string | null; bytes?: number | null } | null>(null);
   useEffect(() => {
     let current = true;
     client.getFile(file.file_id).then(row => {
-      if (current && row.original_subject) setPosted({ id: file.file_id, subject: row.original_subject });
+      if (current) setRead({ id: file.file_id, subject: row.original_subject, bytes: row.posted_bytes });
     }).catch(() => { /* The folded subject stays. */ });
     return () => { current = false; };
   }, [client, file.file_id]);
+  const posted = read?.id === file.file_id ? read : null;
+  const postedBytes = file.posted_bytes ?? posted?.bytes;
   const rows = [
-    ["File name", file.display_filename], ["Subject", posted?.id === file.file_id ? posted.subject : file.normalized_subject],
+    ["File name", file.display_filename], ["Subject", posted?.subject || file.normalized_subject],
     ["Sender", file.normalized_sender], ["Type", file.content_type.charAt(0).toUpperCase() + file.content_type.slice(1)], ["Extension", file.extension],
-    ["Size", file.known_bytes === null ? null : `${formatBytes(file.known_bytes)} (${file.known_bytes.toLocaleString()} bytes)`],
+    ["Size", file.known_bytes === null ? postedBytes ? `~${formatBytes(postedBytes)}, by the size of its posts` : null : `${formatBytes(file.known_bytes)} (${file.known_bytes.toLocaleString()} bytes)`],
     ["Posted", file.post_date_utc === null ? null : formatUtc(file.post_date_utc)],
     ["Completeness", COMPLETENESS[file.completeness]?.label ?? file.completeness.replaceAll("_", " ")],
     ["Availability", file.availability.charAt(0).toUpperCase() + file.availability.slice(1).replaceAll("_", " ")],

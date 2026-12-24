@@ -9,7 +9,7 @@ import { ChevronDownIcon } from "./Icons";
 import { useOperation } from "./FileDetails";
 import { Modal } from "./interaction";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
-import { formatBytes, plural, senderName } from "./format";
+import { formatBytes, plural, senderName, totalSize } from "./format";
 import { groupValueLabel, segments, withinGroup } from "./grouping";
 import { patternFact } from "./itemMenus";
 import { useLiveRefresh } from "./liveRefresh";
@@ -284,7 +284,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
       {bucket.predicate || (subjects && bucket.value) ? <button type="button" className="link-button" data-menu-label="Show only these" title={bucket.label} aria-label={bucket.label} onClick={() => showOnly(bucket)}>
         {dimension === "sender" ? senderName(bucket.label) : bucket.label}</button> : <span>{bucket.label}</span>}
       <span className="item-count">{plural(bucket.file_count, "file")}</span>
-      <span className="item-size">{bucket.total_known_bytes > 0 && formatBytes(bucket.total_known_bytes)}</span>
+      <span className="item-size">{totalSize(bucket)}</span>
       {bucket.predicate && <CategoryActions {...props} {...note} predicates={[bucket.predicate]} label={bucket.label} />}
     </li>)}</ul>
     {!!buckets && buckets.length < total && <button type="button" className="quiet-btn" onClick={() => setLimit(buckets.length + PAGE)}>Show more ({(total - buckets.length).toLocaleString()} left)</button>}

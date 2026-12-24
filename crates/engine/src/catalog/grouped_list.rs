@@ -12,6 +12,7 @@ use super::{
     browse::{FileBrowseRequest, PopulationSpec, ScopeSize, file_rows},
     grouped::{BucketOrder, Grouping},
     interface::CatalogFileRow,
+    posted_size::POSTED_BYTES,
     repository::{persistence, publication},
     threaded::{ThreadGroupKey, ThreadLevelSpec, ThreadPathSegment, ThreadSortBy},
 };
@@ -63,6 +64,10 @@ pub struct GroupHeading {
     pub single: bool,
     pub file_count: u64,
     pub total_known_bytes: u64,
+    /// Of the files whose own size is not known, by the size of their posts.
+    pub estimated_bytes: u64,
+    /// Files that count in neither.
+    pub unknown_size_count: u64,
     pub latest_post_date_utc: Option<i64>,
     pub predicate: Option<MemberExpr>,
     /// The heading stands before this item of the page.
@@ -94,8 +99,37 @@ struct Group {
     set: Option<i64>,
     single: bool,
     files: u64,
-    bytes: u64,
+    size: Size,
     latest: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Size {
+    known: u64,
+    /// By the posts of the files whose own size is not known.
+    estimated: u64,
+    /// Files with neither.
+    unknown: u64,
+}
+
+impl Size {
+    fn of(known: Option<i64>, posted: Option<i64>) -> Self {
+        Self {
+            known: known.unwrap_or(0) as u64,
+            estimated: posted.unwrap_or(0) as u64,
+            unknown: u64::from(known.or(posted).is_none()),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.known = self.known.saturating_add(other.known);
+        self.estimated = self.estimated.saturating_add(other.estimated);
+        self.unknown += other.unknown;
+    }
+
+    fn total(self) -> u64 {
+        self.known.saturating_add(self.estimated)
+    }
 }
 
 impl Group {
@@ -110,7 +144,7 @@ impl Group {
 
     fn add(&mut self, other: &Self) {
         self.files += other.files;
-        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.size.add(other.size);
         self.latest = self.latest.max(other.latest);
     }
 }
@@ -172,7 +206,7 @@ impl Level {
         parent: u32,
         value: Option<&str>,
         set: Option<i64>,
-        file: (Option<i64>, Option<i64>),
+        file: (Size, Option<i64>),
     ) -> u32 {
         let mut hash = blake3::Hasher::new();
         hash.update(&parent.to_le_bytes());
@@ -196,7 +230,7 @@ impl Level {
         });
         let group = &mut groups[index as usize];
         group.files += 1;
-        group.bytes = group.bytes.saturating_add(file.0.unwrap_or(0) as u64);
+        group.size.add(file.0);
         group.latest = group.latest.max(file.1);
         if group.value.is_none() && (group.files > 1 || !joins_singles(self.key)) {
             group.value = value.map(Into::into);
@@ -259,7 +293,7 @@ impl Level {
             .cmp(&b.single)
             .then_with(|| match order {
                 BucketOrder::Files => turned(a.files.cmp(&b.files)),
-                BucketOrder::Bytes => turned(a.bytes.cmp(&b.bytes)),
+                BucketOrder::Bytes => turned(a.size.total().cmp(&b.size.total())),
                 BucketOrder::Latest => (a.latest.is_none().cmp(&b.latest.is_none()))
                     .then_with(|| turned(a.latest.cmp(&b.latest))),
                 BucketOrder::Label => (a.value.is_none().cmp(&b.value.is_none())).then_with(|| {
@@ -348,7 +382,7 @@ fn build(
         ),
     };
     let sql = format!(
-        "{} SELECT f.file_id,f.known_bytes,f.post_date_utc,{order_column}{keys} FROM {source} f {order_by}",
+        "{} SELECT f.file_id,f.known_bytes,f.post_date_utc,{order_column},{POSTED_BYTES}{keys} FROM {source} f {order_by}",
         pop.sql
     );
     let mut found: Vec<Level> = levels.iter().map(|l| Level::new(l.key)).collect();
@@ -363,7 +397,10 @@ fn build(
                 "too many files to group; choose one newsgroup or add a filter".into(),
             ));
         }
-        let size = row.get(1).map_err(persistence)?;
+        let size = Size::of(
+            row.get(1).map_err(persistence)?,
+            row.get(4).map_err(persistence)?,
+        );
         let posted = row.get(2).map_err(persistence)?;
         let sorted: Option<i64> = row.get(3).map_err(persistence)?;
         let mut order = match (number, sorted) {
@@ -376,7 +413,7 @@ fn build(
         let mut path = [0u32; MAX_LEVELS];
         for (index, level) in found.iter_mut().enumerate() {
             let value = row
-                .get_ref(index + 4)
+                .get_ref(index + 5)
                 .and_then(|v| Ok(v.as_str_or_null()?))
                 .map_err(persistence)?;
             let parent = if index == 0 { 0 } else { path[index - 1] };
@@ -892,7 +929,9 @@ fn heading(
         },
         single: group.single,
         file_count: group.files,
-        total_known_bytes: group.bytes,
+        total_known_bytes: group.size.known,
+        estimated_bytes: group.size.estimated,
+        unknown_size_count: group.size.unknown,
         latest_post_date_utc: group.latest,
         predicate: (!group.single && !several)
             .then(|| grouping.predicate(value, group.latest, spec.now, spec.offset))

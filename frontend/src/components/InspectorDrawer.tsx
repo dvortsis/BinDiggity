@@ -7,7 +7,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { useItemMenus } from "./itemMenus";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
-import { formatBytes, formatUtc, plural, senderName } from "./format";
+import { formatUtc, plural, senderName, totalSize } from "./format";
 import { ArchiveMembers, FileActions, FileMetadata, FileProblems, FileTypeIcon, PhotoThumbnail, downloadStatus, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
 import { FilePreview, FileStage, PreviewFrame } from "./PanePreview";
 import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./FileEvidence";
@@ -225,7 +225,8 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
   const total = Math.max(ordered.length, complete ? 0 : set.eligible_count ?? 0);
   const inStrip = Math.max(5, Math.min(15, Math.floor(stageWidth / (FILMSTRIP_PHOTO + 6))));
   const stripStart = Math.max(0, Math.min(position - Math.floor(inStrip / 2), ordered.length - inStrip));
-  const step = (to: number) => { if (ordered[to]) setShown(ordered[to].file_id); };
+  const stepped = useRef(false);
+  const step = (to: number) => { if (ordered[to] && to !== position) { stepped.current = true; setShown(ordered[to].file_id); } };
   const root = useRef<HTMLElement>(null);
   const stepKey = useRef<(event: KeyboardEvent) => void>(() => {});
   stepKey.current = event => {
@@ -236,6 +237,12 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
     event.preventDefault();
     step(to);
   };
+  useLayoutEffect(() => {
+    if (!stepped.current) return;
+    stepped.current = false;
+    // The picture and the filmstrip change with each step. The keys must work on when what had the focus is gone.
+    if (document.activeElement === document.body) root.current?.closest<HTMLElement>("aside")?.focus({ preventScroll: true });
+  }, [current?.file_id]);
   useEffect(() => {
     // The pane has the focus when it opens, so the keys work there at once.
     const pane = root.current?.closest<HTMLElement>("aside");
@@ -253,8 +260,11 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
   const fileMenu = (e: React.MouseEvent, m: SetMemberDto) => menus.file(e, m, { sequence: ordered, setId: id, extra: [
     { label: "Take out of this set", icon: CloseIcon, run: () => edit(async () => { await client.rejectSetMember(id, m.file_id); onStatus(`Took ${fileName(m)} out of ${name}.`); refreshMembers(); }) },
   ] });
-  const bytes = complete && members?.length && members.every(m => m.known_bytes !== null)
-    ? members.reduce((sum,m) => sum + m.known_bytes!, 0) : null;
+  const size = complete && members ? totalSize({
+    total_known_bytes: members.reduce((sum, m) => sum + (m.known_bytes ?? 0), 0),
+    estimated_bytes: members.reduce((sum, m) => sum + (m.known_bytes === null ? m.posted_bytes ?? 0 : 0), 0),
+    unknown_size_count: members.filter(m => m.known_bytes === null && !m.posted_bytes).length,
+  }) : null;
   const senders = [...new Set(ordered.map(m => m.normalized_sender).filter(sender => sender !== null))];
   const whole = ordered.filter(m => m.completeness === "structurally_complete").length;
   const ordinals = (members ?? []).map(m => m.ordinal).sort((a, b) => a - b);
@@ -271,17 +281,17 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
     {current && <><PreviewFrame>{size => <div className="set-stage" data-preview="" onContextMenu={e => fileMenu(e, current)}>
       <FileStage key={current.file_id} client={client} file={current} showIcons={showFileTypeIcons !== false} size={size} onOpen={() => onViewer(current, ordered, id)} onSessionCheck={onSessionCheck} />
       {ordered.length > 1 && <><span className="slide-position" role="status">{(position + 1).toLocaleString()} of {total.toLocaleString()}</span>
-      <button type="button" className="slide-prev" aria-label="Previous file of the set" title="Previous (←)" disabled={!position} onClick={() => step(position - 1)}><ChevronLeftIcon /></button>
-      <button type="button" className="slide-next" aria-label="Next file of the set" title="Next (→)" disabled={position === ordered.length - 1} onClick={() => step(position + 1)}><ChevronRightIcon /></button></>}</div>}</PreviewFrame>
+      <button type="button" className="slide-prev" aria-label="Previous file of the set" title="Previous (←)" aria-disabled={!position} onClick={() => step(position - 1)}><ChevronLeftIcon /></button>
+      <button type="button" className="slide-next" aria-label="Next file of the set" title="Next (→)" aria-disabled={position === ordered.length - 1} onClick={() => step(position + 1)}><ChevronRightIcon /></button></>}</div>}</PreviewFrame>
       {ordered.length > 1 && <div className="set-filmstrip" role="group" aria-label="Files of the set" style={{ gridTemplateColumns: `repeat(${inStrip}, minmax(0, 1fr))` }}>{ordered.slice(stripStart, stripStart + inStrip).map(m =>
         <button type="button" key={m.membership_id} onContextMenu={e => fileMenu(e, m)} aria-label={"Show " + fileName(m)} title={fileName(m)} aria-pressed={m === current} onClick={() => setShown(m.file_id)}>
           {m.content_type === "photos" ? <PhotoThumbnail file={m} client={client} width={FILMSTRIP_PHOTO} /> :
             <span className="strip-tile">{m.content_type === "videos" ? <PlayIcon /> : <FileTypeIcon file={m} showIcons={showFileTypeIcons !== false} />}<small>{m.ordinal}</small></span>}</button>)}</div>}
       <p className="stage-caption"><button type="button" className="link-button" title="Open in the viewer" onClick={() => onViewer(current, ordered, id)}>{fileName(current)}</button>
-        <span className="muted">{[current.known_bytes !== null && formatBytes(current.known_bytes), current.post_date_utc !== null && relativeAge(current.post_date_utc)].filter(Boolean).join(" · ")}</span></p></>}
+        <span className="muted">{[fileSize(current), current.post_date_utc !== null && relativeAge(current.post_date_utc)].filter(Boolean).join(" · ")}</span></p></>}
     {!current && members !== null && <div className="set-stage set-stage-empty" aria-hidden="true">
       {set.content_type === "videos" ? <PlayIcon /> : set.content_type === "photos" ? <ImageIcon /> : <FolderIcon />}</div>}
-    <div className="set-retrieval"><div className="split-button"><ConfirmButton label={"Download set" + (bytes === null ? "" : " · " + formatBytes(bytes))}
+    <div className="set-retrieval"><div className="split-button"><ConfirmButton label={"Download set" + (size ? " · " + size : "")}
       confirmLabel="Download" disabled={busy || !complete || !members?.length} target={JSON.stringify(members?.map(m => m.file_id))}
       variant="default" description={`Download ${plural(members?.length ?? 0, "file")} from ${name}?`}
       onConfirm={async () => {
@@ -322,7 +332,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
       {groupName && <div><dt><GroupsIcon size={18} />Group</dt><dd>{groupName}</dd></div>}
       <div><dt><CalendarIcon size={18} />Age</dt><dd>{newest === null ? "Unknown" : <>{relativeAge(newest)} <span className="muted">({formatUtc(newest)})</span></>}</dd></div>
       <div><dt><FileIcon size={18} />Files</dt><dd>{members ? total.toLocaleString() : "—"}</dd></div>
-      <div><dt><DatabaseIcon size={18} />Total size</dt><dd>{bytes === null ? "Unknown" : formatBytes(bytes)}</dd></div>
+      <div><dt><DatabaseIcon size={18} />Total size</dt><dd>{size ?? "Unknown"}</dd></div>
       <div><dt><ShieldIcon size={18} />Completeness</dt><dd>{members && complete ? <span className={"badge status-badge tone-" + (members.length && whole === members.length ? "success" : "warning")}>
         {members.length && whole === members.length ? <CheckCircleIcon size={16} /> : <AlertIcon size={16} />}
         {whole} of {members.length} complete</span> : "—"}</dd></div>
@@ -358,7 +368,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
       members === null ? <p role="status">Loading files…</p> : !members.length ? <p>This set has no files to show.</p> :
       <>{(tab === "Files" || tab === "Sequence") && <ol className="member-list">{ordered.map(m => <li key={m.membership_id} onContextMenu={e => fileMenu(e, m)}>
           {tab === "Sequence" && <>{m.ordinal} · </>}<button type="button" aria-label={"View " + fileName(m)}
-            onClick={() => onViewer(m, ordered, id)}>{fileName(m)}</button> · {[m.known_bytes == null ? "Size unknown" : formatBytes(m.known_bytes), m.availability === "available" ? null : m.availability.replaceAll("_", " ")].filter(Boolean).join(" · ")}
+            onClick={() => onViewer(m, ordered, id)}>{fileName(m)}</button> · {[fileSize(m) ?? "Size unknown", m.availability === "available" ? null : m.availability.replaceAll("_", " ")].filter(Boolean).join(" · ")}
       </li>)}</ol>}
       {tab === "Sequence" && complete && <details><summary>Edit this set</summary><fieldset disabled={busy}><legend className="visually-hidden">Edit this set</legend>
         <ol className="member-list">{ordered.map((m, i) => <li className="row-inline" key={m.membership_id}>

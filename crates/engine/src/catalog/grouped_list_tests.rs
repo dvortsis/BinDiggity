@@ -420,6 +420,76 @@ fn sizes_sort_by_size_and_months_can_be_opened_as_a_filter() {
 }
 
 #[test]
+fn sizes_of_files_that_only_the_posts_tell_are_added_and_marked() {
+    let (fx, _, _) = catalog(300);
+    let cat = &fx.catalog;
+    // File 1 has four parts of which two were seen, file 2 a size that is no number, file 3 an empty post.
+    sql(
+        cat,
+        "UPDATE files SET known_bytes=1000,normalized_sender='x' WHERE file_id>0;
+         UPDATE files SET known_bytes=NULL,normalized_sender='a' WHERE file_id IN (1,3);
+         UPDATE files SET known_bytes=NULL,normalized_sender='b' WHERE file_id=2;
+         UPDATE files SET normalized_sender='a' WHERE file_id=4;
+         UPDATE files SET normalized_sender='b' WHERE file_id=5;
+         UPDATE file_segments SET range_start=0,range_end=700 WHERE file_id=1;
+         INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
+         SELECT file_id,article_id,4,0,50 FROM file_segments WHERE file_id=1;
+         UPDATE file_segments SET range_start=0,range_end=9223372036854775807,part_number=9 WHERE file_id=2;
+         UPDATE file_segments SET range_start=0,range_end=0 WHERE file_id=3;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let ast = ast(QueryScope::FollowedGroups, vec![], 1_000);
+    let mut options = by(&[ThreadGroupKey::Sender]);
+    options.levels[0].sort_by = ThreadSortBy::TotalBytes;
+    let mut sizes: Vec<_> = (walk(cat, &ast, &options).into_iter())
+        .map(|(h, _)| {
+            (
+                h.label,
+                h.total_known_bytes,
+                h.estimated_bytes,
+                h.unknown_size_count,
+            )
+        })
+        .collect();
+    let posted = 3 * 700 + 50;
+    let huge = i64::MAX as u64;
+    assert_eq!(sizes[0], ("b".into(), 1000, huge, 0));
+    assert!(sizes.contains(&("a".into(), 1000, posted, 1)));
+    let request = FacetQueryRequest {
+        scope: ast.scope.clone(),
+        content_type: Some(ast.content_type),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        dimensions: vec![FacetDimension::Sender],
+        limit: None,
+        offset: 0,
+        sort_by: None,
+        ascending: false,
+        containing: None,
+        within: vec![],
+    };
+    let counted = (cat.browse_facets(&request, LIST_WAIT).unwrap()).facets;
+    let counted = counted[0].buckets.iter().map(|b| {
+        (
+            b.label.clone(),
+            b.total_known_bytes,
+            b.estimated_bytes,
+            b.unknown_size_count,
+        )
+    });
+    let mut counted: Vec<_> = counted.collect();
+    counted.sort();
+    sizes.sort();
+    assert_eq!(counted, sizes);
+    let files = [1, 2, 3, 4].map(FileId);
+    let posted_sizes = cat.posted_sizes(files).unwrap();
+    assert_eq!(posted_sizes, [(1, posted as i64), (2, i64::MAX)].into());
+}
+
+#[test]
 fn cross_posts_are_listed_once_and_bad_requests_are_refused() {
     let (fx, groups, _) = catalog(200);
     let cat = &fx.catalog;

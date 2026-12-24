@@ -1,4 +1,12 @@
+import type { TotalSizeDto } from "../contracts";
+
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
+
+/** The size of many files: "~1.2 GB" when a part of it goes by the posts, "at least 1.2 GB" when some sizes are missing. Null when nothing is known. */
+export function totalSize(size: TotalSizeDto): string | null {
+  const estimated = size.estimated_bytes ?? 0, bytes = size.total_known_bytes + estimated;
+  return bytes > 0 ? (size.unknown_size_count ? "at least " : estimated ? "~" : "") + formatBytes(bytes) : null;
+}
 
 /** A size with three digits at most, so that sizes below each other are easy to compare. */
 export function formatBytes(bytes: number): string {

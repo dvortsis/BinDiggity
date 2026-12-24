@@ -1,4 +1,4 @@
-use super::{aggregate::Held, repository::persistence};
+use super::{aggregate::Held, posted_size::POSTED_BYTES, repository::persistence};
 use crate::query::{self, QueryInputs};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, params_from_iter, types::Value};
@@ -35,7 +35,11 @@ pub(super) struct Bucket {
     pub label: String,
     pub set_id: Option<SetId>,
     pub files: u64,
+    /// Of the files whose size is known.
     pub bytes: u64,
+    /// Of the others, by their posts.
+    pub estimated: u64,
+    /// Files with neither.
     pub unknown_sizes: u64,
     pub latest: Option<i64>,
     pub predicate: Option<MemberExpr>,
@@ -72,7 +76,10 @@ pub(super) fn sort_buckets(buckets: &mut [Bucket], order: BucketOrder, descendin
     buckets.sort_by(|a, b| {
         match order {
             BucketOrder::Files => nulls_last(&Some(a.files), &Some(b.files), descending),
-            BucketOrder::Bytes => nulls_last(&Some(a.bytes), &Some(b.bytes), descending),
+            BucketOrder::Bytes => {
+                let total = |b: &Bucket| Some(b.bytes.saturating_add(b.estimated));
+                nulls_last(&total(a), &total(b), descending)
+            }
             BucketOrder::Label => nulls_last(&a.value, &b.value, descending),
             BucketOrder::Latest => nulls_last(&a.latest, &b.latest, descending),
         }
@@ -86,6 +93,7 @@ pub(super) fn sort_buckets(buckets: &mut [Bucket], order: BucketOrder, descendin
 struct Tally {
     files: u64,
     bytes: u64,
+    estimated: u64,
     unknown_sizes: u64,
     latest: Option<i64>,
 }
@@ -406,7 +414,7 @@ impl Population {
             .map(|&key| format!(",{}", self.key_expression(key)))
             .collect();
         let sql = format!(
-            "{} SELECT f.known_bytes,f.post_date_utc{columns} FROM {source} f",
+            "{} SELECT f.known_bytes,f.post_date_utc,{POSTED_BYTES}{columns} FROM {source} f",
             self.sql
         );
         let mut stmt = db.prepare(&sql).map_err(persistence)?;
@@ -422,15 +430,17 @@ impl Population {
             total += 1;
             let bytes: Option<i64> = row.get(0).map_err(persistence)?;
             let date: Option<i64> = row.get(1).map_err(persistence)?;
+            let posted: Option<i64> = row.get(2).map_err(persistence)?;
             let add = |tally: &mut Tally| {
                 tally.files += 1;
-                tally.unknown_sizes += u64::from(bytes.is_none());
+                tally.unknown_sizes += u64::from(bytes.or(posted).is_none());
                 tally.bytes = tally.bytes.saturating_add(bytes.unwrap_or(0) as u64);
+                tally.estimated = tally.estimated.saturating_add(posted.unwrap_or(0) as u64);
                 tally.latest = tally.latest.max(date);
             };
             for (index, (key, tally)) in keys.iter().zip(&mut tallies).enumerate() {
                 let value = row
-                    .get_ref(index + 2)
+                    .get_ref(index + 3)
                     .and_then(|v| Ok(v.as_str_or_null()?))
                     .map_err(persistence)?;
                 match key {
@@ -483,6 +493,7 @@ impl Population {
                             set_id: set_id.map(SetId),
                             files: t.files,
                             bytes: t.bytes,
+                            estimated: t.estimated,
                             unknown_sizes: t.unknown_sizes,
                             latest: t.latest,
                         }

@@ -43,9 +43,10 @@ export function useFileStatuses(client: ApiClient, ids: readonly DecimalId[]): F
 }
 
 /** A file's size, or about how large it is by its posts until it has been read. Null when nothing is known. */
-export function fileSize(file: Pick<FileRowDto, "known_bytes">, status?: FileStatusDto): string | null {
+export function fileSize(file: Pick<FileRowDto, "known_bytes" | "posted_bytes">, status?: FileStatusDto): string | null {
   if (file.known_bytes !== null) return formatBytes(file.known_bytes);
-  return status?.posted_bytes ? "~" + formatBytes(status.posted_bytes) : null;
+  const posted = file.posted_bytes ?? status?.posted_bytes;
+  return posted ? "~" + formatBytes(posted) : null;
 }
 
 function statusLabels(status: FileStatusDto): [string, string, string][] {

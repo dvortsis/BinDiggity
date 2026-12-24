@@ -216,6 +216,7 @@ impl SqliteCatalog {
             crate::policies::bump_catalog_revision(&tx)?;
         }
         tx.commit().map_err(persistence)?;
+        self.aggregates.edited();
         Ok(targets.len())
     }
 
@@ -585,6 +586,7 @@ impl SqliteCatalog {
         .map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
+        self.aggregates.edited();
         Ok(meta)
     }
 
@@ -606,6 +608,7 @@ impl SqliteCatalog {
         .map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
+        self.aggregates.edited();
         Ok(meta)
     }
 
@@ -722,6 +725,7 @@ impl SqliteCatalog {
         .map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
+        self.aggregates.edited();
         Ok(meta)
     }
 
@@ -862,6 +866,7 @@ impl SqliteCatalog {
         .map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
+        self.aggregates.edited();
         Ok(meta)
     }
 
@@ -990,6 +995,7 @@ impl SqliteCatalog {
         .map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
+        self.aggregates.edited();
         Ok((new_set_id, meta))
     }
 

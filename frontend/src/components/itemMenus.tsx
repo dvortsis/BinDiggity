@@ -12,7 +12,7 @@ import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, Extern
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { normalizePredicateText } from "./queryValidation";
-import { SetDialog, type FilesForSet } from "./SetDialog";
+import { SetDialog, suggestedName, type FilesForSet } from "./SetDialog";
 
 /** Something that a file has in common with others, and that a search or a rule can look for. */
 export interface Fact { kind: "sender" | "subject" | "extension" | "day" | "group"; label: string; /** To follow "Everything ". */ phrase: string; expr: MemberExpr; copy?: string }
@@ -246,7 +246,7 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
     }),
     "separator",
     selectEntry(options.select),
-    { label: "Put in a set…", icon: LayersIcon, run: () => dialogs.collect({ files: async () => [id], count: 1, contentType: file.content_type, title: file.subject_pattern ?? "" }) },
+    { label: "Put in a set…", icon: LayersIcon, run: () => dialogs.collect({ files: async () => [id], count: 1, contentType: file.content_type, title: suggestedName(file.subject_pattern) }) },
     bookmark(services, "file", id, name),
     { label: "Protect…", icon: ShieldIcon, run: () => onProtect(file) },
     copyEntries(facts, [{ label: "File name", run: () => copyText(name) },
