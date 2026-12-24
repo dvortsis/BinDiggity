@@ -23,23 +23,39 @@
   padding: 0 9px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface); color: var(--search-muted);
   font-size: .75rem; font-weight: 650; font-family: var(--font-mono);
 }
-.status-widgets { display: flex; align-items: stretch; gap: 0; margin-inline-start: auto; }
+.status-widgets { display: flex; flex: none; align-items: stretch; gap: 0; margin-inline-start: auto; }
 .status-widget {
   display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 4px 18px; border: 0; border-radius: 0;
   border-inline-start: 1px solid var(--chrome-border); background: transparent; color: var(--chrome-text); text-align: start;
 }
 .status-widget:not(:disabled):hover { background: var(--chrome-hover); border-color: var(--chrome-border); }
 .status-widget > span:last-child { display: grid; line-height: 1.2; }
-.status-widget strong { font-size: .95rem; }
+.status-widget strong { font-size: .95rem; white-space: nowrap; }
 .status-widget small { color: var(--chrome-muted); font-size: .82rem; font-weight: 500; max-width: 15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; }
 .status-widget[data-state="ok"] .status-icon { background: #1f9d55; color: #fff; }
 .status-widget[data-state="attention"] .status-icon { background: #e0a100; color: #1a1206; }
+/* The number stands in the ring where there is no room for words beside it. */
+.crawl-ring > b { display: none; font-size: .72rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.crawl-widget[data-measured] .crawl-ring { position: relative; display: grid; place-items: center; border: 0; animation: none; }
+.crawl-widget[data-measured] .crawl-ring::before {
+  content: ""; position: absolute; inset: 0; border-radius: 50%;
+  background: conic-gradient(#1fc8b8 var(--crawled), color-mix(in srgb, var(--chrome-text) 22%, transparent) 0);
+  mask: radial-gradient(closest-side, transparent calc(100% - 4.5px), #000 calc(100% - 4px));
+}
+.crawl-widget small, .crawl-widget strong { font-variant-numeric: tabular-nums; }
+@media (width >= 1800px) { .crawl-widget small { max-width: 24rem; } }
+/* The search keeps room for a few words. */
+@media (1100px <= width < 1360px) {
+  .status-widget:not(.crawl-widget) small { display: none; }
+  .crawl-widget small { max-width: 11.5rem; }
+  .status-widget { padding-inline: 12px; }
+}
 .crawl-ring {
   width: 32px; height: 32px; border-radius: 50%; flex: none;
   border: 4px solid color-mix(in srgb, var(--chrome-text) 22%, transparent);
 }
-.status-widget[data-state="busy"] .crawl-ring { border-color: #1fc8b8; border-inline-end-color: transparent; animation: spin 1.1s linear infinite; }
+.status-widget[data-state="busy"]:not([data-measured]) .crawl-ring { border-color: #1fc8b8; border-inline-end-color: transparent; animation: spin 1.1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .top-bar > .icon-button, .session-button {
   position: relative; border-color: transparent; background: transparent; color: var(--chrome-text);
@@ -537,6 +553,8 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 @container canvas (width < 720px) {
   .filter-row { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; padding-block: 4px; margin-block: -4px; }
   .filter-row > * { flex: none; }
+  .page-toolbar .section-tabs { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .page-toolbar .section-tabs [role="tab"] { flex: none; }
   .filter-row .toolbar-end { margin-inline-start: 0; flex-wrap: nowrap; }
   .page-tools { width: 100%; }
   .page-tools .view-controls { flex: 1; }
@@ -566,8 +584,11 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
   .status-widget > span:last-child { display: none; }
   .status-widget { padding: 4px 10px; }
 }
+@media (width < 960px) { .crawl-ring > b { display: block; } }
+@media (width < 1240px) { [data-toolbar-collapsed] .crawl-ring > b { display: block; } }
 @media (width < 600px) {
-  .status-widgets { display: none; }
+  .status-widget:not(.crawl-widget[data-state="busy"]), .status-widgets:not(:has(> [data-state="busy"])) { display: none; }
+  .status-widget { padding: 0; border: 0; min-height: 40px; }
 }
 @media (width < 768px) {
   .catalog-search { flex: 1 1 auto; max-width: none; height: 40px; }

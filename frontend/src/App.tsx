@@ -528,7 +528,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
-    toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
+    scrollKey={browsing ? selectionQueryKey(query) + "/" + (page.pageNumber ?? 1) : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
