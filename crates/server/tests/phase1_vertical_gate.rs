@@ -441,7 +441,6 @@ async fn phase1_vertical_slice_end_to_end_gate() {
             filename: Some("vacation_01.jpg".into()),
             subject: Some("Holiday Photos".into()),
             sender: Some("alice@example.test".into()),
-            archive: false,
         },
     );
     evidence_map.insert(
@@ -451,7 +450,6 @@ async fn phase1_vertical_slice_end_to_end_gate() {
             filename: Some("vacation_02.jpg".into()),
             subject: Some("Holiday Photos".into()),
             sender: Some("alice@example.test".into()),
-            archive: false,
         },
     );
     evidence_map.insert(
@@ -461,7 +459,6 @@ async fn phase1_vertical_slice_end_to_end_gate() {
             filename: Some("vacation_03.png".into()),
             subject: Some("Holiday Photos".into()),
             sender: Some("bob@example.test".into()),
-            archive: false,
         },
     );
     let grouping = group(&evidence_map, &BTreeMap::new(), usize::MAX);

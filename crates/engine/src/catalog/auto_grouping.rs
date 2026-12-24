@@ -9,11 +9,10 @@ use super::grouping_ops::{
     KEPT_SET, alloc_monotonic_ids, cleanup_deleted_membership_policy, delete_set, parse_stored_key,
     stored_key,
 };
-use super::read::content_type_name;
 use super::repository::{persistence, publication};
 use crate::grouping::{Evidence, GroupKey, keys, sort_members};
 use crate::settings;
-use bindiggity_contracts::{ContentType, ContractError, FileId};
+use bindiggity_contracts::{ContractError, FileId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -25,7 +24,7 @@ pub const MAX_SET_FILES: usize = 100_000;
 /// one catalog, so settings backups leave it out.
 pub(crate) const RULES_KEY: &str = "catalog_grouping_rules";
 /// Raise this when `grouping::keys` gives other keys. Every file is then looked at again.
-const RULES: u32 = 2;
+const RULES: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GroupingStep {
@@ -70,13 +69,10 @@ pub(crate) fn forget_files(tx: &Connection, ids: &str) -> Result<(), ContractErr
 }
 
 fn read_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<(FileId, String, Evidence)> {
-    let kind: String = row.get(1)?;
-    let archive = kind == content_type_name(ContentType::Archives);
     Ok((
         FileId(row.get(0)?),
-        kind,
+        row.get(1)?,
         Evidence {
-            archive,
             collection_id: None,
             filename: row.get(2)?,
             subject: row.get(3)?,

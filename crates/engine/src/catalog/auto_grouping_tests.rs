@@ -423,6 +423,10 @@ fn real_subjects_give_the_title_of_their_post() {
             "elegant ladies retro",
         ),
         ("f-104 - file 01 of 64 - tf-104g_2.jpg (1/1)", "f-104"),
+        (
+            "century series f-104 - file 3 of 5 - peeling an apple 104.jpg (1/1)",
+            "century series f-104",
+        ),
         ("F-35 - File 01 of 64 - F-35_2.jpg yEnc (1/3)", "F-35"),
         (
             r#"[02/18] "found online - norman rockwell - 4pwqa9p.jpg" yEnc (1/1)"#,
