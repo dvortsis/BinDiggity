@@ -205,7 +205,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
           onChange={e => onThumbnailSize(e.target.valueAsNumber)} /><ImageIcon size={20} /></span></label>}
       {canFold && <div className="setting"><input type="checkbox" id={viewId + "fold"} aria-describedby={viewId + "fold-help"} checked={collapseDuplicates}
         onChange={e => onCollapseDuplicates(e.target.checked)} />
-        <label htmlFor={viewId + "fold"}>Fold identical files on this page</label>
+        <label htmlFor={viewId + "fold"}>Fold identical files shown</label>
         <small id={viewId + "fold-help"}>Folds the same post and files with the same content. Files that only have similar names stay apart.</small></div>}
     </section></>}
     <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>

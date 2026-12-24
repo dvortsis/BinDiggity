@@ -280,6 +280,6 @@ it("groups files under what their subjects share, not under each filename", asyn
   await field("Group by", "Subject pattern");
   const order = Array.from(host.querySelectorAll("[data-result]")).map(row => row.getAttribute("data-result"));
   expect(order).toEqual(["1", "3", "2", "4"]);
-  expect(host.textContent).toContain("elegant ladies retro 2 files on this page");
+  expect(host.textContent).toContain("elegant ladies retro 2 files shown");
   expect(host.textContent).not.toContain("elegant ladies retro - 1a.zip");
 });

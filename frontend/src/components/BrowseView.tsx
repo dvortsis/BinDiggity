@@ -381,7 +381,7 @@ function Results(props: BrowseViewProps & {
   }
   function renderRow(item: Row, index: number) {
     const heading = headings.get(item);
-    const title = heading && <>{heading.label} <span className="item-count">{plural(heading.count, "file")} on this page</span></>;
+    const title = heading && <>{heading.label} <span className="item-count">{plural(heading.count, "file")} shown</span></>;
     return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading"><th colSpan={COLUMNS.length} scope="colgroup">{title}</th></tr> :
       <h3 className="result-group-heading">{title}</h3>)}
       {"set_id" in item
@@ -547,7 +547,7 @@ function SelectPage({ total, selected, disabled, onChange }: { total: number; se
   const input = useRef<HTMLInputElement>(null);
   const some = selected > 0 && selected < total;
   useLayoutEffect(() => { if (input.current) input.current.indeterminate = some; }, [some]);
-  return <input type="checkbox" ref={input} aria-label="Select all on this page" title="Select all on this page" disabled={disabled || !total}
+  return <input type="checkbox" ref={input} aria-label="Select all files shown" title="Select all files shown" disabled={disabled || !total}
     checked={total > 0 && selected === total} onChange={e => onChange(e.target.checked)} />;
 }
 
