@@ -256,7 +256,10 @@ fn scoped_ctes(
     mode: PopulationMode,
 ) -> Result<String, ContractError> {
     // A leading ID list must not lose to the content type index.
-    let unindexed = if inputs.drive == Drive::Files && inputs.sets.is_none() {
+    let unindexed = if inputs.drive == Drive::Files
+        && inputs.sets.is_none()
+        && !matches!(scope, QueryScope::Set(_))
+    {
         ""
     } else {
         "+"
@@ -289,6 +292,11 @@ fn scoped_ctes(
             )
         }
         (Drive::Members, _) => " AND raw.file_id IN (SELECT file_id FROM set_members)".to_owned(),
+        // One set is always a small part of the catalog.
+        (_, QueryScope::Set(id)) => format!(
+            " AND raw.file_id IN (SELECT file_id FROM set_members WHERE set_id={})",
+            c.integer(id.get())
+        ),
         _ => String::new(),
     };
     // `file_groups` holds the newsgroups of crawled and NZB files alike, except that it knows
