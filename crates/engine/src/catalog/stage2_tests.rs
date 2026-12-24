@@ -32,6 +32,11 @@ fn facets(dimensions: Vec<FacetDimension>) -> FacetQueryRequest {
         timezone_offset_secs: 3600,
         dimensions,
         limit: None,
+        offset: 0,
+        sort_by: None,
+        ascending: false,
+        containing: None,
+        within: vec![],
     }
 }
 fn run_sql(fx: &Fixture, sql: &str) {
@@ -387,6 +392,7 @@ fn threads(keys: &[ThreadGroupKey]) -> ThreadNodesRequest {
         leaf_sort_keys: vec![],
         cursor: None,
         page_size: Some(1),
+        within: vec![],
     }
 }
 

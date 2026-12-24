@@ -1,8 +1,10 @@
 use super::{
     SqliteCatalog,
+    aggregate::Held,
     browse::{PopulationSpec, ScopeSize},
     grouped::{Bucket, BucketOrder, Grouping, sort_buckets},
     repository::{persistence, publication},
+    threaded::{ThreadGroupKey, ThreadPathSegment, ThreadSortBy, check_path, narrowing},
 };
 use crate::query::{Drive, PopulationMode};
 use bindiggity_contracts::*;
@@ -17,7 +19,9 @@ pub enum FacetDimension {
     Extension,
     GroupName,
     Sender,
+    SubjectPattern,
     DateDay,
+    DateMonth,
     AgeBucket,
     SizeBucket,
     Completeness,
@@ -45,6 +49,20 @@ pub struct FacetQueryRequest {
     pub timezone_offset_secs: i32,
     pub dimensions: Vec<FacetDimension>,
     pub limit: Option<usize>,
+    /// Values to pass over, for the next page.
+    #[serde(default)]
+    pub offset: usize,
+    /// Most files first unless given.
+    #[serde(default)]
+    pub sort_by: Option<ThreadSortBy>,
+    #[serde(default)]
+    pub ascending: bool,
+    /// Only values that contain this text, in any case.
+    #[serde(default)]
+    pub containing: Option<String>,
+    /// Only files in these groups. Like filters, those of a dimension don't limit it.
+    #[serde(default)]
+    pub within: Vec<ThreadPathSegment>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FacetBucket {
@@ -59,6 +77,9 @@ pub struct FacetBucket {
 pub struct FacetGroup {
     pub dimension: FacetDimension,
     pub buckets: Vec<FacetBucket>,
+    /// How many values there are, on this page and the others.
+    #[serde(default)]
+    pub total_values: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FacetQueryResponse {
@@ -78,7 +99,9 @@ impl From<FacetDimension> for Grouping {
             Extension => Self::Attribute(AttributeKey::Extension),
             GroupName => Self::Attribute(AttributeKey::GroupName),
             Sender => Self::Attribute(AttributeKey::Sender),
+            SubjectPattern => Self::SubjectPattern,
             DateDay => Self::Day,
+            DateMonth => Self::Month,
             AgeBucket => Self::Age,
             SizeBucket => Self::Size,
             Completeness => Self::Attribute(AttributeKey::Completeness),
@@ -164,20 +187,34 @@ impl FacetQueryRequest {
             now: self.evaluated_at_utc_secs,
             offset: self.timezone_offset_secs,
             mode: PopulationMode::GroupedBrowse,
-            path: Vec::new(),
+            path: narrowing(&self.within),
         }
+    }
+
+    /// Whether a group in `within` limits this dimension's own values.
+    fn is_own(dimension: FacetDimension, key: ThreadGroupKey) -> bool {
+        let (own, other) = (Grouping::from(dimension), Grouping::from(key));
+        own == other
+            || own
+                .field()
+                .is_some_and(|field| other.field() == Some(field))
     }
 
     /// Dimensions that see the same population share one scan. A dimension
     /// leaves out its own constraint, so a filtered one usually needs its own.
-    fn compute(
-        &self,
-        db: &Connection,
-        spec: &PopulationSpec,
-    ) -> Result<(u64, Vec<FacetGroup>), ContractError> {
-        type Scan = (Option<ContentType>, Option<MemberExpr>, Vec<usize>);
-        let mut scans: Vec<Scan> =
-            vec![(self.content_type, self.member_selector.clone(), Vec::new())];
+    fn compute(&self, db: &Connection, spec: &PopulationSpec) -> Result<Counts, ContractError> {
+        type Scan = (
+            Option<ContentType>,
+            Option<MemberExpr>,
+            Vec<ThreadPathSegment>,
+            Vec<usize>,
+        );
+        let mut scans: Vec<Scan> = vec![(
+            self.content_type,
+            self.member_selector.clone(),
+            self.within.clone(),
+            Vec::new(),
+        )];
         for (index, &dimension) in self.dimensions.iter().enumerate() {
             let selector = contextual(
                 self.member_selector.as_ref(),
@@ -188,17 +225,25 @@ impl FacetQueryRequest {
             } else {
                 self.content_type
             };
-            match scans.iter_mut().find(|s| s.0 == ty && s.1 == selector) {
-                Some(scan) => scan.2.push(index),
-                None => scans.push((ty, selector, vec![index])),
+            let mut within = self.within.clone();
+            within.retain(|segment| !Self::is_own(dimension, segment.key));
+            match scans
+                .iter_mut()
+                .find(|s| s.0 == ty && s.1 == selector && s.2 == within)
+            {
+                Some(scan) => scan.3.push(index),
+                None => scans.push((ty, selector, within, vec![index])),
             }
         }
-        let mut total_matching = 0;
-        let mut facets: Vec<Option<FacetGroup>> = self.dimensions.iter().map(|_| None).collect();
-        for (position, (content_type, selector, dimensions)) in scans.into_iter().enumerate() {
+        let mut total = 0;
+        let mut found: Vec<Vec<Bucket>> = self.dimensions.iter().map(|_| Vec::new()).collect();
+        for (position, (content_type, selector, within, dimensions)) in
+            scans.into_iter().enumerate()
+        {
             let scan = PopulationSpec {
                 content_type,
                 selector,
+                path: narrowing(&within),
                 ..spec.clone()
             };
             let drive = match ScopeSize::read(db, &scan.scope, content_type)? {
@@ -210,33 +255,58 @@ impl FacetQueryRequest {
                 .map(|&i| self.dimensions[i].into())
                 .collect();
             let (mut pop, source) = scan.build(drive)?;
-            let (total, results) = pop.tally(db, &source, &keys)?;
+            let (matching, results) = pop.tally(db, &source, &keys)?;
             if position == 0 {
-                total_matching = total;
+                total = matching;
             }
-            for (index, buckets) in dimensions.into_iter().zip(results) {
-                facets[index] = Some(self.group(self.dimensions[index], buckets));
+            for (index, mut buckets) in dimensions.into_iter().zip(results) {
+                let order = match self.sort_by.unwrap_or(ThreadSortBy::Count) {
+                    ThreadSortBy::Count => BucketOrder::Files,
+                    ThreadSortBy::Label => BucketOrder::Label,
+                    ThreadSortBy::LatestDate => BucketOrder::Latest,
+                    ThreadSortBy::TotalBytes => BucketOrder::Bytes,
+                };
+                sort_buckets(&mut buckets, order, !self.ascending);
+                found[index] = buckets;
             }
         }
-        Ok((total_matching, facets.into_iter().flatten().collect()))
+        Ok(Counts { total, found })
     }
 
-    fn group(&self, dimension: FacetDimension, mut rows: Vec<Bucket>) -> FacetGroup {
+    /// The part of the counts that this request asks for.
+    fn groups(&self, counts: &Counts) -> Vec<FacetGroup> {
+        (self.dimensions.iter().zip(&counts.found))
+            .map(|(&dimension, buckets)| self.group(dimension, buckets))
+            .collect()
+    }
+
+    fn group(&self, dimension: FacetDimension, rows: &[Bucket]) -> FacetGroup {
         let limit = self.limit.unwrap_or(usize::MAX);
-        sort_buckets(&mut rows, BucketOrder::Files, true);
-        rows.truncate(limit);
-        let mut buckets: Vec<_> = rows
+        let text = self.containing.as_deref().map(str::trim).unwrap_or("");
+        let text = text.to_lowercase();
+        let wanted: Vec<&Bucket> = rows
+            .iter()
+            .filter(|b| text.is_empty() || b.label.to_lowercase().contains(&text))
+            .collect();
+        let total_values = wanted.len() as u64;
+        let mut buckets: Vec<_> = wanted
             .into_iter()
+            .skip(self.offset)
+            .take(limit)
             .map(|b| FacetBucket {
-                value: b.value,
-                label: b.label,
+                value: b.value.clone(),
+                label: b.label.clone(),
                 file_count: b.files,
                 total_known_bytes: b.bytes,
                 unknown_size_count: b.unknown_sizes,
-                predicate: b.predicate,
+                predicate: b.predicate.clone(),
             })
             .collect();
-        if dimension == FacetDimension::ContentType && buckets.len() < limit {
+        if dimension == FacetDimension::ContentType
+            && text.is_empty()
+            && self.offset == 0
+            && buckets.len() < limit
+        {
             // Browse has a tab for each type, including tabs with zero matches.
             for ty in [
                 ContentType::Archives,
@@ -251,7 +321,23 @@ impl FacetQueryRequest {
             }
             buckets.truncate(limit);
         }
-        FacetGroup { dimension, buckets }
+        FacetGroup {
+            dimension,
+            total_values: total_values.max(buckets.len() as u64),
+            buckets,
+        }
+    }
+}
+
+/// The values of every dimension with their counts, in display order.
+struct Counts {
+    total: u64,
+    found: Vec<Vec<Bucket>>,
+}
+
+impl Held for Counts {
+    fn held_bytes(&self) -> usize {
+        self.found.iter().map(Held::held_bytes).sum()
     }
 }
 
@@ -265,11 +351,12 @@ impl SqliteCatalog {
         let reader = self.checkout_reader()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
-        let (total_matching, facets) = req.compute(&tx, &req.spec(inline_predicate_rules))?;
+        check_path(&req.within)?;
+        let counts = req.compute(&tx, &req.spec(inline_predicate_rules))?;
         Ok(FacetQueryResponse {
             meta,
-            total_matching,
-            facets,
+            total_matching: counts.total,
+            facets: req.groups(&counts),
             pending: false,
         })
     }
@@ -281,6 +368,7 @@ impl SqliteCatalog {
         req: &FacetQueryRequest,
         wait: Duration,
     ) -> Result<FacetQueryResponse, ContractError> {
+        check_path(&req.within)?;
         let (meta, rules) = self.with_reader(|db| {
             let tx = db.unchecked_transaction().map_err(persistence)?;
             Ok((
@@ -289,7 +377,8 @@ impl SqliteCatalog {
             ))
         })?;
         let spec = req.spec(&rules);
-        let detail = format!("{:?}{:?}", req.dimensions, req.limit);
+        // Pages and searches of one list share the counts.
+        let detail = format!("{:?}{:?}{}", req.dimensions, req.sort_by, req.ascending);
         let key = spec.key("facets", &detail, meta.policy_generation);
         let owned = req.clone();
         let found = self
@@ -298,8 +387,8 @@ impl SqliteCatalog {
         Ok(match found {
             Some(found) => FacetQueryResponse {
                 meta: found.meta,
-                total_matching: found.value.0,
-                facets: found.value.1.clone(),
+                total_matching: found.value.total,
+                facets: req.groups(&found.value),
                 pending: false,
             },
             None => FacetQueryResponse {

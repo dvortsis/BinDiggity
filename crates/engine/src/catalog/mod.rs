@@ -11,6 +11,7 @@ mod crawl_ingest;
 pub mod directory;
 pub mod facets;
 mod grouped;
+pub mod grouped_list;
 pub mod threaded;
 pub use directory::*;
 mod group_removal;
@@ -19,6 +20,7 @@ pub use group_removal::{
     GroupRemovalDbOutcome, GroupRemovalPlan, GroupRemovalStep,
 };
 mod grouping_ops;
+mod hand_made_sets;
 pub mod hybrid_coordinator;
 pub mod hybrid_policy;
 pub mod hybrid_removal;
@@ -50,6 +52,7 @@ pub use containment::{
     open_contained_catalog, open_contained_read_connection, verify_sqlite_runtime,
 };
 pub use grouping_ops::GroupingRefreshSummary;
+pub use hand_made_sets::FileSet;
 pub use ingest::*;
 pub use interface::*;
 pub(crate) use read::content_type_name;

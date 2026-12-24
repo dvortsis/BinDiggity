@@ -52,7 +52,7 @@ pub struct ThreadLevelSpec {
     pub sort_by: ThreadSortBy,
     pub direction: SortDirection,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadPathSegment {
     pub key: ThreadGroupKey,
     pub value: Option<String>,
@@ -69,6 +69,9 @@ pub struct ThreadNodesRequest {
     pub timezone_offset_secs: i32,
     pub levels: Vec<ThreadLevelSpec>,
     pub path: Vec<ThreadPathSegment>,
+    /// Only files in these groups, whatever the levels are.
+    #[serde(default)]
+    pub within: Vec<ThreadPathSegment>,
     pub leaf_sort_keys: Vec<SortKey>,
     pub cursor: Option<String>,
     pub page_size: Option<u32>,
@@ -121,23 +124,41 @@ fn exact() -> bool {
     true
 }
 
+/// Only a set has an ID, and a known set always has one.
+pub(super) fn check_path(path: &[ThreadPathSegment]) -> Result<(), ContractError> {
+    if path.len() > 6
+        || path.iter().any(|p| {
+            (p.key != ThreadGroupKey::ReleaseSet && p.set_id.is_some())
+                || (p.key == ThreadGroupKey::ReleaseSet && p.value.is_some() && p.set_id.is_none())
+        })
+    {
+        return Err(ContractError::InvalidQuery(
+            "invalid thread levels or path".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn narrowing(
+    path: &[ThreadPathSegment],
+) -> Vec<(Grouping, Option<String>, Option<SetId>)> {
+    path.iter()
+        .map(|p| (p.key.into(), p.value.clone(), p.set_id))
+        .collect()
+}
+
 impl ThreadNodesRequest {
     fn validate(&self) -> Result<(), ContractError> {
         if !(1..=6).contains(&self.levels.len())
             || self.path.len() > self.levels.len()
-            || self.path.iter().zip(&self.levels).any(|(p, l)| {
-                p.key != l.key
-                    || (p.key != ThreadGroupKey::ReleaseSet && p.set_id.is_some())
-                    || (p.key == ThreadGroupKey::ReleaseSet
-                        && p.value.is_some()
-                        && p.set_id.is_none())
-            })
+            || (self.path.iter().zip(&self.levels)).any(|(p, l)| p.key != l.key)
         {
             return Err(ContractError::InvalidQuery(
                 "invalid thread levels or path".into(),
             ));
         }
-        Ok(())
+        check_path(&self.within)?;
+        check_path(&self.path)
     }
 
     fn limit(&self) -> i64 {
@@ -155,11 +176,7 @@ impl ThreadNodesRequest {
             now: self.evaluated_at_utc_secs,
             offset: self.timezone_offset_secs,
             mode: PopulationMode::GroupedBrowse,
-            path: self
-                .path
-                .iter()
-                .map(|p| (p.key.into(), p.value.clone(), p.set_id))
-                .collect(),
+            path: [narrowing(&self.within), narrowing(&self.path)].concat(),
         }
     }
 }

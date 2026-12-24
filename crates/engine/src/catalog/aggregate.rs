@@ -26,12 +26,27 @@ pub(super) type Key = [u8; 32];
 
 const MAX_RUNNING: usize = 2;
 const MAX_ENTRIES: usize = 64;
+/// A list of every file of a large newsgroup takes tens of megabytes. The least
+/// recently used results go first, but the newest always stays.
+const MAX_BYTES: usize = 256 << 20;
 /// Results cheaper than this are recomputed instead of being served stale.
 const CHEAP: Duration = Duration::from_millis(100);
 const MIN_REFRESH: Duration = Duration::from_secs(2);
 const CANCEL_CHECK_OPS: i32 = 10_000;
 
+/// About how much memory a result takes while it is cached.
+pub(super) trait Held {
+    fn held_bytes(&self) -> usize;
+}
+
+impl Held for Vec<i64> {
+    fn held_bytes(&self) -> usize {
+        self.capacity() * size_of::<i64>()
+    }
+}
+
 struct Entry {
+    bytes: usize,
     value: Value,
     meta: QueryPublicationMeta,
     cost: Duration,
@@ -154,7 +169,7 @@ impl Aggregates {
     /// `None` means the work is still running after `wait`. The key must cover
     /// everything the computation reads apart from the catalog revision,
     /// including the policy generation.
-    pub fn get<T: Send + Sync + 'static>(
+    pub fn get<T: Held + Send + Sync + 'static>(
         &self,
         key: Key,
         meta: QueryPublicationMeta,
@@ -259,7 +274,7 @@ impl Aggregates {
     }
 }
 
-fn run<T: Send + Sync + 'static>(
+fn run<T: Held + Send + Sync + 'static>(
     shared: &Shared,
     key: Key,
     dir: &std::path::Path,
@@ -312,18 +327,21 @@ fn run<T: Send + Sync + 'static>(
     let used = state.clock;
     match result {
         Ok(Ok((value, meta, cost))) => {
-            if state.entries.len() >= MAX_ENTRIES
-                && let Some(oldest) = state
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.used)
-                    .map(|(k, _)| *k)
+            let bytes = value.held_bytes();
+            state.entries.remove(&key);
+            while state.entries.len() >= MAX_ENTRIES
+                || state.entries.values().map(|e| e.bytes).sum::<usize>() + bytes > MAX_BYTES
             {
+                let oldest = state.entries.iter().min_by_key(|(_, e)| e.used);
+                let Some(oldest) = oldest.map(|(k, _)| *k) else {
+                    break;
+                };
                 state.entries.remove(&oldest);
             }
             state.entries.insert(
                 key,
                 Entry {
+                    bytes,
                     value: Arc::new(value),
                     meta,
                     cost,

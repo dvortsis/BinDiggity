@@ -13,17 +13,17 @@ use bindiggity_contracts::*;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-const NOW: AggregateWait = AggregateWait {
+pub(super) const NOW: AggregateWait = AggregateWait {
     small: Duration::from_secs(30),
     large: Duration::from_secs(30),
 };
 
-fn sql(cat: &SqliteCatalog, sql: &str) {
+pub(super) fn sql(cat: &SqliteCatalog, sql: &str) {
     cat.lock().unwrap().conn.execute_batch(sql).unwrap();
 }
 
 /// Three newsgroups with cross-posts, equal and unknown sort values.
-fn catalog(files: usize) -> (Fixture, Vec<GroupId>, Vec<EpochId>) {
+pub(super) fn catalog(files: usize) -> (Fixture, Vec<GroupId>, Vec<EpochId>) {
     let fx = Fixture::new("browse_position");
     let cat = &fx.catalog;
     let mut groups = Vec::new();
@@ -69,7 +69,7 @@ fn ingest(cat: &SqliteCatalog, epochs: &[EpochId], from: usize, to: usize) {
     cat.ingest_batch(&rows).unwrap();
 }
 
-fn ast(scope: QueryScope, sort_keys: Vec<SortKey>, page_size: u32) -> QueryAst {
+pub(super) fn ast(scope: QueryScope, sort_keys: Vec<SortKey>, page_size: u32) -> QueryAst {
     QueryAst {
         semantic_version: 1,
         content_type: ContentType::Photos,
@@ -478,6 +478,7 @@ fn threads_page_and_count_like_the_exact_query() {
         leaf_sort_keys: sorts()[3].clone(),
         cursor: None,
         page_size: Some(7),
+        within: vec![],
     };
     // Branches: later pages read the first page's list even after a crawl batch,
     // as long as that list is still held.

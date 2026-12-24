@@ -1,4 +1,4 @@
-use super::repository::persistence;
+use super::{aggregate::Held, repository::persistence};
 use crate::query::{self, QueryInputs};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, params_from_iter, types::Value};
@@ -25,8 +25,8 @@ pub(super) enum Grouping {
 pub(super) struct Population {
     pub sql: String,
     pub args: Vec<Value>,
-    now: i64,
-    offset: i32,
+    pub now: i64,
+    pub offset: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +47,17 @@ pub(super) enum BucketOrder {
     Label,
     Latest,
     Bytes,
+}
+
+impl Held for Vec<Bucket> {
+    fn held_bytes(&self) -> usize {
+        self.iter()
+            .map(|b| {
+                // The value is held again as the label and in the predicate.
+                size_of::<Bucket>() + 3 * b.label.len()
+            })
+            .sum()
+    }
 }
 
 /// Unknown values and dates come last in either direction.
@@ -93,7 +104,7 @@ impl Grouping {
         }
     }
 
-    fn ranges(self, now: i64) -> Vec<(&'static str, Bounds)> {
+    pub fn ranges(self, now: i64) -> Vec<(&'static str, Bounds)> {
         if self == Self::Size {
             return vec![
                 ("<1MB", (Some(0), Some(999_999))),
@@ -134,7 +145,7 @@ impl Grouping {
         result
     }
 
-    fn unknown_label(self) -> &'static str {
+    pub fn unknown_label(self) -> &'static str {
         match self {
             Self::Attribute(AttributeKey::GroupName) => "Unknown / NZB",
             Self::Attribute(AttributeKey::SetTag) => "Untagged / Ungrouped",
@@ -144,7 +155,7 @@ impl Grouping {
         }
     }
 
-    fn predicate(
+    pub fn predicate(
         self,
         value: Option<&str>,
         latest: Option<i64>,
@@ -177,6 +188,10 @@ impl Grouping {
                     Some(start.max(i128::from(i64::MIN)) as i64),
                     Some((start + 86399).min(i128::from(i64::MAX)) as i64),
                 )
+            }
+            Self::Month => {
+                let (from, until) = month_bounds(latest?, offset);
+                (Some(from), Some(until))
             }
             Self::Attribute(_) => {
                 return Some(MemberExpr::Leaf(FieldPredicate::Eq {
@@ -222,6 +237,23 @@ fn calendar_key(timestamp: i64, offset: i32, month_only: bool) -> String {
     } else {
         format!("{year:04}-{month:02}-{day:02}")
     }
+}
+
+/// The first and last second of the local month that this time belongs to.
+fn month_bounds(timestamp: i64, offset: i32) -> (i64, i64) {
+    let month = calendar_key(timestamp, offset, true);
+    let offset = i128::from(offset);
+    let day = (i128::from(timestamp) + offset).div_euclid(86_400);
+    let second = |day: i128| {
+        (day * 86_400 - offset).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    };
+    let within = |day: i128| calendar_key(second(day), offset as i32, true) == month;
+    let first = (0..31).take_while(|n| within(day - n)).last().unwrap_or(0);
+    let last = (0..31).take_while(|n| within(day + n)).last().unwrap_or(0);
+    (
+        second(day - first),
+        second(day + last).saturating_add(86_399),
+    )
 }
 
 pub(super) fn register_functions(db: &Connection) -> rusqlite::Result<()> {
@@ -292,7 +324,7 @@ impl Population {
     }
 
     /// One value per file, or for collections a JSON array of values.
-    fn key_expression(&mut self, key: Grouping) -> String {
+    pub fn key_expression(&mut self, key: Grouping) -> String {
         use AttributeKey::*;
         use Grouping::*;
         match key {

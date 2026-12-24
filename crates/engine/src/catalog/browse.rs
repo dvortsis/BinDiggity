@@ -6,7 +6,7 @@
 //! adds or removes meanwhile neither shift nor repeat the rest.
 use super::{
     HierarchyBucket, SqliteCatalog,
-    aggregate::Key,
+    aggregate::{Held, Key},
     grouped::{Grouping, Population},
     interface::CatalogFileRow,
     read::file_row,
@@ -807,6 +807,12 @@ pub(super) fn file_rows(
 struct Summary {
     total: u64,
     hierarchy: Vec<Vec<HierarchyBucket>>,
+}
+
+impl Held for Summary {
+    fn held_bytes(&self) -> usize {
+        self.hierarchy.iter().flatten().count() * 100
+    }
 }
 
 impl SqliteCatalog {

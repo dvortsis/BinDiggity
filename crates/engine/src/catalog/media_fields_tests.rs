@@ -148,6 +148,11 @@ fn media_facet_thread_and_hierarchy_buckets_match_their_predicates() {
                     FacetDimension::AudioChannels,
                 ],
                 limit: None,
+                offset: 0,
+                sort_by: None,
+                ascending: false,
+                containing: None,
+                within: vec![],
             },
             &[],
         )
@@ -187,6 +192,7 @@ fn media_facet_thread_and_hierarchy_buckets_match_their_predicates() {
                 leaf_sort_keys: vec![],
                 cursor: None,
                 page_size: None,
+                within: vec![],
             },
             &[],
         )
