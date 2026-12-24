@@ -9,6 +9,7 @@
 @import "./styles/patterns.css";
 @import "./styles/storage.css";
 @import "./styles/nzb.css";
+@import "./styles/context-menu.css";
 @import "./styles/skins.css";
 
 :root { --control-border: var(--muted); }

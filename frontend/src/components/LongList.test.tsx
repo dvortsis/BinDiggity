@@ -44,7 +44,7 @@ async function scrollTo(y: number) {
 }
 it("draws the rows near the screen and the one with the focus", async () => {
   const items = Array.from({ length: 5000 }, (_, i) => i), headings = new Map();
-  await act(async () => root.render(<table><LongList kind="numbers" tableColumns={2} items={items} headings={headings} itemKey={String} pinned={0}
+  await act(async () => root.render(<table><LongList kind="numbers" table items={items} headings={headings} itemKey={String} pinned={0}
     render={n => <tr key={n} data-n={n}><td>{n}</td><td /></tr>} /></table>));
   expect(drawn().length).toBeLessThan(200);
   expect(drawn()[0]).toBe(0);

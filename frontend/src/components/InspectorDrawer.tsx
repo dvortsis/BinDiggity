@@ -4,17 +4,18 @@ import type { ContentType, DecimalId, FileRowDto, SetMemberDto, SetRowDto } from
 import { openPopover } from "./interaction";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ConfirmButton } from "./ConfirmButton";
+import { useItemMenus } from "./itemMenus";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import { formatBytes, formatUtc, plural, senderName } from "./format";
 import { ArchiveMembers, FileActions, FileMetadata, FileProblems, FileTypeIcon, PhotoThumbnail, downloadStatus, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
-import { VideoStill } from "./VideoStill";
+import { FilePreview, PanePhoto, PreviewFrame } from "./PanePreview";
 import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, PreviewIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
 
-/** About the drawer's inner width, in CSS pixels. */
-const DRAWER_PHOTO = 360;
+/** About the width of a picture in the filmstrip, in CSS pixels. */
+const FILMSTRIP_PHOTO = 72;
 
 type InspectorSet = Pick<SetRowDto, "set_id" | "content_type"> & Partial<SetRowDto>;
 export type InspectorItem = FileRowDto | InspectorSet;
@@ -29,6 +30,8 @@ export interface InspectorDrawerProps extends FileActionHandlers {
   onInspectSet: (setId: DecimalId) => void;
   onTransfers: (id: DecimalId) => void;
   onOpenQueue: () => void;
+  /** Asks whether the session is still valid, after a video did not load. */
+  onSessionCheck?: () => void;
   groupName?: string;
 }
 
@@ -37,6 +40,7 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
 }
 function Drawer(props: InspectorDrawerProps) {
   const { item } = props;
+  const menus = useItemMenus();
   const root = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const invoker = document.activeElement;
@@ -52,7 +56,9 @@ function Drawer(props: InspectorDrawerProps) {
       });
     };
   }, []);
-  return <aside ref={root} tabIndex={-1} className="inspector-drawer" aria-label="Details and Set inspector" onKeyDown={e => {
+  return <aside ref={root} tabIndex={-1} className="inspector-drawer" aria-label="Details and Set inspector" onContextMenu={e => {
+    if (item) "file_id" in item ? menus.file(e, item) : menus.set(e, item);
+  }} onKeyDown={e => {
     if (e.key === "Escape" && !e.defaultPrevented && !e.currentTarget.contains(openPopover())) { e.preventDefault(); props.onClose(); }
   }}>
     <header className="drawer-header"><span className="drawer-icon" aria-hidden="true">{!item ? <FileIcon /> : "file_id" in item ?
@@ -61,11 +67,8 @@ function Drawer(props: InspectorDrawerProps) {
       <button type="button" className="icon-button" title="Close (Esc)" onClick={props.onClose}><CloseIcon /><span className="visually-hidden">Close details</span></button></header>
     {!item ? <p className="empty-note">Select a file or a set to see its details here.</p> : "file_id" in item ?
       <section key={"file-" + item.file_id} aria-label="File details">
-        <button type="button" className="inspector-photo" data-medium={item.content_type} aria-label={"Preview " + fileName(item)}
-          onClick={() => props.onViewer(item)}>{item.content_type === "photos" ? <PhotoThumbnail client={props.client} file={item} width={DRAWER_PHOTO} /> :
-            item.content_type === "videos" ? <VideoStill client={props.client} file={item} width={DRAWER_PHOTO}>
-              <span className="inspector-tile">{props.showFileTypeIcons === false ? fileName(item) : <PlayIcon />}</span></VideoStill> :
-            <span className="inspector-tile">{props.showFileTypeIcons === false ? fileName(item) : <FileTypeIcon file={item} showIcons />}</span>}</button>
+        <FilePreview client={props.client} file={item} showIcons={props.showFileTypeIcons !== false}
+          onOpen={() => props.onViewer(item)} onSessionCheck={props.onSessionCheck} />
         <div className="inspector-summary"><FileProblems file={item} />{item.extension && <span>{item.extension.toUpperCase()}</span>}
           {item.post_date_utc !== null && <span>{relativeAge(item.post_date_utc)}</span>}
           <FileSize client={props.client} file={item} /></div>
@@ -121,6 +124,7 @@ function SetNotes({client, id, title}: {client: ApiClient; id: DecimalId; title:
 
 function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet, onInspectSet, onTransfers, onOpenQueue, groupName }:
   InspectorDrawerProps & { set: InspectorSet }) {
+  const menus = useItemMenus();
   const id = set.set_id;
   const confirmed = set.user_confirmed;
   const [membershipLocked, setMembershipLocked] = useState(set.membership_locked);
@@ -194,13 +198,13 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
     setDraft(copy);
   }
   return <section aria-label="Set inspector" aria-busy={busy}>
-    {currentPhoto && <><div className="set-stage">
-      <button className="stage-image" aria-label={"Preview " + fileName(currentPhoto)} onClick={() => onViewer(currentPhoto, ordered, id)}><PhotoThumbnail file={currentPhoto} client={client} width={DRAWER_PHOTO} /></button>
+    {currentPhoto && <><PreviewFrame>{size => <div className="set-stage" data-preview="" onContextMenu={e => menus.file(e, currentPhoto, { sequence: ordered, setId: id })}>
+      <button className="stage-image" aria-label={"Preview " + fileName(currentPhoto)} onClick={() => onViewer(currentPhoto, ordered, id)}><PanePhoto file={currentPhoto} client={client} size={size} /></button>
       <span className="slide-position">{position+1} / {photos.length}</span>
       <button className="slide-prev" aria-label="Previous set photo" disabled={!position} onClick={() => setSlide(position-1)}><ChevronLeftIcon /></button>
-      <button className="slide-next" aria-label="Next set photo" disabled={position===photos.length-1} onClick={() => setSlide(position+1)}><ChevronRightIcon /></button></div>
+      <button className="slide-next" aria-label="Next set photo" disabled={position===photos.length-1} onClick={() => setSlide(position+1)}><ChevronRightIcon /></button></div>}</PreviewFrame>
       <div className="set-filmstrip" aria-label="Set photos">{photos.slice(stripStart, stripStart + 5).map(m =>
-        <button key={m.membership_id} aria-label={"Show " + fileName(m)} aria-pressed={m===currentPhoto} onClick={() => setSlide(photos.indexOf(m))}><PhotoThumbnail file={m} client={client} width={DRAWER_PHOTO / 5} /></button>)}</div></>}
+        <button key={m.membership_id} onContextMenu={e => menus.file(e, m, { sequence: ordered, setId: id })} aria-label={"Show " + fileName(m)} aria-pressed={m===currentPhoto} onClick={() => setSlide(photos.indexOf(m))}><PhotoThumbnail file={m} client={client} width={FILMSTRIP_PHOTO} /></button>)}</div></>}
     {!currentPhoto && members !== null && <div className="set-stage set-stage-empty" aria-hidden="true">
       {set.content_type === "videos" ? <PlayIcon /> : set.content_type === "photos" ? <ImageIcon /> : <FolderIcon />}</div>}
     <div className="set-retrieval"><div className="split-button"><ConfirmButton label={"Download set" + (bytes === null ? "" : " · " + formatBytes(bytes))}
@@ -273,7 +277,7 @@ function SetInspector({ set, client, onRefresh, onStatus, onViewer, onBrowseSet,
     {tab === "Notes" && <SetNotes client={client} id={id} title={name}/>}
     {fetchError ? <><p role="alert">{fetchError}</p><button onClick={() => setVersion(n => n + 1)}>Try again</button></> :
       members === null ? <p role="status">Loading files…</p> : !members.length ? <p>This set has no files to show.</p> :
-      <>{(tab === "Files" || tab === "Sequence") && <ol className="member-list">{ordered.map(m => <li key={m.membership_id}>
+      <>{(tab === "Files" || tab === "Sequence") && <ol className="member-list">{ordered.map(m => <li key={m.membership_id} onContextMenu={e => menus.file(e, m, { sequence: ordered, setId: id })}>
           {tab === "Sequence" && <>{m.ordinal} · </>}<button type="button" aria-label={"View " + fileName(m)}
             onClick={() => onViewer(m, ordered, id)}>{fileName(m)}</button> · {[m.known_bytes == null ? "Size unknown" : formatBytes(m.known_bytes), m.availability === "available" ? null : m.availability.replaceAll("_", " ")].filter(Boolean).join(" · ")}
       </li>)}</ol>}

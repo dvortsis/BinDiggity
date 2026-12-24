@@ -1524,6 +1524,38 @@ describe("keyboard-first workspace", () => {
     expect(document.documentElement.dataset.skin).toBe("futuristic");
   });
 
+  it("collapses the menu bar into icon menus in the top bar, with every function, and remembers it", async () => {
+    stubDialog();
+    const {root} = await setupPhase5Workspace();
+    const top = () => root.querySelector<HTMLElement>(".top-bar .icon-menus");
+    const controls = (area: Element) => new Set([...area.querySelectorAll("select, input")].map(control =>
+      control.getAttribute("aria-label") ?? control.closest("label")?.textContent?.trim().split(/  |Any|All/)[0]));
+    const bar = root.querySelector("main .page-bar")!;
+    expect(top()).toBeNull();
+    expect(bar.querySelector('[role="tablist"]')).toBeTruthy();
+    const inBar = controls(bar);
+    expect(inBar).toContain("Group by");
+    await clickAndFlush(byLabel(root, "Collapse the menu bar"));
+    expect(bar.querySelector("button, select")).toBeNull();
+    expect(controls(top()!)).toEqual(inBar);
+    for (const label of ["Content type", "View", "Filters", "Categories", "Grouping", "Save search", "Details", "Show the full menu bar"]) {
+      expect(top()!.querySelector(`:scope > button[aria-label="${label}"]`), label).toBeTruthy();
+    }
+    expect(pageTitle(root)).toBe("Discover");
+    await clickAndFlush(byLabel(top()!, "Details view"));
+    expect(root.querySelector(".results-table")).toBeTruthy();
+    expect(localStorage.getItem("bindiggity.menuBarCollapsed")).toBe("true");
+    // Other pages have no menu bar to collapse, and the icons are gone there.
+    await openSection(root, "Settings");
+    expect(top()).toBeNull();
+    keypress("t");
+    await openSection(root, "Discover");
+    expect(top()).toBeTruthy();
+    keypress("t");
+    expect(top()).toBeNull();
+    expect(root.querySelector('main .page-bar [role="tablist"]')).toBeTruthy();
+  });
+
   it("respects typing, AltGr and the single-character shortcut preference", async () => {
     stubDialog();
     const {root} = await setupPhase5Workspace();
@@ -1590,6 +1622,48 @@ describe("keyboard-first workspace", () => {
     keypress("Enter", third);
     expect(root.querySelector("dialog[open] h2")?.textContent).toBe("p3.jpg");
     keypress("Escape");
+  });
+
+  it("selects with Ctrl, Shift and Ctrl+A, and goes to the first and last result", async () => {
+    stubDialog();
+    const {root} = await setupPhase5Workspace();
+    const [first, second, third] = root.querySelectorAll<HTMLElement>("[data-result]");
+    const selected = () => [...root.querySelectorAll<HTMLInputElement>("[data-result] input:checked")].map(el => el.closest<HTMLElement>("[data-result]")!.dataset.result);
+    const click = (target: Element, init: MouseEventInit) => act(() => { target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ...init })); });
+    click(first, { ctrlKey: true });
+    expect(selected()).toEqual(["301"]);
+    click(third.querySelector(".file-title")!, { shiftKey: true });
+    expect(selected()).toEqual(["301", "302", "303"]);
+    click(second, { metaKey: true });
+    expect(selected()).toEqual(["301", "303"]);
+    expect(root.querySelector("dialog")).toBeNull();
+    keypress("Escape", second);
+    act(() => second.focus());
+    click(second.querySelector("input")!, {});
+    click(first.querySelector("input")!, { shiftKey: true });
+    expect(selected()).toEqual(["301", "302"]);
+    keypress("Escape", second);
+    keypress("a", byLabel(root, "Search"), { ctrlKey: true });
+    expect(selected()).toEqual([]);
+    keypress("a", second, { ctrlKey: true });
+    expect(selected()).toEqual([...root.querySelectorAll<HTMLElement>("[data-result]")].map(el => el.dataset.result));
+    keypress("End", second);
+    expect(document.activeElement).toBe([...root.querySelectorAll("[data-result]")].at(-1));
+    keypress("Home", document.activeElement!);
+    expect(document.activeElement).toBe(first);
+  });
+
+  it("returns to the same place in the results, and starts another list at its top", async () => {
+    const {root} = await setupPhase5Workspace();
+    const main = root.querySelector<HTMLElement>("#main-results")!;
+    const scroll = () => act(() => { main.scrollTop = 640; main.dispatchEvent(new Event("scroll")); });
+    scroll();
+    await openSection(root, "Settings");
+    expect(main.scrollTop).toBe(0);
+    await openSection(root, "Discover");
+    expect(main.scrollTop).toBe(640);
+    await clickAndFlush(root.querySelector("#tab-archives")!);
+    expect(main.scrollTop).toBe(0);
   });
 });
 

@@ -223,7 +223,8 @@ Set independent root preferences for skin, palette, scheme, density, font scale,
 | Focused result | `j` / `k` | Next/previous in loaded reading order. Clamp at page ends. |
 | Grid/gallery | Arrow keys | Left/right one cell; up/down one visual row, preserving column where possible. In a table/threaded list, Up/Down move one row. Scroll the active result into view. |
 | Focused result | `Space` / `x` | Toggle selection. Space on a native checkbox produces exactly one change. |
-| Focused result | `Enter` | Set → Inspect. File → Preview. A focused child control retains native activation. |
+| Focused result | `Enter` | The same as a click, as chosen in Settings → Browsing. By default a file opens in the viewer and a set in the preview pane. A focused child control retains native activation. |
+| Anywhere | Menu key, `Shift+F10` | Open the right-click menu of the element that has the focus (§3.12). |
 | Browse | `i` | Toggle Details/Set Inspector. A visible **Details** button duplicates the command. Without an active item, show a selection instruction. |
 | Workspace | `[` | Collapse/expand the rail, or open/close its narrow-screen overlay. |
 | Workspace | `?` | Open Shortcuts dialog. Settings → Shortcuts includes the same reference and a switch to disable single-character shortcuts. |
@@ -371,6 +372,10 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Confirmation | `.confirm-box` | Red when the action deletes something, amber when it only takes long or uses space. |
 | List | `.member-list`, `.inventory-row`, `.group-row` | Rows divided by one line, not a card for each item. |
 | Values | `.fact-table`, `.stat-grid` | Label and value in aligned columns with tabular numerals. |
+| Menu bar | `.page-bar`, `.query-controls` | Title, tabs and filters of a results page stay while `main` scrolls. `--page-bar-height` on `main` is their height, for anything that sticks below them. |
+| Icon menus | `IconMenu`, `MenuChoices` | The same controls in the bar at the very top, while the menu bar is collapsed. A new control is written once in `QueryControls` and placed in both. |
+| Adjustable size | `ResizeHandle`, `useStored` | A bar that is dragged or moved with the arrow keys. A double click restores the automatic size. The size is remembered in the browser. |
+| Preview | `PreviewFrame`, `FilePreview`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 
 Rules that apply to every screen:
 
@@ -379,8 +384,29 @@ Rules that apply to every screen:
 - **Counts.** A colored badge means that something needs attention. A plain number is only a count.
 - **Sizes.** A size that is worked out from the posts starts with “~” until the file's own size is known.
 - **Buttons.** One filled button for each area. Refresh is an icon button. An action that deletes is quiet until its confirmation opens.
+- **Dialogs.** Every dialog is a `Modal`. A click beside it closes it, like Escape. When text was typed into it, it stays and puts the focus on that text; `keepTyped={false}` is for text that is worth nothing, such as a search.
+- **Long pages.** `JumpButtons` shows arrows to the top and bottom at the lower right. Keep that corner free. Results return to the same place after a visit to another page, and a new list starts at its top.
 - **Drop-downs.** Fields and filter pills share one arrow, height and corner. A menu closes with Escape and gives the focus back to its button.
 - **Width.** Test at 320, 390, 768, 1440 and 2250 px. Tabs and filters scroll sideways on one line below 768 px, and the page itself never does.
+
+### 3.12 Right-click menus and clicks
+
+The browser's own context menu never opens. `ContextMenuHost` in `components/contextMenu.tsx` listens on the document and picks the menu: the one of the element, else cut, copy and paste in a text field, else the actions of the row, else those of the page.
+
+| To do this | Use |
+|---|---|
+| Give an element its own menu | `onContextMenu={event => openMenu(event, () => entries, label)}` |
+| Add an entry for a file or a set | `fileEntries` or `setEntries` in `components/itemMenus.tsx` |
+| Add an entry for several selected results | `selectionEntries` in `components/selectionMenu.ts` |
+| Add entries for a whole screen | `usePageMenu(() => entries)` |
+| Give a list row a menu | Nothing. `rowEntries` offers the row's own buttons. `data-menu-label` gives a button another name in the menu. |
+
+- **Order.** Open, download, filter, hide and block, organize, copy, delete. The entry that removes something comes last, in red.
+- **Never the only way.** Each entry is also reachable without a menu, or through the visible “More actions” button.
+- **Facts.** “Show only”, “Leave out”, “Hide” and “Block” name what they act on: sender, subject, file type, newsgroup or date.
+- **Confirmation.** Blocking and deleting ask first and carry “…”. Hiding does not ask. Hiding and blocking offer Undo.
+- **Keyboard.** Arrows, Home, End, the first letters of an entry, Enter and Escape work. Escape closes one level and gives the focus back.
+- **Clicks.** Settings → Browsing sets what a click and a double-click do on files and on sets. `components/clickActions.ts` holds the choices. Read them there, and do not fix an action to a click in a view.
 
 ## 4. Five-skin system and palette validation
 
@@ -488,6 +514,7 @@ Success/surface and warning/surface minima across the ten skin palettes are **6.
 | Enter Browse | Preserve Photos, Files, Grid, followed groups, semantic version 1, the remembered page size (100 at first), date descending, unknown last. Include singletons, show known incomplete, hierarchy sender/extension/completeness, current evaluation time and timezone offset. | Loading, successful empty catalog, filtered no-results and request failure have separate states. Empty catalog offers Follow Group or Import NZB; no-results offers Clear filters/branch. |
 | Search/filter | Apply literal `search_phrase` separately from `ast.member_selector`. Preserve Contains for filename, sender, extension and subject. Advanced filters preserve `MemberExpr` leaves, AND/OR/NOT, numeric date/size bounds, unknown, not applicable and conflict. | Editing one control preserves unrelated stored `set_gate`, hierarchy and compound/sort settings. Validate before applying. Unsupported stored semantic versions show an error. |
 | Page size | 25, 50, 100, 250, 500, 1,000, 2,500, 5,000 or Unlimited, in every view and grouping. The choice is remembered in the browser and on the server. Unlimited reads 400 at a time while the list is scrolled, and has a Load More button in place of the page buttons. | Lists over 120 rows draw only the rows near the screen (`LongList`), so row heights may differ but every item is one element, plus one for its heading. The focused row is always drawn. A saved view opens with its own size, except 25, which every view had before there was a choice. |
+| New results | After each `catalog_updated` event the list reads its first loaded rows again (at most 5,000, one request, less than a tenth of the time) and adds what is new. Selection, focus, open preview and scroll position stay. | New rows that belong above the first visible row wait behind an "N new files" button at the top of the list until the reader returns to the top; the others appear at once. In groups made from the rows of a page, all new rows wait while the reader has scrolled. A change of hide or block rules starts the list anew. The tree and the category counts are updated in place. |
 | Scope/sort | Followed groups, single group, all listed virtual-group IDs and set-scoped files. Sort by date, filename, size or sender, both directions and either null ordering. | Disable unavailable group scopes with an explanation. Query changes reset cursor and incompatible selection. Presentation changes preserve page, query and selection. |
 | Hierarchy | Files shows returned keys, values and counts. A value emits `eq`, a null bucket `is_unknown`, passed separately as `branch`. Clear Branch resets pagination. | Sets has no returned hierarchy. Direct users to Files. A bucket filter never substitutes its count for file identities. |
 | Presentations | Grid and Gallery favor photos. Details gives a comparison table. Threaded retains the existing ordered list. File actions include Preview, Download, Hide, Block, Protect, Bookmark. Set actions include Inspect, Browse Set Files and Bookmark. | Preserve actions across all presentations. Render actual photo thumbnails and metadata without synthesized thread ancestry or fictional set covers. |

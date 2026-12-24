@@ -9,11 +9,15 @@ import { FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } fro
 import { MEDIA_GROUP_LABELS } from "./mediaFields";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { LoadMore } from "./LongList";
+import { useLiveRefresh } from "./liveRefresh";
 import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
+import { openMenu } from "./contextMenu";
+import { rowEntries } from "./rowEntries";
+import { useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { formatBytes, formatDay, plural, senderName } from "./format";
-import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, InfoIcon, LayersIcon } from "./Icons";
+import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
@@ -92,7 +96,7 @@ interface ThreadProps {
   selected: readonly DecimalId[]; onToggle: (id: DecimalId) => void; onPreview: (file: FileRowDto, sequence: FileRowDto[]) => void;
   onInspect: (file: FileRowDto) => void; onInspectSet: (id: DecimalId) => void; onActiveItem?: (file: FileRowDto) => void;
   onUndoNotice?: (notice: UndoNotice) => void; onRefresh: () => void; onStatus?: (message: string) => void;
-  busy?: boolean; snapshot?: string; showFileTypeIcons?: boolean;
+  busy?: boolean; snapshot?: string; catalogTick?: number; showFileTypeIcons?: boolean;
   allTypes?: boolean; onAllTypesChange?: (allTypes: boolean) => void;
 }
 
@@ -119,6 +123,8 @@ export function ThreadedBrowseView(props: ThreadProps) {
   </section>;
 }
 
+/** Longer lists are not read again by themselves. */
+const LIVE_ROWS = 5000;
 type TreePage = { data?: ThreadNodesResponse; error?: string; loading?: boolean };
 function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "path">; reload: () => void;
   onUndoNotice: (notice: UndoNotice) => void }) {
@@ -128,6 +134,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [focused, setFocused] = useState<string>();
   const singleChar = useSingleCharacterShortcuts();
+  const menus = useItemMenus();
   const root = useRef<HTMLDivElement>(null);
   const snapshot = useRef<string | undefined>(undefined);
   const generation = useRef(0);
@@ -166,8 +173,42 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   useEffect(() => {
     void load([]);
     return () => { generation.current++; inFlight.current.clear(); };
-    // The parent keys the tree by the complete request and publication.
+    // The parent keys the tree by the complete request and the policy generation.
   }, [client]);
+
+  const visible = useRef<() => [string, TreePage][]>(() => []);
+  visible.current = () => Object.entries(pages).filter(([key]) => {
+    const path = JSON.parse(key) as ThreadPathSegment[];
+    return path.every((_, i) => expanded.has(JSON.stringify(path.slice(0, i + 1))));
+  });
+  /** Reads what is open again, in place. Closed branches are read when they are opened. */
+  const { request: refresh } = useLiveRefresh(async () => {
+    if (inFlight.current.size) return false;
+    const active = generation.current;
+    const open = visible.current();
+    const fresh: Record<string, TreePage> = {};
+    let settled = true;
+    for (const [key, page] of open) {
+      const size = page.data ? Math.max(request.page_size ?? 0, page.data.branches.length + page.data.files.length) : 0;
+      if (!page.data || size > LIVE_ROWS) continue;
+      const next = await client.queryThreadNodes({ ...request, page_size: size, path: JSON.parse(key) as ThreadPathSegment[], cursor: null });
+      if (active !== generation.current) return true;
+      if (snapshot.current && snapshot.current !== String(next.meta.policy_generation)) { props.reload(); return true; }
+      if (next.pending || next.total_is_exact === false) settled = false;
+      if (!next.pending) fresh[key] = { data: next };
+    }
+    const keys = new Set(open.map(([key]) => key));
+    // Leave alone what the reader changed meanwhile.
+    setPages(now => Object.fromEntries(Object.entries(now).flatMap(([key, page]) =>
+      page.loading || page.data !== pages[key]?.data ? [[key, page]] : !keys.has(key) ? [] : [[key, fresh[key] ?? page]])));
+    return settled;
+  }, true);
+  const tick = useRef(props.catalogTick);
+  useEffect(() => {
+    if (tick.current === props.catalogTick) return;
+    tick.current = props.catalogTick;
+    refresh();
+  }, [props.catalogTick, refresh]);
 
   function toggle(path: ThreadPathSegment[]) {
     const id = JSON.stringify(path);
@@ -233,9 +274,10 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         return <div role="treeitem" aria-label={label} aria-level={next.length} aria-expanded={open}
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !index) ? 0 : -1} key={id}
           onFocus={e => { if (e.target.closest('[role="treeitem"]') === e.currentTarget) setFocused(id); }}
-          onKeyDown={e => navigate(e, next)}>
+          onKeyDown={e => navigate(e, next)} onContextMenu={e => openMenu(e, () => [
+            menus.filter && node.predicate && !setId && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) }, "separator", ...rowEntries(e.currentTarget)], label)}>
           <div className="thread-line">
-            <button type="button" className="thread-toggle" title={label} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
+            <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
               {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{node.key === "sender" ? senderName(label) : label}</span></button>
             <span className="item-count">{plural(node.file_count, "file")}</span><span className="item-size">{node.total_known_bytes > 0 && formatBytes(node.total_known_bytes)}</span>
             <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
@@ -255,7 +297,8 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         return <div role="treeitem" className="thread-line" aria-label={name} aria-level={path.length + 1}
           aria-selected={props.selected.includes(file.file_id)}
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !data.branches.length && !fileIndex) ? 0 : -1} key={id}
-          onFocus={() => { setFocused(id); props.onActiveItem?.(file); }} onKeyDown={e => navigate(e, path, file, data.files)}>
+          onFocus={() => { setFocused(id); props.onActiveItem?.(file); }} onKeyDown={e => navigate(e, path, file, data.files)}
+          onContextMenu={e => menus.file(e, file, { sequence: data.files, select: { selected: props.selected.includes(file.file_id), disabled: props.busy, toggle: () => props.onToggle(file.file_id) } })}>
           <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={props.selected.includes(file.file_id)} onChange={() => props.onToggle(file.file_id)} />
           {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
           <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />

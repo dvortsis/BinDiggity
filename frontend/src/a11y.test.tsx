@@ -131,7 +131,7 @@ const pageTitles: Record<string, string> = { Rules: "Rules & review" };
 const subtabs: Record<string, string[]> = {
   Downloads: ["Local copies", "NZB", "Cache", "Presets", "History"],
   Rules: ["Rules", "Hidden files", "Decision history"],
-  Settings: ["Appearance", "Providers", "Automation", "Storage", "Shortcuts", "About"],
+  Settings: ["Appearance", "Browsing", "Providers", "Automation", "Storage", "Shortcuts", "About"],
 };
 
 function landmarks() {

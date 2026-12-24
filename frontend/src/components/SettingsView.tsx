@@ -3,6 +3,8 @@ import type { ApiClient } from "../api";
 import type { AutomationSwitchDto, EffectiveLimitsDto, NewsgroupDto, ProfileSettingsDto, ProviderDto, ProviderStatsDto, ResourceProfile } from "../contracts";
 import { defaultAppearancePreferences, FONT_SCALES, resolvePaletteTokens, SKINS, type AppearancePreferences, type FontScale } from "../skins";
 import { AccountsPanel } from "./AccountsPanel";
+import { BrowsingSettings } from "./BrowsingSettings";
+import type { ClickActions } from "./clickActions";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { RefreshIcon } from "./Icons";
 import { PlaybackPanel } from "./PlaybackPanel";
@@ -14,7 +16,7 @@ import { DARK_THEMES, LIGHT_THEMES, LIMIT_FIELDS, RESOURCE_PROFILES, ThemeSwatch
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, SectionTabs, useResource } from "./WorkspacePanels";
 
-const tabs = ["Appearance", "Providers", "Automation", "Storage", "Shortcuts", "About"] as const;
+const tabs = ["Appearance", "Browsing", "Providers", "Automation", "Storage", "Shortcuts", "About"] as const;
 export type SettingsTab = typeof tabs[number];
 interface AppearanceProps {
   appearance: AppearancePreferences;
@@ -195,6 +197,8 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
 }
 
 interface SettingsProps extends AppearanceProps {
+  clicks: ClickActions;
+  onClicksChange: (clicks: ClickActions) => void;
   onProviderCreated?: (id: string) => void;
   /** Changes when the server reports new usage. */
   usageRevision?: number;
@@ -206,6 +210,7 @@ export function SettingsView(props: SettingsProps) {
   const { tab, setTab } = props;
   return <SectionTabs label="Settings" tabs={tabs} value={tab} change={setTab}>
     {tab === "Appearance" && <Appearance {...props}/>}
+    {tab === "Browsing" && <BrowsingSettings clicks={props.clicks} onChange={props.onClicksChange} />}
     {tab === "Providers" && <Providers {...props}/>}
     {tab === "Automation" && <Automation {...props}/>}
     {tab === "Storage" && <StorageBackupPanel {...props}/>}

@@ -10,10 +10,14 @@ import { AppShell, isBrowseSection, LIBRARY_SECTIONS, type WorkspaceSection } fr
 import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
 import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "./components/BrowseView";
-import { publicationKey } from "./components/browseCatalog";
+import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
+import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
+import { ContextMenuHost } from "./components/contextMenu";
+import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
 import { MediaViewerDialog } from "./components/MediaViewerDialog";
+import { fileName } from "./components/FileDetails";
 import { DetachedViewer } from "./viewer/DetachedViewer";
 import { viewerIdFromLocation, type ViewerState } from "./viewer/handoff";
 import { useDetachedWindows } from "./viewer/useDetachedWindows";
@@ -25,6 +29,7 @@ import { SavedViewsPanel } from "./components/SavedViewsPanel";
 import { SettingsView, type SettingsTab } from "./components/SettingsView";
 import { TransfersView } from "./components/TransfersView";
 import { useUndoNotice } from "./components/UndoToast";
+import { useStored } from "./components/stored";
 import { useTransfers, type TransferTab } from "./components/useTransfers";
 import { inventoryResponse, useResource } from "./components/WorkspacePanels";
 
@@ -142,7 +147,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
 export function App({ client: providedClient, autoLoad = true }: AppProps) {
   const client = useMemo(() => providedClient ?? new ApiClient(), [providedClient]);
 
-  return <Session client={client} autoLoad={autoLoad} />;
+  return <><Session client={client} autoLoad={autoLoad} /><ContextMenuHost /></>;
 }
 
 function authErrorText(err: unknown, fallback: string) {
@@ -322,18 +327,22 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [status, setStatus] = useState("");
   const [resultStatus, setResultStatus] = useState("");
   const [viewControlsSlot, setViewControlsSlot] = useState<HTMLElement | null>(null);
+  const [toolbarBar, setToolbarBar] = useState<HTMLElement | null>(null);
+  const [toolbarTop, setToolbarTop] = useState<HTMLElement | null>(null);
+  const [toolbarCollapsed, setToolbarCollapsed] = useStored("bindiggity.menuBarCollapsed", stored => stored === "true");
   const threadPreferences = useThreadLevels(client, autoLoad, setStatus);
   const setPageSize = useCallback((page_size: number) => setQuery(previous => ({ ...previous, ast: { ...previous.ast, page_size } })), []);
   const { pageSize, savePageSize } = usePageSizePreference(client, autoLoad, setPageSize, setStatus);
-  const [catalogUpdatePending, setCatalogUpdatePending] = useState(false);
+  const { clicks, saveClicks } = useClickActions(client, autoLoad, setStatus);
   const [facetRevision, setFacetRevision] = useState(0);
   const contentTypeCounts = useContentTypeCounts(client, autoLoad, query, facetRevision);
+  const page = useBrowsePage(client, query, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
+  const { refresh: refreshPage } = page;
   const markCatalogUpdated = useCallback(() => {
-    setCatalogUpdatePending(true);
+    refreshPage?.();
     setFacetRevision(revision => revision + 1);
-  }, []);
-  const page = useBrowsePage(client, query, setResultStatus, autoLoad);
-  const snapshot = selectionQueryKey(query) + "/" + publicationKey(page.result?.meta);
+  }, [refreshPage]);
+  const snapshot = selectionQueryKey(query) + "/" + policyKey(page.result?.meta);
   const [selection, setSelection] = useState<{ snapshot: string; ids: readonly DecimalId[] } | null>(null);
   const selected = selection?.snapshot === snapshot ? selection.ids : [];
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -451,14 +460,13 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     else { setTransferTab(tab); navigate("downloads"); }
   }
   function viewJob(id: DecimalId) { showTransfers("Queue"); setDownloadFilter(false); setFocusJob(id); }
-  function changeQuery(next: BrowseQuery) { setCatalogUpdatePending(false); setItem(null); setInspectorOpen(false); setSelection(null); setQuery(next); }
+  function changeQuery(next: BrowseQuery) { setItem(null); setInspectorOpen(false); setSelection(null); setQuery(next); }
   function browseScope(scope: QueryScope, type = query.ast.content_type) {
     changeQuery({ ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null });
     const target = isBrowseSection(section) ? section : "discover";
     leave(target); setSection(target);
   }
   function catalogChanged() {
-    setCatalogUpdatePending(false);
     setFacetRevision(revision => revision + 1);
     page.retry();
     void hidden.refresh();
@@ -508,6 +516,29 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     onReturned: state => { setViewerDocked(false); setViewer({ file: state.sequence[state.index], resume: state }); },
     onProtect: actions.onProtect, onViewJob: viewJob, onRefresh: workChanged,
   });
+  /** Closes a viewer that covers the page. */
+  function uncover() { if (!viewerDocked) setViewer(null); }
+  async function openFileAs(how: FileClick, file: FileRowDto, sequence?: readonly FileRowDto[], setId?: DecimalId) {
+    try {
+      if (how === "pane") { uncover(); if (!browsing) navigate("discover"); inspect(file); }
+      else if (how === "download") await downloadFile({ client, onStatus: setStatus }, file);
+      else if (how === "window") {
+        const files = sequence?.some(f => f.file_id === file.file_id) ? sequence : [file];
+        const opened = await detach({ sequence: files, index: files.findIndex(f => f.file_id === file.file_id), setId, end: "stop" });
+        if (!opened) { setStatus("The separate window did not open. Allow pop-ups for this address, then try again."); openViewer(file, sequence, setId); }
+      } else { setViewerDocked(how === "corner"); openViewer(file, sequence, setId); }
+    } catch (err) { setStatus(errorText(err, `Could not open ${fileName(file)}.`)); }
+  }
+  async function openSetAs(how: SetClick, set: SetTarget) {
+    if (how === "pane") inspectSet(set.set_id);
+    else if (how === "files") changeQuery({ ...query, branch: null, ast: { ...query.ast, projection: "files", scope: { scope: "set", value: set.set_id } } });
+    else if (how === "viewer") {
+      try {
+        const { members } = await client.listSetMembers(set.set_id, set.content_type);
+        if (members.length) openViewer(members[0], members, set.set_id); else setStatus("This set has no files to show.");
+      } catch (err) { setStatus(errorText(err, "Could not load the files of this set.")); }
+    }
+  }
   const offline = switches.data?.switches.find(s => s.switch_key === "offline_mode");
   const paused = switches.data?.switches.find(s => s.switch_key === "pause_all");
   // Set mutations can return an identity before the next catalog page contains its metadata.
@@ -515,14 +546,21 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     page.result?.items.find(r => "set_id" in r && r.set_id === item.set_id) ?? item : item;
   const browsing = isBrowseSection(section);
   const jobsError = "jobsError" in transfers && typeof transfers.jobsError === "string" ? transfers.jobsError : transfers.errors;
-  return <AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
+  const menuServices = { ...actions, clicks, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
+    uncover();
+    changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
+    if (!browsing) navigate("discover");
+  } };
+  return <ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
-    switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")}
+    switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
     onProviders={() => settings("Providers")} sessionMode={sessionMode}
     transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
     signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
+    toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
+    scrollKey={browsing ? selectionQueryKey(query) + "/" + (page.pageNumber ?? 1) : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
@@ -531,19 +569,20 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       <NzbDropTarget onFiles={files => { nzbIntake.addFiles(files); showTransfers("NZB"); }} />
     </>}
     drawer={<InspectorDrawer {...actions} open={inspectorOpen} item={inspectedItem} contentType={query.ast.content_type}
-      showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer}
+      showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer} onSessionCheck={checkMediaSession}
       onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} onTransfers={viewJob} onOpenQueue={() => showTransfers("Queue")}
       groupName={query.ast.scope.scope === "group" ? groups.data?.groups.find(g => g.group_id === (query.ast.scope as {value: string}).value)?.group_name : undefined} />}>
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={viewJob}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
-    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, catalogUpdatePending }}
+    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts }} catalogTick={facetRevision}
       showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
+      toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
       onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={setPresentation} groups={groups.data?.groups ?? []}
       providerCount={providers.data?.providers.filter(p => p.role !== "disabled").length ?? null} showFileTypeIcons={appearance.showFileTypeIcons}
       onToggleInspector={() => setInspectorOpen(!inspectorOpen)} onSaveSearch={() => navigate("saved")}
       onActiveItem={setItem} onInspect={inspect} onInspectSet={inspectSet}
-      onPreview={openViewer} onFollowGroup={() => {
+      onPreview={openViewer} clicks={clicks} onOpenFile={openFileAs} onOpenSet={openSetAs} onFollowGroup={() => {
         navigate("groups");
         const scope = query.ast.scope;
         if (scope.scope === "group") setGroupDraft(groups.data?.groups.find(g => g.group_id === scope.value)?.group_name ?? "");
@@ -563,9 +602,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       {...{ downloadFilter, setDownloadFilter }} selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
     {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
-    {section === "settings" && <SettingsView usageRevision={usageRevision} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
+    {section === "settings" && <SettingsView usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       catalogRevision={page.result?.meta.catalog_revision} onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
-  </AppShell>;
+  </AppShell></ItemMenusProvider>;
 }

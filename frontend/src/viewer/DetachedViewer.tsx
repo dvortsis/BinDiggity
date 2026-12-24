@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../api";
+import type { DecimalId, FileRowDto } from "../contracts";
 import { MediaViewerDialog } from "../components/MediaViewerDialog";
+import { ItemMenusProvider } from "../components/itemMenus";
 import { useUndoNotice } from "../components/UndoToast";
 import { fileName } from "../components/FileDetails";
 import { openChannel, type ViewerState } from "./handoff";
@@ -46,8 +48,10 @@ export function DetachedViewer({ id, client, onExpired }: { id: string; client: 
   const checkSession = async () => {
     try { if (!(await client.getAuthStatus()).authenticated) onExpired(); } catch { /* A connection failure is shown by the player. */ }
   };
-  return <>
-    <MediaViewerDialog client={client} file={state.sequence[state.index]} resume={state} onUndoNotice={onUndoNotice}
+  const actions = { client, onUndoNotice, onStatus: setStatus, onRefresh: () => send({ id, type: "refresh" }), onUnavailable: () => {},
+    onProtect: (file: FileRowDto) => send({ id, type: "protect", file }), onViewJob: (jobId: DecimalId) => send({ id, type: "job", jobId }) };
+  return <ItemMenusProvider services={actions}>
+    <MediaViewerDialog {...actions} file={state.sequence[state.index]} resume={state}
       standalone={{
         onReturn: next => {
           send({ id, type: "return", state: next });
@@ -55,11 +59,9 @@ export function DetachedViewer({ id, client, onExpired }: { id: string; client: 
         },
         onState: next => { setTitle(fileName(next.sequence[next.index])); send({ id, type: "position", state: next }); },
       }}
-      onStatus={setStatus} onRefresh={() => send({ id, type: "refresh" })}
-      onProtect={file => send({ id, type: "protect", file })} onViewJob={jobId => send({ id, type: "job", jobId })}
-      onUnavailable={() => {}} onSessionCheck={checkSession}
+      onSessionCheck={checkSession}
       onClose={() => { send({ id, type: "closed" }); window.close(); }} />
     <p className="viewer-status" role="status">{status}</p>
     {toast}
-  </>;
+  </ItemMenusProvider>;
 }
