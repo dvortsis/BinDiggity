@@ -30,6 +30,7 @@ entries:
   - "frontend/src/components/VideoStill.test.tsx::load once the tile has been in view for a moment, and show the length"
   - "frontend/src/components/VideoStill.test.tsx::load two at a time, and a tile out of view gives up its turn"
   - "frontend/src/components/LongList.test.tsx::draws the rows near the screen and the one with the focus"
+  - "frontend/src/components/SetCovers.test.tsx::reads three covers at a time, and a set out of view gives up its turn"
   gap: Photo tiles are only delayed until they come near the window. The threaded view draws every row that is open.
 - id: MRC-012
   status: partial

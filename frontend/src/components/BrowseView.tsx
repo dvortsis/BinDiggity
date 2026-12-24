@@ -6,6 +6,7 @@ import { ContentTabs, QueryControls, clearBrowseFilters, titleCase, type BrowseQ
 import { countLabel, publicationKey, resolveSelectionFiles, useBrowsePage as useCatalogPage, type BrowsePage as CatalogPage } from "./browseCatalog";
 import { downloadStatus, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
+import { loadInView, takeTurns } from "./inView";
 import { ConfirmButton } from "./ConfirmButton";
 import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
   ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, DownloadIcon, MoreIcon } from "./Icons";
@@ -122,24 +123,23 @@ function Thumb({ file, client, showIcons, width }: { file: FileRowDto; client: A
   return file.content_type === "videos" ? <VideoStill client={client} file={file} width={width}>{tile}</VideoStill> : tile;
 }
 
-/** Reads the first four permitted members once the card is visible, for the mosaic and its byline. */
+/** Few at a time, so that the covers never hold every connection while the next files of the list are read.
+ *  A request that was sent keeps its place until the server is done with it, also when its card has left the view. */
+const loadCover = takeTurns(3);
+
+/** Reads the first four permitted members while the card is in view, for the mosaic and its byline. */
 function useSetSample(client: ApiClient, set: SetRowDto, root: React.RefObject<HTMLElement | null>) {
   const [sample, setSample] = useState<FileRowDto[] | null>(null);
   useEffect(() => {
     setSample(null);
     if (!root.current || typeof IntersectionObserver === "undefined") return;
-    let current = true;
-    const observer = new IntersectionObserver(entries => {
-      if (!entries.some(entry => entry.isIntersecting)) return;
-      observer.disconnect();
-      const ast = { ...buildDefaultQueryAst(set.content_type), scope: { scope: "set" as const, value: set.set_id },
-        hierarchy_keys: [], page_size: 4 };
-      void client.queryCatalog({ ast }).then(result => {
-        if (current) setSample(result.items.filter((item): item is FileRowDto => "file_id" in item).slice(0, 4));
-      }).catch(() => { if (current) setSample([]); });
+    const ast = { ...buildDefaultQueryAst(set.content_type), scope: { scope: "set" as const, value: set.set_id },
+      hierarchy_keys: [], page_size: 4 };
+    return loadInView(root.current, 150, (signal, done) => {
+      const show = (files: FileRowDto[]) => { if (!signal.aborted) { done(); setSample(files); } };
+      loadCover(() => client.queryCatalog({ ast }), signal).then(
+        result => show(result.items.filter((item): item is FileRowDto => "file_id" in item).slice(0, 4)), () => show([]));
     });
-    observer.observe(root.current);
-    return () => { current = false; observer.disconnect(); };
   }, [client, set.set_id, set.content_type, root]);
   return sample;
 }

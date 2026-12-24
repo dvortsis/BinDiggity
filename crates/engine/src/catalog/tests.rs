@@ -356,6 +356,64 @@ fn singleton_gate_and_branch_are_evaluated_on_one_eligible_file() {
 }
 
 #[test]
+fn a_query_inside_one_set_reads_only_its_members() {
+    use crate::query::{QueryInputs, compile_browse};
+    use bindiggity_contracts::MembershipId;
+    let fx = Fixture::new("set_scope_plan");
+    let cat = &fx.catalog;
+    cat.ingest_batch(&generate_synthetic_corpus(4, 3)).unwrap();
+    let members = [
+        (MembershipId(1), FileId(2), 0),
+        (MembershipId(2), FileId(3), 1),
+    ];
+    cat.upsert_set_with_members(SetId(1), "album", ContentType::Photos, &members)
+        .unwrap();
+    for projection in [Projection::Files, Projection::Sets] {
+        let mut query = ast(projection, 4);
+        query.scope = QueryScope::Set(SetId(1));
+        let request = compile_browse(&query, &QueryInputs::default()).unwrap();
+        let handle = cat.lock().unwrap();
+        let plan = crate::query::execute(
+            &handle.conn,
+            &CompiledQueryRequest {
+                sql: format!("EXPLAIN QUERY PLAN {}", request.sql),
+                ..request.clone()
+            },
+            |r| r.get::<_, String>(3),
+        )
+        .unwrap();
+        let files: Vec<_> = plan.iter().filter(|d| d.contains(" raw")).collect();
+        assert!(!files.is_empty(), "{plan:?}");
+        assert!(
+            files.iter().all(|d| d.contains("rowid=?")),
+            "a set's files are found by ID: {files:?}"
+        );
+        drop(handle);
+        let total = match projection {
+            Projection::Files => {
+                cat.execute_file_query_page(&request, 0)
+                    .unwrap()
+                    .total_distinct
+            }
+            Projection::Sets => {
+                cat.execute_browse_sets(&request, 0, None)
+                    .unwrap()
+                    .total_distinct
+            }
+        };
+        assert_eq!(
+            total,
+            if projection == Projection::Files {
+                2
+            } else {
+                1
+            }
+        );
+    }
+    fx.cleanup();
+}
+
+#[test]
 fn schema_five_upgrades_existing_searches_in_place() {
     let base = unique_temp_dir("schema_five_upgrade");
     let path = base.join("catalog");
