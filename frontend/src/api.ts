@@ -263,7 +263,7 @@ export class ApiClient {
 
   refreshGrouping(
     content_type: ContentType,
-    block_cap = 500,
+    block_cap?: number,
   ): Promise<{
     sets_created: number;
     sets_updated: number;

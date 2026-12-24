@@ -215,7 +215,7 @@ function Results(props: BrowseViewProps & {
       if (!("file_id" in row)) continue;
       const key = props.grouping === "Sender" ? row.normalized_sender :
         props.grouping === "Date" ? (row.post_date_utc === null ? null : new Date(row.post_date_utc*1000).toLocaleDateString()) :
-        row.normalized_subject?.replace(/\b\d+\s*(?:of|\/)\s*\d+\b/gi, "#/#");
+        row.subject_pattern;
       const label = key || "Unknown";
       if (!groups.has(label)) groups.set(label, []);
       groups.get(label)!.push(row);

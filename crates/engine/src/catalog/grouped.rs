@@ -226,7 +226,7 @@ fn calendar_key(timestamp: i64, offset: i32, month_only: bool) -> String {
 
 pub(super) fn register_functions(db: &Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
-    super::threaded::register_subject_stem(db)?;
+    super::threaded::register_subject_pattern(db)?;
     db.create_scalar_function(
         "local_calendar_key",
         3,
@@ -315,7 +315,7 @@ impl Population {
                 format!("local_calendar_key(f.post_date_utc,{offset},{month_only})")
             }
             Age | Size | Resolution | Duration => self.range_expression(key),
-            SubjectPattern => "subject_stem(f.normalized_subject)".into(),
+            SubjectPattern => "subject_pattern(f.normalized_subject,f.display_filename)".into(),
         }
     }
 

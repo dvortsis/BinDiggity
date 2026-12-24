@@ -134,6 +134,8 @@ export interface FileRowDto {
   extension: string | null;
   normalized_sender: string | null;
   normalized_subject: string | null;
+  /** What the files of one post share in their subjects. */
+  subject_pattern?: string | null;
   post_date_utc: number | null;
   known_bytes: number | null;
   completeness: string;

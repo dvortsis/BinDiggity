@@ -252,6 +252,7 @@ fn labeled_grouping_holdout() {
             members: labels[3].clone(),
             membership_locked: true,
             sequence_locked: true,
+            kept: false,
             rejected: [rejected].into(),
         },
     )]);

@@ -240,50 +240,18 @@ impl From<ThreadGroupKey> for Grouping {
     }
 }
 
-fn subject_stem(mut subject: &str) -> Option<String> {
-    let mut stem = String::new();
-    while let Some(pos) = subject.find(['[', '(']) {
-        stem.push_str(&subject[..pos]);
-        let close = if subject.as_bytes()[pos] == b'[' {
-            ']'
-        } else {
-            ')'
-        };
-        subject = &subject[pos + 1..];
-        if let Some((marker, rest)) = subject.split_once(close)
-            && marker.split_once('/').is_some_and(|(a, b)| {
-                [a, b]
-                    .iter()
-                    .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-            })
-        {
-            stem.push(' ');
-            subject = rest;
-        } else {
-            stem.push(if close == ']' { '[' } else { '(' });
-        }
-    }
-    stem.push_str(subject);
-    let normalized = stem
-        .split_whitespace()
-        .filter(|word| !word.eq_ignore_ascii_case("yenc"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!normalized.is_empty()).then_some(normalized)
-}
-
-pub(super) fn register_subject_stem(db: &Connection) -> rusqlite::Result<()> {
+pub(super) fn register_subject_pattern(db: &Connection) -> rusqlite::Result<()> {
     db.create_scalar_function(
-        "subject_stem",
-        1,
+        "subject_pattern",
+        2,
         FunctionFlags::SQLITE_UTF8
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_DIRECTONLY,
         |ctx| {
-            Ok(ctx
-                .get::<Option<String>>(0)?
-                .as_deref()
-                .and_then(subject_stem))
+            Ok(crate::grouping::subject_pattern(
+                ctx.get_raw(0).as_str_or_null()?,
+                ctx.get_raw(1).as_str_or_null()?,
+            ))
         },
     )
 }

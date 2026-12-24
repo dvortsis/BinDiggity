@@ -21,6 +21,7 @@ use bindiggity_engine::catalog::{
     ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, facets::FacetQueryRequest,
     threaded::ThreadNodesRequest,
 };
+use bindiggity_engine::grouping::subject_pattern;
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use bindiggity_engine::jobs::{JobKind, JobStore};
 use bindiggity_engine::media::{MediaCoordinator, ThumbnailDecoder};
@@ -673,6 +674,10 @@ fn serialize_file_row(r: &CatalogFileRow) -> Value {
         "extension": r.extension,
         "normalized_sender": r.normalized_sender,
         "normalized_subject": r.normalized_subject,
+        "subject_pattern": subject_pattern(
+            r.normalized_subject.as_deref(),
+            r.display_filename.as_deref(),
+        ),
         "post_date_utc": r.post_date_utc,
         "known_bytes": r.known_bytes,
         "completeness": r.completeness,
@@ -2153,7 +2158,9 @@ async fn grouping_refresh_handler(
         return auth_error_response(err);
     }
     let ct = req.content_type.unwrap_or(ContentType::Photos);
-    let cap = req.block_cap.unwrap_or(500);
+    let cap = req
+        .block_cap
+        .unwrap_or(bindiggity_engine::catalog::MAX_SET_FILES);
     let catalog = Arc::clone(&state.catalog);
     let res = tokio::task::spawn_blocking(move || catalog.refresh_grouping(ct, cap)).await;
     match res {
