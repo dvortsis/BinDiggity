@@ -1524,6 +1524,38 @@ describe("keyboard-first workspace", () => {
     expect(document.documentElement.dataset.skin).toBe("futuristic");
   });
 
+  it("collapses the menu bar into icon menus in the top bar, with every function, and remembers it", async () => {
+    stubDialog();
+    const {root} = await setupPhase5Workspace();
+    const top = () => root.querySelector<HTMLElement>(".top-bar .icon-menus");
+    const controls = (area: Element) => new Set([...area.querySelectorAll("select, input")].map(control =>
+      control.getAttribute("aria-label") ?? control.closest("label")?.textContent?.trim().split(/  |Any|All/)[0]));
+    const bar = root.querySelector("main .page-bar")!;
+    expect(top()).toBeNull();
+    expect(bar.querySelector('[role="tablist"]')).toBeTruthy();
+    const inBar = controls(bar);
+    expect(inBar).toContain("Group by");
+    await clickAndFlush(byLabel(root, "Collapse the menu bar"));
+    expect(bar.querySelector("button, select")).toBeNull();
+    expect(controls(top()!)).toEqual(inBar);
+    for (const label of ["Content type", "View", "Filters", "Categories", "Grouping", "Save search", "Details", "Show the full menu bar"]) {
+      expect(top()!.querySelector(`:scope > button[aria-label="${label}"]`), label).toBeTruthy();
+    }
+    expect(pageTitle(root)).toBe("Discover");
+    await clickAndFlush(byLabel(top()!, "Details view"));
+    expect(root.querySelector(".results-table")).toBeTruthy();
+    expect(localStorage.getItem("bindiggity.menuBarCollapsed")).toBe("true");
+    // Other pages have no menu bar to collapse, and the icons are gone there.
+    await openSection(root, "Settings");
+    expect(top()).toBeNull();
+    keypress("t");
+    await openSection(root, "Discover");
+    expect(top()).toBeTruthy();
+    keypress("t");
+    expect(top()).toBeNull();
+    expect(root.querySelector('main .page-bar [role="tablist"]')).toBeTruthy();
+  });
+
   it("respects typing, AltGr and the single-character shortcut preference", async () => {
     stubDialog();
     const {root} = await setupPhase5Workspace();
