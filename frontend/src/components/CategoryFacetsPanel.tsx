@@ -1,8 +1,8 @@
 /// <reference types="vite/client" />
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import { MEDIA_GROUP_KEYS } from "../contracts";
-import type { CategoryDeletePlanDto, ContentType, FacetBucketDto, FacetDimension, MediaGroupKey, MemberExpr, QueryScope } from "../contracts";
+import type { CategoryDeletePlanDto, ContentType, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope } from "../contracts";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
 import { ConfirmButton } from "./ConfirmButton";
 import { ChevronDownIcon } from "./Icons";
@@ -10,6 +10,7 @@ import { useOperation } from "./FileDetails";
 import { Modal } from "./interaction";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
 import { formatBytes, plural, senderName } from "./format";
+import { useLiveRefresh } from "./liveRefresh";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const dimensions: Record<FacetDimension, string> = {
@@ -152,7 +153,7 @@ export function CategoryActions(props: CategoryTarget & { multiple?: boolean; li
 interface FacetProps {
   client: ApiClient; query: BrowseQuery; onQueryChange: (query: BrowseQuery) => void;
   onRefresh: () => void; onUndoNotice?: (notice: UndoNotice) => void;
-  onStatus?: (message: string) => void; snapshot?: string;
+  onStatus?: (message: string) => void; snapshot?: string; catalogTick?: number;
 }
 
 export function CategoryFacetsPanel({ open, ...props }: FacetProps & { open: boolean }) {
@@ -177,6 +178,10 @@ export function CategoryFacetsPanel({ open, ...props }: FacetProps & { open: boo
     </section>}{undo.toast}</>;
 }
 
+function named(result: FacetQueryResponse, dimension: FacetDimension): FacetBucketDto[] {
+  return (result.facets.find(group => group.dimension === dimension)?.buckets ?? []).map(bucket => ({ ...bucket, label: bucketLabel(dimension, bucket) }));
+}
+
 function FacetBuckets(props: FacetProps & CategoryContext & { request: string; dimension: FacetDimension }) {
   const { client, request, dimension, query, onQueryChange } = props;
   const [buckets, setBuckets] = useState<FacetBucketDto[]>();
@@ -194,11 +199,24 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
       return result;
     };
     read().then(result => {
-      if (active) setBuckets((result.facets.find(group => group.dimension === dimension)?.buckets ?? [])
-        .map(bucket => ({ ...bucket, label: bucketLabel(dimension, bucket) })));
+      if (active) setBuckets(named(result, dimension));
     }).catch(err => { if (active) setError(errorText(err, "Could not load categories.")); });
     return () => { active = false; };
   }, [client, request, dimension, attempt]);
+  const { request: refresh } = useLiveRefresh(async () => {
+    const result = await client.queryFacets(JSON.parse(request));
+    if (result.pending) return false;
+    const next = named(result, dimension);
+    setBuckets(next);
+    setChecked(old => old.flatMap(bucket => next.find(b => JSON.stringify(b.value) === JSON.stringify(bucket.value)) ?? []));
+    return true;
+  }, !!buckets && !error);
+  const tick = useRef(props.catalogTick);
+  useEffect(() => {
+    if (tick.current === props.catalogTick) return;
+    tick.current = props.catalogTick;
+    refresh();
+  }, [props.catalogTick, refresh]);
   function filter(rows: FacetBucketDto[], multiple = false) {
     const predicates = rows.flatMap(row => row.predicate ? [row.predicate] : []);
     const branch: MemberExpr = multiple ? { node: "or", value: predicates } : predicates[0];

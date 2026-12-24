@@ -31,7 +31,7 @@ export function splitBlocks(count: number, columns: number, hasHeading: (index: 
 }
 
 /** Calls `check` after every render, and with `moved` when anything scrolls or the window changes size. */
-function useViewportCheck(check: (moved: boolean) => void) {
+export function useViewportCheck(check: (moved: boolean) => void) {
   const latest = useRef(check);
   useLayoutEffect(() => { latest.current = check; check(false); });
   useEffect(() => {

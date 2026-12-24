@@ -9,6 +9,7 @@ import { FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } fro
 import { MEDIA_GROUP_LABELS } from "./mediaFields";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { LoadMore } from "./LongList";
+import { useLiveRefresh } from "./liveRefresh";
 import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
 import { fileSize, useFileStatuses } from "./FileEvidence";
@@ -92,7 +93,7 @@ interface ThreadProps {
   selected: readonly DecimalId[]; onToggle: (id: DecimalId) => void; onPreview: (file: FileRowDto, sequence: FileRowDto[]) => void;
   onInspect: (file: FileRowDto) => void; onInspectSet: (id: DecimalId) => void; onActiveItem?: (file: FileRowDto) => void;
   onUndoNotice?: (notice: UndoNotice) => void; onRefresh: () => void; onStatus?: (message: string) => void;
-  busy?: boolean; snapshot?: string; showFileTypeIcons?: boolean;
+  busy?: boolean; snapshot?: string; catalogTick?: number; showFileTypeIcons?: boolean;
   allTypes?: boolean; onAllTypesChange?: (allTypes: boolean) => void;
 }
 
@@ -119,6 +120,8 @@ export function ThreadedBrowseView(props: ThreadProps) {
   </section>;
 }
 
+/** Longer lists are not read again by themselves. */
+const LIVE_ROWS = 5000;
 type TreePage = { data?: ThreadNodesResponse; error?: string; loading?: boolean };
 function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "path">; reload: () => void;
   onUndoNotice: (notice: UndoNotice) => void }) {
@@ -166,8 +169,42 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   useEffect(() => {
     void load([]);
     return () => { generation.current++; inFlight.current.clear(); };
-    // The parent keys the tree by the complete request and publication.
+    // The parent keys the tree by the complete request and the policy generation.
   }, [client]);
+
+  const visible = useRef<() => [string, TreePage][]>(() => []);
+  visible.current = () => Object.entries(pages).filter(([key]) => {
+    const path = JSON.parse(key) as ThreadPathSegment[];
+    return path.every((_, i) => expanded.has(JSON.stringify(path.slice(0, i + 1))));
+  });
+  /** Reads what is open again, in place. Closed branches are read when they are opened. */
+  const { request: refresh } = useLiveRefresh(async () => {
+    if (inFlight.current.size) return false;
+    const active = generation.current;
+    const open = visible.current();
+    const fresh: Record<string, TreePage> = {};
+    let settled = true;
+    for (const [key, page] of open) {
+      const size = page.data ? Math.max(request.page_size ?? 0, page.data.branches.length + page.data.files.length) : 0;
+      if (!page.data || size > LIVE_ROWS) continue;
+      const next = await client.queryThreadNodes({ ...request, page_size: size, path: JSON.parse(key) as ThreadPathSegment[], cursor: null });
+      if (active !== generation.current) return true;
+      if (snapshot.current && snapshot.current !== String(next.meta.policy_generation)) { props.reload(); return true; }
+      if (next.pending || next.total_is_exact === false) settled = false;
+      if (!next.pending) fresh[key] = { data: next };
+    }
+    const keys = new Set(open.map(([key]) => key));
+    // Leave alone what the reader changed meanwhile.
+    setPages(now => Object.fromEntries(Object.entries(now).flatMap(([key, page]) =>
+      page.loading || page.data !== pages[key]?.data ? [[key, page]] : !keys.has(key) ? [] : [[key, fresh[key] ?? page]])));
+    return settled;
+  }, true);
+  const tick = useRef(props.catalogTick);
+  useEffect(() => {
+    if (tick.current === props.catalogTick) return;
+    tick.current = props.catalogTick;
+    refresh();
+  }, [props.catalogTick, refresh]);
 
   function toggle(path: ThreadPathSegment[]) {
     const id = JSON.stringify(path);
