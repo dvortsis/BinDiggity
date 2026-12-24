@@ -4,7 +4,7 @@
 //! megabytes are fetched, two videos at a time, and only while the user allows it.
 
 use super::playback::{MediaInput, PlaybackEngine};
-use super::{Bytes, MediaCoordinator, Purpose, blocking, is_lasting_failure, probe};
+use super::{Bytes, MediaCoordinator, Note, Purpose, blocking, is_lasting_failure, probe};
 use crate::catalog::SqliteCatalog;
 use crate::jobs::coordinator::Coordinator;
 use crate::jobs::schedule::ScheduleStore;
@@ -44,7 +44,7 @@ impl Default for ThumbnailPolicy {
 
 impl ThumbnailPolicy {
     pub fn load(catalog: &SqliteCatalog) -> Result<Self, ContractError> {
-        Ok(crate::settings::read(&catalog.lock()?.conn, POLICY_KEY)?.unwrap_or_default())
+        catalog.with_reader(|db| Ok(crate::settings::read(db, POLICY_KEY)?.unwrap_or_default()))
     }
 
     pub fn save(&self, catalog: &SqliteCatalog) -> Result<(), ContractError> {
@@ -225,7 +225,7 @@ impl MediaCoordinator {
         let pools: Vec<_> = self
             .background_pools()
             .iter()
-            .map(|pool| pool.as_ref().clone())
+            .map(|pool| pool.for_viewer())
             .collect();
         if pools.is_empty() {
             return Err(ContractError::Persistence(
@@ -251,7 +251,14 @@ impl MediaCoordinator {
         }
         let start = reader.read_start(MAX_STILL_FETCH).await?;
         if index_end(&start).is_none_or(|end| end <= start.len() as u64) {
-            self.note_media_facts(file_id, &mut Start::new(&start, size));
+            let facts = probe::probe_media(&mut Start::new(&start, size));
+            self.notes.add(
+                file_id,
+                Note {
+                    verified: None,
+                    facts,
+                },
+            );
         }
         let complete = start.len() as u64 == size;
         Ok((Arc::new(start), complete))

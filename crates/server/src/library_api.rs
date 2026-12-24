@@ -182,6 +182,7 @@ async fn probe_media_facts(State(s): State<Arc<AppState>>, Path(id): Path<String
     {
         return Ok(media_error(err, false));
     }
+    s.media_coordinator.settle_notes().await;
     Ok(json_ok(json!({"facts":media_facts(&s.catalog, id)?})))
 }
 

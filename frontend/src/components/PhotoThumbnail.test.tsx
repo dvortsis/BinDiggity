@@ -64,4 +64,38 @@ describe("photo thumbnails", () => {
     act(() => image().dispatchEvent(new Event("error")));
     expect(host.textContent).toBe("Thumbnail unavailable");
   });
+
+  it("loads four at a time while in view, and gives up a request that is scrolled past", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const look = new Map<Element, (visible: boolean) => void>();
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private readonly report: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe(element: Element) { look.set(element, isIntersecting => this.report([{ isIntersecting }])); }
+      disconnect() {}
+    });
+    const tiles = Array.from({ length: 6 }, (_, i) => show({ ...photo, file_id: String(i + 1) }));
+    const see = (index: number, visible = true) => act(() => look.get(tiles[index].host.firstElementChild!)!(visible));
+    const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    const asked = () => tiles.flatMap((tile, i) => tile.image().hasAttribute("src") ? [i] : []);
+    see(0); await wait(50); see(0, false); await wait(500);
+    expect(asked()).toEqual([]);
+    tiles.forEach((_, i) => see(i));
+    await wait(100);
+    expect(asked()).toEqual([0, 1, 2, 3]);
+    see(0, false); await wait(0);
+    expect(asked()).toEqual([1, 2, 3, 4]);
+    act(() => tiles[1].image().dispatchEvent(new Event("load"))); await wait(0);
+    expect(asked()).toEqual([1, 2, 3, 4, 5]);
+    see(0); await wait(100);
+    expect(asked()).toEqual([1, 2, 3, 4, 5]);
+    // A picture that cannot be made gives its place away too.
+    act(() => tiles[2].image().dispatchEvent(new Event("error"))); await wait(0);
+    expect(tiles[0].image().hasAttribute("src")).toBe(true);
+    // A shown tile that gets another file asks for it at once.
+    [3, 4].forEach(i => act(() => tiles[i].image().dispatchEvent(new Event("load"))));
+    tiles[1].render({ ...photo, file_id: "9" });
+    see(1); await wait(0);
+    expect(tiles[1].image().getAttribute("src")).toContain("/media/9/");
+  });
 });

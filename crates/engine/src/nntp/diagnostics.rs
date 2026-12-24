@@ -128,7 +128,7 @@ impl Pool {
                     if self.meter().exhausted() {
                         return Err(Error::AllowanceExhausted);
                     }
-                    timeout(SLOT_WAIT, self.0.slots.take())
+                    timeout(SLOT_WAIT, self.0.slots.take(self.1))
                         .await
                         .map_err(|_| Error::Limit)
                 },

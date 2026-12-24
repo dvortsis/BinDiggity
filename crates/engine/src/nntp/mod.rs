@@ -11,7 +11,7 @@ use bindiggity_contracts::{
     EpochId, FailureClass, GroupId, ProviderEndpointId, ScopedArticleNumber,
 };
 pub use diagnostics::{ConnectionProbe, ConnectionReport, ThroughputLimits, ThroughputReport};
-use governor::{BODY_ESTIMATE, OVERVIEW_ROW_ESTIMATE, Reservation, Slot, Slots, Tap};
+use governor::{BODY_ESTIMATE, OVERVIEW_ROW_ESTIMATE, Reservation, Slot, Slots, Tap, Use};
 pub use governor::{MIN_BANDWIDTH, Meter, NetworkGovernor};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
@@ -185,11 +185,14 @@ pub struct PoolLoad {
 /// Long enough to size a crawl and then start it, short enough to notice renumbering.
 const DATE_SEARCH_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// How often a viewer tries again after the provider refused a connection.
+const REFUSALS_PER_VIEWER: usize = 3;
+
 /// The right to hold one connection of a pool.
 pub(crate) struct ReservedSlot(Slot);
 
 #[derive(Clone)]
-pub struct Pool(Arc<PoolInner>);
+pub struct Pool(Arc<PoolInner>, Use);
 
 impl Pool {
     pub fn endpoint_id(&self) -> ProviderEndpointId {
@@ -226,7 +229,7 @@ impl Pool {
             meter: governor.meter(endpoint.id),
             governor,
         };
-        Ok(Self(Arc::new(PoolInner {
+        let inner = Arc::new(PoolInner {
             endpoint,
             starttls,
             max_connections,
@@ -239,7 +242,14 @@ impl Pool {
             compressed: CompressedOverview::default(),
             idle: Mutex::default(),
             date_searches: Mutex::default(),
-        })))
+        });
+        Ok(Self(inner, Use::Background))
+    }
+
+    /// The same pool for what someone is looking at. Its connections come on top of those that
+    /// automatic tuning allows for crawls and downloads, within the user's limit.
+    pub fn for_viewer(&self) -> Self {
+        Self(self.0.clone(), Use::Viewer)
     }
 
     /// Reports usage to, and takes limits from, a governor shared with other pools.
@@ -267,8 +277,8 @@ impl Pool {
         self.0.slots.load().2
     }
 
-    /// Lowers concurrency below the user's limit, for automatic tuning. Open connections finish
-    /// normally.
+    /// Lowers the concurrency of crawls and downloads below the user's limit, for automatic
+    /// tuning. Open connections finish normally.
     pub fn set_active_limit(&self, limit: usize) {
         self.0.slots.set_soft(limit.max(1));
     }
@@ -292,6 +302,11 @@ impl Pool {
     fn count_error(&self, error: &Error, connecting: bool) {
         let counters = &self.0.counters;
         if connecting && matches!(error, Error::Status(400 | 502)) {
+            // Tells tuning about background work only. A viewer's connection was one more than
+            // tuning had allowed.
+            if self.1 == Use::Viewer {
+                return;
+            }
             counters
                 .connect_limit_errors
                 .fetch_add(1, Ordering::Relaxed);
@@ -322,15 +337,15 @@ impl Pool {
         searches.insert(group.to_owned(), (started, search));
     }
 
-    /// Connections nobody has leased right now.
+    /// Connections that background work could have right now.
     pub fn spare(&self) -> usize {
         self.0.slots.spare()
     }
 
-    /// Whether someone is waiting for a connection. Long-running users such as
-    /// crawls check this between requests and hand theirs over.
+    /// Whether someone waits for a connection that a crawl could give up. Long-running users
+    /// such as crawls check this between requests and hand theirs over.
     pub fn contended(&self) -> bool {
-        self.0.slots.load().1 > 0
+        self.0.slots.contended()
     }
 
     /// Overview replies that arrived compressed by `XZVER` and were used.
@@ -350,7 +365,7 @@ impl Pool {
     pub(crate) fn lanes(pools: &[Self], max: usize) -> usize {
         pools
             .first()
-            .map_or(1, Self::connection_limit)
+            .map_or(1, |pool| pool.0.slots.limit(pool.1))
             .clamp(1, max)
     }
 
@@ -367,14 +382,35 @@ impl Pool {
         if self.meter().exhausted() {
             return Err(Error::AllowanceExhausted);
         }
-        self.connect(ReservedSlot(self.0.slots.take().await)).await
+        let mut retries = REFUSALS_PER_VIEWER;
+        loop {
+            let slot = self.0.slots.take(self.1).await;
+            let refusal = match self.open(slot).await {
+                // The account allows fewer connections than the user's limit, or another
+                // program uses some. A viewer waits for one of those that work.
+                Err((error @ Error::Status(400 | 502), slot))
+                    if self.1 == Use::Viewer && retries > 0 =>
+                {
+                    self.0.slots.refused(slot);
+                    error
+                }
+                opened => return opened.map_err(|(error, _)| error),
+            };
+            retries -= 1;
+            tracing::debug!(%refusal, "a connection was refused; doing with fewer");
+        }
     }
 
     /// Open or reuse a session for a connection that is already reserved.
     pub(crate) async fn connect(&self, ReservedSlot(slot): ReservedSlot) -> Result<Client> {
+        self.open(slot).await.map_err(|(error, _)| error)
+    }
+
+    /// Gives the slot back with the error.
+    async fn open(&self, slot: Slot) -> std::result::Result<Client, (Error, Slot)> {
         let tap = self.tap();
         if tap.meter.exhausted() {
-            return Err(Error::AllowanceExhausted);
+            return Err((Error::AllowanceExhausted, slot));
         }
         // Providers close idle sessions; reusing one that sat too long only
         // produces a transient failure, so drop those and connect fresh.
@@ -386,15 +422,19 @@ impl Pool {
         let fresh = idle.is_none();
         let session = match idle {
             Some(session) => session,
-            None => async { self.secure(self.dial().await?, tap).await }
-                .await
-                .inspect_err(|err| self.count_error(err, true))?,
+            None => match async { self.secure(self.dial().await?, tap).await }.await {
+                Ok(session) => session,
+                Err(error) => {
+                    self.count_error(&error, true);
+                    return Err((error, slot));
+                }
+            },
         };
         let mut client = self.client(session, slot, !fresh);
         if fresh && let Err(error) = client.initialize().await {
             client.ready = false;
             self.count_error(&error, true);
-            return Err(error);
+            return Err((error, client.into_slot()));
         }
         Ok(client)
     }
@@ -404,7 +444,7 @@ impl Pool {
             pool: self.clone(),
             session: Some(session),
             reservation: None,
-            _slot: slot,
+            slot: Some(slot),
             ready,
             signing_in: false,
             group: None,
@@ -504,7 +544,7 @@ pub struct Client {
     session: Option<Session>,
     /// Estimate held for the response now being read.
     reservation: Option<Reservation>,
-    _slot: Slot,
+    slot: Option<Slot>,
     ready: bool,
     signing_in: bool,
     group: Option<(GroupId, EpochId)>,
@@ -526,6 +566,11 @@ impl Drop for Client {
 }
 
 impl Client {
+    /// Closes the connection and keeps its slot.
+    fn into_slot(mut self) -> Slot {
+        self.slot.take().expect("live lease")
+    }
+
     fn session(&mut self) -> &mut Session {
         self.session.as_mut().expect("live lease")
     }
