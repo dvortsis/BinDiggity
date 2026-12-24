@@ -94,7 +94,7 @@ it("queues the selected recent window and full group on the confirmed epoch", as
 it("continues from the last crawl by default for a followed group", async () => {
   const { enqueue } = await openCrawlOptions();
   await click("Crawl Now");
-  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: crawlIds }]]);
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, refresh: true } }]]);
 });
 
 it("asks before a very large crawl and sends the size that was confirmed", async () => {
@@ -122,7 +122,7 @@ it("queues without a confirmation when the size cannot be read, leaving the limi
   const { enqueue, estimate } = await openCrawlOptions();
   estimate.mockRejectedValue(new Error("provider offline"));
   await click("Crawl Now");
-  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: crawlIds }]]);
+  expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, refresh: true } }]]);
 });
 
 it("shows the size of the chosen crawl before it starts", async () => {
@@ -286,7 +286,7 @@ it("follows and crawls using the epoch returned for the group's available provid
   await click("Group Directory");
   await click("Follow & Crawl");
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: group.group_name, followed: true });
-  expect(enqueue).toHaveBeenCalledWith({ kind: "header_crawl", payload: { group_name: group.group_name, group_id: "7", epoch_id: "18" } });
+  expect(enqueue).toHaveBeenCalledWith({ kind: "header_crawl", payload: { ...crawlIds, refresh: true } });
   expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
   await click("View job 19 in Queue");
   expect(callbacks.onTransfers).toHaveBeenCalledWith("19");

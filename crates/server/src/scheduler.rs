@@ -13,10 +13,12 @@ use bindiggity_engine::jobs::adaptive::{
 };
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::DEFAULT_INITIAL_CRAWL_WINDOW;
-use bindiggity_engine::jobs::schedule::{FollowedGroup, HoldReason, ScheduleStore, WorkSchedule};
+use bindiggity_engine::jobs::schedule::{
+    FollowedGroup, HoldReason, ScheduleStore, UNLIMITED_PART, WorkSchedule,
+};
 use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
 use bindiggity_engine::nntp::{Pool, PoolLoad};
-use bindiggity_engine::storage::lifecycle::disk_is_low;
+use bindiggity_engine::storage::lifecycle::{disk_is_low, room_for_history};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,9 +32,6 @@ const SCANS_PER_PROVIDER: usize = 2;
 /// Files wait to be grouped faster than they are grouped: stop adding headers.
 const MAX_WAITING_GROUPING: u64 = 4;
 const SCAN_ATTEMPTS: i64 = 3;
-/// The most articles one automatic scan reads. Nobody is watching it, and a group can hold
-/// billions, so a scan that is far behind leaves the rest to the next ones.
-const MAX_SCAN_ARTICLES: u64 = 500_000;
 
 /// Why automatic scans are not starting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -48,9 +47,21 @@ pub enum ScanHold {
     Backlog,
 }
 
+/// Why no older posts are read although newsgroups are scanned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OlderHold {
+    SwitchedOff,
+    LowDisk,
+}
+
 struct Tracked {
     job_id: JobId,
     epoch_id: EpochId,
+    /// The most articles it reads.
+    size: u64,
+    /// Started for older posts, before the group was due for new ones.
+    early: bool,
     /// The first unscanned article number when the scan was queued.
     next_article: Option<u64>,
 }
@@ -72,6 +83,8 @@ struct Inner {
     started: Instant,
     started_utc: i64,
     scans: HashMap<GroupId, Tracked>,
+    /// The last scan failed or was cancelled: older posts wait for the next regular scan.
+    unsettled: HashSet<GroupId>,
     tuned: HashMap<ProviderEndpointId, Tuned>,
     next_sample: Duration,
 }
@@ -79,16 +92,20 @@ struct Inner {
 pub struct Scheduler {
     state: Arc<AppState>,
     inner: Mutex<Inner>,
+    /// What one crawl reads when there is no limit.
+    unlimited_part: u64,
 }
 
 impl Scheduler {
     pub fn new(state: Arc<AppState>) -> Self {
         Self {
             state,
+            unlimited_part: UNLIMITED_PART,
             inner: Mutex::new(Inner {
                 started: Instant::now(),
                 started_utc: utc_now(),
                 scans: HashMap::new(),
+                unsettled: HashSet::new(),
                 tuned: HashMap::new(),
                 next_sample: Duration::ZERO,
             }),
@@ -344,7 +361,7 @@ impl Scheduler {
                         new_articles: match (scan.next_article, next) {
                             // A scan that skipped ahead did not read what it skipped.
                             (Some(before), Some(after)) => {
-                                after.saturating_sub(before).min(MAX_SCAN_ARTICLES)
+                                after.saturating_sub(before).min(scan.size)
                             }
                             // The first scan of a group: something arrived if anything was read.
                             (None, Some(_)) => 1,
@@ -355,12 +372,22 @@ impl Scheduler {
                 Some(JobState::Failed) => ScanOutcome::Failed,
                 Some(JobState::Cancelled) | None => ScanOutcome::Interrupted,
             };
-            finished.push((*group_id, outcome));
+            finished.push((*group_id, scan.early, outcome));
         }
-        for (group_id, outcome) in finished {
+        for (group_id, early, outcome) in finished {
             inner.scans.remove(&group_id);
+            if matches!(outcome, ScanOutcome::Completed { .. }) {
+                inner.unsettled.remove(&group_id);
+            } else {
+                inner.unsettled.insert(group_id);
+            }
             if let Some(cadence) = cadence.get_mut(&group_id) {
-                cadence.record(now_utc, outcome);
+                match outcome {
+                    ScanOutcome::Completed { new_articles } if early => {
+                        cadence.record_early(now_utc, new_articles);
+                    }
+                    _ => cadence.record(now_utc, outcome),
+                }
             }
         }
         Ok(())
@@ -375,24 +402,49 @@ impl Scheduler {
         now_utc: i64,
     ) -> Result<usize, ContractError> {
         let state = &self.state;
-        let mut due: Vec<_> = groups
-            .iter()
-            .filter(|group| {
-                !inner.scans.contains_key(&group.group_id)
-                    && !schedule.group_paused(group.group_id, now_utc)
-                    && cadence
-                        .get(&group.group_id)
-                        .is_some_and(|c| c.is_due(now_utc))
-            })
-            .collect();
+        let store = ScheduleStore(&state.catalog);
+        let read_older = older_hold(state, schedule)?.is_none();
+        let limited = schedule.headers_per_refresh.is_some();
+        let (read_back, keep_days) = if read_older {
+            (store.load_read_back()?, state.catalog.keep_days()?)
+        } else {
+            Default::default()
+        };
+        let kept = |id: &GroupId| keep_days.get(id).copied();
+        // Due for new posts, or for the next part of the older ones: since when, and which.
+        let mut due = Vec::new();
+        for group in groups {
+            let id = group.group_id;
+            if inner.scans.contains_key(&id) || schedule.group_paused(id, now_utc) {
+                continue;
+            }
+            let Some(cadence) = cadence.get(&id) else {
+                continue;
+            };
+            let older = match read_back.get(&id) {
+                _ if !read_older || inner.unsettled.contains(&id) => None,
+                Some(read) if read.is_due(kept(&id), limited, now_utc) => {
+                    read.next_due_utc(kept(&id), limited)
+                }
+                Some(_) => None,
+                // Another group was reading older posts when this one was first scanned.
+                None => cadence.last_completed_utc,
+            };
+            let new = cadence.is_due(now_utc).then_some(cadence.next_due_utc);
+            if let Some(since) = new.into_iter().chain(older).min() {
+                due.push((since, new.is_some(), group));
+            }
+        }
         if due.is_empty() {
             return Ok(0);
         }
-        due.sort_by_key(|group| cadence[&group.group_id].next_due_utc);
+        due.sort_by_key(|&(since, ..)| since);
 
-        let store = ScheduleStore(&state.catalog);
         let mut automatic: HashMap<ProviderEndpointId, usize> = HashMap::new();
         let mut history = HashSet::new();
+        // One crawl at a time reads older posts, so that new ones and crawls that someone
+        // starts find room next to it.
+        let mut reading_older = HashSet::new();
         let mut scanning = HashSet::new();
         for scan in store.open_scans()? {
             if scan.paused {
@@ -403,6 +455,9 @@ impl Scheduler {
                     *automatic.entry(endpoint).or_default() += 1;
                 } else if scan.history {
                     history.insert(endpoint);
+                }
+                if scan.older || scan.history {
+                    reading_older.insert(endpoint);
                 }
             }
             // A scan someone started covers the same new articles.
@@ -417,7 +472,7 @@ impl Scheduler {
             .map(|pool| pool.endpoint_id())
             .collect();
         let mut started = 0;
-        for group in due {
+        for (_, new_due, group) in due {
             if scanning.contains(&group.group_id) {
                 continue;
             }
@@ -437,6 +492,15 @@ impl Scheduler {
                 state
                     .catalog
                     .ensure_followed_newsgroup(endpoint, &group.group_name, true)?;
+            let older = read_older
+                && !reading_older.contains(&endpoint)
+                && read_back
+                    .get(&group_id)
+                    .is_none_or(|read| read.wants_older(epoch_id, kept(&group_id), now_utc));
+            if !older && !new_due {
+                continue;
+            }
+            let size = schedule.headers_per_refresh.unwrap_or(self.unlimited_part);
             let next_article = state.catalog.next_new_crawl_start(epoch_id)?;
             let request = json!({
                 "group_id": group_id,
@@ -444,8 +508,9 @@ impl Scheduler {
                 "group_name": group.group_name,
                 "direction": "forward",
                 // Read on its own for a new group, or when the last scan is hopelessly far behind.
-                "initial_window": DEFAULT_INITIAL_CRAWL_WINDOW,
-                "max_articles": MAX_SCAN_ARTICLES,
+                "initial_window": DEFAULT_INITIAL_CRAWL_WINDOW.min(size),
+                "max_articles": size,
+                "then_older": older,
             });
             let job_id = JobStore(&state.catalog).enqueue(
                 JobKind::HeaderCrawl,
@@ -458,9 +523,14 @@ impl Scheduler {
                 Tracked {
                     job_id,
                     epoch_id,
+                    size,
+                    early: !new_due,
                     next_article,
                 },
             );
+            if older {
+                reading_older.insert(endpoint);
+            }
             *running += 1;
             started += 1;
             state
@@ -498,6 +568,20 @@ fn scan_policy_hold(
     })
 }
 
+/// What stops automatic scans from going on to older posts, beyond what stops the scans.
+pub(crate) fn older_hold(
+    state: &AppState,
+    schedule: &WorkSchedule,
+) -> Result<Option<OlderHold>, ContractError> {
+    Ok(if !schedule.read_older {
+        Some(OlderHold::SwitchedOff)
+    } else if !room_for_history(state.catalog.volume_free_bytes()?) {
+        Some(OlderHold::LowDisk)
+    } else {
+        None
+    })
+}
+
 /// What stops automatic scans now, for display. A full disk or a backlog comes from the last pass.
 pub(crate) fn current_scan_hold(state: &AppState) -> Result<Option<ScanHold>, ContractError> {
     let schedule = ScheduleStore(&state.catalog).load()?;
@@ -528,6 +612,19 @@ pub(crate) fn pause_scans(
     Ok(paused)
 }
 
+/// Ends the automatic scans that read older posts.
+pub(crate) fn cancel_older_scans(state: &AppState) -> Result<(), ContractError> {
+    for scan in ScheduleStore(&state.catalog).open_scans()? {
+        if scan.automatic && scan.older && state.jobs_runner.cancel_job(scan.job_id)? {
+            state.events.publish(
+                "job_updated",
+                json!({"job_id":scan.job_id,"state":"cancelled"}),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resume_jobs(state: &AppState, jobs: &[JobId]) -> Result<(), ContractError> {
     for &id in jobs {
         if JobStore(&state.catalog).resume(id)? {
@@ -545,7 +642,10 @@ mod tests {
     use crate::{AuthManager, DeploymentMode, EventBus, MediaRegistry};
     use bindiggity_engine::catalog::SqliteCatalog;
     use bindiggity_engine::jobs::adaptive::CADENCE_START_SECS;
-    use bindiggity_engine::jobs::schedule::{Pause, QuietHours};
+    use bindiggity_engine::jobs::crawl::{Reached, ReadBack};
+    use bindiggity_engine::jobs::schedule::{
+        DEFAULT_HEADERS_PER_REFRESH, GroupReadBack, Pause, QuietHours,
+    };
     use bindiggity_engine::nntp::{Endpoint, Pool};
     use std::num::NonZeroUsize;
 
@@ -624,12 +724,30 @@ mod tests {
             JobStore(&self.state().catalog).list().unwrap()
         }
         fn finish(&self, end: u64) {
+            self.finish_as(end, Reached::Start, 0);
+        }
+        /// Ends the next scan as the worker does, with older posts read up to `reached`.
+        fn finish_as(&self, end: u64, reached: Reached, seconds: u64) {
             let job = JobStore(&self.state().catalog)
                 .claim_next()
                 .unwrap()
                 .unwrap();
             let epoch = serde_json::from_str::<serde_json::Value>(&job.payload_json).unwrap();
+            let older = epoch["then_older"] == json!(true);
+            let group = serde_json::from_value(epoch["group_id"].clone()).unwrap();
             let epoch: EpochId = serde_json::from_value(epoch["epoch_id"].clone()).unwrap();
+            if older {
+                let read = GroupReadBack {
+                    epoch_id: epoch,
+                    progress: ReadBack {
+                        reached,
+                        ..Default::default()
+                    },
+                    keep_days: None,
+                    updated_utc: self.base() + seconds as i64,
+                };
+                self.store().record_read_back(group, read).unwrap();
+            }
             if end > 0 {
                 self.state()
                     .catalog
@@ -678,13 +796,115 @@ mod tests {
         let scans = f.scans();
         assert_eq!(scans.len(), 2);
         for scan in scans.iter().map(request) {
-            assert_eq!(scan["max_articles"], json!(MAX_SCAN_ARTICLES));
+            assert_eq!(scan["max_articles"], json!(DEFAULT_HEADERS_PER_REFRESH));
             assert_eq!(scan["initial_window"], json!(50_000));
             // Only a person can ask for a whole group or confirm a very large crawl.
             for key in ["backfill", "confirmed_headers", "range_start", "range_end"] {
                 assert!(scan.get(key).is_none(), "{key}");
             }
         }
+    }
+
+    impl Fixture {
+        fn finish_reading(&self, reached: Reached, seconds: u64) {
+            self.finish_as(100, reached, seconds);
+        }
+        fn last_request(&self) -> serde_json::Value {
+            let scans = self.scans();
+            let last = scans.iter().max_by_key(|job| job.job_id).unwrap();
+            serde_json::from_str(&last.payload_json).unwrap()
+        }
+        fn set_limit(&self, headers_per_refresh: Option<u64>) {
+            let schedule = WorkSchedule {
+                headers_per_refresh,
+                ..Default::default()
+            };
+            self.store().save(&schedule).unwrap();
+        }
+    }
+
+    #[test]
+    fn without_a_limit_one_part_follows_another_until_the_group_is_covered() {
+        let f = fixture();
+        f.set_limit(None);
+        f.pass(0);
+        assert_eq!(f.last_request()["max_articles"], json!(UNLIMITED_PART));
+        assert_eq!(f.last_request()["then_older"], json!(true));
+        for part in 2..5 {
+            f.finish_reading(Reached::More, part);
+            f.pass(part);
+            assert_eq!(f.scans().len() as u64, part);
+        }
+        // Then only the regular scans go on.
+        f.finish_reading(Reached::Start, 10);
+        f.pass(10);
+        f.pass(100);
+        assert_eq!(f.scans().len(), 4);
+        f.pass(10 + CADENCE_START_SECS as u64);
+        assert_eq!(f.scans().len(), 5);
+    }
+
+    #[test]
+    fn a_limit_applies_to_each_refresh_and_a_cancelled_one_does_not_restart_at_once() {
+        let f = fixture();
+        f.set_limit(Some(20_000));
+        f.pass(0);
+        assert_eq!(f.last_request()["max_articles"], json!(20_000));
+        assert_eq!(f.last_request()["initial_window"], json!(20_000));
+        f.finish_reading(Reached::More, 1);
+        f.pass(1);
+        f.pass(300);
+        assert_eq!(f.scans().len(), 1, "refreshes keep their distance");
+        f.pass(301);
+        assert_eq!(f.scans().len(), 2);
+        let open = f.store().open_scans().unwrap();
+        assert!(open[0].older && open[0].automatic && !open[0].history);
+        assert!(JobStore(&f.state().catalog).cancel(open[0].job_id).unwrap());
+        f.pass(305);
+        f.pass(320);
+        assert_eq!(f.scans().len(), 2);
+        // The next regular scan carries on, also after a restart.
+        f.pass(305 + CADENCE_START_SECS as u64);
+        assert_eq!(f.scans().len(), 3);
+        assert_eq!(f.last_request()["then_older"], json!(true));
+    }
+
+    #[test]
+    fn one_group_at_a_time_reads_older_posts_and_the_switch_stops_it() {
+        let f = fixture();
+        f.state()
+            .catalog
+            .ensure_followed_newsgroup(f.endpoint, "alt.binaries.two", true)
+            .unwrap();
+        f.pass(0);
+        let open = f.store().open_scans().unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(open.iter().filter(|scan| scan.older).count(), 1);
+        // The other group gets its turn once the first has finished, not at its next regular scan.
+        f.finish(100);
+        f.finish(100);
+        f.pass(1);
+        let open = f.store().open_scans().unwrap();
+        assert_eq!(open.len(), 1);
+        assert!(open[0].older);
+        // Switching older posts off ends it.
+        cancel_older_scans(f.state()).unwrap();
+        assert!(f.store().open_scans().unwrap().is_empty());
+        f.pass(2);
+        assert!(f.store().open_scans().unwrap().is_empty());
+        let g = fixture();
+        g.store()
+            .save(&WorkSchedule {
+                read_older: false,
+                ..Default::default()
+            })
+            .unwrap();
+        g.pass(0);
+        assert_eq!(g.last_request()["then_older"], json!(false));
+        g.finish_reading(Reached::More, 1);
+        g.pass(1);
+        g.pass(301);
+        assert_eq!(g.scans().len(), 1);
     }
 
     #[test]
@@ -915,6 +1135,90 @@ mod tests {
             }
         });
         port
+    }
+
+    /// Scheduler, job runner and crawl together, with the application restarted halfway.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refreshes_cover_a_whole_group_by_themselves_and_go_on_after_a_restart() {
+        use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimServer};
+        const POSTS: u64 = 5_000;
+        let f = fixture();
+        let name = "alt.binaries.test";
+        let articles = (1..=POSTS)
+            .map(|n| {
+                let article = SimArticle {
+                    article_number: n,
+                    message_id: format!("<{n}@example.org>"),
+                    subject: format!("photo-{n}.jpg"),
+                    from: "poster".into(),
+                    date: "Sun, 13 Dec 2026 12:00:00 +0000".into(),
+                    declared_bytes: 100,
+                    raw_body_lines: Vec::new(),
+                };
+                (n, article)
+            })
+            .collect();
+        let group = SimGroup {
+            name: name.into(),
+            articles,
+        };
+        let sim = SimServer::start(SimConfig {
+            groups: [(name.to_owned(), group)].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(sim.cert_der.clone().into()).unwrap();
+        let pool = Pool::new(
+            Endpoint {
+                id: f.endpoint,
+                host: "127.0.0.1".into(),
+                port: sim.addr.port(),
+                server_name: "localhost".into(),
+                roots,
+                credentials: None,
+                compress: false,
+            },
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        f.state()
+            .media_coordinator
+            .replace_pools(vec![Arc::new(pool)]);
+        // Without a limit, so nothing but the end of one part starts the next.
+        f.set_limit(None);
+        let mut covered = Vec::new();
+        for start in 0..2 {
+            let mut scheduler = Scheduler::new(f.scheduler.state.clone());
+            scheduler.unlimited_part = 1_000;
+            let stopping = Arc::new(AtomicBool::new(false));
+            let runner = f.state().jobs_runner.spawn_until(stopping.clone());
+            for refresh in 0..3_u32 {
+                scheduler
+                    .pass(
+                        Duration::from_secs(60) + TICK * (start * 3 + refresh),
+                        utc_now(),
+                    )
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !f.store().open_scans().unwrap().is_empty() {
+                    assert!(Instant::now() < deadline, "the crawl did not finish");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                covered.push(
+                    f.store().load_read_back().unwrap()[&f.group]
+                        .progress
+                        .covered,
+                );
+            }
+            stopping.store(true, Ordering::Release);
+            f.state().jobs_runner.notify();
+            let _ = runner.await;
+        }
+        assert_eq!(covered, [1_000, 2_000, 3_000, 4_000, 5_000, 5_000]);
+        let read = f.store().load_read_back().unwrap()[&f.group];
+        assert_eq!(read.progress.reached, Reached::Start);
     }
 
     /// Runs a real header crawl under the tuner and returns every limit it chose.

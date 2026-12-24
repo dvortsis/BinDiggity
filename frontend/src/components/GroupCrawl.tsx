@@ -72,7 +72,7 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
       }
       return { options: { range_start: start, range_end: end, ...limitOption } };
     }
-    return { options: { ...(scope === "full" ? { backfill: true, initial_window: 0 } : {}), ...limitOption } };
+    return { options: { ...(scope === "full" ? { backfill: true, initial_window: 0 } : { refresh: true }), ...limitOption } };
   }
   const checked = check();
   const problem = "problem" in checked ? checked.problem : "";
@@ -102,7 +102,7 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
         {!available && <option value="">Choose a provider</option>}
         {providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
       <label>What to crawl <select value={scope} disabled={op.busy} onChange={e => change(() => setScope(e.target.value as Scope))}>
-        {group.followed && <option value="new">New since last crawl</option>}
+        {group.followed && <option value="new">New posts, then older ones</option>}
         <option value="newest">Newest headers</option><option value="dates">Dates</option>
         <option value="range">Article range</option><option value="full">Full group</option>
       </select></label>
@@ -177,7 +177,7 @@ function CrawlSize({ client, groupName, follow, options }: {
 
 function describe(estimate: CrawlEstimateDto, stopAt?: number) {
   const { headers, seconds, catalog_bytes, catalog_total_bytes, volume_free_bytes } = estimate;
-  if (headers === 0) return "There are no new headers to read.";
+  if (headers === 0) return "There are no headers left to read.";
   const after = catalog_total_bytes + catalog_bytes;
   return [
     `${headers.toLocaleString()} header${headers === 1 ? "" : "s"}, estimated at ${seconds < 60 ? "under a minute" : `about ${roughDuration(seconds)}`} and ${formatBytes(catalog_bytes)}.`,

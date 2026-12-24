@@ -198,6 +198,14 @@ pub fn disk_is_low(path: &Path) -> bool {
     volume_space(path).is_ok_and(|(_, free)| free < LOW_DISK_BYTES)
 }
 
+/// Reading older posts ends earlier: one crawl can still add about 2 GB after this check.
+const HISTORY_DISK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Whether the volume holding the catalog has room for more older posts.
+pub fn room_for_history(free_bytes: u64) -> bool {
+    free_bytes >= HISTORY_DISK_BYTES
+}
+
 /// Tables whose IDs span more than this are counted from a sample.
 const EXACT_COUNT_IDS: i64 = 5_000_000;
 
@@ -938,7 +946,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
     let mut settings: Vec<SettingEntry> = select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','catalog_rejoin_early_parts','catalog_grouping_rules','catalog_compact_speed') ORDER BY key",
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','crawl_read_back','catalog_rejoin_early_parts','catalog_grouping_rules','catalog_compact_speed') ORDER BY key",
             &[],
         )?;
     settings.extend(unchanged_settings(&settings));
@@ -1325,6 +1333,7 @@ pub fn restore_tier_a_bundle(
                 | "legacy_file_job_retry_floor"
                 | super::backup_upkeep::STATUS_KEY
                 | crate::catalog::RETENTION_KEY
+                | crate::jobs::schedule::READ_BACK_KEY
                 | crate::catalog::REJOIN_KEY
                 | crate::catalog::GROUPING_RULES_KEY
         ) {
