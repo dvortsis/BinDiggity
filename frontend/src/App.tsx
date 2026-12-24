@@ -10,7 +10,7 @@ import { AppShell, isBrowseSection, LIBRARY_SECTIONS, type WorkspaceSection } fr
 import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
 import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "./components/BrowseView";
-import { publicationKey } from "./components/browseCatalog";
+import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
 import { MediaViewerDialog } from "./components/MediaViewerDialog";
@@ -329,15 +329,15 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const threadPreferences = useThreadLevels(client, autoLoad, setStatus);
   const setPageSize = useCallback((page_size: number) => setQuery(previous => ({ ...previous, ast: { ...previous.ast, page_size } })), []);
   const { pageSize, savePageSize } = usePageSizePreference(client, autoLoad, setPageSize, setStatus);
-  const [catalogUpdatePending, setCatalogUpdatePending] = useState(false);
   const [facetRevision, setFacetRevision] = useState(0);
   const contentTypeCounts = useContentTypeCounts(client, autoLoad, query, facetRevision);
+  const page = useBrowsePage(client, query, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
+  const { refresh: refreshPage } = page;
   const markCatalogUpdated = useCallback(() => {
-    setCatalogUpdatePending(true);
+    refreshPage?.();
     setFacetRevision(revision => revision + 1);
-  }, []);
-  const page = useBrowsePage(client, query, setResultStatus, autoLoad);
-  const snapshot = selectionQueryKey(query) + "/" + publicationKey(page.result?.meta);
+  }, [refreshPage]);
+  const snapshot = selectionQueryKey(query) + "/" + policyKey(page.result?.meta);
   const [selection, setSelection] = useState<{ snapshot: string; ids: readonly DecimalId[] } | null>(null);
   const selected = selection?.snapshot === snapshot ? selection.ids : [];
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -455,14 +455,13 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     else { setTransferTab(tab); navigate("downloads"); }
   }
   function viewJob(id: DecimalId) { showTransfers("Queue"); setDownloadFilter(false); setFocusJob(id); }
-  function changeQuery(next: BrowseQuery) { setCatalogUpdatePending(false); setItem(null); setInspectorOpen(false); setSelection(null); setQuery(next); }
+  function changeQuery(next: BrowseQuery) { setItem(null); setInspectorOpen(false); setSelection(null); setQuery(next); }
   function browseScope(scope: QueryScope, type = query.ast.content_type) {
     changeQuery({ ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null });
     const target = isBrowseSection(section) ? section : "discover";
     leave(target); setSection(target);
   }
   function catalogChanged() {
-    setCatalogUpdatePending(false);
     setFacetRevision(revision => revision + 1);
     page.retry();
     void hidden.refresh();
@@ -543,7 +542,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={viewJob}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
-    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, catalogUpdatePending }}
+    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts }} catalogTick={facetRevision}
       showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
       toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
       onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={setPresentation} groups={groups.data?.groups ?? []}

@@ -188,7 +188,15 @@
 .media-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .media-filters > :is(legend, p) { grid-column: 1 / -1; }
 .media-filters > p { margin: 0; font-size: .8125rem; }
-.update-note { display: flex; align-items: center; gap: var(--space-3); margin-block-end: var(--space-2); padding: 6px 12px; border-radius: 8px; background: var(--accent-soft); font-size: .9rem; }
+/* Floats over the list, so that it moves nothing when it appears. */
+.new-rows { position: sticky; inset-block-start: calc(var(--page-bar-height, 0px) + 8px); z-index: 2; display: flex; justify-content: center; height: 0; }
+/* Below the column names, which stick to the top too. */
+.new-rows[data-rows] { inset-block-start: calc(var(--page-bar-height, 0px) + 44px); }
+/* In a small window the title scrolls away, so the bar ends higher. */
+@media (width < 768px), (height < 640px) {
+  .new-rows, .new-rows[data-rows] { inset-block-start: calc(var(--page-bar-height, 0px) - var(--page-title-height, 0px) - var(--canvas-padding) + 8px); }
+}
+.new-rows button { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding-inline: 14px; border-radius: 999px; box-shadow: 0 4px 16px rgb(10 14 30 / 30%); font-weight: 600; }
 .size-slider { display: grid; gap: 6px; font-size: .875rem; font-weight: 600; }
 .size-slider > span { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .size-slider input { flex: 1; min-width: 8rem; min-height: 24px; }
@@ -319,7 +327,7 @@
 .results-table .col-select input { display: inline-grid; vertical-align: middle; }
 .results-table .col-size { text-align: end; }
 .results-table td:is(.col-type, .col-size, .col-posted, .col-sender) { color: var(--muted); font-size: .875rem; }
-.results-table .group-row-heading th { height: 44px; padding-block-start: 12px; font-weight: 650; background: var(--surface); }
+.results-table .group-row-heading > * { height: 44px; padding-block-start: 12px; font-weight: 650; background: var(--surface); }
 .sort-head { min-height: 28px; padding: 0; gap: 4px; border: 0; background: transparent; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; }
 main .sort-head:not(:disabled):hover { background: transparent; color: var(--text); }
 [aria-sort] > .sort-head { color: var(--text); }
