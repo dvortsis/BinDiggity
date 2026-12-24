@@ -1,6 +1,6 @@
 runtime_path,source_master,width,height,bytes,budget_bytes,sha256,approved_placement
 frontend/public/branding/favicons/apple-touch-icon.png,docs/assets/branding/platform/apple-touch-icon.png,180,180,9201,30000,c8473d502e558c647741decc07dc1ea9f94a197b5e11dcf660f4a056b832285e,HTML apple-touch-icon
-frontend/public/branding/favicons/favicon-192.png,docs/assets/branding/favicons/favicon-192.png,192,192,7741,30000,6f7ee655d466874de7c7c79f3af24d180620e6b7456639bd7c01b7f0010f6d65,HTML icon 192x192
+frontend/public/branding/favicons/favicon-192.png,docs/assets/branding/favicons/favicon-192.png,192,192,7741,30000,6f7ee655d466874de7c7c79f3af24d180620e6b7456639bd7c01b7f0010f6d65,HTML icon 192x192; mark in the phone header and beside a collapsed rail
 frontend/public/branding/favicons/favicon-32.png,docs/assets/branding/favicons/favicon-32.png,32,32,2309,30000,8c722e77cf912d7db3dd1c5cd3dd4fdbaee3b46fbe567c58e6a1579589f130ec,HTML icon 32x32
 frontend/public/branding/favicons/favicon.ico,docs/assets/branding/favicons/favicon.ico,48,48,7683,30000,d0f4828a77a24db0fdeccc73226293b9d346e7579ce5abe631e66057baffe992,HTML shortcut icon
 frontend/public/branding/file-types/7z-64.png,docs/assets/branding/file-types/7z-64.png,64,64,4489,30000,72be5fad95398bac9d121b5668bfa2e89a34796d0f6cca3c40bdceabdf5c1c0f,Optional archive badge (Show file type icons)
@@ -17,7 +17,6 @@ frontend/public/branding/illustrations/08-connection-problem.webp,docs/assets/br
 frontend/public/branding/illustrations/09-authentication-security.webp,docs/assets/branding/in-app-illustrations/09-authentication-security.png,720,540,74326,120000,6edf5c47155ce1e35eac2d22984b4415e1c88d73e4eecd4a13c3504be551f1d1,AuthGate sign-in/unlock panel
 frontend/public/branding/logos/about-logo.webp,docs/assets/branding/application/about-logo.png,420,420,26552,30000,2a56f44e22b75c10c2fdbd744ef9796ccd88843f3afb3dd062c32d8b5489f146,Settings -> About
 frontend/public/branding/logos/horizontal.webp,docs/assets/branding/logos/horizontal.png,520,168,24040,30000,b29ddc5746fda01f3d031bcf81d5e32481bf3bc14e473b7b0dbed121483e7ed2,Settings -> About (Modern/Minimal/Futuristic skins)
-frontend/public/branding/logos/pixel-mark.png,docs/assets/branding/logos/pixel-mark.png,64,64,835,30000,1d0614cbf0e29a76d83ca3d811f39c7af4adb0bc2ad968b9041c90c55ea734ea,Persistent workspace rail/header brand mark
 frontend/public/branding/logos/retro-horizontal.webp,docs/assets/branding/logos/retro-horizontal.png,520,174,27654,30000,c7f7afaa59d66cede82b4b60d156d0174c29816565915189e5d7b66edb6c0008,Header brand + Settings -> About (90s Retro & Retro-Futuristic skins)
 frontend/public/branding/logos/splash-1600x900.webp,docs/assets/branding/application/splash-1600x900.png,1280,720,105308,120000,68904a9303406d0f5c15f0800a6e6c007f96f652fe52b0ff97c44e296b9be950,Pre-workspace Splash (scaled 1280x720 derivative)
 frontend/public/branding/logos/wordmark-compact.webp,docs/assets/branding/logos/wordmark-compact.png,334,133,12636,30000,658e24fb6e1d648427465ee2a009f5091e68a0a3982107a2fe1edbb8801ca233,Pre-workspace AuthGate / About compact wordmark

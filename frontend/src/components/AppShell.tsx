@@ -223,7 +223,7 @@ export function AppShell(props: AppShellProps) {
         <img className="brand-logo brand-logo-default" src="/branding/logos/horizontal.webp" alt="" width="520" height="168" />
         <img className="brand-logo brand-logo-retro" src="/branding/logos/retro-horizontal.webp" alt="" width="520" height="174" />
         <span className="brand-tagline" aria-hidden="true"><b>No diggity. Just binaries.</b><i>Dig where others don’t.</i></span>
-        <img className="brand-mark" src="/branding/logos/pixel-mark.png" alt="" width="28" height="28" />
+        <img className="brand-mark" src="/branding/favicons/favicon-192.png" alt="" width="44" height="44" />
       </div>
       <form className="catalog-search" role="search" onSubmit={e => { e.preventDefault(); if (!browsing) navigate("discover"); props.onSearch(searchText.trim()); }}>
         <button type="submit" aria-label="Search catalog"><SearchIcon size={18} /></button>

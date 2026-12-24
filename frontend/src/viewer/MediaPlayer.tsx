@@ -37,14 +37,13 @@ export function MediaPlayer(props: MediaPlayerProps) {
 
 function StatusLine({ status, note }: { status: PlaybackStatus; note?: string }) {
   return <p className="playback-status" data-status={status} role="status">
-    <strong>{STATUS_LABELS[status]}</strong>{note && <span>{note}</span>}</p>;
+    {!(status === "unavailable" && note) && <strong>{STATUS_LABELS[status]}</strong>}{note && <span>{note}</span>}</p>;
 }
 
-/** Names the reason media did not load. The media element itself only reports that it failed. */
+/** Names the reason a picture did not load. The image element itself only reports that it failed. */
 async function failureReason(client: ApiClient, file: FileRowDto): Promise<{ status: PlaybackStatus; note?: string }> {
   try {
-    const plan = await client.getPlaybackPlan(file.file_id, supportedCodecs(), true);
-    if (plan.status === "blocked" || plan.status === "unavailable") return { status: plan.status, note: plan.reason ?? undefined };
+    await client.checkMedia(file.file_id);
     return { status: "failed", note: "The file could not be displayed." };
   } catch (err) {
     if (err instanceof ApiError && err.status === 403) return { status: "blocked", note: err.message };
@@ -353,7 +352,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       }} onSeek={seekGenerated} video={video}>{menus}</GeneratedControls>}
     {source?.mode === "direct" && !failed && menus && <div className="player-options">{menus}</div>}
     {failed ? <div role="alert" className="media-failure"><p>Media unavailable.</p>
-      <p><strong>{STATUS_LABELS[status]}</strong>{note && " · " + note}</p>
+      <p>{!(status === "unavailable" && note) && <strong>{STATUS_LABELS[status]}{note && " · "}</strong>}{note}</p>
       <div className="row-inline"><button type="button" disabled={busy} onClick={() => {
         setStatus("preparing"); setNote("");
         if (startsDirect && !plan) open({ mode: "direct", url: client.mediaUrl(file.file_id) });

@@ -119,7 +119,7 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
         disabled={op.busy} onConfirm={() => transition("cancelJob")} />}
       {canRetry && <button type="button" aria-label={`Retry job ${id}`} disabled={op.busy}
         onClick={() => transition("retryJob")}><RefreshIcon size={16} />Retry</button>}
-      <RowToggle label={`Job details for ${title}`} open={open} onToggle={() => setOpen(!open)} />
+      <RowToggle title="Job details" label={`Job details for ${title}`} open={open} onToggle={() => setOpen(!open)} />
     </div>
     {hasFailure && <p className="job-error" role="note"><AlertIcon size={16} /> {jobFailureText(job)}</p>}
     {open && <div className="job-details">
@@ -149,8 +149,8 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
 }
 
 /** Opens the details below a row. */
-function RowToggle({ label, open, onToggle }: { label: string; open: boolean; onToggle: () => void }) {
-  return <button type="button" className="icon-button row-toggle" title="Details" aria-label={label} aria-expanded={open} onClick={onToggle}>
+function RowToggle({ label, title = "Details", open, onToggle }: { label: string; title?: string; open: boolean; onToggle: () => void }) {
+  return <button type="button" className="icon-button row-toggle" title={title} aria-label={label} aria-expanded={open} onClick={onToggle}>
     {open ? <ChevronUpIcon size={18} /> : <ChevronDownIcon size={18} />}</button>;
 }
 

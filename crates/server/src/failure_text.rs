@@ -113,7 +113,7 @@ fn sentence(text: &str) -> String {
 
 /// Explains why a download failed. `progress` is where it stopped.
 pub(crate) fn download(err: &ContractError, progress: &DownloadProgress) -> String {
-    const ADVICE: &str = "Try PAR2 repair or a supplemental NZB in Job Details, or add another provider and select Retry.";
+    const ADVICE: &str = "Open this job's details to try PAR2 repair or to add another NZB. You can also add another provider and select Retry.";
     if let Some(text) = intact(err) {
         return text;
     }
@@ -165,6 +165,15 @@ pub(crate) fn response(err: &ContractError) -> String {
     }
 }
 
+/// Names the user's own setting that caused this stop, when one did.
+pub(crate) fn own_setting(err: &ContractError) -> Option<&'static str> {
+    let ContractError::Persistence(m) = err else {
+        return None;
+    };
+    let (_, text) = LIMITS.iter().find(|(detail, _)| m.contains(detail))?;
+    Some(text)
+}
+
 /// Explains a failure without knowing which work it stopped.
 pub(crate) fn common(err: &ContractError) -> String {
     if let Some(text) = intact(err) {
@@ -175,10 +184,8 @@ pub(crate) fn common(err: &ContractError) -> String {
     {
         return DOWNLOAD_FIRST_TEXT.to_owned();
     }
-    if let ContractError::Persistence(m) = err
-        && let Some((_, text)) = LIMITS.iter().find(|(detail, _)| m.contains(detail))
-    {
-        return (*text).to_owned();
+    if let Some(text) = own_setting(err) {
+        return text.to_owned();
     }
     match (classify(err), err) {
         (FailureClass::SourceAbsent, _) => {

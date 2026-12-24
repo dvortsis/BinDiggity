@@ -152,7 +152,7 @@ it("maps every runtime branding file to one budgeted, verified manifest entry", 
   const csv = readFileSync(join(root, "docs/assets/branding/runtime-manifest.csv"), "utf8");
   const [header, ...rows] = csv.trimEnd().split(/\r?\n/);
   expect(header).toBe("runtime_path,source_master,width,height,bytes,budget_bytes,sha256,approved_placement");
-  expect(rows).toHaveLength(23);
+  expect(rows).toHaveLength(22);
   const paths = rows.map(row => {
     const [path, master, width, height, bytes, declaredBudget, sha256, ...placement] = row.split(",");
     expect(master).toMatch(/^docs\/assets\/branding\//);

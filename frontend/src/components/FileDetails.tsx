@@ -69,13 +69,17 @@ export function thumbnailEdge(width: number, pixelRatio = window.devicePixelRati
 
 /** `width` is about how wide the picture is shown, in CSS pixels. */
 export function PhotoThumbnail({ client, file, width }: { client: ApiClient; file: FileRowDto; width: number }) {
-  const [failedUrl, setFailedUrl] = useState("");
+  const [failed, setFailed] = useState<readonly string[]>([]);
   const [loadedId, setLoadedId] = useState<DecimalId | null>(null);
-  const url = client.thumbnailUrl(file.file_id, thumbnailEdge(width));
-  if (failedUrl === url) return <span className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span>;
+  const edge = thumbnailEdge(width);
+  const wanted = client.thumbnailUrl(file.file_id, edge);
+  // A list may have stored the smaller size already, which is better than nothing.
+  const smaller = edge === 512 ? client.storedThumbnailUrl(file.file_id, 256) : wanted;
+  const url = failed.includes(wanted) ? smaller : wanted;
+  if (failed.includes(url)) return <span className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span>;
   return <span className="media-tile">
     <img loading="lazy" className="photo-thumbnail" src={url} alt={fileName(file)} data-loaded={loadedId === file.file_id || undefined}
-      onLoad={() => setLoadedId(file.file_id)} onError={() => setFailedUrl(url)} />
+      onLoad={() => setLoadedId(file.file_id)} onError={() => setFailed(urls => [...urls, url])} />
     {file.extension?.replace(/^\./, "").toLowerCase() === "gif" && <span className="badge tile-badge" aria-hidden="true">GIF</span>}
   </span>;
 }

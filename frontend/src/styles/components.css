@@ -21,7 +21,7 @@ button {
   cursor: pointer;
   transition: background-color .12s, border-color .12s, box-shadow .12s, transform .12s;
 }
-button svg { flex: none; }
+svg { flex: none; }
 button:not(:disabled):hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 5%, var(--surface)); }
 button:disabled { cursor: not-allowed; color: var(--muted); background: var(--surface-alt); border-color: var(--border-soft); opacity: .75; }
 textarea { width: 100%; resize: vertical; }
