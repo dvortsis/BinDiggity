@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { ContentType, DurableJobDto, ProviderDto } from "../contracts";
 import { SKINS, type AppearancePreferences, type SkinId } from "../skins";
 import { ThemeOptions } from "./ThemesSettings";
 import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, RulesIcon, SettingsIcon, SearchIcon,
   PanelLeftIcon, PaletteIcon, LogOutIcon, HomeIcon, ImageIcon, VideoIcon, ArchiveIcon, BellIcon, UserIcon,
-  ChevronDownIcon, CheckCircleIcon, AlertIcon, KeyboardIcon } from "./Icons";
+  ChevronDownIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, KeyboardIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
+import { JumpButtons } from "./JumpButtons";
+import { summarizeCrawls } from "./crawlProgress";
+import { clearRecentSearches, recentSearches, rememberSearch } from "./recentSearches";
+import { ResizeHandle } from "./ResizeHandle";
+import { parseSize, useStored } from "./stored";
 import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { editableTarget, ignoreKey, openPopover, useMediaQuery, MODAL_SELECTOR } from "./interaction";
 
@@ -67,6 +72,14 @@ export interface AppShellProps {
   inspectorOpen: boolean;
   onInspectorChange: (open: boolean) => void;
   pageAside?: ReactNode;
+  /** The menu bar of the page. It stays in view while the results scroll. */
+  toolbar?: ReactNode;
+  /** The same menus as icons in the bar at the very top, while the menu bar is collapsed. */
+  topTools?: ReactNode;
+  toolbarCollapsed?: boolean;
+  /** Names the list on the page. Another list begins at its top, and a return to the same one finds its place. */
+  scrollKey?: string;
+  onToolbarCollapsedChange?: (collapsed: boolean) => void;
   drawer?: ReactNode;
   overlays?: ReactNode;
   children: ReactNode;
@@ -88,6 +101,63 @@ function useActivityLog(message: string) {
 }
 
 function plural(n: number, word: string) { return `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`; }
+
+/** The preview pane keeps this width, and leaves the results at least this much. `layout.css` holds the same numbers. */
+const PANE_MIN = 300, RESULTS_MIN = 480, PAGE_EDGE = 48;
+const shellRight = (handle: HTMLElement) => handle.parentElement!.getBoundingClientRect().right;
+function paneLimits(handle: HTMLElement) {
+  const shell = handle.parentElement!;
+  const overlay = shell.dataset.inspectorOverlay === "true";
+  const beside = overlay ? PAGE_EDGE : RESULTS_MIN + (shell.querySelector<HTMLElement>(".nav-rail")?.offsetWidth ?? 0);
+  return [PANE_MIN, Math.max(PANE_MIN, shell.clientWidth - beside)] as const;
+}
+
+/** Tells the style sheet how high the fixed menu bar is, and whether results have scrolled below it. */
+function usePageBar(main: React.RefObject<HTMLElement | null>, bar: React.RefObject<HTMLElement | null>) {
+  useLayoutEffect(() => {
+    const scroller = main.current!, element = bar.current!;
+    const measure = () => {
+      scroller.style.setProperty("--page-bar-height", element.offsetHeight + "px");
+      scroller.style.setProperty("--page-title-height", (element.querySelector<HTMLElement>(".page-header")?.offsetHeight ?? 0) + "px");
+    };
+    const scrolled = () => { scroller.toggleAttribute("data-scrolled", scroller.scrollTop > 0); };
+    measure(); scrolled();
+    scroller.addEventListener("scroll", scrolled, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(element);
+    return () => { scroller.removeEventListener("scroll", scrolled); observer?.disconnect(); };
+  }, [main, bar]);
+}
+
+const RETURN_FRAMES = 20;
+
+/** Remembers how far the results were scrolled while another page is open. */
+function useScrollPlace(main: React.RefObject<HTMLElement | null>, key: string, results: boolean) {
+  const place = useRef({ key: "", top: 0 });
+  useLayoutEffect(() => {
+    const scroller = main.current!;
+    const top = results && place.current.key === key ? place.current.top : 0;
+    scroller.scrollTop = top;
+    if (!results) return;
+    place.current = { key, top };
+    // A long list first guesses its height and measures it as it is drawn, so the place may not exist yet.
+    let frames = top ? RETURN_FRAMES : 0, frame = 0;
+    const settle = () => {
+      if (Math.abs(scroller.scrollTop - top) > 1) scroller.scrollTop = top;
+      frame = --frames > 0 ? requestAnimationFrame(settle) : 0;
+    };
+    if (frames) frame = requestAnimationFrame(settle);
+    const remember = () => { if (!frame) place.current = { key, top: scroller.scrollTop }; };
+    const stop = () => { cancelAnimationFrame(frame); frame = 0; };
+    scroller.addEventListener("scroll", remember, { passive: true });
+    for (const type of ["wheel", "pointerdown", "keydown"]) scroller.addEventListener(type, stop, { passive: true });
+    return () => {
+      stop();
+      scroller.removeEventListener("scroll", remember);
+      for (const type of ["wheel", "pointerdown", "keydown"]) scroller.removeEventListener(type, stop);
+    };
+  }, [main, key, results]);
+}
 
 export function AppShell(props: AppShellProps) {
   const { section, onSectionChange, appearance, onAppearanceChange, onInspectorChange } = props;
@@ -114,13 +184,18 @@ export function AppShell(props: AppShellProps) {
   const narrow = useMediaQuery("(width < 768px)");
   const collapsed = railPreference === "auto" ? autoCompact : railPreference === "collapsed";
   const [summaryOpen, setSummaryOpen] = useState(false);
+  const main = useRef<HTMLElement>(null);
+  const pageBar = useRef<HTMLDivElement>(null);
+  const collapsedBar = !!props.toolbar && !!props.toolbarCollapsed;
+  usePageBar(main, pageBar);
+  useScrollPlace(main, props.scrollKey ?? section, browsing);
+  // Null follows the window width.
+  const [paneWidth, setPaneWidth] = useStored("bindiggity.previewPaneWidth", parseSize);
   const inspectorOverlay = inspector && (overlayWidth || (collapsed ? tightCollapsed : tightWithRail)) && !railOpen;
   const covered = railOpen || inspectorOverlay;
   const current = WORKSPACE_SECTIONS.find(s => s.id === section)!;
   const activeJobs = props.jobs?.filter(job => job.state === "running" || job.state === "queued").length;
-  const crawls = props.jobs?.filter(job => job.kind === "header_crawl");
-  const runningCrawls = crawls?.filter(job => job.state === "running").length ?? 0;
-  const queuedCrawls = crawls?.filter(job => job.state === "queued").length ?? 0;
+  const crawl = useMemo(() => summarizeCrawls(props.jobs), [props.jobs]);
   const enabledProviders = props.providers?.filter(p => p.role !== "disabled").length ?? 0;
   const providersHealthy = !!props.providers && enabledProviders > 0 && props.offlineMode === false;
   const primaryProvider = props.providers?.find(p => p.role === "primary") ?? props.providers?.find(p => p.role !== "disabled");
@@ -128,19 +203,23 @@ export function AppShell(props: AppShellProps) {
   const providerDetail = props.providers === null ? (props.providersError ? "Providers unavailable" : "Loading providers")
     : props.providers.length ? `${enabledProviders} of ${props.providers.length} enabled` : "No provider configured";
   const crawlDetail = props.jobsError ? "Crawls unavailable" : props.jobs === null ? "Loading crawls"
-    : [runningCrawls ? plural(runningCrawls, "running crawl") : "Crawls idle",
-      queuedCrawls && `${queuedCrawls} queued${props.pauseAll ? " · paused" : ""}`].filter(Boolean).join(" · ");
+    : [!crawl.running ? "Crawls idle" : crawl.total !== null ? `${crawl.done.toLocaleString()} of ${crawl.total.toLocaleString()}`
+      : crawl.done ? `${crawl.done.toLocaleString()} headers` : "Starting",
+      crawl.running > 1 && `${crawl.running} groups`,
+      crawl.queued > 0 && `${crawl.queued.toLocaleString()} queued${props.pauseAll ? " · paused" : ""}`].filter(Boolean).join(" · ");
+  const pageTitle = [crawl.percent !== null && `${crawl.percent}%`, current.title, "BinDiggity"].filter(Boolean).join(" · ");
+  useEffect(() => { document.title = pageTitle; }, [pageTitle]);
   const sessionLabel = props.sessionMode === "docker" ? "Docker session" : "Local session";
 
   const navigate = useCallback((id: WorkspaceSection) => {
     setRailOpen(false);
     onSectionChange(id);
-    requestAnimationFrame(() => heading.current?.focus());
+    requestAnimationFrame(() => heading.current?.focus({ preventScroll: true }));
   }, [onSectionChange]);
   const shownSection = useRef(section);
   useLayoutEffect(() => {
     // Not on the first page: nobody has moved yet, and the ring around the title would only puzzle.
-    if (shownSection.current !== section) heading.current?.focus();
+    if (shownSection.current !== section) heading.current?.focus({ preventScroll: true });
     shownSection.current = section;
   }, [section]);
   const closeRail = useCallback(() => {
@@ -148,7 +227,7 @@ export function AppShell(props: AppShellProps) {
     requestAnimationFrame(() => {
       const trigger = mobileButton.current;
       if (trigger?.isConnected && !trigger.closest("[inert], [hidden]")) trigger.focus();
-      if (document.activeElement !== trigger) heading.current?.focus();
+      if (document.activeElement !== trigger) heading.current?.focus({ preventScroll: true });
     });
   }, []);
   function toggleRail() {
@@ -157,6 +236,15 @@ export function AppShell(props: AppShellProps) {
       else { onInspectorChange(false); setRailOpen(true); }
     } else setRailPreference(collapsed ? "expanded" : "collapsed");
   }
+  function toggleToolbar() { props.onToolbarCollapsedChange?.(!props.toolbarCollapsed); }
+  const wasCollapsed = useRef(collapsedBar);
+  useLayoutEffect(() => {
+    // The button that was used is gone. The one that undoes it takes the focus.
+    if (wasCollapsed.current !== collapsedBar && document.activeElement === document.body) {
+      document.querySelector<HTMLElement>("[data-toolbar-toggle]")?.focus();
+    }
+    wasCollapsed.current = collapsedBar;
+  }, [collapsedBar]);
   useEffect(() => {
     if (!railOpen) return;
     if (!narrow) { setRailOpen(false); return; }
@@ -181,6 +269,7 @@ export function AppShell(props: AppShellProps) {
         else if (e.key === "/" && !e.shiftKey) setDialog("search");
         else if (e.key === "?") setDialog("shortcuts");
         else if (browsing && e.key === "i" && !e.shiftKey) onInspectorChange(!inspector);
+        else if (props.toolbar && e.key === "t" && !e.shiftKey) toggleToolbar();
         else return;
       } else return;
       e.preventDefault();
@@ -189,6 +278,14 @@ export function AppShell(props: AppShellProps) {
     return () => document.removeEventListener("keydown", shortcut);
   });
 
+  function search(literal: string) {
+    rememberSearch(literal);
+    if (!browsing) navigate("discover");
+    props.onSearch(literal);
+  }
+  const recent = dialog === "commands" || dialog === "search" ? recentSearches() : [];
+  const recentCommands: PaletteCommand[] = recent.map(text => ({ label: `Search again for “${text}”`, kind: "Recent search", icon: SearchIcon, run: () => search(text) }));
+  if (recent.length) recentCommands.push({ label: "Clear recent searches", kind: "Action", icon: CloseIcon, run: clearRecentSearches });
   const commands: PaletteCommand[] = [
     ...WORKSPACE_SECTIONS.map(s => ({ label: s.label, kind: "Page", icon: s.icon, shortcut: s.shortcut, keywords: [s.title, s.shortcut].filter(Boolean).join(" "), run: () => navigate(s.id) })),
     { label: "Search files", kind: "Search", icon: SearchIcon, shortcut: "/", run: () => setDialog("search") },
@@ -198,6 +295,7 @@ export function AppShell(props: AppShellProps) {
     { label: props.pauseAll ? "Resume all work" : "Pause all work", kind: "Action", icon: SettingsIcon, disabled: props.pauseAll === undefined || props.switchPending, run: () => props.onSwitch("pause_all", !props.pauseAll) },
     { label: "Show or hide the navigation", kind: "Action", icon: PanelLeftIcon, shortcut: "[", run: toggleRail },
     { label: "Show or hide the details panel", kind: "Action", icon: PanelLeftIcon, shortcut: "i", keywords: "inspector", run: () => { if (!browsing) navigate("discover"); onInspectorChange(!inspector); } },
+    ...(props.toolbar ? [{ label: collapsedBar ? "Show the full menu bar" : "Collapse the menu bar", kind: "Action", icon: collapsedBar ? ChevronDownIcon : ChevronUpIcon, shortcut: "t", keywords: "toolbar filters icons", run: toggleToolbar }] : []),
     { label: "Keyboard shortcuts", kind: "Help", icon: KeyboardIcon, shortcut: "?", run: () => setDialog("shortcuts") },
   ];
   function railButton(s: SectionDefinition) {
@@ -212,7 +310,8 @@ export function AppShell(props: AppShellProps) {
       {showCount && <span className="rail-count" data-attention={!library || undefined}>{count.toLocaleString()}</span>}</button>;
   }
   return <div className="app-shell" data-rail-collapsed={collapsed} data-rail-open={railOpen} data-inspector-open={inspector}
-    data-inspector-overlay={inspectorOverlay}>
+    data-inspector-overlay={inspectorOverlay} data-toolbar-collapsed={collapsedBar || undefined}
+    data-pane-sized={paneWidth !== null || undefined} style={paneWidth === null ? undefined : { "--pane-width": paneWidth + "px" } as CSSProperties}>
     <a className="skip-link" href="#main-results" inert={covered}>Skip to results</a>
     {railOpen && <div className="rail-backdrop" onClick={closeRail} />}
     {inspectorOverlay && <div className="inspector-backdrop" onClick={() => onInspectorChange(false)} />}
@@ -225,21 +324,23 @@ export function AppShell(props: AppShellProps) {
         <span className="brand-tagline" aria-hidden="true"><b>No diggity. Just binaries.</b><i>Dig where others don’t.</i></span>
         <img className="brand-mark" src="/branding/favicons/favicon-192.png" alt="" width="44" height="44" />
       </div>
-      <form className="catalog-search" role="search" onSubmit={e => { e.preventDefault(); if (!browsing) navigate("discover"); props.onSearch(searchText.trim()); }}>
+      <form className="catalog-search" role="search" onSubmit={e => { e.preventDefault(); search(searchText.trim()); }}>
         <button type="submit" aria-label="Search catalog"><SearchIcon size={18} /></button>
         <input type="search" aria-label="Search" value={searchText} onChange={e => setSearchText(e.target.value)}
           placeholder="Search file names and subjects" />
         <button type="button" className="kbd-chip" aria-label="Search or run a command" onClick={() => setDialog("commands")} title="Command palette (Ctrl+K)"><kbd className="kbd-chip-text">Ctrl K</kbd></button>
       </form>
+      {props.topTools}
       <div className="status-widgets">
         <button type="button" className="status-widget" data-state={providersHealthy ? "ok" : "attention"} onClick={props.onProviders}
           title="Provider settings" aria-label={`Providers: ${providerDetail}`}>
           <span className="status-icon">{providersHealthy ? <CheckCircleIcon /> : <AlertIcon />}</span>
           <span><strong>Providers</strong><small>{providerDetail}</small></span></button>
-        <button type="button" className="status-widget" data-state={runningCrawls ? "busy" : "idle"} onClick={() => navigate("queue")}
-          title="Open the queue" aria-label={`Crawl: ${crawlDetail}`}>
-          <span className="crawl-ring" aria-hidden="true" />
-          <span><strong>Crawl</strong><small>{crawlDetail}</small></span></button>
+        <button type="button" className="status-widget crawl-widget" data-state={crawl.running ? "busy" : "idle"} data-measured={crawl.percent !== null || undefined}
+          style={crawl.percent === null ? undefined : { "--crawled": crawl.percent + "%" } as CSSProperties} onClick={() => navigate("queue")}
+          title={["Open the queue", ...crawl.lines].join("\n")} aria-label={`Crawl: ${crawl.percent === null ? "" : crawl.percent + "%, "}${crawlDetail}`}>
+          <span className="crawl-ring" aria-hidden="true">{crawl.percent !== null && <b>{crawl.percent}</b>}</span>
+          <span><strong>Crawl{crawl.percent !== null && ` ${crawl.percent}%`}</strong><small>{crawlDetail}</small></span></button>
       </div>
       <button type="button" className="session-button" popoverTarget={sessionId} title="Session and appearance" aria-label={sessionLabel}>
         <span className="avatar" aria-hidden="true"><UserIcon size={18} /></span>
@@ -278,13 +379,19 @@ export function AppShell(props: AppShellProps) {
       <button type="button" className="rail-collapse" title="Toggle navigation [" aria-label={railOpen ? "Close navigation" : collapsed ? "Expand navigation" : "Collapse navigation"}
         aria-expanded={railOpen || !collapsed} onClick={toggleRail}><PanelLeftIcon /><span className="rail-label">{railOpen ? "Close" : "Collapse"}</span></button>
     </nav>
-    <main id="main-results" tabIndex={-1} inert={covered} data-section={section}>
-      <header className="page-header">
-        <div className="page-heading"><h1 ref={heading} tabIndex={-1}>{current.title}</h1><p>{current.subtitle}</p></div>
-        {props.pageAside}
-      </header>
+    <main id="main-results" ref={main} tabIndex={-1} inert={covered} data-section={section}>
+      <div className="page-bar" ref={pageBar} data-fixed={props.toolbar ? "" : undefined}>
+        <header className="page-header">
+          <div className="page-heading"><h1 ref={heading} tabIndex={-1}>{current.title}</h1><p>{current.subtitle}</p></div>
+          {props.pageAside}
+        </header>
+        {props.toolbar}
+      </div>
       {props.children}
     </main>
+    {!covered && <JumpButtons scroller={main} watch={section} />}
+    {inspector && !railOpen && <ResizeHandle className="pane-handle" label="Width of the preview pane" orientation="vertical" direction={-1}
+      measure={handle => shellRight(handle) - handle.getBoundingClientRect().left} limits={paneLimits} onResize={setPaneWidth} />}
     {inspector && !railOpen && props.drawer}
     <footer className="status-footer" inert={covered}>
       <details className="footer-summary" open={!narrow || summaryOpen}
@@ -309,8 +416,8 @@ export function AppShell(props: AppShellProps) {
     <div className="visually-hidden" role="status" aria-live="polite">{props.resultMessage}</div>
     {covered && <div className="visually-hidden" role="status" aria-live="polite">{props.statusMessage}</div>}
     {props.overlays}
-    {(dialog === "commands" || dialog === "search") && <CommandPalette key={dialog} commands={commands} searchMode={dialog === "search"}
-      onSearch={literal => { if (!browsing) navigate("discover"); props.onSearch(literal); }} onClose={() => setDialog(null)} />}
+    {(dialog === "commands" || dialog === "search") && <CommandPalette key={dialog} commands={dialog === "search" ? recentCommands : [...commands, ...recentCommands]} searchMode={dialog === "search"}
+      onSearch={search} onClose={() => setDialog(null)} />}
     {dialog === "shortcuts" && <ShortcutsDialog onClose={() => setDialog(null)} />}
   </div>;
 }

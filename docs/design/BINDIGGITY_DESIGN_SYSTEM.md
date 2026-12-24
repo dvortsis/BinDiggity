@@ -371,6 +371,10 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Confirmation | `.confirm-box` | Red when the action deletes something, amber when it only takes long or uses space. |
 | List | `.member-list`, `.inventory-row`, `.group-row` | Rows divided by one line, not a card for each item. |
 | Values | `.fact-table`, `.stat-grid` | Label and value in aligned columns with tabular numerals. |
+| Menu bar | `.page-bar`, `.query-controls` | Title, tabs and filters of a results page stay while `main` scrolls. `--page-bar-height` on `main` is their height, for anything that sticks below them. |
+| Icon menus | `IconMenu`, `MenuChoices` | The same controls in the bar at the very top, while the menu bar is collapsed. A new control is written once in `QueryControls` and placed in both. |
+| Adjustable size | `ResizeHandle`, `useStored` | A bar that is dragged or moved with the arrow keys. A double click restores the automatic size. The size is remembered in the browser. |
+| Preview | `PreviewFrame`, `FilePreview`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 
 Rules that apply to every screen:
 
@@ -379,6 +383,8 @@ Rules that apply to every screen:
 - **Counts.** A colored badge means that something needs attention. A plain number is only a count.
 - **Sizes.** A size that is worked out from the posts starts with “~” until the file's own size is known.
 - **Buttons.** One filled button for each area. Refresh is an icon button. An action that deletes is quiet until its confirmation opens.
+- **Dialogs.** Every dialog is a `Modal`. A click beside it closes it, like Escape. When text was typed into it, it stays and puts the focus on that text; `keepTyped={false}` is for text that is worth nothing, such as a search.
+- **Long pages.** `JumpButtons` shows arrows to the top and bottom at the lower right. Keep that corner free. Results return to the same place after a visit to another page, and a new list starts at its top.
 - **Drop-downs.** Fields and filter pills share one arrow, height and corner. A menu closes with Escape and gives the focus back to its button.
 - **Width.** Test at 320, 390, 768, 1440 and 2250 px. Tabs and filters scroll sideways on one line below 768 px, and the page itself never does.
 

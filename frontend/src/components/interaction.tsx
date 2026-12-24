@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useSyncExternalStore, type DialogHTMLAttributes } from "react";
+import { useCallback, useLayoutEffect, useRef, useSyncExternalStore, type DialogHTMLAttributes, type MouseEvent } from "react";
 
 export function editableTarget(target: EventTarget | null) {
   return target instanceof Element && !!target.closest(
@@ -41,14 +41,20 @@ export function useMediaQuery(condition: string) {
   return useSyncExternalStore(subscribe, () => window.matchMedia?.(condition).matches ?? false, () => false);
 }
 
+const NOT_TYPED = new Set(["checkbox", "radio", "range", "button", "submit", "file", "color"]);
+
 /** Matches dialogs that cover the page. A docked viewer leaves the page usable. */
 export const MODAL_SELECTOR = "dialog[open]:not([data-docked])";
 
 // Mount a dialog only while open. Native modality supplies focus containment and inertness.
 // A docked dialog stays open beside the page. Switching modes keeps the same element, so its media keeps playing.
-export function Modal({ onDismiss, onKeyDown, docked = false, ...props }: DialogHTMLAttributes<HTMLDialogElement> & {
-  onDismiss: () => void; docked?: boolean;
+// A click beside a modal dialog closes it too. Text that was typed into it would be lost, so then it asks for attention
+// and stays, unless the caller says that the text is worth nothing (`keepTyped`).
+export function Modal({ onDismiss, onKeyDown, docked = false, keepTyped = true, ...props }: DialogHTMLAttributes<HTMLDialogElement> & {
+  onDismiss: () => void; docked?: boolean; keepTyped?: boolean;
 }) {
+  const pressedBeside = useRef(false);
+  const typed = useRef(new Set<Element>());
   const ref = useRef<HTMLDialogElement>(null);
   const focusAfterSwitch = useRef<Element | null>(null);
   useLayoutEffect(() => {
@@ -77,7 +83,33 @@ export function Modal({ onDismiss, onKeyDown, docked = false, ...props }: Dialog
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
   }, [onDismiss, docked]);
-  return <dialog {...props} ref={ref} role="dialog" aria-modal={docked ? undefined : "true"} data-docked={docked || undefined} onKeyDown={event => {
+  /** The backdrop belongs to the dialog element, and so does its padding. */
+  function beside(event: MouseEvent<HTMLDialogElement>) {
+    if (docked || event.target !== event.currentTarget || document.fullscreenElement) return false;
+    const box = event.currentTarget.getBoundingClientRect();
+    return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
+  }
+  return <dialog {...props} ref={ref} role="dialog" aria-modal={docked ? undefined : "true"} data-docked={docked || undefined}
+    onPointerDown={event => {
+      // A press beside an open menu only closes that menu. A drag that ends outside, such as selecting text, is no click.
+      pressedBeside.current = beside(event) && !openPopover();
+    }}
+    onInput={event => {
+      const field = event.target;
+      if (!(field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement && !NOT_TYPED.has(field.type)))) return;
+      if (field.value.trim()) typed.current.add(field); else typed.current.delete(field);
+    }}
+    onClick={event => {
+      const press = pressedBeside.current;
+      pressedBeside.current = false;
+      // The second click of a double click on a file lands beside the dialog that the first one opened.
+      if (!press || event.detail > 1 || !beside(event)) return;
+      const unsaved = keepTyped && [...typed.current].find((field): field is HTMLElement => field instanceof HTMLElement && field.isConnected);
+      if (!unsaved) { onDismiss(); return; }
+      unsaved.focus();
+      event.currentTarget.animate?.([{ scale: "1" }, { scale: "1.015" }, { scale: "1" }], { duration: 200, easing: "ease-out" });
+    }}
+    onKeyDown={event => {
     onKeyDown?.(event);
     if (event.key === "Escape" && !ignoreKey(event.nativeEvent) && !openPopover() && !document.fullscreenElement) {
       event.preventDefault(); onDismiss();
