@@ -148,12 +148,12 @@ fn later_files_join_the_same_set_whatever_the_step_size() {
 fn a_weaker_set_goes_over_into_the_title_and_keeps_its_id() {
     let mut fx = Fixture::new("auto-weaker");
     let a = fx.add("photos", "a", "\"alpine_01.jpg\"", "alpine_01.jpg");
-    fx.add("photos", "b", "\"alpine_02.jpg\"", "alpine_02.jpg");
-    fx.add("photos", "c", "tour - alpine_03.jpg", "alpine_03.jpg");
+    fx.add("photos", "a", "\"alpine_02.jpg\"", "alpine_02.jpg");
+    fx.add("photos", "a", "tour - alpine_03.jpg", "alpine_03.jpg");
     fx.group(1_000);
     assert_eq!(fx.titles(), [set("alpine", "1,2,3")]);
     // The third file finds its post, and the other two stay together.
-    fx.add("photos", "c", "tour - lake.jpg", "lake.jpg");
+    fx.add("photos", "a", "tour - lake.jpg", "lake.jpg");
     fx.group(1_000);
     assert_eq!(fx.titles(), [set("alpine", "1,2"), set("tour", "3,4")]);
     assert_ne!(fx.set_of(a), fx.set_of(3));
@@ -224,11 +224,11 @@ fn a_set_that_the_user_worked_with_is_not_taken_apart() {
         for full in [false, true] {
             let mut fx = Fixture::new("auto-kept");
             fx.add("photos", "a", "\"alpine_1.jpg\"", "alpine_1.jpg");
-            fx.add("photos", "c", "tour - alpine_2.jpg", "alpine_2.jpg");
+            fx.add("photos", "a", "tour - alpine_2.jpg", "alpine_2.jpg");
             fx.group(1_000);
             fx.run(touch);
-            fx.add("photos", "c", "tour - lake.jpg", "lake.jpg");
-            fx.add("photos", "c", "tour - hill.jpg", "hill.jpg");
+            fx.add("photos", "a", "tour - lake.jpg", "lake.jpg");
+            fx.add("photos", "a", "tour - hill.jpg", "hill.jpg");
             fx.add("photos", "a", "\"alpine_0.jpg\"", "alpine_0.jpg");
             if full {
                 fx.db.refresh_grouping(ContentType::Photos, 1_000).unwrap();
@@ -286,6 +286,76 @@ fn steps_agree_with_a_full_refresh() {
     }
 }
 
+/// A catalog that earlier rules grouped ends up as if today's rules had grouped it from the
+/// start, apart from the sets that the user worked with.
+#[test]
+fn sets_from_earlier_rules_are_brought_up_to_date() {
+    for limit in [1, 3, 1_000] {
+        let mut fx = Fixture::new("auto-rules");
+        let named = |fx: &mut Fixture, sender: &str, name: &str| {
+            fx.add("photos", sender, &format!("\"{name}\""), name)
+        };
+        for n in 1..=3 {
+            named(&mut fx, "ann", &format!("tower{n}.jpg"));
+        }
+        named(&mut fx, "bob", "tower31.jpg");
+        named(&mut fx, "bob", "tower32.jpg");
+        named(&mut fx, "cid", "tower7.jpg");
+        for n in 1..=3 {
+            named(&mut fx, "ann", &format!("lake{n}.jpg"));
+        }
+        for (n, sender) in ["ann", "bob"].into_iter().enumerate() {
+            named(&mut fx, sender, &format!("hill{n}.jpg"));
+        }
+        for n in 1..=2 {
+            let name = format!("{n}x.jpg");
+            fx.add(
+                "photos",
+                "ann",
+                &format!("trip - file {n} of 9 - {name}"),
+                &name,
+            );
+        }
+        fx.group(1_000);
+        fx.run(
+            "DELETE FROM set_members; DELETE FROM set_group_keys; DELETE FROM sets; DELETE FROM settings;
+             INSERT INTO sets(set_id,title,content_type,user_confirmed,created_revision) VALUES
+                (50,'tower','photos',0,1),(51,'lake','photos',1,1),(52,'hill','photos',1,1),(53,'trip file','photos',0,1);
+             INSERT INTO set_group_keys VALUES(50,'photos:numbered_stem:tower'),(51,'photos:numbered_stem:lake'),
+                (52,'photos:numbered_stem:hill'),(53,'photos:sender_title:[\"ann\",\"trip file/9\"]');
+             INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(50,1,1,'inferred'),(50,2,2,'inferred'),
+                (50,3,3,'inferred'),(50,6,4,'inferred'),(50,4,5,'inferred'),(50,5,6,'inferred'),
+                (51,7,1,'inferred'),(51,8,2,'inferred'),(52,10,1,'inferred'),(52,11,2,'inferred'),
+                (53,12,1,'inferred'),(53,13,2,'inferred');
+             INSERT INTO grouping_rejections VALUES('photos:numbered_stem:lake',9,0);",
+        );
+        assert!(fx.group(limit));
+        let mut sets = fx.titles();
+        sets.sort();
+        // One set for each sender. The confirmed ones keep their members and their ID.
+        let expected = [
+            set("hill", "10,11"),
+            set("lake", "7,8"),
+            set("tower", "1,2,3"),
+            set("tower", "4,5"),
+            set("trip", "12,13"),
+        ];
+        assert_eq!(sets, expected);
+        assert_eq!((fx.set_of(7), fx.set_of(10)), (SetId(51), SetId(52)));
+        assert_eq!(fx.set_of(12), SetId(53));
+        // The confirmed set still grows, and the file that was taken out of it stays out.
+        named(&mut fx, "ann", "lake4.jpg");
+        assert!(fx.group(limit));
+        assert_eq!(fx.set_of(14), SetId(51));
+        assert!(fx.titles().contains(&set("lake", "7,8,14")));
+        let stepped = fx.sets();
+        fx.db.refresh_grouping(ContentType::Photos, 1_000).unwrap();
+        assert_eq!(fx.sets(), stepped);
+        assert!(!fx.group(limit));
+        fx.close();
+    }
+}
+
 #[test]
 fn removed_files_leave_no_keys_behind() {
     let mut fx = Fixture::new("auto-removed");
@@ -335,11 +405,42 @@ fn an_upgraded_catalog_keeps_its_sets_and_rejections() {
     assert_eq!(
         fx.sets(),
         [(
-            "videos:numbered_stem:alpine".into(),
+            r#"videos:sender_stem:["a","alpine"]"#.into(),
             "My alps".into(),
             "1,2".into()
         )]
     );
     assert_eq!(fx.set_of(1), SetId(5));
     fx.close();
+}
+
+/// Subjects as they stand in real newsgroups, read the way a crawl reads them.
+#[test]
+fn real_subjects_give_the_title_of_their_post() {
+    for (raw, title) in [
+        (
+            "elegant ladies retro - 1a.jpg (1/1)",
+            "elegant ladies retro",
+        ),
+        ("f-104 - file 01 of 64 - tf-104g_2.jpg (1/1)", "f-104"),
+        ("F-35 - File 01 of 64 - F-35_2.jpg yEnc (1/3)", "F-35"),
+        (
+            r#"[02/18] "found online - norman rockwell - 4pwqa9p.jpg" yEnc (1/1)"#,
+            "found online - norman rockwell",
+        ),
+        (
+            r#""gb crewe station a signal box notice.jpg" 723.4 kbytes yEnc (1/2)"#,
+            "gb crewe station a signal box notice.jpg",
+        ),
+        // Without quotes the filename is only the last word.
+        (
+            "gb crewe station a signal box notice.jpg 723.4 kbytes",
+            "gb crewe station a signal box",
+        ),
+    ] {
+        let read = crate::jobs::crawl::classify_subject(raw, None);
+        let pattern =
+            crate::grouping::subject_pattern(Some(&read.base_subject), read.filename.as_deref());
+        assert_eq!(pattern.as_deref(), Some(title), "{raw}: {read:?}");
+    }
 }

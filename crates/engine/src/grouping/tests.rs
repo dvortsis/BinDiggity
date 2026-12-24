@@ -92,7 +92,7 @@ fn locks_and_rejections_survive_new_evidence_and_deferral() {
             .map(|i| file(&format!("alpine_{i}.jpg"), ""))
             .collect(),
     );
-    let key = GroupKey::NumberedStem("alpine".into());
+    let key = GroupKey::SenderStem("alice".into(), "alpine".into());
     let mut previous = BTreeMap::from([(
         key.clone(),
         PreviousGroup {
@@ -147,6 +147,9 @@ fn subject_sender_filename_and_explicit_profiles() {
 fn group_key_encode_decode_round_trips_all_variants() {
     let keys = [
         GroupKey::Collection("Coll:123/abc".into()),
+        GroupKey::SenderTitle("alice".into(), "f 104/64".into()),
+        GroupKey::StemAndSubject("alpine".into(), "alpine/3".into()),
+        GroupKey::SenderStem("alice: \"a\"".into(), "alpine sunset".into()),
         GroupKey::NumberedStem("alpine sunset".into()),
         GroupKey::Subject("aurora borealis/12".into()),
         GroupKey::SenderFilename("alice:col@example.test".into(), "a\"b:c.jpg".into()),
@@ -157,4 +160,88 @@ fn group_key_encode_decode_round_trips_all_variants() {
     }
     assert_eq!(GroupKey::decode("manual:42"), None);
     assert_eq!(GroupKey::decode("unknown:foo"), None);
+}
+
+/// Sizes of the groups, for files given as sender, filename and subject.
+fn sizes(files: &[(&str, String, String)], archive: bool) -> Vec<usize> {
+    let files = catalog(
+        files
+            .iter()
+            .map(|(sender, name, subject)| Evidence {
+                sender: Some((*sender).into()),
+                archive,
+                ..file(name, subject)
+            })
+            .collect(),
+    );
+    let groups = group(&files, &BTreeMap::new(), 1_000).groups;
+    groups.values().map(Vec::len).collect()
+}
+
+#[test]
+fn short_names_are_titles_when_something_supports_them() {
+    let post = |title: &str| -> Vec<_> {
+        ["tf-104g_2.jpg", "x7b.jpg", "0001.jpg"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let subject = title.replace('#', &(i + 1).to_string()) + " - " + name;
+                ("ann", (*name).to_owned(), subject)
+            })
+            .collect()
+    };
+    for title in ["f-104 - file 0# of 64", "a-10 [#/64]", "f-16", "xy (#/9)"] {
+        assert_eq!(sizes(&post(title), false), [3], "{title}");
+    }
+    for title in [
+        "re: photo # of 9",
+        "[#/9]",
+        "xy",
+        "1024x768",
+        "image 12",
+        "57 kb",
+    ] {
+        assert!(sizes(&post(title), false).is_empty(), "{title}");
+    }
+}
+
+#[test]
+fn the_title_in_a_quoted_filename_names_the_post() {
+    let post = |title: &str, total: u32| -> Vec<_> {
+        ["4pwqa9p", "zx81", "00017", "k2"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let name = format!("found online - {title} - {id}.jpg");
+                let subject = format!("[{:02}/{total}] \"{name}\"", i + 1);
+                ("ann", name, subject)
+            })
+            .collect()
+    };
+    let mut files = post("norman rockwell", 18);
+    files.extend(post("edgar degas", 18));
+    assert_eq!(sizes(&files, false), [4, 4]);
+}
+
+#[test]
+fn filenames_alone_do_not_join_different_senders() {
+    let named = |sender: &'static str, name: &str| (sender, name.to_owned(), format!("\"{name}\""));
+    let files = [
+        named("ann", "tower1.jpg"),
+        named("ann", "tower2.jpg"),
+        named("bob", "tower31.jpg"),
+        named("bob", "tower32.jpg"),
+        named("cid", "tower7.jpg"),
+        named("ann", "maxresdefault.jpg"),
+        named("ann", "maxresdefault.jpg"),
+        named("ann", "maxresdefault1.jpg"),
+    ];
+    assert_eq!(sizes(&files, false), [2, 2]);
+    // The volumes of one archive can have a sender each.
+    assert_eq!(sizes(&files[..5], true), [5]);
+    // The same title and count in the subject are enough.
+    let counted =
+        |sender: &'static str, n: u32| (sender, format!("tower{n}.jpg"), format!("Tower [{n}/3]"));
+    let files = [counted("ann", 1), counted("bob", 2), counted("cid", 3)];
+    assert_eq!(sizes(&files, false), [3]);
 }

@@ -15,6 +15,8 @@ pub struct Evidence {
     pub filename: Option<String>,
     pub subject: Option<String>,
     pub sender: Option<String>,
+    /// Posters of archives can use another sender for each volume.
+    pub archive: bool,
 }
 
 /// The order is the precedence used when a file supports several profiles.
@@ -23,9 +25,19 @@ pub enum GroupKey {
     Collection(String),
     /// One poster's title, from subjects that also name the file.
     SenderTitle(String, String),
+    /// A numbered filename and a subject title with a count. Both match, so any sender will do.
+    StemAndSubject(String, String),
+    /// One poster's numbered filenames.
+    SenderStem(String, String),
+    /// Numbered filenames of archives, and of files without a sender.
     NumberedStem(String),
     Subject(String),
     SenderFilename(String, String),
+}
+
+fn encode_pair(tag: &str, a: &str, b: &str) -> String {
+    let pair = serde_json::to_string(&(a, b)).unwrap_or_default();
+    format!("{tag}:{pair}")
 }
 
 impl GroupKey {
@@ -33,46 +45,51 @@ impl GroupKey {
     pub fn encode(&self) -> String {
         match self {
             Self::Collection(id) => format!("collection:{id}"),
-            Self::SenderTitle(sender, title) => {
-                let pair = serde_json::to_string(&(sender, title)).unwrap_or_default();
-                format!("sender_title:{pair}")
-            }
+            Self::SenderTitle(sender, title) => encode_pair("sender_title", sender, title),
+            Self::StemAndSubject(stem, title) => encode_pair("stem_subject", stem, title),
+            Self::SenderStem(sender, stem) => encode_pair("sender_stem", sender, stem),
             Self::NumberedStem(stem) => format!("numbered_stem:{stem}"),
             Self::Subject(subj) => format!("subject:{subj}"),
-            Self::SenderFilename(sender, fname) => {
-                let pair = serde_json::to_string(&(sender, fname)).unwrap_or_default();
-                format!("sender_filename:{pair}")
-            }
+            Self::SenderFilename(sender, fname) => encode_pair("sender_filename", sender, fname),
         }
     }
 
     /// Parses a canonical ledger string back into a [`GroupKey`].
     pub fn decode(raw: &str) -> Option<Self> {
-        if let Some(rest) = raw.strip_prefix("collection:") {
-            return Some(Self::Collection(rest.to_owned()));
+        let (tag, rest) = raw.split_once(':')?;
+        let pair = |make: fn(String, String) -> Self| {
+            let (a, b) = serde_json::from_str(rest).ok()?;
+            Some(make(a, b))
+        };
+        match tag {
+            "collection" => Some(Self::Collection(rest.to_owned())),
+            "sender_title" => pair(Self::SenderTitle),
+            "stem_subject" => pair(Self::StemAndSubject),
+            "sender_stem" => pair(Self::SenderStem),
+            "numbered_stem" => Some(Self::NumberedStem(rest.to_owned())),
+            "subject" => Some(Self::Subject(rest.to_owned())),
+            "sender_filename" => pair(Self::SenderFilename),
+            _ => None,
         }
-        if let Some(rest) = raw.strip_prefix("sender_title:") {
-            let (sender, title): (String, String) = serde_json::from_str(rest).ok()?;
-            return Some(Self::SenderTitle(sender, title));
+    }
+
+    /// Whether a set with the key `old`, from earlier rules, can go on under this key.
+    pub(crate) fn succeeds(&self, old: &Self) -> bool {
+        match (self, old) {
+            (Self::SenderStem(_, new) | Self::StemAndSubject(new, _), Self::NumberedStem(old)) => {
+                new == old
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(old),
         }
-        if let Some(rest) = raw.strip_prefix("numbered_stem:") {
-            return Some(Self::NumberedStem(rest.to_owned()));
-        }
-        if let Some(rest) = raw.strip_prefix("subject:") {
-            return Some(Self::Subject(rest.to_owned()));
-        }
-        if let Some(rest) = raw.strip_prefix("sender_filename:") {
-            let (sender, fname): (String, String) = serde_json::from_str(rest).ok()?;
-            return Some(Self::SenderFilename(sender, fname));
-        }
-        None
     }
 
     /// Returns a human-readable default set title derived from the grouping key.
     pub fn display_title(&self) -> String {
         match self {
             Self::Collection(id) => id.clone(),
-            Self::NumberedStem(stem) => stem.clone(),
+            Self::NumberedStem(stem)
+            | Self::SenderStem(_, stem)
+            | Self::StemAndSubject(stem, _) => stem.clone(),
             Self::Subject(title) | Self::SenderTitle(_, title) => {
                 title.split('/').next().unwrap_or(title).to_owned()
             }
@@ -116,36 +133,63 @@ fn normalized(text: &str) -> String {
         .join(" ")
 }
 
+/// Words that cameras, programs and websites give to any file.
+fn generic(word: &str) -> bool {
+    matches!(
+        word,
+        "img"
+            | "image"
+            | "images"
+            | "photo"
+            | "photos"
+            | "pic"
+            | "pics"
+            | "picture"
+            | "pictures"
+            | "dsc"
+            | "dscn"
+            | "scan"
+            | "file"
+            | "part"
+            | "set"
+            | "series"
+            | "video"
+            | "archive"
+            | "unknown"
+            | "untitled"
+            | "collection"
+            | "post"
+            | "yenc"
+            | "maxresdefault"
+            | "sddefault"
+            | "hqdefault"
+            | "mqdefault"
+            | "unnamed"
+            | "download"
+            | "screenshot"
+    )
+}
+
 fn distinctive(key: &str) -> bool {
-    key.split_whitespace().any(|word| {
-        word.chars().filter(|c| c.is_alphabetic()).count() >= 3
+    key.split_whitespace()
+        .any(|word| word.chars().filter(|c| c.is_alphabetic()).count() >= 3 && !generic(word))
+}
+
+/// Whether one poster's files with this title belong together. A short name such as "f 104"
+/// is enough with a number in it, or when the subject also counts the files.
+fn distinctive_title(title: &str, counted: bool) -> bool {
+    let short_name = |word: &str| {
+        word.starts_with(char::is_alphabetic)
+            && !generic(word)
             && !matches!(
                 word,
-                "img"
-                    | "image"
-                    | "images"
-                    | "photo"
-                    | "photos"
-                    | "pic"
-                    | "pics"
-                    | "picture"
-                    | "pictures"
-                    | "dsc"
-                    | "dscn"
-                    | "scan"
-                    | "file"
-                    | "part"
-                    | "set"
-                    | "series"
-                    | "video"
-                    | "archive"
-                    | "unknown"
-                    | "untitled"
-                    | "collection"
-                    | "post"
-                    | "yenc"
+                "re" | "aw" | "sv" | "antw" | "fw" | "fwd" | "no" | "nr"
             )
-    })
+    };
+    distinctive(title)
+        || (title.split_whitespace().any(short_name)
+            && !subject::is_size(title)
+            && (counted || title.contains(|c: char| c.is_ascii_digit())))
 }
 
 /// Recognize a title followed by an explicit [index/total] or (index/total).
@@ -175,7 +219,7 @@ pub fn keys(e: &Evidence) -> Vec<GroupKey> {
     if let (Some(filename), Some(subject), Some(sender)) = (&e.filename, &e.subject, sender) {
         let read = subject::read(subject, Some(filename));
         let title = normalized(&read.title);
-        if read.names_file && distinctive(&title) {
+        if read.names_file && distinctive_title(&title, read.counter.is_some()) {
             // Posts with the same title and another number of files are different posts.
             let title = match read.counter {
                 Some((_, total)) => format!("{title}/{}", total.trim_start_matches('0')),
@@ -184,13 +228,20 @@ pub fn keys(e: &Evidence) -> Vec<GroupKey> {
             keys.push(GroupKey::SenderTitle(sender.to_lowercase(), title));
         }
     }
+    let counted = e.subject.as_deref().and_then(subject_sequence);
     if let Some(filename) = &e.filename {
         let stem = stem(filename);
         let prefix = numbered(stem).map_or(stem, |(p, _)| p);
         let key = normalized(prefix);
         if distinctive(&key) {
             if prefix.len() < stem.len() {
-                keys.push(GroupKey::NumberedStem(key));
+                if let Some((title, _)) = &counted {
+                    keys.push(GroupKey::StemAndSubject(key.clone(), title.clone()));
+                }
+                keys.push(match sender.filter(|_| !e.archive) {
+                    Some(sender) => GroupKey::SenderStem(sender.to_lowercase(), key),
+                    None => GroupKey::NumberedStem(key),
+                });
             }
             if let Some(sender) = sender {
                 keys.push(GroupKey::SenderFilename(
@@ -200,7 +251,7 @@ pub fn keys(e: &Evidence) -> Vec<GroupKey> {
             }
         }
     }
-    if let Some((title, _)) = e.subject.as_deref().and_then(subject_sequence) {
+    if let Some((title, _)) = counted {
         keys.push(GroupKey::Subject(title));
     }
     keys

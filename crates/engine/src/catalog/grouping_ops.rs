@@ -388,6 +388,7 @@ impl SqliteCatalog {
                         filename,
                         subject,
                         sender,
+                        archive: content_type == ContentType::Archives,
                     },
                 );
             }
