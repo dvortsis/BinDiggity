@@ -57,6 +57,8 @@ pub struct FileStatus {
     pub source_key: Option<String>,
     /// Files with an equal key had the same verified content.
     pub content_key: Option<String>,
+    /// Size of the posts, for a file whose own size is not known yet. The encoding adds a few percent.
+    pub posted_bytes: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -209,7 +211,30 @@ fn status(
         history,
         source_key: article.map(|(id, _)| id.to_string()),
         content_key,
+        posted_bytes: posted_bytes(db, file_id)?,
     })
+}
+
+/// The size of a file's posts, from its first and last part. All parts but the last are equally
+/// large, so this reads two rows where a sum would read thousands.
+fn posted_bytes(db: &Connection, file_id: FileId) -> Result<Option<i64>, ContractError> {
+    let part = |order: &str| -> Result<Option<(i64, i64)>, ContractError> {
+        db.prepare_cached(&format!(
+            "SELECT s.part_number,s.range_end-s.range_start FROM files f
+             CROSS JOIN file_segments s ON s.file_id=f.file_id AND s.variant_id=1
+             WHERE f.file_id=? AND f.known_bytes IS NULL ORDER BY s.part_number {order} LIMIT 1"
+        ))
+        .and_then(|mut q| {
+            q.query_row([file_id.get()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+        })
+        .map_err(persistence)
+    };
+    let (Some((_, usual)), Some((parts, last))) = (part("ASC")?, part("DESC")?) else {
+        return Ok(None);
+    };
+    let total = usual.saturating_mul(parts - 1).saturating_add(last);
+    Ok((total > 0).then_some(total))
 }
 
 /// A name that says something. Short or numeric names repeat across unrelated posts.
@@ -494,6 +519,30 @@ mod tests {
             .collect();
         found.sort_by_key(|m| m.0);
         found
+    }
+
+    #[test]
+    fn a_file_without_a_size_gets_one_from_its_posts() {
+        let c = catalog("posted-size");
+        add_file(&c, 1, "photos", "holiday.jpg");
+        let posted = |catalog: &SqliteCatalog| {
+            let duplicates = Duplicates {
+                catalog,
+                root: None,
+            };
+            duplicates.statuses(&[FileId(1)]).unwrap()[0].posted_bytes
+        };
+        sql(
+            &c,
+            "UPDATE files SET known_bytes=NULL WHERE file_id=1;
+             UPDATE file_segments SET range_start=0,range_end=700 WHERE file_id=1;
+             INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end)
+             SELECT file_id,article_id,4,0,50 FROM file_segments WHERE file_id=1;",
+        );
+        // Parts 2 and 3 have not been seen, and count as large as the first.
+        assert_eq!(posted(&c), Some(3 * 700 + 50));
+        sql(&c, "UPDATE files SET known_bytes=2000 WHERE file_id=1");
+        assert_eq!(posted(&c), None);
     }
 
     #[test]

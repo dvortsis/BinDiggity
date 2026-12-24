@@ -46,13 +46,14 @@ describe("downloads", () => {
     const client = { getRepairPlan: vi.fn().mockResolvedValue(plan), enqueueRepair: vi.fn().mockResolvedValue({ jobs: [job({ job_id: "8" })] }) };
     view(client, "queue");
     expect(host.textContent).toContain("show.part1.rar");
-    expect(host.textContent).toContain("75% · 1.5 GB / 2 GB");
-    await click("Check PAR2 Repair");
+    expect(host.textContent).toContain("75% · 1.5 GB of 2 GB");
+    await click("Job details for show.part1.rar");
+    await click("Check for a repair");
     expect(host.textContent).toContain("3 of 100 (estimate)");
     expect(client.enqueueRepair).not.toHaveBeenCalled();
-    await click("Start Repair");
+    await click("Start repair");
     expect(client.enqueueRepair).toHaveBeenCalledWith("31");
-    expect(status).toHaveBeenCalledWith("Queued repair as job 8.");
+    expect(status).toHaveBeenCalledWith("Queued the repair.");
   });
 
   it("shows the advice of a failed job and never the technical text as the message", () => {
@@ -64,9 +65,10 @@ describe("downloads", () => {
 
   it("does not offer a repair that cannot succeed", async () => {
     view({ getRepairPlan: vi.fn().mockResolvedValue({ ...plan, verdict: "not_enough_recovery_blocks" }) }, "queue");
-    await click("Check PAR2 Repair");
+    await click("Job details for show.part1.rar");
+    await click("Check for a repair");
     expect(host.textContent).toContain("not enough recovery blocks");
-    expect(host.textContent).not.toContain("Start Repair");
+    expect(host.textContent).not.toContain("Start repair");
   });
 
   it("says when files were downloaded before", () => {
@@ -102,7 +104,7 @@ describe("downloads", () => {
     expect(client.enqueueDownload).toHaveBeenCalledWith("31", "show.part1.rar");
     await click("Discard partial download show.part1.rar");
     expect(client.discardPartialDownload).not.toHaveBeenCalled();
-    await click("Confirm Discard Parts");
+    await click("Confirm Discard");
     expect(client.discardPartialDownload).toHaveBeenCalledWith("31");
   });
 });
@@ -115,12 +117,12 @@ describe("NZB exchange", () => {
       supplementalNzb: vi.fn().mockResolvedValue({ job_id: "7", added_segments: 1, added_alternatives: 2 }),
     };
     render(<SupplementalNzb client={client as unknown as ApiClient} jobId="7" nzb="<nzb/>" onAttached={status} />);
-    await click("Review Supplemental NZB");
+    await click("Check this NZB");
     expect(host.textContent).toContain("matches by filename and poster only");
     expect(client.supplementalNzb).not.toHaveBeenCalled();
-    await click("Attach Supplemental NZB");
+    await click("Add the missing parts");
     expect(client.supplementalNzb).toHaveBeenCalledWith("7", "<nzb/>", true);
-    expect(status).toHaveBeenCalledWith(expect.stringContaining("added 1 part and 2 alternative articles"));
+    expect(status).toHaveBeenCalledWith(expect.stringContaining("Added 1 part and 2 alternative articles"));
   });
 
   it("keeps files that are not UTF-8 as files and sends them unchanged", async () => {

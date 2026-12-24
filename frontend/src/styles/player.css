@@ -1,5 +1,6 @@
 /* Menus beside the player's controls. */
 .video-player { container: video-player / inline-size; }
+.video-player > video { max-height: calc(92dvh - 19rem); }
 .player-options { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); margin-block-start: var(--space-2); }
 .generated-controls > .player-options { margin: 0; }
 .player-menu-label { display: inline-flex; gap: 6px; }

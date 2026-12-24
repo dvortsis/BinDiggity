@@ -41,7 +41,7 @@ async function key(node: HTMLElement, key: string, altKey = false) {
 }
 async function field(name: string, value: string) {
   const label = Array.from(host.querySelectorAll("label")).find(l => l.firstChild?.textContent?.trim() === name);
-  const input = label?.control;
+  const input = host.querySelector(`select[aria-label="${name}"]`) ?? label?.control;
   if (!(input instanceof HTMLInputElement || input instanceof HTMLSelectElement)) throw new Error("Missing field " + name);
   await act(async () => {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")!.set!.call(input, value);
@@ -51,8 +51,8 @@ async function field(name: string, value: string) {
 
 it("renders supplied live counts including zero and omits unknown counts", async () => {
   await render(<ContentTabs value="photos" onChange={vi.fn()} counts={{ photos: 1234, archives: 0 }} />);
-  expect(host.querySelector("#tab-photos .tab-count.item-count")?.textContent).toBe("(" + (1234).toLocaleString() + ")");
-  expect(host.querySelector("#tab-archives .item-count")?.textContent).toBe("(0)");
+  expect(host.querySelector("#tab-photos .tab-count.item-count")?.textContent).toBe((1234).toLocaleString());
+  expect(host.querySelector("#tab-archives .item-count")?.textContent).toBe("0");
   expect(host.querySelector("#tab-videos .item-count")).toBeNull();
 });
 
@@ -70,11 +70,12 @@ async function facets() {
     ...query.ast, projection: "sets", hide_known_incomplete: true, scope: { scope: "group", value: "9" },
     member_selector: branchForBucket("availability", "available"),
   } };
-  await render(<CategoryFacetsPanel client={client} query={q} onRefresh={onRefresh} onQueryChange={onQueryChange} />);
+  const props = { client, query: q, onRefresh, onQueryChange };
+  await render(<CategoryFacetsPanel {...props} open={false} />);
   expect(queryFacets).not.toHaveBeenCalled();
-  await click("Categories");
+  await render(<CategoryFacetsPanel {...props} open />);
   expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["content_type"], content_type: null }));
-  await click("Extension");
+  await field("Category dimension", "extension");
   expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["extension"], content_type: "archives",
     search_phrase: "sample", scope: q.ast.scope, hide_known_incomplete: true, member_selector: { node: "and", value: [q.ast.member_selector, q.branch] } }));
   await check("Select zip"); await check("Select par2");
@@ -87,7 +88,7 @@ it("filters a union in Sets and undoes every created hide rule", async () => {
   const remove = vi.spyOn(client, "deletePolicy").mockResolvedValue({ deleted: true });
   await click("Filter selected");
   expect(onQueryChange).toHaveBeenCalledWith({ ...q, branch: { node: "or", value: predicates } });
-  await click("Hide selected");
+  await click("Hide zip, par2");
   expect(apply).toHaveBeenCalledWith({ action: "hide", predicates, mode: "per_category" });
   await click("Undo");
   expect(remove.mock.calls.map(([id]) => String(id))).toEqual(["8", "9223372036854775806"]);
@@ -97,7 +98,7 @@ it("filters a union in Sets and undoes every created hide rule", async () => {
 it("confirms a multi-category block before applying rules", async () => {
   const { onRefresh } = await facets();
   const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["4", "5"], affected_files: 3, meta });
-  await click("Block selected");
+  await click("Block zip, par2");
   expect(apply).not.toHaveBeenCalled();
   await click("Confirm Block selected");
   expect(apply).toHaveBeenCalledWith({ action: "block", predicates, mode: "per_category" });
@@ -118,15 +119,15 @@ it("replans category deletion when options change and executes only the reviewed
       local_copies_count: 2, local_copies_bytes: 2000, affected_sets: 3, orphan_articles: 9,
     }));
     const execute = vi.spyOn(client, "executeCategoryDelete").mockResolvedValue({ deleted_files: 5, deleted_articles: 9, deleted_sets: 1, skipped_protected_files: 0, meta });
-    await click("Delete selected…");
-    expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["5", "4", "1", "2 (2 KB)", "3", "9"]);
-    await click("Delete category");
+    await click("Delete zip, par2");
+    expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["4", "5", "1", "2 (2 KB)", "3", "9"]);
+    await click("Delete files");
     await check("Include protected files"); await check("Also delete downloaded files on disk");
     const expected = { content_type: "archives", scope: q.ast.scope, predicates, include_protected: true, delete_local_copies: true };
     expect(plan).toHaveBeenLastCalledWith(expected);
-    await click("Delete category");
+    await click("Delete files");
     expect(execute).not.toHaveBeenCalled();
-    await click("Confirm Delete category");
+    await click("Confirm Delete files");
     expect(execute).toHaveBeenCalledWith({ ...expected, confirmed: true });
     expect(host.querySelector("dialog")).toBeNull();
     expect(onRefresh).toHaveBeenCalledOnce();
@@ -171,17 +172,18 @@ it("requeries the ordered pipeline using move buttons, Alt+arrows and the all-ty
   const props = threadProps();
   const read = vi.spyOn(client, "queryThreadNodes").mockResolvedValue(branches("group_name", "alt.samples"));
   await render(<ThreadedBrowseView {...props} />);
-  await click("Move Group right");
+  await click("Move Group down");
   const expected = ["sender", "group_name", "release_set", "extension"];
   expect(props.onThreadLevelsChange.mock.lastCall?.[0].map((l: { key: string }) => l.key)).toEqual(expected);
   expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected);
-  await click("Move Group left");
+  await click("Move Group up");
   expect(read.mock.lastCall?.[0].levels).toEqual(DEFAULT_THREAD_LEVELS);
+  host.querySelector('.level-editor')!.removeAttribute('popover'); // jsdom keeps closed popovers hidden and unfocusable.
   const pill = host.querySelector<HTMLElement>('[aria-label="Group level"]')!;
-  act(() => pill.focus()); await key(pill, "ArrowRight", true);
+  act(() => pill.focus()); await key(pill, "ArrowDown", true);
   expect(document.activeElement).toBe(pill);
   expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected);
-  await check("Thread across all file types");
+  await check("Include all file types");
   expect(read.mock.lastCall?.[0]).toMatchObject({ path: [], content_type: null });
 });
 
@@ -217,45 +219,50 @@ it("authors guided extension and content-type rules, displays summaries and conf
   const remove = vi.spyOn(client, "deletePolicy").mockImplementation(async id => { rules = rules.filter(r => r.rule_id !== id); return { deleted: true }; });
   await render(<RulesReviewView client={client} initialFile={null} onChanged={vi.fn()} onUndoNotice={vi.fn()}
     hidden={{ data: { files: [] }, error: "", refresh: vi.fn(), setData: vi.fn() }} />);
-  await field("Target", "extension"); await field("Extension", "par2"); await click("Create Rule");
-  await field("Action", "auto_delete"); await field("Target", "content_type"); await field("Content Type", "archives"); await click("Create Rule");
+  await field("Applies to", "extension"); await field("Extension", "par2"); await click("Create rule");
+  await field("Action", "block"); await field("Applies to", "content_type"); await field("Type", "archives"); await click("Create rule");
   expect(create.mock.calls.map(([p]) => [p.axis, JSON.parse(p.predicate_json!)])).toEqual([
-    ["hide", branchForBucket("extension", "par2")], ["auto_delete", branchForBucket("content_type", "archives")],
+    ["hide", branchForBucket("extension", "par2")], ["block", branchForBucket("content_type", "archives")],
   ]);
   const cards = host.querySelectorAll(".rule-card");
-  expect(cards[0].textContent).toContain('Extension = "par2"');
-  expect(cards[1].textContent).toContain('Content Type = "archives"');
-  await click("Delete Rule", cards[0]); expect(remove).not.toHaveBeenCalled();
-  await click("Confirm Delete Rule", cards[0]); expect(remove).toHaveBeenCalledWith(1);
+  expect(cards[0].textContent).toContain("Hide files whose extension is “par2”");
+  expect(cards[1].textContent).toContain("Block files whose type is archives");
+  await click("Delete rule 1", cards[0]); expect(remove).not.toHaveBeenCalled();
+  await click("Confirm Delete", cards[0]); expect(remove).toHaveBeenCalledWith(1);
   expect(host.querySelectorAll(".rule-card")).toHaveLength(1);
 });
 
 it("keeps singleton and set identities distinct and confirms a frozen local-copy deletion", async () => {
   const onRefresh = vi.fn();
   const freeze = vi.spyOn(client, "createSelection").mockResolvedValue({ manifest_id: "13", digest_hex: "abc", meta,
-    known_bytes: 1200, unknown_size_count: 1, excluded_blocked_count: 2, excluded_hidden_count: 3 });
+    known_bytes: 1200, unknown_size_count: 0, excluded_blocked_count: 0, excluded_hidden_count: 0 });
+  freeze.mockResolvedValueOnce({ manifest_id: "12", digest_hex: "abc", meta,
+    known_bytes: 0, unknown_size_count: 0, excluded_blocked_count: 1, excluded_hidden_count: 0 });
   const execute = vi.spyOn(client, "executeSelectionManifest").mockResolvedValue({ manifest_id: "13", changed: 1, meta });
   const props: BrowseViewProps = { client, query: { ...query, ast: { ...query.ast, projection: "sets" } },
     page: { result: { meta, total_distinct: 2, next_cursor: null, hierarchy: [], items: [{ ...file, is_singleton: true },
       { set_id: "5", title: "Archive set", content_type: "archives", set_tag: null, eligible_count: 2, matching_count: 2, total_authorized_count: 2 }] },
       loading: false, error: null, previous: null, next: null, retry: vi.fn() }, onRefresh,
-    presentation: "grid", onPresentationChange: vi.fn(), activeCrawls: 0, followedCount: 1, onQueryChange: vi.fn(),
+    presentation: "grid", onPresentationChange: vi.fn(), onQueryChange: vi.fn(),
     groups: [], providerCount: 1, showFileTypeIcons: true, inspectorOpen: false, onToggleInspector: vi.fn(), onSaveSearch: vi.fn(),
     onActiveItem: vi.fn(), onInspect: vi.fn(), onInspectSet: vi.fn(), onPreview: vi.fn(), onStatus: vi.fn(),
     onFollowGroup: vi.fn(), onProviders: vi.fn(), onImportNzb: vi.fn(), catalogUpdatePending: true };
   await render(<BrowseView {...props} />);
-  expect(host.textContent).toContain("New catalog updates available"); expect(host.textContent).toContain("Singleton");
+  expect(host.textContent).toContain("New files have arrived.");
   const [singleton, realSet] = host.querySelectorAll<HTMLElement>("[data-result]");
   act(() => singleton.focus()); await key(singleton, "ArrowRight"); expect(document.activeElement).toBe(realSet);
   await key(realSet, "ArrowLeft"); expect(document.activeElement).toBe(singleton);
   await check("Select file sample.zip");
   expect(host.querySelector<HTMLInputElement>('[aria-label="Select set Archive set"]')!.checked).toBe(false);
-  await field("Action", "delete_local_copy"); await click("Freeze Selection Manifest");
+  await click("Delete downloaded copies…");
+  expect(host.querySelector(".bulk-question")?.textContent).toContain("All of the files you selected are hidden or blocked.");
+  expect(button("Delete copies").disabled).toBe(true);
+  await click("Cancel"); await click("Delete downloaded copies…");
   expect(freeze).toHaveBeenCalledWith("delete_local_copy", ["5"]);
-  expect(host.querySelector(".manifest-receipt")?.textContent).toMatch(/Known size 1.2 KB.*Unknown size 1.*Excluded blocked 2.*Excluded hidden 3/);
-  await click("Execute Local Copy Deletion"); expect(execute).not.toHaveBeenCalled();
-  await click("Confirm Execute Local Copy Deletion"); expect(execute).toHaveBeenCalledWith("13", { confirmed: true });
-  expect(onRefresh).toHaveBeenCalledOnce(); expect(host.querySelector(".manifest-receipt")).toBeNull();
+  expect(host.querySelector(".bulk-question")?.textContent).toContain("Delete the downloaded copies of 1 file?");
+  expect(execute).not.toHaveBeenCalled();
+  await click("Delete copies"); expect(execute).toHaveBeenCalledWith("13", { confirmed: true });
+  expect(onRefresh).toHaveBeenCalledOnce(); expect(host.querySelector(".bulk-question")).toBeNull();
 });
 
 it("groups files under what their subjects share, not under each filename", async () => {
@@ -265,14 +272,14 @@ it("groups files under what their subjects share, not under each filename", asyn
     page: { result: { meta, total_distinct: 4, next_cursor: null, hierarchy: [], items: [named("1", "1a.zip", "elegant ladies retro"),
       named("2", "x.zip", "garden party"), named("3", "1-17.zip", "elegant ladies retro"), named("4", "y.zip", "garden party")] },
       loading: false, error: null, previous: null, next: null, retry: vi.fn() }, onRefresh: vi.fn(),
-    presentation: "details", onPresentationChange: vi.fn(), activeCrawls: 0, followedCount: 1, onQueryChange: vi.fn(),
+    presentation: "details", onPresentationChange: vi.fn(), onQueryChange: vi.fn(),
     groups: [], providerCount: 1, showFileTypeIcons: true, inspectorOpen: false, onToggleInspector: vi.fn(), onSaveSearch: vi.fn(),
     onActiveItem: vi.fn(), onInspect: vi.fn(), onInspectSet: vi.fn(), onPreview: vi.fn(), onStatus: vi.fn(),
     onFollowGroup: vi.fn(), onProviders: vi.fn(), onImportNzb: vi.fn() };
   await render(<BrowseView {...props} />);
-  await click("Subject pattern");
+  await field("Group by", "Subject pattern");
   const order = Array.from(host.querySelectorAll("[data-result]")).map(row => row.getAttribute("data-result"));
   expect(order).toEqual(["1", "3", "2", "4"]);
-  expect(host.textContent).toContain("elegant ladies retro · 2 on this page");
+  expect(host.textContent).toContain("elegant ladies retro 2 files shown");
   expect(host.textContent).not.toContain("elegant ladies retro - 1a.zip");
 });

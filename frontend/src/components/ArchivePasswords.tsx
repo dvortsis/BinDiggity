@@ -40,7 +40,7 @@ function PasswordRow({ password, busy, onRemove }: { password: ArchivePasswordDt
       <button type="button" aria-label={`Copy password ${password.value}`} onClick={async () =>
         setCopied(await copyText(password.value, value.current!) ? "Copied" : "Press Ctrl+C")}>{copied || "Copy"}</button>
       <span role="status" className="visually-hidden">{copied}</span>
-      {password.password_id !== null && <ConfirmButton label="Remove" confirmLabel="Remove Password" target={String(password.password_id)} disabled={busy}
+      {password.password_id !== null && <ConfirmButton label="Remove" confirmLabel="Remove password" target={String(password.password_id)} disabled={busy}
         ariaLabel={`Remove password ${password.value}`} description="Remove this password from every file it came with?" onConfirm={onRemove} />}
     </div>
   </li>;

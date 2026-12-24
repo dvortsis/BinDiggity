@@ -4,6 +4,7 @@ import type { DecimalId, FileRowDto, SetRowDto } from "../contracts";
 import { canDetach, type EndBehavior, type PlaybackPosition, type ViewerState } from "../viewer/handoff";
 import { MediaPlayer } from "../viewer/MediaPlayer";
 import { ArchiveMembers, FileActions, fileName, type FileActionHandlers } from "./FileDetails";
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, DockIcon, ExternalIcon, MaximizeIcon, MinimizeIcon, SlideshowIcon } from "./Icons";
 import { editableTarget, ignoreKey, Modal } from "./interaction";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 
@@ -99,7 +100,7 @@ function Viewer(props: MediaViewerDialogProps) {
     try {
       const { members } = await props.client.listSetMembers(nextSet.set_id, nextSet.content_type);
       if (generation.current !== request) return;
-      if (!members.length) { setError("The next set has no eligible members."); stop(); return; }
+      if (!members.length) { setError("The next set has no files to show."); stop(); return; }
       setSetId(nextSet.set_id); setSequence(members); setIndex(0);
       props.onStatus(`Opened set ${nextSet.title ?? nextSet.set_id}.`);
     } catch (err) {
@@ -169,33 +170,39 @@ function Viewer(props: MediaViewerDialogProps) {
       e.preventDefault(); void step(e.key === "ArrowRight" ? 1 : -1, true);
     }
   };
+  const player = <MediaPlayer client={client} file={file} initial={initial?.id === file.file_id ? initial.at : undefined} autoPlay={playing}
+        position={position} onSessionCheck={props.onSessionCheck} onEnded={() => { setInitial(null); if (playing) void step(1, false); }} />;
   const content = <div className="viewer-body" ref={body} data-fullscreen={fullscreen.active || undefined}>
-    <header><h2 id="viewer-title">{fileName(file)}</h2>
-      <button type="button" autoFocus onClick={props.onClose}>Close</button></header>
-    <div className="preview-nav row-inline">
-      <button type="button" disabled={loading || (index === 0 && end !== "loop")} onClick={() => step(-1, true)}>Previous</button>
-      <span aria-live="polite">{index + 1} of {sequence.length}</span>
-      <button type="button" disabled={loading || (index === sequence.length - 1 && end !== "loop" && !(nextSet && end === "next_set"))}
-        onClick={() => step(1, true)}>Next</button>
-      <button type="button" onClick={() => playing ? stop() : setPlaying(true)}>{playing ? "Stop" : "Start Slideshow"}</button>
-      <label>At end <select value={end} onChange={e => {
-        const next = e.target.value as EndBehavior;
-        stop(); setEnd(next);
-        try { localStorage.setItem(endKey, next); } catch { /* Storage may be disabled. */ }
-      }}>
-        <option value="stop">Stop</option><option value="next_set">Next Set</option><option value="loop">Loop</option>
-      </select></label>
-      <div className="viewer-window-actions row-inline">
-      {fullscreen.supported && <button type="button" aria-pressed={fullscreen.active} aria-keyshortcuts="f" onClick={toggleFullscreen}>
-        {fullscreen.active ? "Exit full screen" : "Full screen"}</button>}
-      {props.onDockedChange && !fullscreen.active && <button type="button" aria-keyshortcuts="d" onClick={() => props.onDockedChange?.(!docked)}>{docked ? "Expand" : "Dock"}</button>}
-      {props.onDetach && canDetach() && <button type="button" disabled={detaching} onClick={detach}>{detaching ? "Opening window…" : "Separate window"}</button>}
-      {standalone && <button type="button" onClick={() => standalone.onReturn(state())}>Return to main window</button>}</div>
-    </div>
+    <header><h2 id="viewer-title" title={fileName(file)}>{fileName(file)}</h2>
+      {(sequence.length > 1 || nextSet) && <div className="viewer-nav">
+        <button type="button" className="icon-button" title="Previous (←)" aria-label="Previous" disabled={loading || (index === 0 && end !== "loop")} onClick={() => step(-1, true)}><ChevronLeftIcon /></button>
+        <span aria-live="polite">{index + 1} of {sequence.length}</span>
+        <button type="button" className="icon-button" title="Next (→)" aria-label="Next" disabled={loading || (index === sequence.length - 1 && end !== "loop" && !(nextSet && end === "next_set"))}
+          onClick={() => step(1, true)}><ChevronRightIcon /></button>
+        {isMedia(file) && <><button type="button" className="icon-button" title={playing ? "Stop slideshow" : "Start slideshow"} aria-label={playing ? "Stop slideshow" : "Start slideshow"}
+          aria-pressed={playing} onClick={() => playing ? stop() : setPlaying(true)}><SlideshowIcon /></button>
+        <label className="pill pill-select"><span className="pill-label">At end</span><select aria-label="At end" value={end} onChange={e => {
+          const next = e.target.value as EndBehavior;
+          stop(); setEnd(next);
+          try { localStorage.setItem(endKey, next); } catch { /* Storage may be disabled. */ }
+        }}>
+          <option value="stop">Stop</option><option value="next_set">Next set</option><option value="loop">Start again</option>
+        </select><ChevronDownIcon size={16} /></label></>}
+      </div>}
+      <div className="viewer-window-actions">
+        {fullscreen.supported && <button type="button" className="icon-button" aria-pressed={fullscreen.active} aria-keyshortcuts="f" onClick={toggleFullscreen}
+          title={(fullscreen.active ? "Exit full screen" : "Full screen") + " (F)"} aria-label={fullscreen.active ? "Exit full screen" : "Full screen"}>
+          {fullscreen.active ? <MinimizeIcon /> : <MaximizeIcon />}</button>}
+        {props.onDockedChange && !fullscreen.active && <button type="button" className="icon-button" aria-keyshortcuts="d" title={(docked ? "Expand" : "Dock in the corner") + " (D)"}
+          aria-label={docked ? "Expand" : "Dock"} aria-pressed={docked} onClick={() => props.onDockedChange?.(!docked)}><DockIcon /></button>}
+        {props.onDetach && canDetach() && <button type="button" className="icon-button" disabled={detaching} title={detaching ? "Opening window…" : "Open in a separate window"}
+          aria-label={detaching ? "Opening window…" : "Separate window"} onClick={detach}><ExternalIcon /></button>}
+        {standalone && <button type="button" onClick={() => standalone.onReturn(state())}>Return to main window</button>}
+        <button type="button" className="icon-button" title="Close (Esc)" aria-label="Close" autoFocus onClick={props.onClose}><CloseIcon /></button>
+      </div></header>
     {error && <p role="alert">{error}</p>}
     <section key={file.file_id} aria-label="Current media">
-      <MediaPlayer client={client} file={file} initial={initial?.id === file.file_id ? initial.at : undefined} autoPlay={playing}
-        position={position} onSessionCheck={props.onSessionCheck} onEnded={() => { setInitial(null); if (playing) void step(1, false); }} />
+      {isMedia(file) && player}
       <FileActions {...props} file={file} viewer onUnavailable={id => {
         if (displayed.current === id) props.onClose();
         else if (displayed.current !== null) {
@@ -206,6 +213,7 @@ function Viewer(props: MediaViewerDialogProps) {
         props.onUnavailable(id);
       }} />
       {file.content_type === "archives" && <ArchiveMembers client={client} fileId={file.file_id} />}
+      {!isMedia(file) && player}
     </section>
   </div>;
   if (standalone) return <main className="media-viewer viewer-standalone" aria-labelledby="viewer-title" onKeyDown={keys}>{content}</main>;

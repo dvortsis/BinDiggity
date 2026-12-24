@@ -15,13 +15,13 @@ The rail groups its entries as shown below. Entries with a key keep `Alt+1`…`A
 | Key | Rail entry | Page title | Primary task and contents |
 |---|---|---|---|
 | `Alt+1` | **Home** | Home | Overview: provider, group, crawl and download status cards, the next setup step, recent jobs, saved-view counts and quick links. |
-| `Alt+2` | **Discover** | Browse Usenet | Find, inspect and act on media. Photos, Videos, Archives and Unidentified tabs. Sets/Files projection. Group by Sender, Subject pattern, Sequence or Date. Grid, Gallery, Details and Threaded view toggles with thumbnail size. Filter pills, sort, applied chips, hierarchy, pagination, bulk selection, File Details, Set Inspector, Media Viewer, slideshow and archive members. |
-| `Alt+3` | **Groups** | Groups | Group inventory, followed state, provider picker, Add & Follow Group, Crawl Now and Browse Group. |
+| `Alt+2` | **Discover** | Discover | Find, inspect and act on media. Photos, Videos, Archives and Unidentified tabs. Sets/Files projection. Group by Sender, Subject pattern, Sequence or Date. Grid, Gallery, Details and Threaded view toggles with thumbnail size. Filter pills, sort, applied chips, hierarchy, pagination, bulk selection, File Details, Set Inspector, Media Viewer, slideshow and archive members. |
+| `Alt+3` | **Groups** | Groups | Group inventory, followed state, provider picker, Add a group by name, Crawl now and Browse. |
 | — | **Photos**, **Videos**, **Archives** | Photos / Videos / Archives | The Discover surface preset to one content type, without the content tabs. |
 | `Alt+4` | **Saved views** | Saved views | Saved searches, Bookmarks and Virtual scopes. |
 | `Alt+5` | **Queue** | Queue | Running/queued/paused/failed/completed counts. All jobs and Download jobs filters, measured progress, pause/resume/cancel, errors and Job Details with supplemental NZB. |
 | `Alt+6` | **Downloads** | Downloads | Local copies, NZB import/export and archive lookup, Cache. |
-| `Alt+7` | **Rules** | Rules & review | Rules and Rule Preview, per-rule exceptions, Hidden files and Decision evidence. |
+| `Alt+7` | **Rules** | Rules & review | Rules and Rule Preview, per-rule exceptions, Hidden files and Decision history. |
 | `Alt+8` | **Settings** | Settings | Appearance (skins, palettes, density, scale), Providers, Automation, Storage, Shortcuts and About. |
 
 The header contains the BinDiggity logo, catalog search with the **Search or run a command** (`Ctrl+K`) chip, a Providers widget (enabled of configured, or Offline Mode), a Crawl widget (running and queued header crawls), a session-local activity list and the session menu. The session menu holds Quick Appearance, Open Appearance Settings, Keyboard shortcuts and **Sign Out**. Each page names itself with its own heading in the canvas. The footer keeps the transfer summary, Offline Mode, Pause All and the live status region.
@@ -41,7 +41,7 @@ Header and Browse indicators show only recorded facts. Provider "online" state, 
 | `WorkflowViews.tsx` → `NzbArchivesView`, `ArchiveEntriesTable`, `loadArchiveEntries` | Downloads → NZB, Job Details and Browse → Archive Details. Contextual inspection and manual ID lookup use the same loader and table. |
 | `NzbIntake.tsx`, `NzbDropTarget.tsx` | The NZB file list in Downloads → NZB and the drop overlay over the canvas. `App.tsx` owns the list. |
 | `ArchivePasswords.tsx` | The Password block in File Details, the Set Inspector and the archive lookup in Downloads → NZB. |
-| `ThemesSettings.tsx` → appearance, profiles, switches, stats and evidence | Settings → Appearance, Automation and Providers → Contribution; Rules & review → Decision evidence. Retain Refresh Activity. |
+| `ThemesSettings.tsx` → appearance, profiles, switches, stats and evidence | Settings → Appearance, Automation and Providers → Contribution; Rules & review → Decision history. Retain Refresh Activity. |
 | `ThemesSettings.tsx` → `PoliciesPanel` | Rules & review → Rules. File → Protect opens the same authoring preview with its target filled in. |
 | `StorageBackupPanel.tsx` | Settings → Storage → Diagnostics, Maintenance, Prune and Backups. |
 | `themes.ts` | All 30 curated themes, density settings, one preference resolver and document-root application shared by the gate and workspace. |
@@ -88,19 +88,19 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `hideFile` | `POST /files/{fileId}/hide` | File menu/Viewer → Hide; refresh Browse and personal hidden inventory, offer Undo. |
 | `unhideFile` | `POST /files/{fileId}/unhide` | Hide Undo and Rules & review → Hidden files → Unhide. |
 | `blockFile` | `POST /files/{fileId}/block` | Confirm Block File. Close affected media; refresh results and rules. Recovery uses the corresponding logical-file block rule. |
-| `purgeFileMetadata` | `DELETE /files/{fileId}/metadata` | File Details, Media Viewer or Local copies → Confirm Purge Metadata for the **file ID**. |
+| `purgeFileMetadata` | `DELETE /files/{fileId}/metadata` | File Details, Media Viewer or Local copies → Confirm Remove from catalog for the **file ID**. |
 
 ### 2.2 Newsgroups, providers and transfers
 
 | Client member | Transport | Owning surface and result |
 |---|---|---|
 | `listGroups` | `GET /groups` | Newsgroups, Browse scope picker, group counts and optional prune group. |
-| `createGroup` | `POST /groups` | Add & Follow Group with `endpoint_id`, `group_name`, `followed:true`. Keep returned `group` and `epoch_id`. |
+| `createGroup` | `POST /groups` | Add a group by name with `endpoint_id`, `group_name`, `followed:true`. Keep returned `group` and `epoch_id`. |
 | `listProviders` | `GET /providers` | Provider settings, group provider picker and configured count. |
 | `createProvider` | `POST /providers` | Add Provider. Reconcile returned provider and credential-lock state. |
 | `testProviderDraft` | `POST /providers/test` | Test the entered provider settings before saving. Nothing is stored. |
 | `updateProvider` | `PUT /providers/{endpointId}` | Edit Provider, replace/clear credentials, change host/port/TLS or role. Review exact changes before saving. |
-| `deleteProvider` | `DELETE /providers/{endpointId}` | Confirm Remove / Disable Provider. Report `deleted` or `disabled_in_use`, then refresh. |
+| `deleteProvider` | `DELETE /providers/{endpointId}` | Confirm Remove provider. Report `deleted` or `disabled_in_use`, then refresh. |
 | `listProviderStats` | `GET /providers/stats` | Providers → Contribution → Refresh Activity. |
 | `listJobs` | `GET /jobs` | Transfers → All jobs and footer counts. |
 | `enqueueJob` | `POST /jobs` | Newsgroups → Crawl Now uses `header_crawl`. Sets → Queue Grouping Job uses `grouping_refresh`. |
@@ -142,7 +142,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `togglePolicy` | `POST /policies/{ruleId}/toggle` | Enable/disable a supported rule; also disables a confirmed logical-file block. |
 | `addPolicyException` | `POST /policies/{ruleId}/exceptions` | Add exception to one identified rule for one target kind and decimal ID. |
 | `listHiddenFiles` | `GET /files/hidden` | Personal hidden-files queue. |
-| `listDecisionEvidence` | `GET /decision-evidence?limit={limit}` | Decision evidence → Refresh Activity, default limit 50. |
+| `listDecisionEvidence` | `GET /decision-evidence?limit={limit}` | Decision history → Refresh Activity, default limit 50. |
 | `getProfileSettings` | `GET /settings/profile` | Automation → Resource Profile and effective limits. |
 | `updateProfileSettings` | `POST /settings/profile` | Apply a preset or save four custom limits. Use returned effective values. |
 | `listAutomationSwitches` | `GET /automation/switches` | Automation switches and footer Offline Mode/Pause All. |
@@ -278,7 +278,7 @@ Each public mutator appears **once** in the table. Methods grouped in one cell s
 
 | Public mutator(s) | Class | Commit, inverse or justification |
 |---|---|---|
-| `deleteProvider` | Two-step confirmation | **Confirm Remove / Disable Provider** names endpoint, host and effect on credentials. Display actual `deleted` or `disabled_in_use`. |
+| `deleteProvider` | Two-step confirmation | **Confirm Remove provider** names endpoint, host and effect on credentials. Display actual `deleted` or `disabled_in_use`. |
 | `updateProvider` | Two-step confirmation | **Confirm Update Provider** reviews the diff for every edit. `clear_credentials:true` explicitly names credential removal. Host, port or TLS change identifies old/new endpoint and explains that the previous binding is cleared unless replacement credentials are supplied. Never echo secrets. |
 | `rejectSetMember` | Two-step confirmation | **Confirm Reject Member** / **Cancel**, naming set and file. There is no restore-member endpoint. |
 | `mergeSets` | Two-step confirmation | **Confirm Merge Sets** / **Cancel**, naming target, all sources and optional title. Original set identities may be lost. |
@@ -290,7 +290,7 @@ Each public mutator appears **once** in the table. Methods grouped in one cell s
 | `cancelJob` | Two-step confirmation | **Confirm Cancel Job** names job ID, kind and state. A cancelled job has no Resume transition. |
 | `addPolicyException` | Two-step confirmation | **Confirm Add Exception** identifies rule, target kind and ID. The client exposes no remove-exception method. |
 | `deleteLocalCopy` | Two-step confirmation | **Confirm Delete Local Copy** names managed path, bytes and copy ID. |
-| `purgeFileMetadata` | Two-step confirmation | **Confirm Purge Metadata** names the file and catalog effect. Preserve server protection/refusal. |
+| `purgeFileMetadata` | Two-step confirmation | **Confirm Remove from catalog** names the file and catalog effect. Preserve server protection/refusal. |
 | `executePrune` | Two-step confirmation | Plan and review immutable criteria/counts, then **Confirm Execute Prune** / **Cancel**. Never recompute the cutoff during confirmation. |
 | `restoreTierA` | Two-step confirmation | Validate and review bundle and replaced user state, then **Confirm Restore Tier A** / **Cancel**. |
 | `hideFile` | Undo toast | After acknowledgment, **Undo** calls `unhideFile` for the same ID. Persistent recovery is in Hidden files. |
@@ -304,7 +304,7 @@ Each public mutator appears **once** in the table. Methods grouped in one cell s
 | `refreshGrouping` | Safe single-step | Explicit Refresh Grouping Now invokes the existing bounded grouping operation for the displayed content type. Report actual relationship changes and deferred blocks. |
 | `lockSet` | Safe single-step | Explicit Apply sends only the reviewed metadata/lock patch. Release commands use the same API. The response acknowledges a write; it does not return a full lock snapshot. |
 | `reorderSetMembers` | Safe single-step | Up/Down edits a discardable local draft; **Save Order** is the single commit of the visible sequence. Another reorder can change it again. |
-| `createProvider`, `createGroup` | Safe single-step | Add Provider creates the reviewed endpoint. Add & Follow associates the named group with the chosen provider; crawling is a separate command. |
+| `createProvider`, `createGroup` | Safe single-step | Add Provider creates the reviewed endpoint. Follow associates the named group with the chosen provider; crawling is a separate command. |
 | `enqueueDownload`, `enqueueManifestDownload`, `enqueueJob` | Safe single-step | A named command requests work for one file, one frozen manifest or a displayed crawl/grouping scope. Return the actual job and expose its available controls. |
 | `createPolicy` | Safe single-step | **Create Rule** commits the continuously visible Rule Preview. The resulting supported rule can be disabled. Preview edits send no mutation. |
 | `importNzb`, `supplementalNzb` | Safe single-step | Explicit Import adds catalog observations for the chosen XML/group. Explicit Attach adds supplemental segments to the displayed job. Both identify input/target, retain errors and report actual additions. |
@@ -371,6 +371,16 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Confirmation | `.confirm-box` | Red when the action deletes something, amber when it only takes long or uses space. |
 | List | `.member-list`, `.inventory-row`, `.group-row` | Rows divided by one line, not a card for each item. |
 | Values | `.fact-table`, `.stat-grid` | Label and value in aligned columns with tabular numerals. |
+
+Rules that apply to every screen:
+
+- **Words.** Use sentence case, plain words and the name of the thing. Say “Download · harbour-02.jpg”, not “Job #14”. Technical values such as identifiers, digests and SQLite sizes go behind a “Technical details” line.
+- **Status.** Show a status only when it is news: incomplete, queued, downloaded, failed. Do not mark each normal file as complete.
+- **Counts.** A colored badge means that something needs attention. A plain number is only a count.
+- **Sizes.** A size that is worked out from the posts starts with “~” until the file's own size is known.
+- **Buttons.** One filled button for each area. Refresh is an icon button. An action that deletes is quiet until its confirmation opens.
+- **Drop-downs.** Fields and filter pills share one arrow, height and corner. A menu closes with Escape and gives the focus back to its button.
+- **Width.** Test at 320, 390, 768, 1440 and 2250 px. Tabs and filters scroll sideways on one line below 768 px, and the page itself never does.
 
 ## 4. Five-skin system and palette validation
 
@@ -497,7 +507,7 @@ Success/surface and warning/surface minima across the ten skin palettes are **6.
 | Grouping | Synchronous refresh reports created/updated/removed/deferred; queued grouping posts `grouping_refresh` with `{content_type,block_cap:500}` and links to its job. | Queue acceptance means accepted work. Refresh Browse on observed success. Display failures/deferred work accurately. |
 | Viewer | Labeled modal with Close, Previous, Next, position and file actions. Photos use image media URL, videos native controls, archives/unidentified metadata. Use inspector member order, loaded file sequence or a one-item fallback. | Clear per-file archive/error/confirmation state on change. Media failures offer Retry and metadata. Native media errors may hide HTTP status; recheck auth status before expiring a session. |
 | Slideshow | Start explicitly, step every **4,000 ms**. End modes **Stop**, **Loop**, **Next Set**. Next Set loads the next set in the current loaded set results and starts at its first eligible member. Manual stepping stops autoplay. | Stop on unavailable next set, empty membership or load failure. Avoid overlapping requests. Closing the viewer, switching context or expiring cannot resurrect a stale slideshow. |
-| Viewer actions | Download current file, Bookmark, Hide, Block, Protect and confirmed Purge Metadata. Close/reconcile affected media after policy or purge success. | Respect blocked/protected/unavailable results. For a bookmarked file with no loaded DTO use known label and ID, with unknown metadata. |
+| Viewer actions | Download current file, Bookmark, Hide, Block, Protect and confirmed Remove from catalog. Close/reconcile affected media after policy or purge success. | Respect blocked/protected/unavailable results. For a bookmarked file with no loaded DTO use known label and ID, with unknown metadata. |
 | Archive inspection | List recorded members first. On successful empty list invoke sandboxed inspect. Re-inspect directly calls inspect. Shared contextual/by-ID table displays path, format, uncompressed/packed bytes and encryption. | Failed listing remains a list error. Empty inspected archive reads **“No archive members recorded.”** Null sizes remain Unknown. Raw ID/time details are collapsible. No extraction/execution control. |
 | Archive passwords | One row for each password: the value in the monospace token, its source in muted text, **Copy**, and **Remove** for stored ones. **Encrypted: Yes** in the member table leads to this block. | Passwords from subjects and text files say “not checked”. The app opens no archive, so it never calls a password right. The files of a set and the RAR, ZIP or 7z volumes that one sender posted under one name share their passwords. Without clipboard access the value is selected and the button says “Press Ctrl+C”. |
 
@@ -505,9 +515,9 @@ Success/surface and warning/surface minima across the ten skin palettes are **6.
 
 | Workflow | Interaction | Edge-case validation |
 |---|---|---|
-| Add & Follow | Show real group name, ID and `followed`. Choose a non-disabled provider, validate a nonempty whitespace-free group name and send `followed:true`. | No active provider links to Settings → Providers. Retain form on failure. Listed groups are local catalog records. |
+| Follow | Show real group name, ID and `followed`. Choose a non-disabled provider, validate a nonempty whitespace-free group name and send `followed:true`. | No active provider links to Settings → Providers. Retain form on failure. Listed groups are local catalog records. |
 | Crawl | From follow response, send `kind:"header_crawl"` and `{group_name,group_id,epoch_id}`. Link actual returned job. | `listGroups` has no endpoint or epoch. For later crawl, request provider context and obtain a confirmed epoch through the group flow. Never derive epoch from group ID. A failed enqueue retains retry context. |
-| Browse Group | Set Browse scope to the selected decimal group ID, reset incompatible branch/cursor/selection, show its name in the toolbar. | No headers suggests Crawl Now. Filtered no-results suggests clearing constraints. |
+| Browse a group | Set Browse scope to the selected decimal group ID, reset incompatible branch/cursor/selection, show its name in the toolbar. | No headers suggests Crawl now. Filtered no-results suggests clearing constraints. |
 | Saved searches | Save trimmed name, current AST and presentation. On load validate JSON/version, merge compatible defaults, refresh evaluation time, reset page and apply presentation. Unknown presentation falls back to Grid. | Standalone phrase, branch and cursor are outside the saved AST. Disclose this when saving with transient inputs, and clear them on load. Invalid stored JSON remains listed with an error. Deletion is confirmed. |
 | Bookmarks | Store file/set target, label and optional note. Jump to a set opens Files in set scope. Jump to a known file previews it; otherwise use the identity available in the bookmark. | Bookmark DTO lacks content type. Keep content choice visible for a set jump. Missing target can be removed from Bookmarks after confirmation. |
 | Virtual scopes | Create named AST, open in current presentation, show new-since-reviewed count and last reviewed revision, mark reviewed explicitly. | Disable Mark Reviewed for zero new items. No delete-scope API. Searches, bookmarks and scopes have independent loading, empty and failure states. |
@@ -541,7 +551,7 @@ While the document is visible and authenticated, poll `listJobs()` **every 5 sec
 | Rules and exceptions | Show ID, revision, axis, target, enabled state, predicate and actual exceptions. Editable frontend axes allow enable/disable. Server-side **`auto_delete` and `group_exclude` are read-only**: show their returned state and exceptions, with no author, toggle or add-exception action. Unsupported axes also render read-only. |
 | Add exception | For an editable rule choose `logical_file`, `membership`, `real_set` or `source_observation` and an existing decimal ID. Review target/rule, Confirm Add Exception, then reconcile. The API has no per-exception removal. |
 | Hidden files | Show personal hidden entries, filename/subject/ID fallback and Unhide. Reload queue and Browse. Other policies can still restrict visibility. |
-| Decision evidence | Ordered real events with recorded time, policy version, trigger, optional scope and reason. Successful empty reads **“No recorded decisions.”** Failed read offers Retry. A local Rule Preview never appears as recorded evidence. |
+| Decision history | Ordered real events with recorded time, policy version, trigger, optional scope and reason. Successful empty reads **“No recorded decisions.”** Failed read offers Retry. A local Rule Preview never appears as recorded evidence. |
 
 **Acceptance.** Compare exact payloads for structurally identical Sender and Group drafts with mixed-case input. Verify case-sensitive matching against stored values, invalid canonical JSON, disabled creation on bad input, toggling a supported rule, block recovery, all exception target choices and read-only server-only axes.
 

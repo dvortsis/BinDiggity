@@ -4,10 +4,17 @@ import type { BookmarkDto, ContentType, DecimalId, Presentation, QueryAst, Threa
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
-import { decimalId, readSavedQuery } from "./queryValidation";
-import type { BrowseQuery } from "./BrowseQueryControls";
-import { WatchesPanel } from "./WatchesPanel";
+import { readSavedQuery } from "./queryValidation";
+import { describeSearch, type BrowseQuery } from "./BrowseQueryControls";
+import { watchInput, WatchesPanel } from "./WatchesPanel";
 import { humanizeKey } from "./ThemesSettings";
+
+type SaveKind = "search" | "collection" | "watch";
+const SAVE_KINDS: Record<SaveKind, string> = {
+  search: "Opens this search again, in the same view.",
+  collection: "Opens this search again and counts what is new since you last looked.",
+  watch: "Lists new files that match in the review inbox. It downloads nothing.",
+};
 
 export function SavedViewsPanel({ client, query, presentation, threadLevels, onLoad, onJump, watchRevision = 0, onWatchesChanged = () => {}, onOpenFile, onStatus = () => {} }: {
   watchRevision?: number;
@@ -25,124 +32,104 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   const bookmarks = useResource(() => inventoryResponse(client.listBookmarks(), "bookmarks"));
   const scopes = useResource(() => inventoryResponse(client.listVirtualScopes(), "scopes"));
   const [name, setName] = useState("");
-  const [scopeName, setScopeName] = useState("");
-  const [targetKind, setTargetKind] = useState<"file" | "set">("file");
-  const [targetId, setTargetId] = useState("");
-  const [bookmarkLabel, setBookmarkLabel] = useState("");
-  const [note, setNote] = useState("");
+  const [kind, setKind] = useState<SaveKind>("search");
+  const [existing, setExisting] = useState(false);
+  const [editing, setEditing] = useState<BookmarkDto | null>(null);
   const [status, setStatus] = useState("");
   const op = useOperation();
+  const watching = typeof client.listWatches === "function";
 
-  const searchName = name.trim();
-  const scopeTitle = scopeName.trim();
-  const bookmarkId = targetId.trim().replace(/^0+(?=\d)/, "");
-  const label = bookmarkLabel.trim();
-  const existingSearch = searches.data?.searches.find(s => s.name === searchName);
-  const existingScope = scopes.data?.scopes.find(s => s.name === scopeTitle);
-  const existingBookmark = bookmarks.data?.bookmarks.find(b => b.target_kind === targetKind && String(b.target_id) === bookmarkId);
-  const searchDisabled = op.busy || !searchName || !searches.data;
-  const scopeDisabled = op.busy || !scopeTitle || !scopes.data;
-  const bookmarkDisabled = op.busy || !decimalId(bookmarkId) || !label || !bookmarks.data;
+  const title = name.trim();
+  const existingSearch = kind === "search" ? searches.data?.searches.find(s => s.name === title) : undefined;
+  const existingScope = kind === "collection" ? scopes.data?.scopes.find(s => s.name === title) : undefined;
+  const existingId = existingSearch?.search_id ?? existingScope?.scope_id;
+  const blocked = kind === "watch" && query.ast.set_gate ? "Remove the set filter from the search first. A watch checks single files." : "";
+  const saveDisabled = op.busy || !title || !!blocked || (kind === "search" ? !searches.data : kind === "collection" && !scopes.data);
+  const omitted = kind !== "watch" && [query.phrase && "the search words", query.branch && "the chosen category"].filter(Boolean).join(" and ");
 
   function load(json: string, layout: string, threadConfig?: string | null) {
     void op.run(async () => onLoad(readSavedQuery(json), ["grid", "details", "threaded", "gallery"].includes(layout) ? layout as Presentation : "grid", threadConfig ?? null));
   }
-  function saveSearch() {
+  function save() {
     return op.run(async () => {
-      await client.createSavedSearch(searchName, query.ast, presentation, threadLevels?.length ? JSON.stringify(threadLevels) : null);
+      if (kind === "watch") await client.createWatch(watchInput(query, title, existing));
+      else if (kind === "collection") await client.createVirtualScope(title, query.ast);
+      else await client.createSavedSearch(title, query.ast, presentation, threadLevels?.length ? JSON.stringify(threadLevels) : null);
       setName("");
-      await searches.refresh();
+      setStatus(`Saved ${title}.`);
+      if (kind === "watch") onWatchesChanged();
+      else await (kind === "collection" ? scopes : searches).refresh();
     });
   }
-  function saveBookmark() {
-    return op.run(async () => {
-      await client.createBookmark({ target_kind: targetKind, target_id: bookmarkId, label, note: note.trim() || undefined });
-      setTargetId("");
-      setBookmarkLabel("");
-      setNote("");
-      await bookmarks.refresh();
-    });
-  }
-  function saveScope() {
-    return op.run(async () => {
-      await client.createVirtualScope(scopeTitle, query.ast);
-      setScopeName("");
-      await scopes.refresh();
-    });
-  }
-  return <div className="section-columns">
-    {op.error && <p role="alert" className="section-wide">{op.error}</p>}
-    {status && <p role="status" className="section-wide">{status}</p>}
-    {(query.phrase || query.branch) && <p className="section-wide">Saved searches and virtual scopes omit the active
-      {" "}{[query.phrase && "search phrase", query.branch && "hierarchy branch"].filter(Boolean).join(" and ")}.</p>}
-    <section className="panel"><h2>Saved Searches</h2>
-      <form className="field-row" onSubmit={e => {
-        e.preventDefault();
-        if (!searchDisabled && !existingSearch) void saveSearch();
-      }}>
-        <label>Saved search name <input disabled={op.busy} value={name} onChange={e => setName(e.target.value)} /></label>
-        {existingSearch ? <ConfirmButton label="Replace Search" target={String(existingSearch.search_id)} disabled={searchDisabled}
-          description={`Replace the saved search "${existingSearch.name}" with the current search?`} onConfirm={saveSearch} />
-          : <button type="submit" disabled={searchDisabled}>Save Current Search</button>}
+  return <div className="saved-views">
+    <section className="panel" aria-labelledby="save-search-heading"><h2 id="save-search-heading">Save the current search</h2>
+      <p className="panel-lead">{describeSearch(query)}</p>
+      <form onSubmit={e => { e.preventDefault(); if (!saveDisabled && existingId === undefined) void save(); }}>
+        <div className="field-row">
+          <label>Name<input disabled={op.busy} value={name} onChange={e => setName(e.target.value)} /></label>
+          <label>Save as<select disabled={op.busy} value={kind} onChange={e => setKind(e.target.value as SaveKind)}>
+            <option value="search">Saved search</option><option value="collection">Collection</option>{watching && <option value="watch">Watch</option>}</select></label>
+          {existingId !== undefined ? <ConfirmButton variant="default" label="Replace" target={kind + existingId} disabled={saveDisabled}
+            description={`Replace “${title}” with the current search?`} onConfirm={save} />
+            : <button type="submit" className="primary-btn" disabled={saveDisabled}>Save</button>}
+          <small>{blocked || SAVE_KINDS[kind]}{omitted && ` This leaves out ${omitted}.`}</small>
+        </div>
+        {kind === "watch" && <label className="check-row"><input type="checkbox" checked={existing} onChange={e => setExisting(e.target.checked)} />Also list files that match now</label>}
       </form>
+      {op.error && <p role="alert">{op.error}</p>}
+      <p role="status" className="saved-status">{status}</p></section>
+    <div className="section-columns"><div className="panel-column">
+    <section className="panel"><h2>Saved searches</h2>
       <ReadStatus {...searches} retry={searches.refresh} loading={!searches.data && !searches.error} />
-      {searches.data?.searches.length === 0 && <p className="empty-note">No saved searches.</p>}
+      {searches.data?.searches.length === 0 && <p className="empty-note">No saved searches yet.</p>}
       <ul className="member-list">{searches.data?.searches.map(s => <li key={s.search_id} className="inventory-row">
-        <div className="grow"><strong>{s.name}</strong><small> {humanizeKey(s.presentation)} view</small></div>
-        <div className="row-actions"><button disabled={op.busy} aria-label={`Load saved search ${s.name}`} onClick={() => load(s.query_ast_json, s.presentation, s.thread_config_json)}>Load</button>
-        <ConfirmButton ariaLabel={`Delete saved search ${s.name}`} label="Delete" confirmLabel="Delete Saved Search" target={String(s.search_id)}
-          disabled={op.busy} description={`Delete saved search "${s.name}" (#${s.search_id})?`}
+        <div className="grow"><strong>{s.name}</strong><small>{humanizeKey(s.presentation)} view</small></div>
+        <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open saved search ${s.name}`} onClick={() => load(s.query_ast_json, s.presentation, s.thread_config_json)}>Open</button>
+        <ConfirmButton variant="quiet" ariaLabel={`Delete saved search ${s.name}`} label="Delete" target={String(s.search_id)}
+          disabled={op.busy} description={`Delete the saved search “${s.name}”?`}
           onConfirm={() => op.run(async () => { await client.deleteSavedSearch(s.search_id); await searches.refresh(); })} /></div>
       </li>)}</ul></section>
-    <section className="panel"><h2>Bookmarks</h2>
-      <details><summary>Add bookmark</summary><form onSubmit={e => {
-        e.preventDefault();
-        if (!bookmarkDisabled && !existingBookmark) void saveBookmark();
-      }}><fieldset className="provider-fields" disabled={op.busy}>
-        <label>Target<select value={targetKind} onChange={e => setTargetKind(e.target.value as "file" | "set")}>
-          <option value="file">File</option><option value="set">Set</option></select></label>
-        <label>Target ID<input inputMode="numeric" value={targetId} onChange={e => setTargetId(e.target.value)}/></label>
-        <label>Label<input value={bookmarkLabel} onChange={e => setBookmarkLabel(e.target.value)}/></label>
-        <label>Note (optional)<textarea value={note} onChange={e => setNote(e.target.value)}/></label>
-        {existingBookmark ? <ConfirmButton label="Update Bookmark" target={JSON.stringify([existingBookmark.bookmark_id, label, note.trim()])}
-          disabled={bookmarkDisabled} description={`Update the label and note for "${existingBookmark.label}" (${targetKind} #${bookmarkId})?`}
-          onConfirm={saveBookmark} /> : <button type="submit" disabled={bookmarkDisabled}>Save Bookmark</button>}
-      </fieldset></form></details>
-      <ReadStatus {...bookmarks} retry={bookmarks.refresh} loading={!bookmarks.data && !bookmarks.error} />
-      {bookmarks.data?.bookmarks.length === 0 && <p className="empty-note">No bookmarks.</p>}
-      <ul className="member-list">{bookmarks.data?.bookmarks.map(b => <li key={b.bookmark_id} className="inventory-row">
-        <span className="badge">{b.target_kind}</span><div className="grow"><strong>{b.label}</strong>{b.note && <p>{b.note}</p>}</div>
-        <div className="row-actions"><button disabled={op.busy} aria-label={`Jump to bookmark ${b.label}`} onClick={() => onJump(b)}>Jump</button>
-        <ConfirmButton ariaLabel={`Delete bookmark ${b.label}`} label="Delete" confirmLabel="Remove Bookmark" target={String(b.bookmark_id)}
-          disabled={op.busy} description={`Remove "${b.label}" for ${b.target_kind} ${b.target_id}?${b.note ? ` This also removes the note "${b.note}".` : ""}`}
-          onConfirm={() => op.run(async () => { await client.deleteBookmark(b.bookmark_id); await bookmarks.refresh(); })} /></div>
-      </li>)}</ul></section>
-    <section className="panel"><h2>Virtual Scopes</h2>
-      <form className="field-row" onSubmit={e => {
-        e.preventDefault();
-        if (!scopeDisabled && !existingScope) void saveScope();
-      }}>
-        <label>Virtual scope name <input disabled={op.busy} value={scopeName} onChange={e => setScopeName(e.target.value)} /></label>
-        {existingScope ? <ConfirmButton label="Replace Scope" target={String(existingScope.scope_id)} disabled={scopeDisabled}
-          description={`Replace the query for virtual scope "${existingScope.name}"?`} onConfirm={saveScope} />
-          : <button type="submit" disabled={scopeDisabled}>Create Scope from Current Query</button>}
-      </form>
+    <section className="panel"><h2>Collections</h2>
       <ReadStatus {...scopes} retry={scopes.refresh} loading={!scopes.data && !scopes.error} />
-      {scopes.data?.scopes.length === 0 && <p className="empty-note">No virtual scopes.</p>}
+      {scopes.data?.scopes.length === 0 && <p className="empty-note">No collections yet. A collection counts what is new since you last looked.</p>}
       <ul className="member-list">{scopes.data?.scopes.map(s => <li key={s.scope_id} className="inventory-row">
-        <div className="grow"><strong>{s.name}</strong><small> {s.new_since_reviewed_count.toLocaleString()} new since you last reviewed it</small></div>
-        <div className="row-actions"><button disabled={op.busy} aria-label={`Open virtual scope ${s.name}`} onClick={() => load(s.query_ast_json, presentation)}>Open</button>
-        <button aria-label={`Mark ${s.name} reviewed`} disabled={op.busy || s.new_since_reviewed_count === 0} onClick={() => op.run(async () => {
+        <div className="grow"><strong>{s.name}</strong><small>{s.new_since_reviewed_count ? s.new_since_reviewed_count.toLocaleString() + " new since you last looked" : "Nothing new"}</small></div>
+        <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open collection ${s.name}`} onClick={() => load(s.query_ast_json, presentation)}>Open</button>
+        {s.new_since_reviewed_count > 0 && <button type="button" className="quiet-btn" aria-label={`Mark ${s.name} reviewed`} disabled={op.busy} onClick={() => op.run(async () => {
           await client.markVirtualScopeReviewed(s.scope_id); await scopes.refresh();
-        })}>Mark Reviewed</button>
-        {typeof client.deleteVirtualScope === "function" && <ConfirmButton ariaLabel={`Delete virtual scope ${s.name}`} label="Delete"
-          confirmLabel="Delete Virtual Scope" target={String(s.scope_id)} description={`Delete virtual scope "${s.name}" (#${s.scope_id})?`}
+        })}>Mark reviewed</button>}
+        {typeof client.deleteVirtualScope === "function" && <ConfirmButton variant="quiet" ariaLabel={`Delete collection ${s.name}`} label="Delete"
+          target={String(s.scope_id)} description={`Delete the collection “${s.name}”? Files are not affected.`}
           disabled={op.busy} onConfirm={() => op.run(async () => {
             await client.deleteVirtualScope(s.scope_id);
-            setStatus(`Deleted virtual scope ${s.name}.`);
+            setStatus(`Deleted ${s.name}.`);
             await scopes.refresh();
           })} />}</div>
       </li>)}</ul></section>
+    <section className="panel"><h2>Bookmarks</h2>
+      <ReadStatus {...bookmarks} retry={bookmarks.refresh} loading={!bookmarks.data && !bookmarks.error} />
+      {bookmarks.data?.bookmarks.length === 0 && <p className="empty-note">No bookmarks yet. Open a file or a set and choose Bookmark.</p>}
+      <ul className="member-list">{bookmarks.data?.bookmarks.map(b => <li key={b.bookmark_id} className="inventory-row">
+        <div className="grow"><strong>{b.label}</strong><small>{b.target_kind === "set" ? "Set" : "File"}{b.note && " · " + b.note}</small></div>
+        {editing?.bookmark_id !== b.bookmark_id && <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open bookmark ${b.label}`} onClick={() => onJump(b)}>Open</button>
+        <button type="button" className="quiet-btn" disabled={op.busy} aria-label={`Edit bookmark ${b.label}`} onClick={() => setEditing(b)}>Edit</button>
+        <ConfirmButton variant="quiet" ariaLabel={`Delete bookmark ${b.label}`} label="Delete" target={String(b.bookmark_id)}
+          disabled={op.busy} description={`Delete the bookmark “${b.label}”${b.note ? " and its note" : ""}? The ${b.target_kind} stays.`}
+          onConfirm={() => op.run(async () => { await client.deleteBookmark(b.bookmark_id); await bookmarks.refresh(); })} /></div>}
+        {editing?.bookmark_id === b.bookmark_id && <form className="field-row row-form" onSubmit={e => {
+          e.preventDefault();
+          void op.run(async () => {
+            await client.createBookmark({ target_kind: b.target_kind, target_id: b.target_id, label: editing.label.trim(), note: editing.note?.trim() || undefined });
+            setEditing(null);
+            await bookmarks.refresh();
+          });
+        }}>
+          <label>Name<input autoFocus value={editing.label} onChange={e => setEditing({ ...editing, label: e.target.value })} /></label>
+          <label>Note<input value={editing.note ?? ""} onChange={e => setEditing({ ...editing, note: e.target.value })} /></label>
+          <button type="submit" className="primary-btn" disabled={op.busy || !editing.label.trim()}>Save</button>
+          <button type="button" onClick={() => setEditing(null)}>Cancel</button></form>}
+      </li>)}</ul></section></div>
+    <div className="panel-column">
     <WatchesPanel client={client} query={query} revision={watchRevision} onChanged={onWatchesChanged}
-      onOpenFile={id => onOpenFile?.(id)} onStatus={onStatus} /></div>;
+      onOpenFile={id => onOpenFile?.(id)} onStatus={onStatus} /></div></div></div>;
 }

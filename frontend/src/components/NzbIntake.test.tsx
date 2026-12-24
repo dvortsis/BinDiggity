@@ -185,7 +185,7 @@ describe("dropping NZB files", () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(text, "<nzb>p</nzb>");
       text.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await click("Preview NZB");
+    await click("Add to the list");
     expect(previewNzb).toHaveBeenCalledWith("<nzb>p</nzb>", undefined);
     expect(rows()[0]).toContain("Pasted NZB12 files");
   });

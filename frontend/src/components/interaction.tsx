@@ -11,8 +11,10 @@ export function ignoreKey(event: KeyboardEvent, allowRepeat = false) {
     event.getModifierState("AltGraph") || (event.ctrlKey && event.altKey);
 }
 
+/** The open pop-up on top of the page: a menu, or the list of a drop-down that the page draws itself. */
 export function openPopover() {
-  return window.CSS?.supports("selector(:popover-open)") ? document.querySelector(":popover-open") : null;
+  const open = [":popover-open", "select:open"].filter(selector => window.CSS?.supports(`selector(${selector})`));
+  return open.length ? document.querySelector(open.join(",")) : null;
 }
 
 function tryFocus(target: HTMLElement | null | undefined) {

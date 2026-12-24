@@ -3,7 +3,7 @@ import type { ApiClient } from "../api";
 import type { CrawlDirection, CrawlEstimateDto, DecimalId, NewsgroupDto, ProviderDto } from "../contracts";
 import { roughDuration, useCrawlQueue, type CrawlOptions, type FollowResult } from "./crawlQueue";
 import { useOperation } from "./FileDetails";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 interface Props {
   client: ApiClient;
@@ -68,7 +68,7 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
     if (scope === "range") {
       const start = wholeNumber(rangeStart), end = wholeNumber(rangeEnd);
       if (!start || !end || end < start) {
-        return { problem: "Enter whole article numbers starting at 1. Range end must be at least range start." };
+        return { problem: "Enter article numbers from 1. The last must not be below the first." };
       }
       return { options: { range_start: start, range_end: end, ...limitOption } };
     }
@@ -116,9 +116,9 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
         <small>Posters set these dates, so a few headers outside them can be included.</small>
       </>}
       {scope === "range" && <>
-        <label>Range start <input type="number" min="1" value={rangeStart} disabled={op.busy}
+        <label>First article <input type="number" min="1" value={rangeStart} disabled={op.busy}
           aria-describedby={problem ? problemId : undefined} onChange={e => change(() => setRangeStart(e.target.value))} /></label>
-        <label>Range end <input type="number" min="1" value={rangeEnd} disabled={op.busy}
+        <label>Last article <input type="number" min="1" value={rangeEnd} disabled={op.busy}
           aria-describedby={problem ? problemId : undefined} onChange={e => change(() => setRangeEnd(e.target.value))} /></label>
       </>}
       <label>Stop when the catalog reaches (GB) <input type="number" min="0" step="any" placeholder="No limit" value={limit} disabled={op.busy}
@@ -128,22 +128,22 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
     {problem ? <p className="muted" role="status" id={problemId}>{problem}</p>
       : "options" in checked && <CrawlSize client={client} groupName={group.group_name} follow={confirmed} options={checked.options} />}
     <div className="form-actions">
-      <button aria-label={(followed ? "Crawl Now " : "Follow and Crawl ") + group.group_name}
+      <button type="button" className="primary-btn" aria-label={(followed ? "Crawl now " : "Follow and crawl ") + group.group_name}
         disabled={!available || op.busy || !!problem || job?.direction === "forward"}
         onClick={() => { if ("options" in checked) void enqueue(checked.options); }}>
-        {followed ? "Crawl Now" : "Follow and Crawl"}</button>
+        {followed ? "Crawl now" : "Follow and crawl"}</button>
     </div>
     {followed && <>
       <div className="field-row">
-        <label>Older header count <select value={backfillCount} disabled={op.busy} onChange={e => change(() => setBackfillCount(Number(e.target.value)))}>
-          {olderCounts.map(([count, label]) => <option key={count} value={count}>{label}</option>)}
+        <label>Load older posts <select value={backfillCount} disabled={op.busy} onChange={e => change(() => setBackfillCount(Number(e.target.value)))}>
+          {olderCounts.map(([count, label]) => <option key={count} value={count}>{label} headers</option>)}
         </select></label>
-        <button aria-label={"Crawl older headers " + group.group_name} disabled={!available || op.busy || !!limitProblem || job?.direction === "backward"}
+        <button type="button" aria-label={"Crawl older headers " + group.group_name} disabled={!available || op.busy || !!limitProblem || job?.direction === "backward"}
           onClick={() => enqueue({ direction: "backward", backfill_count: backfillCount, ...limitOption })}>Crawl older headers</button>
       </div>
     </>}
     {crawl.prompt}
-    {job && <div><button onClick={() => onTransfers(job.id)}>View job {job.id} in Queue</button></div>}
+    {job && <div><button onClick={() => onTransfers(job.id)}>Show in Queue</button></div>}
     {op.error && <p role="alert">{op.error}</p>}
   </div>;
 }

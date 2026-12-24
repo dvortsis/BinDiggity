@@ -96,10 +96,10 @@
   min-height: 44px;
   padding: 0 14px;
   border: 0;
-  border-radius: 12px;
+  border-radius: 8px;
   background: transparent;
   color: var(--chrome-text);
-  font-size: 1rem;
+  font-size: .95rem;
   font-weight: 550;
   text-align: start;
   white-space: nowrap;
@@ -114,17 +114,17 @@
 }
 .rail-count {
   margin-inline-start: auto;
-  min-width: 22px;
-  padding: 0 7px;
-  border-radius: 999px;
-  background: var(--accent-fill);
-  color: var(--accent-text);
-  font-size: .75rem;
-  font-weight: 700;
+  color: var(--chrome-muted);
+  font-size: .8rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 22px;
   text-align: center;
 }
-[aria-current="page"] > .rail-count { background: var(--chrome-bg); color: var(--chrome-text); }
+[aria-current="page"] > .rail-count { color: inherit; }
+/* Only a number that asks for attention stands out. How much the library holds does not. */
+.rail-count[data-attention] { min-width: 22px; padding: 0 7px; border-radius: 999px; background: var(--accent-fill); color: var(--accent-text); font-weight: 700; }
+[aria-current="page"] > .rail-count[data-attention] { background: var(--chrome-bg); color: var(--chrome-text); }
 .nav-rail .rail-collapse { margin-block-start: auto; color: var(--chrome-muted); font-size: .9rem; }
 [data-item-counts="false"] .rail-count { display: none; }
 
@@ -132,6 +132,7 @@
   .footer-summary > summary { display: none; }
   [data-rail-collapsed="true"] .rail-mascot { display: none; }
   [data-rail-collapsed="true"] .nav-rail button { justify-content: center; padding: 0; }
+  [data-rail-collapsed="true"] .rail-count:not([data-attention]) { display: none; }
   [data-rail-collapsed="true"] .rail-count { position: absolute; inset: 2px 4px auto auto; min-width: 18px; line-height: 18px; padding: 0 4px; }
   [data-rail-collapsed="true"] .rail-label {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
@@ -149,7 +150,7 @@
       top left / var(--canvas-radius) var(--canvas-radius) no-repeat,
     var(--bg);
   color: var(--text);
-  padding: clamp(14px, 2vw, 28px) clamp(14px, 2.2vw, 32px) 40px;
+  padding: clamp(12px, 1.6vw, 24px) clamp(12px, 2vw, 32px) 40px;
   /* Toolbars respond to the canvas width, which depends on the rail and a docked inspector. */
   container: canvas / inline-size;
 }
@@ -159,13 +160,13 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4) var(--space-6);
-  margin-block-end: var(--space-6);
+  gap: var(--space-3) var(--space-6);
+  margin-block-end: var(--space-4);
 }
 .page-heading { min-width: 0; }
 .page-header h1 {
   margin: 0;
-  font-size: clamp(1.6rem, 2.3vw, 2.15rem);
+  font-size: clamp(1.35rem, 1.8vw, 1.65rem);
   font-weight: var(--heading-weight);
   font-style: var(--heading-style);
   letter-spacing: -.025em;
@@ -173,7 +174,7 @@
 }
 .page-header h1:focus { outline: none; }
 .page-header h1:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
-.page-header p { margin: .35rem 0 0; color: var(--muted); }
+.page-header p { margin: var(--space-1) 0 0; color: var(--muted); font-size: .92rem; }
 
 /* Inspector column */
 .app-shell > .inspector-drawer { grid-area: inspector; }
@@ -211,7 +212,6 @@
   .status-footer { flex-wrap: nowrap; }
   .footer-summary { flex-wrap: nowrap; }
 }
-@media (768px <= width < 1280px) { .footer-catalog { display: none; } }
 @media (768px <= width < 1000px) { .footer-provider { max-width: 14rem; overflow: hidden; text-overflow: ellipsis; } }
 .footer-item { display: inline-flex; align-items: center; gap: 7px; padding-inline: 14px; white-space: nowrap; }
 .footer-provider { padding-inline-start: 0; }

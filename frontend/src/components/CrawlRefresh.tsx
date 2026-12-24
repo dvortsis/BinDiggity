@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import type { ApiClient } from "../api";
 import type { WorkScheduleResponse } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 export const MIN_HEADERS = 1_000;
 export const MAX_HEADERS = 10_000_000;
@@ -64,7 +64,7 @@ function RefreshForm({ client, data, onSaved }: Parameters<typeof RefreshSetting
         : `New posts come first, then older ones. Each refresh of a newsgroup can add about ${formatBytes(headers * BYTES_PER_HEADER)} to the catalog.`}</p>
       {data.older_hold === "low_disk" && <p role="status">Older posts wait: less than 5 GB is free on the drive that holds the catalog.</p>}
       {op.error && <p role="alert">{op.error}</p>}
-      <button disabled={!valid || !changed}>Save Refresh Settings</button>
+      {changed && <button className="primary-btn" disabled={!valid}>Save refresh settings</button>}
     </fieldset>
   </form>;
 }

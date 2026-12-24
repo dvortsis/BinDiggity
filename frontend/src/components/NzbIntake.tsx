@@ -3,7 +3,7 @@ import { type ApiClient, errorText } from "../api";
 import type { ContentType, DecimalId, NzbDocument, NzbNewsgroup, NzbPreviewDto } from "../contracts";
 import { UploadIcon } from "./Icons";
 import { readNzbFile } from "./NzbExchange";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 /** The most files one drop or one choice adds. */
 export const MAX_NZB_FILES_AT_ONCE = 20;
@@ -161,15 +161,15 @@ function PreviewDetails({ entry, preview }: { entry: NzbEntry; preview: NzbPrevi
     {open && <div className="nzb-preview">
       <dl className="stat-grid">
         <dt>Files</dt><dd>{preview.file_count.toLocaleString()}</dd>
-        <dt>Segments</dt><dd>{preview.total_segments.toLocaleString()}</dd>
-        <dt>Declared size</dt><dd>{formatBytes(preview.total_declared_bytes)}</dd>
+        <dt>Articles</dt><dd>{preview.total_segments.toLocaleString()}</dd>
+        <dt>Size</dt><dd>{formatBytes(preview.total_declared_bytes)}</dd>
         <dt>Files of unknown size</dt><dd>{preview.unknown_size_files.toLocaleString()}</dd>
         <dt>Files already in the catalog</dt><dd>{(preview.existing_files ?? 0).toLocaleString()}</dd>
         <dt>Articles already in the catalog</dt><dd>{preview.existing_article_overlaps.toLocaleString()}</dd>
         <dt>Size of the NZB itself</dt><dd>{formatBytes(entry.size)}</dd>
       </dl>
       <div className="table-scroll"><table className="data-table" aria-label={`Files in ${entry.name}`}>
-        <thead><tr><th scope="col">File</th><th scope="col">Type</th><th scope="col">Groups</th><th scope="col">Segments</th><th scope="col">Size</th><th scope="col">Notes</th></tr></thead>
+        <thead><tr><th scope="col">File</th><th scope="col">Type</th><th scope="col">Groups</th><th scope="col">Articles</th><th scope="col">Size</th><th scope="col">Notes</th></tr></thead>
         <tbody>
           {preview.files.slice(0, MAX_PREVIEW_ROWS).map((f, idx) => (
             <tr key={`${idx}:${f.subject}`}>
@@ -258,9 +258,9 @@ export function NzbIntakePanel({ intake, onBrowse }: { intake: NzbIntake; onBrow
       <ul className="member-list" aria-label="NZB files">{entries.map(entry => <EntryRow key={entry.id} entry={entry} busy={importing} onBrowse={onBrowse}
         showImport={ready.length > 1} onImport={() => void intake.importEntries([entry.id], groupName)} onRemove={() => remove([entry.id])} />)}</ul>
       <div className="field-row">
-        <label>Target group (optional)<input type="text" disabled={importing} value={groupName} aria-describedby="nzb-group-help"
+        <label>Only this newsgroup (optional)<input type="text" disabled={importing} value={groupName} aria-describedby="nzb-group-help"
           onChange={e => setGroupName(e.target.value)} placeholder="alt.binaries.example" /></label>
-        <small id="nzb-group-help">Imports a file only if everything in it was posted to this newsgroup.</small>
+        <small id="nzb-group-help">Leaves out NZB files with posts from other newsgroups.</small>
       </div>
       <div className="form-actions">
         <button type="button" className="primary-btn" disabled={!ready.length || reading > 0 || importing}
@@ -271,7 +271,7 @@ export function NzbIntakePanel({ intake, onBrowse }: { intake: NzbIntake; onBrow
     </>}
     <details className="nzb-paste"><summary>Paste NZB text instead</summary>
       <label className="stacked-label">NZB XML<textarea rows={6} value={pasted} onChange={e => setPasted(e.target.value)} placeholder="<nzb>...</nzb>" /></label>
-      <button type="button" disabled={!pasted.trim()} onClick={() => { intake.addText(pasted); setPasted(""); }}>Preview NZB</button>
+      <button type="button" disabled={!pasted.trim()} onClick={() => { intake.addText(pasted); setPasted(""); }}>Add to the list</button>
     </details>
   </section>;
 }

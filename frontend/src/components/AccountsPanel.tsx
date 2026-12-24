@@ -5,7 +5,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { ConnectionReport, useStoppableTest } from "./ConnectionTest";
 import { useOperation } from "./FileDetails";
 import { RefreshIcon } from "./Icons";
-import { formatBytes, formatUtc } from "./StorageBackupPanel";
+import { formatBytes, formatUtc } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
 const GB = 1e9;
@@ -50,7 +50,7 @@ function AllowanceForm({ usage, save }: { usage: ProviderUsageDto; save: (allowa
     <small className="muted">For your reference. It is shown next to the measured usage and never replaces it.</small></div>
     <label className="check-row"><input type="checkbox" checked={optional} onChange={e => setOptional(e.target.checked)} />
       Allow previews and prefetch on this account</label>
-    <button type="submit">Save Allowance</button>
+    <button type="submit">Save allowance</button>
   </fieldset>{op.error && <p role="alert">{op.error}</p>}</form>;
 }
 
@@ -71,8 +71,8 @@ function ProviderTests({ client, usage }: { client: ApiClient; usage: ProviderUs
   return <div className="provider-fields">
     <div className="row-inline"><button type="button" disabled={test.busy} onClick={() => test.start(async signal => {
       setConnection(null); setConnection(await client.testProvider(id, signal));
-    })}>Test Connection</button>
-      {test.running && <><span role="status">Testing {usage.name}.</span><button type="button" onClick={test.stop}>Stop Test</button></>}</div>
+    })}>Test connection</button>
+      {test.running && <><span role="status">Testing {usage.name}.</span><button type="button" onClick={test.stop}>Stop test</button></>}</div>
     {connection && <ConnectionReport report={connection.report} name={usage.name}
       summary={connection.group_name ? `Group used: ${connection.group_name}.` : ""} />}
     <details><summary>Speed test</summary><div className="provider-fields">
@@ -80,9 +80,9 @@ function ProviderTests({ client, usage }: { client: ApiClient; usage: ProviderUs
       <label>Data limit (MB)<input type="number" min="1" step="1" value={megabytes} onChange={e => setMegabytes(e.target.value)} /></label>
       <label>Time limit (seconds)<input type="number" min="1" step="1" value={seconds} onChange={e => setSeconds(e.target.value)} /></label>
       <label>Connections<input type="number" min="1" step="1" value={connections} onChange={e => setConnections(e.target.value)} /></label>
-      <ConfirmButton label="Test Speed" confirmLabel="Start Speed Test" variant="default" disabled={test.busy || !valid} target={JSON.stringify([id, limits])}
+      <ConfirmButton label="Test speed" confirmLabel="Start speed test" variant="default" disabled={test.busy || !valid} target={JSON.stringify([id, limits])}
         description={`Download up to ${formatBytes(limits.max_bytes)} from ${usage.name}?` +
-          (fill ? " This is a fill account, which often has a paid allowance." : "")}
+          (fill ? " This is a backup account, which often has a paid allowance." : "")}
         onConfirm={() => test.start(async signal => {
           setSpeed(null);
           setSpeed((await client.testProviderThroughput(id, { ...limits, confirmed: true, allow_fill: fill }, signal)).report);
@@ -90,7 +90,7 @@ function ProviderTests({ client, usage }: { client: ApiClient; usage: ProviderUs
       {speed && <div role="status"><strong>{formatBytes(speed.bytes_per_second)}/s</strong>
         <p>{formatBytes(speed.received_bytes)} in {(speed.elapsed_ms / 1000).toFixed(1)} s, stopped by {ENDED[speed.ended_by] ?? speed.ended_by}.
           {" "}{speed.articles_read.toLocaleString()} articles read, {speed.articles_missing.toLocaleString()} missing.
-          {speed.bandwidth_cap !== null && ` Your bandwidth cap of ${formatBytes(speed.bandwidth_cap)}/s applied.`}</p>
+          {speed.bandwidth_cap !== null && ` Your speed limit of ${formatBytes(speed.bandwidth_cap)}/s applied.`}</p>
         {speed.error && <p>{speed.error}</p>}</div>}
     </div></details>
     {test.error && <p role="alert">{test.error}</p>}
@@ -103,13 +103,13 @@ function UsageCard({ client, usage, limit, apply }: {
 }) {
   const { allowance_bytes: allowance, observed_bytes: used, reserved_bytes: reserved } = usage;
   const state = usage.role === "disabled" ? ["Disabled", "neutral"] : usage.exhausted ? ["Allowance used up", "warning"] :
-    usage.optional_work_allowed ? ["In use", "success"] : ["Required work only", "neutral"];
+    usage.optional_work_allowed ? ["In use", "success"] : ["Only for what you open", "neutral"];
   return <li className="usage-card"><div className="row-inline"><h3 className="grow">{usage.name}</h3>
     <span className={"badge status-badge tone-" + state[1]}>{state[0]}</span></div>
     {allowance !== null && <progress max={allowance} value={Math.min(used, allowance)} aria-label={"Allowance used on " + usage.name} />}
     <dl className="stat-grid">
       <div className="stat-row"><dt>Measured here</dt><dd>{formatBytes(used)}{allowance !== null && ` of ${formatBytes(allowance)}`}</dd></div>
-      {reserved > 0 && <div className="stat-row"><dt>Reserved for running work</dt><dd>{formatBytes(reserved)}</dd></div>}
+      {reserved > 0 && <div className="stat-row"><dt>Set aside for running work</dt><dd>{formatBytes(reserved)}</dd></div>}
       <div className="stat-row"><dt>Counting since</dt><dd>{usage.period_started_at_utc === null ? "First use" : formatUtc(usage.period_started_at_utc)}</dd></div>
       <div className="stat-row"><dt>Next reset</dt><dd>{usage.reset_at_utc === null ? "Not set" : formatInZone(usage.reset_at_utc, usage.reset_timezone)}</dd></div>
       {usage.reported_remaining_bytes !== null && <div className="stat-row"><dt>Provider says remaining</dt>
@@ -117,12 +117,12 @@ function UsageCard({ client, usage, limit, apply }: {
       {limit && <div className="stat-row"><dt>Connections in use</dt><dd>Up to {limit.connection_limit} of {limit.connection_cap}</dd></div>}
     </dl>
     {usage.exhausted && <p role="note">No more data is requested from this account until you raise the allowance or its reset date passes.</p>}
-    <details><summary>Allowance</summary>
+    <details><summary>Allowance and reset date</summary>
       <AllowanceForm key={JSON.stringify([allowance, usage.reset_at_utc, usage.reported_remaining_bytes, usage.allow_optional])} usage={usage}
         save={allowance => apply(client.setProviderAllowance(usage.endpoint_id, allowance))} />
-      <ConfirmButton label="Reset Measured Usage" target={usage.endpoint_id} description={`Set the measured usage of ${usage.name} to zero? This does not change what your provider counts.`}
+      <ConfirmButton variant="quiet" label="Set measured usage to zero" target={usage.endpoint_id} description={`Set the measured usage of ${usage.name} to zero? This does not change what your provider counts.`}
         onConfirm={() => apply(client.resetProviderUsage(usage.endpoint_id))} /></details>
-    {usage.role !== "disabled" && <details><summary>Tests</summary><ProviderTests client={client} usage={usage} /></details>}
+    {usage.role !== "disabled" && <details><summary>Test connection and speed</summary><ProviderTests client={client} usage={usage} /></details>}
   </li>;
 }
 
@@ -138,12 +138,12 @@ function BandwidthForm({ policy, save }: { policy: BandwidthPolicyDto; save: (po
     void op.run(() => save({ bytes_per_sec: optionalNumber(cap, MB), until_utc: fromLocalInput(until),
       then_bytes_per_sec: until ? optionalNumber(then, MB) : null }));
   }}><fieldset className="provider-fields" disabled={op.busy}>
-    <div className="field"><label>Bandwidth cap (MB per second)<input type="number" min="0.001" step="any" placeholder="No cap" value={cap} aria-describedby={noteId}
+    <div className="field"><label>Speed limit (MB per second)<input type="number" min="0.001" step="any" placeholder="No limit" value={cap} aria-describedby={noteId}
       onChange={e => setCap(e.target.value)} /></label>
     <small id={noteId} className="muted">Shared by every account and all work. Changes apply at once.</small></div>
     <label>Until (optional)<input type="datetime-local" value={until} onChange={e => setUntil(e.target.value)} /></label>
-    {until && <label>Then (MB per second)<input type="number" min="0.001" step="any" placeholder="No cap" value={then} onChange={e => setThen(e.target.value)} /></label>}
-    <button type="submit">Apply Bandwidth Cap</button></fieldset>
+    {until && <label>After that (MB per second)<input type="number" min="0.001" step="any" placeholder="No limit" value={then} onChange={e => setThen(e.target.value)} /></label>}
+    <button type="submit">Save speed limit</button></fieldset>
     {op.error && <p role="alert">{op.error}</p>}</form>;
 }
 
@@ -159,17 +159,17 @@ export function AccountsPanel({ client, revision }: { client: ApiClient; revisio
     if (supported) void refresh();
   }, [revision, refresh, supported]);
   if (!supported) return null;
-  return <><section className="panel"><div className="panel-heading"><h2>Data Usage</h2>
-    <button type="button" disabled={usage.pending} onClick={usage.refresh}><RefreshIcon size={16} />Refresh Usage</button></div>
-    <p className="muted">Counts the bytes this app received, including retries. Use by other apps, and how your provider bills, can differ.</p>
+  return <><section className="panel"><div className="panel-heading"><h2>Data usage</h2>
+    <button type="button" className="icon-button" aria-label="Refresh usage" title="Refresh" disabled={usage.pending} onClick={usage.refresh}><RefreshIcon size={16} /></button></div>
+    <p className="panel-lead">Counts the bytes this app received, including retries. Use by other apps, and how your provider bills, can differ.</p>
     <ReadStatus {...usage} loading={!usage.data && !usage.error} retry={usage.refresh} />
     {usage.data?.providers?.length === 0 && <p>Add a provider to measure its usage.</p>}
     <ul className="usage-list">{usage.data?.providers?.map(row => <UsageCard key={row.endpoint_id} client={client} usage={row}
       limit={usage.data?.connections?.[row.endpoint_id]} apply={async request => { await request; await usage.refresh(); }} />)}</ul></section>
-    <section className="panel"><h2>Bandwidth</h2>
+    <section className="panel"><h2>Speed limit</h2>
       <ReadStatus {...bandwidth} loading={!bandwidth.data && !bandwidth.error} retry={bandwidth.refresh} />
-      {bandwidth.data?.policy && <><p>Current cap · <strong>{bandwidth.data.effective_bytes_per_sec === null ? "None" :
-        formatBytes(bandwidth.data.effective_bytes_per_sec) + "/s"}</strong></p>
+      {bandwidth.data?.policy && <><p>{bandwidth.data.effective_bytes_per_sec === null ? "No limit now." :
+        <>Limited to <strong>{formatBytes(bandwidth.data.effective_bytes_per_sec)}/s</strong> now.</>}</p>
         <BandwidthForm key={JSON.stringify(bandwidth.data.policy)} policy={bandwidth.data.policy}
           save={async policy => bandwidth.setData(await client.setBandwidth(policy))} /></>}</section></>;
 }

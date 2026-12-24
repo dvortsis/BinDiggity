@@ -127,10 +127,10 @@ function auditControls(scope: Element) {
 
 const sections = ["Home", "Discover", "Groups", "Saved views", "Queue", "Downloads", "Rules", "Settings"];
 const librarySections = ["Photos", "Videos", "Archives"];
-const pageTitles: Record<string, string> = { Discover: "Browse Usenet", Rules: "Rules & review" };
+const pageTitles: Record<string, string> = { Rules: "Rules & review" };
 const subtabs: Record<string, string[]> = {
   Downloads: ["Local copies", "NZB", "Cache", "Presets", "History"],
-  Rules: ["Rules", "Hidden files", "Decision evidence"],
+  Rules: ["Rules", "Hidden files", "Decision history"],
   Settings: ["Appearance", "Providers", "Automation", "Storage", "Shortcuts", "About"],
 };
 
@@ -253,7 +253,7 @@ describe("PRD-011 / AID-037 workspace accessibility", () => {
       const title = document.getElementById(dialog.getAttribute("aria-labelledby")!);
       expect(title?.textContent).toBe("sample.jpg");
       auditControls(dialog);
-      await act(async () => dialog.querySelector("button")!.click());
+      await act(async () => dialog.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click());
       expect(host.querySelector("dialog")).toBeNull();
       expect(document.activeElement).toBe(preview);
       await act(async () => preview.click());
@@ -282,7 +282,7 @@ describe("authentication and configuration accessibility", () => {
     expect(main.textContent).not.toContain("schmoozeNET");
     auditControls(main);
     const field = main.querySelector("input")!;
-    expect(field.labels?.[0].textContent).toBe(mode === "docker" ? "Admin Password" : "Bootstrap Nonce");
+    expect(field.labels?.[0].textContent).toBe(mode === "docker" ? "Admin password" : "Unlock code");
     expect(field.type).toBe("password");
     await act(async () => main.querySelector("form button")!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     expect(main.querySelector('[role="alert"]')?.textContent).toContain("Enter your");
@@ -294,9 +294,9 @@ describe("authentication and configuration accessibility", () => {
     await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Providers")!.click());
     // The form opens on request once a provider exists.
     expect(main.querySelector("form.provider-form")).toBeNull();
-    await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Add Provider")!.click());
+    await act(async () => [...main.querySelectorAll("button")].find(el => el.textContent === "Add provider")!.click());
     const form = main.querySelector("form.provider-form")!;
-    expect(document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent).toBe("Add Provider");
+    expect(document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent).toBe("Add provider");
     auditControls(form);
     await sectionPage("Groups");
     auditControls(main.querySelector('form[aria-label="Add and follow a group"]')!);

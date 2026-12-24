@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, RepairPlanDto } from "../contracts";
 import { useOperation } from "./FileDetails";
-import { formatBytes } from "./StorageBackupPanel";
+import { formatBytes } from "./format";
 
 const VERDICTS: Record<RepairPlanDto["verdict"], string> = {
   nothing_missing: "Every block appears to be there. A repair would check the data.",
@@ -24,7 +24,7 @@ export function RepairPanel({ client, fileId, onQueued }: {
   const [plan, setPlan] = useState<RepairPlanDto | null>(null);
   const repairable = plan && (plan.verdict === "possible" || plan.verdict === "unknown" || plan.verdict === "nothing_missing");
   return <div className="repair-panel">
-    <button type="button" disabled={op.busy} onClick={() => op.run(async () => setPlan(await client.getRepairPlan(fileId)))}>Check PAR2 Repair</button>
+    <button type="button" disabled={op.busy} onClick={() => op.run(async () => setPlan(await client.getRepairPlan(fileId)))}>Check for a repair</button>
     {plan && <div role="status"><p>{VERDICTS[plan.verdict]}</p>
       {plan.total_blocks > 0 && <dl className="stat-grid">
         <dt>Missing blocks</dt><dd>{plan.missing_blocks.toLocaleString()} of {plan.total_blocks.toLocaleString()} (estimate)</dd>
@@ -40,7 +40,7 @@ export function RepairPanel({ client, fileId, onQueued }: {
       const receipt = await client.enqueueRepair(fileId);
       setPlan(null);
       onQueued(receipt.jobs);
-    })}>Start Repair</button>}
+    })}>Start repair</button>}
     {op.error && <p role="alert">{op.error}</p>}
   </div>;
 }
