@@ -6,6 +6,7 @@ import { MediaPlayer } from "../viewer/MediaPlayer";
 import { ArchiveMembers, FileActions, fileName, type FileActionHandlers } from "./FileDetails";
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, DockIcon, ExternalIcon, MaximizeIcon, MinimizeIcon, SlideshowIcon } from "./Icons";
 import { editableTarget, ignoreKey, Modal } from "./interaction";
+import { useItemMenus } from "./itemMenus";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 
 export const SLIDESHOW_INTERVAL_MS = 4000;
@@ -67,6 +68,7 @@ function Viewer(props: MediaViewerDialogProps) {
   const position = useRef<(() => PlaybackPosition | undefined) | null>(null);
   const body = useRef<HTMLDivElement>(null);
   const fullscreen = useFullscreen(body);
+  const menus = useItemMenus();
   const singleChar = useSingleCharacterShortcuts();
   const generation = useRef(0);
   const fetching = useRef(false);
@@ -170,9 +172,26 @@ function Viewer(props: MediaViewerDialogProps) {
       e.preventDefault(); void step(e.key === "ArrowRight" ? 1 : -1, true);
     }
   };
+  const unavailable = (id: DecimalId) => {
+    if (displayed.current === id) props.onClose();
+    else if (displayed.current !== null) {
+      const removed = currentSequence.current.findIndex(f => f.file_id === id);
+      setSequence(prev => prev.filter(f => f.file_id !== id));
+      if (removed >= 0) setIndex(prev => removed < prev ? prev - 1 : prev);
+    }
+    props.onUnavailable(id);
+  };
+  const fileMenu = (e: React.MouseEvent) => menus.file(e, file, { sequence, setId, opened: true, onUnavailable: unavailable, extra: [
+    sequence.length > 1 && { label: "Next", hint: "→", icon: ChevronRightIcon, disabled: loading || (index === sequence.length - 1 && end !== "loop" && !(nextSet && end === "next_set")), run: () => step(1, true) },
+    sequence.length > 1 && { label: "Previous", hint: "←", icon: ChevronLeftIcon, disabled: loading || (index === 0 && end !== "loop"), run: () => step(-1, true) },
+    fullscreen.supported && { label: fullscreen.active ? "Exit full screen" : "Full screen", hint: "F", icon: fullscreen.active ? MinimizeIcon : MaximizeIcon, run: toggleFullscreen },
+    !!props.onDockedChange && !fullscreen.active && { label: docked ? "Expand" : "Dock in the corner", hint: "D", icon: DockIcon, run: () => props.onDockedChange?.(!docked) },
+    !!props.onDetach && canDetach() && { label: "Move to a separate window", icon: ExternalIcon, disabled: detaching, run: detach },
+    { label: "Close", hint: "Esc", icon: CloseIcon, run: props.onClose },
+  ] });
   const player = <MediaPlayer client={client} file={file} initial={initial?.id === file.file_id ? initial.at : undefined} autoPlay={playing}
         position={position} onSessionCheck={props.onSessionCheck} onEnded={() => { setInitial(null); if (playing) void step(1, false); }} />;
-  const content = <div className="viewer-body" ref={body} data-fullscreen={fullscreen.active || undefined}>
+  const content = <div className="viewer-body" ref={body} data-fullscreen={fullscreen.active || undefined} onContextMenu={fileMenu}>
     <header><h2 id="viewer-title" title={fileName(file)}>{fileName(file)}</h2>
       {(sequence.length > 1 || nextSet) && <div className="viewer-nav">
         <button type="button" className="icon-button" title="Previous (←)" aria-label="Previous" disabled={loading || (index === 0 && end !== "loop")} onClick={() => step(-1, true)}><ChevronLeftIcon /></button>
@@ -203,15 +222,7 @@ function Viewer(props: MediaViewerDialogProps) {
     {error && <p role="alert">{error}</p>}
     <section key={file.file_id} aria-label="Current media">
       {isMedia(file) && player}
-      <FileActions {...props} file={file} viewer onUnavailable={id => {
-        if (displayed.current === id) props.onClose();
-        else if (displayed.current !== null) {
-          const removed = currentSequence.current.findIndex(f => f.file_id === id);
-          setSequence(prev => prev.filter(f => f.file_id !== id));
-          if (removed >= 0) setIndex(prev => removed < prev ? prev - 1 : prev);
-        }
-        props.onUnavailable(id);
-      }} />
+      <FileActions {...props} file={file} viewer onUnavailable={unavailable} />
       {file.content_type === "archives" && <ArchiveMembers client={client} fileId={file.file_id} />}
       {!isMedia(file) && player}
     </section>

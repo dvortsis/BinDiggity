@@ -223,7 +223,8 @@ Set independent root preferences for skin, palette, scheme, density, font scale,
 | Focused result | `j` / `k` | Next/previous in loaded reading order. Clamp at page ends. |
 | Grid/gallery | Arrow keys | Left/right one cell; up/down one visual row, preserving column where possible. In a table/threaded list, Up/Down move one row. Scroll the active result into view. |
 | Focused result | `Space` / `x` | Toggle selection. Space on a native checkbox produces exactly one change. |
-| Focused result | `Enter` | Set → Inspect. File → Preview. A focused child control retains native activation. |
+| Focused result | `Enter` | The same as a click, as chosen in Settings → Browsing. By default a file opens in the viewer and a set in the preview pane. A focused child control retains native activation. |
+| Anywhere | Menu key, `Shift+F10` | Open the right-click menu of the element that has the focus (§3.12). |
 | Browse | `i` | Toggle Details/Set Inspector. A visible **Details** button duplicates the command. Without an active item, show a selection instruction. |
 | Workspace | `[` | Collapse/expand the rail, or open/close its narrow-screen overlay. |
 | Workspace | `?` | Open Shortcuts dialog. Settings → Shortcuts includes the same reference and a switch to disable single-character shortcuts. |
@@ -387,6 +388,25 @@ Rules that apply to every screen:
 - **Long pages.** `JumpButtons` shows arrows to the top and bottom at the lower right. Keep that corner free. Results return to the same place after a visit to another page, and a new list starts at its top.
 - **Drop-downs.** Fields and filter pills share one arrow, height and corner. A menu closes with Escape and gives the focus back to its button.
 - **Width.** Test at 320, 390, 768, 1440 and 2250 px. Tabs and filters scroll sideways on one line below 768 px, and the page itself never does.
+
+### 3.12 Right-click menus and clicks
+
+The browser's own context menu never opens. `ContextMenuHost` in `components/contextMenu.tsx` listens on the document and picks the menu: the one of the element, else cut, copy and paste in a text field, else the actions of the row, else those of the page.
+
+| To do this | Use |
+|---|---|
+| Give an element its own menu | `onContextMenu={event => openMenu(event, () => entries, label)}` |
+| Add an entry for a file or a set | `fileEntries` or `setEntries` in `components/itemMenus.tsx` |
+| Add an entry for several selected results | `selectionEntries` in `components/selectionMenu.ts` |
+| Add entries for a whole screen | `usePageMenu(() => entries)` |
+| Give a list row a menu | Nothing. `rowEntries` offers the row's own buttons. `data-menu-label` gives a button another name in the menu. |
+
+- **Order.** Open, download, filter, hide and block, organize, copy, delete. The entry that removes something comes last, in red.
+- **Never the only way.** Each entry is also reachable without a menu, or through the visible “More actions” button.
+- **Facts.** “Show only”, “Leave out”, “Hide” and “Block” name what they act on: sender, subject, file type, newsgroup or date.
+- **Confirmation.** Blocking and deleting ask first and carry “…”. Hiding does not ask. Hiding and blocking offer Undo.
+- **Keyboard.** Arrows, Home, End, the first letters of an entry, Enter and Escape work. Escape closes one level and gives the focus back.
+- **Clicks.** Settings → Browsing sets what a click and a double-click do on files and on sets. `components/clickActions.ts` holds the choices. Read them there, and do not fix an action to a click in a view.
 
 ## 4. Five-skin system and palette validation
 

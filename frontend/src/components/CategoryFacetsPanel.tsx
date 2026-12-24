@@ -240,7 +240,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
     <ul className="facet-list">{buckets?.map(bucket => <li key={JSON.stringify(bucket.value)}>
       {bucket.predicate && <input type="checkbox" aria-label={"Select " + bucket.label} checked={checked.includes(bucket)}
         onChange={e => setChecked(e.target.checked ? [...checked, bucket] : checked.filter(b => b !== bucket))} />}
-      {bucket.predicate ? <button type="button" className="link-button" title={bucket.label} aria-label={bucket.label} onClick={() => filter([bucket])}>
+      {bucket.predicate ? <button type="button" className="link-button" data-menu-label="Show only these" title={bucket.label} aria-label={bucket.label} onClick={() => filter([bucket])}>
         {dimension === "sender" ? senderName(bucket.label) : bucket.label}</button> : <span>{bucket.label}</span>}
       <span className="item-count">{plural(bucket.file_count, "file")}</span>
       <span className="item-size">{bucket.total_known_bytes > 0 && formatBytes(bucket.total_known_bytes)}</span>

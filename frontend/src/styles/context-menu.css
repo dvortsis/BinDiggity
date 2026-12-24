@@ -1,0 +1,22 @@
+/* Right-click menus. They sit in the top layer, so that no panel or dialog covers or cuts them. */
+.panel.context-menu {
+  position: fixed; inset: auto; margin: 0; width: max-content; min-width: 13rem; max-width: min(24rem, calc(100vw - 12px)); max-height: calc(100dvh - 12px);
+  padding: 5px; overflow: hidden auto; border-radius: 10px; outline: 0; box-shadow: 0 14px 34px rgb(10 14 30 / 28%); -webkit-touch-callout: none; user-select: none;
+}
+.panel.context-menu:not(:popover-open) { display: none; }
+.context-menu > [role="separator"] { height: 1px; margin: 5px 8px; background: var(--border-soft); }
+:root .context-menu > button[role^="menuitem"], :root .context-menu > button[role^="menuitem"]:not(:disabled):hover:not(:focus, [aria-expanded="true"]) {
+  display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 5px 10px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--text); box-shadow: none; font-size: .875rem; font-weight: 500; text-align: start; white-space: normal;
+}
+:root .context-menu > button[role^="menuitem"]:is(:focus, [aria-expanded="true"]) { background: var(--accent-soft); color: var(--accent-soft-text); outline: 0; }
+:root .context-menu > button[data-danger], :root .context-menu > button[role^="menuitem"][data-danger]:not(:disabled):hover { color: var(--danger); }
+:root .context-menu > button[data-danger]:focus { background: var(--danger-soft); color: var(--danger); }
+:root .context-menu > button[aria-disabled="true"] { opacity: .5; cursor: default; }
+.context-icon { display: grid; place-items: center; width: 16px; height: 16px; color: var(--muted); }
+.context-menu > button:is(:focus, [aria-expanded="true"], [data-danger]) .context-icon { color: inherit; }
+.context-label { overflow-wrap: anywhere; }
+.context-menu kbd { border: 0; padding: 0; background: none; box-shadow: none; color: var(--muted); font: inherit; font-size: .75rem; }
+@media (pointer: coarse) { :root .context-menu > button[role^="menuitem"] { min-height: 44px; } }
+@media (forced-colors: active) { :root .context-menu > button[role^="menuitem"]:is(:focus, [aria-expanded="true"]) { outline: 2px solid Highlight; outline-offset: -2px; } }
+.clicks-note { margin-top: 14px; }

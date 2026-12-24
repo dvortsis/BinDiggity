@@ -318,7 +318,7 @@
 .results-table col.col-posted { width: 124px; }
 .results-table col.col-sender { width: 168px; }
 .results-table col.col-status { width: 128px; }
-.results-table col.col-actions { width: 88px; }
+.results-table col.col-actions { width: 122px; }
 .results-table :is(th, td) { height: 40px; padding: 4px 10px; }
 .results-table thead th { position: sticky; top: 0; z-index: 2; height: 36px; background: var(--surface); }
 .results-table :is(td, tbody th) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

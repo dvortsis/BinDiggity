@@ -8,8 +8,12 @@ import { downloadStatus, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, r
 import { VideoStill } from "./VideoStill";
 import { loadInView, takeTurns } from "./inView";
 import { ConfirmButton } from "./ConfirmButton";
+import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from "./clickActions";
+import { openMenu, openMenuBelow, usePageMenu } from "./contextMenu";
+import { factsOf, useItemMenus } from "./itemMenus";
+import { selectionEntries } from "./selectionMenu";
 import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
-  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, DownloadIcon, MoreIcon } from "./Icons";
+  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, DownloadIcon, MoreIcon, RefreshIcon } from "./Icons";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { formatBytes, formatDay, formatUtc, plural, senderName } from "./format";
@@ -59,6 +63,10 @@ export interface BrowseViewProps {
   onInspect: (item: Row) => void;
   onInspectSet: (id: DecimalId) => void;
   onPreview: (file: FileRowDto, sequence: FileRowDto[]) => void;
+  /** What a click does. The page carries it out, except for selecting. */
+  clicks?: ClickActions;
+  onOpenFile?: (how: FileClick, file: FileRowDto, sequence: FileRowDto[]) => void;
+  onOpenSet?: (how: SetClick, set: SetRowDto) => void;
   onRefresh: () => void;
   onStatus: (message: string) => void;
   onFollowGroup: () => void;
@@ -317,11 +325,55 @@ function Results(props: BrowseViewProps & {
     awaited.current = null;
     focus(active);
   });
-  function open(item: Row) {
+  const menus = useItemMenus();
+  const clicks = props.clicks ?? DEFAULT_CLICKS;
+  const filesShown = () => items.filter((r): r is FileRowDto => "file_id" in r);
+  function open(item: Row, double = false) {
     setActive(rowKey(item));
-    if ("file_id" in item) props.onPreview(item, items.filter((r): r is FileRowDto => "file_id" in r));
-    else props.onInspect(item);
+    if ("file_id" in item) {
+      const how = double ? clicks.file_double : clicks.file;
+      if (how === "select") { if (!busy) toggleRow(item); }
+      else if (props.onOpenFile) props.onOpenFile(how, item, filesShown());
+      else props.onPreview(item, filesShown());
+    } else {
+      const how = double ? clicks.set_double : clicks.set;
+      if (how === "select") { if (!busy) toggleRow(item); }
+      else if (props.onOpenSet) props.onOpenSet(how, item);
+      else props.onInspect(item);
+    }
   }
+  /** The row of the last single click. A click can change the list, and the second one would then open another row. */
+  const clicked = useRef<string | null>(null);
+  function click(event: React.MouseEvent, item: Row) {
+    if (selectByClick(event, item)) { clicked.current = null; return; }
+    if (event.detail > 1) return;
+    clicked.current = rowKey(item);
+    open(item);
+  }
+  function doubleClick(item: Row) {
+    if (clicked.current === rowKey(item) && !("file_id" in item ? clicks.file === clicks.file_double : clicks.set === clicks.set_double)) open(item, true);
+  }
+  /** The selection when the row is part of a larger one, and otherwise the row alone. */
+  function rowMenu(event: React.MouseEvent, item: Row, isSelected: boolean, lead?: FileRowDto) {
+    if (isSelected && totalSelected > 1) {
+      openMenu(event, selectionEntries({ client, count: totalSelected, fileIds: selectionProjection === "files" ? selected : null, disabled: busy || flatPagePending,
+        onDownload: () => run(() => freeze("download_matching")),
+        onPreset: selectionProjection === "files" && typeof client.previewPreset === "function" ? () => setPresetFiles(selected) : undefined,
+        onExportNzb: () => run(async () => exportNzb(await selectedFiles("export_nzb"))),
+        onExportCsv: selectionProjection === "files" && typeof client.exportFilesCsv === "function" ? () => run(exportCsv) : undefined,
+        onDeleteCopies: () => run(() => freeze("delete_local_copy")), onClear: clearSelection,
+        onUndoNotice: props.onUndoNotice, onRefresh: props.onRefresh }), plural(totalSelected, "selected item"));
+      return;
+    }
+    const select = { selected: isSelected, disabled: busy, toggle: () => toggleRow(item) };
+    if ("file_id" in item) menus.file(event, item, { sequence: filesShown(), select });
+    else menus.set(event, item, { lead, select });
+  }
+  usePageMenu(() => presentation === "threaded" ? [] : [
+    { label: "Select all shown", icon: CheckCircleIcon, disabled: busy || !items.length, run: () => selectPage(true) },
+    totalSelected > 0 && { label: "Clear the selection", hint: "Esc", run: clearSelection },
+    { label: "Read the list again", icon: RefreshIcon, run: props.onRefresh },
+  ]);
   function clearSelection() {
     if (totalSelected >= 2) {
       const previous = [...selected], previousFiles = [...singletons], previousActive = visibleActive;
@@ -413,11 +465,22 @@ function Results(props: BrowseViewProps & {
     setExported({ ids, result });
     props.onStatus(result.xml === null ? "Some parts are missing. Review the warnings before exporting." : `Exported ${plural(result.file_count, "file")} to NZB.`);
   }
+  async function exportCsv() {
+    const link = document.createElement("a");
+    link.href = "data:text/csv;charset=utf-8," + encodeURIComponent(await client.exportFilesCsv(selected));
+    link.download = "bindiggity-files.csv"; link.click();
+    props.onStatus(`Exported the details of ${plural(selected.length, "file")}.`);
+  }
+  /** A heading stands for the sender, subject or day that its files share. */
+  function headingMenu(event: React.MouseEvent, item: Row, label: string) {
+    const kind = { None: null, Sender: "sender", "Subject pattern": "subject", Date: "day" }[props.grouping];
+    menus.facts(event, "file_id" in item ? factsOf(item).filter(fact => fact.kind === kind) : [], label);
+  }
   function renderRow(item: Row, index: number) {
     const heading = headings.get(item);
     const title = heading && <>{heading.label} <span className="item-count">{plural(heading.count, "file")} shown</span></>;
-    return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading"><th colSpan={2} scope="rowgroup">{title}</th>{COLUMNS.slice(2).map(column => <td key={column.id} className={"col-" + column.id} />)}</tr> :
-      <h3 className="result-group-heading">{title}</h3>)}
+    return <Fragment key={rowKey(item)}>{title && (presentation === "details" ? <tr className="group-row-heading" onContextMenu={e => headingMenu(e, item, heading.label)}><th colSpan={2} scope="rowgroup">{title}</th>{COLUMNS.slice(2).map(column => <td key={column.id} className={"col-" + column.id} />)}</tr> :
+      <h3 className="result-group-heading" onContextMenu={e => headingMenu(e, item, heading.label)}>{title}</h3>)}
       {"set_id" in item
         ? <SetCard key={rowId(item)} set={item} index={index} render={renderItem} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />
         : renderItem(item, index)}</Fragment>;
@@ -447,12 +510,13 @@ function Results(props: BrowseViewProps & {
     // Only a problem is worth a badge. Nearly every file is complete and available.
     const problems = file ? <><FileProblems file={file} />{evidenceBadges}</> : partial && <span className="badge badge-info">{partial}</span>;
     const title = file ? <button type="button" className="file-title" aria-label={`Preview ${name}`} title={name}
-      onClick={event => { if (!selectByClick(event, item)) open(item); }}>{name}</button> : <span className="set-title" title={name}>{name}</span>;
+      onClick={event => click(event, item)}>{name}</button> : <span className="set-title" title={name}>{name}</span>;
     const actions = <div className="card-actions">
       {file && <button type="button" aria-label={"Download " + name} title="Download" disabled={busy} onClick={() => run(() => download(file))}><DownloadIcon size={16} /></button>}
       {set && <button aria-label={`Browse set files ${name}`} title="Browse the files" type="button" onClick={() => props.onQueryChange({ ...query, branch: null,
         ast: { ...query.ast, projection: "files", scope: { scope: "set", value: id } } })}><FolderIcon size={16} /></button>}
-      <button type="button" aria-label={(set ? "Inspect set " : "Details for ") + name} title="Details" onClick={() => set ? open(item) : props.onInspect(item)}><InfoIcon size={16} /></button>
+      <button type="button" aria-label={(set ? "Inspect set " : "Details for ") + name} title="Details" onClick={() => props.onInspect(item)}><InfoIcon size={16} /></button>
+      <button type="button" aria-label={"More actions for " + name} title="More actions" aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
     </div>;
     const key = rowKey(item);
     const attrs = { "data-result": id, "data-row-key": key, "data-inspected": props.inspectorOpen && active === key, tabIndex: visibleActive === key ? 0 : -1,
@@ -460,8 +524,12 @@ function Results(props: BrowseViewProps & {
       onClick: (event: React.MouseEvent<HTMLElement>) => {
         if (!(event.target instanceof Element) || event.target.closest("button, input, label, a, select, summary")) return;
         event.currentTarget.focus();
-        if (!selectByClick(event, item)) open(item);
+        click(event, item);
       },
+      onDoubleClick: (event: React.MouseEvent<HTMLElement>) => {
+        if (event.target instanceof Element && !event.target.closest("button:not(.file-title), input, label, a, select, summary")) doubleClick(item);
+      },
+      onContextMenu: (event: React.MouseEvent<HTMLElement>) => rowMenu(event, item, isSelected, lead),
       // Shift would mark the text between the two rows.
       onMouseDown: (event: React.MouseEvent<HTMLElement>) => { if (event.shiftKey) event.preventDefault(); },
       onFocus: () => { setActive(key); props.onActiveItem(item); },
@@ -562,12 +630,7 @@ function Results(props: BrowseViewProps & {
         {selectionProjection === "sets" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
           onClick={() => run(() => freeze("download_entire_set"))}>Download whole sets, without the filters…</button>}
         {selectionProjection === "files" && selected.length > 0 && typeof client.exportFilesCsv === "function" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
-          onClick={() => run(async () => {
-            const link = document.createElement("a");
-            link.href = "data:text/csv;charset=utf-8," + encodeURIComponent(await client.exportFilesCsv(selected));
-            link.download = "bindiggity-files.csv"; link.click();
-            props.onStatus(`Exported the details of ${plural(selected.length, "file")}.`);
-          })}>Export the list as CSV</button>}
+          onClick={() => run(exportCsv)}>Export the list as CSV</button>}
         <button type="button" className="menu-danger" popoverTarget={bulkMenu} popoverTargetAction="hide"
           onClick={() => run(() => freeze("delete_local_copy"))}>Delete downloaded copies…</button>
       </div>
