@@ -57,4 +57,11 @@ describe("photo thumbnails", () => {
     expect(host.querySelector("img")).toBeNull();
     expect(host.textContent).toBe("Thumbnail unavailable");
   });
+  it("falls back to the stored smaller size when the sharp one cannot be loaded", () => {
+    const { host, image } = show(photo, 400);
+    act(() => image().dispatchEvent(new Event("error")));
+    expect(image().getAttribute("src")).toBe("/api/v1/media/7/thumbnail?edge=256&stored=true");
+    act(() => image().dispatchEvent(new Event("error")));
+    expect(host.textContent).toBe("Thumbnail unavailable");
+  });
 });

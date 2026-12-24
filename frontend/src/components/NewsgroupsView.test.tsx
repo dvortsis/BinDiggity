@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ApiClient } from "../api";
+import { ApiClient, ApiError } from "../api";
 import type { DirectoryGroupEntryDto, NewsgroupDto, ProviderDto } from "../contracts";
 import { NewsgroupsView } from "./NewsgroupsView";
 
@@ -89,6 +89,15 @@ it("queues the selected recent window and full group on the confirmed epoch", as
     [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0 } }],
   ]);
   expect(create).toHaveBeenCalledOnce();
+});
+
+it("says why the size of a crawl is unknown", async () => {
+  const client = new ApiClient();
+  vi.spyOn(client, "estimateCrawl").mockRejectedValue(new ApiError(503, "Offline mode is on. Turn it off, then try again."));
+  mount(client, group);
+  await click("Crawl…");
+  await act(async () => { await new Promise(done => setTimeout(done, 550)); });
+  expect(host.textContent).toContain("The size is unknown. Offline mode is on.");
 });
 
 it("continues from the last crawl by default for a followed group", async () => {

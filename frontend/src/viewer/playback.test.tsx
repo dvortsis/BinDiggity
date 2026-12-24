@@ -420,3 +420,12 @@ describe("separate windows (MRC-023)", () => {
     expect(handlers.onAdopted).not.toHaveBeenCalled();
   });
 });
+
+it("gives the server's reason when a photo cannot be loaded", async () => {
+  const reason = "Offline mode is on, so nothing was requested from your provider.";
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "media_unavailable", message: reason }, { status: 503 })));
+  await play({}, { ...videoFile, content_type: "photos" });
+  await act(async () => { host.querySelector("img")!.dispatchEvent(new Event("error")); });
+  await wait(0);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain(reason);
+});

@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react";
-import type { ApiClient } from "../api";
+import { type ApiClient, errorText } from "../api";
 import type { CrawlDirection, CrawlEstimateDto, DecimalId, NewsgroupDto, ProviderDto } from "../contracts";
 import { roughDuration, useCrawlQueue, type CrawlOptions, type FollowResult } from "./crawlQueue";
 import { useOperation } from "./FileDetails";
@@ -153,7 +153,7 @@ function CrawlSize({ client, groupName, follow, options }: {
 }) {
   const request = JSON.stringify({ group_name: groupName,
     ...(follow && { group_id: follow.group.group_id, epoch_id: follow.epoch_id }), ...options });
-  const [answer, setAnswer] = useState<{ request: string; estimate: CrawlEstimateDto | null } | null>(null);
+  const [answer, setAnswer] = useState<{ request: string; estimate: CrawlEstimateDto | string } | null>(null);
   const [found, setFound] = useState<{ request: string; share: number } | null>(null);
   useEffect(() => {
     const stop = new AbortController();
@@ -162,7 +162,7 @@ function CrawlSize({ client, groupName, follow, options }: {
       const estimate = await client.estimateCrawl(JSON.parse(request), {
         signal: stop.signal,
         onSearching: share => { if (!stop.signal.aborted) setFound({ request, share }); },
-      }).catch(() => null);
+      }).catch((err: unknown) => errorText(err, "The provider did not answer."));
       if (!stop.signal.aborted) setAnswer({ request, estimate });
     }, 500);
     return () => { stop.abort(); clearTimeout(timer); };
@@ -171,7 +171,7 @@ function CrawlSize({ client, groupName, follow, options }: {
   const estimate = answer?.request === request ? answer.estimate : undefined;
   return <p className="muted" role="status">{estimate === undefined
       ? found?.request === request ? `Finding these dates at your provider… ${Math.round(found.share * 100)}%` : "Checking the size…"
-    : estimate === null ? "The size is unknown because the provider did not answer."
+    : typeof estimate === "string" ? `The size is unknown. ${estimate}`
     : describe(estimate, options.stop_at_catalog_bytes)}</p>;
 }
 

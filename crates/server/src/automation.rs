@@ -266,10 +266,14 @@ impl BlockCleanup {
 pub(crate) fn require_network(state: &AppState) -> Result<(), ApiError> {
     let coordinator = Coordinator(&state.catalog);
     if coordinator.is_offline()? {
-        return Err(ApiError::Unavailable("offline mode is on"));
+        return Err(ApiError::Unavailable(
+            "Offline mode is on. Turn it off, then try again.",
+        ));
     }
     if coordinator.is_paused_all()? {
-        return Err(ApiError::Unavailable("all work is paused"));
+        return Err(ApiError::Unavailable(
+            "All work is paused. Resume it, then try again.",
+        ));
     }
     Ok(())
 }

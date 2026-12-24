@@ -1743,7 +1743,9 @@ async fn sync_directory(
 ) -> ApiResult {
     let offline = || -> Result<(), ApiError> {
         if Coordinator(&s.catalog).is_offline()? {
-            Err(ApiError::Unavailable("offline mode is enabled"))
+            Err(ApiError::Unavailable(
+                "Offline mode is on. Turn it off, then try again.",
+            ))
         } else {
             Ok(())
         }
@@ -2063,7 +2065,7 @@ async fn crawl_estimate_handler(
         Err(_) => json_error(
             StatusCode::GATEWAY_TIMEOUT,
             "provider_unavailable",
-            "the provider did not answer in time",
+            "The provider did not answer in time.",
         ),
     }
 }

@@ -203,7 +203,7 @@ describe("PRD-011 / AID-037 workspace accessibility", () => {
       landmarks();
       expect(host.querySelector('header.top-bar .brand[role="img"]')?.getAttribute("aria-label")).toBe("BinDiggity");
       expect([...host.querySelectorAll("nav img,header img")].map(img => img.getAttribute("src")))
-        .toEqual(["/branding/logos/horizontal.webp", "/branding/logos/retro-horizontal.webp", "/branding/logos/pixel-mark.png", "/branding/mascot/rail-mascot.webp"]);
+        .toEqual(["/branding/logos/horizontal.webp", "/branding/logos/retro-horizontal.webp", "/branding/favicons/favicon-192.png", "/branding/mascot/rail-mascot.webp"]);
     }
   });
 

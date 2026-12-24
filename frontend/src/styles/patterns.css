@@ -127,7 +127,8 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-search { max-width: 26rem; margin-block-end: var(--space-3); }
 .group-search input { width: 100%; font-weight: 400; }
 .group-crawl { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 0; background: var(--surface-alt); }
-.group-crawl > .field-row:first-child { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }
+.group-crawl > .field-row:first-child { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.group-crawl > .field-row { align-items: end; }
 .group-crawl > .field-row > small { grid-column: 1 / -1; order: 1; }
 .group-crawl > p { font-size: .9rem; }
 .pager { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); font-variant-numeric: tabular-nums; }

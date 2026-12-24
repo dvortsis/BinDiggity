@@ -293,7 +293,10 @@ async fn plan(
         Err(err) => {
             tracing::info!(file_id = %file_id, error = %err, "unable to prepare playback");
             plan.status = "unavailable";
-            plan.reason = Some("The file could not be retrieved.");
+            plan.reason = Some(
+                crate::failure_text::own_setting(&err)
+                    .unwrap_or("The file could not be retrieved."),
+            );
             return Ok(plan.respond());
         }
     };

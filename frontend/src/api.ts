@@ -138,6 +138,19 @@ export function errorText(err: unknown, fallback: string): string {
   return reason === err.message ? reason : reason.charAt(0).toUpperCase() + reason.slice(1);
 }
 
+async function responseError(resp: Response): Promise<ApiError> {
+  let msg = `HTTP ${resp.status}`;
+  let code: string | undefined;
+  try {
+    const body = (await resp.json()) as { error?: string; message?: string };
+    if (body.message) msg = body.message;
+    code = body.error;
+  } catch {
+    // Ignore non-JSON error body
+  }
+  return new ApiError(resp.status, msg, code);
+}
+
 export interface VideoStillData { url: string; durationMs: number | null }
 
 export class ApiClient {
@@ -166,20 +179,7 @@ export class ApiClient {
       body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
       signal,
     });
-    if (!resp.ok) {
-      let msg = `HTTP ${resp.status}`;
-      let code: string | undefined;
-      try {
-        const errBody = (await resp.json()) as { error?: string; message?: string };
-        if (errBody.message) {
-          msg = errBody.message;
-        }
-        code = errBody.error;
-      } catch {
-        // Ignore non-JSON error body
-      }
-      throw new ApiError(resp.status, msg, code);
-    }
+    if (!resp.ok) throw await responseError(resp);
     if (resp.status === 204) {
       return {} as T;
     }
@@ -417,6 +417,13 @@ export class ApiClient {
     return `/api/v1/media/${encodeURIComponent(fileId)}`;
   }
 
+  /** Rejects with the server's reason when the file cannot be read. */
+  async checkMedia(fileId: DecimalId): Promise<void> {
+    const response = await fetch(this.mediaUrl(fileId), { credentials: "same-origin", headers: { Range: "bytes=0-0" } });
+    if (!response.ok) throw await responseError(response);
+    await response.body?.cancel();
+  }
+
   thumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 256): string {
     return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}`;
   }
@@ -430,8 +437,8 @@ export class ApiClient {
   }
 
   /** Only a thumbnail that exists already. It is never made for this. */
-  storedThumbnailUrl(fileId: DecimalId): string {
-    return this.thumbnailUrl(fileId, 512) + "&stored=true";
+  storedThumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 512): string {
+    return this.thumbnailUrl(fileId, edge) + "&stored=true";
   }
 
   getThumbnailSettings(): Promise<ThumbnailSettingsDto> {
