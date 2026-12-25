@@ -20,7 +20,7 @@ export const workSchedule: WorkScheduleResponse = {
 const project = "https://example.test/project";
 export const about: AboutDto = {
   version: "1.2.3", build: { commit: "77ffd84".padEnd(40, "0"), committed_at: "2026-12-25T10:49:03+00:00" }, system: "windows x86_64",
-  links: { source: project, changes: project + "/changes", guide: project + "/guide", issues: project + "/issues", license: project + "/license", support: null },
+  links: { source: project, changes: project + "/changes", guide: project + "/guide", issues: project + "/issues", license: project + "/license", support: "https://example.test/tips" },
 };
 
 export const thumbnailSettings: ThumbnailSettingsDto = {

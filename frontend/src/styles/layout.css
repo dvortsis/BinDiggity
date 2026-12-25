@@ -313,7 +313,12 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
 .about-facts > div { display: contents; }
 .about-facts dt { color: var(--muted); }
 .about-facts dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.about-panel .primary-btn { gap: var(--space-2); }
+.tip-button { display: inline-flex; align-items: center; gap: var(--space-2); }
+a.tip-button { min-height: 38px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--surface); color: var(--text); font-weight: 600; text-decoration: none; }
+a.tip-button:hover { background: var(--surface-alt); }
+/* The form of Ko-fi is always light. Its own background goes to the rounded edge, so that it looks at home in dark skins. */
+.tip-dialog iframe { display: block; width: 100%; height: min(39rem, 90dvh - 11rem); border: 0; border-radius: 12px; background: #f9f9f9; color-scheme: light; }
+.app-dialog.tip-dialog > p { margin-block: var(--space-3) 0; font-size: .85rem; }
 .about-links > li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-3); }
 .about-links > li > svg { margin-block-start: 1px; color: var(--muted); }
 .about-links a { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }

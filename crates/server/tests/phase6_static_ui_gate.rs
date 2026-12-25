@@ -107,7 +107,7 @@ async fn static_assets_spa_and_api_namespace() {
         assert_eq!(body, "test index");
         let headers = headers.to_ascii_lowercase();
         for header in [
-            "content-security-policy: default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "content-security-policy: default-src 'self'; img-src 'self' data: blob:; media-src 'self'; frame-src https://ko-fi.com; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
             "x-content-type-options: nosniff",
             "x-frame-options: deny",
             "referrer-policy: no-referrer",

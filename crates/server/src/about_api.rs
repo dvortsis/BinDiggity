@@ -15,9 +15,10 @@ const CHANGES: &str = "https://github.com/dvortsis/BinDiggity/commits/main";
 const GUIDE: &str = "https://github.com/dvortsis/BinDiggity/blob/main/docs/INSTALL.md";
 const ISSUES: &str = "https://github.com/dvortsis/BinDiggity/issues";
 const LICENSE: &str = "https://github.com/dvortsis/BinDiggity/blob/main/LICENSE";
-/// Where "Buy me a cup of coffee" leads, with a path after the host. The button appears as soon
-/// as there is an address here.
-const SUPPORT: Option<&str> = None;
+/// The page for donations. The About page shows Ko-fi's own widget from the same address, which
+/// the `frame-src` of the interface allows (see `static_ui`).
+const SUPPORT: &str = "https://ko-fi.com/dvortsis";
+const LINKS: [&str; 6] = [SOURCE, CHANGES, GUIDE, ISSUES, LICENSE, SUPPORT];
 
 /// The commit that the running program was built from. Programs with the same version number
 /// differ in this.
@@ -55,7 +56,7 @@ impl Build {
 /// Whether the About page links to `uri`. The app window opens these in the web browser, and
 /// no other address.
 pub fn is_link(uri: &str) -> bool {
-    [SOURCE, CHANGES, GUIDE, ISSUES, LICENSE].contains(&uri) || SUPPORT == Some(uri)
+    LINKS.contains(&uri)
 }
 
 pub(crate) fn router() -> Router<Arc<AppState>> {
@@ -101,10 +102,7 @@ mod tests {
 
     #[test]
     fn links_are_the_exact_addresses_that_a_browser_reports() {
-        for link in [SOURCE, CHANGES, GUIDE, ISSUES, LICENSE]
-            .into_iter()
-            .chain(SUPPORT)
-        {
+        for link in LINKS {
             assert!(is_link(link));
             // A browser adds a slash to an address without a path, which would not match.
             let rest = link.strip_prefix("https://").unwrap();

@@ -3,7 +3,8 @@ import type { ApiClient } from "../api";
 import type { AboutDto } from "../contracts";
 import { copyText } from "./editMenu";
 import { formatUtc } from "./format";
-import { CodeIcon, CoffeeIcon, DownloadIcon, ExternalIcon, HistoryIcon, ReportIcon } from "./Icons";
+import { CloseIcon, CodeIcon, CoffeeIcon, DownloadIcon, ExternalIcon, HistoryIcon, ReportIcon } from "./Icons";
+import { Modal } from "./interaction";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
 const COPIED_MS = 2000;
@@ -46,6 +47,34 @@ function Links({ links }: { links: AboutDto["links"] }) {
     <div><WebLink href={row.href}>{row.name}<ExternalIcon size={14} /></WebLink><p>{row.text}</p></div></li>)}</ul>;
 }
 
+/** Ko-fi's widget needs Ko-fi, Stripe, PayPal and, for some cards, the bank. The app window reaches none of them. */
+const inAppWindow = () => "ipc" in window;
+
+/** The form keeps its own scripts, windows and payments, but it can never replace BinDiggity in this tab. */
+const TIP_FORM_MAY = "allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-storage-access-by-user-activation";
+
+/** Ko-fi brings payment and statistics services along, so nothing of it is loaded before someone asks for it. */
+function TipDialog({ page, onClose }: { page: string; onClose: () => void }) {
+  return <Modal className="app-dialog tip-dialog" aria-labelledby="tip-title" onDismiss={onClose}>
+    <div className="dialog-heading"><h2 id="tip-title">Leave a tip</h2>
+      <button type="button" className="icon-button" aria-label="Close" title="Close" autoFocus onClick={onClose}><CloseIcon size={18} /></button></div>
+    <iframe src={page + "/?hidefeed=true&widget=true&embed=true&preview=true"} title="Tip on Ko-fi"
+      sandbox={TIP_FORM_MAY} allow="payment" referrerPolicy="no-referrer" />
+    <p className="muted">This form comes from Ko-fi. If it stays empty, <WebLink href={page}>open the Ko-fi page</WebLink>.</p>
+  </Modal>;
+}
+
+function Support({ page }: { page: string }) {
+  const [open, setOpen] = useState(false);
+  const label = <><CoffeeIcon size={18} />Leave a tip on Ko-fi</>;
+  // Beside the panel, whose rules for its last child would move the dialog.
+  return <><section className="panel about-support"><h2>Support BinDiggity</h2>
+    <p>BinDiggity is free. If you enjoy it, a tip helps to keep it going.</p>
+    {inAppWindow() ? <WebLink href={page} className="tip-button">{label}</WebLink>
+      : <button type="button" className="tip-button" onClick={() => setOpen(true)}>{label}</button>}
+  </section>{open && <TipDialog page={page} onClose={() => setOpen(false)} />}</>;
+}
+
 export function AboutView({ client }: { client: ApiClient }) {
   const read = useResource(async () => {
     const about = await client.getAbout();
@@ -63,17 +92,20 @@ export function AboutView({ client }: { client: ApiClient }) {
             : "Not recorded. It was built without its Git history."}</dd></div>
           <div><dt>Runs on</dt><dd>{systemName(about.system)}</dd></div></dl>
           <div className="form-actions">
-            {about.links.support && <WebLink href={about.links.support} className="primary-btn"><CoffeeIcon size={18} />Buy me a cup of coffee</WebLink>}
             <CopyDetails about={about} /></div></>}
       </div></section>
     <div className="section-columns">
       {about && <section className="panel"><h2>On the web</h2><Links links={about.links} /></section>}
-      <section className="panel"><h2>Your data and the license</h2>
-        <p>Your catalog, settings and downloads stay in your own data folder. BinDiggity contacts only the news servers that you add.
-          It sends no usage data and does not look for new versions.</p>
-        <p>It uses no AI or machine learning libraries, models or services.</p>
-        <p>BinDiggity is free software under the {about ? <WebLink href={about.links.license}>GNU General Public License</WebLink> : "GNU General Public License"}, version 3 or later. It comes without any warranty.</p>
-        <p>Videos are converted with FFmpeg, under the GNU Lesser General Public License. The licenses of all included software are in the <code>third-party</code> folder of the installation.</p>
-      </section></div>
+      <div className="panel-column">
+        <section className="panel"><h2>Your data and the license</h2>
+          <p>Your catalog, settings and downloads stay in your own data folder. BinDiggity contacts only the news servers that you add.
+            It sends no usage data and does not look for new versions. Ko-fi is contacted only when you open the tip form.</p>
+          <p>It uses no AI or machine learning libraries, models or services.</p>
+          <p>BinDiggity is free software under the {about ? <WebLink href={about.links.license}>GNU General Public License</WebLink> : "GNU General Public License"}, version 3 or later. It comes without any warranty.</p>
+          <p>Videos are converted with FFmpeg, under the GNU Lesser General Public License. The licenses of all included software are in the <code>third-party</code> folder of the installation.</p>
+        </section>
+        {about && <Support page={about.links.support} />}
+      </div>
+    </div>
   </div>;
 }

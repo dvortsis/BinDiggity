@@ -7,7 +7,11 @@ import { about } from "../test-fixtures";
 import { AboutView } from "./AboutView";
 
 let root: Root, host: HTMLDivElement;
-beforeEach(() => { host = document.createElement("div"); document.body.append(host); root = createRoot(host); });
+beforeEach(() => {
+  // jsdom lacks the native dialog methods.
+  Object.assign(HTMLDialogElement.prototype, { showModal(this: HTMLDialogElement) { this.open = true; }, close(this: HTMLDialogElement) { this.open = false; } });
+  host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+});
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
 
 const link = (name: string) => [...host.querySelectorAll("a")].find(a => a.textContent!.startsWith(name));
@@ -38,12 +42,24 @@ describe("About page", () => {
     }
   });
 
-  it("offers a cup of coffee only when there is a page for it", async () => {
+  it("loads the tip form only after a click, and removes it again", async () => {
     await show(about);
-    expect(link("Buy me a cup of coffee")).toBeUndefined();
-    act(() => root.unmount()); root = createRoot(host);
-    await show({ ...about, links: { ...about.links, support: "https://example.test/coffee" } });
-    expect(link("Buy me a cup of coffee")?.href).toBe("https://example.test/coffee");
+    expect(host.querySelector("iframe")).toBeNull();
+    await act(async () => button("Leave a tip on Ko-fi").click());
+    const form = document.querySelector<HTMLIFrameElement>("dialog iframe")!;
+    expect(form.src).toBe("https://example.test/tips/?hidefeed=true&widget=true&embed=true&preview=true");
+    // It must never replace the application in this tab.
+    expect(form.getAttribute("sandbox")).not.toContain("top-navigation");
+    expect(form.getAttribute("sandbox")).toContain("allow-popups-to-escape-sandbox");
+    await act(async () => document.querySelector<HTMLButtonElement>('dialog button[aria-label="Close"]')!.click());
+    expect(document.querySelector("iframe")).toBeNull();
+  });
+
+  it("opens the tip page in the browser from the app window, which reaches no payment service", async () => {
+    vi.stubGlobal("ipc", {});
+    await show(about);
+    expect(link("Leave a tip on Ko-fi")?.href).toBe(about.links.support);
+    expect(button("Leave a tip on Ko-fi")).toBeUndefined();
   });
 
   it("says so when the build is unknown, or when the details cannot be read", async () => {

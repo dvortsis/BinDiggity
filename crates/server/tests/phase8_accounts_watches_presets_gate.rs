@@ -623,7 +623,7 @@ async fn about_names_the_build_only_to_a_signed_in_reader() {
     );
     // The app window opens exactly the addresses that the page gets.
     for link in about["links"].as_object().unwrap().values() {
-        assert!(link.is_null() || is_link(link.as_str().unwrap()), "{link}");
+        assert!(is_link(link.as_str().unwrap()), "{link}");
     }
 
     let stranger = Client {

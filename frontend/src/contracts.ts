@@ -588,8 +588,8 @@ export interface AboutDto {
   build: { commit: string; committed_at: string } | null;
   /** The operating system and the processor, such as "windows x86_64". */
   system: string;
-  /** `support` is null while there is no page for donations. */
-  links: { source: string; changes: string; guide: string; issues: string; license: string; support: string | null };
+  /** `support` is the page for donations on Ko-fi. */
+  links: { source: string; changes: string; guide: string; issues: string; license: string; support: string };
 }
 
 export interface DownloadLocationDto {
