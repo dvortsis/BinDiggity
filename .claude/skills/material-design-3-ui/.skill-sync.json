@@ -1,0 +1,16 @@
+{
+  "SKILL.md": "8f7b1edd2c7aa774b53cc8da0bc4c92f6f9e2c4eb645abc8fd8d379bd32a450e",
+  "references/accessibility.md": "4df8805b44bfc1afa3b95a4df39da65f6bd9eee1c9d856eb5034bc142971457e",
+  "references/adaptive-design.md": "6506e6e75b23ac1c573eb232151cd43f6bf9ce17bb7d8e9723151f6bad5877bd",
+  "references/anti-patterns.md": "ceaab61e73b43e9a741a3be51aa3005e61ad5ec24ee95a6c4929feec22d9615e",
+  "references/color-system.md": "6c0a182b7455f5e43f5bcaa388d94599898e618747eede7e84a593e498c735c2",
+  "references/component-selection.md": "813efd366e3b67055aea197a26e8757992135df43714f8853f674faf24f0320b",
+  "references/feedback-and-overlays.md": "d3692c96a4e23d3bd09d174f60cf6bf1406690f78ff9656f503c7cd490da7d69",
+  "references/forms-and-input.md": "fb04e4bf6b91b498090626621e4c181f508cbd2bcc52dfdb5b7b527a7f39b817",
+  "references/m3-expressive.md": "89cbc79d46f3160340e1f3066d5d95496c653eabf98eaef4c437702914729966",
+  "references/motion.md": "7f37cf4f3b0c46dc58e031930b72e4e99042e47545ca1817318a51c1c2a4ad02",
+  "references/navigation.md": "f7a076b09b27c39e7a9977dfe55dc6b708f10c5d9d66762a3c3219e0600f2240",
+  "references/shape-and-elevation.md": "6f59aec4b3d778847e3bfd0b79f1dcc39b33498c02db1382053eee961e263dd8",
+  "references/spacing-and-layout.md": "651e94e9bfda9ed99b3ffaf37f77e033448d2423bc66da9032e39f2359659593",
+  "references/typography.md": "4ace4914b7a6fab6a817c6927ce75e7aee590859241748c257940cea512f40d6"
+}

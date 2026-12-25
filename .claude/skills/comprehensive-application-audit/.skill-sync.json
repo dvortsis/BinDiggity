@@ -1,0 +1,8 @@
+{
+  "SKILL.md": "8f980711b0eb2210e621f50498de2d736a5cfb07f5f36631ca59d16360ace923",
+  "references/audit-catalog.md": "c9d4b8fb40c6c58c48f806cca2e4d1dd4b7ad126008ad80f37d4036f2aea4f92",
+  "references/evidence-and-findings.md": "002a27485396ab769b92d2f7e7896bc5f11a52b97e5074823b339ed0751cf8a7",
+  "references/orchestration.md": "141790e9203005c41054db27a50959c65a0b05cd5402e6715c59167dfab48dc9",
+  "references/reporting.md": "65ca8f74e264c5eeaffd6485b531e5dac1a1e1a98fefda6fd45b2313cbe526b2",
+  "scripts/validate_report.py": "c754b7b2880ae01c835d61d0954cd188433affe7cdf53d70b7ea5dca516c9452"
+}
