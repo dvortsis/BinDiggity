@@ -15,36 +15,60 @@ export async function inventoryResponse<T>(request: Promise<T>, ...keys: (keyof 
 export function useResource<T>(read: () => Promise<T>, enabled = true) {
   const currentRead = useRef(read);
   currentRead.current = read;
-  const generation = useRef(0);
+  /** Every read has a number. Answers up to `shown` are too old. */
+  const newest = useRef(0);
+  const shown = useRef(0);
+  const reading = useRef(0);
+  const visits = useRef(0);
+  const queued = useRef<Promise<void> | null>(null);
+  const lastEnd = useRef<Promise<void>>(Promise.resolve());
   const [data, setRead] = useState<T | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
-  const refresh = useCallback(async () => {
-    const version = ++generation.current;
+  const readNow = useCallback(async () => {
+    const version = ++newest.current;
+    reading.current++;
     setPending(true);
     try {
       const result = await currentRead.current();
-      if (generation.current === version) {
+      // An answer counts even when a later read is under way. If each of them had to wait for the
+      // next one, a slow answer would never be shown.
+      if (version > shown.current) {
+        shown.current = version;
         setRead(result);
         setError("");
       }
     } catch (err) {
-      if (generation.current === version) setError(errorText(err, "Could not load this inventory."));
+      if (newest.current === version) setError(errorText(err, "Could not load this inventory."));
     } finally {
-      if (generation.current === version) setPending(false);
+      reading.current--;
+      if (newest.current === version) setPending(false);
     }
   }, []);
+  /** Reads again. No more than two reads are under way, because the browser has few connections: those who ask meanwhile share the one after them. */
+  const refresh = useCallback(() => {
+    if (queued.current) return queued.current;
+    if (reading.current < 2) return lastEnd.current = readNow();
+    const visit = visits.current;
+    return queued.current = lastEnd.current.then(() => {
+      queued.current = null;
+      // Whoever left does not need it any more.
+      return visits.current === visit ? lastEnd.current = readNow() : undefined;
+    });
+  }, [readNow]);
+  /** Drops the answers of all reads that are under way. */
+  const outdate = useCallback(() => { shown.current = ++newest.current; }, []);
   useEffect(() => {
     if (enabled) void refresh();
     else setPending(false);
-    return () => { generation.current++; };
-  }, [enabled, refresh]);
+    return () => { visits.current++; outdate(); };
+  }, [enabled, refresh, outdate]);
   /** Shows what a change answered. A reading that began before the change is older, and is dropped. */
   const setData = useCallback((value: SetStateAction<T | null>) => {
-    generation.current++;
+    outdate();
     setPending(false);
     setRead(value);
-  }, []);
+  }, [outdate]);
   return { data, error, pending, stale: data !== null && Boolean(error), refresh, setData };
 }
 

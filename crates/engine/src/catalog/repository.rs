@@ -11,8 +11,8 @@ use bindiggity_contracts::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 pub(crate) fn persistence(error: impl std::fmt::Display) -> ContractError {
@@ -68,6 +68,10 @@ pub struct SqliteCatalog {
     /// Held by whoever gets the writer next. A crawl asks for the writer again right after giving
     /// it back, and without this it would often win against someone who has waited longer.
     next_writer: Mutex<()>,
+    /// How many wait for the writer in `writer`.
+    waiting_writers: AtomicUsize,
+    /// Held by the long write that is next, see `lock_after_others`.
+    next_long_write: Mutex<()>,
     runtime: SqliteRuntimeInfo,
     thread_revisions: Mutex<Option<ThreadRevisionState>>,
     catalog_dir: PathBuf,
@@ -111,6 +115,22 @@ impl Drop for ReadersClosed<'_> {
     fn drop(&mut self) {
         self.0.readers().held = false;
         self.0.readers_changed.notify_all();
+    }
+}
+
+/// Counts someone who waits for the writer.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -729,6 +749,8 @@ impl SqliteCatalog {
             runtime: handle.runtime.clone(),
             handle: Mutex::new(handle),
             next_writer: Mutex::new(()),
+            waiting_writers: AtomicUsize::new(0),
+            next_long_write: Mutex::new(()),
             messages: super::message_index::Messages::new(catalog_dir),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
@@ -1174,18 +1196,58 @@ impl SqliteCatalog {
 
     /// The writer, also while writes are refused.
     pub(super) fn writer(&self) -> Result<CatalogWriter<'_>, ContractError> {
+        let waiting = Waiting::new(&self.waiting_writers);
         let turn = blocking::lock(&self.next_writer);
         let handle = self.handle()?;
-        drop(turn);
+        drop((turn, waiting));
+        Ok(self.writer_of(handle))
+    }
+
+    /// Like `lock`, for long writes of which many follow each other, such as the batches of the
+    /// crawls. Everyone else who waits for the writer goes first. Someone who clicks a button then
+    /// waits for one of them at most, however many are queued.
+    pub(super) fn lock_after_others(&self) -> Result<CatalogWriter<'_>, ContractError> {
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let _turn = blocking::lock(&self.next_long_write);
+        let free = blocking::waiting(|| {
+            let started = Instant::now();
+            while started.elapsed() < PATIENCE {
+                self.check_writable()?;
+                if self.waiting_writers.load(Ordering::Acquire) == 0 {
+                    match self.handle.try_lock() {
+                        Ok(handle) => return Ok(Some(handle)),
+                        Err(TryLockError::WouldBlock) => {}
+                        // Someone panicked while they wrote, which `lock` puts right.
+                        Err(TryLockError::Poisoned(_)) => break,
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(None)
+        })?;
+        match free {
+            Some(handle) => {
+                self.check_writable()?;
+                Ok(self.writer_of(handle))
+            }
+            // Others came all the time. Now it takes its turn like them.
+            None => self.lock(),
+        }
+    }
+
+    fn writer_of<'a>(
+        &'a self,
+        handle: MutexGuard<'a, ContainedCatalogHandle>,
+    ) -> CatalogWriter<'a> {
         let initial_changes = handle
             .conn
             .is_autocommit()
             .then(|| handle.conn.total_changes());
-        Ok(CatalogWriter {
+        CatalogWriter {
             handle,
             thread_revisions: &self.thread_revisions,
             initial_changes,
-        })
+        }
     }
 
     /// One passive attempt. Readers may leave frames outstanding for the next maintenance cycle.

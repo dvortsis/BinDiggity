@@ -72,7 +72,7 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
   const [open, setOpen] = useState<{ name: string; tab: GroupTab; job?: DecimalId } | null>(initialGroup ? { name: initialGroup, tab: "Settings" } : null);
   const [ordering, setOrdering] = useState(false);
   const op = useOperation();
-  const { data: schedule, refresh: refreshSchedule, setData: setSchedule } = useResource(() => client.getWorkSchedule());
+  const { data: schedule, error: scheduleError, pending: readingSchedule, refresh: refreshSchedule, setData: setSchedule } = useResource(() => client.getWorkSchedule());
   const crawls = useMemo(() => crawlsByGroup(jobs), [jobs]);
   const busy = busyGroups(crawls);
   // Read again when a crawl begins or ends, because that is when a newsgroup's own state changes.
@@ -83,14 +83,17 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
     return () => window.clearInterval(timer);
   }, [refreshSchedule, groups, crawlStates]);
 
-  // The number of files grows while a crawl runs.
+  /** What is being removed, by the names of the newsgroups. */
+  const [removing, setRemoving] = useState<ReadonlyMap<DecimalId, string>>(new Map());
+  const changing = busy > 0 || removing.size > 0 || !!groups?.some(g => g.removing);
+  // The number of files grows while a crawl runs, and a newsgroup goes when its removal has ended.
   const latestRefresh = useRef(refresh);
   latestRefresh.current = refresh;
   useEffect(() => {
-    if (!busy) return;
+    if (!changing) return;
     const timer = window.setInterval(() => { if (!document.hidden) latestRefresh.current(); }, FILES_MS);
     return () => window.clearInterval(timer);
-  }, [busy > 0]);
+  }, [changing]);
 
   const active = providers?.filter(p => p.role !== "disabled") ?? [];
   const term = search.trim().toLowerCase();
@@ -137,20 +140,30 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
     catch (error) { setFailure(`${g.group_name}: ${errorText(error, "The crawl could not be started again.")}`); }
     finally { setRetrying(null); onJobChanged(); }
   }
-  const [removing, setRemoving] = useState<ReadonlySet<DecimalId>>(new Set());
+  const notRemoving = (id: DecimalId) => setRemoving(now => { const rest = new Map(now); rest.delete(id); return rest; });
   async function removeGroup(g: NewsgroupDto, choice: RemovalChoice) {
     setRemove(null);
     setFailure("");
-    setRemoving(now => new Set(now).add(g.group_id));
+    setRemoving(now => new Map(now).set(g.group_id, g.group_name));
     try {
       const outcome = await client.removeGroup(g.group_id, { confirmed: true, ...choice });
+      if ("removing" in outcome) { refresh(); return; }
       const failed = outcome.failed_local_paths?.length;
       onJobChanged(); onGroupRemoved?.();
       say(`Removed ${g.group_name}.` + (failed ? ` ${failed} downloaded files could not be deleted.` : ""));
     } catch (error) { setFailure(`${g.group_name}: ${errorText(error, "It was not removed. Try again.")}`); }
     refresh();
-    setRemoving(now => new Set([...now].filter(id => id !== g.group_id)));
+    notRemoving(g.group_id);
   }
+  // A removal that took longer than its request.
+  useEffect(() => {
+    for (const [id, name] of removing) {
+      const left = groups?.find(g => g.group_id === id);
+      if (!groups || left && !left.removal_error) continue;
+      notRemoving(id);
+      if (!left) { say(`Removed ${name}.`); onJobChanged(); }
+    }
+  }, [groups, removing]);
   async function crawlAtOnce(count: number) {
     if (!schedule) return;
     setFailure("");
@@ -228,6 +241,7 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
               {[...new Set([...AT_ONCE, schedule.schedule.groups_at_once])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n}</option>)}</PillSelect>}
             {followed.length > 1 && <button type="button" title={places.size ? "Groups are crawled from top to bottom" : "Groups take turns until you put them in order"} onClick={() => setOrdering(true)}><SortIcon size={16} />Set order…</button>}
           </div></div>}
+      {scheduleError && <ReadStatus error={scheduleError} retry={() => void refreshSchedule()} loading={false} stale={!!schedule} pending={readingSchedule} />}
       {(failure || op.error || orderError) && <p role="alert">{failure || op.error || orderError}</p>}
       {ordering ? <CrawlOrder groups={followed} onOrder={reorder} />
         : visible && (visible.length ? <ul className="member-list group-list">{visible.map(g => {
@@ -258,7 +272,7 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
               <button type="button" className="group-settings" aria-label={`${shown ? "Close settings" : "Settings"} of ${g.group_name}`} aria-expanded={!!shown} onClick={settings}>
                 {shown ? <><ChevronUpIcon size={16} />Close</> : <><SlidersIcon size={16} />Settings</>}</button>
             </GroupRow>
-            {shown && <GroupPanel client={client} group={g} providers={active} schedule={schedule} onSchedule={setSchedule} {...{ refresh, onJobChanged, onSettings, providerOf, reconcileJob }}
+            {shown && <GroupPanel client={client} group={g} providers={active} schedule={schedule} scheduleError={scheduleError} onSchedule={setSchedule} {...{ refresh, onJobChanged, onSettings, providerOf, reconcileJob }}
               onStatus={say} tab={shown.tab} onTab={(tab, job) => setOpen({ name: g.group_name, tab, job })} focusJob={shown.job} crawls={crawls.get(g.group_id) ?? []} onAllCrawls={() => selectTab("crawls")}>
               <button type="button" className="quiet-btn" aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy}
                 onClick={() => void toggleFollow(g)}>{g.followed ? "Unfollow" : "Follow"}</button>

@@ -14,6 +14,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const GROUP_CRAWL_KEY: &str = "group_crawl";
+/// Removals that are under way, to go on with them after the next start.
+pub(crate) const REMOVALS_KEY: &str = "group_removals";
+
+/// What someone chose when they removed a newsgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRemovalChoice {
+    pub delete_local_copies: bool,
+    pub override_protections: bool,
+}
 
 /// `None` follows the default in the settings, also when that changes later.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,15 +170,33 @@ impl ScheduleStore<'_> {
         }
         write_setting(self.0, GROUP_CRAWL_KEY, crawls)
     }
+
+    pub fn load_removals(&self) -> Result<BTreeMap<GroupId, GroupRemovalChoice>, ContractError> {
+        read_setting(self.0, REMOVALS_KEY)
+    }
+
+    /// Notes that the removal of a newsgroup began, or with `None` that it is over.
+    pub fn note_removal(
+        &self,
+        group: GroupId,
+        choice: Option<GroupRemovalChoice>,
+    ) -> Result<(), ContractError> {
+        // Several can go on at once.
+        static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.load_removals()?;
+        match choice {
+            Some(choice) => all.insert(group, choice),
+            None => all.remove(&group),
+        };
+        write_setting(self.0, REMOVALS_KEY, &all)
+    }
 }
 
-/// Crawls of one newsgroup at one provider that may run side by side. Two let new posts through
-/// while a long crawl that someone queued is under way.
-const CRAWLS_PER_SOURCE: usize = 2;
-
 impl JobStore<'_> {
-    /// The queued crawls that have to wait, because `groups_at_once` newsgroups are being crawled
-    /// already. Those in `held` can't start for another reason, and keep no place for themselves.
+    /// The queued crawls that have to wait: one newsgroup is crawled by one job at a time, and
+    /// `groups_at_once` newsgroups side by side. Those in `held` can't start for another reason,
+    /// and keep neither another crawl of their newsgroup nor another newsgroup waiting.
     pub fn crawls_without_a_place(
         &self,
         groups_at_once: usize,
@@ -179,49 +206,34 @@ impl JobStore<'_> {
         let reader = self.0.checkout_reader()?;
         let mut stmt = reader
             .prepare(
-                "SELECT j.job_id, j.priority, j.state='running',
-                        CAST(json_extract(j.payload_json,'$.group_id') AS INTEGER), e.endpoint_id
-                 FROM durable_jobs j LEFT JOIN numbering_epochs e
-                   ON e.epoch_id=CAST(json_extract(j.payload_json,'$.epoch_id') AS INTEGER)
-                 WHERE j.state IN ('queued','running') AND j.kind='header_crawl'
-                 ORDER BY j.job_id",
+                "SELECT job_id, priority, state='running',
+                        CAST(json_extract(payload_json,'$.group_id') AS INTEGER)
+                 FROM durable_jobs WHERE state IN ('queued','running') AND kind='header_crawl'
+                 ORDER BY job_id",
             )
             .map_err(persistence)?;
-        type Source = (Option<GroupId>, Option<i64>);
-        let crawls: Vec<(JobId, i64, bool, Source)> = stmt
+        let crawls: Vec<(JobId, i64, bool, Option<GroupId>)> = stmt
             .query_map([], |r| {
-                let source = (r.get::<_, Option<i64>>(3)?.map(GroupId), r.get(4)?);
-                Ok((JobId(r.get(0)?), r.get(1)?, r.get(2)?, source))
+                let group = r.get::<_, Option<i64>>(3)?.map(GroupId);
+                Ok((JobId(r.get(0)?), r.get(1)?, r.get(2)?, group))
             })
             .and_then(|rows| rows.collect())
             .map_err(persistence)?;
-        let mut groups = BTreeSet::new();
-        let mut sources: BTreeMap<Source, usize> = BTreeMap::new();
-        for (.., source) in crawls.iter().filter(|crawl| crawl.2) {
-            groups.insert(source.0);
-            *sources.entry(*source).or_default() += 1;
-        }
+        let running = crawls.iter().filter(|crawl| crawl.2);
+        let mut groups: BTreeSet<_> = running.map(|crawl| crawl.3).collect();
         let mut waiting: Vec<_> = crawls
             .into_iter()
             .filter(|(id, _, running, _)| !running && !held.contains(id))
             .collect();
         // The order in which they are claimed.
-        waiting.sort_by_key(|(id, priority, _, source)| {
-            let rank = source.0.map_or(usize::MAX, |group| rank(&order, group));
-            (std::cmp::Reverse(*priority), rank, *id)
+        waiting.sort_by_key(|&(id, priority, _, group)| {
+            let rank = group.map_or(usize::MAX, |group| rank(&order, group));
+            (std::cmp::Reverse(priority), rank, id)
         });
-        let mut full = false;
         let mut without = Vec::new();
-        for (id, _, _, source) in waiting {
-            // Once one newsgroup has to wait, those that are being crawled get nothing more
-            // before it. Otherwise they could keep their places for good.
-            full |= !groups.contains(&source.0) && groups.len() >= groups_at_once;
-            let running = sources.entry(source).or_default();
-            if full || *running >= CRAWLS_PER_SOURCE {
+        for (id, _, _, group) in waiting {
+            if groups.len() >= groups_at_once || !groups.insert(group) {
                 without.push(id);
-            } else {
-                *running += 1;
-                groups.insert(source.0);
             }
         }
         Ok(without)
@@ -338,6 +350,40 @@ mod tests {
         assert!(!crawls.uses(A, P) && crawls.uses(A, Q) && crawls.uses(B, P));
         assert!(own(&[Q]).validate().is_ok());
         assert!(own(&[]).validate().is_err());
+    }
+
+    #[test]
+    fn a_group_has_one_crawl_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("bd-one-crawl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::catalog::SqliteCatalog::open(&dir).unwrap();
+        let store = JobStore(&db);
+        let groups = ["alt.test", "alt.test.two"].map(|name| {
+            db.ensure_provider_group_epoch("p", "news.example.net", 563, name)
+                .unwrap()
+                .1
+        });
+        assert_eq!(groups, [A, B]);
+        let crawl = |group: GroupId| {
+            let payload = serde_json::json!({"group_id": group, "group_name": "alt.test"});
+            let kind = crate::jobs::JobKind::HeaderCrawl;
+            store.enqueue(kind, &payload.to_string(), None, 1).unwrap()
+        };
+        let [first, second, third, other] = [A, A, A, B].map(crawl);
+        assert_eq!(
+            store.crawls_without_a_place(5, &[]).unwrap(),
+            [second, third]
+        );
+        // One that can't start leaves its turn to the next.
+        let without = store.crawls_without_a_place(5, &[first]).unwrap();
+        assert_eq!(without, [third]);
+        assert_eq!(store.claim_next().unwrap().unwrap().job_id, first);
+        let without = store.crawls_without_a_place(5, &[]).unwrap();
+        assert_eq!(without, [second, third]);
+        let without = store.crawls_without_a_place(1, &[]).unwrap();
+        assert_eq!(without, [second, third, other]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

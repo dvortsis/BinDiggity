@@ -85,6 +85,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// It guards no value of its own, so a panic while it was held must not end every later
+    /// change, among them the start of a crawl.
+    pub(crate) fn changing_schedule(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.schedule_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new(
         catalog: Arc<SqliteCatalog>,
         auth: Arc<AuthManager>,
@@ -400,7 +408,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/groups/directory/sync", post(sync_directory))
         .route(
             "/api/v1/groups/{id}",
-            axum::routing::patch(update_group).delete(remove_group),
+            axum::routing::patch(update_group).delete(crate::group_removal::remove_group),
         )
         .route("/api/v1/groups/{id}/remove/plan", post(plan_group))
         .route("/api/v1/groups/{id}/coverage", get(group_coverage))
@@ -1823,10 +1831,14 @@ pub(crate) async fn off_the_runtime(
 async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
     off_the_runtime(move || {
         let removing = s.jobs_runner.removing().clone();
+        let errors = s.jobs_runner.removal_errors().clone();
         let mut groups = json!(s.catalog.list_newsgroups_enriched()?);
         for group in groups.as_array_mut().into_iter().flatten() {
             let id = serde_json::from_value(group["group_id"].clone());
-            group["removing"] = json!(id.is_ok_and(|id| removing.contains(&id)));
+            if let Ok(id) = id {
+                group["removing"] = json!(removing.contains(&id));
+                group["removal_error"] = json!(errors.get(&id));
+            }
         }
         Ok(json_ok(json!({ "groups": groups })))
     })
@@ -1940,57 +1952,12 @@ async fn plan_group(State(s): State<Arc<AppState>>, Path(id): Path<GroupId>) -> 
     .await
     .map_err(|err| ContractError::Persistence(format!("group removal plan task failed: {err}")))?
 }
-#[derive(Deserialize)]
-struct RemoveGroupRequest {
-    confirmed: bool,
-    delete_local_copies: bool,
-    #[serde(default)]
-    override_protections: bool,
-}
-async fn remove_group(
-    State(s): State<Arc<AppState>>,
-    Path(id): Path<GroupId>,
-    Json(req): Json<RemoveGroupRequest>,
-) -> ApiResult {
-    if !req.confirmed {
-        return Err(invalid("confirmation required").into());
+/// Files that are gone must not be served from memory either.
+pub(crate) fn evict_files(s: &AppState, ids: &[FileId]) {
+    for id in ids {
+        s.media.evict(*id);
     }
-    tokio::task::spawn_blocking(move || -> ApiResult {
-        let evict = |ids: &[FileId]| {
-            for id in ids {
-                s.media.evict(*id);
-            }
-            s.media_coordinator.purge_files(ids);
-        };
-        let _removal = s
-            .jobs_runner
-            .begin_removal(id)
-            .ok_or_else(|| invalid("this newsgroup is already being removed"))?;
-        s.events.publish("groups_updated", json!({"group_id":id}));
-        let (files, articles, sets) = s.jobs_runner.remove_group_in_steps(id, evict)?;
-        let _claims = s.jobs_runner.lock_claims();
-        let storage = if req.delete_local_copies {
-            Some(root(&s)?)
-        } else {
-            None
-        };
-        let mut outcome = s.jobs_runner.remove_group(
-            id,
-            req.override_protections,
-            req.override_protections || req.delete_local_copies,
-            storage.as_deref(),
-        )?;
-        evict(&outcome.deleted_file_ids);
-        outcome.deleted_files += files;
-        outcome.deleted_articles += articles;
-        outcome.deleted_sets += sets;
-        sync_policy(&s)?;
-        s.events.publish("catalog_updated", json!(&outcome.meta));
-        s.events.publish("groups_updated", json!({"group_id":id}));
-        Ok(json_ok(json!(outcome)))
-    })
-    .await
-    .map_err(|err| ContractError::Persistence(format!("group removal task failed: {err}")))?
+    s.media_coordinator.purge_files(ids);
 }
 
 async fn delete_rule(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
@@ -3659,7 +3626,7 @@ async fn update_switch(
     Json(req): Json<SwitchRequest>,
 ) -> ApiResult {
     let coordinator = Coordinator(&s.catalog);
-    let _changing = s.schedule_changes.lock().expect("schedule lock");
+    let _changing = s.changing_schedule();
     let _claims = s.jobs_runner.lock_claims();
     let previous = coordinator.is_switch_enabled(&key)?;
     let switches = coordinator.set_switch(&key, req.enabled, req.reason.as_deref())?;

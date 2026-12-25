@@ -53,12 +53,14 @@ pub struct GroupRemovalStep {
     pub cancelled_jobs: Vec<bindiggity_contracts::JobId>,
 }
 
-/// Groups with more files than this are removed in steps.
-const STEP_REMOVAL_FILES: i64 = 100_000;
+/// Groups with more articles than this are removed in steps.
+const STEP_REMOVAL_ARTICLES: i64 = 2_000;
 
+// `CROSS JOIN` keeps the order in which the tables are written. The planner knows how large each
+// table is, but not that a group can be empty, and would read every file of the catalog instead.
 const GROUP_FILES: &str =
-    "SELECT DISTINCT seg.file_id FROM numbering_epochs e JOIN article_locations l USING(epoch_id)
- JOIN file_segments seg USING(article_id) WHERE e.group_id=?1";
+    "SELECT DISTINCT seg.file_id FROM numbering_epochs e CROSS JOIN article_locations l USING(epoch_id)
+ CROSS JOIN file_segments seg USING(article_id) WHERE e.group_id=?1";
 const OTHER_GROUP: &str =
     "EXISTS (SELECT 1 FROM file_segments seg JOIN article_locations l USING(article_id)
  JOIN numbering_epochs e USING(epoch_id) WHERE seg.file_id=c.file_id AND e.group_id<>?1)";
@@ -100,11 +102,11 @@ fn mark_protected(db: &Connection) -> Result<(), ContractError> {
     db.execute_batch("UPDATE removal_files AS c SET bookmarked=EXISTS(SELECT 1 FROM bookmarks b WHERE (b.target_kind='file' AND b.target_id=c.file_id)
             OR (b.target_kind='set' AND b.target_id IN (SELECT set_id FROM set_members WHERE file_id=c.file_id))) WHERE NOT shared;
         UPDATE removal_files AS c SET protected=bookmarked OR EXISTS(SELECT 1 FROM local_copies WHERE file_id=c.file_id)
-            OR EXISTS(SELECT 1 FROM selection_manifest_items WHERE file_id=c.file_id)
-            OR EXISTS(SELECT 1 FROM filesystem_operations WHERE file_id=c.file_id AND (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials))))
+            OR c.file_id IN (SELECT file_id FROM selection_manifest_items WHERE file_id IS NOT NULL)
+            OR c.file_id IN (SELECT file_id FROM filesystem_operations WHERE file_id IS NOT NULL AND (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials))))
             OR EXISTS(SELECT 1 FROM set_members m JOIN sets s USING(set_id) WHERE m.file_id=c.file_id AND
             (m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked)) WHERE NOT shared;
-        INSERT INTO removal_sets SELECT DISTINCT set_id FROM set_members m JOIN removal_files c USING(file_id) WHERE NOT c.shared;").map_err(persistence)?;
+        INSERT INTO removal_sets SELECT DISTINCT set_id FROM removal_files c CROSS JOIN set_members m USING(file_id) WHERE NOT c.shared;").map_err(persistence)?;
     if count(
         db,
         "SELECT EXISTS(SELECT 1 FROM policy_rules WHERE enabled AND axis='protect')",
@@ -132,11 +134,11 @@ fn candidates(db: &Connection, id: GroupId) -> Result<GroupRemovalPlan, Contract
         CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
         CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);").map_err(persistence)?;
     db.execute(&format!("INSERT INTO removal_files(file_id,shared) SELECT c.file_id,{OTHER_GROUP} FROM ({GROUP_FILES}) c"),[id.get()]).map_err(persistence)?;
-    db.execute("INSERT INTO removal_locations SELECT location_id,article_id FROM article_locations JOIN numbering_epochs USING(epoch_id) WHERE group_id=?",[id.get()]).map_err(persistence)?;
+    db.execute("INSERT INTO removal_locations SELECT location_id,article_id FROM numbering_epochs CROSS JOIN article_locations USING(epoch_id) WHERE group_id=?",[id.get()]).map_err(persistence)?;
     db.execute_batch("INSERT INTO removal_articles SELECT article_id FROM removal_locations
-        UNION SELECT seg.article_id FROM file_segments seg JOIN removal_files c USING(file_id) WHERE NOT c.shared;").map_err(persistence)?;
+        UNION SELECT seg.article_id FROM removal_files c CROSS JOIN file_segments seg USING(file_id) WHERE NOT c.shared;").map_err(persistence)?;
     mark_protected(db)?;
-    let(local_copies_count,local_copies_bytes)=db.query_row("SELECT count(*),coalesce(sum(byte_size),0) FROM local_copies JOIN removal_files USING(file_id) WHERE NOT shared",[],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64))).map_err(persistence)?;
+    let(local_copies_count,local_copies_bytes)=db.query_row("SELECT count(*),coalesce(sum(byte_size),0) FROM removal_files CROSS JOIN local_copies USING(file_id) WHERE NOT shared",[],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64))).map_err(persistence)?;
     Ok(GroupRemovalPlan {
         group_id: id,
         group_name,
@@ -267,22 +269,21 @@ struct AppliedRemoval {
 }
 
 /// Take the removed files, and with a group everything in it, out of the browse projection.
-fn delete_projection(tx: &Connection, group: Option<GroupId>) -> rusqlite::Result<()> {
-    let group = group.map(GroupId::get);
-    tx.execute(
-        "WITH gone AS (SELECT group_id,kind,count(*) AS files FROM file_groups
-                       WHERE group_id=?1 OR file_id IN (SELECT file_id FROM removal_files)
+/// Returns whether other files of the group were in it.
+fn delete_projection(tx: &Connection, group: Option<GroupId>) -> rusqlite::Result<bool> {
+    tx.execute_batch(
+        "WITH gone AS (SELECT group_id,kind,count(*) AS files FROM removal_files CROSS JOIN file_groups USING(file_id)
                        GROUP BY group_id,kind)
          UPDATE group_file_counts SET file_count=file_count-gone.files FROM gone
-         WHERE group_file_counts.group_id=gone.group_id AND group_file_counts.kind=gone.kind",
-        [group],
+         WHERE group_file_counts.group_id=gone.group_id AND group_file_counts.kind=gone.kind;
+         DELETE FROM file_groups WHERE file_id IN (SELECT file_id FROM removal_files);",
     )?;
-    tx.execute(
-        "DELETE FROM file_groups WHERE group_id=?1 OR file_id IN (SELECT file_id FROM removal_files)",
-        [group],
-    )?;
+    let Some(group) = group.map(GroupId::get) else {
+        return Ok(false);
+    };
+    let others = tx.execute("DELETE FROM file_groups WHERE group_id=?1", [group])?;
     tx.execute("DELETE FROM group_file_counts WHERE group_id=?1", [group])?;
-    Ok(())
+    Ok(others > 0)
 }
 
 /// Files that stay but lost their last location are in the newsgroups that an NZB named again.
@@ -319,7 +320,7 @@ fn apply_removal(
     locations: bool,
 ) -> Result<AppliedRemoval, ContractError> {
     let _off = super::repository::WithoutTriggers::new(tx).map_err(persistence)?;
-    delete_projection(tx, group).map_err(persistence)?;
+    let others = delete_projection(tx, group).map_err(persistence)?;
     tx.execute("DELETE FROM removal_sets WHERE EXISTS(SELECT 1 FROM set_members m WHERE m.set_id=removal_sets.set_id AND file_id NOT IN (SELECT file_id FROM removal_files))",[]).map_err(persistence)?;
     stage_policy_targets(tx)?;
     if locations || group.is_some() {
@@ -328,14 +329,21 @@ fn apply_removal(
     }
     if let Some(id) = group {
         super::repository::preserve_group_epoch_floors(tx)?;
-        tx.execute("DELETE FROM crawl_ranges WHERE epoch_id IN(SELECT epoch_id FROM numbering_epochs WHERE group_id=?)",[id.get()]).map_err(persistence)?;
+        for epoch in values::<i64>(
+            tx,
+            "SELECT epoch_id FROM numbering_epochs WHERE group_id=?",
+            [id.get()],
+        )? {
+            tx.execute("DELETE FROM crawl_ranges WHERE epoch_id=?", [epoch])
+                .map_err(persistence)?;
+        }
         tx.execute("DELETE FROM numbering_epochs WHERE group_id=?", [id.get()])
             .map_err(persistence)?;
         tx.execute("DELETE FROM newsgroups WHERE group_id=?", [id.get()])
             .map_err(persistence)?;
     }
     let (files, sets, articles, policies) = delete_removal_rows(tx)?;
-    if group.is_some() {
+    if others {
         restore_nzb_groups(tx).map_err(persistence)?;
     }
     Ok(AppliedRemoval {
@@ -441,7 +449,7 @@ fn remove_batch<'a>(
     unlink_copies: bool,
     remove_paths: impl FnOnce(&[LocalCopyRow]) -> Result<Vec<i64>, ContractError>,
 ) -> Result<(Transaction<'a>, RemovalBatch), ContractError> {
-    let copies = tx.prepare("SELECT c.* FROM local_copies c JOIN removal_files USING(file_id) ORDER BY local_copy_id")
+    let copies = tx.prepare("SELECT c.* FROM removal_files CROSS JOIN local_copies c USING(file_id) ORDER BY local_copy_id")
         .and_then(|mut s| s.query_map([],LocalCopyRow::from_row)?.collect::<rusqlite::Result<Vec<_>>>()).map_err(persistence)?;
     if !copies.is_empty() && !release_copies {
         return Err(ContractError::ExternalFileConflict(
@@ -589,8 +597,9 @@ impl SqliteCatalog {
     pub fn group_removal_needs_steps(&self, id: GroupId) -> Result<bool, ContractError> {
         self.with_reader(|db| {
             db.query_row(
-                "SELECT coalesce(sum(file_count),0) > ?2 FROM group_file_counts WHERE group_id=?1",
-                [id.get(), STEP_REMOVAL_FILES],
+                "SELECT count(*) > ?2 FROM (SELECT 1 FROM numbering_epochs CROSS JOIN article_locations USING(epoch_id)
+                 WHERE group_id=?1 LIMIT ?2+1)",
+                [id.get(), STEP_REMOVAL_ARTICLES],
                 |r| r.get(0),
             )
             .map_err(persistence)
@@ -633,7 +642,7 @@ impl SqliteCatalog {
         cursor: GroupRemovalCursor,
         limit: u32,
     ) -> Result<Option<GroupRemovalStep>, ContractError> {
-        let mut h = self.lock()?;
+        let mut h = self.lock_after_others()?;
         let tx = h
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)

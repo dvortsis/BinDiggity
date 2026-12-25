@@ -255,6 +255,8 @@ export interface NewsgroupDto {
   catalog_stats?: GroupCatalogStatsDto | null;
   /** It is being taken out of the catalog now. */
   removing?: boolean;
+  /** Why it is still here after someone removed it. */
+  removal_error?: string | null;
 }
 
 export interface GroupCatalogStatsDto {
@@ -307,6 +309,9 @@ export interface GroupRemovalPlanDto {
   local_copies_bytes: number;
   active_jobs: number;
 }
+
+/** The answer when a removal takes longer than a moment. */
+export interface GroupRemovalUnderWayDto { removing: true }
 
 export interface GroupRemovalOutcomeDto {
   group_id: DecimalId;

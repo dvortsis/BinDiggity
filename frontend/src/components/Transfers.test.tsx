@@ -54,6 +54,26 @@ describe("crawls", () => {
     expect([...host.querySelectorAll(".job-row strong")].map(title => title.textContent)).toEqual(["show.part1.rar"]);
   });
 
+  it("keep their row and the question before cancelling while they go on", async () => {
+    let answer!: () => void;
+    const cancelJob = vi.fn().mockReturnValue(new Promise(resolve => { answer = () => resolve({ job: crawl("cancelled", {}), changed: true }); }));
+    const show = (jobs: DurableJobDto[]) => act(() => root.render(<JobList label="All crawls" client={{ cancelJob } as unknown as ApiClient} jobs={jobs} error="" stale={false}
+      busy={false} refresh={vi.fn()} reconcile={vi.fn()} status={status} empty="" />));
+    const first = { ...crawl("queued", {}), job_id: "8", updated_at_utc: 10 }, second = { ...crawl("running", {}), job_id: "9", updated_at_utc: 20 };
+    const rows = () => [...host.querySelectorAll("progress")].map(bar => bar.getAttribute("aria-label"));
+    list([first, second]);
+    const before = rows();
+    await click("Cancel job 8");
+    // Its turn comes, and its progress makes it the last one that changed.
+    show([{ ...first, state: "running", updated_at_utc: 30 }, second]);
+    expect(rows()).toEqual(before);
+    await click("Confirm Cancel job");
+    expect(cancelJob).toHaveBeenCalledWith("8");
+    expect(host.querySelector(".confirm-box")!.textContent).toContain("Cancelling…");
+    await act(async () => answer());
+    expect(host.querySelector(".confirm-box")).toBeNull();
+  });
+
   it("can be tried again, and say why they failed and what they read", async () => {
     const retryJob = vi.fn().mockResolvedValue({ job: crawl("queued", {}), changed: true });
     list([{ ...crawl("failed", { direction: "backward" }), last_error: "The provider refused the login." }], { retryJob });

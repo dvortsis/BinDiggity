@@ -20,6 +20,8 @@ interface Props {
   /** The providers that are in use. */
   providers: ProviderDto[];
   schedule: WorkScheduleResponse | null;
+  /** Why there is no schedule, or none that is up to date. */
+  scheduleError: string;
   onSchedule: (data: WorkScheduleResponse) => void;
   refresh: () => void;
   onJobChanged: () => void;
@@ -43,7 +45,7 @@ const STOP_LENGTHS: ReadonlyArray<[string, number]> = [["30 minutes", 30], ["1 h
 const RECENT = 10;
 
 /** Everything about one newsgroup: its settings, its crawls, and more to crawl. */
-export function GroupPanel({ client, group, providers, schedule, onSchedule, refresh, onJobChanged, onStatus, onSettings, tab, onTab, focusJob, crawls, providerOf, reconcileJob, onAllCrawls, children }: Props) {
+export function GroupPanel({ client, group, providers, schedule, scheduleError, onSchedule, refresh, onJobChanged, onStatus, onSettings, tab, onTab, focusJob, crawls, providerOf, reconcileJob, onAllCrawls, children }: Props) {
   const id = useId();
   const plan = schedule?.groups.find(g => g.group_id === group.group_id);
   const op = useOperation();
@@ -58,7 +60,8 @@ export function GroupPanel({ client, group, providers, schedule, onSchedule, ref
             <GroupSettings client={client} plan={plan} defaults={schedule!} onSaved={onSchedule} onSettings={onSettings} /></section>
           {plan.sources.length > 0 && <section aria-labelledby={id + "read"}><h3 id={id + "read"}>Accounts</h3>
             <Accounts {...{ client, plan, onSchedule, onJobChanged }} nameOf={endpoint => providers.find(p => p.endpoint_id === endpoint)?.name ?? `Provider ${endpoint}`} /></section>}
-        </div> : schedule && <p className="muted">Follow this newsgroup to refresh it by itself.</p>}
+        </div> : schedule ? <p className="muted">Follow this newsgroup to refresh it by itself.</p>
+          : scheduleError ? <p className="muted">Its settings could not be read. Use Retry above the list.</p> : <p role="status" className="muted">Loading its settings…</p>}
         <div className="group-panel-footer">
           {plan && !schedule?.schedule.groups[group.group_id] && <PillSelect label={`Stop ${group.group_name} for a while`} text="Stop for a while" disabled={op.busy} value="" onChange={value => {
             void op.run(async () => { onSchedule(await client.pauseWork({ scope: "group", id: group.group_id }, Number(value))); onJobChanged(); });

@@ -132,7 +132,7 @@ fn change(
     edit: impl FnOnce(&mut WorkSchedule) -> Result<(), ContractError>,
 ) -> ApiResult {
     let schedule = {
-        let _changing = s.schedule_changes.lock().expect("schedule lock");
+        let _changing = s.changing_schedule();
         let store = ScheduleStore(&s.catalog);
         let mut schedule = store.load()?;
         edit(&mut schedule)?;
@@ -218,7 +218,7 @@ fn change_groups(
     edit: impl FnOnce(&mut GroupCrawls) -> Result<(), ContractError>,
 ) -> ApiResult {
     let schedule = {
-        let _changing = s.schedule_changes.lock().expect("schedule lock");
+        let _changing = s.changing_schedule();
         let store = ScheduleStore(&s.catalog);
         let schedule = store.load()?;
         let before = store.load_group_crawls()?;
@@ -346,7 +346,7 @@ async fn start_group(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> 
         .into());
     }
     let schedule = {
-        let _changing = s.schedule_changes.lock().expect("schedule lock");
+        let _changing = s.changing_schedule();
         let mut crawls = store.load_group_crawls()?;
         let providers: BTreeSet<_> = carriers
             .into_iter()

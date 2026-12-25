@@ -44,6 +44,7 @@ import type {
   GroupedListOptions,
   FileRowDto,
   GroupRemovalOutcomeDto,
+  GroupRemovalUnderWayDto,
   GroupRemovalPlanDto,
   JobKind,
   LocalCopyDto,
@@ -483,7 +484,7 @@ export class ApiClient {
   }
 
   removeGroup(groupId: DecimalId, options: { confirmed: boolean; delete_local_copies: boolean; override_protections?: boolean }):
-    Promise<GroupRemovalOutcomeDto> {
+    Promise<GroupRemovalOutcomeDto | GroupRemovalUnderWayDto> {
     return this.request("DELETE", `/api/v1/groups/${encodeURIComponent(groupId)}`, options);
   }
 
