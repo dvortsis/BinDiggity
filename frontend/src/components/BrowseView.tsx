@@ -667,7 +667,7 @@ function Results(props: BrowseViewProps & {
       {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
         <table className="data-table results-table" aria-label="Browse results" aria-rowcount={entries.length + 1}>
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>
-          <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} sort={query.ast.sort_keys[0]}
+          <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} grouped={!!query.levels?.length} sort={query.ast.sort_keys[0]}
             onSort={key => props.onQueryChange({ ...query, ast: { ...query.ast, sort_keys: [key] } })}>
             {column.id === "select" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
           <LongList kind="details" table items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned} /></table></div> :
@@ -719,14 +719,14 @@ function Results(props: BrowseViewProps & {
   </div>;
 }
 
-function ColumnHead({ column, sort, onSort, children }: {
-  column: typeof COLUMNS[number]; sort?: SortKey; onSort: (key: SortKey) => void; children?: ReactNode;
+function ColumnHead({ column, sort, grouped, onSort, children }: {
+  column: typeof COLUMNS[number]; sort?: SortKey; grouped?: boolean; onSort: (key: SortKey) => void; children?: ReactNode;
 }) {
   const { id, label, field, first = "asc" } = column;
   const current = field && sort?.field === field ? sort.direction : null;
   if (!field) return <th scope="col" className={"col-" + id}>{children || null}<span className="visually-hidden">{label}</span></th>;
   return <th scope="col" className={"col-" + id} aria-sort={current ? (current === "asc" ? "ascending" : "descending") : undefined}>
-    <button type="button" className="sort-head" title={`Sort by ${label.toLowerCase()}`} onClick={() => onSort({ field, null_ordering: "unknown_last",
+    <button type="button" className="sort-head" title={`${grouped ? "Sort the files in each group by" : "Sort by"} ${label.toLowerCase()}`} onClick={() => onSort({ field, null_ordering: "unknown_last",
       direction: current ? (current === "asc" ? "desc" : "asc") : first })}>{label}{current === "asc" ? <ChevronUpIcon size={14} /> : current === "desc" ? <ChevronDownIcon size={14} /> : null}</button></th>;
 }
 

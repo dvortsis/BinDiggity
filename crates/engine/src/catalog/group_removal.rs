@@ -6,6 +6,7 @@ use crate::policies::{bump_catalog_revision, bump_policy_generation, evaluate_pe
 use bindiggity_contracts::{ContractError, EpochId, FileId, GroupId, QueryPublicationMeta};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Serialize)]
 pub struct GroupRemovalPlan {
@@ -802,6 +803,23 @@ pub struct CategoryDeleteRequest {
     pub delete_local_copies: Option<bool>,
     pub include_protected: Option<bool>,
     pub confirmed: Option<bool>,
+    /// Only files in these groups, one inside the other. No predicate is needed then. A
+    /// predicate cannot name some groups, such as a set or a subject pattern.
+    #[serde(default)]
+    pub within: Vec<super::threaded::ThreadPathSegment>,
+    #[serde(default)]
+    pub search_phrase: Option<String>,
+    /// Ages and days in `within` depend on these.
+    #[serde(default)]
+    pub evaluated_at_utc_secs: i64,
+    #[serde(default)]
+    pub timezone_offset_secs: i32,
+    /// Blocks everything that matches one of these, also files that arrive later.
+    #[serde(
+        default,
+        deserialize_with = "crate::policies::deserialize_category_predicates"
+    )]
+    pub block_predicates: Vec<bindiggity_contracts::MemberExpr>,
 }
 
 #[derive(Debug, Serialize)]
@@ -821,6 +839,7 @@ pub struct CategoryDeleteOutcome {
     pub deleted_articles: usize,
     pub deleted_sets: usize,
     pub skipped_protected_files: u64,
+    pub block_rule_ids: Vec<bindiggity_contracts::PolicyRuleId>,
     pub meta: QueryPublicationMeta,
     #[serde(skip)]
     pub deleted_file_ids: Vec<FileId>,
@@ -833,19 +852,24 @@ fn stage_categories(
     req: &CategoryDeleteRequest,
 ) -> Result<CategoryDeletePlan, ContractError> {
     reset_removal_tables(tx)?;
-    let selector = crate::policies::category_union(&req.predicates)?;
-    let inputs = crate::query::QueryInputs {
-        inline_predicate_rules: Some(Vec::new()),
-        ..Default::default()
+    super::threaded::check_path(&req.within)?;
+    let selector = match req.predicates[..] {
+        [] if !req.within.is_empty() => None,
+        _ => Some(crate::policies::category_union(&req.predicates)?),
     };
-    let (sql, args) = crate::query::grouped_population(
-        &req.scope,
-        req.content_type,
-        Some(&selector),
-        false,
-        &inputs,
-        crate::query::PopulationMode::CategoryDelete,
-    )?;
+    let (population, source) = super::browse::PopulationSpec {
+        scope: req.scope.clone(),
+        content_type: req.content_type,
+        selector,
+        hide_known_incomplete: false,
+        search_phrase: req.search_phrase.clone(),
+        rules: Vec::new(),
+        now: req.evaluated_at_utc_secs,
+        offset: req.timezone_offset_secs,
+        mode: crate::query::PopulationMode::CategoryDelete,
+        path: super::threaded::narrowing(&req.within),
+    }
+    .build(crate::query::Drive::Files)?;
     tx.execute_batch(
         "CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY);
         CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);
@@ -853,8 +877,11 @@ fn stage_categories(
     )
     .map_err(persistence)?;
     tx.execute(
-        &format!("{sql} INSERT INTO removal_files SELECT file_id FROM matching"),
-        rusqlite::params_from_iter(&args),
+        &format!(
+            "{} INSERT INTO removal_files SELECT file_id FROM {source}",
+            population.sql
+        ),
+        rusqlite::params_from_iter(&population.args),
     )
     .map_err(persistence)?;
     let matching_files = count(tx, "SELECT count(*) FROM removal_files")?;
@@ -906,13 +933,34 @@ fn stage_categories(
 }
 
 impl SqliteCatalog {
+    /// Counts what a deletion would remove. It gives up with `StaleRevision` as soon as
+    /// another plan or a deletion is asked for, so nobody waits for counts they don't need.
     pub fn plan_category_delete(
         &self,
         req: &CategoryDeleteRequest,
     ) -> Result<CategoryDeletePlan, ContractError> {
+        struct Interruptible<'a>(&'a mut Connection);
+        impl Drop for Interruptible<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+            }
+        }
+        let requests = std::sync::Arc::clone(&self.category_requests);
+        let mine = requests.fetch_add(1, Ordering::Relaxed) + 1;
+        let superseded = move || requests.load(Ordering::Relaxed) != mine;
         let mut h = self.lock()?;
-        let tx = h.conn.transaction().map_err(persistence)?;
-        stage_categories(&tx, req)
+        if superseded() {
+            return Err(ContractError::StaleRevision);
+        }
+        let db = Interruptible(&mut h.conn);
+        db.0.progress_handler(10_000, Some(superseded.clone()))
+            .map_err(persistence)?;
+        let tx = db.0.transaction().map_err(persistence)?;
+        let planned = stage_categories(&tx, req);
+        planned.map_err(|err| match superseded() {
+            true => ContractError::StaleRevision,
+            false => err,
+        })
     }
     pub fn execute_category_delete(
         &self,
@@ -922,6 +970,7 @@ impl SqliteCatalog {
         if req.confirmed != Some(true) {
             return Err(ContractError::InvalidQuery("confirmation required".into()));
         }
+        self.category_requests.fetch_add(1, Ordering::Relaxed);
         let h = self.lock()?;
         let tx = Transaction::new_unchecked(&h.conn, TransactionBehavior::Immediate)
             .map_err(persistence)?;
@@ -947,7 +996,8 @@ impl SqliteCatalog {
         if deleted_files > 0 || !batch.successful_paths.is_empty() {
             bump_catalog_revision(&tx)?;
         }
-        if policies > 0 {
+        let block_rule_ids = crate::policies::add_block_rules(&tx, &req.block_predicates)?;
+        if policies > 0 || !block_rule_ids.is_empty() {
             bump_policy_generation(&tx)?;
         }
         let meta = publication(&tx).map_err(persistence)?;
@@ -960,6 +1010,7 @@ impl SqliteCatalog {
             deleted_articles,
             deleted_sets,
             deleted_file_ids: batch.deleted_file_ids,
+            block_rule_ids,
             failed_local_paths: batch.failed_paths,
             cancelled_jobs,
             skipped_protected_files: plan.skipped_protected_files,

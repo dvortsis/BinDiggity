@@ -382,6 +382,8 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Adjustable size | `ResizeHandle`, `useStored` | A bar that is dragged or moved with the arrow keys. A double click restores the automatic size. The size is remembered in the browser. |
 | Heading of a group | `.group-heading` | A button that opens and closes the group, its name, the count of the whole group, and a menu. A group inside another one is indented. The count never means only the files on the page. |
 | Drop-down on a pill | `PillSelect` | A `<select>` that looks like a filter pill. The real `<select>` lies invisibly over the whole button, so each point of it opens the list. Never wrap a `<select>` in a `<label>` that also holds an icon or text: in some browser versions only the arrow then opens it. |
+| Order of the groups | `GroupSort` | “Sort groups” orders the groups, for all levels or one by one. “Sort files” orders the files inside them. The two never share a control. |
+| Hide, block or delete a group | `CategoryActions`, `CategoryDialogs.tsx` | The same three buttons on each branch of the threaded view and each row of Counts. Block and Delete share one dialog. Boxes that delete from disk start unticked, and the button works before the files are counted: the question then says so. |
 | Selecting a group | `MarkBox`, `groupSelection.tsx` | A checkbox on the heading of a group and on each branch of the threaded view. It is full, partly full or empty, and it acts on every file of the group, also those not loaded yet. |
 | Preview | `PreviewFrame`, `FilePreview`, `FileStage`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 
@@ -391,6 +393,7 @@ Rules that apply to every screen:
 - **Status.** Show a status only when it is news: incomplete, queued, downloaded, failed. Do not mark each normal file as complete.
 - **Counts.** A colored badge means that something needs attention. A plain number is only a count.
 - **Sizes.** A size that is worked out from the posts starts with “~” until the file's own size is known.
+- **Waiting for a new list.** After a change of filter the old list stays in its place, faded and out of reach, until the new one is there. A list that was read before comes back at once.
 - **Buttons.** One filled button for each area. Refresh is an icon button. An action that deletes is quiet until its confirmation opens.
 - **Dialogs.** Every dialog is a `Modal`. A click beside it closes it, like Escape. When text was typed into it, it stays and puts the focus on that text; `keepTyped={false}` is for text that is worth nothing, such as a search.
 - **Long pages.** `JumpButtons` shows arrows to the top and bottom at the lower right. Keep that corner free. They move above the bar of selected files when it is wide. Results return to the same place after a visit to another page, and a new list starts at its top.

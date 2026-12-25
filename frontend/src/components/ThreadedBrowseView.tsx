@@ -8,6 +8,7 @@ import { bucketLabel, CategoryActions, groupedFilter } from "./CategoryFacetsPan
 import { FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } from "./FileDetails";
 import { MEDIA_GROUP_LABELS } from "./mediaFields";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
+import { GroupSort } from "./GroupSort";
 import { LoadMore } from "./LongList";
 import { useLiveRefresh } from "./liveRefresh";
 import { UNLIMITED } from "./pageSize";
@@ -15,7 +16,7 @@ import { editableTarget, ignoreKey } from "./interaction";
 import { openMenu } from "./contextMenu";
 import { rowEntries } from "./rowEntries";
 import { joinMarks, knownMark, MarkBox, markOf, partlyLoaded, restOf, type KnownGroups, type Mark, type Rest } from "./groupSelection";
-import { useItemMenus } from "./itemMenus";
+import { patternFact, useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { formatDay, plural, senderName, totalSize } from "./format";
 import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
@@ -121,6 +122,7 @@ export function ThreadedBrowseView(props: ThreadProps) {
   const reload = () => { treesOf(props.client).trees.clear(); reset(n => n + 1); };
   return <section className="threaded-browser panel" aria-label="Threaded browse">
     <div className="panel-toolbar"><Pipeline levels={levels} change={next => { setLevels(next); props.onThreadLevelsChange?.(next); }} />
+    <GroupSort levels={levels} labels={labels} onChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }} />
     <label className="check-label"><input type="checkbox" checked={allTypes} onChange={e => {
       setLocalAllTypes(e.target.checked); props.onAllTypesChange?.(e.target.checked);
     }} /> Include all file types</label></div>
@@ -344,7 +346,8 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     });
   }
   const activeFocus = treeContains([], focused) ? focused : null;
-  function renderPage(path: ThreadPathSegment[], ancestors: MemberExpr[], rest?: Rest): ReactNode {
+  /** `ancestors` holds what filters say about the levels above, or null when no filter can name one of them. */
+  function renderPage(path: ThreadPathSegment[], ancestors: MemberExpr[] | null, names: string[], rest?: Rest): ReactNode {
     const key = JSON.stringify(path);
     const page = pages[key];
     const data = page?.data;
@@ -354,31 +357,32 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         const mark = markBranch(next, node.file_count, rest);
         const id = JSON.stringify(next);
         const label = bucketLabel(node.key, node);
+        const name = node.key === "sender" ? senderName(label) : label;
+        const section = [...names, name];
         const open = expanded.has(id);
-        const predicates = node.predicate ? [...ancestors, node.predicate] : ancestors;
-        const predicate: MemberExpr = predicates.length === 1 ? predicates[0] : { node: "and", value: predicates };
-        const setId = next.find(segment => segment.set_id !== null)?.set_id;
+        const own = node.key === "subject_pattern" ? patternFact(node.value)?.expr : node.predicate;
+        const predicates = ancestors && own ? [...ancestors, own] : null;
+        const predicate: MemberExpr | null = !predicates ? null : predicates.length === 1 ? predicates[0] : { node: "and", value: predicates };
+        const byText = predicates && next.some(part => part.key === "subject_pattern");
         return <div role="treeitem" aria-label={label} aria-level={next.length} aria-expanded={open} aria-selected={mark === "all"}
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !index) ? 0 : -1} key={id}
           onFocus={e => { if (e.target.closest('[role="treeitem"]') === e.currentTarget) setFocused(id); }}
           onKeyDown={e => navigate(e, next)} onContextMenu={e => openMenu(e, () => [
-            menus.filter && node.predicate && !setId && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
+            menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
             { label: mark === "all" ? `Clear ${plural(node.file_count, "file")} from the selection` : `Select ${plural(node.file_count, "file")}`,
               icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(next, mark !== "all") }, "separator", ...rowEntries(e.currentTarget)], label)}>
           <div className="thread-line" data-selected={mark === "all" || undefined}>
             <MarkBox mark={mark} label={"Select group " + label} title={`Select ${plural(node.file_count, "file")}`} disabled={props.busy} onChange={on => selectBranch(next, on)} />
             <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
-              {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{node.key === "sender" ? senderName(label) : label}</span></button>
-            <span className="item-count">{plural(node.file_count, "file")}</span><span className="item-size">{totalSize(node)}</span>
+              {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{name}</span>
+              <span className="item-count">{plural(node.file_count, "file")}</span></button><span className="item-size">{totalSize(node)}</span>
             <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
-            {node.predicate && <CategoryActions {...props} scope={setId ? { scope: "set", value: setId } : request.scope}
-              extraScope={next.filter(s => !s.set_id).length > predicates.length ? "thread levels without a file predicate" :
-                setId && request.scope.scope !== "followed_groups" ? "the outer browse scope beyond this set" : undefined}
-              policyScopeNote={setId ? "The rule also includes matching files outside this set." : undefined}
-              contentType={request.content_type} predicates={[predicate]} label={label} />}
+            <CategoryActions {...props} scope={request.scope} contentType={request.content_type} predicates={predicate ? [predicate] : []} label={label}
+              branch={{ path: next, count: node.file_count, section }} senders={node.key === "sender" && node.value ? [node.value] : undefined}
+              policyScopeNote={byText ? "The rule goes by the text, so it covers every subject that contains it." : undefined} />
             {node.set_id && <button type="button" className="quiet-btn" onClick={() => props.onInspectSet(node.set_id!)}>Set details</button>}
           </div>
-          {open && <div role="group">{renderPage(next, predicates, restIn(id) ?? rest)}</div>}
+          {open && <div role="group">{renderPage(next, predicates, section, restIn(id) ?? rest)}</div>}
         </div>;
       })}
       {data?.files.map((file, fileIndex) => {
@@ -405,5 +409,5 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   }
   return <div className="results-list" data-outgoing={outgoing || undefined}>
     {outgoing && <p className="reading-list" role="status">Grouping the files…</p>}
-    <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>{renderPage([], [])}</div></div>;
+    <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>{renderPage([], [], [])}</div></div>;
 }

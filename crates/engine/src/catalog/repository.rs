@@ -10,7 +10,7 @@ use bindiggity_contracts::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -74,6 +74,8 @@ pub struct SqliteCatalog {
     readers: Mutex<Readers>,
     readers_changed: Condvar,
     pub(super) aggregates: super::aggregate::Aggregates,
+    /// Counts the requests to delete a category or to plan that.
+    pub(super) category_requests: Arc<AtomicU64>,
     pub(super) posted_sizes: Arc<super::posted_size::PostedSizes>,
     pub(super) directory: super::directory_list::DirectoryCache,
     /// Held while something writes a second copy of the whole catalog.
@@ -732,6 +734,7 @@ impl SqliteCatalog {
             copying: Mutex::new(()),
             writing: AtomicU8::new(WRITABLE),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
+            category_requests: Default::default(),
             posted_sizes: Default::default(),
             directory: Default::default(),
             config,

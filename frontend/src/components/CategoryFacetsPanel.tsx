@@ -1,15 +1,15 @@
 /// <reference types="vite/client" />
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { errorText, type ApiClient } from "../api";
+import { errorText, type ApiClient, type CategoryDeleteRequest } from "../api";
 import { MEDIA_GROUP_KEYS } from "../contracts";
-import type { CategoryDeletePlanDto, ContentType, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope, ThreadSortBy } from "../contracts";
+import type { ContentType, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope, ThreadPathSegment, ThreadSortBy } from "../contracts";
 import { PillSelect } from "./PillSelect";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
-import { ConfirmButton } from "./ConfirmButton";
+import { BlockCategoryDialog, DeleteCategoryDialog, rulePayload, undoRules, type RuleTarget } from "./CategoryDialogs";
 import { useOperation } from "./FileDetails";
-import { Modal } from "./interaction";
+import { filesOfBranch } from "./groupSelection";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
-import { formatBytes, plural, senderName, totalSize } from "./format";
+import { plural, senderName, totalSize } from "./format";
 import { groupValueLabel, segments, withinGroup } from "./grouping";
 import { patternFact } from "./itemMenus";
 import { useLiveRefresh } from "./liveRefresh";
@@ -56,67 +56,23 @@ export interface CategoryContext {
   onStatus?: (text: string) => void;
 }
 interface CategoryTarget extends CategoryContext {
+  /** What a rule goes by. Empty where no filter can name the category, so that a rule needs its exact files. */
   predicates: MemberExpr[];
   label: string;
   query: BrowseQuery;
-  extraScope?: string;
   policyScopeNote?: string;
-}
-
-function DeleteCategoryDialog({ client, scope, contentType, predicates, label, disclosure, onDismiss, onRefresh, onStatus }: CategoryTarget & {
-  disclosure: string;
-  onDismiss: () => void;
-}) {
-  const [disk, setDisk] = useState(false);
-  const [protectedFiles, setProtectedFiles] = useState(false);
-  const [revision, retry] = useState(0);
-  const [executing, setExecuting] = useState(false);
-  const [read, setRead] = useState<{ key: string; plan?: CategoryDeletePlanDto; error?: string }>();
-  const request = { scope, content_type: contentType, predicates, delete_local_copies: disk, include_protected: protectedFiles };
-  const key = JSON.stringify(request);
-  useEffect(() => {
-    let current = true;
-    client.planCategoryDelete(JSON.parse(key)).then(plan => {
-      if (current) setRead({ key, plan });
-    }).catch(err => { if (current) setRead({ key, error: errorText(err, "Could not plan deletion.") }); });
-    return () => { current = false; };
-  }, [client, key, revision]);
-  const plan = read?.key === key ? read.plan : undefined;
-  const error = read?.key === key ? read.error : undefined;
-  return <Modal className="app-dialog" aria-label="Delete category" onDismiss={() => { if (!executing) onDismiss(); }}>
-    <h2>Delete “{label}”</h2><p>This removes the matching files from the catalog.{disclosure && " " + disclosure}</p>
-    <fieldset disabled={executing}><legend className="visually-hidden">Deletion options</legend>
-      <label className="check-label"><input type="checkbox" checked={disk} onChange={e => setDisk(e.target.checked)} /> Also delete downloaded files on disk</label>
-      <label className="check-label"><input type="checkbox" checked={protectedFiles} onChange={e => setProtectedFiles(e.target.checked)} /> Include protected files</label>
-    </fieldset>
-    {plan ? <dl className="stat-grid">{[
-      ["Files to delete", plan.eligible_files], ["Matching files", plan.matching_files === plan.eligible_files ? 0 : plan.matching_files],
-      ["Protected files kept", plan.skipped_protected_files],
-      ["Downloaded copies", plan.local_copies_count && `${plan.local_copies_count.toLocaleString()} (${formatBytes(plan.local_copies_bytes)})`],
-      ["Sets changed", plan.affected_sets], ["Articles no file uses any more", plan.orphan_articles],
-    ].filter(([, value], i) => !i || value).map(([term, value]) => <div className="stat-row" key={term}><dt>{term}</dt><dd>{value.toLocaleString()}</dd></div>)}</dl>
-      : error ? <p role="alert">{error} <button onClick={() => { setRead(undefined); retry(n => n + 1); }}>Retry</button></p>
-      : <p role="status">Counting the files…</p>}
-    <div className="dialog-actions"><button type="button" disabled={executing} onClick={onDismiss}>Cancel</button>
-    <ConfirmButton label="Delete files" target={key} description={`Delete ${plural(plan?.eligible_files ?? 0, "file")}?`}
-      disabled={!plan?.eligible_files} onConfirm={async () => {
-        setExecuting(true);
-        try {
-          const outcome = await client.executeCategoryDelete({ ...request, confirmed: true });
-          const failures = outcome.failed_local_paths?.length;
-          onStatus?.(`Deleted ${outcome.deleted_files.toLocaleString()} files.` + (failures ? ` ${failures} local paths could not be deleted.` : ""));
-          onDismiss(); onRefresh();
-        } finally { setExecuting(false); }
-      }} /></div>
-  </Modal>;
+  /** The category as a branch or group. Deleting it follows the filters, the search phrase and the levels above it. Hidden files go too. */
+  branch?: { path: ThreadPathSegment[]; count: number; section?: string[] };
+  /** The senders that the category stands for. */
+  senders?: readonly string[];
 }
 
 export function CategoryActions(props: CategoryTarget & { multiple?: boolean; limitToFilters?: boolean }) {
-  const { client, predicates, multiple, label, onRefresh, onUndoNotice, onStatus } = props;
-  const [planning, setPlanning] = useState(false);
+  const { client, predicates, multiple, label, onRefresh, onUndoNotice, onStatus, branch, scope, contentType } = props;
+  const [dialog, setDialog] = useState<"block" | "delete" | null>(null);
   const op = useOperation();
   const suffix = multiple ? " selected" : "";
-  const { query, contentType } = props;
+  const { query } = props;
   const extra: MemberExpr[] = [];
   const wholeCategories = multiple && !props.limitToFilters;
   if (!wholeCategories) {
@@ -129,37 +85,34 @@ export function CategoryActions(props: CategoryTarget & { multiple?: boolean; li
     filters.length ? { node: "and", value: [p, ...filters] } : p);
   const policyFilters = [...extra];
   if (!wholeCategories && contentType) policyFilters.push({ node: "leaf", value: { op: "eq", field: "content_type", value: contentType } });
-  const omitted = [query.phrase.trim() && "the search phrase",
-    wholeCategories && query.branch && "the active branch", wholeCategories && query.ast.member_selector && "member filters",
-    wholeCategories && query.ast.hide_known_incomplete && "the completeness filter", query.ast.set_gate && "the set filter",
-    !query.ast.include_singletons_in_sets && "singleton exclusion", props.extraScope].filter(Boolean);
-  const disclosure = omitted.length ? "This action ignores " + omitted.join(", ") + "." : "";
-  const limits = [props.policyScopeNote,
-    wholeCategories && contentType ? "The rule covers every file type." : "", disclosure].filter(Boolean).join(" ");
-  const policyScope = ("Hide and Block apply across the catalog wherever the rule matches. " + limits).trim();
-  async function apply(action: "hide" | "block") {
-    const receipt = await client.applyCategoryPolicy({ action, predicates: constrained(policyFilters), mode: "per_category" });
-    if (action === "hide") {
-      // The HTTP client URL-encodes its argument. Preserve decimal IDs beyond JS integer precision.
-      const pending = new Set(receipt.rule_ids);
-      onUndoNotice({ message: "Hidden " + label, onUndo: async () => {
-        try {
-          for (const id of pending) {
-            await client.deletePolicy(id as unknown as number);
-            pending.delete(id);
-          }
-        } finally { onRefresh(); }
-      } });
-    } else onStatus?.("Blocked " + label);
+  const exact = !predicates.length && !!branch;
+  const always = [query.ast.set_gate && "the set filter", !query.ast.include_singletons_in_sets && "singleton exclusion"];
+  const narrowed = [query.phrase.trim() && "the search phrase", !!query.within?.length && "the groups that the list is limited to"];
+  const whole = wholeCategories ? [query.branch && "the active branch", query.ast.member_selector && "member filters",
+    query.ast.hide_known_incomplete && "the completeness filter"] : [];
+  const ignores = (parts: (string | false | null | undefined)[]) => { const names = parts.filter(Boolean); return names.length ? "This action ignores " + names.join(", ") + "." : ""; };
+  const section = !exact && branch?.section && [contentType && contentType[0].toUpperCase() + contentType.slice(1), ...branch.section].filter(Boolean);
+  const limits = [section && section.length > 1 && `The rule covers only ${section.join(" › ")}.`, extra.length > 0 && !exact && "The filters in use limit the rule too.", props.policyScopeNote, wholeCategories && contentType ? "The rule covers every file type." : "",
+    ignores([...(exact ? [] : narrowed), ...whole, ...always])].filter(Boolean).join(" ");
+  const files = () => filesOfBranch(client, query, contentType, branch!.path);
+  const target: RuleTarget = exact ? { files } : { predicates: constrained(policyFilters) };
+  const deletion: CategoryDeleteRequest = { scope, content_type: contentType,
+    predicates: !branch ? constrained(extra) : extra.length > 1 ? [{ node: "and", value: extra }] : extra,
+    ...(!wholeCategories && { within: [...segments(query.within), ...(branch?.path ?? [])], search_phrase: query.phrase.trim() || null,
+      evaluated_at_utc_secs: query.ast.evaluated_at_utc_secs, timezone_offset_secs: query.ast.timezone_offset_secs }) };
+  async function hide() {
+    const receipt = await client.applyCategoryPolicy({ action: "hide", ...await rulePayload(target), mode: "per_category" });
+    onUndoNotice(undoRules(client, receipt.rule_ids, "Hidden " + label, onRefresh));
     onRefresh();
   }
+  const shared = { client, label, shown: branch?.count, onDismiss: () => setDialog(null), onRefresh, onStatus };
   return <div className="category-actions">
-    <button type="button" className="quiet-btn" aria-label={"Hide " + label} disabled={op.busy} onClick={() => op.run(() => apply("hide"))}>Hide{suffix}</button>
-    <ConfirmButton variant="quiet" label={"Block" + suffix} ariaLabel={"Block " + label} target={JSON.stringify([policyFilters, predicates, policyScope])} disabled={op.busy}
-      description={"Block retrieval of files matching " + label + "? " + policyScope} onConfirm={() => apply("block")} />
-    <button type="button" className="quiet-btn" data-danger aria-label={"Delete " + label} disabled={op.busy} onClick={() => setPlanning(true)}>Delete{suffix}…</button>
-    {multiple ? limits && <small>{limits}</small> : <small className="visually-hidden">{policyScope}</small>}
-    {planning && <DeleteCategoryDialog {...props} predicates={constrained(extra)} disclosure={disclosure} onDismiss={() => setPlanning(false)} />}
+    <button type="button" className="quiet-btn" aria-label={"Hide " + label} disabled={op.busy} onClick={() => op.run(hide)}>Hide{suffix}</button>
+    <button type="button" className="quiet-btn" aria-label={"Block " + label} disabled={op.busy} onClick={() => setDialog("block")}>Block{suffix}…</button>
+    <button type="button" className="quiet-btn" data-danger aria-label={"Delete " + label} disabled={op.busy} onClick={() => setDialog("delete")}>Delete{suffix}…</button>
+    {multiple ? limits && <small>{limits}</small> : <small className="visually-hidden">{exact ? "Hide and Block apply to exactly these files." : "Hide and Block apply across the catalog wherever the rule matches."} {limits}</small>}
+    {dialog === "delete" && <DeleteCategoryDialog {...shared} target={deletion} senders={props.senders} note={ignores([...(wholeCategories ? narrowed : []), ...whole, ...always])} />}
+    {dialog === "block" && <BlockCategoryDialog {...shared} target={target} note={limits} onUndoNotice={onUndoNotice} />}
     {op.error && <span role="alert">{op.error}</span>}
   </div>;
 }
@@ -266,6 +219,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   function showOnly(bucket: FacetBucketDto) {
     if (subjects) onQueryChange(withinGroup(query, { key: "subject_pattern", value: bucket.value, set_id: null, label: bucket.label })); else filter([bucket]);
   }
+  const sendersOf = (rows: FacetBucketDto[]) => dimension === "sender" ? rows.flatMap(row => row.value ?? []) : [];
   const most = Math.max(1, ...(buckets ?? []).map(bucket => bucket.file_count));
   const [one, many] = VALUES[dimension] ?? ["value", "values"];
   const note = subjects ? { policyScopeNote: "The rule goes by the text, so it covers every subject that contains it." } : {};
@@ -275,7 +229,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
     {!!checked.length && <div className="category-bar" role="group" aria-label="Selected categories">
       <strong>{checked.length} selected</strong>{(dimension !== "content_type" || checked.length === 1) &&
         <button title={limitToFilters ? "Narrow the current branch" : "Replace the current branch with the selected categories"} onClick={() => filter(checked, true)}>Filter selected</button>}
-      <CategoryActions {...props} {...note} multiple limitToFilters={limitToFilters} predicates={checked.map(b => b.predicate!)} label={checked.map(b => b.label).join(", ")} />
+      <CategoryActions {...props} {...note} multiple limitToFilters={limitToFilters} predicates={checked.map(b => b.predicate!)} senders={sendersOf(checked)} label={checked.map(b => b.label).join(", ")} />
       {(query.branch || query.ast.member_selector || query.ast.hide_known_incomplete || props.contentType) &&
         <label className="check-label"><input type="checkbox" checked={limitToFilters} onChange={e => setLimitToFilters(e.target.checked)} />
           Only files that also match my filters</label>}
@@ -288,7 +242,8 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
         {dimension === "sender" ? senderName(bucket.label) : bucket.label}</button> : <span>{bucket.label}</span>}
       <span className="item-count">{plural(bucket.file_count, "file")}</span>
       <span className="item-size">{totalSize(bucket)}</span>
-      {bucket.predicate && <CategoryActions {...props} {...note} predicates={[bucket.predicate]} label={bucket.label} />}
+      {bucket.predicate && <CategoryActions {...props} {...note} predicates={[bucket.predicate]} senders={sendersOf([bucket])} label={bucket.label}
+        branch={subjects ? { path: [{ key: "subject_pattern", value: bucket.value, set_id: null }], count: bucket.file_count } : undefined} />}
     </li>)}</ul>
     {!!buckets && buckets.length < total && <button type="button" className="quiet-btn" onClick={() => setLimit(buckets.length + PAGE)}>Show more ({(total - buckets.length).toLocaleString()} left)</button>}
   </>;

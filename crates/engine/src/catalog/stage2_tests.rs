@@ -7,6 +7,7 @@ use crate::policies::{
 };
 use bindiggity_contracts::*;
 use serde_json::json;
+use std::sync::atomic::Ordering;
 
 fn fixture(n: usize) -> Fixture {
     let fx = Fixture::new("grouped_categories");
@@ -556,6 +557,102 @@ fn lazy_three_level_rearrangement_release_identity_ordinals_and_stale_pages() {
     fx.cleanup();
 }
 
+/// The files of one group that no predicate can name.
+#[test]
+fn a_group_is_deleted_hidden_or_blocked_exactly_as_it_is_shown() {
+    let fx = fixture(6);
+    let db = &fx.catalog;
+    run_sql(
+        &fx,
+        "UPDATE files SET normalized_sender=CASE WHEN file_id<=4 THEN 'anna' ELSE 'ben' END,
+             normalized_subject=CASE WHEN file_id<=2 THEN 'lantern walk '||file_id||'.jpg' ELSE 'harbour view ['||file_id||'/12]' END,
+             display_filename=NULL;
+         INSERT INTO files_fts(files_fts) VALUES('rebuild');
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let policy = PolicyEngine(db);
+    let segment = |key, value: Option<String>| ThreadPathSegment {
+        key,
+        value,
+        set_id: None,
+    };
+    let pattern = crate::grouping::subject_pattern(Some("harbour view [3/12]"), None);
+    let mut req = CategoryDeleteRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: None,
+        predicates: vec![],
+        delete_local_copies: None,
+        include_protected: None,
+        confirmed: Some(true),
+        within: vec![
+            segment(ThreadGroupKey::Sender, Some("anna".into())),
+            segment(ThreadGroupKey::SubjectPattern, pattern),
+        ],
+        search_phrase: None,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        block_predicates: vec![eq(AttributeKey::Sender, "anna")],
+    };
+    assert_eq!(db.plan_category_delete(&req).unwrap().eligible_files, 2);
+    req.search_phrase = Some("lantern".into());
+    assert_eq!(db.plan_category_delete(&req).unwrap().eligible_files, 0);
+    req.search_phrase = None;
+
+    // A deletion does not wait for a plan that is still being made.
+    let hold = db.lock().unwrap();
+    std::thread::scope(|scope| {
+        let plan = scope.spawn(|| db.plan_category_delete(&req));
+        while db.category_requests.load(Ordering::Relaxed) < 3 {
+            std::thread::yield_now();
+        }
+        db.category_requests.fetch_add(1, Ordering::Relaxed);
+        drop(hold);
+        assert!(matches!(
+            plan.join().unwrap(),
+            Err(ContractError::StaleRevision)
+        ));
+    });
+
+    let done = db
+        .execute_category_delete(&req, |_| Ok(Vec::new()))
+        .unwrap();
+    assert_eq!(done.deleted_file_ids, [FileId(3), FileId(4)]);
+    assert_eq!(done.block_rule_ids.len(), 1);
+    let retrievable = |id| (policy.evaluate_file_permissions(FileId(id)).unwrap()).retrievable;
+    assert!(!retrievable(1) && retrievable(5));
+    // Blocking the same sender again adds nothing.
+    req.within.truncate(1);
+    let again = db
+        .execute_category_delete(&req, |_| Ok(Vec::new()))
+        .unwrap();
+    assert_eq!((again.deleted_files, again.block_rule_ids.len()), (2, 0));
+    req.within.clear();
+    assert!(db.plan_category_delete(&req).is_err(), "nothing is chosen");
+
+    let mut rule = CategoryPolicyRequest {
+        action: "block".into(),
+        file_ids: vec![FileId(5), FileId(6), FileId(999)],
+        ..Default::default()
+    };
+    policy
+        .create_rule("block", "logical_file", Some(6), None)
+        .unwrap();
+    let made = policy.apply_category_policy(&rule).unwrap();
+    assert_eq!(
+        made.rule_ids.len(),
+        1,
+        "one was blocked before, one is gone"
+    );
+    assert!(!retrievable(5) && !retrievable(6));
+    let (deleted, meta) = policy.delete_rules(&made.rule_ids).unwrap();
+    assert_eq!(deleted, 1);
+    assert_eq!(meta.policy_generation, made.meta.policy_generation + 1);
+    assert!(retrievable(5) && !retrievable(6));
+    rule.predicates = vec![eq(AttributeKey::Sender, "ben")];
+    assert!(policy.apply_category_policy(&rule).is_err());
+    fx.cleanup();
+}
+
 #[test]
 fn category_policy_validates_and_counts_overlaps_once() {
     let fx = fixture(3);
@@ -567,6 +664,7 @@ fn category_policy_validates_and_counts_overlaps_once() {
             eq(AttributeKey::Extension, "jpg"),
         ],
         mode: CategoryPolicyMode::PerCategory,
+        ..Default::default()
     };
     let before = policy.query_predicate_rules().unwrap().0;
     let r = policy.apply_category_policy(&req).unwrap();
@@ -632,6 +730,11 @@ fn category_delete_respects_protections_commits_jobs_and_cleans_only_orphans() {
         delete_local_copies: None,
         include_protected: None,
         confirmed: None,
+        within: vec![],
+        search_phrase: None,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        block_predicates: vec![],
     };
     let plan = db.plan_category_delete(&req).unwrap();
     assert_eq!(
@@ -874,6 +977,11 @@ fn enqueue_rechecks_target_after_category_deletion_commits() {
         delete_local_copies: None,
         include_protected: None,
         confirmed: Some(true),
+        within: vec![],
+        search_phrase: None,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        block_predicates: vec![],
     };
     let (deleting, started) = channel();
     let (enqueueing, ready) = channel();
@@ -999,6 +1107,11 @@ fn category_partial_unlink_commits_only_verified_copies_and_eligible_files() {
         confirmed: Some(true),
         delete_local_copies: Some(true),
         include_protected: None,
+        within: vec![],
+        search_phrase: None,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        block_predicates: vec![],
     };
     let execute = || {
         db.execute_category_delete(&req, |copies| Ok(unlink_verified_copies(&root, copies)))
@@ -1090,6 +1203,11 @@ fn every_local_delete_commits_its_intent_before_disk_unlink() {
                         confirmed: Some(true),
                         include_protected: None,
                         delete_local_copies: Some(true),
+                        within: vec![],
+                        search_phrase: None,
+                        evaluated_at_utc_secs: 0,
+                        timezone_offset_secs: 0,
+                        block_predicates: vec![],
                     },
                     |copies| Ok(unlink_verified_copies(&root, copies)),
                 )

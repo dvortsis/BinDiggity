@@ -329,6 +329,8 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/sets/{id}/dissolve", post(dissolve_set))
         .route("/api/v1/files/{id}/sets", get(sets_of_file))
         .route("/api/v1/categories/policy", post(category_policy))
+        .route("/api/v1/categories/policy/plan", post(category_policy_plan))
+        .route("/api/v1/categories/policy/undo", post(category_policy_undo))
         .route("/api/v1/categories/delete/plan", post(category_delete_plan))
         .route(
             "/api/v1/categories/delete/execute",
@@ -2804,11 +2806,46 @@ async fn category_policy(
     Json(req): Json<bindiggity_engine::policies::CategoryPolicyRequest>,
 ) -> ApiResult {
     let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
-    let result = PolicyEngine(&s.catalog).apply_category_policy(&req)?;
+    let engine = PolicyEngine(&s.catalog);
+    let mut result = engine.apply_category_policy(&req)?;
     sync_policy(&s)?;
-    cleanup.finish(&s);
+    if req.delete_local_copies && req.action == "block" {
+        // These are all the copies that the automatic cleanup would delete, and older ones.
+        let copies = engine.category_copies(&req)?;
+        (result.deleted_copies, result.kept_copies) = crate::automation::delete_blocked_copies(
+            &s,
+            copies.iter().map(|copy| (copy.local_copy_id, copy.file_id)),
+        );
+    } else {
+        cleanup.finish(&s);
+    }
     s.events.publish("policy_updated", json!(&result.meta));
     Ok(json_ok(json!(result)))
+}
+
+async fn category_policy_plan(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<bindiggity_engine::policies::CategoryPolicyRequest>,
+) -> ApiResult {
+    Ok(json_ok(json!(
+        PolicyEngine(&s.catalog).plan_category_policy(&req)?
+    )))
+}
+
+#[derive(Deserialize)]
+struct RuleIds {
+    rule_ids: Vec<bindiggity_contracts::PolicyRuleId>,
+}
+
+/// Takes back the rules that one action made.
+async fn category_policy_undo(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<RuleIds>,
+) -> ApiResult {
+    let (deleted, meta) = PolicyEngine(&s.catalog).delete_rules(&req.rule_ids)?;
+    sync_policy(&s)?;
+    s.events.publish("policy_updated", json!(&meta));
+    Ok(json_ok(json!({"deleted": deleted, "meta": meta})))
 }
 
 async fn category_delete_plan(

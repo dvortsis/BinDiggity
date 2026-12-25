@@ -28,6 +28,7 @@ import type {
   CacheStatsDto,
   CategoryDeleteOutcomeDto,
   CategoryDeletePlanDto,
+  CategoryPolicyPlanDto,
   CategoryPolicyResponse,
   ContentType,
   DecimalId,
@@ -73,6 +74,7 @@ import type {
   QueryResponse,
   QuerySummary,
   QueryScope,
+  ThreadPathSegment,
   ResourceProfile,
   SavedSearchDto,
   SelectionResponse,
@@ -107,12 +109,28 @@ export interface ApiClientConfig {
   csrfToken?: string;
 }
 
-interface CategoryDeleteRequest {
+export interface CategoryDeleteRequest {
   scope: QueryScope;
   content_type: ContentType | null;
   predicates: MemberExpr[];
   delete_local_copies?: boolean;
   include_protected?: boolean;
+  /** Only files in these groups. Predicates can be left out then. */
+  within?: ThreadPathSegment[];
+  search_phrase?: string | null;
+  evaluated_at_utc_secs?: number;
+  timezone_offset_secs?: number;
+  /** Also blocks everything that matches one of these. */
+  block_predicates?: MemberExpr[];
+}
+
+/** Predicates, or exactly these files. */
+export interface CategoryPolicyRequest {
+  action: "hide" | "block";
+  predicates: MemberExpr[];
+  file_ids?: DecimalId[];
+  mode?: "per_category" | "combined";
+  delete_local_copies?: boolean;
 }
 
 export class ApiError extends Error {
@@ -622,9 +640,16 @@ export class ApiClient {
     return this.request("DELETE", `/api/v1/policies/${encodeURIComponent(ruleId)}`);
   }
 
-  applyCategoryPolicy(req: { action: "hide" | "block"; predicates: MemberExpr[]; mode?: "per_category" | "combined" }):
-    Promise<CategoryPolicyResponse> {
+  applyCategoryPolicy(req: CategoryPolicyRequest): Promise<CategoryPolicyResponse> {
     return this.request("POST", "/api/v1/categories/policy", req);
+  }
+
+  planCategoryPolicy(req: CategoryPolicyRequest): Promise<CategoryPolicyPlanDto> {
+    return this.request("POST", "/api/v1/categories/policy/plan", req);
+  }
+
+  undoCategoryPolicy(rule_ids: DecimalId[]): Promise<{ deleted: number; meta: QueryPublicationMeta }> {
+    return this.request("POST", "/api/v1/categories/policy/undo", { rule_ids });
   }
 
   planCategoryDelete(req: CategoryDeleteRequest): Promise<CategoryDeletePlanDto> {

@@ -23,21 +23,32 @@ export function groupKeysFor(type: ContentType): ThreadGroupKey[] {
 }
 
 export const GROUP_ORDERS: { id: string; label: string; sort_by: ThreadSortBy; direction: "asc" | "desc" }[] = [
-  { id: "newest", label: "Newest file first", sort_by: "latest_date", direction: "desc" },
   { id: "most", label: "Most files first", sort_by: "count", direction: "desc" },
-  { id: "largest", label: "Largest first", sort_by: "total_bytes", direction: "desc" },
+  { id: "fewest", label: "Fewest files first", sort_by: "count", direction: "asc" },
   { id: "name", label: "By name, A–Z", sort_by: "label", direction: "asc" },
   { id: "name_down", label: "By name, Z–A", sort_by: "label", direction: "desc" },
-  { id: "fewest", label: "Fewest files first", sort_by: "count", direction: "asc" },
+  { id: "newest", label: "Newest file first", sort_by: "latest_date", direction: "desc" },
   { id: "oldest", label: "Oldest file first", sort_by: "latest_date", direction: "asc" },
+  { id: "largest", label: "Largest total size first", sort_by: "total_bytes", direction: "desc" },
+  { id: "smallest", label: "Smallest total size first", sort_by: "total_bytes", direction: "asc" },
 ];
 export const orderOf = (level: ThreadLevelSpec) => GROUP_ORDERS.find(o => o.sort_by === level.sort_by && o.direction === level.direction)?.id ?? "newest";
+export function withOrder(level: ThreadLevelSpec, id: string): ThreadLevelSpec {
+  const { sort_by, direction } = GROUP_ORDERS.find(order => order.id === id)!;
+  return { ...level, sort_by, direction };
+}
 
 /** Values that have an order of their own keep it. */
 export function levelFor(key: ThreadGroupKey): ThreadLevelSpec {
   if (key === "size_bucket" || key === "age_bucket" || key === "extension") return { key, sort_by: "label", direction: "asc" };
   if (key === "date_day" || key === "date_month") return { key, sort_by: "label", direction: "desc" };
   return { key, sort_by: "latest_date", direction: "desc" };
+}
+
+/** Another attribute in the place of `old`. An order that the user chose stays. */
+export function levelInstead(old: ThreadLevelSpec | undefined, key: ThreadGroupKey): ThreadLevelSpec {
+  const level = levelFor(key);
+  return old && orderOf(old) !== orderOf(levelFor(old.key)) ? { ...level, sort_by: old.sort_by, direction: old.direction } : level;
 }
 
 /** Whether the list comes from the server in groups, or limited to some. */

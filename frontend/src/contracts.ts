@@ -380,7 +380,17 @@ export interface FacetQueryResponse {
 export interface CategoryPolicyResponse {
   rule_ids: DecimalId[];
   affected_files: number;
+  /** Files whose downloads were deleted, and those of which some stay. */
+  deleted_copies?: number;
+  kept_copies?: number;
   meta: QueryPublicationMeta;
+}
+
+export interface CategoryPolicyPlanDto {
+  affected_files: number;
+  local_copies_count: number;
+  local_copies_bytes: number;
+  protected_copies: number;
 }
 
 export interface CategoryDeletePlanDto {

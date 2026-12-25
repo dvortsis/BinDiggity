@@ -229,7 +229,6 @@
 [data-level="2"] .group-heading { padding-inline-start: 24px; font-size: .9375rem; font-weight: 600; }
 .group-folds { display: inline-flex; gap: var(--space-3); }
 .browse-popover > h3:not(:first-child) { margin-block: var(--space-2) var(--space-1); }
-.group-order { display: grid; gap: 4px; margin-block-end: var(--space-3); font-size: .875rem; font-weight: 600; }
 
 /* Empty space for the rows of a long list that are far from the screen. */
 .list-space { grid-column: 1 / -1; }

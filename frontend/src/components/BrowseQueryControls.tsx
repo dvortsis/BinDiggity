@@ -6,7 +6,8 @@ import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberEx
   type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr, type ThreadGroupKey, type ThreadLevelSpec } from "../contracts";
 import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFieldsFor, VIDEO_CODECS } from "./mediaFields";
 import { ignoreKey } from "./interaction";
-import { GROUP_LABELS, GROUP_ORDERS, groupKeysFor, levelFor, orderOf, type WithinGroup } from "./grouping";
+import { GROUP_LABELS, groupKeysFor, levelFor, levelInstead, type WithinGroup } from "./grouping";
+import { GroupSort } from "./GroupSort";
 import { PAGE_SIZES, UNLIMITED } from "./pageSize";
 import { PillSelect } from "./PillSelect";
 import { MY_SETS } from "./SetDialog";
@@ -212,7 +213,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     // Sets cannot be limited to a group of files, so the groups of the list take the place of their cards.
     if (value === SETS && query.within?.length) { changeLevels([levelFor("release_set")]); return; }
     const second = levels[1]?.key === value ? undefined : levels[1];
-    const next = sets || !value ? [] : [levelFor(value as ThreadGroupKey), ...(second ? [second] : [])];
+    const next = sets || !value ? [] : [levelInstead(levels[0], value as ThreadGroupKey), ...(second ? [second] : [])];
     const was = ast.projection === "sets";
     onQueryChange({ ...query, levels: next, ...(sets && { within: [] }), branch: sets === was ? branch : null, ast: { ...ast, projection: sets ? "sets" : "files",
       ...(value === OWN_SETS ? { set_gate: { node: "set_tag_eq", value: MY_SETS }, include_singletons_in_sets: false } : ownSets && { set_gate: null, include_singletons_in_sets: true }) } });
@@ -345,17 +346,12 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       <option value="">None</option><optgroup label="Sets as cards"><option value={SETS}>Sequence, one card each</option><option value={OWN_SETS}>My sets</option></optgroup>
       {groupOptions()}</PillSelect>
     {levels.length > 0 && <PillSelect label="Then group by" text="then by" active={levels.length > 1} value={levels[1]?.key ?? ""}
-      onChange={value => changeLevels(value ? [levels[0], levelFor(value as ThreadGroupKey)] : [levels[0]])}>
+      onChange={value => changeLevels(value ? [levels[0], levelInstead(levels[1], value as ThreadGroupKey)] : [levels[0]])}>
       <option value="">Nothing else</option>{groupOptions(levels[0].key)}</PillSelect>}
+    <GroupSort levels={levels} onChange={changeLevels} />
   </>;
-  const sortEditor = <>
-    {!threaded && levels.map((level, index) => <label className="group-order" key={level.key}>Order of the {GROUP_LABELS[level.key].toLowerCase()} groups
-      <select value={orderOf(level)} onChange={e => {
-        const { sort_by, direction } = GROUP_ORDERS.find(order => order.id === e.target.value)!;
-        changeLevels(levels.map((old, i) => i === index ? { ...old, sort_by, direction } : old));
-      }}>{GROUP_ORDERS.map(order => <option key={order.id} value={order.id}>{order.label}</option>)}</select></label>)}
-    {!threaded && levels.length > 0 && <h3>Files in a group</h3>}
-    <SortEditor mediaFields={mediaFields} keys={ast.sort_keys} onChange={sort_keys => update({ sort_keys })} /></>;
+  const sortTitle = threaded || levels.length ? "Sort files" : "Sort";
+  const sortEditor = <SortEditor mediaFields={mediaFields} keys={ast.sort_keys} onChange={sort_keys => update({ sort_keys })} />;
   const appliedFilters = chips && <div className="filter-chips" aria-label="Applied filters" role="group">
     {phrase && <button type="button" className="chip" aria-label={"Remove search " + phrase} onClick={() => onQueryChange({ ...query, phrase: "" })}>“{phrase}” <CloseIcon size={14} /></button>}
     {selectors.map((s, i) => <button type="button" className="chip" key={i} aria-label={"Remove " + describe(s)}
@@ -380,7 +376,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       {textFilter}</IconMenu>
     <button type="button" className="icon-button" aria-label="Counts" title="Counts by sender, subject and more" aria-expanded={categoriesOpen} onClick={onToggleCategories}><CountsIcon /></button>
     {groupControl && <IconMenu label="Grouping" icon={<LayersIcon />} active={cards || levels.length > 0}>{groupControl}</IconMenu>}
-    <IconMenu label={sortDescription(ast.sort_keys)} title="Sort" icon={<SortIcon />}>{sortEditor}</IconMenu>
+    <IconMenu label={sortDescription(ast.sort_keys)} title={sortTitle} icon={<SortIcon />}>{sortEditor}</IconMenu>
     <button type="button" className="icon-button" aria-label="Save search" title="Save this search" onClick={onSaveSearch}><BookmarkIcon /></button>
     {detailsButton}
     {toolbarToggle}
@@ -407,9 +403,9 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       <div className="toolbar-end">
         {groupControl}
         <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={sortDescription(ast.sort_keys)}>
-          <SortIcon size={16} /><span className="pill-label">Sort</span>{sortSummary(ast.sort_keys)}<ChevronDownIcon size={16} /></button>
+          <SortIcon size={16} /><span className="pill-label">{sortTitle}</span>{sortSummary(ast.sort_keys)}<ChevronDownIcon size={16} /></button>
         <div popover="auto" id={sortId} className="panel browse-popover" aria-label="Sort options">
-          {sortEditor}</div>
+          {sortTitle !== "Sort" && <h3>Sort files in each group</h3>}{sortEditor}</div>
       </div>
     </div>
     {appliedFilters}
