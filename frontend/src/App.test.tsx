@@ -1817,7 +1817,7 @@ describe("crawls in the top and bottom bars", () => {
       payload_json: JSON.stringify(payload), dedupe_key: null, attempts: 0, max_attempts: 5, failure_class: null, last_error: null, created_at_utc: 1, updated_at_utc: 2 });
     sessionServer(url => url === "/api/v1/auth/status" ? Response.json({ authenticated: true, mode: "loopback", csrf_token: "c" })
       : url === "/api/v1/jobs" ? Response.json({ jobs: [job("1", "header_crawl", 1000, { group_name: "alt.binaries.example", outcome: { headers: 990, photos: 640, videos: 1 } }),
-        job("2", "file_download", 5, {})] }) : undefined);
+        job("2", "file_download", 5, {}), job("3", "grouping_refresh", 5, {})] }) : undefined);
     const root = mountApp(new ApiClient());
     for (let i = 0; i < 4; i++) await flushAsync();
     const crawl = root.querySelector<HTMLButtonElement>(".crawl-widget")!;

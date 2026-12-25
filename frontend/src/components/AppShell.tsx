@@ -210,8 +210,8 @@ export function AppShell(props: AppShellProps) {
   const inspectorOverlay = inspector && (overlayWidth || (collapsed ? tightCollapsed : tightWithRail)) && !railOpen;
   const covered = railOpen || inspectorOverlay;
   const current = WORKSPACE_SECTIONS.find(s => s.id === section)!;
-  // Crawls have their own indicator, and belong to Groups.
-  const queueJobs = useMemo(() => props.jobs?.filter(job => job.kind !== "header_crawl"), [props.jobs]);
+  // The queue holds files. Crawls and the sets made from them belong to Groups.
+  const queueJobs = useMemo(() => props.jobs?.filter(job => job.kind === "file_download" || job.kind === "file_retrieve"), [props.jobs]);
   const activeJobs = queueJobs?.filter(job => job.state === "running" || job.state === "queued").length;
   const crawl = useMemo(() => summarizeCrawls(props.jobs), [props.jobs]);
   const speed = useCrawlSpeed(props.jobs);
