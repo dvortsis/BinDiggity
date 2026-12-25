@@ -42,6 +42,7 @@ BinDiggity asks where to keep its data at the first start. Choose a place outsid
 
 | To | Do this |
 |---|---|
+| Open a downloaded file | **Open** or **Show in folder** on the **Downloads** page, in the preview pane or in the file's right-click menu |
 | Close the window, but continue downloads | Just close it. The icon next to the clock opens it again |
 | End BinDiggity | **Quit** in the icon's menu |
 | Update | Run the newer installer. With the portable zip, quit BinDiggity and replace its folder |

@@ -14,6 +14,7 @@ mod playback_api;
 pub mod range;
 mod rejoin;
 pub mod retention;
+pub mod saved_files_api;
 mod schedule_api;
 pub mod scheduler;
 pub mod sse;

@@ -6,6 +6,7 @@ import { readNzbFile, SupplementalNzb } from "./NzbExchange";
 import type { BrowseGroup, NzbIntake } from "./NzbIntake";
 import { RepairPanel } from "./RepairPanel";
 import { NzbArchivesView } from "./WorkflowViews";
+import { DownloadsFolder, NOT_OPENED, SavedFileActions, useDownloadLocation } from "./SavedFiles";
 import { SectionTabs, ReadStatus, useResource } from "./WorkspacePanels";
 import { downloadStatus, relativeAge, useOperation } from "./FileDetails";
 import { ConfirmButton } from "./ConfirmButton";
@@ -73,12 +74,12 @@ export function jobFailureText(job: DurableJobDto) {
 /** Opens the file of a job or a downloaded copy, for its menu. */
 function useOpenFile(client: ApiClient) {
   const { openFile } = useItemMenus();
-  return (id: DecimalId | null | undefined): MenuAction | null => openFile && id ? { label: "Open the file", icon: PreviewIcon,
+  return (id: DecimalId | null | undefined): MenuAction | null => openFile && id ? { label: "Open in the viewer", icon: PreviewIcon,
     run: async () => openFile("viewer", await client.getFile(id)) } : null;
 }
 
-function JobRow({ job, client, refresh, status, reconcile, focus }: {
-  job: DurableJobDto; client: ApiClient; refresh: () => void; status: (s: string) => void;
+function JobRow({ job, copy, client, refresh, status, reconcile, focus }: {
+  job: DurableJobDto; copy?: LocalCopy; client: ApiClient; refresh: () => void; status: (s: string) => void;
   reconcile: (job: DurableJobDto) => void; focus: boolean;
 }) {
   const row = useRef<HTMLLIElement>(null);
@@ -121,6 +122,7 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
       aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {amount(job.progress_done)} of {amount(total!)}</span></>
       : job.state === "running" && <span className="muted">Starting…</span>)}{found && <span>{found}</span>}</div>
     <div className="job-actions">
+      {copy && <SavedFileActions client={client} copy={copy} name={title} />}
       {job.kind === "file_download" && job.state === "queued" && typeof client.setJobPriority === "function" &&
         <select aria-label={`Priority of job ${id}`} title="Priority" disabled={op.busy} value={job.priority ?? 0} onChange={e => {
           const priority = Number(e.target.value);
@@ -179,16 +181,18 @@ function CopyRow({ copy, client, refresh, onStatus, onCatalogChanged }: {
   const [open, setOpen] = useState(false);
   const path = copy.managed_rel_path;
   const openFile = useOpenFile(client);
+  const location = useDownloadLocation();
+  const onDisk = copy.state === "finalized" || copy.state === "verified";
   return <li className="copy-row" onContextMenu={e => openMenu(e, () => [openFile(copy.file_id), "separator", ...rowEntries(e.currentTarget)], path)}>
     <span className="job-kind-icon" aria-hidden="true"><FolderIcon size={18} /></span>
     <div className="job-identity"><strong title={path}>{path}</strong><small title={formatUtc(copy.verified_at_utc)}>Checked {relativeAge(copy.verified_at_utc)}</small></div>
-    {copy.state !== "finalized" && copy.state !== "verified" ? <span className="state-pill" data-state={copy.state}>{jobStateLabel(copy.state)}</span> : <span />}
+    {onDisk ? <span /> : <span className="state-pill" data-state={copy.state}>{jobStateLabel(copy.state)}</span>}
     <span className="copy-size">{formatBytes(copy.byte_size)}</span>
-    <div className="job-actions"><ConfirmButton variant="quiet" ariaLabel={`Delete local copy ${path}`} label="Delete" confirmLabel="Delete file" target={copy.local_copy_id}
+    <div className="job-actions">{onDisk && <SavedFileActions client={client} copy={copy} name={path} />}<ConfirmButton variant="quiet" ariaLabel={`Delete local copy ${path}`} label="Delete" confirmLabel="Delete file" target={copy.local_copy_id}
       description={`Delete ${path} (${formatBytes(copy.byte_size)}) from disk? You can download it again.`}
       onConfirm={async () => { const r = await client.deleteLocalCopy(copy.local_copy_id); onStatus(r.deleted ? `Deleted ${path}.` : `${path} was not deleted.`); refresh(); }} />
       <RowToggle label={`Details of ${path}`} open={open} onToggle={() => setOpen(!open)} /></div>
-    {open && <div className="job-details"><dl className="stat-grid">
+    {open && <div className="job-details">{location?.opens_files && !copy.openable && <p className="muted">{NOT_OPENED}</p>}<dl className="stat-grid">
         <div className="stat-row"><dt>Checked</dt><dd>{formatUtc(copy.verified_at_utc)}</dd></div>
         <div className="stat-row"><dt>Checksum (BLAKE3)</dt><dd><code>{copy.blake3_hex}</code></dd></div>
         <div className="stat-row"><dt>Copy and file number</dt><dd>{copy.local_copy_id}, {copy.file_id}</dd></div>
@@ -253,6 +257,12 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
     }
   }, [focusJob, focusedIndex, mode]);
 
+  /** The file that a finished download left on the disk. */
+  function savedBy(job: DurableJobDto) {
+    if (job.kind !== "file_download" || job.state !== "succeeded") return undefined;
+    const { fileId, path } = downloadTarget(job);
+    return downloads?.local_copies.find(copy => copy.file_id === fileId && copy.state === "finalized" && copy.managed_rel_path === `downloads/${path}`);
+  }
   function selectState(state: typeof stateFilter) {
     setStateFilter(state);
     setPage(0);
@@ -284,7 +294,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
         ? <div className="empty-note"><p>No jobs match these filters.</p>
           <button type="button" onClick={() => { selectState("all"); selectInventory(false); }}>Clear filters</button></div>
         : <p className="empty-note">Nothing here yet. Crawls and downloads show up in this list.</p>)}
-      <ul className="job-list">{visibleJobs.map(job => <JobRow key={job.job_id} client={client} job={job} focus={job.job_id === focusJob}
+      <ul className="job-list">{visibleJobs.map(job => <JobRow key={job.job_id} client={client} job={job} copy={savedBy(job)} focus={job.job_id === focusJob}
         reconcile={inventory.reconcileJob} refresh={refresh} status={onStatus} />)}</ul>
       {shown.length > PAGE_SIZE && <nav className="pager" aria-label="Queue pages">
         <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous page</button>
@@ -294,6 +304,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
     </section></div>;
   return <SectionTabs label="Downloads" value={tab} tabs={["Local copies", "NZB", "Cache", "Presets", "History"] as const} change={setTab}>
     {tab === "Local copies" && <section className="panel"><div className="panel-heading"><h2>Local copies</h2>{refreshButton}</div>
+      <DownloadsFolder client={client} />
       {!downloads && !downloadsError && <p role="status">Loading local copies…</p>}
       {downloadsError && <p role="alert">{downloadsError} {downloadsStale ? "The list below is the last one that loaded." : ""}</p>}
       {downloads?.local_copies.length === 0 && <p className="empty-note">Nothing downloaded yet. Files you download are listed here.</p>}

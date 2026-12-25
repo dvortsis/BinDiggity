@@ -381,7 +381,7 @@ function Results(props: BrowseViewProps & {
       return;
     }
     const select = { selected: isSelected, disabled: busy, toggle: () => toggleRow(item) };
-    if ("file_id" in item) menus.file(event, item, { sequence: filesShown(), select });
+    if ("file_id" in item) menus.file(event, item, { sequence: filesShown(), select, saved: statuses.get(item.file_id)?.saved });
     else menus.set(event, item, { lead, select });
   }
   usePageMenu(() => presentation === "threaded" ? [] : [

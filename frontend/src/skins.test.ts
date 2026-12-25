@@ -152,7 +152,7 @@ it("maps every runtime branding file to one budgeted, verified manifest entry", 
   const csv = readFileSync(join(root, "docs/assets/branding/runtime-manifest.csv"), "utf8");
   const [header, ...rows] = csv.trimEnd().split(/\r?\n/);
   expect(header).toBe("runtime_path,source_master,width,height,bytes,budget_bytes,sha256,approved_placement");
-  expect(rows).toHaveLength(22);
+  expect(rows).toHaveLength(23);
   const paths = rows.map(row => {
     const [path, master, width, height, bytes, declaredBudget, sha256, ...placement] = row.split(",");
     expect(master).toMatch(/^docs\/assets\/branding\//);
@@ -169,6 +169,15 @@ it("maps every runtime branding file to one budgeted, verified manifest entry", 
     return path;
   });
   expect(paths.sort()).toEqual(runtimeFiles(root, branding).sort());
+});
+
+it("leaves the mascot out of the logo in exactly the skins that show it in the navigation", () => {
+  const css = (name: string) => readFileSync(resolve(__dirname, "styles", name), "utf8");
+  const skins = (text: string) => [...text.matchAll(/data-skin="([^"]+)"/g)].map(match => match[1]).sort();
+  const hidden = [...css("skins.css").matchAll(/^:root\[data-skin="[^"]+"\] \.rail-mascot \{ display: none; \}$/gm)].flatMap(rule => skins(rule[0]));
+  const excepted = css("layout.css").match(/:root:not\((.+)\) .+ \.brand-logo-word \{ display: block; \}/)![1];
+  expect(hidden).toHaveLength(3);
+  expect(skins(excepted)).toEqual(hidden.sort());
 });
 
 it("shows the version that the server has", () => {

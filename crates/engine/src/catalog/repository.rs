@@ -2241,6 +2241,18 @@ impl SqliteCatalog {
             .map_err(persistence)
     }
 
+    pub fn local_copy(&self, local_copy_id: i64) -> Result<Option<LocalCopyRow>, ContractError> {
+        self.checkout_reader()?
+            .query_row(
+                "SELECT local_copy_id, file_id, managed_rel_path, blake3_hex, byte_size, state, verified_at_utc
+                 FROM local_copies WHERE local_copy_id=?",
+                [local_copy_id],
+                LocalCopyRow::from_row,
+            )
+            .optional()
+            .map_err(persistence)
+    }
+
     pub fn local_copies_of(&self, file_id: FileId) -> Result<Vec<LocalCopyRow>, ContractError> {
         let reader = self.checkout_reader()?;
         let mut stmt = reader.prepare_cached(

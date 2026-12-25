@@ -8,6 +8,7 @@ import { formatBytes, formatUtc } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
 import { loadInView, takeTurns } from "./inView";
+import { SavedFileActions, useSavedCopy } from "./SavedFiles";
 import type { UndoNotice } from "./UndoToast";
 
 export function fileName(file: FileRowDto) {
@@ -180,6 +181,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
   const [queuedJob, setQueuedJob] = useState<DecimalId | null>(null);
   const [finishedCopy, setFinishedCopy] = useState<string | null>(null);
   const [presetOpen, setPresetOpen] = useState(false);
+  const saved = useSavedCopy(client, id, queuedJob ?? finishedCopy);
   const removed = () => { onUnavailable(id); onRefresh(); };
   return <div className="file-actions" aria-busy={busy}>
     <div className="primary-actions"><button type="button" className="primary-btn" aria-label={viewer ? "Download current media" : undefined} disabled={busy} onClick={() => run(async () => {
@@ -201,6 +203,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
       setFinishedCopy(finished);
       if (!finished) onRefresh();
     })}><DownloadIcon size={16} />Download</button>{children}
+    {saved && <SavedFileActions client={client} copy={saved} name="the downloaded file" />}
     {queuedJob && <button type="button" onClick={() => onViewJob(queuedJob)}>Show in Queue</button>}
       {finishedCopy && <p className="muted">Already downloaded: {finishedCopy}</p>}</div>
     <details ref={options} className="download-options"><summary>Download to another folder</summary><label>Folder inside your download folder

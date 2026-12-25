@@ -5,6 +5,7 @@ import { ApiClient } from "../api";
 import type { DurableJobDto, FileRowDto, RepairPlanDto } from "../contracts";
 import { exportWarnings, readNzbFile, SupplementalNzb } from "./NzbExchange";
 import type { NzbIntake } from "./NzbIntake";
+import { DownloadLocationProvider } from "./SavedFiles";
 import { downloadStatus, FileActions } from "./FileDetails";
 import { jobFailureText, TransfersView } from "./TransfersView";
 import type { TransfersInventory } from "./useTransfers";
@@ -52,6 +53,53 @@ describe("crawls", () => {
     view({}, "queue", { jobs: [crawl("succeeded", { recrawl: true, outcome: { headers: 1000, photos: 0, parts: 9, identified: 1 } })] });
     expect(host.querySelector(".job-progress")!.textContent).toBe("9 missing parts, 1 newly identified file");
     expect(host.textContent).toContain("Recrawl · ");
+  });
+});
+
+describe("downloaded files", () => {
+  const copy = (id: string, path: string, openable: boolean) => ({ local_copy_id: id, file_id: "3" + id, managed_rel_path: "downloads/" + path,
+    openable, blake3_hex: "00", byte_size: 5, state: "finalized", verified_at_utc: 2 });
+  const copies = [copy("1", "photo.jpg", true), copy("2", "setup.exe", false)];
+  const done = job({ state: "succeeded", failure_class: null, last_error: null, payload_json: JSON.stringify({ file_id: "31", dest_rel_path: "photo.jpg" }) });
+  const downloads = { jobs: [done], local_copies: copies, partials: [] };
+  async function show(client: Partial<ApiClient>, mode: "queue" | "downloads", opens_files: boolean) {
+    const found = { ...client, getDownloadLocation: vi.fn().mockResolvedValue({ folder: "D:\\Data\\downloads", opens_files }) } as unknown as ApiClient;
+    const inventory = { jobs: [done], downloads, refresh: vi.fn(), reconcileJob: vi.fn() } as unknown as TransfersInventory;
+    render(<DownloadLocationProvider client={found} enabled><TransfersView client={found} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake}
+      downloadFilter={false} setDownloadFilter={vi.fn()} selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} onBrowseGroup={vi.fn()} focusJob={null} /></DownloadLocationProvider>);
+    await act(async () => {});
+  }
+  const names = () => [...host.querySelectorAll("button")].map(b => b.getAttribute("aria-label") ?? b.textContent);
+
+  it("open in Windows or show their folder, and programs only show it", async () => {
+    const client = { openSavedFile: vi.fn().mockResolvedValue({ opened: true }), showDownloadsFolder: vi.fn().mockResolvedValue({ opened: true }) };
+    await show(client, "downloads", true);
+    expect(host.textContent).toContain("Saved in D:\\Data\\downloads");
+    await click("Open downloads/photo.jpg");
+    await click("Show downloads/setup.exe in its folder");
+    expect(client.openSavedFile.mock.calls).toEqual([["1"], ["2", true]]);
+    expect(names()).not.toContain("Open downloads/setup.exe");
+    await click("Open folder");
+    expect(client.showDownloadsFolder).toHaveBeenCalledOnce();
+    client.openSavedFile.mockRejectedValue(new Error("It was moved."));
+    await click("Open downloads/photo.jpg");
+    expect(host.querySelector('.copy-row [role="alert"]')!.textContent).toBe("It was moved.");
+  });
+
+  it("are saved by the browser where the application runs on another computer", async () => {
+    const clicked = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    await show({ savedFileUrl: id => "/saved/" + id }, "downloads", false);
+    await click("Save a copy of downloads/setup.exe");
+    expect((clicked.mock.contexts[0] as HTMLAnchorElement).getAttribute("href")).toBe("/saved/2");
+    clicked.mockRestore();
+    expect(names().filter(name => name?.startsWith("Open") || name?.startsWith("Show"))).toEqual([]);
+  });
+
+  it("open from a finished job in the queue", async () => {
+    const client = { openSavedFile: vi.fn().mockResolvedValue({ opened: true }) };
+    await show(client, "queue", true);
+    await click("Open photo.jpg");
+    expect(client.openSavedFile).toHaveBeenCalledWith("1");
   });
 });
 

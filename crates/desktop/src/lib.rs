@@ -4,6 +4,8 @@ pub mod app;
 pub mod bootstrap;
 #[cfg(target_os = "linux")]
 pub mod container_fs;
+#[cfg(windows)]
+mod file_opener;
 pub mod logging;
 pub mod self_check;
 #[cfg(windows)]
