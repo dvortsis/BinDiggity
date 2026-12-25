@@ -1,4 +1,5 @@
 mod aggregate;
+mod asker;
 mod auto_grouping;
 mod browse;
 #[cfg(test)]
@@ -47,6 +48,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub use asker::Asker;
 pub(crate) use auto_grouping::RULES_KEY as GROUPING_RULES_KEY;
 pub(crate) use auto_grouping::forget_files;
 pub(crate) use auto_grouping::{FileEvidence, file_evidence, likely_companions};

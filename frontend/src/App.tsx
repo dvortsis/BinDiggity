@@ -123,6 +123,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
   useEffect(() => {
     if (!autoLoad || typeof client.queryFacets !== "function") return;
     let current = true;
+    const stop = new AbortController();
     const selector = withoutContentType(member_selector);
     const branchFilter = withoutContentType(branch);
     void client.queryFacets({
@@ -130,7 +131,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
       member_selector: selector && branchFilter ? { node: "and", value: [selector, branchFilter] } : selector ?? branchFilter,
       hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, dimensions: ["content_type"], without_sizes: true,
       ...(within !== "[]" && { within: JSON.parse(within) as ThreadPathSegment[] }),
-    }).then(result => {
+    }, stop.signal).then(result => {
       if (!current) return;
       const facet = result.facets.find(group => group.dimension === "content_type");
       if (!facet) { setCounts(undefined); return; }
@@ -141,7 +142,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
       }
       setCounts(next);
     }).catch(() => { if (current) setCounts(undefined); });
-    return () => { current = false; };
+    return () => { current = false; stop.abort(); };
   }, [client, autoLoad, scope, phrase, member_selector, branch, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, within, revision]);
   return counts;
 }

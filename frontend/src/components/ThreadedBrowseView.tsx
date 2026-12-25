@@ -170,6 +170,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const snapshot = useRef<string | undefined>(start.known?.stamp);
   const generation = useRef(0);
   const inFlight = useRef(new Set<string>());
+  const reading = useRef<AbortSignal>(undefined);
   const opened = useRef(expanded);
   opened.current = expanded;
   useEffect(() => {
@@ -186,17 +187,17 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
 
   async function load(path: ThreadPathSegment[], cursor?: string | null) {
     const key = JSON.stringify(path);
-    const active = generation.current;
+    const active = generation.current, signal = reading.current;
     if (inFlight.current.has(key)) return;
     inFlight.current.add(key);
     setPages(p => ({ ...p, [key]: { ...p[key], error: undefined, loading: true } }));
     try {
-      let next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null });
+      let next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null }, signal);
       // Counting a huge newsgroup takes longer than the request waits.
       for (let delay = 250; next.pending && next.kind === "branches"; delay = Math.min(delay * 2, 4000)) {
         await new Promise(done => setTimeout(done, delay));
         if (active !== generation.current) return;
-        next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null });
+        next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null }, signal);
       }
       if (active !== generation.current) return;
       // Pages stay valid while a crawl adds files. A policy change can hide what is already shown.
@@ -221,11 +222,13 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     } finally { if (active === generation.current) inFlight.current.delete(key); }
   }
   useEffect(() => {
+    const stop = new AbortController();
+    reading.current = stop.signal;
     if (start.known) {
       refresh();
       for (const id of start.known.expanded) if (!start.known.pages[id]) void load(JSON.parse(id) as ThreadPathSegment[]);
     } else void load([]);
-    return () => { generation.current++; inFlight.current.clear(); };
+    return () => { stop.abort(); generation.current++; inFlight.current.clear(); };
     // The parent keys the tree by the complete request and the policy generation.
   }, [client]);
 
@@ -244,7 +247,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     for (const [key, page] of open) {
       const size = page.data ? Math.max(request.page_size ?? 0, page.data.branches.length + page.data.files.length) : 0;
       if (!page.data || size > LIVE_ROWS) continue;
-      const next = await client.queryThreadNodes({ ...request, page_size: size, path: JSON.parse(key) as ThreadPathSegment[], cursor: null });
+      const next = await client.queryThreadNodes({ ...request, page_size: size, path: JSON.parse(key) as ThreadPathSegment[], cursor: null }, reading.current);
       if (active !== generation.current) return true;
       if (snapshot.current && snapshot.current !== String(next.meta.policy_generation)) { props.reload(); return true; }
       if (next.pending || next.total_is_exact === false || next.sizes_pending) settled = false;

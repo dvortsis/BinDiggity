@@ -1,5 +1,5 @@
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ApiClient } from "../api";
 import type { FileRowDto } from "../contracts";
@@ -7,9 +7,12 @@ import { PhotoThumbnail, thumbnailEdge } from "./FileDetails";
 
 const photo = { file_id: "7", content_type: "photos", display_filename: "beach.jpg", extension: "jpg" } as FileRowDto;
 
+const roots = new Map<Element, Root>();
+const leave = (host: Element) => act(() => roots.get(host)!.render(null));
 function show(file: FileRowDto, width = 236) {
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
+  roots.set(host, root);
   const render = (next: FileRowDto, nextWidth = width) =>
     act(() => root.render(<PhotoThumbnail client={new ApiClient()} file={next} width={nextWidth} />));
   render(file);
@@ -63,6 +66,17 @@ describe("photo thumbnails", () => {
     expect(image().getAttribute("src")).toBe("/api/v1/media/7/thumbnail?edge=256&stored=true");
     act(() => image().dispatchEvent(new Event("error")));
     expect(host.textContent).toBe("Thumbnail unavailable");
+  });
+
+  it("stops loading when it is taken off the page, and leaves a finished picture alone", async () => {
+    for (const complete of [false, true]) {
+      const { host, image } = show(photo);
+      const picture = image();
+      vi.spyOn(picture, "complete", "get").mockReturnValue(complete);
+      leave(host);
+      await Promise.resolve();
+      expect(picture.hasAttribute("src")).toBe(complete);
+    }
   });
 
   it("loads four at a time while in view, and gives up a request that is scrolled past", async () => {

@@ -109,9 +109,9 @@ async function firstPageRetries<T>(read: () => Promise<T>, firstPage: boolean, s
 }
 
 /** One page of the list that a query describes, in groups or without. */
-function readPage(client: ApiClient, query: BrowseQuery, cursor: string | null, folds: Folds, page_size: number): Promise<QueryResponse> {
+function readPage(client: ApiClient, query: BrowseQuery, cursor: string | null, folds: Folds, page_size: number, signal?: AbortSignal): Promise<QueryResponse> {
   const payload = { ast: { ...query.ast, page_size }, search_phrase: query.phrase, branch: query.branch, cursor };
-  return isGrouped(query) ? client.queryGrouped(payload, groupedOptions(query, folds)) : client.queryCatalog(payload);
+  return isGrouped(query) ? client.queryGrouped(payload, groupedOptions(query, folds), signal) : client.queryCatalog(payload, signal);
 }
 
 type PageState = { identity: string; history: (string | null)[]; index: number };
@@ -175,6 +175,13 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       setRead(list.read);
     }
   }
+  /** Aborts what is still read for a list when another one takes its place. */
+  const reading = useRef<AbortSignal>(undefined);
+  useEffect(() => {
+    const stop = new AbortController();
+    reading.current = stop.signal;
+    return () => stop.abort();
+  }, [client, identity, cursor, revision, autoLoad]);
   useEffect(() => {
     if (!autoLoad && revision === 0) return;
     if (returned.current === [identity, cursor].join("/") && revision === readRevision.current) {
@@ -187,13 +194,14 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     returned.current = null;
     readRevision.current = revision;
     let active = true;
+    const signal = reading.current;
     const { ast, phrase, branch } = latest.current.query;
     // A reload of an unlimited list brings back as many rows as it had, so the place in it is kept.
     const wanted = unlimited && list.current?.identity === identity ? entries(list.current.result) : 0;
     // The files of a group that was opened come first, and the rows below it move down.
     const grouped = isGrouped(latest.current.query);
     const request = (token: string | null) => readPage(client, latest.current.query, token, latestFolds.current,
-      grouped && wanted && token === null ? Math.min(LIVE_ROWS, wanted + UNLIMITED) : ast.page_size);
+      grouped && wanted && token === null ? Math.min(LIVE_ROWS, wanted + UNLIMITED) : ast.page_size, signal);
     setTail({ loading: false, error: null });
     setWaiting(0);
     if (!sameQuery) setPage({ identity, history: [null], index: 0 });
@@ -240,7 +248,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       while (active && current.pending) {
         try {
           const { total_distinct, total_is_exact, pending, hierarchy } =
-            await client.queryCatalogSummary({ ast, search_phrase: phrase, branch });
+            await client.queryCatalogSummary({ ast, search_phrase: phrase, branch }, signal);
           const counted = { total_distinct, total_is_exact, pending, hierarchy };
           current = { ...result, ...counted };
           // Keep the rows that were read into the list meanwhile.
@@ -261,7 +269,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     const { ast } = query;
     const page_size = unlimited ? Math.min(LIVE_ROWS, Math.max(UNLIMITED, entries(list.current.result))) : ast.page_size;
     try {
-      const fresh = await readPage(client, query, cursor, folds, page_size);
+      const fresh = await readPage(client, query, cursor, folds, page_size, reading.current);
       const shown = list.current?.result;
       if (position.current !== started || !shown) return true;
       // Hide or block rules can remove any row, also those that are not read again here.
@@ -281,12 +289,12 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
   async function loadMore() {
     const from = list.current?.result.next_cursor;
     if (!from || tail.loading || read.loading) return;
-    const started = position.current;
+    const started = position.current, signal = reading.current;
     setTail({ loading: true, error: null });
     try {
-      let next = await readPage(client, query, from, folds, query.ast.page_size);
+      let next = await readPage(client, query, from, folds, query.ast.page_size, signal);
       // The server makes the grouped list anew when it no longer has it.
-      while (isEmpty(next) && next.pending && position.current === started) next = await readPage(client, query, from, folds, query.ast.page_size);
+      while (isEmpty(next) && next.pending && position.current === started) next = await readPage(client, query, from, folds, query.ast.page_size, signal);
       if (position.current !== started) return;
       const grown = appendPage(list.current!.result, next);
       setRead(prev => prev.result?.next_cursor === from ? { ...prev, result: { ...prev.result, items: grown.items, headings: grown.headings, next_cursor: grown.next_cursor } } : prev);

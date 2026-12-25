@@ -102,3 +102,35 @@ it("matches the files of selected sets by name while a crawl adds posts, and sto
   match.mockResolvedValue({ meta: { ...meta, policy_generation: 5 }, file_ids: [] });
   await expect(resolveSelectionFiles(client, sets, meta, ["7"], "download_matching", () => true)).rejects.toThrow("rules changed");
 });
+
+it("stops reading a list when another one takes its place", async () => {
+  const signals: AbortSignal[] = [];
+  vi.spyOn(client, "queryCatalog").mockImplementation(({ search_phrase }, signal) => {
+    signals.push(signal!);
+    return search_phrase === "last" ? Promise.resolve(page({})) : new Promise((_, fail) => signal!.addEventListener("abort", () => fail(signal!.reason)));
+  });
+  function Search({ phrase }: { phrase: string }) { current = useBrowsePage(client, { ...query, phrase }, onStatus); return null; }
+  await act(async () => root.render(<Search phrase="first" />));
+  await act(async () => root.render(<Search phrase="second" />));
+  expect(signals.map(signal => signal.aborted)).toEqual([true, false]);
+  await act(async () => root.render(<Search phrase="last" />));
+  expect(signals.map(signal => signal.aborted)).toEqual([true, true, false]);
+  expect(current).toMatchObject({ loading: false, error: null, result: { items: [file] } });
+});
+
+it("stops waiting for the counts of a list that was left", async () => {
+  vi.spyOn(client, "queryCatalog").mockResolvedValue(page({ total_is_exact: false, pending: true }));
+  const summary = vi.spyOn(client, "queryCatalogSummary").mockReturnValue(new Promise(() => {}));
+  await act(async () => root.render(<Probe />));
+  expect(summary.mock.lastCall![1]!.aborted).toBe(false);
+  await act(async () => root.render(null));
+  expect(summary.mock.lastCall![1]!.aborted).toBe(true);
+});
+
+it("stops reading the threaded view when it is left", async () => {
+  const read = vi.spyOn(client, "queryThreadNodes").mockReturnValue(new Promise(() => {}));
+  await act(async () => root.render(tree()));
+  expect(read.mock.lastCall![1]!.aborted).toBe(false);
+  await act(async () => root.render(null));
+  expect(read.mock.lastCall![1]!.aborted).toBe(true);
+});
