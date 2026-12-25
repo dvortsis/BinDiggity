@@ -119,12 +119,12 @@ it("adds, orders and removes sort keys and keeps the focus in the list (PRD-003)
     return <SortEditor keys={value} onChange={setValue} />;
   }
   await act(async () => root.render(<Host />));
-  const add = () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Then sort by…")!;
+  const add = () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Add another")!;
   await act(async () => add().click());
   await choose("Sort key 2", "size_bytes");
   await choose("Size direction", "desc");
-  await choose("Size unknown values", "unknown_first");
-  expect(keys[1]).toEqual({ field: "size_bytes", direction: "desc", null_ordering: "unknown_first" });
+  await act(async () => labelled("Unknown values first").click());
+  expect(keys).toEqual([{ ...DEFAULT_SORT, null_ordering: "unknown_first" }, { field: "size_bytes", direction: "desc", null_ordering: "unknown_first" }]);
   expect(sortSummary(keys)).toBe("Date, newest +1");
   await act(async () => labelled("Move Size up").click());
   expect(keys.map(key => key.field)).toEqual(["size_bytes", "post_date_utc"]);

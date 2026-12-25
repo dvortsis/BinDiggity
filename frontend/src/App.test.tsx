@@ -1811,6 +1811,30 @@ function input(scope: ParentNode, name: string) {
   return scope.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
 }
 
+describe("crawls in the top and bottom bars", () => {
+  it("shows the finds with icons, keeps crawls out of the queue's count, and opens Groups", async () => {
+    const job = (job_id: string, kind: string, progress_done: number, payload: object) => ({ job_id, kind, state: "running", progress_done, progress_total: 2000,
+      payload_json: JSON.stringify(payload), dedupe_key: null, attempts: 0, max_attempts: 5, failure_class: null, last_error: null, created_at_utc: 1, updated_at_utc: 2 });
+    sessionServer(url => url === "/api/v1/auth/status" ? Response.json({ authenticated: true, mode: "loopback", csrf_token: "c" })
+      : url === "/api/v1/jobs" ? Response.json({ jobs: [job("1", "header_crawl", 1000, { group_name: "alt.binaries.example", outcome: { headers: 990, photos: 640, videos: 1 } }),
+        job("2", "file_download", 5, {}), job("3", "grouping_refresh", 5, {})] }) : undefined);
+    const root = mountApp(new ApiClient());
+    for (let i = 0; i < 4; i++) await flushAsync();
+    const crawl = root.querySelector<HTMLButtonElement>(".crawl-widget")!;
+    expect(crawl.getAttribute("aria-label")).toBe("Crawl: 50%, 1,000 of 2,000 headers, Measuring speed");
+    expect(crawl.textContent).not.toContain("photo");
+    const footer = root.querySelector("footer")!;
+    expect([...footer.querySelectorAll<HTMLElement>(".crawl-find")].map(find => find.title)).toEqual(["640 new photos", "1 new video"]);
+    expect(footer.querySelector(".footer-jobs")!.textContent).toBe("1 running");
+    expect(byLabel(root, "Queue").getAttribute("aria-description")).toBe("1 active or queued jobs");
+    for (const open of [crawl, footer.querySelector<HTMLElement>(".crawl-finds")!]) {
+      await clickAndFlush(byLabel(root, "Home"));
+      await clickAndFlush(open);
+      expect(byLabel(root, "Groups").getAttribute("aria-current")).toBe("page");
+    }
+  });
+});
+
 describe("session lifecycle", () => {
   it("recovers from a failed status check without opening the workspace early", async () => {
     let ready = false;

@@ -172,7 +172,7 @@ impl DirectoryList {
         let words: Vec<Finder<'_>> = words.iter().map(|w| Finder::new(w.as_bytes())).collect();
         let (mut name, mut description) = (Vec::new(), Vec::new());
         let mut last_synced = None;
-        let mut matches: Vec<(i64, usize)> = Vec::new();
+        let mut matches: Vec<((Closeness, i64), usize)> = Vec::new();
         for position in 0..self.groups.len() {
             let Some(group) = self.group(position, endpoint) else {
                 continue;
@@ -196,10 +196,15 @@ impl DirectoryList {
                 }
             }
             last_synced = last_synced.max(Some(group.synced_at_utc));
+            let any = Closeness::Description;
             let rank = match query.sort {
-                DirectorySort::NameAsc => 0,
-                DirectorySort::EstimatedArticlesDesc => group.estimated_articles,
-                DirectorySort::IndexedFilesDesc => known.map_or(0, |g| g.files),
+                DirectorySort::NameAsc => (any, 0),
+                DirectorySort::EstimatedArticlesDesc => (any, group.estimated_articles),
+                DirectorySort::IndexedFilesDesc => (any, known.map_or(0, |g| g.files)),
+                DirectorySort::BestMatch => {
+                    let least_close = words.iter().map(|word| closeness(word, &name)).min();
+                    (least_close.unwrap_or(any), group.estimated_articles)
+                }
             };
             matches.push((rank, position));
         }
@@ -215,6 +220,31 @@ impl DirectoryList {
             .collect();
         (page, matches.len() as u64, last_synced)
     }
+}
+
+/// How well a typed word fits a name, from worst to best.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Closeness {
+    /// Only the description has it.
+    Description,
+    Inside,
+    /// At the start of a part, as `trains` in `alt.binaries.trains`.
+    StartsPart,
+    StartsName,
+    WholeName,
+}
+
+fn closeness(word: &Finder<'_>, name: &[u8]) -> Closeness {
+    let mut best = Closeness::Description;
+    for at in word.find_iter(name) {
+        best = best.max(match at {
+            0 if word.needle().len() == name.len() => Closeness::WholeName,
+            0 => Closeness::StartsName,
+            _ if matches!(name[at - 1], b'.' | b'-' | b'_') => Closeness::StartsPart,
+            _ => Closeness::Inside,
+        });
+    }
+    best
 }
 
 fn lowercase_into(buffer: &mut Vec<u8>, text: &str) {

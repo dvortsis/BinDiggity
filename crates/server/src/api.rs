@@ -16,10 +16,10 @@ use bindiggity_contracts::{
     ProviderEndpointId, QueryAst, QueryPublicationMeta, SetId,
 };
 use bindiggity_engine::catalog::{
-    AggregateWait, BrowseSetItem, CatalogFileRow, CatalogReadRepository, CategoryDeleteRequest,
-    DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
-    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, facets::FacetQueryRequest,
-    grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
+    AggregateWait, Asker, BrowseSetItem, CatalogFileRow, CatalogReadRepository,
+    CategoryDeleteRequest, DirectorySearchQuery, FileBrowseRequest, PopulationSummary,
+    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
+    facets::FacetQueryRequest, grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
 };
 use bindiggity_engine::grouping::subject_pattern;
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
@@ -302,20 +302,38 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// a handler can itself wait for blocking work.
 static HANDLERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
 
+struct Waiting(Asker);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+/// Requests for lists and counts. They change nothing, so they can end half way when the user
+/// has gone on to another list.
+fn only_reads(path: &str) -> bool {
+    path == "/api/v1/query" || path.starts_with("/api/v1/query/") || path == "/api/v1/files/status"
+}
+
 /// Handlers read and write the catalog directly, and a write waits for the crawl
 /// commit in progress. Run them on the blocking pool, so that none of that stalls
 /// the network connections, streams and timers on the async runtime.
 async fn off_runtime(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let _permit = HANDLERS.acquire().await.expect("never closed");
     let runtime = tokio::runtime::Handle::current();
-    // Dropped with this future when the client disconnects.
+    // Both are dropped with this future when the client disconnects.
     let (_connected, disconnected) = tokio::sync::oneshot::channel::<()>();
+    let waiting = Waiting(Asker::default());
+    let asker = only_reads(request.uri().path()).then(|| waiting.0.clone());
     let handled = tokio::task::spawn_blocking(move || {
-        runtime.block_on(async move {
-            tokio::select! {
-                response = next.run(request) => Some(response),
-                _ = disconnected => None,
-            }
+        Asker::during(asker, || {
+            runtime.block_on(async move {
+                tokio::select! {
+                    response = next.run(request) => Some(response),
+                    _ = disconnected => None,
+                }
+            })
         })
     })
     .await;
@@ -1783,7 +1801,8 @@ async fn create_group(
 pub(crate) async fn off_the_runtime(
     work: impl FnOnce() -> ApiResult + Send + 'static,
 ) -> ApiResult {
-    tokio::task::spawn_blocking(work)
+    let asker = Asker::current();
+    tokio::task::spawn_blocking(move || Asker::during(asker, work))
         .await
         .map_err(|err| ContractError::Persistence(format!("request task failed: {err}")))?
 }
@@ -3777,5 +3796,44 @@ mod tests {
         assert!(!handled.is_finished());
         release.send(()).unwrap();
         assert!(handled.await.unwrap().ends_with("done"));
+    }
+
+    /// The asker of a list leaves with the connection. A request that can change something
+    /// has none, so its queries always finish.
+    #[tokio::test]
+    async fn a_list_is_given_up_when_its_browser_goes_away() {
+        for (path, stops) in [("/api/v1/query", true), ("/api/v1/jobs", false)] {
+            let (started, mut start) = tokio::sync::mpsc::unbounded_channel();
+            let app = Router::<()>::new()
+                .route(
+                    path,
+                    get(move || async move {
+                        started.send(Asker::current()).unwrap();
+                        std::future::pending::<&str>().await
+                    }),
+                )
+                .layer(axum::middleware::from_fn(off_runtime));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let asker = start.recv().await.unwrap();
+            assert_eq!(asker.is_some(), stops);
+            if let Some(asker) = asker {
+                assert!(!asker.has_left());
+                drop(stream);
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !asker.has_left() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the asker leaves with the connection");
+            }
+        }
     }
 }

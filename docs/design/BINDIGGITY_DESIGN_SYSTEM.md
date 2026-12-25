@@ -24,7 +24,7 @@ The rail groups its entries as shown below. Entries with a key keep `Alt+1`…`A
 | `Alt+7` | **Rules** | Rules & review | Rules and Rule Preview, per-rule exceptions, Hidden files and Decision history. |
 | `Alt+8` | **Settings** | Settings | Appearance (skins, palettes, density, scale), Providers, Automation, Storage, Shortcuts and About. |
 
-The header contains the BinDiggity logo, catalog search with the **Search or run a command** (`Ctrl+K`) chip, a Providers widget (enabled of configured, or Offline Mode), a Crawl widget (running and queued header crawls), a session-local activity list and the session menu. The session menu holds Quick Appearance, Open Appearance Settings, Keyboard shortcuts and **Sign Out**. Each page names itself with its own heading in the canvas. The footer keeps the transfer summary, Offline Mode, Pause All and the live status region.
+The header contains the BinDiggity logo, catalog search with the **Search or run a command** (`Ctrl+K`) chip, a Providers widget (enabled of configured, or Offline Mode), a Crawl widget (share, headers read, speed with a sparkline, groups and queue, which opens Groups), a session-local activity list and the session menu. The session menu holds Quick Appearance, Open Appearance Settings, Keyboard shortcuts and **Sign Out**. Each page names itself with its own heading in the canvas. The footer keeps the transfer summary without crawls, the files found by the running crawls by type, Offline Mode, Pause All and the live status region.
 
 Header and Browse indicators show only recorded facts. Provider "online" state, crawl throughput, trust scores and user identity are not recorded, so the interface shows enabled providers, running crawl counts, structural completeness and the session mode instead.
 
@@ -383,10 +383,13 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Adjustable size | `ResizeHandle`, `useStored` | A bar that is dragged or moved with the arrow keys. A double click restores the automatic size. The size is remembered in the browser. |
 | Heading of a group | `.group-heading` | A button that opens and closes the group, its name, the count of the whole group, and a menu. A group inside another one is indented. The count never means only the files on the page. |
 | Drop-down on a pill | `PillSelect` | A `<select>` that looks like a filter pill. The real `<select>` lies invisibly over the whole button, so each point of it opens the list. Never wrap a `<select>` in a `<label>` that also holds an icon or text: in some browser versions only the arrow then opens it. |
-| Order of the groups | `GroupSort` | “Sort groups” orders the groups, for all levels or one by one. “Sort files” orders the files inside them. The two never share a control. |
+| Order of the groups | `GroupSort` | “Sort groups” orders the groups, for all levels or one by one. “Sort files” orders the files inside them. The two never share a control, and “Sort groups” shows only when the list has groups. Both menus set the name, the attribute and the direction in columns that line up from row to row. |
 | Hide, block or delete a group | `CategoryActions`, `CategoryDialogs.tsx` | The same three buttons on each branch of the threaded view and each row of Counts. Block and Delete share one dialog. Boxes that delete from disk start unticked, and the button works before the files are counted: the question then says so. |
 | Selecting a group | `MarkBox`, `groupSelection.tsx` | A checkbox on the heading of a group and on each branch of the threaded view. It is full, partly full or empty, and it acts on every file of the group, also those not loaded yet. |
+| Pictures in the list | `listThumbnails.tsx`, `.row-picture` | View options offers None, Small, Medium and Large for photos and videos. None is the default, and the browser remembers the choice. The picture sets the height of the row, so a long name wraps beside it. |
 | Text filter | `TextFilters.tsx`, `.chip-pair` | A text box that grows with its text, with the syntax in a tip beside it. A mistake is explained under the box and nothing is sent. The words of a chip open the filter for a change, its cross removes it. |
+| Speed | `SpeedLine`, `useCrawlSpeed` | A small line of the last two minutes beside the speed in words. It starts at zero, and its color is `--crawl-color`. The speed is the average of ten seconds, because headers are stored in large pieces. |
+| Counts with icons | `CrawlFinds` | An icon, the number, its words in a tooltip and for screen readers. The icons are those of the file types. |
 | Preview | `PreviewFrame`, `FilePreview`, `FileStage`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 
 Rules that apply to every screen:
@@ -396,6 +399,7 @@ Rules that apply to every screen:
 - **Counts.** A colored badge means that something needs attention. A plain number is only a count.
 - **Sizes.** A size that is worked out from the posts starts with “~” until the file's own size is known.
 - **Waiting for a new list.** After a change of filter the old list stays in its place, faded and out of reach, until the new one is there. A list that was read before comes back at once.
+- **Leaving a list.** A newer action stops the older one. Each request for a list, a count or a branch passes an `AbortSignal`, which is aborted when another one replaces it or its part of the page goes. The server then stops the query, too (`catalog/asker.rs`). An `<img>` that can take long gets `ref={stopWhenGone}`, because a browser goes on loading a picture that was taken off the page.
 - **Buttons.** One filled button for each area. Refresh is an icon button. An action that deletes is quiet until its confirmation opens.
 - **Dialogs.** Every dialog is a `Modal`. A click beside it closes it, like Escape. When text was typed into it, it stays and puts the focus on that text; `keepTyped={false}` is for text that is worth nothing, such as a search.
 - **Long pages.** `JumpButtons` shows arrows to the top and bottom at the lower right. Keep that corner free. They move above the bar of selected files when it is wide. Results return to the same place after a visit to another page, and a new list starts at its top.

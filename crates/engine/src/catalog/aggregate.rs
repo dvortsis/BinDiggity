@@ -5,6 +5,7 @@
 //! and then continues without it, while the work goes on and fills the cache
 //! for the next request.
 use super::{
+    asker::{self, Asker},
     containment::{CatalogRuntimeConfig, open_contained_read_connection},
     repository::{persistence, publication},
 };
@@ -32,7 +33,7 @@ const MAX_BYTES: usize = 256 << 20;
 /// Results cheaper than this are recomputed instead of being served stale.
 const CHEAP: Duration = Duration::from_millis(100);
 const MIN_REFRESH: Duration = Duration::from_secs(2);
-const CANCEL_CHECK_OPS: i32 = 10_000;
+pub(super) const CANCEL_CHECK_OPS: i32 = 10_000;
 
 /// About how much memory a result takes while it is cached.
 pub(super) trait Held {
@@ -228,6 +229,23 @@ impl Aggregates {
                 stale = Some(found);
             }
         }
+        let asker = Asker::current();
+        let deadline = Instant::now() + wait;
+        // A run that was given up is about to end. It brings nothing, so a new one follows it.
+        while stale.is_none()
+            && (state.running.get(&key)).is_some_and(|r| r.cancel.load(Ordering::Relaxed))
+        {
+            Asker::check(asker.as_ref())?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            state = shared
+                .changed
+                .wait_timeout(state, left.min(asker::LOOK))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
         state.failed.remove(&key);
         if !state.running.contains_key(&key) {
             if state.running.len() >= MAX_RUNNING {
@@ -266,7 +284,6 @@ impl Aggregates {
         if stale.is_some() {
             return Ok(stale);
         }
-        let deadline = Instant::now() + wait;
         if let Some(job) = state.running.get_mut(&key) {
             job.waiters += 1;
         }
@@ -283,12 +300,19 @@ impl Aggregates {
                     meta: entry.meta.clone(),
                 }));
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let abandoned = Asker::check(asker.as_ref());
+            let mut left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || abandoned.is_err() {
                 if let Some(job) = state.running.get_mut(&key) {
                     job.waiters -= 1;
+                    if abandoned.is_err() && job.waiters == 0 {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
                 }
-                return Ok(None);
+                return abandoned.map(|()| None);
+            }
+            if asker.is_some() {
+                left = left.min(asker::LOOK);
             }
             state = shared
                 .changed

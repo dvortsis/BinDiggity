@@ -5,6 +5,7 @@ import { ApiClient, ApiError } from "../api";
 import type { DirectoryGroupEntryDto, DirectorySearchPageDto, DurableJobDto, NewsgroupDto, ProviderDto, WorkScheduleResponse } from "../contracts";
 import { workSchedule } from "../test-fixtures";
 import { formatDay } from "./format";
+import { GroupDirectory } from "./GroupDirectory";
 import { NewsgroupsView } from "./NewsgroupsView";
 
 const group: NewsgroupDto = { group_id: "7", group_name: "alt.photos", followed: true };
@@ -366,6 +367,75 @@ it("adds a group by its name under Find groups only", async () => {
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: "alt.photos", followed: true });
   await click("Browse alt.photos");
   expect(callbacks.onBrowse).toHaveBeenCalledWith("7");
+});
+
+function type(input: HTMLInputElement, text: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+const key = (input: HTMLInputElement, name: string) => {
+  const event = new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true });
+  act(() => { input.dispatchEvent(event); });
+  return event.defaultPrevented;
+};
+
+it("suggests newsgroups while a name is typed, and adds the chosen one", async () => {
+  vi.useFakeTimers();
+  const client = new ApiClient();
+  const named = (group_name: string, endpoint_ids = ["3"]) => ({ ...entry, group_id: null, group_name, endpoint_ids });
+  const search = vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ last_synced_utc: 1, total: 3,
+    items: [named("alt.example"), named("alt.switched-off", ["9"]), named("alt.binaries.example")] });
+  const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: "18" });
+  mount(client);
+  await click("Find groups");
+  const input = host.querySelector<HTMLInputElement>('input[name="group"]')!;
+  const options = () => [...host.querySelectorAll('[role="option"]')].map(o => o.querySelector(".group-suggestion-name")!.textContent);
+  search.mockClear();
+  type(input, "e");
+  await act(async () => { vi.advanceTimersByTime(500); });
+  expect(search).not.toHaveBeenCalled();
+  type(input, "ex"); type(input, "exam");
+  await act(async () => { vi.advanceTimersByTime(500); });
+  expect(search.mock.calls.map(([query]) => [query.q, query.sort])).toEqual([["exam", "best_match"]]);
+  expect(options()).toEqual(["alt.example", "alt.binaries.example"]);
+  expect(host.querySelector('[role="option"] b')!.textContent).toBe("exam");
+  expect(input.getAttribute("aria-expanded")).toBe("true");
+  expect(host.querySelector('[role="option"][aria-selected="true"]')).toBeNull();
+
+  expect(key(input, "Enter")).toBe(false);
+  key(input, "ArrowDown"); key(input, "ArrowDown");
+  expect(document.getElementById(input.getAttribute("aria-activedescendant")!)!.textContent).toContain("alt.binaries.example");
+  expect(key(input, "Enter")).toBe(true);
+  expect(input.value).toBe("alt.binaries.example");
+  expect(options()).toEqual([]);
+  await act(async () => { vi.advanceTimersByTime(500); });
+  expect(search).toHaveBeenCalledTimes(1);
+  await click("Follow");
+  expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: "alt.binaries.example", followed: true });
+});
+
+it("takes the provider that has the suggested newsgroup, and closes the suggestions with Escape", async () => {
+  vi.useFakeTimers();
+  const client = new ApiClient();
+  vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ last_synced_utc: 1, total: 1,
+    items: [{ ...entry, group_id: null, group_name: "alt.binaries.example", endpoint_ids: ["4"] }] });
+  act(() => root.render(<GroupDirectory client={client} providers={[provider, { ...provider, endpoint_id: "4", name: "Second" }]}
+    refresh={vi.fn()} onJobChanged={vi.fn()} onBrowse={vi.fn()} onProviders={vi.fn()} onStatus={vi.fn()} />));
+  const input = host.querySelector<HTMLInputElement>('input[name="group"]')!;
+  const chosen = host.querySelector<HTMLSelectElement>('select[name="provider"]')!;
+  type(input, "example");
+  await act(async () => { vi.advanceTimersByTime(500); });
+  expect(host.querySelector('[role="option"]')!.textContent).toContain("Only on Second");
+  expect(key(input, "Escape")).toBe(true);
+  expect(host.querySelector('[role="option"]')).toBeNull();
+  expect(chosen.value).toBe("3");
+  key(input, "ArrowDown");
+  await act(async () => { vi.advanceTimersByTime(500); });
+  await act(async () => host.querySelector<HTMLElement>('[role="option"]')!.click());
+  expect(input.value).toBe("alt.binaries.example");
+  expect(chosen.value).toBe("4");
 });
 
 function withSchedule(client: ApiClient, change: Partial<WorkScheduleResponse> = {}) {

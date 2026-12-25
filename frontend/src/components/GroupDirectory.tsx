@@ -4,6 +4,7 @@ import type { DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, Newsgro
 import { useOperation } from "./FileDetails";
 import { formatUtc } from "./format";
 import { GroupHead } from "./GroupHead";
+import { GroupNameInput } from "./GroupNameInput";
 import { PillSelect } from "./PillSelect";
 
 type DirectoryOptions = Parameters<ApiClient["searchGroupDirectory"]>[0];
@@ -123,22 +124,23 @@ function AddByName({ client, providers, initialProvider, refresh, onJobChanged, 
   const op = useOperation();
   const [name, setName] = useState("");
   const [nameError, setNameError] = useState("");
+  const [chosenProvider, setChosenProvider] = useState(initialProvider);
+  const provider = providers.find(p => p.endpoint_id === chosenProvider) ?? providers[0];
   const [added, setAdded] = useState<NewsgroupDto | null>(null);
   const [started, setStarted] = useState(false);
   return <section className="panel" aria-labelledby={id}><h2 id={id}>Add a group by name</h2>
     {!providers.length ? <p>Add a provider before you follow a newsgroup. <button type="button" onClick={onProviders}>Provider settings</button></p>
       : <form aria-label="Add and follow a group" onSubmit={e => {
         e.preventDefault();
-        const data = new FormData(e.currentTarget);
         void op.run(async () => {
-          const { group } = await client.createGroup({ endpoint_id: String(data.get("provider")), group_name: name.trim(), followed: true });
+          const { group } = await client.createGroup({ endpoint_id: provider.endpoint_id, group_name: name.trim(), followed: true });
           setAdded(group); setStarted(false); setName(""); refresh();
         });
       }}><fieldset className="field-row" disabled={op.busy}>
-        <label>Provider<select name="provider" defaultValue={initialProvider}>{providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
-        <label>Newsgroup name<input name="group" value={name} aria-invalid={!!nameError || undefined}
-          aria-describedby={nameError ? id + "-error" : undefined} onInvalid={e => setNameError(e.currentTarget.validationMessage)}
-          onChange={e => { setName(e.target.value); setNameError(""); }} required pattern="\S+" placeholder="alt.binaries.example" /></label>
+        <label>Provider<select name="provider" value={provider.endpoint_id} onChange={e => setChosenProvider(e.target.value)}>{providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
+        <GroupNameInput client={client} providers={providers} value={name} invalid={!!nameError} describedBy={nameError ? id + "-error" : undefined}
+          onInvalid={setNameError} onChange={next => { setName(next); setNameError(""); }}
+          onPick={group => { if (!group.endpoint_ids.includes(provider.endpoint_id)) setChosenProvider(group.endpoint_ids.find(id => providers.some(p => p.endpoint_id === id))); }} />
         {nameError && <p id={id + "-error"} role="alert">{nameError}</p>}
         <button className="primary-btn">Follow</button></fieldset></form>}
     {added && <p role="status">{started ? "Crawling" : "Following"} {added.group_name}. <span className="row-inline">

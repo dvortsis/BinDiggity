@@ -99,7 +99,11 @@ describe("the crawl indicator", () => {
     const rail = finds("running", { headers: 900, posts: 700, photos: 1640, videos: 1, archives: 0, unidentified: 2 });
     const summary = summarizeCrawls([rail, finds("running", { headers: 5, photos: 60, archives: 3 }, "alt.binaries.test"),
       finds("succeeded", { headers: 9, photos: 5000 })]);
-    expect(summary.found).toBe("New: 1,700 photos, 1 video, 3 archives, 2 unidentified files");
+    expect(summary.finds).toEqual([{ kind: "photos", count: 1700, name: "new photos" }, { kind: "videos", count: 1, name: "new video" },
+      { kind: "archives", count: 3, name: "new archives" }, { kind: "unidentified", count: 2, name: "new unidentified files" }]);
+    expect(summary.nothingFound).toBe("");
+    expect(summarizeCrawls([finds("running", { headers: 80, photos: 0 })])).toMatchObject({ finds: [], nothingFound: "No new files yet" });
+    expect(summarizeCrawls([crawl("running", 0, null)])).toMatchObject({ finds: [], nothingFound: "" });
     expect(summary.lines[0]).toBe("alt.binaries.example: 10%, 10 of 100 headers, 1,640 new photos, 1 new video, 2 new unidentified files");
     expect(summarizeCrawls([rail, rail])).toMatchObject({ running: 2, groups: 1 });
     expect(foundText([finds("running", { headers: 0, photos: 0 })])).toBe("");

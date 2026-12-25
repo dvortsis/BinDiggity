@@ -1,0 +1,183 @@
+//! Stops reading the catalog for an answer that nobody waits for any more.
+//!
+//! Someone who switches to another list leaves the request for the last one behind. Its query
+//! would go on for seconds, and keep one of the few read connections and the disk from the list
+//! that they want to see now.
+use super::repository::persistence;
+use bindiggity_contracts::ContractError;
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+/// How often a thread that waits for something else looks whether its asker has left.
+pub(super) const LOOK: Duration = Duration::from_millis(25);
+
+thread_local! {
+    static CURRENT: RefCell<Option<Asker>> = const { RefCell::new(None) };
+}
+
+/// Whoever waits for an answer from the catalog.
+#[derive(Clone, Debug, Default)]
+pub struct Asker(Arc<AtomicBool>);
+
+impl Asker {
+    /// Nobody waits any more. What is read for this asker stops with an error.
+    pub fn leave(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn has_left(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// The asker that this thread works for. Work passed to another thread has to take it along.
+    pub fn current() -> Option<Self> {
+        CURRENT.with_borrow(Clone::clone)
+    }
+
+    /// Runs `work` for `asker`. Only for work that reads: it can end after any query.
+    pub fn during<T>(asker: Option<Self>, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Asker>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT.set(self.0.take());
+            }
+        }
+        let _restore = Restore(CURRENT.replace(asker));
+        work()
+    }
+
+    pub(super) fn check(asker: Option<&Self>) -> Result<(), ContractError> {
+        if asker.is_some_and(Self::has_left) {
+            return Err(persistence("nobody waits for this any more"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{
+        CatalogRuntimeConfig, SqliteCatalog, aggregate::Held, browse_tests::catalog,
+        repository::publication,
+    };
+    use rusqlite::Connection;
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    const LONG: Duration = Duration::from_secs(60);
+    /// Would take hours.
+    const ENDLESS: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n
+        WHERE i<1000000000000) SELECT count(*) FROM n";
+
+    fn count(db: &Connection, sql: &str) -> rusqlite::Result<i64> {
+        db.query_row(sql, [], |r| r.get(0))
+    }
+
+    /// Runs `work` for an asker who leaves after a moment, and returns when it has ended.
+    fn left_behind<T>(work: impl FnOnce() -> T) -> T {
+        let asker = Asker::default();
+        std::thread::scope(|scope| {
+            let leaving = asker.clone();
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                leaving.leave();
+            });
+            let started = Instant::now();
+            let result = Asker::during(Some(asker), work);
+            assert!(started.elapsed() < Duration::from_secs(20));
+            result
+        })
+    }
+
+    #[test]
+    fn a_query_stops_when_its_asker_leaves_and_the_connection_can_be_used_again() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        let stopped = left_behind(|| count(&cat.checkout_reader().unwrap(), ENDLESS));
+        assert_eq!(
+            stopped.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert!(Asker::current().is_none());
+        // Long enough for the check that ended the last query, on the same connection.
+        let numbers = ENDLESS.replace("1000000000000", "100000");
+        assert_eq!(
+            count(&cat.checkout_reader().unwrap(), &numbers).unwrap(),
+            100_000
+        );
+    }
+
+    #[test]
+    fn an_asker_who_left_does_not_wait_for_a_connection() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        let pool = 0..CatalogRuntimeConfig::default().read_pool_size;
+        let held: Vec<_> = pool.map(|_| cat.checkout_reader().unwrap()).collect();
+        assert!(left_behind(|| cat.checkout_reader().is_err()));
+        drop(held);
+        assert_eq!(
+            count(&cat.checkout_reader().unwrap(), "SELECT 1").unwrap(),
+            1
+        );
+    }
+
+    struct Number(i64);
+    impl Held for Number {
+        fn held_bytes(&self) -> usize {
+            8
+        }
+    }
+
+    fn endless(cat: &SqliteCatalog, wait: Duration) -> Result<bool, ContractError> {
+        let meta = cat.with_reader(|db| publication(db).map_err(persistence))?;
+        let found = cat.aggregates.get([7; 32], meta, wait, |db| {
+            count(db, ENDLESS).map(Number).map_err(persistence)
+        })?;
+        Ok(found.is_some())
+    }
+
+    #[test]
+    fn a_shared_result_is_given_up_when_the_last_asker_leaves() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        assert!(left_behind(|| endless(cat, LONG).is_err()));
+        // The one that was given up ends at once, and does not get into the way of the next.
+        let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
+        let next = (cat.aggregates).get([7; 32], meta, LONG, |_| Ok(Number(3)));
+        assert_eq!(next.unwrap().unwrap().value.0, 3);
+        assert_eq!(cat.aggregates.runs(), 2);
+    }
+
+    #[test]
+    fn a_shared_result_goes_on_for_those_who_stay() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
+        let (go, wait) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let stays = scope.spawn(|| {
+                (cat.aggregates).get([7; 32], meta.clone(), LONG, move |_| {
+                    let _ = wait.recv();
+                    Ok(Number(5))
+                })
+            });
+            while cat.aggregates.runs() == 0 {
+                std::thread::yield_now();
+            }
+            assert!(left_behind(|| endless(cat, LONG).is_err()));
+            go.send(()).unwrap();
+            let found = stays.join().unwrap().unwrap().unwrap();
+            assert_eq!(found.value.0, 5);
+        });
+        assert_eq!(cat.aggregates.runs(), 1);
+    }
+}

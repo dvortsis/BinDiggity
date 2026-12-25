@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
 import type { FileRowDto, PictureChoice, PictureSize, PlaybackPlanDto } from "../contracts";
-import { FileMetadata, fileName } from "../components/FileDetails";
+import { FileMetadata, fileName, stopWhenGone } from "../components/FileDetails";
 import { useReconnected } from "../components/connection";
 import { PauseIcon, PlayIcon } from "../components/Icons";
 import type { PlaybackPosition } from "./handoff";
@@ -65,7 +65,7 @@ function PhotoStage({ client, file, onSessionCheck }: MediaPlayerProps) {
   if (failure) return <div role="alert" className="media-failure"><p>Media unavailable.</p><StatusLine {...failure} />
     <button type="button" onClick={retry}>Retry media</button></div>;
   return <>
-    <img key={attempt} src={client.mediaUrl(file.file_id)} alt={fileName(file)} onLoad={() => setLoaded(true)} onError={() => {
+    <img key={attempt} ref={stopWhenGone} src={client.mediaUrl(file.file_id)} alt={fileName(file)} onLoad={() => setLoaded(true)} onError={() => {
       setFailure({ status: "failed" });
       onSessionCheck();
       void failureReason(client, file).then(reason => { if (live.current) setFailure(reason); });

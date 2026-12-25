@@ -87,7 +87,7 @@ entries:
   tests:
   - crates/engine/tests/large_downloads.rs::ranged_reads_of_a_huge_file_fetch_only_the_articles_they_touch
   - crates/engine/src/media/mod.rs::verified_range_skips_absent_nonoverlapping_article_and_handles_fallbacks
-  - crates/engine/src/media/mod.rs::cancelled_flight_releases_waiters_and_allows_retry
+  - crates/engine/src/media/mod.rs::a_waiter_takes_over_a_cancelled_flight
   gap: Concurrent requests for the same article in different ranges are not shown by a test to share one fetch.
 - id: MRC-008
   status: partial

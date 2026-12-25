@@ -7,6 +7,7 @@ import { countLabel, policyKey, rowKey, resolveSelectionFiles, useBrowsePage, ty
 import { downloadStatus, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { loadInView, takeTurns } from "./inView";
+import { hasPictures, isListThumbnails, LIST_THUMBNAILS, type ListThumbnails } from "./listThumbnails";
 import { ConfirmButton } from "./ConfirmButton";
 import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from "./clickActions";
 import { openMenu, openMenuBelow, usePageMenu } from "./contextMenu";
@@ -114,11 +115,11 @@ const COLUMNS: { id: string; label: string; field?: AttributeKey; first?: SortKe
   { id: "status", label: "Status", field: "completeness", first: "asc" }, { id: "actions", label: "Actions" },
 ];
 const VIEW_KEY = "bindiggity.browseView";
-function savedView(): { size: number; collapse: boolean } {
+function savedView(): { size: number; collapse: boolean; rows: ListThumbnails } {
   try {
-    const { size, collapse } = JSON.parse(localStorage.getItem(VIEW_KEY) ?? "{}") as { size?: unknown; collapse?: unknown };
-    return { size: typeof size === "number" && size >= 160 && size <= 340 ? size : 236, collapse: collapse === true };
-  } catch { return { size: 236, collapse: false }; }
+    const { size, collapse, rows } = JSON.parse(localStorage.getItem(VIEW_KEY) ?? "{}") as { size?: unknown; collapse?: unknown; rows?: unknown };
+    return { size: typeof size === "number" && size >= 160 && size <= 340 ? size : 236, collapse: collapse === true, rows: isListThumbnails(rows) ? rows : "none" };
+  } catch { return { size: 236, collapse: false, rows: "none" }; }
 }
 const MEDIA_ICONS: Record<ContentType, typeof ImageIcon> = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
 
@@ -138,8 +139,7 @@ function Thumb({ file, client, showIcons, width }: { file: FileRowDto; client: A
   return file.content_type === "videos" ? <VideoStill client={client} file={file} width={width}>{tile}</VideoStill> : tile;
 }
 
-/** Few at a time, so that the covers never hold every connection while the next files of the list are read.
- *  A request that was sent keeps its place until the server is done with it, also when its card has left the view. */
+/** Few at a time, so that the covers never hold every connection while the next files of the list are read. */
 const loadCover = takeTurns(3);
 
 /** Reads the first four permitted members while the card is in view, for the mosaic and its byline. */
@@ -152,7 +152,7 @@ function useSetSample(client: ApiClient, set: SetRowDto, root: React.RefObject<H
       hierarchy_keys: [], page_size: 4 };
     return loadInView(root.current, 150, (signal, done) => {
       const show = (files: FileRowDto[]) => { if (!signal.aborted) { done(); setSample(files); } };
-      loadCover(() => client.queryCatalog({ ast }), signal).then(
+      loadCover(() => client.queryCatalog({ ast }, signal), signal).then(
         result => show(result.items.filter((item): item is FileRowDto => "file_id" in item).slice(0, 4)), () => show([]));
     });
   }, [client, set.set_id, set.content_type, root]);
@@ -176,10 +176,10 @@ export function BrowseView(props: BrowseViewProps) {
   const [levels, setLevels] = useState(props.threadLevels ?? DEFAULT_THREAD_LEVELS);
   useEffect(() => { if (props.threadLevels) setLevels(props.threadLevels); }, [props.threadLevels]);
   const [allTypes, setAllTypes] = useState(false);
-  const [{ size, collapse }, setView] = useState(savedView);
+  const [{ size, collapse, rows }, setView] = useState(savedView);
   useEffect(() => {
-    try { localStorage.setItem(VIEW_KEY, JSON.stringify({ size, collapse })); } catch { /* Storage may be disabled. */ }
-  }, [size, collapse]);
+    try { localStorage.setItem(VIEW_KEY, JSON.stringify({ size, collapse, rows })); } catch { /* Storage may be disabled. */ }
+  }, [size, collapse, rows]);
   const [categoriesOpen, setCategoriesOpen] = useState(false);
   const [manifest, setManifest] = useState<FrozenManifest | null>(null);
   const merged = useRef<{ key: string; id: DecimalId } | null>(null);
@@ -198,6 +198,7 @@ export function BrowseView(props: BrowseViewProps) {
   return <section className="browse-workspace" aria-label="Browse">
     <QueryControls {...props} showContentTabs={showContentTabs} hierarchy={page.result?.hierarchy ?? []}
       thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
+      listThumbnails={rows} onListThumbnails={rows => setView(view => ({ ...view, rows }))}
       categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
       collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />
     <div {...panel}>
@@ -205,7 +206,7 @@ export function BrowseView(props: BrowseViewProps) {
       <Results key={snapshot + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice}
-        onSelectionChange={(projection, ids) => { lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids); }} collapse={collapse} size={size} manifest={manifest} onManifest={setManifest}
+        onSelectionChange={(projection, ids) => { lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids); }} collapse={collapse} size={size} rows={hasPictures(query.ast.content_type) ? rows : "none"} manifest={manifest} onManifest={setManifest}
         initialSelection={merged.current?.key === snapshot ? [merged.current.id] : lastSelectionScope.current === selectionScope ? [...(props.initialSelection ?? [])] : []}
         onMerged={(id, meta) => {
           // The results only start anew, and need the selection back, when a rule names one of the sets.
@@ -219,6 +220,8 @@ export function BrowseView(props: BrowseViewProps) {
 function Results(props: BrowseViewProps & {
   collapse: boolean;
   size: number;
+  /** The pictures in the rows of the list view. */
+  rows: ListThumbnails;
   manifest: FrozenManifest | null;
   onManifest: (manifest: FrozenManifest | null) => void;
   allTypes: boolean;
@@ -278,7 +281,8 @@ function Results(props: BrowseViewProps & {
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { selectionCallback.current?.(selectionProjection, selected); }, [selectionProjection, selected]);
   // The narrowest column the grid allows (`.items-grid` and `.items-gallery` in workspace.css).
-  const tileWidth = presentation === "gallery" ? props.size * 1.45 : props.size;
+  const tileWidth = presentation === "details" ? LIST_THUMBNAILS.find(({ id }) => id === props.rows)!.width :
+    presentation === "gallery" ? props.size * 1.45 : props.size;
   const visibleActive = items.some(r => rowKey(r) === active) ? active : items[0] && rowKey(items[0]);
   const pinned = entries.findIndex(entry => entryKey(entry) === visibleActive);
   const scopeGroup = query.ast.scope.scope === "group" ? props.groups.find(g => g.group_id === (query.ast.scope as { value: string }).value)?.group_name : undefined;
@@ -597,7 +601,9 @@ function Results(props: BrowseViewProps & {
       onFocus: () => { setActive(key); props.onActiveItem(item); },
       onKeyDown: (e: KeyboardEvent<HTMLElement>) => keydown(e, index) };
     if (presentation === "details") return <tr key={id} {...attrs} ref={cardRef as React.Ref<HTMLTableRowElement>}><td className="col-select">{check}</td>
-      <th scope="row"><span className="cell-name">{file ? <FileTypeIcon file={file} showIcons={props.showFileTypeIcons} /> : <LayersIcon />}{title}</span></th>
+      <th scope="row"><span className="cell-name">{props.rows !== "none" ? <span className="row-picture">{file ?? lead
+        ? <Thumb file={(file ?? lead)!} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} /> : <LayersIcon />}</span>
+        : file ? <FileTypeIcon file={file} showIcons={props.showFileTypeIcons} /> : <LayersIcon />}{title}</span></th>
       <td className="col-type">{type}</td><td className="col-size">{size ?? "—"}</td>
       <td className="col-posted" title={posted === null ? undefined : formatUtc(posted)}>{posted === null ? "—" : relativeAge(posted)}</td>
       <td className="col-sender" title={sender ?? undefined}>{sender ? senderName(sender) : set?.set_tag ?? "—"}</td>
@@ -665,12 +671,12 @@ function Results(props: BrowseViewProps & {
         <span><strong>{result.items.length ? `${first.toLocaleString()}–${last.toLocaleString()}` : "0"}</strong> of {countLabel({ ...result, total_distinct: Math.max(result.total_distinct, last) })} {result.total_distinct === 1 ? noun[0] : noun[1]}</span>}
         {result.pending && <span role="status">Counting…</span>}</div>
       {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
-        <table className="data-table results-table" aria-label="Browse results" aria-rowcount={entries.length + 1}>
+        <table className="data-table results-table" data-thumbnails={props.rows === "none" ? undefined : props.rows} aria-label="Browse results" aria-rowcount={entries.length + 1}>
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>
           <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} grouped={!!query.levels?.length} sort={query.ast.sort_keys[0]}
             onSort={key => props.onQueryChange({ ...query, ast: { ...query.ast, sort_keys: [key] } })}>
             {column.id === "select" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
-          <LongList kind="details" table items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned} /></table></div> :
+          <LongList key={props.rows} kind={"details/" + props.rows} table items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned} /></table></div> :
         <LongList kind={[presentation, query.ast.projection].join("/")} items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned}
           className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties} />}
       </div>}

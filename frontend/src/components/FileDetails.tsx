@@ -95,6 +95,12 @@ function usePhotoTurn(tile: RefObject<HTMLElement | null>, needed: boolean, sett
   return everywhere || turn;
 }
 
+/** For the `ref` of a picture. The browser would go on loading one that was taken off the page. */
+export function stopWhenGone(img: HTMLImageElement | null) {
+  // React lets go of the picture just before it takes it off.
+  return () => queueMicrotask(() => { if (img && !img.isConnected && !img.complete) img.removeAttribute("src"); });
+}
+
 /** `width` is about how wide the picture is shown, in CSS pixels. */
 export function PhotoThumbnail({ client, file, width }: { client: ApiClient; file: FileRowDto; width: number }) {
   const [failed, setFailed] = useState<readonly string[]>([]);
@@ -113,7 +119,7 @@ export function PhotoThumbnail({ client, file, width }: { client: ApiClient; fil
   if (unavailable) return <span ref={tile} className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span>;
   // Without a source the browser gives up the request, which leaves its place to a tile in view.
   return <span ref={tile} className="media-tile">
-    <img loading="lazy" className="photo-thumbnail" src={turn || loaded ? url : undefined} alt={fileName(file)} data-loaded={loaded || undefined}
+    <img ref={stopWhenGone} loading="lazy" className="photo-thumbnail" src={turn || loaded ? url : undefined} alt={fileName(file)} data-loaded={loaded || undefined}
       onLoad={() => setLoadedId(file.file_id)} onError={() => setFailed(urls => [...urls, url])} />
     {file.extension?.replace(/^\./, "").toLowerCase() === "gif" && <span className="badge tile-badge" aria-hidden="true">GIF</span>}
   </span>;

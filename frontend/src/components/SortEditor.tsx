@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from "react";
 import type { AttributeKey, MediaAttribute, SortKey } from "../contracts";
+import { MarkBox } from "./groupSelection";
 import { ChevronDownIcon, ChevronUpIcon, CloseIcon, PlusIcon } from "./Icons";
 import { isMediaAttribute, MEDIA_LABELS } from "./mediaFields";
 
@@ -55,6 +56,8 @@ export function SortEditor({ keys, mediaFields = [], onChange }: {
   const rows = keys.length ? keys : [DEFAULT_SORT];
   const available: AttributeKey[] = [...FIELDS, ...mediaFields];
   const unused = available.filter(field => !rows.some(key => key.field === field));
+  const first = rows.filter(key => key.null_ordering === "unknown_first").length;
+  const unknown = first === rows.length ? "all" : first ? "some" : "none";
   const update = (index: number, patch: Partial<SortKey>) => onChange(rows.map((key, i) => i === index ? { ...key, ...patch } : key));
   function move(from: number, to: number, control: string) {
     const next = [...rows];
@@ -67,7 +70,7 @@ export function SortEditor({ keys, mediaFields = [], onChange }: {
       const name = labelOf(key);
       const words = wordsFor(key.field);
       return <li key={key.field}>
-        <span className="sort-position">{index ? "Then" : "Sort"}</span>
+        <span className="sort-position">{index ? "Then by" : "Sort by"}</span>
         <select aria-label={index ? `Sort key ${index + 1}` : "Sort"} value={key.field}
           onChange={e => update(index, { field: e.target.value as AttributeKey })}>
           {[key.field, ...unused].sort((a, b) => available.indexOf(a) - available.indexOf(b)).map(field =>
@@ -75,9 +78,6 @@ export function SortEditor({ keys, mediaFields = [], onChange }: {
         <select aria-label={`${name} direction`} value={key.direction}
           onChange={e => update(index, { direction: e.target.value as SortKey["direction"] })}>
           <option value="asc">{words.asc}</option><option value="desc">{words.desc}</option></select>
-        <select aria-label={`${name} unknown values`} value={key.null_ordering}
-          onChange={e => update(index, { null_ordering: e.target.value as SortKey["null_ordering"] })}>
-          <option value="unknown_last">Unknown last</option><option value="unknown_first">Unknown first</option></select>
         {rows.length > 1 && <span className="sort-actions">
           <button type="button" className="icon-button" data-control="up" aria-label={`Move ${name} up`} disabled={!index}
             onClick={() => move(index, index - 1, "up")}><ChevronUpIcon size={16} /></button>
@@ -89,10 +89,12 @@ export function SortEditor({ keys, mediaFields = [], onChange }: {
         </span>}
       </li>;
     })}</ol>
-    <button type="button" disabled={rows.length >= MAX_SORT_KEYS || !unused.length}
+    <div className="sort-foot"><button type="button" className="quiet-btn" disabled={rows.length >= MAX_SORT_KEYS || !unused.length}
       onClick={() => {
         focusAfter.current = { index: rows.length, control: "field" };
-        onChange([...rows, { field: unused[0], direction: "asc", null_ordering: "unknown_last" }]);
-      }}><PlusIcon size={16} />Then sort by…</button>
+        onChange([...rows, { field: unused[0], direction: "asc", null_ordering: unknown === "all" ? "unknown_first" : "unknown_last" }]);
+      }}><PlusIcon size={16} />Add another</button>
+      <label className="check-row"><MarkBox mark={unknown} label="Unknown values first" title="Files without a value go to the top instead of the end."
+        onChange={first => onChange(rows.map(key => ({ ...key, null_ordering: first ? "unknown_first" : "unknown_last" })))} />Unknown values first</label></div>
   </div>;
 }
