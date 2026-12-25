@@ -3,6 +3,7 @@ import { type ApiClient, errorText } from "../api";
 import type { ArchiveEntryDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
+import { useReconnected } from "./connection";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
@@ -103,6 +104,7 @@ export function PhotoThumbnail({ client, file, width }: { client: ApiClient; fil
   const smaller = edge === 512 ? client.storedThumbnailUrl(file.file_id, 256) : wanted;
   const url = failed.includes(wanted) ? smaller : wanted;
   const unavailable = failed.includes(url);
+  useReconnected(() => { if (unavailable) setFailed([]); });
   const loaded = loadedId === file.file_id;
   const tile = useRef<HTMLSpanElement>(null);
   // A tile that already showed a picture is being looked at, so its next one does not wait.

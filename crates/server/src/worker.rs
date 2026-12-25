@@ -1,6 +1,7 @@
 //! Background durable-job execution runner for grouping, header crawls, and downloads.
 
 use crate::api::{AppState, sync_policy};
+use crate::connections::NetworkWaits;
 use crate::failure_text;
 use crate::sse::EventBus;
 use bindiggity_contracts::{
@@ -328,29 +329,17 @@ const MAX_CONCURRENT_CRAWLS: usize = 2;
 /// backoff below this is about an hour without any progress.
 const CRAWL_PATIENCE: i64 = 60;
 
-/// Pause before the next network claim after `failures` consecutive transient
-/// failures: 1 s, 2 s, 4 s ... capped at 60 s. Zero when the last job did not
-/// fail transiently.
-fn transient_backoff(failures: u32) -> Duration {
-    match failures {
-        0 => Duration::ZERO,
-        n => Duration::from_secs(1u64 << (n - 1).min(6)).min(Duration::from_secs(60)),
-    }
-}
-
 pub struct JobRunner {
-    state: std::sync::Weak<AppState>,
-    catalog: Arc<SqliteCatalog>,
-    events: Arc<EventBus>,
-    media_coordinator: Arc<MediaCoordinator>,
+    pub(crate) state: std::sync::Weak<AppState>,
+    pub(crate) catalog: Arc<SqliteCatalog>,
+    pub(crate) events: Arc<EventBus>,
+    pub(crate) media_coordinator: Arc<MediaCoordinator>,
     notify: Notify,
     claim_transition: Arc<Mutex<()>>,
     download_transition: RwLock<()>,
     cancels: Mutex<HashMap<JobId, Arc<CancelSignal>>>,
-    /// Consecutive pool jobs that ended in a transient remote failure.
-    transient_failures: AtomicU32,
-    /// No network job is claimed before this time.
-    network_resume: Mutex<Instant>,
+    /// What network jobs wait for after a failure that should pass.
+    waits: Mutex<NetworkWaits>,
     /// Jobs whose task has not ended yet, whatever their durable state says.
     active: Mutex<HashMap<JobId, JobKind>>,
     /// No job is claimed while the catalog cannot be written.
@@ -414,8 +403,7 @@ impl JobRunner {
             claim_transition: Arc::default(),
             download_transition: RwLock::new(()),
             cancels: Mutex::new(HashMap::new()),
-            transient_failures: AtomicU32::new(0),
-            network_resume: Mutex::new(Instant::now()),
+            waits: Mutex::default(),
             active: Mutex::default(),
             held: AtomicBool::new(false),
             removals: AtomicU32::new(0),
@@ -702,6 +690,8 @@ impl JobRunner {
     ) -> tokio::task::JoinHandle<()> {
         let runner = Arc::clone(self);
         tokio::spawn(async move {
+            let mut watch = tokio::task::JoinSet::new();
+            watch.spawn(Arc::clone(&runner).watch_connections(stopping.clone()));
             let mut tasks = tokio::task::JoinSet::new();
             while !stopping.load(Ordering::Acquire) {
                 let idle = match runner.claim(&stopping).await {
@@ -723,20 +713,21 @@ impl JobRunner {
         })
     }
 
-    /// Up to 5 s, or less when a provider backoff ends sooner.
+    /// Up to 5 s, or less when a pause after a failure ends sooner.
     fn idle_wait(&self) -> Duration {
         let poll = Duration::from_secs(5);
-        match self.network_backoff() {
-            Duration::ZERO => poll,
-            left => left.min(poll),
-        }
+        self.waits().next_end().map_or(poll, |left| left.min(poll))
     }
 
-    fn network_backoff(&self) -> Duration {
-        self.network_resume
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .saturating_duration_since(Instant::now())
+    pub(crate) fn waits(&self) -> std::sync::MutexGuard<'_, NetworkWaits> {
+        self.waits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The provider that a crawl reads from.
+    fn crawl_provider(&self, job: &DurableJob) -> Option<ProviderEndpointId> {
+        let req: CrawlRequest = serde_json::from_str(&job.payload_json).ok()?;
+        let (_, epoch) = req.target().ok()?;
+        Some(self.catalog.epoch_provider(epoch).ok()??.0)
     }
 
     /// Claim the oldest queued job that has a free slot for its kind. Only the
@@ -750,12 +741,15 @@ impl JobRunner {
         }
         let providers = self.media_coordinator.pools().len();
         let crawl_slots = MAX_CONCURRENT_CRAWLS + providers.saturating_sub(1);
-        let can_download = self.media_coordinator.has_storage_and_pools()
-            && !self.media_coordinator.queue_pools().is_empty();
+        let queue_pools = self.media_coordinator.queue_pools();
         // A transiently failed job is re-queued at once. Without a pause it would
-        // be re-claimed immediately and spend every attempt inside one outage.
-        let network_ready = self.network_backoff().is_zero();
-        let (busy, kinds): (Vec<_>, Vec<_>) = self.active().iter().map(|(&id, &k)| (id, k)).unzip();
+        // be re-claimed immediately. An outage holds only what needs that provider.
+        let held = self.held_now();
+        let can_download = self.media_coordinator.has_storage_and_pools()
+            && !held.downloads
+            && queue_pools.iter().any(|pool| !pool.is_unreachable());
+        let (mut busy, kinds): (Vec<_>, Vec<_>) =
+            self.active().iter().map(|(&id, &k)| (id, k)).unzip();
         let claimed = tokio::task::spawn_blocking(move || {
             let _guard = transition.lock().expect("claim transition lock");
             if stopping.load(Ordering::Acquire) {
@@ -770,10 +764,16 @@ impl JobRunner {
             if running(JobKind::GroupingRefresh) == 0 {
                 runnable_kinds.push(JobKind::GroupingRefresh);
             }
-            let held = ScheduleStore(&catalog)
-                .load()?
-                .holds_queue(crate::automation::now());
-            if network_ready && !held && !coordinator.is_offline()? {
+            let schedule = ScheduleStore(&catalog);
+            let quiet = schedule.load()?.holds_queue(crate::automation::now());
+            busy.extend(held.jobs);
+            if !held.providers.is_empty() {
+                busy.extend(schedule.open_scans()?.iter().filter_map(|scan| {
+                    let provider = scan.endpoint_id?;
+                    held.providers.contains(&provider).then_some(scan.job_id)
+                }));
+            }
+            if !quiet && !coordinator.is_offline()? {
                 if providers > 0 && running(JobKind::HeaderCrawl) < crawl_slots {
                     runnable_kinds.push(JobKind::HeaderCrawl);
                 }
@@ -1224,6 +1224,10 @@ impl JobRunner {
         }
         self.events
             .publish("job_updated", json!({"job_id":id,"state":"running"}));
+        let started = Instant::now();
+        let provider = (job.kind == JobKind::HeaderCrawl)
+            .then(|| self.crawl_provider(&job))
+            .flatten();
         let mut stopped_at = DownloadProgress::default();
         let (event, result) = match job.kind {
             JobKind::FileDownload => (
@@ -1283,6 +1287,10 @@ impl JobRunner {
                 let worked_before = job.kind == JobKind::HeaderCrawl
                     && store.get(id)?.is_some_and(|job| job.progress_done > 0);
                 let patience = if worked_before { CRAWL_PATIENCE } else { 0 };
+                // An outage is not the job's failure. It waits until the provider answers.
+                if transient && self.was_disrupted(id, provider, started) {
+                    store.refund_attempt(id)?;
+                }
                 let text = match job.kind {
                     JobKind::FileDownload if is_repair(&job) => failure_text::repair(&err),
                     JobKind::FileDownload => failure_text::download(&err, &stopped_at),
@@ -1291,15 +1299,7 @@ impl JobRunner {
                 store.fail_with_patience(id, class, &text, patience)?;
             }
         }
-        if transient {
-            let failures = self.transient_failures.fetch_add(1, Ordering::AcqRel) + 1;
-            *self
-                .network_resume
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Instant::now() + transient_backoff(failures);
-        } else {
-            self.transient_failures.store(0, Ordering::Release);
-        }
+        self.waits().finished(provider, transient);
         if let Some(current) = store.get(id)? {
             self.events
                 .publish("job_updated", json!({"job_id":id,"state":current.state}));
@@ -1402,21 +1402,6 @@ impl JobRunner {
             );
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod backoff_tests {
-    use super::transient_backoff;
-    use std::time::Duration;
-
-    #[test]
-    fn backoff_doubles_from_one_second_and_caps_at_a_minute() {
-        assert_eq!(transient_backoff(0), Duration::ZERO);
-        let secs: Vec<u64> = (1..=6).map(|n| transient_backoff(n).as_secs()).collect();
-        assert_eq!(secs, [1, 2, 4, 8, 16, 32]);
-        assert_eq!(transient_backoff(7), Duration::from_secs(60));
-        assert_eq!(transient_backoff(u32::MAX), Duration::from_secs(60));
     }
 }
 

@@ -236,6 +236,9 @@ impl MediaCoordinator {
         if pools.is_empty() {
             return Ok(Some(PrefetchHold::NoProvider));
         }
+        if pools.iter().all(|pool| pool.is_unreachable()) {
+            return Ok(Some(PrefetchHold::ProviderErrors));
+        }
         if self.foreground_active() > 0
             || pools.iter().any(|pool| {
                 let load = pool.load();
@@ -297,8 +300,16 @@ impl MediaCoordinator {
             })),
             () = self.prefetch.unwanted(self, file_id) => None,
         };
+        let outage = self
+            .background_pools()
+            .iter()
+            .all(|pool| pool.is_unreachable());
         let mut state = self.prefetch.lock();
         match outcome {
+            // It goes on when the connection is back, without a pause of its own.
+            Some(Err(_)) if outage => {
+                state.tried.remove(&file_id);
+            }
             Some(Ok(bytes)) => {
                 state.failures = 0;
                 state.ready.insert(file_id, bytes.len() as u64);

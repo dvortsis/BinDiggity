@@ -4,6 +4,7 @@ import type { DecimalId, FileRowDto } from "../contracts";
 import { thumbnailEdge } from "./FileDetails";
 import { PlayIcon } from "./Icons";
 import { loadInView, takeTurns } from "./inView";
+import { useReconnected } from "./connection";
 import { formatDuration } from "./mediaFields";
 
 /** The server makes two at a time. More requests would only hold the browser's few connections. */
@@ -14,6 +15,8 @@ export function VideoStill({ client, file, width, children }: { client: ApiClien
   const tile = useRef<HTMLSpanElement>(null);
   const [still, setStill] = useState<VideoStillData & { fileId: DecimalId } | null>(null);
   const edge = thumbnailEdge(width);
+  const [attempt, setAttempt] = useState(0);
+  useReconnected(() => { if (still?.fileId !== file.file_id) setAttempt(n => n + 1); });
   useEffect(() => {
     if (!tile.current || typeof IntersectionObserver === "undefined") return;
     return loadInView(tile.current, 300, (signal, done) => {
@@ -23,7 +26,7 @@ export function VideoStill({ client, file, width, children }: { client: ApiClien
         setStill({ ...next, fileId: file.file_id });
       }, () => { /* The placeholder stays. */ });
     });
-  }, [client, file.file_id, edge]);
+  }, [client, file.file_id, edge, attempt]);
   useEffect(() => () => { if (still) URL.revokeObjectURL(still.url); }, [still]);
   return <span ref={tile} className="media-tile" data-medium="videos" aria-hidden="true">
     {children}

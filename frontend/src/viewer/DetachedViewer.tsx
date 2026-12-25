@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { DecimalId, FileRowDto } from "../contracts";
 import { MediaViewerDialog } from "../components/MediaViewerDialog";
+import { announceReconnected } from "../components/connection";
 import { ItemMenusProvider } from "../components/itemMenus";
 import { useUndoNotice } from "../components/UndoToast";
 import { fileName } from "../components/FileDetails";
@@ -37,6 +38,9 @@ export function DetachedViewer({ id, client, onExpired }: { id: string; client: 
     if (typeof EventSource === "undefined") return;
     const events = new EventSource("/api/v1/events", { withCredentials: true });
     events.addEventListener("revoked", onExpired);
+    events.addEventListener("connection_updated", event => {
+      if ((JSON.parse((event as MessageEvent<string>).data) as { regained?: boolean }).regained) announceReconnected();
+    });
     return () => events.close();
   }, [onExpired]);
   useEffect(() => { if (title) document.title = title + " · BinDiggity"; }, [title]);
