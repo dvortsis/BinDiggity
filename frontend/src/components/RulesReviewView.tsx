@@ -44,6 +44,7 @@ function describe(expr: MemberExpr): string {
   const amount = (value: number) => p.field === "size_bytes" ? value / 1_000_000 + " MB" : p.field === "post_date_utc" ? formatUtc(value) : String(value);
   switch (p.op) {
     case "contains": return `${field} contains “${p.value}”`;
+    case "matches": return `${field} matches “${p.value}”`;
     case "eq": {
       const known: Record<string, string> | undefined = p.field === "content_type" || p.field === "completeness" ? choices[p.field] : undefined;
       return `${field} is ${known?.[p.value]?.toLowerCase() ?? `“${p.value}”`}`;
