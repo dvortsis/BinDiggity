@@ -328,14 +328,11 @@ async fn work_waits_for_the_connection_and_goes_on_without_help() {
         jobs.push(f.start_download(&format!("photo-{file}.jpg")).await);
     }
     jobs.push(f.start_crawl(0).await);
-    // Three attempts with pauses of 1, 2 and 4 s used to be all that a job got.
+    // Everything waits, however long it takes, because an outage uses up no attempts.
     tokio::time::sleep(Duration::from_secs(9)).await;
     for id in &jobs {
         let job = f.job(id).await;
-        assert!(
-            job["state"] == "queued" || job["state"] == "running",
-            "{job}"
-        );
+        assert!(job["state"] == "queued" && job["attempts"] == 0, "{job}");
     }
     assert!(f.is_reported_lost(0).await);
 
