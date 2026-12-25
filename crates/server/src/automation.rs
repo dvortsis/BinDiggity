@@ -231,35 +231,43 @@ impl BlockCleanup {
 
     /// Call after the new rules are in force. Protected files and changed files are kept.
     pub(crate) fn finish(self, state: &AppState) {
-        let blocked: Vec<_> = self
-            .unblocked
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, file)| state.auth.is_file_blocked(*file))
-            .collect();
-        let Some(root) = state
-            .media_coordinator
-            .storage_root()
-            .filter(|_| !blocked.is_empty())
-        else {
-            return;
-        };
-        let mut deleted = HashSet::new();
-        let mut kept = HashSet::new();
-        for (copy, file) in blocked {
-            match PolicyEngine(&state.catalog).delete_local_copy(&root, copy) {
-                Ok(_) => deleted.insert(file),
-                Err(err) => {
-                    tracing::warn!(file_id = %file, error = %err, "kept the local copy of a blocked file");
-                    kept.insert(file)
-                }
-            };
-        }
-        state.events.publish(
-            "blocked_copies_deleted",
-            json!({"deleted_files":deleted.len(),"kept_files":kept.len()}),
-        );
+        delete_blocked_copies(state, self.unblocked.unwrap_or_default());
     }
+}
+
+/// Deletes those of the downloaded copies whose file is blocked now. Protected files and
+/// changed files are kept. Returns how many files lost their copies and how many kept some.
+pub(crate) fn delete_blocked_copies(
+    state: &AppState,
+    copies: impl IntoIterator<Item = (i64, FileId)>,
+) -> (u64, u64) {
+    let blocked: Vec<_> = copies
+        .into_iter()
+        .filter(|(_, file)| state.auth.is_file_blocked(*file))
+        .collect();
+    let Some(root) = state
+        .media_coordinator
+        .storage_root()
+        .filter(|_| !blocked.is_empty())
+    else {
+        return (0, 0);
+    };
+    let mut deleted = HashSet::new();
+    let mut kept = HashSet::new();
+    for (copy, file) in blocked {
+        match PolicyEngine(&state.catalog).delete_local_copy(&root, copy) {
+            Ok(_) => deleted.insert(file),
+            Err(err) => {
+                tracing::warn!(file_id = %file, error = %err, "kept the local copy of a blocked file");
+                kept.insert(file)
+            }
+        };
+    }
+    state.events.publish(
+        "blocked_copies_deleted",
+        json!({"deleted_files":deleted.len(),"kept_files":kept.len()}),
+    );
+    (deleted.len() as u64, kept.len() as u64)
 }
 
 /// Refuses network tests while the user has stopped network work.

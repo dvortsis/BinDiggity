@@ -13,7 +13,7 @@ use bindiggity_contracts::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const AXES: [&str; 5] = ["hide", "block", "auto_delete", "protect", "group_exclude"];
@@ -367,19 +367,85 @@ pub enum CategoryPolicyMode {
     Combined,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct CategoryPolicyRequest {
     pub action: String,
-    #[serde(deserialize_with = "deserialize_category_predicates")]
+    #[serde(default, deserialize_with = "deserialize_category_predicates")]
     pub predicates: Vec<MemberExpr>,
     #[serde(default)]
     pub mode: CategoryPolicyMode,
+    /// Exactly these files in place of predicates, for a group that no predicate can name.
+    #[serde(default)]
+    pub file_ids: Vec<FileId>,
+    /// With `block`: also deletes the downloaded copies of files that are blocked then.
+    #[serde(default)]
+    pub delete_local_copies: bool,
+}
+
+/// What a category rule would cover.
+#[derive(Debug, Serialize)]
+pub struct CategoryPolicyPlan {
+    pub affected_files: u64,
+    pub local_copies_count: u64,
+    pub local_copies_bytes: u64,
+    /// Copies of protected files, which are kept.
+    pub protected_copies: u64,
+}
+
+/// A rule for each file. More than this makes the rules slow to go through.
+pub const MAX_FILE_RULES: usize = 10_000;
+
+impl CategoryPolicyRequest {
+    /// The predicates as one. `None` when the request names files.
+    fn union(&self) -> Result<Option<MemberExpr>, ContractError> {
+        if self.file_ids.is_empty() {
+            return category_union(&self.predicates).map(Some);
+        }
+        if !self.predicates.is_empty() {
+            return Err(invalid("give predicates or files, not both"));
+        }
+        if self.file_ids.len() > MAX_FILE_RULES {
+            return Err(invalid(format!(
+                "this group has {} files, and at most {MAX_FILE_RULES} can be hidden or blocked one by one",
+                self.file_ids.len()
+            )));
+        }
+        Ok(None)
+    }
+}
+
+/// Adds a block rule for each predicate that has none yet. The caller raises the policy generation.
+pub(crate) fn add_block_rules(
+    tx: &Connection,
+    predicates: &[MemberExpr],
+) -> Result<Vec<bindiggity_contracts::PolicyRuleId>, ContractError> {
+    let mut added = Vec::new();
+    for predicate in predicates {
+        let json = serde_json::to_string(predicate).map_err(persistence)?;
+        parse_predicate_rule(&json)?;
+        let new = tx
+            .execute(
+                "INSERT INTO policy_rules(axis,target_kind,predicate_json,enabled,rule_revision)
+                 SELECT 'block','predicate',?1,1,1 WHERE NOT EXISTS(SELECT 1 FROM policy_rules
+                 WHERE enabled AND axis='block' AND target_kind='predicate' AND predicate_json=?1)",
+                [json],
+            )
+            .map_err(persistence)?;
+        if new > 0 {
+            added.push(bindiggity_contracts::PolicyRuleId(tx.last_insert_rowid()));
+        }
+    }
+    Ok(added)
 }
 
 #[derive(Debug, Serialize)]
 pub struct CategoryPolicyOutcome {
     pub rule_ids: Vec<bindiggity_contracts::PolicyRuleId>,
     pub affected_files: u64,
+    /// Files whose downloaded copies were deleted, when that was asked for.
+    pub deleted_copies: u64,
+    /// Files with copies that stay on disk, because they are protected, changed or in use.
+    pub kept_copies: u64,
     pub meta: QueryPublicationMeta,
 }
 
@@ -596,18 +662,20 @@ impl PolicyEngine<'_> {
         if !matches!(req.action.as_str(), "hide" | "block") {
             return Err(invalid("category action must be hide or block"));
         }
-        let union = category_union(&req.predicates)?;
-        let predicates = match req.mode {
-            CategoryPolicyMode::Combined => std::slice::from_ref(&union),
-            CategoryPolicyMode::PerCategory => &req.predicates,
+        let union = req.union()?;
+        let predicates = match (&union, req.mode) {
+            (Some(union), CategoryPolicyMode::Combined) => std::slice::from_ref(union),
+            _ => &req.predicates[..],
         };
         let mut handle = self.0.lock()?;
         let tx = handle
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let affected_files =
-            crate::query::predicate_match_count(&tx, &union).map_err(persistence)?;
+        let affected_files = match &union {
+            Some(union) => crate::query::predicate_match_count(&tx, union).map_err(persistence)?,
+            None => req.file_ids.len() as u64,
+        };
         let mut rule_ids = Vec::new();
         for p in predicates {
             let json = serde_json::to_string(p).map_err(persistence)?;
@@ -615,14 +683,112 @@ impl PolicyEngine<'_> {
             tx.execute("INSERT INTO policy_rules(axis,target_kind,predicate_json,enabled,rule_revision) VALUES(?1,'predicate',?2,1,1)",params![req.action,json]).map_err(persistence)?;
             rule_ids.push(bindiggity_contracts::PolicyRuleId(tx.last_insert_rowid()));
         }
+        for file in &req.file_ids {
+            // Undoing this must not take away a rule from before.
+            let new = tx
+                .prepare_cached(
+                    "INSERT INTO policy_rules(axis,target_kind,target_id,enabled,rule_revision)
+                     SELECT ?1,'logical_file',file_id,1,1 FROM files WHERE file_id=?2
+                     AND NOT EXISTS(SELECT 1 FROM policy_rules WHERE enabled AND axis=?1
+                         AND target_kind='logical_file' AND target_id=?2)",
+                )
+                .and_then(|mut q| q.execute(params![req.action, file.get()]))
+                .map_err(persistence)?;
+            if new > 0 {
+                rule_ids.push(bindiggity_contracts::PolicyRuleId(tx.last_insert_rowid()));
+            }
+        }
         bump_policy_generation(&tx)?;
         let meta = publication_meta(&tx)?;
         tx.commit().map_err(persistence)?;
         Ok(CategoryPolicyOutcome {
             rule_ids,
             affected_files,
+            deleted_copies: 0,
+            kept_copies: 0,
             meta,
         })
+    }
+
+    /// The downloaded copies of files that a category covers.
+    pub fn category_copies(
+        &self,
+        req: &CategoryPolicyRequest,
+    ) -> Result<Vec<LocalCopyRow>, ContractError> {
+        let union = req.union()?;
+        let named: BTreeSet<FileId> = req.file_ids.iter().copied().collect();
+        let mut copies = self.0.list_local_copies()?;
+        let db = self.0.checkout_reader()?;
+        let mut covered: BTreeMap<FileId, bool> = BTreeMap::new();
+        for copy in &copies {
+            let file = copy.file_id;
+            if covered.contains_key(&file) {
+                continue;
+            }
+            let covers = match &union {
+                Some(union) => !crate::query::predicate_matching_file_ids(&db, union, Some(file))
+                    .map_err(persistence)?
+                    .is_empty(),
+                None => named.contains(&file),
+            };
+            covered.insert(file, covers);
+        }
+        copies.retain(|copy| covered[&copy.file_id]);
+        Ok(copies)
+    }
+
+    /// Counts what a category rule covers, before it is made.
+    pub fn plan_category_policy(
+        &self,
+        req: &CategoryPolicyRequest,
+    ) -> Result<CategoryPolicyPlan, ContractError> {
+        let copies = self.category_copies(req)?;
+        let db = self.0.checkout_reader()?;
+        let mut plan = CategoryPolicyPlan {
+            affected_files: match req.union()? {
+                Some(union) => {
+                    crate::query::predicate_match_count(&db, &union).map_err(persistence)?
+                }
+                None => req.file_ids.len() as u64,
+            },
+            local_copies_count: 0,
+            local_copies_bytes: 0,
+            protected_copies: 0,
+        };
+        for copy in copies {
+            if evaluate_permissions(&db, copy.file_id)?.protected {
+                plan.protected_copies += 1;
+            } else {
+                plan.local_copies_count += 1;
+                plan.local_copies_bytes += copy.byte_size;
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Removes the rules that one action made. Returns how many there still were.
+    pub fn delete_rules(
+        &self,
+        rules: &[bindiggity_contracts::PolicyRuleId],
+    ) -> Result<(usize, QueryPublicationMeta), ContractError> {
+        let mut h = self.0.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let mut deleted = 0;
+        for rule in rules {
+            deleted += tx
+                .prepare_cached("DELETE FROM policy_rules WHERE rule_id=?")
+                .and_then(|mut q| q.execute([rule.get()]))
+                .map_err(persistence)?;
+        }
+        if deleted > 0 {
+            bump_policy_generation(&tx)?;
+        }
+        let meta = publication_meta(&tx)?;
+        tx.commit().map_err(persistence)?;
+        Ok((deleted, meta))
     }
 
     pub fn create_rule(
@@ -1650,6 +1816,7 @@ mod tests {
                 .map(|id| hundred_patterns(&format!("named-{id}.")))
                 .collect(),
             mode,
+            ..Default::default()
         };
         for mode in [
             CategoryPolicyMode::Combined,

@@ -818,6 +818,8 @@ async fn authenticates_before_extracting_phase_five_requests() {
         ("POST", "query/facets"),
         ("POST", "query/thread-nodes"),
         ("POST", "categories/policy"),
+        ("POST", "categories/policy/plan"),
+        ("POST", "categories/policy/undo"),
         ("POST", "categories/delete/plan"),
         ("POST", "categories/delete/execute"),
         ("GET", "settings/ui-preferences"),
@@ -1765,6 +1767,37 @@ async fn contextual_facets_thread_pages_and_bulk_category_actions() {
         .await;
     c.succeeded(&download["jobs"][0]["job_id"]).await;
     assert_eq!(c.get(&format!("/api/v1/media/{id}")).await.status, 200);
+    let block = json!({"action":"block","file_ids":[file["file_id"]],"delete_local_copies":true});
+    let plan = c
+        .api("POST", "categories/policy/plan", Some(block.clone()), 200)
+        .await;
+    assert_eq!(
+        plan,
+        json!({"affected_files":1,"local_copies_count":1,"local_copies_bytes":3,"protected_copies":0})
+    );
+    let copy = f.root.path().join("downloads/category/one.jpg");
+    assert!(copy.is_file());
+    let made = c.api("POST", "categories/policy", Some(block), 200).await;
+    assert_eq!(
+        (&made["deleted_copies"], &made["kept_copies"]),
+        (&json!(1), &json!(0))
+    );
+    assert!(!copy.exists());
+    assert_eq!(c.get(&format!("/api/v1/media/{id}")).await.status, 403);
+    let rules = json!({"rule_ids": made["rule_ids"]});
+    let undone = c
+        .api("POST", "categories/policy/undo", Some(rules), 200)
+        .await;
+    assert_eq!(undone["deleted"], 1);
+    let download = c
+        .api(
+            "POST",
+            "downloads",
+            Some(json!({"file_id":file["file_id"],"dest_rel_path":"category/one.jpg"})),
+            201,
+        )
+        .await;
+    c.succeeded(&download["jobs"][0]["job_id"]).await;
     f.state.media.insert_bytes(id, vec![1, 2, 3]);
     let mut delete = json!({"scope":scope,"content_type":"photos","predicates":[{"node":"leaf","value":{"op":"eq","field":"filename","value":name}}]});
     let plan = c

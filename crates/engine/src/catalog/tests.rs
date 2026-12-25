@@ -1580,6 +1580,7 @@ fn browse_threads_and_facets_see_committed_data_while_writer_is_active() {
         within: vec![],
     };
     let facets = FacetQueryRequest {
+        without_sizes: false,
         scope: ast.scope,
         content_type: Some(ast.content_type),
         member_selector: None,

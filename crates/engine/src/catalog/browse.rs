@@ -1041,7 +1041,7 @@ impl PopulationSpec {
         };
         let groupings: Vec<_> = keys.iter().map(|&k| Grouping::Attribute(k)).collect();
         let (mut pop, source) = self.build(drive)?;
-        let (total, buckets) = pop.tally(db, &source, &groupings)?;
+        let (total, buckets) = pop.tally(db, &source, &groupings, None)?;
         let hierarchy = buckets
             .into_iter()
             .map(|mut buckets| {

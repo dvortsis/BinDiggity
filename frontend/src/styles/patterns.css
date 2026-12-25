@@ -40,7 +40,7 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .confirm-box > span:first-child { white-space: normal; }
 /* A confirmation that destroys nothing is a caution, not a danger. */
 .confirm-box:not(:has(.danger-btn)) { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 35%, var(--surface)); }
-:is(.form-actions, .row-actions, .job-actions):has(> .confirm-box) > :not(.confirm-box, [role="alert"]) { display: none; }
+:is(.form-actions, .row-actions, .job-actions, .dialog-actions):has(> .confirm-box) > :not(.confirm-box, [role="alert"]) { display: none; }
 .row-actions:has(> .confirm-box) { flex: 1 1 100%; }
 
 /* ---- Rows: a line between rows, none after the last one, actions kept together at the end. ---- */

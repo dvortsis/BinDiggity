@@ -12,7 +12,7 @@ use super::{
     browse::{FileBrowseRequest, PopulationSpec, ScopeSize, file_rows},
     grouped::{BucketOrder, Grouping},
     interface::CatalogFileRow,
-    posted_size::POSTED_BYTES,
+    posted_size::{SizeProgress, Sizer},
     repository::{persistence, publication},
     threaded::{ThreadGroupKey, ThreadLevelSpec, ThreadPathSegment, ThreadSortBy},
 };
@@ -88,6 +88,8 @@ pub struct GroupedPage {
     pub total_is_exact: bool,
     /// The list is still being made. Ask again for it.
     pub pending: bool,
+    /// Sizes of some files are still being added up. Ask again for them.
+    pub sizes_pending: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -164,6 +166,7 @@ struct GroupedList {
     outer: Vec<Group>,
     inner: Vec<Group>,
     sections: Vec<Section>,
+    sizes: SizeProgress,
 }
 
 impl Held for GroupedList {
@@ -354,6 +357,7 @@ fn build(
     spec: &PopulationSpec,
     levels: &[ThreadLevelSpec],
     sort: &[SortKey],
+    sizer: &mut Sizer<'_>,
 ) -> Result<GroupedList, ContractError> {
     let drive = match ScopeSize::read(db, &spec.scope, spec.content_type)? {
         Some(size) => size.drive(db, spec.search_phrase.as_deref())?,
@@ -382,7 +386,7 @@ fn build(
         ),
     };
     let sql = format!(
-        "{} SELECT f.file_id,f.known_bytes,f.post_date_utc,{order_column},{POSTED_BYTES}{keys} FROM {source} f {order_by}",
+        "{} SELECT f.file_id,f.known_bytes,f.post_date_utc,{order_column}{keys} FROM {source} f {order_by}",
         pop.sql
     );
     let mut found: Vec<Level> = levels.iter().map(|l| Level::new(l.key)).collect();
@@ -397,10 +401,11 @@ fn build(
                 "too many files to group; choose one newsgroup or add a filter".into(),
             ));
         }
-        let size = Size::of(
-            row.get(1).map_err(persistence)?,
-            row.get(4).map_err(persistence)?,
-        );
+        let id = row.get(0).map_err(persistence)?;
+        let size = match row.get(1).map_err(persistence)? {
+            Some(known) => Size::of(Some(known), None),
+            None => Size::of(None, sizer.size(id)?),
+        };
         let posted = row.get(2).map_err(persistence)?;
         let sorted: Option<i64> = row.get(3).map_err(persistence)?;
         let mut order = match (number, sorted) {
@@ -413,7 +418,7 @@ fn build(
         let mut path = [0u32; MAX_LEVELS];
         for (index, level) in found.iter_mut().enumerate() {
             let value = row
-                .get_ref(index + 5)
+                .get_ref(index + 4)
                 .and_then(|v| Ok(v.as_str_or_null()?))
                 .map_err(persistence)?;
             let parent = if index == 0 { 0 } else { path[index - 1] };
@@ -448,11 +453,11 @@ fn build(
             outer: path[0],
             inner: path[1],
             order,
-            id: row.get(0).map_err(persistence)?,
+            id,
         });
     }
     drop(rows);
-    arrange(files, found, levels)
+    arrange(files, found, levels, sizer.progress)
 }
 
 /// Sorts the groups and then the files, and notes where each group begins.
@@ -460,6 +465,7 @@ fn arrange(
     mut files: Vec<Row>,
     mut found: Vec<Level>,
     levels: &[ThreadLevelSpec],
+    sizes: SizeProgress,
 ) -> Result<GroupedList, ContractError> {
     let mut second = (found.len() > 1).then(|| found.remove(1));
     let mut first = found.pop();
@@ -534,6 +540,7 @@ fn arrange(
         outer,
         inner,
         sections,
+        sizes,
     })
 }
 
@@ -715,6 +722,13 @@ fn check(options: &GroupedOptions) -> Result<(), ContractError> {
     super::threaded::check_path(&options.within)
 }
 
+struct Found {
+    list: Arc<GroupedList>,
+    /// Whether it was made from the current revision.
+    exact: bool,
+    sizes_pending: bool,
+}
+
 impl SqliteCatalog {
     #[allow(clippy::type_complexity)]
     fn grouped_list(
@@ -722,14 +736,7 @@ impl SqliteCatalog {
         req: &FileBrowseRequest<'_>,
         options: &GroupedOptions,
         wait: Duration,
-    ) -> Result<
-        (
-            PopulationSpec,
-            QueryPublicationMeta,
-            Option<(Arc<GroupedList>, bool)>,
-        ),
-        ContractError,
-    > {
+    ) -> Result<(PopulationSpec, QueryPublicationMeta, Option<Found>), ContractError> {
         check(options)?;
         let (mut spec, _, meta) = {
             let reader = self.checkout_reader()?;
@@ -757,15 +764,20 @@ impl SqliteCatalog {
             // Rejects what cannot be sorted by before the work begins.
             let _ = group_scalar(key.field);
         }
+        let sizes = Arc::clone(&self.posted_sizes);
         let found = self.aggregates.get(key, meta.clone(), wait, move |db| {
-            build(db, &owned, &levels, &sort)
+            let mut sizer = Sizer::hurried(db, &sizes)?;
+            build(db, &owned, &levels, &sort, &mut sizer)
         })?;
-        let revision = meta.catalog_revision;
-        Ok((
-            spec,
-            meta,
-            found.map(|f| (f.value, f.meta.catalog_revision == revision)),
-        ))
+        let found = match found {
+            Some(found) => Some(Found {
+                sizes_pending: self.sizes_pending(&spec, &meta, &key, found.value.sizes)?,
+                exact: found.meta.catalog_revision == meta.catalog_revision,
+                list: found.value,
+            }),
+            None => None,
+        };
+        Ok((spec, meta, found))
     }
 
     /// One page of a grouped list. A page holds as many files and closed groups as the
@@ -789,7 +801,12 @@ impl SqliteCatalog {
         {
             return Err(ContractError::StaleRevision);
         }
-        let Some((list, exact)) = found else {
+        let Some(Found {
+            list,
+            exact,
+            sizes_pending,
+        }) = found
+        else {
             return Ok(GroupedPage {
                 next_cursor: Some(
                     req.cursor
@@ -803,6 +820,7 @@ impl SqliteCatalog {
                 groups: 0,
                 total_is_exact: false,
                 pending: true,
+                sizes_pending: false,
             });
         };
         let (start, shown) = match &cursor {
@@ -870,6 +888,7 @@ impl SqliteCatalog {
             groups: list.outer.len() as u64,
             total_is_exact: exact,
             pending: false,
+            sizes_pending,
         })
     }
 
@@ -882,7 +901,7 @@ impl SqliteCatalog {
         group: &[String],
     ) -> Result<Option<Vec<FileId>>, ContractError> {
         let (spec, _, found) = self.grouped_list(&req, options, LIST_WAIT)?;
-        let Some((list, _)) = found else {
+        let Some(Found { list, .. }) = found else {
             return Ok(None);
         };
         let mut ids = Vec::new();

@@ -1,4 +1,4 @@
-use super::{aggregate::Held, posted_size::POSTED_BYTES, repository::persistence};
+use super::{aggregate::Held, posted_size::Sizer, repository::persistence};
 use crate::query::{self, QueryInputs};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, params_from_iter, types::Value};
@@ -399,12 +399,14 @@ impl Population {
         next
     }
 
-    /// Count the files of `source` and bucket them by every key in one scan.
+    /// Count the files of `source` and bucket them by every key in one scan. Without a sizer,
+    /// files whose own size is not known count as unknown.
     pub fn tally(
         &mut self,
         db: &Connection,
         source: &str,
         keys: &[Grouping],
+        mut sizer: Option<&mut Sizer<'_>>,
     ) -> Result<(u64, Vec<Vec<Bucket>>), ContractError> {
         if keys.is_empty() {
             return Ok((self.count(db, source)?, Vec::new()));
@@ -414,7 +416,7 @@ impl Population {
             .map(|&key| format!(",{}", self.key_expression(key)))
             .collect();
         let sql = format!(
-            "{} SELECT f.known_bytes,f.post_date_utc,{POSTED_BYTES}{columns} FROM {source} f",
+            "{} SELECT f.known_bytes,f.post_date_utc,f.file_id{columns} FROM {source} f",
             self.sql
         );
         let mut stmt = db.prepare(&sql).map_err(persistence)?;
@@ -430,7 +432,10 @@ impl Population {
             total += 1;
             let bytes: Option<i64> = row.get(0).map_err(persistence)?;
             let date: Option<i64> = row.get(1).map_err(persistence)?;
-            let posted: Option<i64> = row.get(2).map_err(persistence)?;
+            let posted = match (&mut sizer, bytes) {
+                (Some(sizer), None) => sizer.size(row.get(2).map_err(persistence)?)?,
+                _ => None,
+            };
             let add = |tally: &mut Tally| {
                 tally.files += 1;
                 tally.unknown_sizes += u64::from(bytes.or(posted).is_none());

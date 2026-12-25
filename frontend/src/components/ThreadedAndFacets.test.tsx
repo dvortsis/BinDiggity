@@ -3,10 +3,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../api";
 import { branchForBucket, buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type FacetBucketDto, type FileRowDto,
-  type PolicyRuleDto, type ThreadGroupKey, type ThreadNodesResponse } from "../contracts";
+  type PolicyRuleDto, type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesResponse } from "../contracts";
 import { ContentTabs, type BrowseQuery } from "./BrowseQueryControls";
 import { BrowseView, type BrowseViewProps } from "./BrowseView";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
+import { GroupSort } from "./GroupSort";
+import { GROUP_LABELS, levelFor, levelInstead } from "./grouping";
 import { RulesReviewView } from "./RulesReviewView";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 
@@ -15,11 +17,16 @@ const query: BrowseQuery = { ast: buildDefaultQueryAst("archives"), phrase: "", 
 const file: FileRowDto = { file_id: "5", display_filename: "sample.zip", content_type: "archives",
   extension: "zip", normalized_sender: "alice", normalized_subject: null, post_date_utc: 100,
   known_bytes: 1200, completeness: "structurally_complete", availability: "available" };
-const client = new ApiClient();
+// The client keeps the trees that were read, so each test has its own.
+let client = new ApiClient();
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  client = new ApiClient();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  // jsdom has no modal dialogs.
+  HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
+  HTMLDialogElement.prototype.close ??= function () { this.open = false; };
   host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -85,56 +92,59 @@ async function facets() {
 it("filters a union in Sets and undoes every created hide rule", async () => {
   const { onRefresh, onQueryChange, q } = await facets();
   const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["8", "9223372036854775806"], affected_files: 6, meta });
-  const remove = vi.spyOn(client, "deletePolicy").mockResolvedValue({ deleted: true });
+  const remove = vi.spyOn(client, "undoCategoryPolicy").mockResolvedValue({ deleted: 2, meta });
   await click("Filter selected");
   expect(onQueryChange).toHaveBeenCalledWith({ ...q, branch: { node: "or", value: predicates } });
   await click("Hide zip, par2");
   expect(apply).toHaveBeenCalledWith({ action: "hide", predicates, mode: "per_category" });
   await click("Undo");
-  expect(remove.mock.calls.map(([id]) => String(id))).toEqual(["8", "9223372036854775806"]);
+  expect(remove).toHaveBeenCalledExactlyOnceWith(["8", "9223372036854775806"]);
   expect(onRefresh).toHaveBeenCalledTimes(2);
 });
 
-it("confirms a multi-category block before applying rules", async () => {
+it("shows what a block covers, and deletes downloads only when that is ticked and confirmed", async () => {
   const { onRefresh } = await facets();
-  const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["4", "5"], affected_files: 3, meta });
+  const plan = vi.spyOn(client, "planCategoryPolicy").mockResolvedValue({ affected_files: 3, local_copies_count: 2, local_copies_bytes: 2000, protected_copies: 1 });
+  const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["4", "5"], affected_files: 3, deleted_copies: 1, kept_copies: 1, meta });
   await click("Block zip, par2");
-  expect(apply).not.toHaveBeenCalled();
-  await click("Confirm Block selected");
-  expect(apply).toHaveBeenCalledWith({ action: "block", predicates, mode: "per_category" });
+  expect(plan).toHaveBeenCalledExactlyOnceWith({ action: "block", predicates });
+  expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["3", "2 (2 KB)"]);
+  expect(host.querySelector<HTMLInputElement>("dialog input")?.checked).toBe(false);
+  await click("Cancel");
+  await click("Block zip, par2"); await click("Block");
+  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category" });
   expect(onRefresh).toHaveBeenCalledOnce();
+
+  await check("Select zip"); await check("Select par2");
+  await click("Block zip, par2"); await check("Also delete downloaded files on disk");
+  await click("Block and delete downloads");
+  expect(host.textContent).toContain("Delete 2 downloaded copies (2 KB) from disk? They cannot be brought back.");
+  expect(apply).toHaveBeenCalledOnce();
+  await click("Confirm Block and delete downloads");
+  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: true });
+  expect(host.textContent).toContain("Deleted the downloads of 1 file, and kept those of 1");
 });
 
 it("replans category deletion when options change and executes only the reviewed plan", async () => {
-  const proto = HTMLDialogElement.prototype;
-  const shim = !proto.showModal;
-  if (shim) {
-    proto.showModal = function () { this.open = true; };
-    proto.close = function () { this.open = false; };
-  }
-  try {
-    const { onRefresh, queryFacets, q } = await facets();
-    const plan = vi.spyOn(client, "planCategoryDelete").mockImplementation(async req => ({
-      matching_files: 5, eligible_files: req.include_protected ? 5 : 4, skipped_protected_files: req.include_protected ? 0 : 1,
-      local_copies_count: 2, local_copies_bytes: 2000, affected_sets: 3, orphan_articles: 9,
-    }));
-    const execute = vi.spyOn(client, "executeCategoryDelete").mockResolvedValue({ deleted_files: 5, deleted_articles: 9, deleted_sets: 1, skipped_protected_files: 0, meta });
-    await click("Delete zip, par2");
-    expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["4", "5", "1", "2 (2 KB)", "3", "9"]);
-    await click("Delete files");
-    await check("Include protected files"); await check("Also delete downloaded files on disk");
-    const expected = { content_type: "archives", scope: q.ast.scope, predicates, include_protected: true, delete_local_copies: true };
-    expect(plan).toHaveBeenLastCalledWith(expected);
-    await click("Delete files");
-    expect(execute).not.toHaveBeenCalled();
-    await click("Confirm Delete files");
-    expect(execute).toHaveBeenCalledWith({ ...expected, confirmed: true });
-    expect(host.querySelector("dialog")).toBeNull();
-    expect(onRefresh).toHaveBeenCalledOnce();
-    expect(queryFacets).toHaveBeenCalledTimes(3);
-  } finally {
-    if (shim) { Reflect.deleteProperty(proto, "showModal"); Reflect.deleteProperty(proto, "close"); }
-  }
+  const { onRefresh, queryFacets, q } = await facets();
+  const plan = vi.spyOn(client, "planCategoryDelete").mockImplementation(async req => ({
+    matching_files: 5, eligible_files: req.include_protected ? 5 : 4, skipped_protected_files: req.include_protected ? 0 : 1,
+    local_copies_count: 2, local_copies_bytes: 2000, affected_sets: 3, orphan_articles: 9,
+  }));
+  const execute = vi.spyOn(client, "executeCategoryDelete").mockResolvedValue({ deleted_files: 5, deleted_articles: 9, deleted_sets: 1, skipped_protected_files: 0, meta });
+  await click("Delete zip, par2");
+  expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["4", "5", "1", "2 (2 KB)", "3", "9"]);
+  await click("Delete files");
+  await check("Include protected files"); await check("Also delete downloaded files on disk");
+  const expected = { content_type: "archives", scope: q.ast.scope, predicates, include_protected: true, delete_local_copies: true };
+  expect(plan).toHaveBeenLastCalledWith(expected);
+  await click("Delete files");
+  expect(execute).not.toHaveBeenCalled();
+  await click("Confirm Delete files");
+  expect(execute).toHaveBeenCalledWith({ ...expected, confirmed: true });
+  expect(host.querySelector("dialog")).toBeNull();
+  expect(onRefresh).toHaveBeenCalledOnce();
+  expect(queryFacets).toHaveBeenCalledTimes(3);
 });
 
 function branches(key: ThreadGroupKey, value: string): ThreadNodesResponse {
@@ -145,6 +155,45 @@ const leaves: ThreadNodesResponse = { kind: "files", meta, branches: [], files: 
 const threadProps = () => ({ client, query, selected: new Set<string>(), known: new Map(), onSelectBranch: vi.fn(), onToggle: vi.fn(), onPreview: vi.fn(), onInspect: vi.fn(),
   onInspectSet: vi.fn(), onRefresh: vi.fn(), onThreadLevelsChange: vi.fn() });
 const items = () => Array.from(host.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+
+it("hides, blocks and deletes any level of the tree", async () => {
+  const props = { ...threadProps(), onUndoNotice: vi.fn(), onStatus: vi.fn(), query: { ...query, phrase: "sample" } };
+  const alice = branchForBucket("sender", "alice")!;
+  const node = (key: ThreadGroupKey, value: string, change: object) => {
+    const page = branches(key, value);
+    Object.assign(page.branches[0], change);
+    return page;
+  };
+  vi.spyOn(client, "queryThreadNodes").mockImplementation(async req => [() => node("sender", "alice", { predicate: alice }),
+    () => node("subject_pattern", "harbour view", { predicate: null }), () => node("extension", "", { value: null, label: "Unknown", predicate: null })][req.path.length]());
+  await render(<ThreadedBrowseView {...props} threadLevels={(["sender", "subject_pattern", "extension"] as const).map(key => ({ ...DEFAULT_THREAD_LEVELS[0], key }))} />);
+  await key(items()[0], "ArrowRight"); await key(items()[1], "ArrowRight");
+  const path = [{ key: "sender", value: "alice", set_id: null }, { key: "subject_pattern", value: "harbour view", set_id: null }, { key: "extension", value: null, set_id: null }];
+  const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["4"], affected_files: 3, meta });
+  const archives = branchForBucket("content_type", "archives");
+
+  await click("Hide harbour view", items()[1]);
+  const [{ predicates: made }] = apply.mock.lastCall!;
+  expect(made).toEqual([{ node: "and", value: [{ node: "and", value: [alice, expect.objectContaining({ node: "leaf" })] }, archives] }]);
+  // No filter can name files without an extension, so the rule lists them.
+  const list = vi.spyOn(client, "queryGroupedFiles").mockResolvedValue(["5", "6"]);
+  await click("Hide Unknown", items()[2]);
+  expect(list).toHaveBeenCalledWith(expect.objectContaining({ search_phrase: "sample" }), expect.objectContaining({ within: path }), []);
+  expect(apply).toHaveBeenLastCalledWith({ action: "hide", predicates: [], file_ids: ["5", "6"], mode: "per_category" });
+
+  // The deletion covers what the list shows, and does not wait until that is counted.
+  vi.spyOn(client, "planCategoryDelete").mockReturnValue(new Promise(() => {}));
+  const execute = vi.spyOn(client, "executeCategoryDelete").mockResolvedValue({ deleted_files: 3, deleted_articles: 9, deleted_sets: 1, skipped_protected_files: 0, meta });
+  await click("Delete harbour view", items()[1]);
+  expect(host.querySelector("dialog")?.textContent).not.toContain("Block sender");
+  await click("Cancel");
+  await click("Delete alice", items()[0]); await check("Block sender"); await click("Delete files");
+  expect(host.querySelector("dialog")?.textContent).toContain("Delete all matching files, about 3, before they are counted? Files that are protected or downloaded are kept.");
+  await click("Confirm Delete files");
+  expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ confirmed: true, predicates: [], within: path.slice(0, 1), search_phrase: "sample",
+    include_protected: false, delete_local_copies: false, block_predicates: [alice] }));
+  expect(props.onStatus).toHaveBeenLastCalledWith("Deleted 3 files and blocked alice.");
+});
 
 it("lazily expands multiple levels, navigates to leaves and reuses cached children", async () => {
   const props = threadProps();
@@ -177,12 +226,12 @@ it("requeries the ordered pipeline using move buttons, Alt+arrows and the all-ty
   expect(props.onThreadLevelsChange.mock.lastCall?.[0].map((l: { key: string }) => l.key)).toEqual(expected);
   expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected);
   await click("Move Group up");
-  expect(read.mock.lastCall?.[0].levels).toEqual(DEFAULT_THREAD_LEVELS);
+  await vi.waitFor(() => expect(read.mock.lastCall?.[0].levels).toEqual(DEFAULT_THREAD_LEVELS));
   host.querySelector('.level-editor')!.removeAttribute('popover'); // jsdom keeps closed popovers hidden and unfocusable.
   const pill = host.querySelector<HTMLElement>('[aria-label="Group level"]')!;
   act(() => pill.focus()); await key(pill, "ArrowDown", true);
   expect(document.activeElement).toBe(pill);
-  expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected);
+  await vi.waitFor(() => expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected));
   await check("Include all file types");
   expect(read.mock.lastCall?.[0]).toMatchObject({ path: [], content_type: null });
 });
@@ -195,6 +244,33 @@ it("discards child pages from a newer publication and restarts at the root", asy
   await click("Expand old");
   expect(items().map(el => el.getAttribute("aria-label"))).toEqual(["current"]);
   expect(read.mock.calls.map(([r]) => r.path.length)).toEqual([0, 1, 0]);
+});
+
+it("keeps the tree and what is open in it when a filter is used and cleared", async () => {
+  let answer: (() => void) | undefined;
+  const read = vi.spyOn(client, "queryThreadNodes").mockImplementation(async request => {
+    const filtered = !!request.search_phrase;
+    if (filtered && !request.path.length) await new Promise<void>(done => { answer = done; });
+    return request.path.length ? { ...leaves, files: [{ ...leaves.files[0], display_filename: filtered ? "found.zip" : "sample.zip" }] } : branches("group_name", "alt.samples");
+  });
+  const props = { ...threadProps(), threadLevels: [DEFAULT_THREAD_LEVELS[0]] };
+  const names = () => items().map(row => row.getAttribute("aria-label"));
+  await render(<ThreadedBrowseView {...props} />);
+  await click("Expand alt.samples");
+  expect(names()).toEqual(["alt.samples", "sample.zip"]);
+
+  await render(<ThreadedBrowseView {...props} query={{ ...props.query, phrase: "found" }} />);
+  // The rows from before stay in view, but nothing can act on them.
+  expect(names()).toEqual(["alt.samples", "sample.zip"]);
+  expect(host.querySelector('[role="tree"]')!.hasAttribute("inert")).toBe(true);
+  await act(async () => answer!());
+  expect(names()).toEqual(["alt.samples", "found.zip"]);
+  expect(host.querySelector('[role="tree"]')!.hasAttribute("inert")).toBe(false);
+
+  read.mockImplementation(() => new Promise(() => {}));
+  await render(<ThreadedBrowseView {...props} />);
+  expect(names()).toEqual(["alt.samples", "sample.zip"]);
+  expect(host.querySelector('[role="tree"]')!.hasAttribute("inert")).toBe(false);
 });
 
 it("appends a branch cursor page without replacing its siblings or refetching the root", async () => {
@@ -262,4 +338,20 @@ it("keeps singleton and set identities distinct and confirms a frozen local-copy
   expect(execute).not.toHaveBeenCalled();
   await click("Delete copies"); expect(execute).toHaveBeenCalledWith("13", { confirmed: true });
   expect(onRefresh).toHaveBeenCalledOnce(); expect(host.querySelector(".bulk-question")).toBeNull();
+});
+
+it("sorts groups at all levels or at one, and keeps that order when the attribute changes", async () => {
+  const levels = DEFAULT_THREAD_LEVELS.slice(0, 2), onChange = vi.fn();
+  const select = async (label: string, value: string) => {
+    const input = Array.from(host.querySelectorAll("label")).find(l => l.firstChild?.textContent?.trim() === label)!.querySelector("select")!;
+    await act(async () => { input.value = value; input.dispatchEvent(new Event("change", { bubbles: true })); });
+    return onChange.mock.lastCall![0] as ThreadLevelSpec[];
+  };
+  await render(<GroupSort levels={levels} onChange={onChange} />);
+  const all = await select("All levels", "most");
+  expect(all.map(level => [level.key, level.sort_by, level.direction])).toEqual(levels.map(level => [level.key, "count", "desc"]));
+  const one = await select(GROUP_LABELS[levels[1].key], "name_down");
+  expect(one).toEqual([levels[0], { ...levels[1], sort_by: "label", direction: "desc" }]);
+  expect(levelInstead(all[0], "extension")).toEqual({ key: "extension", sort_by: "count", direction: "desc" });
+  expect(levelInstead(levelFor("group_name"), "sender")).toEqual(levelFor("sender"));
 });

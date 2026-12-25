@@ -132,6 +132,7 @@ fn media_facet_thread_and_hierarchy_buckets_match_their_predicates() {
     let response = c
         .compute_facets(
             &FacetQueryRequest {
+                without_sizes: false,
                 scope: QueryScope::FollowedGroups,
                 content_type: Some(ContentType::Videos),
                 member_selector: None,

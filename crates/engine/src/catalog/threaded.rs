@@ -1,7 +1,9 @@
 use super::{
     AggregateWait, SqliteCatalog,
+    aggregate::Held,
     browse::{Cursor, PopulationSpec, ScopeSize},
     grouped::{Bucket, BucketOrder, Grouping, Population, sort_buckets},
+    posted_size::{SizeProgress, Sizer},
     read::content_type,
     repository::{persistence, publication},
 };
@@ -9,6 +11,7 @@ use crate::query::{Drive, PopulationMode};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, functions::FunctionFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// The largest page a tree level returns, the same as the largest one the interface offers.
 const MAX_PAGE: u32 = 5_000;
@@ -118,6 +121,9 @@ pub struct ThreadNodesResponse {
     /// Counts are still being computed. Ask again for them.
     #[serde(default)]
     pub pending: bool,
+    /// Sizes of some files are still being added up. Ask again for them.
+    #[serde(default)]
+    pub sizes_pending: bool,
     /// False while `total_distinct` is an upper bound or from an earlier revision.
     #[serde(default = "exact")]
     pub total_is_exact: bool,
@@ -186,17 +192,29 @@ impl ThreadNodesRequest {
 }
 
 /// Every branch of one level, in display order.
+struct Branches {
+    buckets: Vec<Bucket>,
+    sizes: SizeProgress,
+}
+
+impl Held for Branches {
+    fn held_bytes(&self) -> usize {
+        self.buckets.held_bytes()
+    }
+}
+
 fn branches(
     db: &Connection,
     spec: &PopulationSpec,
     level: &ThreadLevelSpec,
-) -> Result<Vec<Bucket>, ContractError> {
+    mut sizer: Sizer<'_>,
+) -> Result<Branches, ContractError> {
     let drive = match ScopeSize::read(db, &spec.scope, spec.content_type)? {
         Some(size) => size.drive(db, spec.search_phrase.as_deref())?,
         None => Drive::Files,
     };
     let (mut pop, source) = spec.build(drive)?;
-    let (_, mut results) = pop.tally(db, &source, &[level.key.into()])?;
+    let (_, mut results) = pop.tally(db, &source, &[level.key.into()], Some(&mut sizer))?;
     let mut buckets = results.pop().unwrap_or_default();
     let order = match level.sort_by {
         ThreadSortBy::Count => BucketOrder::Files,
@@ -205,7 +223,10 @@ fn branches(
         ThreadSortBy::TotalBytes => BucketOrder::Bytes,
     };
     sort_buckets(&mut buckets, order, level.direction == SortDirection::Desc);
-    Ok(buckets)
+    Ok(Branches {
+        buckets,
+        sizes: sizer.progress,
+    })
 }
 
 fn branch_nodes(
@@ -430,7 +451,8 @@ impl SqliteCatalog {
         let spec = req.spec(inline_predicate_rules);
         let (kind, total_distinct, nodes, files) =
             if let Some(level) = req.levels.get(req.path.len()) {
-                let buckets = branches(&tx, &spec, level)?;
+                let sizer = Sizer::patient(&tx, &self.posted_sizes)?;
+                let buckets = branches(&tx, &spec, level, sizer)?.buckets;
                 let nodes = branch_nodes(level.key, &buckets, limit, offset);
                 ("branches", buckets.len() as u64, nodes, vec![])
             } else {
@@ -451,6 +473,7 @@ impl SqliteCatalog {
             branches: nodes,
             files,
             pending: false,
+            sizes_pending: false,
             total_is_exact: true,
         })
     }
@@ -513,6 +536,7 @@ impl SqliteCatalog {
                 branches: vec![],
                 files,
                 pending: summary.pending,
+                sizes_pending: false,
                 total_is_exact: summary.total_is_exact,
             });
         };
@@ -535,7 +559,7 @@ impl SqliteCatalog {
                 }
                 Some(
                     self.aggregates
-                        .snapshot::<Vec<Bucket>>(&key, c.revision)
+                        .snapshot::<Branches>(&key, c.revision)
                         .ok_or(ContractError::StaleRevision)?,
                 )
             }
@@ -549,8 +573,9 @@ impl SqliteCatalog {
                     wait.large
                 };
                 let level = level.clone();
+                let (owned, sizes) = (spec.clone(), Arc::clone(&self.posted_sizes));
                 self.aggregates.get(key, meta.clone(), wait, move |db| {
-                    branches(db, &spec, &level)
+                    branches(db, &owned, &level, Sizer::hurried(db, &sizes)?)
                 })?
             }
         };
@@ -564,10 +589,12 @@ impl SqliteCatalog {
                 branches: vec![],
                 files: vec![],
                 pending: true,
+                sizes_pending: false,
                 total_is_exact: false,
             });
         };
-        let total = found.value.len() as u64;
+        let total = found.value.buckets.len() as u64;
+        let sizes_pending = self.sizes_pending(&spec, &meta, &key, found.value.sizes)?;
         let end = offset.saturating_add(limit);
         Ok(ThreadNodesResponse {
             total_distinct: total,
@@ -576,9 +603,10 @@ impl SqliteCatalog {
                 format!("{r}:{p}:{end}")
             }),
             kind: "branches".into(),
-            branches: branch_nodes(level.key, &found.value, limit, offset),
+            branches: branch_nodes(level.key, &found.value.buckets, limit, offset),
             files: vec![],
             pending: false,
+            sizes_pending,
             total_is_exact: found.meta.catalog_revision == meta.catalog_revision,
             meta: found.meta,
         })

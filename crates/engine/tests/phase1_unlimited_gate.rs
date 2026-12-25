@@ -90,6 +90,7 @@ fn wal_readers_browse_facets_and_threads_during_crawl() {
     )
     .unwrap();
     let facets = FacetQueryRequest {
+        without_sizes: false,
         scope: ast.scope.clone(),
         content_type: Some(ast.content_type),
         member_selector: None,
