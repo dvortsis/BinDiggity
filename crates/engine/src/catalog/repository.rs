@@ -74,6 +74,7 @@ pub struct SqliteCatalog {
     readers: Mutex<Readers>,
     readers_changed: Condvar,
     pub(super) aggregates: super::aggregate::Aggregates,
+    pub(super) directory: super::directory_list::DirectoryCache,
     /// Held while something writes a second copy of the whole catalog.
     copying: Mutex<()>,
     /// `WRITABLE`, `COMPACTING` or `CLOSED`.
@@ -730,6 +731,7 @@ impl SqliteCatalog {
             copying: Mutex::new(()),
             writing: AtomicU8::new(WRITABLE),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
+            directory: Default::default(),
             config,
         })
     }
@@ -1658,6 +1660,8 @@ impl SqliteCatalog {
             }
         };
         tx.commit().map_err(persistence)?;
+        // The provider's newsgroups went with it.
+        self.directory.changed();
         Ok(outcome)
     }
 
