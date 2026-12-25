@@ -14,7 +14,7 @@ use bindiggity_engine::media::{
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use support::{Posted, Server, Synthetic, register_synthetic, temp_root};
@@ -29,6 +29,8 @@ struct Engine {
     /// Inputs from memory, until they are reported gone.
     held: Mutex<Vec<Weak<Vec<u8>>>>,
     fails: bool,
+    /// Makes no picture while this is set.
+    waits: AtomicBool,
 }
 
 impl PlaybackEngine for Engine {
@@ -54,6 +56,9 @@ impl PlaybackEngine for Engine {
         _: bool,
         _: Duration,
     ) -> Result<Vec<u8>, ContractError> {
+        while self.waits.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let mut bytes = Vec::new();
         match input {
             MediaInput::Memory(memory) => {
@@ -328,7 +333,11 @@ async fn two_videos_are_read_at_a_time_and_an_unwanted_one_is_dropped() {
         }
     };
     let server = Server::start(Duration::ZERO, Arc::new(body)).await;
-    let fx = Fixture::new("still_two", Engine::default(), Some(&server));
+    let engine = Engine {
+        waits: AtomicBool::new(true),
+        ..Default::default()
+    };
+    let fx = Fixture::new("still_two", engine, Some(&server));
     let ids: Vec<FileId> = files
         .iter()
         .zip(1..)
@@ -336,22 +345,34 @@ async fn two_videos_are_read_at_a_time_and_an_unwanted_one_is_dropped() {
         .collect();
     fx.videos();
 
-    let tasks: Vec<_> = ids
-        .iter()
-        .map(|&id| {
-            let media = fx.media.clone();
-            tokio::spawn(async move { media.get_or_create_thumbnail(id, 256).await })
-        })
-        .collect();
+    let start = |&id: &FileId| {
+        let media = fx.media.clone();
+        tokio::spawn(async move { media.get_or_create_thumbnail(id, 256).await })
+    };
+    let bodies = || server.stats.bodies.load(Ordering::SeqCst);
+    let first: Vec<_> = ids[..2].iter().map(start).collect();
+    let fetched = async {
+        while bodies() < 16 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), fetched)
+        .await
+        .expect("the first two are fetched");
     // The last ones wait behind the first two, and are scrolled away meanwhile.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    for task in &tasks[2..] {
+    let last: Vec<_> = ids[2..].iter().map(start).collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for task in &last {
         task.abort();
     }
-    for task in tasks.into_iter().take(2) {
+    for task in last {
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+    fx.engine.waits.store(false, Ordering::SeqCst);
+    for task in first {
         task.await.unwrap().unwrap();
     }
-    assert_eq!(server.stats.bodies.load(Ordering::SeqCst), 16);
+    assert_eq!(bodies(), 16);
     // Two articles of each video at a time.
     assert!(most.load(Ordering::SeqCst) <= 4);
 }
