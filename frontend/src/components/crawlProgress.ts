@@ -10,8 +10,10 @@ export interface CrawlSummary {
   percent: number | null;
   /** The newsgroups that they read. Each provider has its own crawl of a group. */
   groups: number;
-  /** The new files that the running crawls found, in short. */
-  found: string;
+  /** The new files that the running crawls found, by kind. */
+  finds: CrawlFind[];
+  /** What to say while they have read something and found nothing. Empty otherwise. */
+  nothingFound: string;
   /** One line for each running crawl. */
   lines: string[];
 }
@@ -30,6 +32,14 @@ const KINDS = [["photos", "new photo"], ["videos", "new video"], ["archives", "n
 /** What only a recrawl can report: in any other crawl, most parts belong to files that it found itself. */
 const REPAIRS = [["parts", "missing part"], ["identified", "newly identified file"]] as const;
 
+export type FindKind = (typeof KINDS | typeof REPAIRS)[number][0];
+export interface CrawlFind {
+  kind: FindKind;
+  count: number;
+  /** Its words for this count, such as "new photos". */
+  name: string;
+}
+
 /** Whether a crawl reads headers on record again, to find missing posts. */
 export function isRecrawl(job: DurableJobDto): boolean {
   if (job.kind !== "header_crawl") return false;
@@ -45,18 +55,35 @@ function outcomeOf(job: DurableJobDto): Outcome | null {
   } catch { return null; }
 }
 
-function findsText(outcomes: readonly Outcome[], { ended, recrawl }: { ended: boolean; recrawl: boolean }): string {
-  const sum = (key: string) => outcomes.reduce((total, one) => total + (Number(one[key]) || 0), 0);
-  if (!sum("headers")) return "";
-  return [...KINDS, ...(recrawl ? REPAIRS : [])].map(([key, name]) => [sum(key), name] as const).filter(([count]) => count > 0)
-    .map(([count, name]) => `${count.toLocaleString()} ${name}${count === 1 ? "" : "s"}`).join(", ")
-    || (recrawl ? ended ? "Nothing was missing" : "Nothing missing so far" : ended ? "No new files" : "No new files yet");
+/** Headers that a crawl has read, without those that its provider lacks. */
+export function headersRead(job: DurableJobDto): number {
+  return Number(outcomeOf(job)?.headers) || 0;
 }
+
+const sumOf = (outcomes: readonly Outcome[], key: string) => outcomes.reduce((total, one) => total + (Number(one[key]) || 0), 0);
+
+function findsIn(outcomes: readonly Outcome[], recrawl: boolean): CrawlFind[] {
+  return [...KINDS, ...(recrawl ? REPAIRS : [])].map(([kind, name]) => ({ kind, count: sumOf(outcomes, kind), name }))
+    .filter(find => find.count > 0).map(find => find.count === 1 ? find : { ...find, name: find.name + "s" });
+}
+
+function nothingText(outcomes: readonly Outcome[], { ended, recrawl }: { ended: boolean; recrawl: boolean }): string {
+  if (!sumOf(outcomes, "headers")) return "";
+  return recrawl ? ended ? "Nothing was missing" : "Nothing missing so far" : ended ? "No new files" : "No new files yet";
+}
+
+function findsText(outcomes: readonly Outcome[], kind: { ended: boolean; recrawl: boolean }): string {
+  if (!sumOf(outcomes, "headers")) return "";
+  return findsIn(outcomes, kind.recrawl).map(({ count, name }) => `${count.toLocaleString()} ${name}`).join(", ") || nothingText(outcomes, kind);
+}
+
+const outcomesOf = (jobs: readonly DurableJobDto[]) => jobs.map(outcomeOf).filter(one => one !== null);
+const allRecrawl = (jobs: readonly DurableJobDto[]) => jobs.length > 0 && jobs.every(isRecrawl);
 
 /** The new files that these crawls found together, such as "640 new photos, 31 new videos".
  *  Empty until one has read something. `ended` is for crawls that find nothing more. */
 export function foundText(jobs: readonly DurableJobDto[], ended = false): string {
-  return findsText(jobs.map(outcomeOf).filter(one => one !== null), { ended, recrawl: jobs.length > 0 && jobs.every(isRecrawl) });
+  return findsText(outcomesOf(jobs), { ended, recrawl: allRecrawl(jobs) });
 }
 
 /** What a recrawl found, for one that is known without its job. */
@@ -66,17 +93,19 @@ export function recrawlText(outcome: object, ended: boolean): string {
 const share = (done: number, total: number) => Math.floor(Math.min(1, done / total) * 100);
 const known = (job: DurableJobDto) => job.progress_total !== null && job.progress_total > 0;
 
-/** The running crawls together, for the indicator in the top bar. */
+/** The running crawls together, for the indicator in the top bar and the counts in the bottom bar. */
 export function summarizeCrawls(jobs: readonly DurableJobDto[] | null): CrawlSummary {
   const crawls = (jobs ?? []).filter(job => job.kind === "header_crawl");
   const running = crawls.filter(job => job.state === "running");
   const done = running.reduce((sum, job) => sum + job.progress_done, 0);
   const total = running.length && running.every(known) ? running.reduce((sum, job) => sum + job.progress_total!, 0) : null;
+  const outcomes = outcomesOf(running), recrawl = allRecrawl(running);
+  const finds = findsIn(outcomes, recrawl);
   return {
     running: running.length, queued: crawls.filter(job => job.state === "queued").length, done, total,
     percent: total === null ? null : share(done, total),
     groups: new Set(running.map(groupName)).size,
-    found: foundText(running).replace(/^\d.*/, text => "New: " + text.replaceAll(/ (new|newly) /g, " ")),
+    finds, nothingFound: finds.length ? "" : nothingText(outcomes, { ended: false, recrawl }),
     lines: running.map(job => `${groupName(job)}: ` + [known(job)
       ? `${share(job.progress_done, job.progress_total!)}%, ${job.progress_done.toLocaleString()} of ${job.progress_total!.toLocaleString()} headers`
       : job.progress_done ? `${job.progress_done.toLocaleString()} headers` : "starting", foundText([job])].filter(Boolean).join(", ")),

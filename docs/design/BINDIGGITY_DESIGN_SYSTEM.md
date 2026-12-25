@@ -24,7 +24,7 @@ The rail groups its entries as shown below. Entries with a key keep `Alt+1`…`A
 | `Alt+7` | **Rules** | Rules & review | Rules and Rule Preview, per-rule exceptions, Hidden files and Decision history. |
 | `Alt+8` | **Settings** | Settings | Appearance (skins, palettes, density, scale), Providers, Automation, Storage, Shortcuts and About. |
 
-The header contains the BinDiggity logo, catalog search with the **Search or run a command** (`Ctrl+K`) chip, a Providers widget (enabled of configured, or Offline Mode), a Crawl widget (running and queued header crawls), a session-local activity list and the session menu. The session menu holds Quick Appearance, Open Appearance Settings, Keyboard shortcuts and **Sign Out**. Each page names itself with its own heading in the canvas. The footer keeps the transfer summary, Offline Mode, Pause All and the live status region.
+The header contains the BinDiggity logo, catalog search with the **Search or run a command** (`Ctrl+K`) chip, a Providers widget (enabled of configured, or Offline Mode), a Crawl widget (share, headers read, speed with a sparkline, groups and queue, which opens Groups), a session-local activity list and the session menu. The session menu holds Quick Appearance, Open Appearance Settings, Keyboard shortcuts and **Sign Out**. Each page names itself with its own heading in the canvas. The footer keeps the transfer summary without crawls, the files found by the running crawls by type, Offline Mode, Pause All and the live status region.
 
 Header and Browse indicators show only recorded facts. Provider "online" state, crawl throughput, trust scores and user identity are not recorded, so the interface shows enabled providers, running crawl counts, structural completeness and the session mode instead.
 
@@ -387,6 +387,8 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Hide, block or delete a group | `CategoryActions`, `CategoryDialogs.tsx` | The same three buttons on each branch of the threaded view and each row of Counts. Block and Delete share one dialog. Boxes that delete from disk start unticked, and the button works before the files are counted: the question then says so. |
 | Selecting a group | `MarkBox`, `groupSelection.tsx` | A checkbox on the heading of a group and on each branch of the threaded view. It is full, partly full or empty, and it acts on every file of the group, also those not loaded yet. |
 | Text filter | `TextFilters.tsx`, `.chip-pair` | A text box that grows with its text, with the syntax in a tip beside it. A mistake is explained under the box and nothing is sent. The words of a chip open the filter for a change, its cross removes it. |
+| Speed | `SpeedLine`, `useCrawlSpeed` | A small line of the last two minutes beside the speed in words. It starts at zero, and its color is `--crawl-color`. The speed is the average of ten seconds, because headers are stored in large pieces. |
+| Counts with icons | `CrawlFinds` | An icon, the number, its words in a tooltip and for screen readers. The icons are those of the file types. |
 | Preview | `PreviewFrame`, `FilePreview`, `FileStage`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 
 Rules that apply to every screen:

@@ -36,6 +36,11 @@ export function senderName(sender: string): string {
   return named?.trim() || sender.trim();
 }
 
+/** A count for a narrow place, such as "414.9M". */
+export function compactCount(count: number): string {
+  return count.toLocaleString(undefined, { notation: "compact", maximumFractionDigits: 1 });
+}
+
 export function plural(count: number, one: string, many = one + "s"): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }

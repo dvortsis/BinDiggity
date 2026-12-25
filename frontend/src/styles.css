@@ -57,6 +57,7 @@ select option:disabled, .pill-select select option:disabled { background: var(--
 }
 .status-footer, .footer-summary { flex-wrap: wrap; }
 .footer-status { flex: 1 1 12rem; min-width: 0; white-space: normal; }
+.footer-status:empty { flex-basis: 0; }
 .footer-provider, .footer-summary > summary, .footer-disclosure {
   min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
 }
