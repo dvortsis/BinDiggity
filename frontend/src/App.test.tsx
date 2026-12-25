@@ -1235,6 +1235,10 @@ describe("Phase 5 complete-product workspace", () => {
     expect(loaded.ast.page_size).toBe(50);
     expect(root.querySelector("#tab-videos")?.getAttribute("aria-selected")).toBe("true");
     expect(root.querySelector("table.data-table")).not.toBeNull();
+    // Its view is its own: videos still open as tiles.
+    await clickAndFlush(root.querySelector<HTMLButtonElement>("#tab-photos")!);
+    await clickAndFlush(root.querySelector<HTMLButtonElement>("#tab-videos")!);
+    expect(root.querySelector("table.data-table")).toBeNull();
 
     // Bookmarks list: jump opens the preview, delete removes.
     view = await openSection(root, "Saved views");
@@ -1293,7 +1297,8 @@ describe("Phase 5 complete-product workspace", () => {
     // Inspect Archive inside the preview dialog for an archives file.
     await openSection(root, "Discover");
     await clickAndFlush(root.querySelector<HTMLButtonElement>("#tab-archives")!);
-    act(() => root.querySelector("article")!.click());
+    // Archives open in the list view, and photos and videos as tiles.
+    act(() => root.querySelector<HTMLElement>("table.data-table [data-result]")!.click());
     const dialog = root.querySelector('[role="dialog"]')!;
     await clickAndFlush(button(dialog, "Show contents"));
     expect(calls.some((c) => c.method === "GET" && c.url === "/api/v1/archives/401/entries")).toBe(true);

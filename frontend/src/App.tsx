@@ -12,6 +12,7 @@ import { AuthGate, SessionConnectionError, SessionSplash } from "./components/Au
 import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "./components/BrowseView";
 import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
+import { useViews } from "./components/views";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { ContextMenuHost } from "./components/contextMenu";
 import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
@@ -38,13 +39,6 @@ export { SLIDESHOW_INTERVAL_MS } from "./components/MediaViewerDialog";
 export interface AppProps { client?: ApiClient; autoLoad?: boolean }
 
 const threadStorageKey = "bindiggity.threadLevels";
-const presentationKey = "bindiggity.presentation";
-const PRESENTATIONS: readonly Presentation[] = ["grid", "gallery", "details", "threaded"];
-
-/** The view that was used last. */
-function readPresentation(): Presentation {
-  try { return PRESENTATIONS.find(p => p === localStorage.getItem(presentationKey)) ?? "grid"; } catch { return "grid"; }
-}
 
 function readThreadLevels(config: unknown): ThreadLevelSpec[] | null {
   if (typeof config === "string") {
@@ -323,11 +317,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
   const [downloadFilter, setDownloadFilter] = useState(false);
   const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
-  const [presentation, setPresentation] = useState<Presentation>(readPresentation);
-  useEffect(() => {
-    try { localStorage.setItem(presentationKey, presentation); } catch { /* Storage may be disabled. */ }
-  }, [presentation]);
   const [status, setStatus] = useState("");
+  const { views, saveViews, presentation, choose: choosePresentation, borrow: borrowPresentation } = useViews(client, autoLoad, query.ast.content_type, setStatus);
   const [resultStatus, setResultStatus] = useState("");
   const [viewControlsSlot, setViewControlsSlot] = useState<HTMLElement | null>(null);
   const [toolbarBar, setToolbarBar] = useState<HTMLElement | null>(null);
@@ -467,10 +458,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   function changeQuery(next: BrowseQuery) {
     // Another grouping shows the same files, so what is selected and inspected stays.
     if (selectionQueryKey(next) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
+    if (next.ast.content_type !== query.ast.content_type) borrowPresentation(next.ast.content_type);
     setQuery(next);
   }
   function browseScope(scope: QueryScope, type = query.ast.content_type) {
     changeQuery({ ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null, levels: query.levels });
+    borrowPresentation(type);
     const target = isBrowseSection(section) ? section : "discover";
     leave(target); setSection(target);
   }
@@ -593,7 +586,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts }} catalogTick={facetRevision}
       showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
       toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
-      onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={setPresentation} groups={groups.data?.groups ?? []}
+      onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={choosePresentation} groups={groups.data?.groups ?? []}
       providerCount={providers.data?.providers.filter(p => p.role !== "disabled").length ?? null} showFileTypeIcons={appearance.showFileTypeIcons}
       onToggleInspector={() => setInspectorOpen(!inspectorOpen)} onSaveSearch={() => navigate("saved")}
       onActiveItem={setItem} onInspect={inspect} onInspectSet={inspectSet}
@@ -609,7 +602,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "saved" && <SavedViewsPanel {...threadPreferences} {...{client, query, presentation, contentTypeCounts}} onLoad={(ast, layout, threadConfig?: string | ThreadLevelSpec[] | null) => {
       const levels = readThreadLevels(threadConfig);
       if (levels) threadPreferences.onThreadLevelsChange(levels);
-      changeQuery({ ast: { ...ast, page_size: savedViewPageSize(ast.page_size, pageSize) }, phrase: "", branch: null }); setPresentation(layout); navigate("discover");
+      changeQuery({ ast: { ...ast, page_size: savedViewPageSize(ast.page_size, pageSize) }, phrase: "", branch: null }); borrowPresentation(ast.content_type, layout); navigate("discover");
     }} onJump={jump} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
       onOpenFile={id => void openFile(id)} />}
     {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}
@@ -617,7 +610,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       {...{ downloadFilter, setDownloadFilter }} selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
     {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
-    {section === "settings" && <SettingsView onGroups={() => navigate("groups")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
+    {section === "settings" && <SettingsView onGroups={() => navigate("groups")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} views={views} onViewsChange={next => { borrowPresentation(query.ast.content_type); saveViews(next); }} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       catalogRevision={page.result?.meta.catalog_revision} onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}

@@ -19,4 +19,4 @@
 .context-menu kbd { border: 0; padding: 0; background: none; box-shadow: none; color: var(--muted); font: inherit; font-size: .75rem; }
 @media (pointer: coarse) { :root .context-menu > button[role^="menuitem"] { min-height: 44px; } }
 @media (forced-colors: active) { :root .context-menu > button[role^="menuitem"]:is(:focus, [aria-expanded="true"]) { outline: 2px solid Highlight; outline-offset: -2px; } }
-.clicks-note { margin-top: 14px; }
+.settings-stack .form-grid + :is(.form-actions, .clicks-note) { margin-block-start: 14px; }

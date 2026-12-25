@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import type { ApiClient } from "../api";
+import { errorText, type ApiClient } from "../api";
 import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, GroupHeadingDto, NewsgroupDto, NzbExportDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
@@ -11,6 +11,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from "./clickActions";
 import { openMenu, openMenuBelow, usePageMenu } from "./contextMenu";
 import { filesOfGroup, headingLabel } from "./grouping";
+import { filesOfBranch, headingKey, headingMarks, knownGroups, MarkBox, shownFiles } from "./groupSelection";
 import { headingFacts, onlyGroup, useItemMenus } from "./itemMenus";
 import { selectionEntries } from "./selectionMenu";
 import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
@@ -97,6 +98,11 @@ interface FrozenManifest extends SelectionResponse { kind: ActionKind; count: nu
 const NO_IDS: readonly DecimalId[] = [];
 /** The value, when all have the same. */
 function shared(values: readonly (string | null | undefined)[]) { return values.length && values.every(value => value === values[0]) ? values[0] ?? "" : ""; }
+function merge(old: readonly DecimalId[], ids: readonly DecimalId[], on: boolean) {
+  if (on) return [...new Set([...old, ...ids])];
+  const gone = new Set(ids);
+  return old.filter(id => !gone.has(id));
+}
 function rowId(row: Row) { return "file_id" in row ? row.file_id : row.set_id; }
 function rowName(row: Row) { return "file_id" in row ? fileName(row) : row.title ?? "Set " + row.set_id; }
 /** What a frozen selection will do, before it is started. */
@@ -257,6 +263,12 @@ function Results(props: BrowseViewProps & {
   const [selected, setSelected] = useState<DecimalId[]>(props.initialSelection);
   const [singletons, setSingletons] = useState<DecimalId[]>([]);
   const totalSelected = selected.length + singletons.length;
+  const selectedIds = useMemo(() => new Set(selected), [selected]);
+  const singletonIds = useMemo(() => new Set(singletons), [singletons]);
+  const isSelected = (row: Row) => (query.ast.projection === "sets" && "file_id" in row ? singletonIds : selectedIds).has(rowId(row));
+  const known = knownGroups(client, JSON.stringify([selectionQueryKey(query), presentation === "threaded"
+    ? [props.allTypes, props.threadLevels?.map(level => level.key)] : query.levels?.map(level => level.key)]));
+  const marks = useMemo(() => result?.headings?.length ? headingMarks(result, selectedIds, known) : null, [result, selectedIds, known]);
   const selectionProjection = presentation === "threaded" ? "files" : query.ast.projection;
   const flatPagePending = presentation !== "threaded" && ((page.loading && !page.refreshing) || !!page.error || !result);
   const [active, setActive] = useState<string | null>(null);
@@ -391,8 +403,29 @@ function Results(props: BrowseViewProps & {
   function selectRows(some: readonly Row[], on: boolean) {
     const files = some.filter((row): row is FileRowDto => "file_id" in row && query.ast.projection === "sets").map(row => row.file_id);
     const rows = some.filter(row => query.ast.projection === "files" || "set_id" in row).map(rowId);
-    const merge = (old: DecimalId[], page: DecimalId[]) => on ? [...new Set([...old, ...page])] : old.filter(id => !page.includes(id));
-    setSelected(old => merge(old, rows)); setSingletons(old => merge(old, files)); setNotice(null); props.onManifest(null);
+    setSelected(old => merge(old, rows, on)); setSingletons(old => merge(old, files, on)); setNotice(null); props.onManifest(null);
+  }
+  /** Selects or clears a whole group. `shown` holds its files when all of them are in the list, and otherwise the server names them. */
+  function selectGroup(key: string, shown: readonly DecimalId[] | null, read: () => Promise<DecimalId[]>, on: boolean) {
+    const apply = (ids: readonly DecimalId[]) => {
+      known.set(key, ids);
+      setSelected(old => merge(old, ids, on)); setNotice(null); props.onManifest(null);
+    };
+    if (shown) { apply(shown); return; }
+    void run(async () => {
+      try {
+        const ids = await read();
+        if (mounted.current) apply(ids);
+      } catch (err) {
+        // The message above the list can be far away from the group.
+        if (mounted.current) props.onStatus(errorText(err, "Could not read the files of this group."));
+        throw err;
+      }
+    });
+  }
+  function selectHeading(heading: GroupHeadingDto, on: boolean) {
+    const shown = shownFiles(result!, result!.headings!.indexOf(heading));
+    selectGroup(headingKey(heading), shown.length >= heading.file_count ? shown : null, () => filesOfGroup(client, query, heading.path), on);
   }
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
@@ -483,13 +516,11 @@ function Results(props: BrowseViewProps & {
     const inside = heading.closed ? undefined : result?.items[heading.at];
     const sample = inside && "file_id" in inside && inside.subject_pattern === heading.value ? inside : null;
     const read = () => filesOfGroup(client, query, heading.path);
+    const all = marks?.get(headingKey(heading)) === "all";
     menus.facts(event, headingFacts(heading, sample), label, [
       heading.set_id !== null && { label: "Show the set in the preview pane", icon: InfoIcon, run: () => props.onInspectSet(heading.set_id!) },
       !heading.single && { label: "Show only this group", icon: FilterIcon, run: () => props.onQueryChange(onlyGroup(query, heading, result?.headings ?? [])) },
-      { label: `Select ${files}`, icon: CheckCircleIcon, disabled: busy, run: async () => {
-        const ids = await read();
-        if (mounted.current) { setSelected(old => [...new Set([...old, ...ids])]); setNotice(null); props.onManifest(null); }
-      } },
+      { label: all ? `Clear ${files} from the selection` : `Select ${files}`, icon: all ? CloseIcon : CheckCircleIcon, disabled: busy, run: () => selectHeading(heading, !all) },
       heading.set_id === null && menus.collect && { label: "Make a set of these files…", icon: LayersIcon,
         run: () => menus.collect!({ files: read, count: heading.file_count, title: heading.single || heading.value === null ? "" : heading.key === "subject_pattern" ? suggestedName(heading.value) : label }) },
       "separator",
@@ -498,10 +529,14 @@ function Results(props: BrowseViewProps & {
     ]);
   }
   function renderHeading(heading: GroupHeadingDto) {
-    const label = headingLabel(heading), key = entryKey(heading);
+    const label = headingLabel(heading), key = entryKey(heading), mark = marks?.get(headingKey(heading)) ?? "none";
     const title = <div className="group-heading">
+      <MarkBox mark={mark} label={`Select group ${label}`} title={`Select ${plural(heading.file_count, "file")}`} disabled={busy} onChange={on => selectHeading(heading, on)} />
       <button type="button" className="group-toggle" aria-expanded={!heading.closed} aria-label={`${heading.closed ? "Open" : "Close"} group ${label}`}
-        onClick={() => page.folds?.toggle(heading.path, !heading.closed)}>{heading.closed ? <ChevronRightIcon size={16} /> : <ChevronDownIcon size={16} />}
+        onClick={event => {
+          if (event.ctrlKey || event.metaKey) { if (!busy) selectHeading(heading, mark !== "all"); }
+          else page.folds?.toggle(heading.path, !heading.closed);
+        }}>{heading.closed ? <ChevronRightIcon size={16} /> : <ChevronDownIcon size={16} />}
         <span className="group-label" title={heading.value ?? undefined}>{label}</span></button>
       <span className="item-count">{plural(heading.file_count, "file")}{totalSize(heading) && <span className="group-size"> · {totalSize(heading)}</span>}
         {heading.continued && " · continued"}</span>
@@ -529,9 +564,9 @@ function Results(props: BrowseViewProps & {
       {copyInfo && <button type="button" className="badge badge-info" aria-expanded={unfoldedHere} title={copyInfo.reason}
         aria-label={`${unfoldedHere ? "Hide" : "Show"} ${copyInfo.copies.length} more ${copyInfo.copies.length === 1 ? "copy" : "copies"} of ${name}: ${copyInfo.reason}`}
         onClick={() => setUnfolded(old => { const next = new Set(old); if (!next.delete(id)) next.add(id); return next; })}>+{copyInfo.copies.length} {copyInfo.copies.length === 1 ? "copy" : "copies"}</button>}</>;
-    const isSelected = (file && query.ast.projection === "sets" ? singletons : selected).includes(id);
+    const checked = isSelected(item);
     const check = <input type="checkbox" disabled={busy} aria-label={`Select ${file ? "file" : "set"} ${name}`}
-      checked={isSelected} onChange={event => {
+      checked={checked} onChange={event => {
         const { shiftKey } = event.nativeEvent as globalThis.MouseEvent;
         if (!shiftKey || !selectByClick({ shiftKey, ctrlKey: false, metaKey: false }, item)) { toggleRow(item); rangeStart.current = rowKey(item); }
       }} />;
@@ -554,7 +589,7 @@ function Results(props: BrowseViewProps & {
     </div>;
     const key = rowKey(item);
     const attrs = { "data-result": id, "data-row-key": key, "data-inspected": props.inspectorOpen && active === key, tabIndex: visibleActive === key ? 0 : -1,
-      "data-selected": isSelected || undefined,
+      "data-selected": checked || undefined,
       onClick: (event: React.MouseEvent<HTMLElement>) => {
         if (!(event.target instanceof Element) || event.target.closest("button, input, label, a, select, summary")) return;
         event.currentTarget.focus();
@@ -563,7 +598,7 @@ function Results(props: BrowseViewProps & {
       onDoubleClick: (event: React.MouseEvent<HTMLElement>) => {
         if (event.target instanceof Element && !event.target.closest("button:not(.file-title), input, label, a, select, summary")) doubleClick(item);
       },
-      onContextMenu: (event: React.MouseEvent<HTMLElement>) => rowMenu(event, item, isSelected, lead),
+      onContextMenu: (event: React.MouseEvent<HTMLElement>) => rowMenu(event, item, checked, lead),
       // Shift would mark the text between the two rows.
       onMouseDown: (event: React.MouseEvent<HTMLElement>) => { if (event.shiftKey) event.preventDefault(); },
       onFocus: () => { setActive(key); props.onActiveItem(item); },
@@ -598,7 +633,8 @@ function Results(props: BrowseViewProps & {
   const first = ((page.pageNumber ?? 1) - 1) * query.ast.page_size + 1;
   // A count from before the last files arrived can be smaller than what is shown.
   const last = result?.items.length ? first + result.items.length - 1 : 0;
-  const selectedOnPage = items.filter(row => (query.ast.projection === "sets" && "file_id" in row ? singletons : selected).includes(rowId(row))).length;
+  const selectedOnPage = items.filter(isSelected).length;
+  const pageMark = !selectedOnPage ? "none" : selectedOnPage === items.length ? "all" : "some";
   const setTitle = (id: DecimalId) => items.map(row => rowId(row) === id && rowName(row)).find(Boolean) || "Set " + id;
   return <div className="browse-results" aria-busy={page.loading} ref={list}>
     <div className="new-rows" data-rows={presentation === "details" || undefined} role="status">{waiting && presentation !== "threaded" && <button type="button" className="primary-btn" onClick={() => {
@@ -609,7 +645,8 @@ function Results(props: BrowseViewProps & {
       <NzbExportResult result={exported.result} busy={busy} onDismiss={() => setExported(null)}
         onAllow={() => run(() => exportNzb(exported.ids, true))} />
     </div>}
-    {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selected={selected} onToggle={toggle}
+    {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selected={selectedIds} onToggle={toggle} known={known}
+      onSelectBranch={(path, shown, on) => selectGroup(JSON.stringify(path), shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
       snapshot={policyKey(result?.meta)} /> : page.loading && !page.refreshing ? <div className="results-skeleton" data-rows={presentation === "details" || undefined} role="status"><span className="visually-hidden">Loading catalog.</span>
       {Array.from({ length: 8 }, (_, i) => <span key={i} aria-hidden="true" />)}</div> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="540" />
@@ -627,7 +664,7 @@ function Results(props: BrowseViewProps & {
           {!onboarding && <button type="button" className="primary-btn" onClick={props.onFollowGroup}>Follow a group</button>}<button type="button" onClick={props.onImportNzb}>Import NZB</button>
         </>}</div></div> :
       result && <><div className="result-count">
-        {presentation !== "details" && <SelectPage total={items.length} selected={selectedOnPage} disabled={busy} onChange={selectPage} />}
+        {presentation !== "details" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} onChange={selectPage} />}
         {result.headings?.length ? <><span><strong>{countLabel(result)}</strong> {result.total_distinct === 1 ? noun[0] : noun[1]} in {plural(result.total_groups ?? 0, "group")}</span>
           <span className="group-folds"><button type="button" className="link-button" onClick={() => page.folds?.setAll(true)}>Close all groups</button>
           <button type="button" className="link-button" onClick={() => page.folds?.setAll(false)}>Open all groups</button></span></> :
@@ -638,7 +675,7 @@ function Results(props: BrowseViewProps & {
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>
           <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} sort={query.ast.sort_keys[0]}
             onSort={key => props.onQueryChange({ ...query, ast: { ...query.ast, sort_keys: [key] } })}>
-            {column.id === "select" && <SelectPage total={items.length} selected={selectedOnPage} disabled={busy} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
+            {column.id === "select" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
           <LongList kind="details" table items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned} /></table></div> :
         <LongList kind={[presentation, query.ast.projection].join("/")} items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned}
           className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties} />}
@@ -686,14 +723,6 @@ function Results(props: BrowseViewProps & {
     {presetFiles && <PresetDownloadDialog client={client} fileIds={presetFiles} onClose={() => setPresetFiles(null)}
       onManage={props.onManagePresets} onQueued={jobs => { props.onStatus(`Queued ${jobs.length} download jobs.`); props.onRefresh(); }} />}
   </div>;
-}
-
-function SelectPage({ total, selected, disabled, onChange }: { total: number; selected: number; disabled: boolean; onChange: (on: boolean) => void }) {
-  const input = useRef<HTMLInputElement>(null);
-  const some = selected > 0 && selected < total;
-  useLayoutEffect(() => { if (input.current) input.current.indeterminate = some; }, [some]);
-  return <input type="checkbox" ref={input} aria-label="Select all shown" title="Select all shown" disabled={disabled || !total}
-    checked={total > 0 && selected === total} onChange={e => onChange(e.target.checked)} />;
 }
 
 function ColumnHead({ column, sort, onSort, children }: {

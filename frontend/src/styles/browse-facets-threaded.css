@@ -37,7 +37,7 @@
 
 .thread-line { display: flex; align-items: center; gap: var(--space-3); min-height: 40px; padding-inline: 4px; border-block-end: 1px solid var(--border-soft); font-size: .9rem; }
 .thread-line:hover { background: var(--surface-alt); }
-.thread-line[aria-selected="true"] { background: var(--accent-soft); }
+.thread-line:is([aria-selected="true"], [data-selected]) { background: var(--accent-soft); }
 .thread-toggle {
   flex: 1 1 12rem; min-width: 0; min-height: 36px; padding: 0 4px; gap: var(--space-2); justify-content: flex-start;
   border-color: transparent; background: transparent; color: var(--text); text-align: start; font-weight: 550;
@@ -53,7 +53,7 @@
 @container canvas (width < 760px) {
   .thread-line { flex-wrap: wrap; gap: 0 var(--space-2); padding-block: 4px; }
   .thread-line .thread-toggle { flex-basis: calc(100% - 7rem); }
-  .thread-line:not([role="treeitem"]) .thread-toggle { flex-basis: 100%; }
+  .thread-line:not([role="treeitem"]) .thread-toggle { flex-basis: calc(100% - 3rem); }
   :is(.facet-list, .thread-line) :is(.item-count, .item-size, .item-date) { min-width: 0; }
   :is(.facet-list, .thread-line) .category-actions { margin-inline-start: auto; }
 }
