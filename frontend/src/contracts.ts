@@ -1313,6 +1313,8 @@ export interface GroupSourceDto {
   cadence: ScanCadenceDto | null;
   read_back: GroupReadBackDto | null;
   reading_older: boolean;
+  /** The numbering that its crawls read. Null before the first one. */
+  epoch_id: DecimalId | null;
   /** The date of the oldest posts that were crawled here. */
   oldest_post_utc: number | null;
   /** Whether the newsgroup is crawled from here. */

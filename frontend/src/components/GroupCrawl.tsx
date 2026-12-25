@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { type ApiClient, errorText } from "../api";
-import type { CrawlDirection, CrawlEstimateDto, DecimalId, NewsgroupDto, ProviderDto } from "../contracts";
+import type { CrawlEstimateDto, DecimalId, NewsgroupDto, ProviderDto } from "../contracts";
 import { roughDuration, useCrawlQueue, type CrawlOptions, type FollowResult } from "./crawlQueue";
 import { useOperation } from "./FileDetails";
 import { formatBytes } from "./format";
@@ -13,9 +13,10 @@ interface Props {
   unused: DecimalId[];
   refresh: () => void;
   onJobChanged: () => void;
-  onTransfers: (id: DecimalId) => void;
+  /** Shows a crawl that was started here. */
+  onShowJob: (id: DecimalId) => void;
 }
-type Scope = "new" | "newest" | "dates" | "range" | "full";
+type Scope = "new" | "older" | "newest" | "dates" | "range" | "full";
 type Checked = { options: CrawlOptions } | { problem: string };
 
 const olderCounts = [[50000, "50K"], [250000, "250K"], [1000000, "1M"]] as const;
@@ -33,10 +34,10 @@ export function dayStart(date: string, days = 0) {
   return date && Number.isFinite(time) ? Math.floor(time / 1000) : null;
 }
 
-export function GroupCrawl({ client, group, providers, unused, onJobChanged, onTransfers, refresh }: Props) {
+export function GroupCrawl({ client, group, providers, unused, onJobChanged, onShowJob, refresh }: Props) {
   const [provider, setProvider] = useState((providers.find(p => !unused.includes(p.endpoint_id)) ?? providers[0]).endpoint_id);
   const [confirmed, setConfirmed] = useState<FollowResult | null>(null);
-  const [job, setJob] = useState<{ id: DecimalId; direction: CrawlDirection } | null>(null);
+  const [job, setJob] = useState<DecimalId | null>(null);
   const [scope, setScope] = useState<Scope>(group.followed ? "new" : "newest");
   const [newest, setNewest] = useState("50000");
   const [from, setFrom] = useState("");
@@ -61,6 +62,7 @@ export function GroupCrawl({ client, group, providers, unused, onJobChanged, onT
       const count = wholeNumber(newest);
       return count ? { options: { initial_window: count, ...limitOption } } : { problem: "Enter how many headers to read." };
     }
+    if (scope === "older") return { options: { direction: "backward", backfill_count: backfillCount, ...limitOption } };
     if (scope === "dates") {
       const since = dayStart(from), until = to ? dayStart(to, 1) : null;
       if (since === null) return { problem: "Choose the first day." };
@@ -91,7 +93,7 @@ export function GroupCrawl({ client, group, providers, unused, onJobChanged, onT
       setConfirmed(follow);
       if (!group.followed) refresh();
       await crawl.queue(follow, options, queued => {
-        setJob({ id: queued.job_id, direction: options.direction ?? "forward" });
+        setJob(queued.job_id);
         onJobChanged();
       });
     });
@@ -105,11 +107,14 @@ export function GroupCrawl({ client, group, providers, unused, onJobChanged, onT
         {providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
       <label>What to crawl <select value={scope} disabled={op.busy} onChange={e => change(() => setScope(e.target.value as Scope))}>
         {group.followed && <option value="new">New posts, then older ones</option>}
+        {followed && <option value="older">Older posts only</option>}
         <option value="newest">Newest headers</option><option value="dates">Dates</option>
         <option value="range">Article range</option><option value="full">Full group</option>
       </select></label>
       {scope === "newest" && <label>Number of headers <input type="number" min="1" step="1" value={newest} disabled={op.busy}
         aria-describedby={problem ? problemId : undefined} onChange={e => change(() => setNewest(e.target.value))} /></label>}
+      {scope === "older" && <label>How many <select value={backfillCount} disabled={op.busy} onChange={e => change(() => setBackfillCount(Number(e.target.value)))}>
+        {olderCounts.map(([count, label]) => <option key={count} value={count}>{label} headers</option>)}</select></label>}
       {scope === "dates" && <>
         <label>From <input type="date" value={from} max={to || undefined} disabled={op.busy}
           aria-describedby={problem ? problemId : undefined} onChange={e => change(() => setFrom(e.target.value))} /></label>
@@ -131,21 +136,12 @@ export function GroupCrawl({ client, group, providers, unused, onJobChanged, onT
       : "options" in checked && <CrawlSize client={client} groupName={group.group_name} provider={provider} follow={confirmed} options={checked.options} />}
     <div className="form-actions">
       <button type="button" className="primary-btn" aria-label={(followed ? "Crawl now " : "Follow and crawl ") + group.group_name}
-        disabled={!available || op.busy || !!problem || job?.direction === "forward"}
+        disabled={!available || op.busy || !!problem || !!job}
         onClick={() => { if ("options" in checked) void enqueue(checked.options); }}>
         {followed ? "Crawl now" : "Follow and crawl"}</button>
+      {job && <span role="status">Added. <button type="button" className="link-button" onClick={() => onShowJob(job)}>Show this crawl</button></span>}
     </div>
-    {followed && <>
-      <div className="field-row">
-        <label>Load older posts <select value={backfillCount} disabled={op.busy} onChange={e => change(() => setBackfillCount(Number(e.target.value)))}>
-          {olderCounts.map(([count, label]) => <option key={count} value={count}>{label} headers</option>)}
-        </select></label>
-        <button type="button" aria-label={"Crawl older headers " + group.group_name} disabled={!available || op.busy || !!limitProblem || job?.direction === "backward"}
-          onClick={() => enqueue({ direction: "backward", backfill_count: backfillCount, ...limitOption })}>Crawl older headers</button>
-      </div>
-    </>}
     {crawl.prompt}
-    {job && <div><button onClick={() => onTransfers(job.id)}>Show in Queue</button></div>}
     {op.error && <p role="alert">{op.error}</p>}
   </div>;
 }

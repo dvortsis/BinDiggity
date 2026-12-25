@@ -1,7 +1,9 @@
 import type { DecimalId, DurableJobDto, GroupScheduleDto, NewsgroupDto, ProviderDto, ScanHold, WorkScheduleResponse } from "../contracts";
 import { groupCrawledBackText, groupReadBackText, olderLeft } from "./CrawlRefresh";
-import { foundText, summarizeCrawls } from "./crawlProgress";
+import { outcomeOf, summarizeCrawls } from "./crawlProgress";
 import { formatUtc, plural } from "./format";
+import { jobFailureText } from "./JobList";
+import { activeJob } from "./useTransfers";
 
 export const SCAN_HOLDS: Record<ScanHold, string> = {
   pause_all: "All work is paused.",
@@ -15,44 +17,75 @@ export const SCAN_HOLDS: Record<ScanHold, string> = {
   backlog: "Waiting while earlier results are being grouped.",
 };
 const TURN = "Waiting for its turn";
+const NEXT_PART = "Goes on with older posts in a few minutes";
 /** These hold what someone starts too. */
 const HOLDS_ALL: readonly ScanHold[] = ["pause_all", "offline", "low_disk", "backlog"];
+
+export type FileKind = "photos" | "videos" | "archives" | "unidentified";
+export const FILE_KINDS: readonly FileKind[] = ["photos", "videos", "archives", "unidentified"];
 
 export interface GroupCrawlState {
   /** Offers Stop when true, and Start otherwise. */
   active: boolean;
+  /** What stands out about it, in a word or two. Empty while there is no news. */
+  label: string;
+  tone?: "running" | "queued" | "paused" | "failed";
+  /** More about that, or when it goes on. */
+  text: string;
   /** Headers read, of how many, by all unfinished crawls together. Null without one, and a null total while one of them does not know yet. */
   progress: { done: number; total: number | null } | null;
   /** The new files that these crawls found. */
-  found?: string;
-  /** What it does now, or when it goes on. */
-  text: string;
-  /** The same for a problem that needs attention. */
+  found: Partial<Record<FileKind, number>>;
+  /** What needs attention. */
   problem?: string;
-  /** Crawls that wait beside the running ones. */
-  waiting?: string;
+  /** The last crawl from each provider, where it failed. They can be tried again. */
+  failed: DurableJobDto[];
   /** The day of the oldest posts that were crawled. */
   back: string;
   /** How much of it has been read. */
   covered: string;
 }
 
-/** The unfinished crawls by newsgroup. */
+/** Which part of the list a newsgroup belongs to. */
+export type GroupFilter = "all" | "crawling" | "waiting" | "stopped" | "attention";
+export const inFilter = (state: GroupCrawlState, filter: GroupFilter) => filter === "all" || (filter === "attention" ? !!state.problem
+  : state.tone === ({ crawling: "running", waiting: "queued", stopped: "paused" } as const)[filter]);
+
+/** The crawls of each newsgroup, finished ones too. */
 export function crawlsByGroup(jobs: readonly DurableJobDto[] | null): Map<DecimalId, DurableJobDto[]> {
   const groups = new Map<DecimalId, DurableJobDto[]>();
   for (const job of jobs ?? []) {
-    if (job.kind !== "header_crawl" || !["running", "queued", "paused"].includes(job.state)) continue;
-    try {
-      const id = String((JSON.parse(job.payload_json) as { group_id?: unknown }).group_id ?? "");
-      if (id) groups.set(id, [...groups.get(id) ?? [], job]);
-    } catch { /* A crawl that names no newsgroup shows in the queue only. */ }
+    const { group_id } = crawlOf(job);
+    if (!group_id) continue;
+    const known = groups.get(group_id);
+    if (known) known.push(job); else groups.set(group_id, [job]);
   }
   return groups;
 }
 
+/** The newsgroup of a crawl, and the numbering that it reads, which belongs to one provider. */
+export function crawlOf(job: DurableJobDto): { group_id?: DecimalId; epoch_id?: DecimalId } {
+  if (job.kind !== "header_crawl") return {};
+  try {
+    const { group_id, epoch_id } = JSON.parse(job.payload_json) as Record<string, unknown>;
+    return { ...(group_id ? { group_id: String(group_id) } : {}), ...(epoch_id ? { epoch_id: String(epoch_id) } : {}) };
+  } catch { return {}; }
+}
+
 /** How many newsgroups are being crawled, or are about to be. */
 export const busyGroups = (crawls: ReadonlyMap<DecimalId, readonly DurableJobDto[]>) =>
-  [...crawls.values()].filter(jobs => jobs.some(job => job.state !== "paused")).length;
+  [...crawls.values()].filter(jobs => jobs.some(activeJob)).length;
+
+/** The last crawl from each provider, where it failed. */
+function lastFailures(jobs: readonly DurableJobDto[]) {
+  const last = new Map<string, DurableJobDto>();
+  for (const job of jobs) {
+    const epoch = crawlOf(job).epoch_id ?? "";
+    const known = last.get(epoch);
+    if (!known || Number(job.job_id) > Number(known.job_id)) last.set(epoch, job);
+  }
+  return [...last.values()].filter(job => job.state === "failed");
+}
 
 /** All crawls of one newsgroup as one: every provider, automatic or not. `busy` counts the newsgroups that are being crawled. */
 export function groupCrawlState(group: NewsgroupDto, jobs: readonly DurableJobDto[], data: WorkScheduleResponse | null, providers: readonly ProviderDto[] | null, busy = 0): GroupCrawlState {
@@ -63,38 +96,52 @@ export function groupCrawlState(group: NewsgroupDto, jobs: readonly DurableJobDt
   const running = of("running"), queued = of("queued"), paused = of("paused");
   const stop = data?.schedule.groups[group.group_id];
   const hold = data?.scan_hold ?? null;
-  const unfinished = [...running, ...queued, ...paused];
   // One that waits for its first turn has no size yet, and does not hide the size of the others.
-  const sized = unfinished.filter(job => job.state === "running" || job.progress_total);
+  const sized = [...running, ...queued, ...paused].filter(job => job.state === "running" || job.progress_total);
   const summary = summarizeCrawls(sized.map(job => ({ ...job, state: "running" as const })));
   const progress = sized.length ? { done: summary.done, total: summary.total } : null;
-  const say = (text: string, more: Partial<GroupCrawlState> = {}): GroupCrawlState => ({ active: false, progress, found: foundText(sized), text, back, covered, ...more });
+  const found: GroupCrawlState["found"] = {};
+  for (const job of sized) for (const kind of FILE_KINDS) found[kind] = (found[kind] ?? 0) + (Number(outcomeOf(job)?.[kind]) || 0);
 
-  if (running.length) return say("Crawling", { active: true, waiting: queued.length ? `${plural(queued.length, "crawl")} waiting` : undefined });
-  if (queued.length) return say(hold && HOLDS_ALL.includes(hold) ? SCAN_HOLDS[hold] : TURN, { active: true });
-  if (stop) return say(stop.until_utc === null ? "Stopped" : `Stopped until ${formatUtc(stop.until_utc)}`);
-  if (paused.length) return say("Paused");
-  if (!data || !plan) return say("");
+  const failed = lastFailures(jobs);
+  const reasons = failed.map(job => {
+    const source = plan?.sources.find(source => source.epoch_id && source.epoch_id === crawlOf(job).epoch_id);
+    return `The last crawl ${source ? names([source], providers) : ""}failed. ${jobFailureText(job)}`;
+  });
+  const used = plan?.sources.filter(source => source.used) ?? [];
+  // A new crawl from there is the answer to a failed one.
+  const again = new Set([...running, ...queued].map(job => crawlOf(job).epoch_id));
+  const streak = used.filter(source => (source.cadence?.error_streak ?? 0) > 0 && !(source.epoch_id && again.has(source.epoch_id)));
+  const problem = reasons.length ? [...new Set(reasons)].join(" ") : streak.length ? `The last crawl ${names(streak, providers)}failed.` : undefined;
+  const say = (label: string, tone: GroupCrawlState["tone"], text = "", more: Partial<GroupCrawlState> = {}): GroupCrawlState =>
+    ({ active: tone === "running" || tone === "queued", label, tone, text, progress, found, problem, failed, back, covered, ...more });
+  const quiet = (text: string) => problem ? say("Problem", "failed", text) : say("", undefined, text);
+  const wait = (reason = "") => say(reason ? "Waiting" : TURN, "queued", reason);
 
-  const used = plan.sources.filter(source => source.used);
+  if (running.length) return say("Crawling", "running", queued.length ? `${plural(queued.length, "crawl")} waiting` : "");
+  if (queued.length) return wait(hold && HOLDS_ALL.includes(hold) ? SCAN_HOLDS[hold] : "");
+  if (stop) return say("Stopped", "paused", stop.until_utc === null ? "" : `Until ${formatUtc(stop.until_utc)}`);
+  if (paused.length) return say("Paused", "paused");
+  if (!data || !plan) return quiet("");
+
   const inUse = (id: DecimalId) => providers?.some(p => p.endpoint_id === id && p.role !== "disabled");
-  if (plan.settings.providers && providers && !used.some(source => inUse(source.endpoint_id))) return say("", { problem: "None of its accounts is in use. Choose another in its settings." });
+  if (plan.settings.providers && providers && !used.some(source => inUse(source.endpoint_id))) {
+    return say("Problem", "failed", "", { problem: "None of its accounts is in use. Choose another in its settings." });
+  }
   // Every place is taken by other newsgroups.
   const full = busy >= data.schedule.groups_at_once;
-  const failed = used.filter(source => (source.cadence?.error_streak ?? 0) > 0);
-  const problem = failed.length ? `The last crawl ${names(failed, providers)}failed` : undefined;
   const { auto_refresh } = plan.effective;
   const older = plan.effective.read_older && used.some(source => olderLeft(source, plan.keep_days));
   if (plan.started) {
-    if (hold && HOLDS_ALL.includes(hold)) return say(SCAN_HOLDS[hold], { active: true, problem });
+    if (hold && HOLDS_ALL.includes(hold)) return wait(SCAN_HOLDS[hold]);
     // Once a crawl is over, only older posts are left to do.
     const begun = used.some(source => source.read_back || source.cadence?.last_completed_utc);
-    return say(full ? TURN : begun ? "Goes on with older posts in a few minutes" : "Starting", { active: true, problem });
+    return full ? wait() : begun ? { ...quiet(NEXT_PART), active: true } : say("Starting", "queued");
   }
-  if (!auto_refresh) return say("Refreshes only when you start it", { problem });
-  if (hold && hold !== "switched_off") return say(SCAN_HOLDS[hold], { problem });
-  if (older) return say(full ? TURN : "Goes on with older posts in a few minutes", { active: true, problem });
-  return say(nextRefresh(used, data.now_utc, full), { problem });
+  if (!auto_refresh) return quiet("Refreshes only when you start it");
+  if (hold && hold !== "switched_off") return quiet(SCAN_HOLDS[hold]);
+  if (older) return full ? wait() : { ...quiet(NEXT_PART), active: true };
+  return quiet(nextRefresh(used, data.now_utc, full));
 }
 
 function names(sources: GroupScheduleDto["sources"], providers: readonly ProviderDto[] | null) {

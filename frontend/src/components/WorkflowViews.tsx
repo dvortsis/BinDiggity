@@ -9,7 +9,7 @@ import type {
 import { NzbExportResult, SupplementalNzb } from "./NzbExchange";
 import { type BrowseGroup, type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
 import { formatBytes, plural } from "./format";
-import { jobStateLabel, jobTitle } from "./TransfersView";
+import { jobStateLabel, jobTitle } from "./JobList";
 
 export function validTargetId(value: string) {
   const digits = value.trim().replace(/^0+/, "");

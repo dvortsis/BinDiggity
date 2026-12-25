@@ -16,10 +16,10 @@ The rail groups its entries as shown below. Entries with a key keep `Alt+1`…`A
 |---|---|---|---|
 | `Alt+1` | **Home** | Home | Overview: provider, group, crawl and download status cards, the next setup step, recent jobs, saved-view counts and quick links. |
 | `Alt+2` | **Discover** | Discover | Find, inspect and act on media. Photos, Videos, Archives and Unidentified tabs. Sets/Files projection. Group by Sender, Subject pattern, Sequence or Date. Grid, Gallery, Details and Threaded view toggles with thumbnail size. Filter pills, sort, applied chips, hierarchy, pagination, bulk selection, File Details, Set Inspector, Media Viewer, slideshow and archive members. |
-| `Alt+3` | **Groups** | Groups | Your groups: one row per newsgroup, whose head opens its files, with the combined progress, Start or Stop, and Settings; crawl order and how many groups are crawled at once. Find groups: Add a group by name, and the list of the providers. |
+| `Alt+3` | **Groups** | Groups | Your groups: one row per newsgroup with its state, progress, problems and files by type, plus Start or Stop and Settings; filters by state, search, sort, crawl order and how many groups are crawled at once. A row opens to Settings, Crawls and Crawl more. All crawls: every crawl and set rebuild with progress, pause/resume/cancel, retry and errors. Find groups: Add a group by name, and the list of the providers. |
 | — | **Photos**, **Videos**, **Archives** | Photos / Videos / Archives | The Discover surface preset to one content type, without the content tabs. |
 | `Alt+4` | **Saved views** | Saved views | Saved searches, Bookmarks and Virtual scopes. |
-| `Alt+5` | **Queue** | Queue | Running/queued/paused/failed/completed counts. All jobs and Download jobs filters, measured progress, pause/resume/cancel, errors and Job Details with supplemental NZB. |
+| `Alt+5` | **Queue** | Queue | Downloads only; crawls are on Groups. Running/queued/paused/failed/completed counts, measured progress, pause/resume/cancel, retry, errors and Job Details with supplemental NZB. |
 | `Alt+6` | **Downloads** | Downloads | Local copies, NZB import/export and archive lookup, Cache. |
 | `Alt+7` | **Rules** | Rules & review | Rules and Rule Preview, per-rule exceptions, Hidden files and Decision history. |
 | `Alt+8` | **Settings** | Settings | Appearance (skins, palettes, density, scale), Providers, Automation, Storage, Shortcuts and About. |
@@ -100,7 +100,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `updateGroupRefresh` | `PUT /automation/groups/{groupId}` | Groups → Settings. A field that is null follows the default. `providers` names the accounts it is crawled from; null is every one that has it. |
 | `startGroup` | `POST /automation/groups/{groupId}/start` | Groups → Start. Ends the stop of the group, resumes its paused crawls and reads until it is covered. |
 | `pauseWork` | `POST /automation/pause` | Groups → Stop, and the pauses in Settings → Automation. |
-| `updateCrawlOrder` | `PUT /automation/crawl-order` | Groups → Crawl order. An empty list lets the groups take turns. |
+| `updateCrawlOrder` | `PUT /automation/crawl-order` | Groups → Set order. An empty list lets the groups take turns. |
 | `updateGroupsAtOnce` | `PUT /automation/groups-at-once` | Groups → Groups crawled at once, 1 to 20. The others wait for their turn. |
 | `listProviders` | `GET /providers` | Provider settings, group provider picker and configured count. |
 | `createProvider` | `POST /providers` | Add Provider. Reconcile returned provider and credential-lock state. |
@@ -108,12 +108,12 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `updateProvider` | `PUT /providers/{endpointId}` | Edit Provider, replace/clear credentials, change host/port/TLS or role. Review exact changes before saving. |
 | `deleteProvider` | `DELETE /providers/{endpointId}` | Confirm Remove provider. Report `deleted` or `disabled_in_use`, then refresh. |
 | `listProviderStats` | `GET /providers/stats` | Providers → Contribution → Refresh Activity. |
-| `listJobs` | `GET /jobs` | Transfers → All jobs and footer counts. |
-| `enqueueJob` | `POST /jobs` | Groups → Settings → Crawl a part of it uses `header_crawl`. Sets → Queue Grouping Job uses `grouping_refresh`. |
+| `listJobs` | `GET /jobs` | Queue (downloads), Groups → All crawls (everything else) and footer counts. |
+| `enqueueJob` | `POST /jobs` | Groups → Settings → Crawl more uses `header_crawl`. Sets → Queue Grouping Job uses `grouping_refresh`. |
 | `pauseJob` | `POST /jobs/{jobId}/pause` | Pause queued/running job; reconcile `changed` and returned `job`. |
 | `resumeJob` | `POST /jobs/{jobId}/resume` | Resume paused job. |
 | `cancelJob` | `POST /jobs/{jobId}/cancel` | Confirm Cancel Job for a queued/running/paused job. |
-| `listDownloads` | `GET /downloads` | Read `local_copies` for Local copies and `jobs` for Download jobs. Deduplicate by `job_id` in combined summaries. |
+| `listDownloads` | `GET /downloads` | Read `local_copies` for Local copies and `jobs` for Queue. Deduplicate by `job_id` in combined summaries. |
 | `enqueueDownload` | `POST /downloads` | Download a file from Browse, member preview or Viewer. Optional advanced `dest_rel_path`. A file with an unchanged finished copy at its destination gets no job; the receipt lists it in `already_downloaded` and the status says so. |
 | `enqueueManifestDownload` | `POST /downloads` | Queue Manifest Downloads using the frozen `manifest_id`. Show returned jobs. |
 | `deleteLocalCopy` | `DELETE /downloads/{localCopyId}` | Confirm Delete Local Copy against the **copy ID** and managed relative path. |
@@ -376,7 +376,10 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Toolbar of fields | `.field-row`, `.check-row` | Controls align on their bottom edge. A checkbox stays beside its label. |
 | Actions | `.form-actions`, `.row-actions` | One primary action for each area. While a confirmation is open, it replaces the other actions. |
 | Confirmation | `.confirm-box` | Red when the action deletes something, amber when it only takes long or uses space. |
-| List | `.member-list`, `.inventory-row`, `.group-row` | Rows divided by one line, not a card for each item. |
+| List | `.member-list`, `.inventory-row` | Rows divided by one line, not a card for each item. |
+| Settings, one per line | `.setting-rows`, `.setting-row` | The name and what it does on the left, its control on the right. Below 14rem of room the control moves under the text. |
+| Your groups | `.group-main`, `GroupRow` | Name, state, files by type and buttons in columns that line up from row to row. A narrow window puts them below each other. An open row and its panel share one frame. |
+| Jobs | `JobList`, `.job-row` | The same rows for downloads in Queue and crawls in Groups. |
 | Values | `.fact-table`, `.stat-grid` | Label and value in aligned columns with tabular numerals. |
 | Menu bar | `.page-bar`, `.query-controls` | Title, tabs and filters of a results page stay while `main` scrolls. `--page-bar-height` on `main` is their height, for anything that sticks below them. |
 | Icon menus | `IconMenu`, `MenuChoices` | The same controls in the bar at the very top, while the menu bar is collapsed. A new control is written once in `QueryControls` and placed in both. |
@@ -561,6 +564,7 @@ Success/surface and warning/surface minima across the ten skin palettes are **6.
 | Workflow | Interaction | Edge-case validation |
 |---|---|---|
 | Follow | Show real group name, ID and `followed`. Choose a non-disabled provider, validate a nonempty whitespace-free group name and send `followed:true`. | No active provider links to Settings → Providers. Retain form on failure. Listed groups are local catalog records. |
+| State of a group | `groupCrawlState` joins all crawls of a group: Crawling, Waiting, Stopped, Paused or Problem, the progress of all providers together, and the new files by type. A failed crawl gives its provider, its reason and **Try again**, until a newer crawl from that provider works. | A group without news shows no badge, only a line that says when it refreshes. The provider of a crawl comes from the `epoch_id` of the group's sources; without one no name is shown. |
 | Crawl | From follow response, send `kind:"header_crawl"` and `{group_name,group_id,epoch_id}`. Link actual returned job. | `listGroups` has no endpoint or epoch. For later crawl, request provider context and obtain a confirmed epoch through the group flow. Never derive epoch from group ID. A failed enqueue retains retry context. |
 | Browse a group | Set Browse scope to the selected decimal group ID, reset incompatible branch/cursor/selection, show its name in the toolbar. | No headers suggests Crawl now. Filtered no-results suggests clearing constraints. |
 | Saved searches | Save trimmed name, current AST and presentation. On load validate JSON/version, merge compatible defaults, refresh evaluation time, reset page and apply presentation. Unknown presentation falls back to Grid. | Standalone phrase, branch and cursor are outside the saved AST. Disclose this when saving with transient inputs, and clear them on load. Invalid stored JSON remains listed with an error. Deletion is confirmed. |
@@ -569,13 +573,13 @@ Success/surface and warning/surface minima across the ten skin palettes are **6.
 
 ### 5.4 Transfers and refresh cadence
 
-**Refresh contract.** On authenticated entry to Transfers, read `listJobs()` and `listDownloads()`. Provide **Refresh**. After job, download, import, attachment, cache or copy mutations, reconcile the returned DTO and reload the affected inventory immediately. All jobs and footer counts share one job snapshot.
+**Refresh contract.** On authenticated entry to Transfers, read `listJobs()` and `listDownloads()`. Provide **Refresh**. After job, download, import, attachment, cache or copy mutations, reconcile the returned DTO and reload the affected inventory immediately. Queue, Groups and footer counts share one job snapshot.
 
 While the document is visible and authenticated, poll `listJobs()` **every 5 seconds** when Queue is visible or the last snapshot contains queued/running work. Refresh `listDownloads()` on the same cadence only while a download-related view is visible or active download work needs reconciliation. A completed grouping job invalidates the relevant Browse result. Outside Transfers with no queued/running jobs, stop interval polling; section entry, manual refresh and post-mutation reads still work. Pause polling when hidden or unauthenticated. On return to visibility, refresh once if relevant. Use one in-flight read per resource, ignore stale responses and back off failed polling to 15, then 30 seconds. A `401` stops polling immediately. Keep last successful numbers labeled stale on failure.
 
 | Sub-view | Interaction | Edge-case validation |
 |---|---|---|
-| Queue | Show `header_crawl`, `grouping_refresh`, `file_retrieve`, `file_download`, job ID, state, attempts, times, progress and errors. Queued/running allow Pause or Cancel; paused allows Resume or Cancel. | Succeeded/failed/cancelled are terminal in these controls. Respect `changed:false`. Preserve focus in a refreshed row. A background poll must not overwrite a newer mutation response. |
+| Queue, and Groups → All crawls | Queue shows `file_retrieve` and `file_download`. All crawls shows `header_crawl` and `grouping_refresh`, with the provider and what each crawl reads. Both use `JobList`: job ID, state, attempts, times, progress and errors. Queued/running allow Pause or Cancel; paused allows Resume or Cancel. | Succeeded/failed/cancelled are terminal in these controls. Respect `changed:false`. Preserve focus in a refreshed row. A background poll must not overwrite a newer mutation response. |
 | Local copies | Managed path, file and copy IDs, bytes, verified time, hash and state. Copy deletion and metadata purge use different identities and named confirmations. | Distinguish multiple copies of one file. Server refusal remains visible. Refresh before claiming removal on ambiguous outcomes. |
 | NZB intake | Choose several `.nzb` files, drop them anywhere in the window, or paste text. A drop shows an overlay on the canvas and opens this view. Each file is a row with its file count and size, and a Contents disclosure with segments, unknown sizes, overlaps and per-file facts. **Import** and **Import all** are explicit. An imported row links to the newsgroup that lists its files and says when it is not followed. A newsgroup is added to the catalog, unfollowed, when no named one is listed. | At most 20 files at once. Other file types and files already listed are named and skipped. Each file has its own request, so a bad one never blocks the rest. The list survives a visit to another section. Never infer missing byte sizes. Drops are refused while a dialog is open. |
 | NZB export | Enable for explicit file IDs, return XML in labeled read-only field, show returned file count and offer **Save .nzb file** with `bindiggity-export.nzb`. | Set projections require resolved files. Exported XML is data. |
