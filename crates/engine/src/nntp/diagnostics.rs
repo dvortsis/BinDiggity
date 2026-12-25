@@ -4,7 +4,7 @@
 //! the usage allowance and obey the bandwidth cap. Dropping the future stops the test and
 //! releases everything it held. Reports carry stage names, timings and protocol codes only.
 
-use super::{Error, Pool, Result, Selector, timeout};
+use super::{Error, IO_TIMEOUT, Pool, Result, Selector, timeout};
 use bindiggity_contracts::{EpochId, FailureClass, GroupId};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -162,7 +162,7 @@ impl Pool {
             return report.finish();
         }
         let Some(tcp) = report
-            .run("connect", self.dial(), |_| {
+            .run("connect", self.dial(IO_TIMEOUT), |_| {
                 format!("Port {} answered.", endpoint.port)
             })
             .await

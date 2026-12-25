@@ -2,6 +2,7 @@
 
 pub mod diagnostics;
 mod governor;
+mod reach;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -13,6 +14,7 @@ use bindiggity_contracts::{
 pub use diagnostics::{ConnectionProbe, ConnectionReport, ThroughputLimits, ThroughputReport};
 use governor::{BODY_ESTIMATE, OVERVIEW_ROW_ESTIMATE, Reservation, Slot, Slots, Tap, Use};
 pub use governor::{MIN_BANDWIDTH, Meter, NetworkGovernor};
+use reach::{Attempt, DIAL_TIMEOUT, Reach};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde::{Deserialize, Serialize};
@@ -58,6 +60,9 @@ pub enum Error {
     EpochConflict,
     #[error("provider usage allowance reached")]
     AllowanceExhausted,
+    /// An account that worked a moment ago. See [`Pool::is_unreachable`] for no answer at all.
+    #[error("the provider refuses new connections for now (NNTP status {0})")]
+    TurnedAway(u16),
 }
 
 impl From<std::io::Error> for Error {
@@ -82,7 +87,9 @@ impl Error {
             Self::Status(500 | 501 | 503) => FailureClass::UnsupportedOrAmbiguous,
             Self::Protocol | Self::EpochConflict => FailureClass::IntegrityOrSecurity,
             Self::Limit => FailureClass::ResourcePressure,
-            Self::Interrupted | Self::Status(_) => FailureClass::TransientRemote,
+            Self::Interrupted | Self::TurnedAway(_) | Self::Status(_) => {
+                FailureClass::TransientRemote
+            }
         }
     }
 }
@@ -134,6 +141,7 @@ struct PoolInner {
     date_searches: Mutex<BTreeMap<String, (Instant, DateSearch)>>,
     counters: Counters,
     compressed: CompressedOverview,
+    reach: Reach,
 }
 
 /// How `XZVER` works out with this provider. A provider that offers it but answers
@@ -143,6 +151,8 @@ struct CompressedOverview {
     replies: AtomicU64,
     /// Replies in a row that broke off. One may be an ordinary lost connection.
     broken: AtomicU64,
+    /// When the last of them broke off. One lost connection breaks all replies under way.
+    broke_at: Mutex<Option<Instant>>,
     off: AtomicBool,
 }
 
@@ -154,12 +164,29 @@ impl CompressedOverview {
             tracing::warn!(%reason, "compressed overview does not work; using plain overview");
         }
     }
+
+    /// A reply that was asked for at `asked` broke off.
+    fn broke_off(&self, asked: Instant, reason: &dyn std::fmt::Display) {
+        let last = self
+            .broke_at
+            .lock()
+            .expect("compressed overview lock")
+            .replace(Instant::now());
+        if last.is_some_and(|last| asked < last) {
+            return;
+        }
+        if self.broken.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_BROKEN_COMPRESSED_REPLIES {
+            self.give_up(reason);
+        }
+    }
 }
 
 #[derive(Default)]
 struct Counters {
     connect_limit_errors: AtomicU64,
     transient_errors: AtomicU64,
+    /// `transient_errors` when a command last succeeded. An outage takes back what came after.
+    errors_before: AtomicU64,
     completed_commands: AtomicU64,
     /// How often long-running work went on without a connection it could have used.
     shortages: AtomicU64,
@@ -240,6 +267,7 @@ impl Pool {
             tap: Mutex::new(tap),
             counters: Counters::default(),
             compressed: CompressedOverview::default(),
+            reach: Reach::default(),
             idle: Mutex::default(),
             date_searches: Mutex::default(),
         });
@@ -303,16 +331,96 @@ impl Pool {
         let counters = &self.0.counters;
         if connecting && matches!(error, Error::Status(400 | 502)) {
             // Tells tuning about background work only. A viewer's connection was one more than
-            // tuning had allowed.
-            if self.1 == Use::Viewer {
+            // tuning had allowed. After an outage the provider still counts the lost ones.
+            if self.1 == Use::Viewer || self.0.reach.in_aftermath() {
                 return;
             }
             counters
                 .connect_limit_errors
                 .fetch_add(1, Ordering::Relaxed);
-        } else if error.failure_class() == FailureClass::TransientRemote {
+        } else if error.failure_class() == FailureClass::TransientRemote
+            && !(connecting && self.is_unreachable())
+        {
             counters.transient_errors.fetch_add(1, Ordering::Relaxed);
+            // What ended this session has probably ended the parked ones too, and each of them
+            // would cost its next user a wait.
+            if matches!(error, Error::Interrupted) {
+                self.drop_idle();
+            }
         }
+    }
+
+    fn drop_idle(&self) {
+        self.0.idle.lock().expect("idle pool lock").clear();
+    }
+
+    /// The provider answered a command.
+    fn worked(&self) {
+        let counters = &self.0.counters;
+        let errors = counters.transient_errors.load(Ordering::Relaxed);
+        counters.errors_before.store(errors, Ordering::Relaxed);
+        if self.0.reach.worked() {
+            tracing::info!(endpoint = %self.endpoint_id(), "the provider can be reached again");
+        }
+    }
+
+    /// Sorts out why no session came about. Only a certificate or an account that has never
+    /// worked, or not for a while, is reported as the user's problem.
+    fn not_connected(&self, error: Error, attempt: &Attempt<'_>) -> Error {
+        let reach = &self.0.reach;
+        match error {
+            Error::Interrupted | Error::Tls
+                if matches!(error, Error::Interrupted) || reach.settling() =>
+            {
+                if reach.failed(attempt) {
+                    tracing::warn!(endpoint = %self.endpoint_id(), %error, "the provider cannot be reached");
+                    // Not a sign of too many connections, so tuning must not hear of it.
+                    let counters = &self.0.counters;
+                    let before = counters.errors_before.load(Ordering::Relaxed);
+                    counters.transient_errors.store(before, Ordering::Relaxed);
+                    self.0.compressed.broken.store(0, Ordering::Relaxed);
+                    self.drop_idle();
+                }
+                Error::Interrupted
+            }
+            Error::Status(code @ (400 | 480..=483 | 502)) if reach.settling() => {
+                reach.turned_away();
+                Error::TurnedAway(code)
+            }
+            error => error,
+        }
+    }
+
+    /// No connection to the provider comes about. Background work is refused until one does.
+    pub fn is_unreachable(&self) -> bool {
+        self.0.reach.outage().is_some()
+    }
+
+    /// Since when, once a second attempt has failed too.
+    pub fn unreachable_since(&self) -> Option<i64> {
+        let (since, confirmed) = self.0.reach.outage()?;
+        confirmed.then_some(since)
+    }
+
+    /// Whether the provider could not be reached, or turned connections away, at any time
+    /// since `start`.
+    pub fn disrupted_since(&self, start: Instant) -> bool {
+        self.0.reach.disrupted_since(start)
+    }
+
+    /// Whether the pause after the last failed attempt is over. Then call [`Self::probe`].
+    pub fn is_probe_due(&self) -> bool {
+        self.0.reach.is_due()
+    }
+
+    /// Ends the pause before the next attempt.
+    pub fn try_now(&self) {
+        self.0.reach.try_now();
+    }
+
+    /// Tries to connect, which ends the outage when it succeeds. The session stays for reuse.
+    pub async fn probe(&self) -> Result<()> {
+        self.acquire().await.map(drop)
     }
 
     /// Applies at once, also to callers already waiting. The result stays within 1 and the
@@ -321,7 +429,7 @@ impl Pool {
         let limit = limit.clamp(1, self.0.connection_cap);
         if limit < self.connection_limit() {
             // Parked sessions still occupy the account's connections.
-            self.0.idle.lock().expect("idle pool lock").clear();
+            self.drop_idle();
         }
         self.0.slots.set_hard(limit);
     }
@@ -384,11 +492,15 @@ impl Pool {
         }
         let mut retries = REFUSALS_PER_VIEWER;
         loop {
+            // Before the wait for a slot, which those who try in vain may hold.
+            if self.1 == Use::Background && self.is_unreachable() && !self.is_probe_due() {
+                return Err(Error::Interrupted);
+            }
             let slot = self.0.slots.take(self.1).await;
             let refusal = match self.open(slot).await {
                 // The account allows fewer connections than the user's limit, or another
                 // program uses some. A viewer waits for one of those that work.
-                Err((error @ Error::Status(400 | 502), slot))
+                Err((error @ (Error::Status(400 | 502) | Error::TurnedAway(400 | 502)), slot))
                     if self.1 == Use::Viewer && retries > 0 =>
                 {
                     self.0.slots.refused(slot);
@@ -419,23 +531,31 @@ impl Pool {
             idle.retain(|(parked, _)| parked.elapsed() < IDLE_SESSION_TTL);
             idle.pop().map(|(_, session)| session)
         };
-        let fresh = idle.is_none();
-        let session = match idle {
-            Some(session) => session,
-            None => match async { self.secure(self.dial().await?, tap).await }.await {
-                Ok(session) => session,
-                Err(error) => {
-                    self.count_error(&error, true);
-                    return Err((error, slot));
-                }
-            },
+        if let Some(session) = idle {
+            return Ok(self.client(session, slot, true));
+        }
+        let Some(attempt) = self.0.reach.attempt(self.1 == Use::Viewer) else {
+            return Err((Error::Interrupted, slot));
         };
-        let mut client = self.client(session, slot, !fresh);
-        if fresh && let Err(error) = client.initialize().await {
+        let limit = if attempt.during_outage {
+            DIAL_TIMEOUT
+        } else {
+            IO_TIMEOUT
+        };
+        let session = match async { self.secure(self.dial(limit).await?, tap).await }.await {
+            Ok(session) => session,
+            Err(error) => {
+                self.count_error(&error, true);
+                return Err((self.not_connected(error, &attempt), slot));
+            }
+        };
+        let mut client = self.client(session, slot, false);
+        if let Err(error) = client.initialize().await {
             client.ready = false;
             self.count_error(&error, true);
-            return Err((error, client.into_slot()));
+            return Err((self.not_connected(error, &attempt), client.into_slot()));
         }
+        self.worked();
         Ok(client)
     }
 
@@ -451,10 +571,10 @@ impl Pool {
         }
     }
 
-    async fn dial(&self) -> Result<TcpStream> {
+    async fn dial(&self, limit: Duration) -> Result<TcpStream> {
         let endpoint = &self.0.endpoint;
         Ok(timeout(
-            IO_TIMEOUT,
+            limit,
             TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
         )
         .await
@@ -463,25 +583,21 @@ impl Pool {
 
     async fn secure(&self, mut tcp: TcpStream, tap: Tap) -> Result<Session> {
         if self.0.starttls {
-            timeout(IO_TIMEOUT, negotiate_starttls(&mut tcp))
-                .await
-                .map_err(|_| Error::Tls)?
-                .map_err(|_| Error::Tls)?;
+            // A lost connection is no verdict on the server. Either way nothing else is sent.
+            match timeout(IO_TIMEOUT, negotiate_starttls(&mut tcp)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(Error::Interrupted)) | Err(_) => return Err(Error::Interrupted),
+                Ok(Err(_)) => return Err(Error::Tls),
+            }
         }
         let tls = timeout(
             IO_TIMEOUT,
             self.0.connector.connect(self.0.name.clone(), tcp),
         )
         .await
-        .map_err(|_| {
-            if self.0.starttls {
-                Error::Tls
-            } else {
-                Error::Interrupted
-            }
-        })?
+        .map_err(|_| Error::Interrupted)?
         .map_err(|e| {
-            if self.0.starttls || e.kind() == std::io::ErrorKind::InvalidData {
+            if e.kind() == std::io::ErrorKind::InvalidData {
                 Error::Tls
             } else {
                 Error::Interrupted
@@ -599,6 +715,10 @@ impl Client {
                     .counters
                     .completed_commands
                     .fetch_add(1, Ordering::Relaxed);
+                // An account that may no longer sign in still gets its first answers.
+                if !self.signing_in {
+                    self.pool.worked();
+                }
             }
             // Sign-in failures are counted once, by `acquire`.
             Err(error) if !self.signing_in => {
@@ -1009,6 +1129,7 @@ impl Client {
     async fn compressed_overview(&mut self, range: &str) -> Result<Option<Vec<u8>>> {
         let pool = self.pool.clone();
         let state = &pool.0.compressed;
+        let asked = Instant::now();
         match self.command(&format!("XZVER {range}"), &[224]).await {
             Ok(_) => {}
             Err(Error::Status(420 | 423)) => return Ok(None),
@@ -1037,10 +1158,7 @@ impl Client {
         let (in_step, rows) = match reply.await {
             Ok(reply) => reply,
             Err(error) => {
-                if state.broken.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_BROKEN_COMPRESSED_REPLIES
-                {
-                    state.give_up(&error);
-                }
+                state.broke_off(asked, &error);
                 return Err(error);
             }
         };
@@ -1194,6 +1312,7 @@ impl Client {
                 .counters
                 .completed_commands
                 .fetch_add(1, Ordering::Relaxed);
+            self.pool.worked();
             if i + 1 == admitted.len() {
                 self.ready = true;
             }

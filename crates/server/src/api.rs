@@ -318,6 +318,10 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/providers/{id}",
             axum::routing::put(update_provider).delete(delete_provider),
         )
+        .route(
+            "/api/v1/providers/reconnect",
+            post(crate::connections::try_now),
+        )
         .route("/api/v1/query/summary", post(query_summary))
         .route("/api/v1/query/matches", post(query_matches))
         .route("/api/v1/query/facets", post(query_facets))
@@ -1447,8 +1451,14 @@ fn provider_lock_error() -> ContractError {
     ContractError::Persistence("provider runtime lock poisoned".into())
 }
 
-fn provider_json(row: &ProviderEndpointRow, runtime: &ProviderRuntimeState) -> Value {
+fn provider_json(
+    row: &ProviderEndpointRow,
+    runtime: &ProviderRuntimeState,
+    media: &MediaCoordinator,
+) -> Value {
+    let pool = media.pool_for_endpoint(row.endpoint_id);
     json!({
+        "unreachable_since_utc": pool.and_then(|pool| pool.unreachable_since()),
         "endpoint_id": row.endpoint_id, "name": row.name, "host": row.host, "port": row.port,
         "tls_mode": row.tls_mode, "role": row.role, "max_connections": row.max_connections,
         "has_credentials": runtime.endpoints_with_credentials.contains(&row.endpoint_id),
@@ -1461,7 +1471,7 @@ async fn providers_handler(State(state): State<Arc<AppState>>) -> ApiResult {
     let rows = state.catalog.list_provider_endpoints()?;
     let providers: Vec<_> = rows
         .iter()
-        .map(|row| provider_json(row, &runtime))
+        .map(|row| provider_json(row, &runtime, &state.media_coordinator))
         .collect();
     Ok(json_ok(json!({ "providers": providers })))
 }
@@ -1690,7 +1700,7 @@ fn save_provider(
         json!({ "endpoint_id": row.endpoint_id }),
     );
     Ok(json_ok(
-        json!({ "provider": provider_json(&row, &runtime), "credentials_locked": runtime.credentials_locked }),
+        json!({ "provider": provider_json(&row, &runtime, &state.media_coordinator), "credentials_locked": runtime.credentials_locked }),
     ))
 }
 

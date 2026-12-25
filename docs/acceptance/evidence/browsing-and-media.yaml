@@ -181,6 +181,14 @@ entries:
   - crates/server/src/scheduler.rs::groups_beyond_the_chosen_number_take_turns
   - crates/server/src/scheduler.rs::starting_or_stopping_one_group_leaves_the_others_as_they_are
   gap: Only recent posts are scanned automatically. A crawl of older history is still started by hand, and the intervals were not qualified on live groups.
+- id: AID-017
+  status: partial
+  tests:
+  - crates/engine/src/nntp/reach.rs::an_outage_lets_one_background_attempt_through_after_each_pause
+  - crates/engine/src/nntp/reach.rs::a_refusal_passes_only_for_an_account_that_worked
+  - crates/engine/src/nntp/tests.rs::an_outage_is_noticed_once_and_leaves_tuning_alone
+  - crates/server/tests/connection_loss_gate.rs::work_waits_for_the_connection_and_goes_on_without_help
+  gap: The state of an outage is held in memory and starts afresh with the app.
 - id: AID-018
   status: partial
   tests:

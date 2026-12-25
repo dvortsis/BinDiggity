@@ -539,6 +539,8 @@ export interface ProviderDto {
   tls_mode: string;
   role: string;
   max_connections: number;
+  /** Null while it answers. Set once a second attempt to connect has failed. */
+  unreachable_since_utc?: number | null;
 }
 
 export type JobKind =

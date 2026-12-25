@@ -453,12 +453,14 @@ impl Scheduler {
         let state = &self.state;
         let store = ScheduleStore(&state.catalog);
         let now_utc = plan.now_utc;
-        let pools: Vec<_> = state
+        // Nothing new is queued for a provider that cannot be reached.
+        let (lost, pools): (Vec<_>, Vec<_>) = state
             .media_coordinator
             .background_pools()
-            .iter()
-            .map(|pool| pool.endpoint_id())
-            .collect();
+            .into_iter()
+            .partition(|pool| pool.is_unreachable());
+        let [lost, pools] =
+            [lost, pools].map(|pools| Vec::from_iter(pools.iter().map(|pool| pool.endpoint_id())));
         // Due for new posts, or for the next part of the older ones.
         let mut turns: BTreeMap<GroupId, Turn> = BTreeMap::new();
         for source in targets {
@@ -536,9 +538,12 @@ impl Scheduler {
             let Some(group_id) = scan.group_id.filter(|_| !scan.paused) else {
                 continue;
             };
-            open.insert(group_id);
-            if scan.older || scan.history {
-                reading_older.insert(group_id);
+            // What waits for a lost provider keeps no place.
+            if scan.running || !scan.endpoint_id.is_some_and(|id| lost.contains(&id)) {
+                open.insert(group_id);
+                if scan.older || scan.history {
+                    reading_older.insert(group_id);
+                }
             }
             // A scan someone started covers the same new articles.
             if !scan.history && !scan.automatic {
@@ -1149,6 +1154,34 @@ mod tests {
         f.finish_reading(Reached::More, 3);
         f.pass(3);
         assert_eq!(f.open(), [(two, true)]);
+    }
+
+    #[test]
+    fn a_lost_provider_keeps_no_place_and_gets_no_new_crawls() {
+        let f = fixture();
+        f.set_places(1);
+        f.pass(0);
+        f.follow("alt.binaries.two");
+        let (second, three, _) = f
+            .state()
+            .catalog
+            .ensure_provider_group_epoch("Second", "news.example.net", 563, "alt.binaries.three")
+            .unwrap();
+        f.state()
+            .catalog
+            .ensure_followed_newsgroup(second, "alt.binaries.three", true)
+            .unwrap();
+        let lost = pool(f.endpoint, 4);
+        f.state()
+            .media_coordinator
+            .replace_pools(vec![lost.clone(), pool(second, 4)]);
+        f.pass(1);
+        assert_eq!(f.open(), [(f.group, true)], "the only place is taken");
+        // Nothing listens there.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(lost.probe()).unwrap_err();
+        f.pass(2);
+        assert_eq!(f.open(), [(f.group, true), (three, true)]);
     }
 
     #[test]

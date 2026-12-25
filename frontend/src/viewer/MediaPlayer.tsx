@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { ApiError, errorText, type ApiClient } from "../api";
 import type { FileRowDto, PictureChoice, PictureSize, PlaybackPlanDto } from "../contracts";
 import { FileMetadata, fileName } from "../components/FileDetails";
+import { useReconnected } from "../components/connection";
 import { PauseIcon, PlayIcon } from "../components/Icons";
 import type { PlaybackPosition } from "./handoff";
 import { bufferedAhead, formatTime, MAX_HOLD_MS, prefersDirect, resumeTarget, savedPicture, savePicture, smallerSize, StallTracker, STATUS_LABELS,
@@ -59,8 +60,10 @@ function PhotoStage({ client, file, onSessionCheck }: MediaPlayerProps) {
   const [loaded, setLoaded] = useState(false);
   const [failure, setFailure] = useState<{ status: PlaybackStatus; note?: string } | null>(null);
   const live = useLive();
+  const retry = () => { setFailure(null); setLoaded(false); setAttempt(n => n + 1); };
+  useReconnected(() => { if (failure && failure.status !== "blocked") retry(); });
   if (failure) return <div role="alert" className="media-failure"><p>Media unavailable.</p><StatusLine {...failure} />
-    <button type="button" onClick={() => { setFailure(null); setLoaded(false); setAttempt(n => n + 1); }}>Retry media</button></div>;
+    <button type="button" onClick={retry}>Retry media</button></div>;
   return <>
     <img key={attempt} src={client.mediaUrl(file.file_id)} alt={fileName(file)} onLoad={() => setLoaded(true)} onError={() => {
       setFailure({ status: "failed" });
@@ -308,6 +311,18 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       if (live.current) { setNote(errorText(err, "Could not turn on conversion.")); setBusy(false); }
     }
   }
+  function retry() {
+    setStatus("preparing"); setNote("");
+    if (startsDirect && !plan) open({ mode: "direct", url: client.mediaUrl(file.file_id) });
+    else { setSource(null); void choosePlan(!!plan); }
+  }
+  useReconnected(() => {
+    if (!failed || status === "blocked" || busy) return;
+    // The outage stopped the file, so nothing is known against playing it as it is.
+    directHasFailed.current = false;
+    setStatus("preparing"); setNote(""); setSource(null);
+    void choosePlan(false);
+  });
   const menus = subtitles.list && subtitles.list.inside !== "not_installed" && <>
     <SubtitleMenu list={subtitles.list} looking={subtitles.looking} selected={subtitles.selected} state={subtitles.state}
       onSelect={subtitles.select} onOpen={subtitles.open} />
@@ -356,11 +371,7 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     {source?.mode === "direct" && !failed && menus && <div className="player-options">{menus}</div>}
     {failed ? <div role="alert" className="media-failure"><p>Media unavailable.</p>
       <p>{!(status === "unavailable" && note) && <strong>{STATUS_LABELS[status]}{note && " · "}</strong>}{note}</p>
-      <div className="row-inline"><button type="button" disabled={busy} onClick={() => {
-        setStatus("preparing"); setNote("");
-        if (startsDirect && !plan) open({ mode: "direct", url: client.mediaUrl(file.file_id) });
-        else { setSource(null); void choosePlan(!!plan); }
-      }}>Retry media</button>
+      <div className="row-inline"><button type="button" disabled={busy} onClick={retry}>Retry media</button>
         {status === "unsupported" && canConvert && <button type="button" className="primary-btn" disabled={busy} onClick={allowConversion}>Allow video conversion</button>}</div>
     </div> : <StatusLine status={status} note={status === "seeking" && target !== null ? "Moving to " + formatTime(target) : undefined} />}
     {stepped && !struggling && !failed && <p className="playback-notice" role="status">Switched to {stepped} because the video kept stopping.

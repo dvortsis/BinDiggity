@@ -28,8 +28,12 @@ entries:
   status: partial
   tests:
   - crates/engine/src/jobs/tests.rs::progress_restores_attempts_and_busy_jobs_are_passed_over
-  - crates/server/src/worker.rs::backoff_doubles_from_one_second_and_caps_at_a_minute
-  gap: Attempts persist, but the next eligible time is held in memory and shared by all network jobs.
+  - crates/server/src/connections.rs::backoff_doubles_from_one_second_and_caps_at_a_minute
+  - crates/server/src/connections.rs::a_failure_at_one_provider_holds_neither_the_other_nor_downloads
+  - crates/engine/src/nntp/reach.rs::an_outage_lets_one_background_attempt_through_after_each_pause
+  - crates/server/tests/connection_loss_gate.rs::work_waits_for_the_connection_and_goes_on_without_help
+  - crates/server/tests/connection_loss_gate.rs::a_lost_provider_holds_up_no_other_one
+  gap: Attempts persist, but the next eligible time is held in memory, for each provider and for downloads.
 - id: EFM-020
   status: partial
   tests:

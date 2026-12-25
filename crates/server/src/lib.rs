@@ -6,6 +6,7 @@ pub mod auth;
 pub mod automation;
 pub mod backups_api;
 pub mod compact_api;
+mod connections;
 mod failure_text;
 mod grouping;
 mod library_api;

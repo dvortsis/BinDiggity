@@ -1313,3 +1313,77 @@ async fn broken_bare_zlib_is_replaced_by_plain_on_a_new_session() {
         server.await.unwrap();
     }
 }
+
+/// Answers one connection for each greeting. After "200" it lists what it can do.
+async fn greeting_pool(greetings: &'static [&'static str]) -> Pool {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = endpoint_from_sim(1, listener.local_addr().unwrap(), cert.cert.der(), false);
+    endpoint.credentials = None;
+    let acceptor = tls_acceptor(&cert);
+    tokio::spawn(async move {
+        for greeting in greetings {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut wire = acceptor.accept(tcp).await.unwrap();
+            wire.write_all(format!("{greeting} hello\r\n").as_bytes())
+                .await
+                .unwrap();
+            if *greeting == "200" {
+                let mut command = [0; 14];
+                wire.read_exact(&mut command).await.unwrap();
+                wire.write_all(b"101 capabilities\r\nVERSION 2\r\n.\r\n")
+                    .await
+                    .unwrap();
+            }
+            let _ = wire.shutdown().await;
+        }
+    });
+    Pool::new(endpoint, NonZeroUsize::MIN).unwrap()
+}
+
+#[tokio::test]
+async fn a_refusal_right_after_the_account_worked_is_a_passing_problem() {
+    // A provider still counts the connections that were lost, and says "too many".
+    let pool = greeting_pool(&["502", "200", "502"]).await;
+    let error = pool.acquire().await.err().unwrap();
+    assert!(matches!(error, Error::Status(502)), "{error}");
+    assert_eq!(error.failure_class(), FailureClass::UserOrConfigAction);
+
+    let start = Instant::now();
+    pool.acquire().await.unwrap().quit().await.unwrap_err();
+    assert!(!pool.disrupted_since(start));
+    let error = pool.acquire().await.err().unwrap();
+    assert!(matches!(error, Error::TurnedAway(502)), "{error}");
+    assert_eq!(error.failure_class(), FailureClass::TransientRemote);
+    assert!(pool.disrupted_since(start) && !pool.is_unreachable());
+}
+
+#[tokio::test]
+async fn an_outage_is_noticed_once_and_leaves_tuning_alone() {
+    let pool = greeting_pool(&["200"]).await;
+    drop(pool.acquire().await.unwrap());
+    let calm = pool.load().transient_errors;
+    pool.drop_idle();
+    // Nobody listens any more.
+    for _ in 0..5 {
+        let error = pool.acquire().await.err().unwrap();
+        assert!(matches!(error, Error::Interrupted), "{error}");
+    }
+    assert!(pool.is_unreachable() && pool.unreachable_since().is_none());
+    pool.try_now();
+    assert!(pool.probe().await.is_err());
+    assert!(pool.unreachable_since().is_some());
+    assert_eq!(pool.load().transient_errors, calm);
+}
+
+#[test]
+fn replies_that_break_off_together_count_once_against_compression() {
+    let state = CompressedOverview::default();
+    let asked = Instant::now();
+    for _ in 0..5 {
+        state.broke_off(asked, &"lost");
+    }
+    assert!(!state.off.load(Ordering::Relaxed));
+    state.broke_off(Instant::now(), &"lost");
+    assert!(state.off.load(Ordering::Relaxed));
+}

@@ -9,6 +9,7 @@ import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { JumpButtons } from "./JumpButtons";
 import { summarizeCrawls } from "./crawlProgress";
+import { lostProviders, outageText } from "./connection";
 import { clearRecentSearches, recentSearches, rememberSearch } from "./recentSearches";
 import { ResizeHandle } from "./ResizeHandle";
 import { parseSize, useStored } from "./stored";
@@ -63,6 +64,8 @@ export interface AppShellProps {
   onAppearance: () => void;
   onClickSettings?: () => void;
   onProviders: () => void;
+  /** Tries providers that cannot be reached at once. */
+  onReconnect?: () => void;
   onSwitch: (key: "offline_mode" | "pause_all", enabled: boolean) => void;
   onSearch: (literal: string) => void;
   searchPhrase: string;
@@ -199,10 +202,13 @@ export function AppShell(props: AppShellProps) {
   const activeJobs = props.jobs?.filter(job => job.state === "running" || job.state === "queued").length;
   const crawl = useMemo(() => summarizeCrawls(props.jobs), [props.jobs]);
   const enabledProviders = props.providers?.filter(p => p.role !== "disabled").length ?? 0;
-  const providersHealthy = !!props.providers && enabledProviders > 0 && props.offlineMode === false;
+  // Nothing is tried in offline mode or while all work is paused.
+  const lost = props.offlineMode || props.pauseAll ? [] : lostProviders(props.providers);
+  const providersHealthy = !!props.providers && enabledProviders > 0 && props.offlineMode === false && !lost.length;
   const primaryProvider = props.providers?.find(p => p.role === "primary") ?? props.providers?.find(p => p.role !== "disabled");
   const jobCount = (state: DurableJobDto["state"]) => props.jobs?.filter(job => job.state === state).length ?? 0;
   const providerDetail = props.providers === null ? (props.providersError ? "Providers unavailable" : "Loading providers")
+    : lost.length ? lost.length === 1 ? `No connection to ${lost[0].name}` : `No connection to ${lost.length} providers`
     : props.providers.length ? `${enabledProviders} of ${props.providers.length} enabled` : "No provider configured";
   const crawlProgress = !crawl.running ? "Crawls idle" : crawl.total !== null ? `${crawl.done.toLocaleString()} of ${crawl.total.toLocaleString()}`
     : crawl.done ? `${crawl.done.toLocaleString()} headers` : "Starting";
@@ -403,6 +409,9 @@ export function AppShell(props: AppShellProps) {
         </header>
         {props.toolbar}
       </div>
+      {lost.length > 0 && <div className="connection-notice" role="status"><AlertIcon />
+        <p><strong>{outageText(lost)}</strong> Crawls and downloads wait, and go on by themselves when it is back.</p>
+        {props.onReconnect && <button type="button" onClick={props.onReconnect}>Try now</button>}</div>}
       {props.children}
     </main>
     {!covered && <JumpButtons scroller={main} watch={section} />}
@@ -414,7 +423,7 @@ export function AppShell(props: AppShellProps) {
         onToggle={e => { if (narrow) setSummaryOpen(e.currentTarget.open); }}>
       <summary>Transfer summary</summary>
       <span className="footer-item footer-provider"><span className={"connection-dot" + (providersHealthy ? " ok" : "")} aria-hidden="true" />
-        {[primaryProvider?.name, providerDetail, props.offlineMode && "Offline mode"].filter(Boolean).join(" · ")}</span>
+        {[!lost.length && primaryProvider?.name, providerDetail, props.offlineMode && "Offline mode"].filter(Boolean).join(" · ")}</span>
       <a className="footer-item footer-jobs" href="#queue" onClick={e => { e.preventDefault(); navigate("queue"); }}><QueueIcon size={16} />
         {props.jobs ? (["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
           .map(state => `${jobCount(state)} ${state}`).join(" · ") || "Queue idle" : "Queue"}

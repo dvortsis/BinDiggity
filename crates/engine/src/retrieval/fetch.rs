@@ -130,13 +130,21 @@ pub(super) async fn blocking<T: Send + 'static>(
         .map_err(|e| SegmentError::new(FailureClass::InternalPersistence, e))
 }
 
+/// Providers that cannot be reached go last, so that no part waits for them while another
+/// provider has it.
+fn reachable_first(pools: &[Pool]) -> Vec<Pool> {
+    let mut pools = pools.to_vec();
+    pools.sort_by_key(Pool::is_unreachable);
+    pools
+}
+
 /// Fetches one article from the first provider that has an intact copy.
 pub(super) async fn fetch_segment(
     pools: &[Pool],
     message_id: &str,
 ) -> Result<Decoded, SegmentError> {
     let mut last = None;
-    for pool in pools {
+    for pool in &reachable_first(pools) {
         for _ in 0..ATTEMPTS_PER_POOL {
             let (result, body) = match pool.acquire().await {
                 // On its own task, because an article that is given up halfway takes the
@@ -173,7 +181,7 @@ pub(super) async fn fetch_segment(
             if !err.is_local() && !err.allowance {
                 return Err(err);
             }
-            let retry = err.class == FailureClass::TransientRemote;
+            let retry = err.class == FailureClass::TransientRemote && !pool.is_unreachable();
             // A corrupt or unreachable copy says more than "absent elsewhere". A provider
             // that could not be asked says the most: the article may well be there.
             if err.allowance
@@ -246,7 +254,7 @@ pub(super) async fn fetch_mime(
     name: Option<&str>,
     undecoded: SegmentError,
 ) -> Result<Vec<u8>, SegmentError> {
-    for pool in pools {
+    for pool in &reachable_first(pools) {
         let raw = async {
             let mut client = pool.acquire().await?;
             let mut block = client.article(Selector::MessageId(message_id)).await?;
@@ -288,6 +296,7 @@ where
     T: Send + 'static,
     H: Fn(usize, Decoded) -> Result<T, SegmentError> + Clone + Send + 'static,
 {
+    let pools = &reachable_first(pools)[..];
     let mut done: Vec<Option<Result<T, SegmentError>>> = message_ids.iter().map(|_| None).collect();
     let mut absent = vec![false; message_ids.len()];
     if let Some(primary) = pools.first()

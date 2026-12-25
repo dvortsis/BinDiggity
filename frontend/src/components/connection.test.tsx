@@ -1,0 +1,122 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { ApiClient, ApiError } from "../api";
+import { App } from "../App";
+import type { FileRowDto, ProviderDto } from "../contracts";
+import { MediaPlayer } from "../viewer/MediaPlayer";
+import { announceReconnected, lostProviders, outageText } from "./connection";
+import { PhotoThumbnail } from "./FileDetails";
+
+const provider = (name: string, unreachable_since_utc: number | null, role = "primary") =>
+  ({ endpoint_id: name, name, role, unreachable_since_utc }) as ProviderDto;
+const photo = { file_id: "7", content_type: "photos", display_filename: "beach.jpg", extension: "jpg" } as FileRowDto;
+
+function mount(element: React.ReactNode) {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  act(() => root.render(element));
+  onTestFinished(() => { act(() => root.unmount()); host.remove(); });
+  return host;
+}
+
+/** Live updates that the test sends itself. */
+class FakeEvents extends EventTarget {
+  static readonly CLOSED = 2;
+  static opened: FakeEvents[] = [];
+  readyState = 1;
+  constructor() { super(); FakeEvents.opened.push(this); }
+  close() { this.readyState = FakeEvents.CLOSED; }
+}
+
+async function openApp() {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const providers = [provider("One", null), provider("Two", null)];
+  const asked: string[] = [];
+  const replies: Record<string, unknown> = {
+    "/api/v1/auth/status": { authenticated: true, mode: "loopback" }, "/api/v1/providers": { providers },
+    "/api/v1/automation/switches": { switches: ["offline_mode", "pause_all"].map(switch_key => ({ switch_key, enabled: false })) },
+    "/api/v1/groups": { groups: [] }, "/api/v1/jobs": { jobs: [] }, "/api/v1/downloads": { jobs: [], local_copies: [] },
+    "/api/v1/files/hidden": { files: [] }, "/api/v1/watches": { watches: [] },
+  };
+  vi.stubGlobal("fetch", async (url: string) => { asked.push(url); return Response.json(replies[url.split("?")[0]] ?? {}); });
+  FakeEvents.opened = [];
+  vi.stubGlobal("EventSource", FakeEvents);
+  const host = mount(<App />);
+  await act(async () => { await new Promise(done => setTimeout(done, 20)); });
+  return { host, providers, asked };
+}
+
+describe("a lost connection", () => {
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it("is shown at the top until the provider answers", async () => {
+    const { host, providers, asked } = await openApp();
+    const send = (regained: boolean) => act(async () => {
+      FakeEvents.opened.at(-1)!.dispatchEvent(new MessageEvent("connection_updated", { data: JSON.stringify({ regained }) }));
+      await new Promise(done => setTimeout(done, 20));
+    });
+    const notice = () => host.querySelector(".connection-notice");
+    expect(notice()).toBeNull();
+    providers[0].unreachable_since_utc = 1_798_000_000;
+    await send(false);
+    expect(notice()!.textContent).toContain("No connection to One since");
+    expect(host.querySelector('[aria-label="Providers: No connection to One"]')).not.toBeNull();
+    await act(async () => { notice()!.querySelector("button")!.click(); });
+    expect(asked).toContain("/api/v1/providers/reconnect");
+    providers[0].unreachable_since_utc = null;
+    const back = vi.fn();
+    window.addEventListener("bindiggity:reconnected", back, { once: true });
+    await send(true);
+    expect(notice()).toBeNull();
+    expect(back).toHaveBeenCalled();
+  });
+
+  it("does not end live updates when the browser gives up on them", async () => {
+    const { asked } = await openApp();
+    vi.useFakeTimers();
+    const first = FakeEvents.opened.at(-1)!;
+    const count = FakeEvents.opened.length;
+    first.close();
+    await act(async () => { first.dispatchEvent(new Event("error")); await vi.advanceTimersByTimeAsync(6000); });
+    expect(FakeEvents.opened).toHaveLength(count + 1);
+    asked.length = 0;
+    await act(async () => { FakeEvents.opened.at(-1)!.dispatchEvent(new Event("open")); await vi.advanceTimersByTimeAsync(50); });
+    expect(asked).toEqual(expect.arrayContaining(["/api/v1/providers", "/api/v1/groups"]));
+  });
+
+  it("names the providers and since when", () => {
+    const now = new Date(2026, 11, 25, 15, 0);
+    const at = (hours: number, day = 25) => new Date(2026, 11, day, hours, 2).getTime() / 1000;
+    const lost = lostProviders([provider("One", at(14)), provider("Two", null), provider("Three", at(13)), provider("Four", at(9), "disabled")]);
+    expect(lost.map(p => p.name)).toEqual(["One", "Three"]);
+    expect(outageText(lost, now)).toMatch(/^No connection to One and Three since 0?1(:|3:)02.*\.$/);
+    expect(outageText([provider("One", at(14, 24))], now)).toContain("24");
+  });
+
+  it("loads thumbnails again that failed, and leaves the others alone", () => {
+    const host = mount(<><PhotoThumbnail client={new ApiClient()} file={photo} width={200} /><PhotoThumbnail client={new ApiClient()} file={{ ...photo, file_id: "8" }} width={200} /></>);
+    const [failing, fine] = host.querySelectorAll("img");
+    act(() => { failing.dispatchEvent(new Event("error")); fine.dispatchEvent(new Event("load")); });
+    expect(host.textContent).toContain("Thumbnail unavailable");
+    act(announceReconnected);
+    expect(host.textContent).toBe("");
+    expect(host.querySelectorAll("img")).toHaveLength(2);
+    expect(host.querySelector("img[data-loaded]")).toBe(fine);
+  });
+
+  it("opens a photo again that failed, but not one that is blocked", async () => {
+    const client = new ApiClient();
+    const check = vi.spyOn(client, "checkMedia").mockRejectedValue(new ApiError(503, "Your provider could not be reached."));
+    const host = mount(<MediaPlayer client={client} file={photo} details={false} position={{ current: null }} onSessionCheck={() => {}} />);
+    const fail = () => act(async () => { host.querySelector("img")!.dispatchEvent(new Event("error")); });
+    await fail();
+    expect(host.textContent).toContain("could not be reached");
+    act(announceReconnected);
+    expect(host.querySelector("img")).not.toBeNull();
+    check.mockRejectedValue(new ApiError(403, "You blocked this file."));
+    await fail();
+    act(announceReconnected);
+    expect(host.querySelector("img")).toBeNull();
+  });
+});

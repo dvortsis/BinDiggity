@@ -13,6 +13,7 @@ import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "
 import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { useViews } from "./components/views";
+import { announceReconnected } from "./components/connection";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { ContextMenuHost } from "./components/contextMenu";
 import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
@@ -37,6 +38,9 @@ import { inventoryResponse, useResource } from "./components/WorkspacePanels";
 
 export { SLIDESHOW_INTERVAL_MS } from "./components/MediaViewerDialog";
 export interface AppProps { client?: ApiClient; autoLoad?: boolean }
+
+/** Wait before live updates are asked for again when the browser gave up on them. */
+const STREAM_RESTART_MS = 5000;
 
 const threadStorageKey = "bindiggity.threadLevels";
 
@@ -368,6 +372,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   refreshTransfers.current = transfers.refresh;
   const { refresh: refreshGroups } = groups;
   const { refresh: refreshSwitches } = switches;
+  const { refresh: refreshProviders } = providers;
+  /** Counts how often live updates had to be started again by hand. */
+  const [streamRestarts, setStreamRestarts] = useState(0);
   const { refresh: refreshWatches } = watches;
   useEffect(() => {
     if (!liveUpdates) return;
@@ -402,19 +409,34 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       setStatus(`Deleted ${deleted_files ?? 0} downloaded copies of blocked files.` + (kept_files ? ` ${kept_files} could not be deleted.` : ""));
       refreshJobs();
     });
-    events.addEventListener("resync_required", () => {
+    events.addEventListener("connection_updated", event => {
+      void refreshProviders();
+      if ((eventData(event) as { regained?: boolean }).regained) announceReconnected();
+    });
+    const readAll = () => {
       watchesChanged(); setUsageRevision(n => n + 1); setCompacting(null);
-      refreshJobs(); void refreshGroups(); void refreshSwitches(); markCatalogUpdated();
+      refreshJobs(); void refreshGroups(); void refreshSwitches(); void refreshProviders(); markCatalogUpdated();
+    };
+    events.addEventListener("resync_required", readAll);
+    let broken = streamRestarts > 0, restart: number | undefined;
+    events.addEventListener("open", () => {
+      if (!broken) return;
+      broken = false;
+      // The browser asks for missed events only when it reconnects by itself.
+      if (streamRestarts > 0) readAll();
+      announceReconnected();
     });
     events.addEventListener("revoked", onExpired);
     events.addEventListener("error", () => {
+      broken = true;
+      if (events.readyState !== EventSource.CLOSED || typeof client.getAuthStatus !== "function") return;
       // A session that expired between connections can return HTTP 401 without a revoked event.
-      if (events.readyState === EventSource.CLOSED && typeof client.getAuthStatus === "function") {
-        void client.getAuthStatus().then(status => { if (!status.authenticated) onExpired(); }).catch(() => {});
-      }
+      // After any other answer, such as an error from a proxy, the browser does not try again.
+      const again = () => { restart ??= window.setTimeout(() => setStreamRestarts(n => n + 1), STREAM_RESTART_MS); };
+      void client.getAuthStatus().then(status => { if (!status.authenticated) onExpired(); else again(); }).catch(again);
     });
-    return () => events.close();
-  }, [liveUpdates, client, refreshGroups, refreshSwitches, refreshWatches, markCatalogUpdated, onExpired]);
+    return () => { window.clearTimeout(restart); events.close(); };
+  }, [liveUpdates, streamRestarts, client, refreshGroups, refreshSwitches, refreshProviders, refreshWatches, markCatalogUpdated, onExpired]);
 
   const scope = query.ast.scope;
   useEffect(() => {
@@ -563,7 +585,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
-    onProviders={() => settings("Providers")} sessionMode={sessionMode}
+    onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} sessionMode={sessionMode}
     transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
     signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}

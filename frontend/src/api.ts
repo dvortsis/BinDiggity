@@ -396,6 +396,11 @@ export class ApiClient {
     return this.request("GET", "/api/v1/providers");
   }
 
+  /** Tries providers that cannot be reached at once, instead of after the next pause. */
+  reconnectProviders(): Promise<{ trying: boolean }> {
+    return this.request("POST", "/api/v1/providers/reconnect");
+  }
+
   createProvider(payload: ProviderUpsertPayload): Promise<{ provider: ProviderDto; credentials_locked: boolean }> {
     return this.request("POST", "/api/v1/providers", payload);
   }
