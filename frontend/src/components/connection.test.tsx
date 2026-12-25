@@ -29,7 +29,7 @@ class FakeEvents extends EventTarget {
   close() { this.readyState = FakeEvents.CLOSED; }
 }
 
-async function openApp() {
+async function openApp(more: Record<string, unknown> = {}) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const providers = [provider("One", null), provider("Two", null)];
   const asked: string[] = [];
@@ -37,7 +37,7 @@ async function openApp() {
     "/api/v1/auth/status": { authenticated: true, mode: "loopback" }, "/api/v1/providers": { providers },
     "/api/v1/automation/switches": { switches: ["offline_mode", "pause_all"].map(switch_key => ({ switch_key, enabled: false })) },
     "/api/v1/groups": { groups: [] }, "/api/v1/jobs": { jobs: [] }, "/api/v1/downloads": { jobs: [], local_copies: [] },
-    "/api/v1/files/hidden": { files: [] }, "/api/v1/watches": { watches: [] },
+    "/api/v1/files/hidden": { files: [] }, "/api/v1/watches": { watches: [] }, ...more,
   };
   vi.stubGlobal("fetch", async (url: string) => { asked.push(url); return Response.json(replies[url.split("?")[0]] ?? {}); });
   FakeEvents.opened = [];
@@ -70,6 +70,20 @@ describe("a lost connection", () => {
     await send(true);
     expect(notice()).toBeNull();
     expect(back).toHaveBeenCalled();
+  });
+
+  it("shows a crawl that stands still, and refreshes the providers", async () => {
+    const { host, asked } = await openApp({
+      "/api/v1/jobs": { now_utc: 1000, jobs: [{ job_id: "1", kind: "header_crawl", state: "running", progress_done: 5, progress_total: 10, updated_at_utc: 700,
+        payload_json: JSON.stringify({ group_name: "alt.binaries.example" }) }] },
+      "/api/v1/providers/refresh": { restarted_jobs: 1, resumed_jobs: 2 },
+    });
+    expect(host.querySelector(".crawl-widget")!.getAttribute("aria-label")).toContain("No news for 5 min");
+    const notice = host.querySelector(".connection-notice")!;
+    expect(notice.textContent).toContain("no news for 5 minutes");
+    await act(async () => { notice.querySelector("button")!.click(); await new Promise(done => setTimeout(done, 20)); });
+    expect(asked).toContain("/api/v1/providers/refresh");
+    expect(host.querySelector(".footer-status")!.textContent).toBe("Refreshed the providers. Restarted 1 job. Queued 2 jobs again that had failed.");
   });
 
   it("does not end live updates when the browser gives up on them", async () => {

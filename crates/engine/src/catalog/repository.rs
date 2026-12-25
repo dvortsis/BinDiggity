@@ -3,6 +3,7 @@ use super::{
     Asker, CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, aggregate, asker,
     containment, content_type_name, open_contained_read_connection,
 };
+use crate::blocking;
 use bindiggity_contracts::{
     CURRENT_SEMANTIC_VERSION, ContentType, ContractError, EpochId, FileId, GroupId, MembershipId,
     ProviderEndpointId, QueryPublicationMeta, SetId,
@@ -1077,10 +1078,7 @@ impl SqliteCatalog {
         replace: impl FnOnce() -> Result<(), ContractError>,
         undo: impl FnOnce() -> Result<(), ContractError>,
     ) -> Result<(), ContractError> {
-        let mut handle = self
-            .handle
-            .lock()
-            .map_err(|_| persistence("catalog lock poisoned"))?;
+        let mut handle = self.handle()?;
         let unused = Connection::open_in_memory().map_err(persistence)?;
         if let Err((conn, err)) = std::mem::replace(&mut handle.conn, unused).close() {
             handle.conn = conn;
@@ -1126,13 +1124,15 @@ impl SqliteCatalog {
         let mut readers = self.readers();
         while readers.held || readers.idle.is_empty() {
             Asker::check(asker.as_ref())?;
-            readers = if asker.is_some() {
-                let woken = self.readers_changed.wait_timeout(readers, asker::LOOK);
-                woken.unwrap_or_else(|e| e.into_inner()).0
-            } else {
-                let woken = self.readers_changed.wait(readers);
-                woken.unwrap_or_else(|e| e.into_inner())
-            };
+            readers = blocking::waiting(|| {
+                if asker.is_some() {
+                    let woken = self.readers_changed.wait_timeout(readers, asker::LOOK);
+                    woken.unwrap_or_else(|e| e.into_inner()).0
+                } else {
+                    let woken = self.readers_changed.wait(readers);
+                    woken.unwrap_or_else(|e| e.into_inner())
+                }
+            });
         }
         Asker::check(asker.as_ref())?;
         let conn = readers.idle.pop().expect("available reader");
@@ -1181,14 +1181,24 @@ impl SqliteCatalog {
         Ok(writer)
     }
 
+    /// Whoever panicked in the middle of a write leaves a transaction open. It is undone, so
+    /// that one failure does not stop every later write until the next start.
+    fn handle(&self) -> Result<MutexGuard<'_, ContainedCatalogHandle>, ContractError> {
+        let handle = blocking::lock(&self.handle);
+        if self.handle.is_poisoned() {
+            if !handle.conn.is_autocommit() {
+                handle.conn.execute_batch("ROLLBACK").map_err(persistence)?;
+            }
+            self.handle.clear_poison();
+        }
+        Ok(handle)
+    }
+
     /// The writer, also while writes are refused.
     pub(super) fn writer(&self) -> Result<CatalogWriter<'_>, ContractError> {
         let waiting = Waiting::new(&self.waiting_writers);
-        let turn = self.next_writer.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = self
-            .handle
-            .lock()
-            .map_err(|_| persistence("catalog lock poisoned"))?;
+        let turn = blocking::lock(&self.next_writer);
+        let handle = self.handle()?;
         drop((turn, waiting));
         Ok(self.writer_of(handle))
     }
@@ -1198,26 +1208,31 @@ impl SqliteCatalog {
     /// waits for one of them at most, however many are queued.
     pub(super) fn lock_after_others(&self) -> Result<CatalogWriter<'_>, ContractError> {
         const PATIENCE: Duration = Duration::from_secs(5);
-        let _turn = (self.next_long_write.lock()).unwrap_or_else(|e| e.into_inner());
-        let started = Instant::now();
-        while started.elapsed() < PATIENCE {
-            self.check_writable()?;
-            if self.waiting_writers.load(Ordering::Acquire) == 0 {
-                match self.handle.try_lock() {
-                    Ok(handle) => {
-                        self.check_writable()?;
-                        return Ok(self.writer_of(handle));
-                    }
-                    Err(TryLockError::WouldBlock) => {}
-                    Err(TryLockError::Poisoned(_)) => {
-                        return Err(persistence("catalog lock poisoned"));
+        let _turn = blocking::lock(&self.next_long_write);
+        let free = blocking::waiting(|| {
+            let started = Instant::now();
+            while started.elapsed() < PATIENCE {
+                self.check_writable()?;
+                if self.waiting_writers.load(Ordering::Acquire) == 0 {
+                    match self.handle.try_lock() {
+                        Ok(handle) => return Ok(Some(handle)),
+                        Err(TryLockError::WouldBlock) => {}
+                        // Someone panicked while they wrote, which `lock` puts right.
+                        Err(TryLockError::Poisoned(_)) => break,
                     }
                 }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            Ok(None)
+        })?;
+        match free {
+            Some(handle) => {
+                self.check_writable()?;
+                Ok(self.writer_of(handle))
+            }
+            // Others came all the time. Now it takes its turn like them.
+            None => self.lock(),
         }
-        // Others came all the time. Now it takes its turn like them.
-        self.lock()
     }
 
     fn writer_of<'a>(

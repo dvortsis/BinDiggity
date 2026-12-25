@@ -93,6 +93,17 @@ describe("the crawl indicator", () => {
     expect(summarizeCrawls(null)).toMatchObject({ running: 0, queued: 0, percent: null });
   });
 
+  it("says when no running crawl has any news, by the server's clock", () => {
+    const at = (updated_at_utc: number) => ({ ...crawl("running", 10, 100), updated_at_utc });
+    expect(summarizeCrawls([at(1000), at(700)], 1010).quietMinutes).toBe(0);
+    const still = summarizeCrawls([at(1000), at(700)], 1190);
+    expect(still.quietMinutes).toBe(3);
+    expect(still.lines[1]).toContain("no news for 8 min");
+    expect(summarizeCrawls([at(700)]).quietMinutes).toBe(0);
+    const waiting = { ...crawl("queued", 0, null), failure_class: "transient_remote" } as DurableJobDto;
+    expect(summarizeCrawls([waiting, crawl("queued", 0, null)], 1190)).toMatchObject({ quietMinutes: 0, waitingForProvider: 1 });
+  });
+
   it("counts the new files that the running crawls found, and says nothing before the first headers", () => {
     const finds = (state: string, outcome: object, name = "alt.binaries.example") =>
       ({ ...crawl(state, 10, 100), payload_json: JSON.stringify({ group_name: name, outcome }) });

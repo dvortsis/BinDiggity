@@ -3,7 +3,8 @@ import { ApiClient, errorText } from "../api";
 import type { DraftTestResponse, ProviderDto, ProviderUpsertPayload } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { ConnectionReport, useStoppableTest } from "./ConnectionTest";
-import { PlusIcon } from "./Icons";
+import { refreshedText } from "./connection";
+import { PlusIcon, RefreshIcon } from "./Icons";
 import { restoreFocus } from "./interaction";
 
 interface Props {
@@ -160,6 +161,10 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
   return <section className="panel providers-panel" aria-labelledby="provider-heading" ref={panel}>
     <div className="panel-heading"><h2 id="provider-heading">Providers</h2>
       {!formOpen && <button type="button" ref={addButton} className="primary-btn" onClick={() => openForm(null)}><PlusIcon size={16} />Add provider</button>}</div>
+    {providers.some(p => p.role !== "disabled") && typeof client.refreshProviders === "function" && <div className="provider-refresh">
+      <button type="button" disabled={busy} aria-describedby="provider-refresh-hint"
+        onClick={() => change(async () => refreshedText(await client.refreshProviders()))}><RefreshIcon size={16} />Refresh providers</button>
+      <small id="provider-refresh-hint" className="muted">If crawls or downloads seem stuck, this opens new connections, restarts running jobs and queues jobs again that failed because of a provider. Finished work is kept.</small></div>}
     {providers.some(p => p.credentials_locked) &&
       <p role="alert">Stored sign-in details are locked. Edit the affected providers and enter the user name and password again.</p>}
     {providers.length > 0 && <div className="provider-table"><table className="data-table" aria-label="Configured providers">

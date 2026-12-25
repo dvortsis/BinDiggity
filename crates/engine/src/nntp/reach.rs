@@ -180,6 +180,19 @@ impl Reach {
         }
     }
 
+    /// Like [`Self::try_now`], also when an attempt under way never ends.
+    pub fn renew(&self) {
+        self.try_now();
+        if let Some(outage) = &mut self.lock().outage {
+            outage.trying = false;
+        }
+    }
+
+    /// The account worked before the application was started.
+    pub fn trust(&self) {
+        self.lock().last_good.get_or_insert_with(Instant::now);
+    }
+
     /// Whether an outage or a refusal got in the way since `start`.
     pub fn disrupted_since(&self, start: Instant) -> bool {
         let state = self.lock();
@@ -240,6 +253,10 @@ mod tests {
         assert!(!reach.settling());
         reach.worked();
         assert!(reach.settling() && !reach.in_aftermath());
+
+        let restarted = Reach::default();
+        restarted.trust();
+        assert!(restarted.settling() && !restarted.in_aftermath());
     }
 
     #[test]

@@ -54,6 +54,8 @@ export interface AppShellProps {
   providersError?: string;
   jobsError?: string;
   jobs: readonly DurableJobDto[] | null;
+  /** The server's time when it listed the jobs. */
+  jobsAtUtc?: number | null;
   hiddenCount: number | null;
   /** Unreviewed files found by watches. */
   reviewCount?: number | null;
@@ -70,6 +72,8 @@ export interface AppShellProps {
   onProviders: () => void;
   /** Tries providers that cannot be reached at once. */
   onReconnect?: () => void;
+  /** Gives up all connections and starts the network jobs again. */
+  onRefreshProviders?: () => void;
   onSwitch: (key: "offline_mode" | "pause_all", enabled: boolean) => void;
   onSearch: (literal: string) => void;
   searchPhrase: string;
@@ -176,6 +180,9 @@ function useScrollPlace(main: React.RefObject<HTMLElement | null>, key: string, 
   }, [main, key, results]);
 }
 
+/** A crawl without news for this long gets a notice. The server restarts it after 10 minutes. */
+const STUCK_MINUTES = 3;
+
 export function AppShell(props: AppShellProps) {
   const { section, onSectionChange, appearance, onAppearanceChange, onInspectorChange } = props;
   // "auto" follows the window width; the toggle records an explicit choice that overrides it.
@@ -214,7 +221,7 @@ export function AppShell(props: AppShellProps) {
   // The queue holds files. Crawls and the sets made from them belong to Groups.
   const queueJobs = useMemo(() => props.jobs?.filter(isDownloadJob), [props.jobs]);
   const activeJobs = queueJobs?.filter(job => job.state === "running" || job.state === "queued").length;
-  const crawl = useMemo(() => summarizeCrawls(props.jobs), [props.jobs]);
+  const crawl = useMemo(() => summarizeCrawls(props.jobs, props.jobsAtUtc), [props.jobs, props.jobsAtUtc]);
   const speed = useCrawlSpeed(props.jobs);
   const enabledProviders = props.providers?.filter(p => p.role !== "disabled").length ?? 0;
   // Nothing is tried in offline mode or while all work is paused.
@@ -227,7 +234,8 @@ export function AppShell(props: AppShellProps) {
     : props.providers.length ? `${enabledProviders} of ${props.providers.length} enabled` : "No provider configured";
   const headersText = (count: (n: number) => string) => crawl.total !== null ? `${count(crawl.done)} of ${count(crawl.total)}` : crawl.done ? count(crawl.done) : "";
   const crawlHeaders = headersText(n => n.toLocaleString());
-  const crawlState = props.jobsError ? "Crawls unavailable" : props.jobs === null ? "Loading crawls" : !crawl.running ? "Crawls idle"
+  const crawlState = props.jobsError ? "Crawls unavailable" : props.jobs === null ? "Loading crawls" : !crawl.running ? crawl.waitingForProvider && !props.pauseAll ? "Waiting for the provider" : "Crawls idle"
+    : crawl.quietMinutes ? `No news for ${crawl.quietMinutes} min`
     : speed.now !== null ? speedText(speed.now) : crawl.done ? "Measuring speed" : "Starting";
   const crawlExtras = props.jobsError || !props.jobs ? [] : [crawl.groups > 1 && `${crawl.groups} groups`,
     crawl.queued > 0 && `${crawl.queued.toLocaleString()} queued${props.pauseAll ? " · paused" : ""}`].filter(Boolean);
@@ -320,6 +328,7 @@ export function AppShell(props: AppShellProps) {
     ...(["skin-light", "skin-dark"] as const).map(palette => ({ label: palette === "skin-light" ? "Light colors" : "Dark colors", kind: "Colors", icon: PaletteIcon, keywords: palette + " theme mode", run: () => onAppearanceChange({ palette }) })),
     { label: props.offlineMode ? "Turn off offline mode" : "Turn on offline mode", kind: "Action", icon: SettingsIcon, disabled: props.offlineMode === undefined || props.switchPending, run: () => props.onSwitch("offline_mode", !props.offlineMode) },
     { label: props.pauseAll ? "Resume all work" : "Pause all work", kind: "Action", icon: SettingsIcon, disabled: props.pauseAll === undefined || props.switchPending, run: () => props.onSwitch("pause_all", !props.pauseAll) },
+    ...(props.onRefreshProviders ? [{ label: "Refresh providers", kind: "Action", icon: RefreshIcon, keywords: "reconnect stuck connections usenet crawl", run: props.onRefreshProviders }] : []),
     { label: "Show or hide the navigation", kind: "Action", icon: PanelLeftIcon, shortcut: "[", run: toggleRail },
     { label: "Show or hide the details panel", kind: "Action", icon: PanelLeftIcon, shortcut: "i", keywords: "inspector", run: () => { if (!browsing) navigate("discover"); onInspectorChange(!inspector); } },
     ...(props.toolbar ? [{ label: collapsedBar ? "Show the full menu bar" : "Collapse the menu bar", kind: "Action", icon: collapsedBar ? ChevronDownIcon : ChevronUpIcon, shortcut: "t", keywords: "toolbar filters icons", run: toggleToolbar }] : []),
@@ -433,6 +442,9 @@ export function AppShell(props: AppShellProps) {
       {lost.length > 0 && <div className="connection-notice" role="status"><AlertIcon />
         <p><strong>{outageText(lost)}</strong> Crawls and downloads wait, and go on by themselves when it is back.</p>
         {props.onReconnect && <button type="button" onClick={props.onReconnect}>Try now</button>}</div>}
+      {!lost.length && !props.jobsError && crawl.quietMinutes >= STUCK_MINUTES && <div className="connection-notice" role="status"><AlertIcon />
+        <p><strong>The crawl has had no news for {crawl.quietMinutes} minutes.</strong> If it is stuck, it starts again by itself soon. What it read is kept.</p>
+        {props.onRefreshProviders && <button type="button" onClick={props.onRefreshProviders}>Refresh providers</button>}</div>}
       {props.children}
     </main>
     {!covered && <JumpButtons scroller={main} watch={section} />}

@@ -418,6 +418,22 @@ impl Pool {
         self.0.reach.try_now();
     }
 
+    /// Starts afresh, as after a restart of the application. New connections take the places
+    /// of all open ones, also of those that hang, and an outage is tested at once.
+    pub fn renew(&self) {
+        self.0.slots.renew();
+        self.drop_idle();
+        self.0.compressed.broken.store(0, Ordering::Relaxed);
+        self.0.compressed.off.store(false, Ordering::Relaxed);
+        self.0.reach.renew();
+    }
+
+    /// The account is known to have worked, so that a refusal soon after the start is likely
+    /// to pass: the provider may still count the connections from before.
+    pub fn trust(&self) {
+        self.0.reach.trust();
+    }
+
     /// Tries to connect, which ends the outage when it succeeds. The session stays for reuse.
     pub async fn probe(&self) -> Result<()> {
         self.acquire().await.map(drop)
@@ -669,6 +685,7 @@ pub struct Client {
 impl Drop for Client {
     fn drop(&mut self) {
         if self.ready
+            && self.slot.as_ref().is_some_and(Slot::is_current)
             && let Some(session) = self.session.take()
         {
             self.pool

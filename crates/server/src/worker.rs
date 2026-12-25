@@ -4,9 +4,11 @@ use crate::api::{AppState, sync_policy};
 use crate::connections::NetworkWaits;
 use crate::failure_text;
 use crate::sse::EventBus;
+use crate::stuck_jobs::Pulses;
 use bindiggity_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId, ProviderEndpointId,
 };
+use bindiggity_engine::blocking;
 use bindiggity_engine::catalog::{CatalogReadRepository, CrawlOutcome, SqliteCatalog};
 use bindiggity_engine::downloads::{
     DownloadControl, DownloadOutcome, already_downloaded, download_and_publish_cancellable,
@@ -29,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -321,10 +323,6 @@ async fn cancelled(signal: &CancelSignal) {
     }
 }
 
-/// Consecutive outages a crawl that has worked before sits through. With the
-/// backoff below this is about an hour without any progress.
-const CRAWL_PATIENCE: i64 = 60;
-
 pub struct JobRunner {
     pub(crate) state: std::sync::Weak<AppState>,
     pub(crate) catalog: Arc<SqliteCatalog>,
@@ -336,6 +334,8 @@ pub struct JobRunner {
     cancels: Mutex<HashMap<JobId, Arc<CancelSignal>>>,
     /// What network jobs wait for after a failure that should pass.
     waits: Mutex<NetworkWaits>,
+    /// Which running network jobs move on.
+    pulses: Mutex<Pulses>,
     /// Jobs whose task has not ended yet, whatever their durable state says.
     active: Mutex<HashMap<JobId, JobKind>>,
     /// No job is claimed while the catalog cannot be written.
@@ -382,6 +382,11 @@ impl Drop for ActiveJob<'_> {
     }
 }
 
+fn download_mark(progress: DownloadProgress) -> crate::stuck_jobs::Mark {
+    let (done, missing) = (progress.parts_done as u64, progress.parts_missing as u64);
+    [progress.bytes_done, done, missing]
+}
+
 fn is_repair(job: &DurableJob) -> bool {
     serde_json::from_str::<DownloadRequest>(&job.payload_json).is_ok_and(|req| req.repair)
 }
@@ -411,6 +416,7 @@ impl JobRunner {
             download_transition: RwLock::new(()),
             cancels: Mutex::new(HashMap::new()),
             waits: Mutex::default(),
+            pulses: Mutex::default(),
             active: Mutex::default(),
             held: AtomicBool::new(false),
             removals: Mutex::default(),
@@ -425,10 +431,16 @@ impl JobRunner {
 
     /// Orders cancellation against publication. A panicking job must not take
     /// every later cancellation down with it, so poisoning is ignored.
-    fn transition(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        self.download_transition
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn transition(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        blocking::waiting(|| self.download_transition.write()).unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn pulses(&self) -> std::sync::MutexGuard<'_, Pulses> {
+        self.pulses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn cancels(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, Arc<CancelSignal>>> {
+        self.cancels.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn notify(&self) {
@@ -638,12 +650,12 @@ impl JobRunner {
     }
 
     pub(crate) fn lock_claims(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.claim_transition.lock().expect("claim transition lock")
+        blocking::lock(&self.claim_transition)
     }
 
     // The caller holds the claim lock, so requeued work cannot be claimed before
     // the switch is durable. Ordering with each poll also covers a just-claimed job.
-    pub(crate) fn requeue_network_jobs(&self) -> Result<(), ContractError> {
+    pub(crate) fn requeue_network_jobs(&self) -> Result<usize, ContractError> {
         self.requeue_running(&[JobKind::FileDownload, JobKind::HeaderCrawl])
     }
 
@@ -656,6 +668,7 @@ impl JobRunner {
             JobKind::HeaderCrawl,
             JobKind::GroupingRefresh,
         ])
+        .map(drop)
     }
 
     pub(crate) fn removing(&self) -> std::sync::MutexGuard<'_, BTreeSet<GroupId>> {
@@ -707,28 +720,30 @@ impl JobRunner {
         Ok(held)
     }
 
-    fn requeue_running(&self, kinds: &[JobKind]) -> Result<(), ContractError> {
+    fn requeue_running(&self, kinds: &[JobKind]) -> Result<usize, ContractError> {
         let _guard = self.transition();
-        let store = JobStore(&self.catalog);
-        for job in store.list()? {
-            if job.state == JobState::Running
-                && kinds.contains(&job.kind)
-                && store.pause(job.job_id)?
-            {
-                self.signal_cancel(job.job_id);
-                if store.resume(job.job_id)? {
-                    self.events
-                        .publish("job_updated", json!({"job_id":job.job_id,"state":"queued"}));
-                }
+        let mut requeued = 0;
+        for job in JobStore(&self.catalog).list()? {
+            if job.state == JobState::Running && kinds.contains(&job.kind) {
+                requeued += usize::from(self.requeue_running_job(job.job_id)?);
             }
         }
-        Ok(())
+        Ok(requeued)
+    }
+
+    /// The caller holds the claim and transition locks.
+    pub(crate) fn requeue_running_job(&self, id: JobId) -> Result<bool, ContractError> {
+        let requeued = JobStore(&self.catalog).requeue(id, None)?;
+        if requeued {
+            self.signal_cancel(id);
+            self.events
+                .publish("job_updated", json!({"job_id":id,"state":"queued"}));
+        }
+        Ok(requeued)
     }
 
     pub fn signal_cancel(&self, job_id: JobId) {
-        if let Ok(guard) = self.cancels.lock()
-            && let Some(flag) = guard.get(&job_id)
-        {
+        if let Some(flag) = self.cancels().get(&job_id) {
             flag.store(true, Ordering::Release);
         }
     }
@@ -746,14 +761,26 @@ impl JobRunner {
             let mut watch = tokio::task::JoinSet::new();
             watch.spawn(Arc::clone(&runner).watch_connections(stopping.clone()));
             let mut tasks = tokio::task::JoinSet::new();
+            let mut claim_error = None;
             while !stopping.load(Ordering::Acquire) {
                 let idle = match runner.claim(&stopping).await {
                     Ok(Some(job)) => {
                         tasks.spawn(Arc::clone(&runner).run_job(job));
                         continue;
                     }
-                    Ok(None) => runner.idle_wait(),
-                    Err(()) => Duration::from_millis(250),
+                    Ok(None) => {
+                        claim_error = None;
+                        runner.idle_wait()
+                    }
+                    Err(err) => {
+                        // Nothing starts until this is over. Say so once, not at every attempt.
+                        let text = err.to_string();
+                        if claim_error.as_ref() != Some(&text) {
+                            tracing::error!(error = %text, "unable to look for the next job; trying again");
+                            claim_error = Some(text);
+                        }
+                        Duration::from_millis(250)
+                    }
                 };
                 tokio::select! {
                     // A finished job frees a slot.
@@ -785,7 +812,7 @@ impl JobRunner {
 
     /// Claim the oldest queued job that has a free slot for its kind. Only the
     /// runner loop calls this, one call at a time.
-    async fn claim(&self, stopping: &Arc<AtomicBool>) -> Result<Option<DurableJob>, ()> {
+    async fn claim(&self, stopping: &Arc<AtomicBool>) -> Result<Option<DurableJob>, ContractError> {
         let catalog = Arc::clone(&self.catalog);
         let transition = self.claim_transition.clone();
         let stopping = Arc::clone(stopping);
@@ -803,7 +830,7 @@ impl JobRunner {
         let (mut busy, kinds): (Vec<_>, Vec<_>) =
             self.active().iter().map(|(&id, &k)| (id, k)).unzip();
         let claimed = tokio::task::spawn_blocking(move || {
-            let _guard = transition.lock().expect("claim transition lock");
+            let _guard = blocking::lock(&transition);
             if stopping.load(Ordering::Acquire) {
                 return Ok(None);
             }
@@ -841,8 +868,7 @@ impl JobRunner {
             JobStore(&catalog).claim_next_excluding(&runnable_kinds, &busy)
         })
         .await
-        .map_err(|_| ())?
-        .map_err(|_: ContractError| ())?;
+        .map_err(|err| ContractError::Persistence(format!("claim task: {err}")))??;
         if let Some(job) = &claimed {
             self.active().insert(job.job_id, job.kind);
         }
@@ -853,15 +879,26 @@ impl JobRunner {
         let id = job.job_id;
         let _active = ActiveJob(&self, id);
         let runner = Arc::clone(&self);
-        let result = tokio::spawn(async move { runner.execute(job).await })
-            .await
-            .unwrap_or_else(|err| {
-                self.cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
+        let is_network_job = job.kind != JobKind::GroupingRefresh;
+        let (provider, repair) = (self.crawl_provider(&job), is_repair(&job));
+        let task = tokio::spawn(async move { runner.execute(job).await });
+        if is_network_job {
+            self.watch_pulse(id, provider, repair, task.abort_handle());
+        }
+        let ended = task.await;
+        self.end_pulse(id);
+        let result = match ended {
+            Ok(result) => result,
+            Err(err) => {
+                self.cancels().remove(&id);
+                if err.is_cancelled() {
+                    // It was told to stop before, so its state in the catalog is right.
+                    self.notify();
+                    return;
+                }
                 Err(ContractError::Persistence(format!("job task: {err}")))
-            });
+            }
+        };
         let Err(err) = result else { return };
         tracing::error!(job_id = %id, error = %err, "unable to persist job outcome");
         match JobStore(&self.catalog).fail(id, FailureClass::InternalPersistence, &err.to_string())
@@ -889,10 +926,14 @@ impl JobRunner {
                 // Downloads share it, so they never wait for each other.
                 let mut work = std::pin::pin!(self.execute_pool_job(job));
                 std::future::poll_fn(|cx| {
-                    let _guard = self
-                        .download_transition
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let _guard = match self.download_transition.try_read() {
+                        Err(TryLockError::WouldBlock) => {
+                            blocking::waiting(|| self.download_transition.read())
+                        }
+                        Err(TryLockError::Poisoned(err)) => Err(err),
+                        Ok(guard) => Ok(guard),
+                    };
+                    let _guard = _guard.unwrap_or_else(|e| e.into_inner());
                     work.as_mut().poll(cx)
                 })
                 .await
@@ -924,7 +965,6 @@ impl JobRunner {
         }
         let refs = pools.iter().map(Arc::as_ref).collect::<Vec<_>>();
         let job_id = job.job_id;
-        let started_with = std::sync::OnceLock::new();
         let mut last_emit: Option<Instant> = None;
         let mut latest = DownloadProgress::default();
         // The download watches the flag itself, so that a pause or shutdown still
@@ -939,8 +979,8 @@ impl JobRunner {
             DownloadControl {
                 cancel: signal,
                 report: &mut |progress| {
-                    started_with.get_or_init(|| progress.bytes_done);
                     latest = progress;
+                    self.download_moved(job_id, progress);
                     if last_emit.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
                         return;
                     }
@@ -953,11 +993,6 @@ impl JobRunner {
         if result.is_err() {
             *stopped_at = latest;
             self.report_download(job_id, latest);
-            // An attempt that moved the file forward is not a failed attempt, so a
-            // long download survives any number of short outages.
-            if latest.bytes_done > started_with.get().copied().unwrap_or(0) {
-                JobStore(&self.catalog).refund_attempt(job_id)?;
-            }
         }
         let outcome = result?;
         Ok(self.finished_download(req.file_id, outcome))
@@ -998,6 +1033,7 @@ impl JobRunner {
             dest,
             signal,
             &mut |progress| {
+                self.beat(job_id, download_mark(progress), true);
                 if last_emit.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                     last_emit = Some(Instant::now());
                     self.report_download(job_id, progress);
@@ -1023,6 +1059,12 @@ impl JobRunner {
         {
             tracing::warn!(job_id = %job.job_id, error = %err, "unable to discard partial download");
         }
+    }
+
+    fn download_moved(&self, job_id: JobId, progress: DownloadProgress) {
+        let ended = progress.parts_done + progress.parts_missing;
+        let finishing = progress.parts_total > 0 && ended >= progress.parts_total;
+        self.beat(job_id, download_mark(progress), finishing);
     }
 
     fn report_download(&self, job_id: JobId, progress: DownloadProgress) {
@@ -1241,6 +1283,12 @@ impl JobRunner {
                 ..options
             },
             |progress| {
+                let mark = [
+                    progress.done,
+                    progress.scanned_articles as u64,
+                    progress.total,
+                ];
+                self.beat(job_id, mark, progress.done >= progress.total);
                 report.send_replace(progress);
             },
         )
@@ -1269,7 +1317,7 @@ impl JobRunner {
         let id = job.job_id;
         let flag = Arc::new(CancelSignal::default());
         {
-            let mut cancels = self.cancels.lock().expect("job cancellation lock");
+            let mut cancels = self.cancels();
             if !JobStore(&self.catalog)
                 .get(id)?
                 .is_some_and(|job| job.state == JobState::Running)
@@ -1297,10 +1345,9 @@ impl JobRunner {
             ),
             _ => unreachable!("only pool jobs dispatched here"),
         };
-        self.cancels
-            .lock()
-            .expect("job cancellation lock")
-            .remove(&id);
+        self.cancels().remove(&id);
+        // A job that got somewhere begins again with a short pause.
+        let moved = self.end_pulse(id);
         let store = JobStore(&self.catalog);
         let mut transient = false;
         match result {
@@ -1340,22 +1387,27 @@ impl JobRunner {
                 let class = failure_text::classify(&err);
                 tracing::warn!(job_id = %id, kind = ?job.kind, class = ?class, error = %err, "job failed");
                 transient = class == FailureClass::TransientRemote;
-                let worked_before = job.kind == JobKind::HeaderCrawl
-                    && store.get(id)?.is_some_and(|job| job.progress_done > 0);
-                let patience = if worked_before { CRAWL_PATIENCE } else { 0 };
-                // An outage is not the job's failure. It waits until the provider answers.
-                if transient && self.was_disrupted(id, provider, started) {
-                    store.refund_attempt(id)?;
+                if transient {
+                    // Not the job's fault, and it passes. During an outage the job waits for
+                    // the provider. Otherwise only this job may be affected.
+                    if !self.was_disrupted(id, provider, started) {
+                        self.waits().put_off(id, moved);
+                    }
+                    store.requeue(id, Some(failure_text::GOES_ON))?;
                 }
                 let text = match job.kind {
                     JobKind::FileDownload if is_repair(&job) => failure_text::repair(&err),
                     JobKind::FileDownload => failure_text::download(&err, &stopped_at),
                     _ => failure_text::common(&err),
                 };
-                store.fail_with_patience(id, class, &text, patience)?;
+                // A job that waits is not running any more, and stays as it is.
+                store.fail(id, class, &text)?;
             }
         }
         self.waits().finished(provider, transient);
+        if !transient {
+            self.waits().forget(id);
+        }
         if let Some(current) = store.get(id)? {
             self.events
                 .publish("job_updated", json!({"job_id":id,"state":current.state}));

@@ -370,6 +370,10 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/providers/reconnect",
             post(crate::connections::try_now),
         )
+        .route(
+            "/api/v1/providers/refresh",
+            post(crate::stuck_jobs::refresh_providers),
+        )
         .route("/api/v1/query/summary", post(query_summary))
         .route("/api/v1/query/matches", post(query_matches))
         .route("/api/v1/query/facets", post(query_facets))
@@ -2002,7 +2006,8 @@ async fn jobs_list_handler(State(state): State<Arc<AppState>>, headers: HeaderMa
             "unable to list jobs",
         );
     };
-    json_ok(json!({ "jobs": jobs }))
+    // The page tells from it how long ago a running crawl last got something.
+    json_ok(json!({ "jobs": jobs, "now_utc": crate::automation::now() }))
 }
 
 async fn job_get_handler(

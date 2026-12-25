@@ -22,6 +22,7 @@ pub mod scheduler;
 pub mod sse;
 mod startup;
 pub mod static_ui;
+mod stuck_jobs;
 mod thumbnail_api;
 pub mod worker;
 
