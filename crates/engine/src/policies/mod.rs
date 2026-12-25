@@ -1816,6 +1816,7 @@ mod tests {
                 .map(|id| hundred_patterns(&format!("named-{id}.")))
                 .collect(),
             mode,
+            ..Default::default()
         };
         for mode in [
             CategoryPolicyMode::Combined,
