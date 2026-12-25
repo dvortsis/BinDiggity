@@ -594,8 +594,32 @@ fn listing_by_index_finds_the_files_that_a_check_of_each_file_finds() {
         field: Sender,
         value: "b".into(),
     });
+    // SQLite limits how many statements can be combined, and how deep.
+    let many = |n: usize, last: &MemberExpr, one: &dyn Fn(String) -> MemberExpr| {
+        let others = (1..n).map(|i| one(format!("sender {i}")));
+        MemberExpr::Or(others.chain([last.clone()]).collect())
+    };
+    let sender = |value: String| eq(Sender, &value);
+    let pair = |value: String| and(&[&eq(Sender, &value), &jpg]);
+    let deep = |inner: &MemberExpr| {
+        (0..20).fold(inner.clone(), |e, _| {
+            or(&[&and(&[&e, &or(&[&jpg, &a])]), &name])
+        })
+    };
     let mut found = 0;
     for expr in [
+        many(900, &a, &sender),
+        many(600, &and(&[&a, &jpg]), &pair),
+        many(600, &contains, &sender),
+        and(&[&many(600, &a, &pair), &jpg]),
+        many(600, &and(&[&contains, &jpg]), &sender),
+        or(&[
+            &many(450, &a, &sender),
+            &many(450, &name, &|v| eq(Subject, &v)),
+        ]),
+        MemberExpr::And(vec![a.clone(); 600]),
+        deep(&a),
+        deep(&contains),
         a.clone(),
         jpg.clone(),
         name.clone(),
@@ -623,5 +647,27 @@ fn listing_by_index_finds_the_files_that_a_check_of_each_file_finds() {
         found += each.len();
     }
     assert!(found > 50, "{found}");
+
+    let mixed = or(&[&and(&[&contains, &jpg]), &a, &name]);
+    for (expr, all) in [
+        (many(900, &a, &sender), false),
+        (mixed, false),
+        (and(&[&contains, &a]), false),
+        (contains.clone(), true),
+    ] {
+        let mut c = Compiler::default();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            predicate_selection(&mut c, &expr, None)
+        );
+        let mut statement = db.prepare(&sql).unwrap();
+        let steps = statement
+            .query_map(params_from_iter(sql_values(&c.params)), |r| r.get(3))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap();
+        let whole = |step: &&String| step.starts_with("SCAN raw") || *step == "SCAN files";
+        assert_eq!(steps.iter().any(|s| whole(&s)), all, "{steps:#?}");
+    }
     let _ = std::fs::remove_dir_all(folder);
 }

@@ -107,6 +107,21 @@ fn boolean(items: Vec<String>, and: bool) -> String {
     format!("({})", items.join(if and { " AND " } else { " OR " }))
 }
 
+fn among(files: String) -> String {
+    format!("raw.file_id IN ({files})")
+}
+
+/// The column with an index for the exact value of this field.
+fn indexed_column(field: AttributeKey) -> Option<&'static str> {
+    Some(match field {
+        AttributeKey::Sender => "normalized_sender",
+        AttributeKey::Subject => "normalized_subject",
+        AttributeKey::Filename => "display_filename",
+        AttributeKey::Extension => "extension",
+        _ => return None,
+    })
+}
+
 impl Compiler {
     fn pattern(&mut self, field: AttributeKey, value: &str) -> Result<String, ContractError> {
         if !field.is_free_text() {
@@ -195,29 +210,23 @@ impl Compiler {
     /// A statement that lists the files matching `expr` from indexes alone, without reading the
     /// files themselves. `None` if there is none.
     pub(super) fn listed(&mut self, expr: &MemberExpr) -> Option<String> {
-        let (all, operator) = match expr {
+        let (each, operator) = match expr {
             MemberExpr::Leaf(FieldPredicate::Eq { field, value }) => {
-                let column = match field {
-                    AttributeKey::Sender => "normalized_sender",
-                    AttributeKey::Subject => "normalized_subject",
-                    AttributeKey::Filename => "display_filename",
-                    AttributeKey::Extension => "extension",
-                    _ => return None,
-                };
-                let value = self.text(value);
-                // The indexes leave the unidentified files out, so those are read one by one.
-                return Some(format!(
-                    "SELECT file_id FROM files WHERE content_type IN ('photos','videos','archives')
-                       AND content_type<>'unidentified' AND {column}={value}
-                     UNION ALL SELECT file_id FROM files
-                       WHERE content_type='unidentified' AND {column}={value}"
-                ));
+                return Some(self.equal(indexed_column(*field)?, &[value]));
             }
-            MemberExpr::And(all) => (all, " INTERSECT "),
-            MemberExpr::Or(any) => (any, " UNION "),
+            MemberExpr::And(all) => (
+                self.parts(all, false, Self::listed, |files| files)?,
+                " INTERSECT ",
+            ),
+            MemberExpr::Or(any) => (
+                self.parts(any, true, Self::listed, |files| files)?,
+                " UNION ",
+            ),
             _ => return None,
         };
-        let each = self.each(all, Self::listed)?;
+        if let [one] = &each[..] {
+            return Some(one.clone());
+        }
         let each = each.iter().map(|s| format!("SELECT file_id FROM ({s})"));
         Some(each.collect::<Vec<_>>().join(operator))
     }
@@ -226,31 +235,72 @@ impl Compiler {
     /// without reading the whole catalog. `None` if there is none.
     pub(super) fn indexed(&mut self, expr: &MemberExpr) -> Option<String> {
         if let Some(files) = self.listed(expr) {
-            return Some(format!("raw.file_id IN ({files})"));
+            return Some(among(files));
         }
         match expr {
             MemberExpr::And(all) => all.iter().find_map(|e| self.indexed(e)),
             MemberExpr::Or(any) => {
-                let each = self.each(any, Self::indexed)?;
+                let each = self.parts(any, true, Self::indexed, among)?;
                 Some(format!("({})", each.join(" OR ")))
             }
             _ => None,
         }
     }
 
-    /// `make` for each one, or `None` when it is `None` for any of them or there are none.
-    fn each(
+    /// The files that have one of these values.
+    fn equal(&mut self, column: &str, values: &[&String]) -> String {
+        let values: Vec<_> = values.iter().map(|value| self.text(value)).collect();
+        let values = values.join(",");
+        // The indexes leave the unidentified files out, so those are read one by one.
+        format!(
+            "SELECT file_id FROM files WHERE content_type IN ('photos','videos','archives')
+               AND content_type<>'unidentified' AND {column} IN ({values})
+             UNION ALL SELECT file_id FROM files
+               WHERE content_type='unidentified' AND {column} IN ({values})"
+        )
+    }
+
+    /// `make` for each one. With `any`, all values for one column become
+    /// one part, which `from_files` makes from the statement that lists their files. `None` when
+    /// `make` can't do one of them, when there are none, or when there are too many.
+    fn parts(
         &mut self,
         exprs: &[MemberExpr],
+        any: bool,
         make: fn(&mut Self, &MemberExpr) -> Option<String>,
+        from_files: fn(String) -> String,
     ) -> Option<Vec<String>> {
+        /// SQLite takes at most 500 in one compound statement.
+        const MOST: usize = 50;
+        let mut equal: Vec<(&str, Vec<&String>)> = Vec::new();
+        let mut others = Vec::new();
+        for expr in exprs {
+            if any
+                && let MemberExpr::Leaf(FieldPredicate::Eq { field, value }) = expr
+                && let Some(column) = indexed_column(*field)
+            {
+                match equal.iter_mut().find(|(other, _)| *other == column) {
+                    Some((_, values)) => values.push(value),
+                    None => equal.push((column, vec![value])),
+                }
+            } else {
+                others.push(expr);
+            }
+        }
+        if !(1..=MOST).contains(&(equal.len() + others.len())) {
+            return None;
+        }
         let bound = self.params.len();
-        let each: Option<Vec<_>> = exprs.iter().map(|e| make(self, e)).collect();
-        if each.is_none() {
+        let others: Option<Vec<_>> = others.into_iter().map(|e| make(self, e)).collect();
+        let Some(mut parts) = others else {
             // SQLite refuses values that the statement does not use.
             self.params.truncate(bound);
+            return None;
+        };
+        for (column, values) in equal {
+            parts.push(from_files(self.equal(column, &values)));
         }
-        each.filter(|each| !each.is_empty())
+        Some(parts)
     }
 
     pub(super) fn gate(&mut self, expr: &SetGateExpr) -> String {
