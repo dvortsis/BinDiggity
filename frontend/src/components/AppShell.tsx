@@ -4,7 +4,7 @@ import { SKINS, type AppearancePreferences, type SkinId } from "../skins";
 import { ThemeOptions } from "./ThemesSettings";
 import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, RulesIcon, SettingsIcon, SearchIcon,
   PanelLeftIcon, PaletteIcon, LogOutIcon, HomeIcon, ImageIcon, VideoIcon, ArchiveIcon, BellIcon, UserIcon,
-  ChevronDownIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, KeyboardIcon, RefreshIcon } from "./Icons";
+  ChevronDownIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { JumpButtons } from "./JumpButtons";
@@ -21,7 +21,7 @@ import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog"
 import { editableTarget, ignoreKey, openPopover, useMediaQuery, MODAL_SELECTOR } from "./interaction";
 
 export type WorkspaceSection = "home" | "discover" | "groups" | "photos" | "videos" | "archives" | "saved" |
-  "queue" | "downloads" | "rules" | "settings";
+  "queue" | "downloads" | "rules" | "settings" | "about";
 type Icon = typeof HomeIcon;
 export interface SectionDefinition {
   id: WorkspaceSection; label: string; title: string; subtitle: string; icon: Icon; group: 0 | 1 | 2; shortcut?: string;
@@ -39,6 +39,7 @@ export const WORKSPACE_SECTIONS: readonly SectionDefinition[] = [
   { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Downloaded files, NZB import and export, and presets.", icon: DownloadIcon, group: 1, shortcut: "Alt+6" },
   { id: "rules", label: "Rules", title: "Rules & review", subtitle: "Files you hid, blocked or protected, and the rules that do it.", icon: RulesIcon, group: 2, shortcut: "Alt+7" },
   { id: "settings", label: "Settings", title: "Settings", subtitle: "Appearance, providers, automation, storage and shortcuts.", icon: SettingsIcon, group: 2, shortcut: "Alt+8" },
+  { id: "about", label: "About", title: "About", subtitle: "The version you run, and where to find the project.", icon: InfoIcon, group: 2 },
 ];
 const SHORTCUT_SECTIONS = WORKSPACE_SECTIONS.filter(s => s.shortcut);
 export const LIBRARY_SECTIONS: Partial<Record<WorkspaceSection, ContentType>> = { photos: "photos", videos: "videos", archives: "archives" };

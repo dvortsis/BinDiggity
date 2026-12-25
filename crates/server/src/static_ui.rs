@@ -10,7 +10,8 @@ use std::{
     sync::Arc,
 };
 
-const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// The only page from elsewhere that may be shown is the donation widget of the About page.
+const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; frame-src https://ko-fi.com; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 pub fn build_router_with_static_ui(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
     let root = static_dir

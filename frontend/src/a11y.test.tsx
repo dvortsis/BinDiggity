@@ -1,4 +1,4 @@
-import { noBackups, nothingToCompact, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
+import { about, noBackups, nothingToCompact, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -57,6 +57,7 @@ let host: HTMLDivElement;
 async function mount() {
   const responses: Record<string, unknown> = {
     "/api/v1/auth/status": { authenticated: true, mode: "loopback" },
+    "/api/v1/about": about,
     "/api/v1/query": {
       meta: { semantic_version: 1, catalog_revision: 1, policy_generation: 1 },
       total_distinct: 1, next_cursor: null, hierarchy: [],
@@ -131,7 +132,7 @@ const pageTitles: Record<string, string> = { Rules: "Rules & review" };
 const subtabs: Record<string, string[]> = {
   Downloads: ["Local copies", "NZB", "Cache", "Presets", "History"],
   Rules: ["Rules", "Hidden files", "Decision history"],
-  Settings: ["Appearance", "Browsing", "Providers", "Automation", "Storage", "Shortcuts", "About"],
+  Settings: ["Appearance", "Browsing", "Providers", "Automation", "Storage", "Shortcuts"],
 };
 
 function landmarks() {
@@ -173,6 +174,13 @@ describe("PRD-011 / AID-037 workspace accessibility", () => {
       }
     }
     expect(host.textContent).not.toContain("schmoozeNET");
+  });
+
+  it("opens About from the navigation and names its controls", async () => {
+    await mount();
+    const main = await sectionPage("About");
+    auditControls(main);
+    expect(main.textContent).toContain("1.2.3");
   });
 
   it.each(librarySections)("names the controls in the %s library and labels its results region", async section => {

@@ -80,6 +80,8 @@ pub struct AppState {
     pub(crate) compact: crate::compact_api::CompactState,
     /// Present where the browser runs on the computer that has the files.
     pub(crate) file_opener: std::sync::OnceLock<Arc<dyn crate::saved_files_api::FileOpener>>,
+    /// Unknown for a program built without its Git history.
+    pub(crate) build: std::sync::OnceLock<crate::about_api::Build>,
 }
 
 impl AppState {
@@ -126,6 +128,7 @@ impl AppState {
             backups: Default::default(),
             compact: Default::default(),
             file_opener: Default::default(),
+            build: Default::default(),
         }))
     }
 
@@ -179,6 +182,11 @@ impl AppState {
     /// nobody can reach from another one.
     pub fn attach_file_opener(&self, opener: Arc<dyn crate::saved_files_api::FileOpener>) {
         let _ = self.file_opener.set(opener);
+    }
+
+    /// Names the commit that this program was built from, for the About page.
+    pub fn attach_build(&self, build: crate::about_api::Build) {
+        let _ = self.build.set(build);
     }
 
     pub fn configure_provider_runtime(
@@ -460,6 +468,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(crate::playback_api::router())
         .merge(crate::passwords_api::router())
         .merge(crate::saved_files_api::router())
+        .merge(crate::about_api::router())
         .merge(crate::thumbnail_api::router())
         .route_layer(axum::middleware::from_fn_with_state(
             state,

@@ -33,7 +33,7 @@ impl Drop for TemporaryFolder {
 
 /// Writes one line for each part that works. The first part that does not is the error.
 pub fn run(out: &mut dyn Write) -> AppResult<()> {
-    writeln!(out, "BinDiggity {}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(out, "BinDiggity {}", app::version())?;
     let ui = app::static_dir()?
         .ok_or("the interface is missing: no ui folder next to the application")?;
     let worker = app::media_worker()?

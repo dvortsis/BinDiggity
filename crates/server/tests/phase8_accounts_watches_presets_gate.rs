@@ -606,6 +606,35 @@ async fn downloaded_files_are_opened_by_number_and_only_when_they_cannot_run() {
 }
 
 #[tokio::test]
+async fn about_names_the_build_only_to_a_signed_in_reader() {
+    use bindiggity_server::about_api::{Build, is_link};
+    let f = Fixture::start("about").await;
+    let unknown = f.get("about").await;
+    assert_eq!(unknown["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(unknown["build"], json!(null));
+
+    let recorded = "77ffd84c0de77ffd84c0de77ffd84c0de77ffd84 2026-12-25T10:49:03+01:00";
+    f.state.attach_build(Build::parse(recorded).unwrap());
+    let about = f.get("about").await;
+    let (commit, time) = recorded.split_once(' ').unwrap();
+    assert_eq!(
+        about["build"],
+        json!({"commit": commit, "committed_at": time})
+    );
+    // The app window opens exactly the addresses that the page gets.
+    for link in about["links"].as_object().unwrap().values() {
+        assert!(is_link(link.as_str().unwrap()), "{link}");
+    }
+
+    let stranger = Client {
+        addr: f.client.addr,
+        cookie: String::new(),
+        csrf: String::new(),
+    };
+    assert_eq!(stranger.get("/api/v1/about").await.status, 401);
+}
+
+#[tokio::test]
 async fn files_with_a_common_subject_are_saved_in_one_folder() {
     let f = Fixture::start("subject_folder").await;
     f.crawl().await;

@@ -1,6 +1,8 @@
 //! Start-up shared by the console application, the self-check and the app window.
 use bindiggity_engine::{catalog::SqliteCatalog, storage::PrivateRootManager};
-use bindiggity_server::{AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry};
+use bindiggity_server::{
+    AppState, AuthManager, DeploymentMode, EventBus, MediaRegistry, about_api::Build,
+};
 use std::{
     env,
     error::Error,
@@ -14,6 +16,20 @@ use std::{
 };
 
 pub type AppResult<T> = Result<T, Box<dyn Error>>;
+
+/// The commit that this program was built from, if the build script knew it.
+pub fn build() -> Option<Build> {
+    Build::parse(env!("BINDIGGITY_BUILD"))
+}
+
+/// The version, and the commit when it is known: `0.1.0 (77ffd84, 2026-12-25)`.
+pub fn version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    build().map_or_else(
+        || version.into(),
+        |build| format!("{version} ({})", build.summary()),
+    )
+}
 
 pub fn env_var(primary: &str, legacy: &str) -> Result<String, env::VarError> {
     match env::var(primary) {
@@ -293,6 +309,9 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
         EventBus::new(512),
         MediaRegistry::new(),
     )?;
+    if let Some(build) = build() {
+        state.attach_build(build);
+    }
     state.attach_storage_and_pools(root, vec![])?;
     state.configure_provider_runtime(
         env_var_os("BINDIGGITY_CA_CERT_FILE", "SCHMOOZE_CA_CERT_FILE").map(PathBuf::from),

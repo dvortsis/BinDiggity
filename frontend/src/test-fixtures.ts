@@ -1,4 +1,4 @@
-import type { BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, SubtitleListDto, ThumbnailSettingsDto, WorkScheduleResponse } from "./contracts";
+import type { AboutDto, BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, SubtitleListDto, ThumbnailSettingsDto, WorkScheduleResponse } from "./contracts";
 
 export const workSchedule: WorkScheduleResponse = {
   schedule: {
@@ -15,6 +15,12 @@ export const workSchedule: WorkScheduleResponse = {
   connections: [{ endpoint_id: "5", load: { active: 1, waiting: 0, active_limit: 4, hard_cap: 20 } }],
   prefetch: { hold: null, ready_files: 0, ready_bytes: 0, used: 3, unused: 1 },
   now_utc: 1_700_000_000,
+};
+
+const project = "https://example.test/project";
+export const about: AboutDto = {
+  version: "1.2.3", build: { commit: "77ffd84".padEnd(40, "0"), committed_at: "2026-12-25T10:49:03+00:00" }, system: "windows x86_64",
+  links: { source: project, changes: project + "/changes", guide: project + "/guide", issues: project + "/issues", license: project + "/license", support: "https://example.test/tips" },
 };
 
 export const thumbnailSettings: ThumbnailSettingsDto = {

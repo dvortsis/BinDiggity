@@ -5,6 +5,9 @@ services:
     build:
       context: .
       dockerfile: packaging/docker/Dockerfile
+      # Optional: the commit that the About page shows, as `git log -1 --format='%H %cI'` prints it.
+      args:
+        BINDIGGITY_BUILD:
     restart: unless-stopped
     # Shutdown re-queues the running job and waits up to 8 s for it to stop.
     stop_grace_period: 20s
