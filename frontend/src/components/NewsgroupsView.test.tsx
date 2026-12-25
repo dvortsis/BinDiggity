@@ -406,6 +406,27 @@ it("starts a stopped group and says why a started one waits", async () => {
   labelled("Stop alt.photos");
 });
 
+it("stops one group for the chosen time and starts it again (AID-018)", async () => {
+  const client = new ApiClient();
+  withSchedule(client);
+  const stop = vi.spyOn(client, "pauseWork").mockResolvedValue({ ...workSchedule,
+    schedule: { ...workSchedule.schedule, groups: { "7": { until_utc: 1_700_003_600 } } } });
+  const start = vi.spyOn(client, "startGroup").mockResolvedValue({ ...workSchedule, groups: [{ ...plan, started: true }] });
+  mount(client);
+  await settle();
+  await click("Settings");
+  await act(async () => {
+    const lengths = labelled("Stop alt.photos for a while") as HTMLSelectElement;
+    lengths.value = "60";
+    lengths.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(stop).toHaveBeenCalledWith({ scope: "group", id: "7" }, 60);
+  expect(host.querySelector(".group-status")!.textContent).toMatch(/^Stopped until .+/);
+  await press("Start alt.photos");
+  expect(start).toHaveBeenCalledWith("7");
+  expect(host.querySelector(".group-status")!.textContent).toBe("Starting");
+});
+
 it("joins how far each provider was read, and names the one that failed", async () => {
   const read_back = { epoch_id: "3", reached: "more" as const, covered: 420, articles: 1000,
     oldest_post_utc: null, keep_days: null, updated_utc: 1_700_000_000 };
