@@ -17,7 +17,7 @@ import { DARK_THEMES, LIGHT_THEMES, LIMIT_FIELDS, RESOURCE_PROFILES, ThemeSwatch
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, SectionTabs, useResource } from "./WorkspacePanels";
 
-const tabs = ["Appearance", "Browsing", "Providers", "Automation", "Storage", "Shortcuts", "About"] as const;
+const tabs = ["Appearance", "Browsing", "Providers", "Automation", "Storage", "Shortcuts"] as const;
 export type SettingsTab = typeof tabs[number];
 interface AppearanceProps {
   appearance: AppearancePreferences;
@@ -222,11 +222,5 @@ export function SettingsView(props: SettingsProps) {
     {tab === "Automation" && <Automation {...props}/>}
     {tab === "Storage" && <StorageBackupPanel {...props}/>}
     {tab === "Shortcuts" && <section className="panel"><h2>Keyboard shortcuts</h2><ShortcutReference /></section>}
-    {tab === "About" && <section className="panel about-panel"><img src="/branding/logos/about-logo.webp" alt="" />
-      <div><h2>BinDiggity</h2><p className="muted">Version {__APP_VERSION__}</p><p><em>No diggity. Just binaries.</em></p>
-      <p>BinDiggity keeps your catalog, preferences and downloads in your private data directory.
-        It uses no AI or machine learning libraries, models or services.</p>
-      <p>Free software under the GNU General Public License, version 3 or later.</p>
-      </div></section>}
   </SectionTabs>;
 }

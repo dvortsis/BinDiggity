@@ -154,10 +154,12 @@ If the log says that permission was denied, run `chown 99:100 /mnt/cache/appdata
 For Linux and Docker you need Docker and a copy of this repository. The first build takes 10 to 30 minutes.
 
 ```sh
+# The commit, for the About page
+export BINDIGGITY_BUILD="$(git log -1 --format='%H %cI')"
 # The Docker image, for Docker, Compose and Unraid
-docker build -f packaging/docker/Dockerfile -t ghcr.io/dvortsis/bindiggity:0.1.0 .
+docker build -f packaging/docker/Dockerfile --build-arg BINDIGGITY_BUILD -t ghcr.io/dvortsis/bindiggity:0.1.0 .
 # The Linux download, in the folder "packages"
-docker build -f packaging/docker/Dockerfile --target linux-download --output packages .
+docker build -f packaging/docker/Dockerfile --build-arg BINDIGGITY_BUILD --target linux-download --output packages .
 ```
 
 On Unraid, build the image on the server itself, or copy it there with `docker save` and `docker load`.

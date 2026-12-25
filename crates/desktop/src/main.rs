@@ -65,7 +65,7 @@ fn has_flag(flag: &str) -> bool {
 
 fn main() -> AppResult<()> {
     if has_flag("--version") {
-        println!("bindiggity-app {}", env!("CARGO_PKG_VERSION"));
+        println!("bindiggity-app {}", bindiggity_desktop::app::version());
         return Ok(());
     }
     if has_flag("--hash-password") {

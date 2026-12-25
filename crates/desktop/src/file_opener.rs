@@ -1,4 +1,5 @@
-//! Opens downloaded files and their folder with Windows, as a double-click in Explorer does.
+//! Opens downloaded files, their folder and web pages with Windows, as a double-click in Explorer
+//! does.
 use bindiggity_server::saved_files_api::FileOpener;
 use std::{
     io,
@@ -51,6 +52,11 @@ impl FileOpener for WindowsShell {
     }
 }
 
+/// Opens a page in the user's web browser. Only for addresses that this program knows.
+pub(crate) fn open_page(address: &str) -> io::Result<()> {
+    on_shell_thread(Path::new(address), |address| execute(w!("open"), address))
+}
+
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
@@ -87,7 +93,7 @@ fn on_shell_thread(
     }
 }
 
-/// `path` is one whole file name to Windows here. Nothing in it is read as an argument.
+/// `path` is one whole file name or address to Windows here. Nothing in it is read as an argument.
 fn execute(verb: PCWSTR, path: &Path) -> io::Result<()> {
     let file = wide(path);
     let mut info = SHELLEXECUTEINFOW {

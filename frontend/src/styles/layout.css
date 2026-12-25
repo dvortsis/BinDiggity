@@ -306,22 +306,39 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
 .workspace-section, .settings-stack { display: grid; gap: var(--space-4); min-width: 0; align-content: start; }
 .inventory-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
 .about-panel { display: grid; grid-template-columns: minmax(6rem, 12rem) minmax(0, 34rem); align-items: center; gap: var(--space-6); }
-.about-panel img { width: 100%; height: auto; object-fit: contain; }
-.about-panel div img { width: min(100%, 15rem); }
+.about-panel > img { width: 100%; height: auto; object-fit: contain; }
+.panel.about-panel h2 { margin: 0; font-size: 1.5rem; }
+.about-tagline { margin: 0; color: var(--muted); font-style: italic; }
+.about-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-1) var(--space-4); margin: var(--space-4) 0; }
+.about-facts > div { display: contents; }
+.about-facts dt { color: var(--muted); }
+.about-facts dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tip-button { display: inline-flex; align-items: center; gap: var(--space-2); }
+a.tip-button { min-height: 38px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--surface); color: var(--text); font-weight: 600; text-decoration: none; }
+a.tip-button:hover { background: var(--surface-alt); }
+/* The form of Ko-fi is always light. Its own background goes to the rounded edge, so that it looks at home in dark skins. */
+.tip-dialog iframe { display: block; width: 100%; height: min(39rem, 90dvh - 11rem); border: 0; border-radius: 12px; background: #f9f9f9; color-scheme: light; }
+.app-dialog.tip-dialog > p { margin-block: var(--space-3) 0; font-size: .85rem; }
+.about-links > li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-3); }
+.about-links > li > svg { margin-block-start: 1px; color: var(--muted); }
+.about-links a { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.panel .about-links p { color: var(--muted); font-size: .85rem; }
 
 /* Short windows keep every rail entry reachable before the mascot. */
-@media (height < 860px) {
+@media (height < 960px) {
   .rail-mascot img { width: min(100%, 120px); }
   .nav-rail { gap: var(--space-2); }
   .nav-rail button { min-height: 40px; }
 }
-@media (height < 720px) {
-  .rail-mascot { display: none; }
+@media (height < 880px) {
   .nav-rail button { min-height: 36px; }
+}
+@media (height < 830px) {
+  .rail-mascot { display: none; }
 }
 
 /* One mascot is enough: while the rail shows it, the logo is only the name. Keep the skins in step with those that hide .rail-mascot. */
-@media (width >= 768px) and (height >= 720px) {
+@media (width >= 768px) and (height >= 830px) {
   :root:not([data-skin="retro-90s"], [data-skin="retro-futuristic"], [data-skin="minimalistic"]) .app-shell:not([data-rail-collapsed="true"]) .brand-logo-default { display: none; }
   :root:not([data-skin="retro-90s"], [data-skin="retro-futuristic"], [data-skin="minimalistic"]) .app-shell:not([data-rail-collapsed="true"]) .brand-logo-word { display: block; }
 }
