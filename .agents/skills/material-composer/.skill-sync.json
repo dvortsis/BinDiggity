@@ -1,6 +1,6 @@
 {
   "CHECKS.md": "345c5f2ce39f36079b13f8ff828713afb0f3c300cda014d6b896d93f3e119d8b",
-  "SKILL.md": "8a6aa3ea61fb7360801b9c16176eb47703bccb639c83eb7008e6eb38fe6534ae",
+  "SKILL.md": "a4c70f8ca03c17304342c7ebcb06839bc6d0cace1a7bec7dd153a3165a9f7212",
   "assets/catalog/overlay.json": "a5f9fafab8ca0bc8f6b06df486b8e2cde7b972cdb71ee0a8791d339c8d2df4f3",
   "assets/examples/manifest.json": "7bc3993b160a916a05514db4a97324a0466831411b01737a40badc326f887708",
   "assets/examples/synthetic_access_request.form.json": "49649aa6da4a102976a3e754706e32ba0d2420bbeb795c2e3218f2a11e6f97ff",
@@ -54,7 +54,7 @@
   "scripts/lint_material.py": "1f3b71e2f850162aa49c4f581c7eb33f57f1ab3083a7e5e92de60df0cedb7567",
   "scripts/plain_language.py": "d97cc5431784144c18b513afcb298c9ed840ede76c33396b6926efd3a67832c6",
   "scripts/plan_material.py": "f1856db1108f89724ce5d9928063e8f87327868f035d101dabf86a62db4d4bf0",
-  "scripts/preflight.py": "bc1313191309a2e8bb6b9198360ca3dff5bc5a00044e10c0b38c663b6f5016e1",
+  "scripts/preflight.py": "3fe39f4663cb0adbe2c73a94136ec0315dbadf37eeeceb16edbe59f2a26b16ba",
   "scripts/style_tokens.py": "feccdcba1d94aa03db3d39ae0e63d9fc297be2d58a3a664121f65e18dafe0a0e",
   "scripts/test_brand.py": "0a576c57bbc9515ea8148146fd971e04c57d0d0b9215b4a25d96007cf714639d",
   "scripts/test_builders.py": "bd44e08de4459d367b6e841ec2c7a22e907fe85bcdee026be0930cc9298646ec",

@@ -14,7 +14,7 @@ Every instruction, setting and choice follows it:
 
 ## Choices
 Show the recommended option first, marked `(recommended)`, with when to pick the others. Name an unsafe option
-plainly, say why in one sentence, and give the safe alternative in the same place (UNSAFE_ALTERNATIVE).
+plainly, say why in one sentence, and give the safe alternative in the same place (`UNSAFE_ALTERNATIVE`).
 
 | Option | When to use it |
 |---|---|
@@ -27,24 +27,23 @@ plainly, say why in one sentence, and give the safe alternative in the same plac
 
 ## Words and sentences
 - Second person, present tense, active voice: "Select **Save**", not "The Save button should be selected".
-- Sentences of 25 words or fewer (SENTENCE_LONG warns). One idea per sentence.
-- One name per thing, matching the app's own labels (TERM_CONSISTENT in spirit; the glossary holds the names).
-- Define a term the first time a page uses it, or link it to the glossary (GLOSSARY_LINK).
-- Numbers and values in code format: `8080`, `/mnt/user/appdata`, `0.0.0.0`.
+- Sentences of 25 words or fewer (`SENTENCE_LONG` warns). One idea per sentence.
+- One name per thing, matching the app's own labels.
+- Define a term the first time a page uses it (or link it to `glossary.md` in the `user-guide` profile; `GLOSSARY_LINK`).
+- Numbers, paths, flags, and values in code format: `8080`, `/mnt/user/appdata`, `0.0.0.0`.
 
 ## Don't
 - **Reassure:** "Don't worry", "Rest assured", "It's easy", "Nothing can go wrong". State the safe fact instead:
   "Changing this later doesn't lose data."
 - **Pad:** "Please note", "It's important to note that", "In order to", "Basically", "Simply", "Of course",
-  "Obviously", "Feel free to", "Needless to say" (VOICE_PADDING fails these; "just", "easy" and "very" warn).
+  "Obviously", "Feel free to", "Needless to say" (`VOICE_PADDING` fails these; "just", "easy" and "very" warn).
 - **Lecture:** no history of a technology, no "best practice" sermons. The reason is one sentence; more goes in a
-  collapsed section or the concept page.
+  collapsed section.
 - **Hedge without a fix:** "This may cause problems" is useless; say which problem and what to do.
 - **Blame:** "If you set it wrong" becomes "If the page doesn't load".
 
 ## Longer background
-Put anything longer than about 70 words that the reader doesn't need to finish the step in a collapsed section, or
-link to the concept page:
+Put anything longer than about 70 words that the reader doesn't need to finish the step in a collapsed section:
 
 ```markdown
 <details>
