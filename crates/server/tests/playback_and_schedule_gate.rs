@@ -614,7 +614,7 @@ async fn a_newsgroup_has_its_own_settings_order_start_and_stop() {
     assert_eq!(group["settings"]["auto_refresh"], Value::Null);
     assert_eq!(group["started"], false);
 
-    let own = json!({"auto_refresh":false,"headers_per_refresh":{"most":null},"read_older":null});
+    let own = json!({"auto_refresh":false,"headers_per_refresh":{"most":null},"read_older":null,"providers":null});
     let saved = c.put(&path, own.clone()).await;
     assert_eq!(saved.status, 200);
     let group = &saved.json()["groups"][0];
@@ -630,6 +630,13 @@ async fn a_newsgroup_has_its_own_settings_order_start_and_stop() {
     assert!((400..500).contains(&unknown.status));
     let nonsense = c.put("/api/v1/automation/groups/x", json!({})).await;
     assert_eq!(nonsense.status, 400);
+    // Some accounts instead of all that have it, but at least one.
+    let chosen = c.put(&path, json!({"providers":["1"]})).await.json();
+    assert_eq!(chosen["groups"][0]["settings"]["providers"], json!(["1"]));
+    for source in chosen["groups"][0]["sources"].as_array().unwrap() {
+        assert_eq!(source["used"], source["endpoint_id"] == "1");
+    }
+    assert_eq!(c.put(&path, json!({"providers":[]})).await.status, 400);
     // Back to the defaults.
     let cleared = c.put(&path, json!({})).await.json();
     assert_eq!(cleared["groups"][0]["effective"], defaults);
@@ -639,6 +646,19 @@ async fn a_newsgroup_has_its_own_settings_order_start_and_stop() {
     assert_eq!(ordered.json()["crawl_order"], json!([id]));
     assert_eq!(order(json!([id, id])).await.status, 400);
     assert_eq!(order(json!([])).await.json()["crawl_order"], json!([]));
+
+    let at_once = |count: Value| {
+        c.put(
+            "/api/v1/automation/groups-at-once",
+            json!({ "count": count }),
+        )
+    };
+    assert_eq!(before["schedule"]["groups_at_once"], 3);
+    let two = at_once(json!(2)).await.json();
+    assert_eq!(two["schedule"]["groups_at_once"], 2);
+    for count in [0, 21] {
+        assert_eq!(at_once(json!(count)).await.status, 400);
+    }
 
     let scope = json!({"scope":"group","id":id,"minutes":null});
     let stopped = c.post("/api/v1/automation/pause", scope).await.json();

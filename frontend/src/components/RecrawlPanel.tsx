@@ -14,6 +14,8 @@ interface Props {
   group: NewsgroupDto;
   /** The providers that are switched on. */
   providers: ProviderDto[];
+  /** Those that are left out until they are chosen here. */
+  unused: DecimalId[];
   onJobChanged: () => void;
 }
 type Scope = "all" | "newest" | "dates";
@@ -27,9 +29,9 @@ const ACTIVE = new Set(["queued", "running", "paused"]);
 const share = (part: number, whole: number) => Math.floor(part / whole * 1000) / 10;
 
 /** How completely a group was read from each provider, and a recrawl that looks for what is missing. */
-export function RecrawlPanel({ client, group, providers, onJobChanged }: Props) {
+export function RecrawlPanel({ client, group, providers, unused, onJobChanged }: Props) {
   const [open, setOpen] = useState(false);
-  const [skipped, setSkipped] = useState<ReadonlySet<DecimalId>>(new Set());
+  const [skipped, setSkipped] = useState<ReadonlySet<DecimalId>>(new Set(unused));
   const [scope, setScope] = useState<Scope>("all");
   const [newest, setNewest] = useState("1000000");
   const [from, setFrom] = useState("");

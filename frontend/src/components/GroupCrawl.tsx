@@ -9,6 +9,8 @@ interface Props {
   client: ApiClient;
   group: NewsgroupDto;
   providers: ProviderDto[];
+  /** Those that the newsgroup is not crawled from unless they are chosen here. */
+  unused: DecimalId[];
   refresh: () => void;
   onJobChanged: () => void;
   onTransfers: (id: DecimalId) => void;
@@ -31,8 +33,8 @@ export function dayStart(date: string, days = 0) {
   return date && Number.isFinite(time) ? Math.floor(time / 1000) : null;
 }
 
-export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers, refresh }: Props) {
-  const [provider, setProvider] = useState(providers[0].endpoint_id);
+export function GroupCrawl({ client, group, providers, unused, onJobChanged, onTransfers, refresh }: Props) {
+  const [provider, setProvider] = useState((providers.find(p => !unused.includes(p.endpoint_id)) ?? providers[0]).endpoint_id);
   const [confirmed, setConfirmed] = useState<FollowResult | null>(null);
   const [job, setJob] = useState<{ id: DecimalId; direction: CrawlDirection } | null>(null);
   const [scope, setScope] = useState<Scope>(group.followed ? "new" : "newest");

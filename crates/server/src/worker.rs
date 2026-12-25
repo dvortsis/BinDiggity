@@ -27,8 +27,8 @@ use bindiggity_engine::retrieval::DownloadProgress;
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -321,10 +321,6 @@ async fn cancelled(signal: &CancelSignal) {
     }
 }
 
-/// Crawls that may run side by side, with one provider. Two let a quick scan of one group
-/// through while a long history crawl of another is under way. Each further provider adds one.
-const MAX_CONCURRENT_CRAWLS: usize = 2;
-
 /// Consecutive outages a crawl that has worked before sits through. With the
 /// backoff below this is about an hour without any progress.
 const CRAWL_PATIENCE: i64 = 60;
@@ -344,8 +340,8 @@ pub struct JobRunner {
     active: Mutex<HashMap<JobId, JobKind>>,
     /// No job is claimed while the catalog cannot be written.
     held: AtomicBool,
-    /// Newsgroup removals that go on in steps.
-    removals: AtomicU32,
+    /// Newsgroups that are being removed.
+    removals: Mutex<BTreeSet<GroupId>>,
 }
 
 /// Keeps every job in the queue for as long as it lives.
@@ -358,11 +354,12 @@ impl Drop for Held<'_> {
     }
 }
 
-struct Removal<'a>(&'a AtomicU32);
+/// Marks a newsgroup as being removed for as long as it lives.
+pub(crate) struct Removal<'a>(&'a JobRunner, GroupId);
 
 impl Drop for Removal<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.removing().remove(&self.1);
     }
 }
 
@@ -406,7 +403,7 @@ impl JobRunner {
             waits: Mutex::default(),
             active: Mutex::default(),
             held: AtomicBool::new(false),
-            removals: AtomicU32::new(0),
+            removals: Mutex::default(),
         })
     }
 
@@ -511,8 +508,6 @@ impl JobRunner {
         mut removed: impl FnMut(&[FileId]),
     ) -> Result<(usize, usize, usize), ContractError> {
         const STEP_ARTICLES: u32 = 20_000;
-        self.removals.fetch_add(1, Ordering::AcqRel);
-        let _removal = Removal(&self.removals);
         if !self.catalog.group_removal_needs_steps(id)? {
             return Ok((0, 0, 0));
         }
@@ -627,8 +622,13 @@ impl JobRunner {
         ])
     }
 
-    pub(crate) fn is_removing_group(&self) -> bool {
-        self.removals.load(Ordering::Acquire) > 0
+    pub(crate) fn removing(&self) -> std::sync::MutexGuard<'_, BTreeSet<GroupId>> {
+        self.removals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `None` while the newsgroup is already being removed.
+    pub(crate) fn begin_removal(&self, id: GroupId) -> Option<Removal<'_>> {
+        self.removing().insert(id).then_some(Removal(self, id))
     }
 
     /// Puts running jobs back in the queue, where they stay until the result is dropped, and
@@ -740,7 +740,6 @@ impl JobRunner {
             return Ok(None);
         }
         let providers = self.media_coordinator.pools().len();
-        let crawl_slots = MAX_CONCURRENT_CRAWLS + providers.saturating_sub(1);
         let queue_pools = self.media_coordinator.queue_pools();
         // A transiently failed job is re-queued at once. Without a pause it would
         // be re-claimed immediately. An outage holds only what needs that provider.
@@ -764,18 +763,22 @@ impl JobRunner {
             if running(JobKind::GroupingRefresh) == 0 {
                 runnable_kinds.push(JobKind::GroupingRefresh);
             }
-            let schedule = ScheduleStore(&catalog);
-            let quiet = schedule.load()?.holds_queue(crate::automation::now());
+            let store = ScheduleStore(&catalog);
+            let schedule = store.load()?;
+            let quiet = schedule.holds_queue(crate::automation::now());
             busy.extend(held.jobs);
             if !held.providers.is_empty() {
-                busy.extend(schedule.open_scans()?.iter().filter_map(|scan| {
+                busy.extend(store.open_scans()?.iter().filter_map(|scan| {
                     let provider = scan.endpoint_id?;
                     held.providers.contains(&provider).then_some(scan.job_id)
                 }));
             }
             if !quiet && !coordinator.is_offline()? {
-                if providers > 0 && running(JobKind::HeaderCrawl) < crawl_slots {
+                if providers > 0 {
                     runnable_kinds.push(JobKind::HeaderCrawl);
+                    let places = schedule.groups_at_once;
+                    let waiting = JobStore(&catalog).crawls_without_a_place(places, &busy)?;
+                    busy.extend(waiting);
                 }
                 let slots = coordinator.get_profile()?.1.max_concurrent_downloads as usize;
                 if can_download && running(JobKind::FileDownload) < slots {
@@ -1498,6 +1501,11 @@ mod runner_tests {
         let grouping = store
             .enqueue(JobKind::GroupingRefresh, "", None, 3)
             .unwrap();
+
+        let settings = ScheduleStore(&db);
+        let mut schedule = settings.load().unwrap();
+        schedule.groups_at_once = 2;
+        settings.save(&schedule).unwrap();
 
         let runner = JobRunner::new(db.clone(), EventBus::new(64), media);
         let stopping = Arc::new(AtomicBool::new(false));

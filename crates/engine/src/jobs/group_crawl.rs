@@ -3,11 +3,11 @@
 //!
 //! All of it names newsgroups of this catalog, so settings backups leave it out.
 
-use super::persistence;
 use super::schedule::{
     HeaderLimit, ScheduleStore, UNLIMITED_PART, WorkSchedule, check_header_limit, read_setting,
     write_setting,
 };
+use super::{JobStore, persistence};
 use bindiggity_contracts::{ContractError, GroupId, JobId, ProviderEndpointId};
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -16,16 +16,23 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const GROUP_CRAWL_KEY: &str = "group_crawl";
 
 /// `None` follows the default in the settings, also when that changes later.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroupRefresh {
     pub auto_refresh: Option<bool>,
     pub headers_per_refresh: Option<HeaderLimit>,
     pub read_older: Option<bool>,
+    /// The providers to crawl it from. By default every one that has it.
+    pub providers: Option<BTreeSet<ProviderEndpointId>>,
 }
 
 impl GroupRefresh {
     pub fn validate(&self) -> Result<(), ContractError> {
+        if self.providers.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Err(ContractError::InvalidQuery(
+                "choose at least one account for this newsgroup".into(),
+            ));
+        }
         self.headers_per_refresh
             .map_or(Ok(()), |limit| check_header_limit(limit.most))
     }
@@ -80,7 +87,7 @@ impl GroupCrawls {
         defaults: &WorkSchedule,
         auto_default: bool,
     ) -> EffectiveRefresh {
-        let own = self.settings.get(&group).copied().unwrap_or_default();
+        let own = self.settings.get(&group).cloned().unwrap_or_default();
         EffectiveRefresh {
             auto_refresh: own.auto_refresh.unwrap_or(auto_default),
             headers_per_refresh: own
@@ -88,6 +95,14 @@ impl GroupCrawls {
                 .map_or(defaults.headers_per_refresh, |limit| limit.most),
             read_older: own.read_older.unwrap_or(defaults.read_older),
         }
+    }
+
+    /// Whether a newsgroup is crawled from this provider.
+    pub fn uses(&self, group: GroupId, provider: ProviderEndpointId) -> bool {
+        self.settings
+            .get(&group)
+            .and_then(|own| own.providers.as_ref())
+            .is_none_or(|chosen| chosen.contains(&provider))
     }
 
     /// The place in the crawl order. The lowest comes first.
@@ -145,6 +160,71 @@ impl ScheduleStore<'_> {
             own.validate()?;
         }
         write_setting(self.0, GROUP_CRAWL_KEY, crawls)
+    }
+}
+
+/// Crawls of one newsgroup at one provider that may run side by side. Two let new posts through
+/// while a long crawl that someone queued is under way.
+const CRAWLS_PER_SOURCE: usize = 2;
+
+impl JobStore<'_> {
+    /// The queued crawls that have to wait, because `groups_at_once` newsgroups are being crawled
+    /// already. Those in `held` can't start for another reason, and keep no place for themselves.
+    pub fn crawls_without_a_place(
+        &self,
+        groups_at_once: usize,
+        held: &[JobId],
+    ) -> Result<Vec<JobId>, ContractError> {
+        let order = ScheduleStore(self.0).load_group_crawls()?.order;
+        let reader = self.0.checkout_reader()?;
+        let mut stmt = reader
+            .prepare(
+                "SELECT j.job_id, j.priority, j.state='running',
+                        CAST(json_extract(j.payload_json,'$.group_id') AS INTEGER), e.endpoint_id
+                 FROM durable_jobs j LEFT JOIN numbering_epochs e
+                   ON e.epoch_id=CAST(json_extract(j.payload_json,'$.epoch_id') AS INTEGER)
+                 WHERE j.state IN ('queued','running') AND j.kind='header_crawl'
+                 ORDER BY j.job_id",
+            )
+            .map_err(persistence)?;
+        type Source = (Option<GroupId>, Option<i64>);
+        let crawls: Vec<(JobId, i64, bool, Source)> = stmt
+            .query_map([], |r| {
+                let source = (r.get::<_, Option<i64>>(3)?.map(GroupId), r.get(4)?);
+                Ok((JobId(r.get(0)?), r.get(1)?, r.get(2)?, source))
+            })
+            .and_then(|rows| rows.collect())
+            .map_err(persistence)?;
+        let mut groups = BTreeSet::new();
+        let mut sources: BTreeMap<Source, usize> = BTreeMap::new();
+        for (.., source) in crawls.iter().filter(|crawl| crawl.2) {
+            groups.insert(source.0);
+            *sources.entry(*source).or_default() += 1;
+        }
+        let mut waiting: Vec<_> = crawls
+            .into_iter()
+            .filter(|(id, _, running, _)| !running && !held.contains(id))
+            .collect();
+        // The order in which they are claimed.
+        waiting.sort_by_key(|(id, priority, _, source)| {
+            let rank = source.0.map_or(usize::MAX, |group| rank(&order, group));
+            (std::cmp::Reverse(*priority), rank, *id)
+        });
+        let mut full = false;
+        let mut without = Vec::new();
+        for (id, _, _, source) in waiting {
+            // Once one newsgroup has to wait, those that are being crawled get nothing more
+            // before it. Otherwise they could keep their places for good.
+            full |= !groups.contains(&source.0) && groups.len() >= groups_at_once;
+            let running = sources.entry(source).or_default();
+            if full || *running >= CRAWLS_PER_SOURCE {
+                without.push(id);
+            } else {
+                *running += 1;
+                groups.insert(source.0);
+            }
+        }
+        Ok(without)
     }
 }
 
@@ -213,7 +293,7 @@ mod tests {
             GroupRefresh {
                 auto_refresh: Some(false),
                 headers_per_refresh: Some(HeaderLimit { most: None }),
-                read_older: None,
+                ..Default::default()
             },
         );
         defaults.headers_per_refresh = Some(9_000);
@@ -244,6 +324,20 @@ mod tests {
         let default: GroupRefresh =
             serde_json::from_str(r#"{"headers_per_refresh":null}"#).unwrap();
         assert_eq!(default, GroupRefresh::default());
+    }
+
+    #[test]
+    fn a_group_uses_every_provider_until_some_are_chosen() {
+        let mut crawls = GroupCrawls::default();
+        assert!(crawls.uses(A, P) && crawls.uses(A, Q));
+        let own = |providers: &[ProviderEndpointId]| GroupRefresh {
+            providers: Some(providers.iter().copied().collect()),
+            ..Default::default()
+        };
+        crawls.settings.insert(A, own(&[Q]));
+        assert!(!crawls.uses(A, P) && crawls.uses(A, Q) && crawls.uses(B, P));
+        assert!(own(&[Q]).validate().is_ok());
+        assert!(own(&[]).validate().is_err());
     }
 
     #[test]

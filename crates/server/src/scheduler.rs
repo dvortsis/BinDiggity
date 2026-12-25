@@ -13,9 +13,9 @@ use bindiggity_engine::jobs::adaptive::{
 };
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::DEFAULT_INITIAL_CRAWL_WINDOW;
-use bindiggity_engine::jobs::group_crawl::GroupCrawls;
+use bindiggity_engine::jobs::group_crawl::{EffectiveRefresh, GroupCrawls};
 use bindiggity_engine::jobs::schedule::{
-    FollowedGroup, GroupReadBack, HoldReason, ScanTarget, ScheduleStore, UNLIMITED_PART,
+    FollowedGroup, GroupReadBack, HoldReason, OpenScan, ScanTarget, ScheduleStore, UNLIMITED_PART,
     WorkSchedule,
 };
 use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
@@ -29,8 +29,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(5);
-/// Automatic scans at once per provider. One while history is being fetched, so that both move.
-const SCANS_PER_PROVIDER: usize = 2;
 /// Files wait to be grouped faster than they are grouped: stop adding headers.
 const MAX_WAITING_GROUPING: u64 = 4;
 const SCAN_ATTEMPTS: i64 = 3;
@@ -321,7 +319,11 @@ impl Scheduler {
         let mut crawls = store.load_group_crawls()?;
         let crawls_before = crawls.clone();
         let schedule = store.load()?;
-        let targets: Vec<_> = groups.iter().flat_map(targets_of).collect();
+        let targets: Vec<_> = groups
+            .iter()
+            .flat_map(targets_of)
+            .filter(|t| crawls.uses(t.target.group_id, t.target.endpoint_id))
+            .collect();
         let known: HashSet<_> = targets.iter().map(|t| t.target).collect();
         cadence.retain(|target, _| known.contains(target));
         for target in &known {
@@ -451,14 +453,16 @@ impl Scheduler {
         let state = &self.state;
         let store = ScheduleStore(&state.catalog);
         let now_utc = plan.now_utc;
-        let pools: Vec<_> = state
+        // Nothing new is queued for a provider that cannot be reached.
+        let (lost, pools): (Vec<_>, Vec<_>) = state
             .media_coordinator
             .background_pools()
-            .iter()
-            .map(|pool| pool.endpoint_id())
-            .collect();
-        // Due for new posts, or for the next part of the older ones: since when, and which.
-        let mut due = Vec::new();
+            .into_iter()
+            .partition(|pool| pool.is_unreachable());
+        let [lost, pools] =
+            [lost, pools].map(|pools| Vec::from_iter(pools.iter().map(|pool| pool.endpoint_id())));
+        // Due for new posts, or for the next part of the older ones.
+        let mut turns: BTreeMap<GroupId, Turn> = BTreeMap::new();
         for source in targets {
             let target = source.target;
             let id = target.group_id;
@@ -496,117 +500,134 @@ impl Scheduler {
             } else {
                 (regular && cadence.is_due(now_utc)).then_some(cadence.next_due_utc)
             };
-            if let Some(since) = new.into_iter().chain(older).min() {
-                due.push((crawls.rank(id), since, new.is_some(), source, refresh));
-            }
+            let Some(since) = new.into_iter().chain(older).min() else {
+                continue;
+            };
+            let wants_older =
+                read_older && read.is_none_or(|read| read.wants_older(plan.kept(id), now_utc));
+            let turn = turns.entry(id).or_insert_with(|| Turn {
+                group_id: id,
+                rank: crawls.rank(id),
+                kind: Due::Older,
+                since,
+                refresh,
+                parts: Vec::new(),
+            });
+            let kind = match new {
+                Some(_) if first => Due::Started,
+                Some(_) => Due::New,
+                None => Due::Older,
+            };
+            turn.kind = turn.kind.min(kind);
+            turn.since = turn.since.min(since);
+            turn.parts.push(Part {
+                source,
+                new: new.is_some(),
+                wants_older,
+            });
         }
-        if due.is_empty() {
+        if turns.is_empty() {
             return Ok(0);
         }
-        due.sort_by_key(|&(rank, since, ..)| (rank, since));
 
-        let mut running: HashMap<ProviderEndpointId, usize> = HashMap::new();
-        let mut history = HashSet::new();
-        // One crawl at a time reads older posts, so that new ones and crawls that someone
-        // starts find room next to it.
+        // Newsgroups that are being crawled, by whatever queued it.
+        let mut open = HashSet::new();
         let mut reading_older = HashSet::new();
         let mut scanning = HashSet::new();
         for scan in store.open_scans()? {
-            if scan.paused {
+            let Some(group_id) = scan.group_id.filter(|_| !scan.paused) else {
                 continue;
-            }
-            if let Some(endpoint) = scan.endpoint_id {
-                if scan.automatic {
-                    *running.entry(endpoint).or_default() += 1;
-                } else if scan.history {
-                    history.insert(endpoint);
-                }
+            };
+            // What waits for a lost provider keeps no place.
+            if scan.running || !scan.endpoint_id.is_some_and(|id| lost.contains(&id)) {
+                open.insert(group_id);
                 if scan.older || scan.history {
-                    reading_older.insert(endpoint);
+                    reading_older.insert(group_id);
                 }
-                // A scan someone started covers the same new articles.
-                if !scan.history && !scan.automatic {
-                    scanning.extend(scan.group_id.map(|group_id| ScanTarget {
-                        group_id,
-                        endpoint_id: endpoint,
-                    }));
-                }
+            }
+            // A scan someone started covers the same new articles.
+            if !scan.history && !scan.automatic {
+                scanning.extend(scan.endpoint_id.map(|endpoint_id| ScanTarget {
+                    group_id,
+                    endpoint_id,
+                }));
             }
         }
+        let places = plan.schedule.groups_at_once;
+        let mut turns: Vec<_> = turns.into_values().collect();
+        // Who may go on to older posts is decided on its own. A newsgroup that comes later reads
+        // its new posts in between and is done with them quickly.
+        turns.sort_by_key(|turn| (turn.rank, turn.since));
+        for turn in &turns {
+            if reading_older.len() < places && turn.parts.iter().any(|part| part.wants_older) {
+                reading_older.insert(turn.group_id);
+            }
+        }
+        turns.sort_by_key(|turn| (turn.kind, turn.rank, turn.since));
         let mut queued = 0;
-        for (_, _, new_due, source, refresh) in due {
-            let endpoint = source.target.endpoint_id;
-            if scanning.contains(&source.target) {
-                continue;
+        for turn in turns {
+            let group_id = turn.group_id;
+            // Nor does a newsgroup that is being crawled go on before one that waits. With several
+            // providers it would otherwise never give up its place.
+            if !open.contains(&group_id) && open.len() >= places {
+                break;
             }
-            let running = running.entry(endpoint).or_default();
-            let allowed = if history.contains(&endpoint) {
-                1
-            } else {
-                SCANS_PER_PROVIDER
-            };
-            if *running >= allowed {
-                continue;
-            }
-            let group_id = source.target.group_id;
-            // Only the first crawl at a provider has to write here, and wait for that.
-            let epoch_id = match source.epoch {
-                Some(epoch) => epoch,
-                None => {
-                    let ensure = state.catalog.ensure_followed_newsgroup(
-                        endpoint,
-                        source.group_name,
-                        true,
-                    )?;
-                    ensure.1
+            for part in turn.parts {
+                let source = part.source;
+                let endpoint = source.target.endpoint_id;
+                let older = part.wants_older && reading_older.contains(&group_id);
+                if scanning.contains(&source.target) || !(older || part.new) {
+                    continue;
                 }
-            };
-            let older = refresh.read_older
-                && plan.older_fits
-                && !reading_older.contains(&endpoint)
-                && plan
-                    .read_back
-                    .get(&epoch_id)
-                    .is_none_or(|read| read.wants_older(plan.kept(group_id), now_utc));
-            if !older && !new_due {
-                continue;
+                // Only the first crawl at a provider has to write here, and wait for that.
+                let epoch_id = match source.epoch {
+                    Some(epoch) => epoch,
+                    None => {
+                        let ensure = state.catalog.ensure_followed_newsgroup(
+                            endpoint,
+                            source.group_name,
+                            true,
+                        )?;
+                        ensure.1
+                    }
+                };
+                let size = turn
+                    .refresh
+                    .headers_per_refresh
+                    .unwrap_or(self.unlimited_part);
+                let next_article = state.catalog.next_new_crawl_start(epoch_id)?;
+                let request = json!({
+                    "group_id": group_id,
+                    "epoch_id": epoch_id,
+                    "group_name": source.group_name,
+                    "direction": "forward",
+                    // Read on its own for a new group, or when the last scan is hopelessly far behind.
+                    "initial_window": DEFAULT_INITIAL_CRAWL_WINDOW.min(size),
+                    "max_articles": size,
+                    "then_older": older,
+                });
+                let job_id = JobStore(&state.catalog).enqueue(
+                    JobKind::HeaderCrawl,
+                    &request.to_string(),
+                    Some(&ScheduleStore::auto_scan_key(source.target)),
+                    SCAN_ATTEMPTS,
+                )?;
+                inner.scans.insert(
+                    source.target,
+                    Tracked {
+                        job_id,
+                        epoch_id,
+                        size,
+                        early: !part.new,
+                        next_article,
+                    },
+                );
+                open.insert(group_id);
+                queued += 1;
+                state
+                    .events
+                    .publish("job_updated", json!({"job_id":job_id,"state":"queued"}));
             }
-            let size = refresh.headers_per_refresh.unwrap_or(self.unlimited_part);
-            let next_article = state.catalog.next_new_crawl_start(epoch_id)?;
-            let request = json!({
-                "group_id": group_id,
-                "epoch_id": epoch_id,
-                "group_name": source.group_name,
-                "direction": "forward",
-                // Read on its own for a new group, or when the last scan is hopelessly far behind.
-                "initial_window": DEFAULT_INITIAL_CRAWL_WINDOW.min(size),
-                "max_articles": size,
-                "then_older": older,
-            });
-            let job_id = JobStore(&state.catalog).enqueue(
-                JobKind::HeaderCrawl,
-                &request.to_string(),
-                Some(&ScheduleStore::auto_scan_key(source.target)),
-                SCAN_ATTEMPTS,
-            )?;
-            inner.scans.insert(
-                source.target,
-                Tracked {
-                    job_id,
-                    epoch_id,
-                    size,
-                    early: !new_due,
-                    next_article,
-                },
-            );
-            if older {
-                reading_older.insert(endpoint);
-            }
-            *running += 1;
-            queued += 1;
-            state
-                .events
-                .publish("job_updated", json!({"job_id":job_id,"state":"queued"}));
         }
         Ok(queued)
     }
@@ -628,6 +649,33 @@ fn targets_of(group: &FollowedGroup) -> impl Iterator<Item = Source<'_>> {
         epoch,
         group_name: &group.group_name,
     })
+}
+
+/// What a newsgroup is due for, in the order in which that is crawled.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Due {
+    /// Someone started it.
+    Started,
+    New,
+    Older,
+}
+
+/// One provider's part of a turn.
+struct Part<'a> {
+    source: &'a Source<'a>,
+    /// Due for new posts.
+    new: bool,
+    wants_older: bool,
+}
+
+/// A newsgroup that is due, with all of its providers that are.
+struct Turn<'a> {
+    group_id: GroupId,
+    rank: usize,
+    kind: Due,
+    since: i64,
+    refresh: EffectiveRefresh,
+    parts: Vec<Part<'a>>,
 }
 
 /// What one pass goes by.
@@ -704,7 +752,7 @@ pub(crate) fn current_scan_hold(state: &AppState) -> Result<Option<ScanHold>, Co
 /// Pauses every unfinished scan that `matches` and returns those that were not paused already.
 pub(crate) fn pause_scans(
     state: &AppState,
-    matches: impl Fn(&bindiggity_engine::jobs::schedule::OpenScan) -> bool,
+    matches: impl Fn(&OpenScan) -> bool,
 ) -> Result<Vec<JobId>, ContractError> {
     let mut paused = Vec::new();
     for scan in ScheduleStore(&state.catalog).open_scans()? {
@@ -719,21 +767,42 @@ pub(crate) fn pause_scans(
     Ok(paused)
 }
 
-/// Ends the automatic scans that read older posts, in the newsgroups that `matches`.
-pub(crate) fn cancel_older_scans(
+/// Ends the automatic scans that `matches`. What they have read is kept.
+pub(crate) fn cancel_automatic_scans(
     state: &AppState,
-    matches: impl Fn(GroupId) -> bool,
+    matches: impl Fn(&OpenScan) -> bool,
 ) -> Result<(), ContractError> {
     for scan in ScheduleStore(&state.catalog).open_scans()? {
-        if scan.automatic
-            && scan.older
-            && scan.group_id.is_some_and(&matches)
-            && state.jobs_runner.cancel_job(scan.job_id)?
-        {
+        if scan.automatic && matches(&scan) && state.jobs_runner.cancel_job(scan.job_id)? {
             state.events.publish(
                 "job_updated",
                 json!({"job_id":scan.job_id,"state":"cancelled"}),
             );
+        }
+    }
+    Ok(())
+}
+
+/// Puts running crawls back in the queue when more newsgroups are crawled than there are places
+/// for. The first in the crawl order stay, and of equals those that were started first.
+pub(crate) fn give_back_places(
+    state: &AppState,
+    crawls: &GroupCrawls,
+    places: usize,
+) -> Result<(), ContractError> {
+    let running: Vec<_> = ScheduleStore(&state.catalog)
+        .open_scans()?
+        .into_iter()
+        .filter(|scan| scan.running)
+        .collect();
+    let mut groups: Vec<_> = running.iter().map(|scan| scan.group_id).collect();
+    groups.sort_by_key(|group| group.map_or(usize::MAX, |id| crawls.rank(id)));
+    let mut seen = HashSet::new();
+    groups.retain(|group| seen.insert(*group));
+    let over: HashSet<_> = groups.into_iter().skip(places).collect();
+    for scan in running {
+        if over.contains(&scan.group_id) && state.jobs_runner.pause_job(scan.job_id)? {
+            resume_jobs(state, &[scan.job_id])?;
         }
     }
     Ok(())
@@ -996,29 +1065,181 @@ mod tests {
         assert_eq!(f.last_request()["then_older"], json!(true));
     }
 
+    impl Fixture {
+        fn set_places(&self, groups_at_once: usize) {
+            let mut schedule = self.store().load().unwrap();
+            schedule.groups_at_once = groups_at_once;
+            self.store().save(&schedule).unwrap();
+        }
+        /// The groups of the unfinished scans, and whether each reads older posts.
+        fn open(&self) -> Vec<(GroupId, bool)> {
+            let open = self.store().open_scans().unwrap();
+            open.iter()
+                .filter(|scan| !scan.paused)
+                .map(|scan| (scan.group_id.unwrap(), scan.older))
+                .collect()
+        }
+    }
+
     #[test]
-    fn one_group_at_a_time_reads_older_posts_and_the_switch_stops_it() {
+    fn starting_or_stopping_one_group_leaves_the_others_as_they_are() {
         let f = fixture();
+        f.set_limit(None);
+        let two = f.follow("alt.binaries.two");
+        f.pass(0);
+        // Side by side, each on to its older posts.
+        assert_eq!(f.open(), [(f.group, true), (two, true)]);
+        let three = f.follow("alt.binaries.three");
+        f.change_groups(|crawls| crawls.start(three, [f.endpoint].into()));
+        f.pass(1);
+        assert_eq!(f.open(), [(f.group, true), (two, true), (three, true)]);
+        assert_eq!(
+            pause_scans(f.state(), |scan| scan.group_id == Some(two))
+                .unwrap()
+                .len(),
+            1
+        );
+        f.pass(2);
+        assert_eq!(f.open(), [(f.group, true), (three, true)]);
+    }
+
+    #[test]
+    fn groups_beyond_the_chosen_number_take_turns() {
+        let f = fixture();
+        f.set_limit(None);
+        f.set_places(1);
+        let two = f.follow("alt.binaries.two");
+        f.pass(0);
+        assert_eq!(f.open(), [(f.group, true)]);
+        for (turn, group) in [two, f.group, two, f.group].into_iter().enumerate() {
+            let seconds = turn as u64 + 1;
+            f.finish_reading(Reached::More, seconds);
+            f.pass(seconds);
+            assert_eq!(f.open(), [(group, true)], "turn {turn}");
+        }
+        // With an order the first one goes on, and the other reads its new posts in between.
+        f.change_groups(|crawls| crawls.order = vec![f.group, two]);
+        f.finish_reading(Reached::More, 10);
+        f.pass(10);
+        assert_eq!(f.open(), [(f.group, true)]);
+        let later = 20 + CADENCE_START_SECS as u64;
+        f.finish_reading(Reached::Start, 11);
+        f.pass(11);
+        assert_eq!(f.open(), [(two, true)]);
+        f.finish_reading(Reached::More, later);
+        f.pass(later);
+        assert_eq!(f.open(), [(f.group, true)]);
+    }
+
+    #[test]
+    fn a_group_with_two_providers_gives_up_its_place_when_another_waits() {
+        let f = fixture();
+        let catalog = &f.state().catalog;
+        let second = catalog
+            .ensure_provider_group_epoch("Second", "news.example.net", 563, "alt.binaries.test")
+            .unwrap()
+            .0;
+        f.state()
+            .media_coordinator
+            .replace_pools(vec![pool(f.endpoint, 4), pool(second, 4)]);
+        f.set_limit(None);
+        f.set_places(1);
+        f.pass(0);
+        assert_eq!(f.open(), [(f.group, true); 2]);
+        let two = f.follow("alt.binaries.two");
+        f.pass(1);
+        f.finish_reading(Reached::More, 2);
+        f.pass(2);
+        assert_eq!(f.open(), [(f.group, true)], "it does not go on first");
+        f.finish_reading(Reached::More, 3);
+        f.pass(3);
+        assert_eq!(f.open(), [(two, true)]);
+    }
+
+    #[test]
+    fn a_lost_provider_keeps_no_place_and_gets_no_new_crawls() {
+        let f = fixture();
+        f.set_places(1);
+        f.pass(0);
+        f.follow("alt.binaries.two");
+        let (second, three, _) = f
+            .state()
+            .catalog
+            .ensure_provider_group_epoch("Second", "news.example.net", 563, "alt.binaries.three")
+            .unwrap();
         f.state()
             .catalog
-            .ensure_followed_newsgroup(f.endpoint, "alt.binaries.two", true)
+            .ensure_followed_newsgroup(second, "alt.binaries.three", true)
             .unwrap();
+        let lost = pool(f.endpoint, 4);
+        f.state()
+            .media_coordinator
+            .replace_pools(vec![lost.clone(), pool(second, 4)]);
+        f.pass(1);
+        assert_eq!(f.open(), [(f.group, true)], "the only place is taken");
+        // Nothing listens there.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(lost.probe()).unwrap_err();
+        f.pass(2);
+        assert_eq!(f.open(), [(f.group, true), (three, true)]);
+    }
+
+    #[test]
+    fn a_group_is_crawled_only_from_the_accounts_chosen_for_it() {
+        let f = fixture();
+        let catalog = &f.state().catalog;
+        let second = catalog
+            .ensure_provider_group_epoch("Second", "news.example.net", 563, "alt.binaries.test")
+            .unwrap()
+            .0;
+        f.state()
+            .media_coordinator
+            .replace_pools(vec![pool(f.endpoint, 4), pool(second, 4)]);
+        f.change_groups(|crawls| {
+            let own = GroupRefresh {
+                providers: Some([second].into()),
+                ..Default::default()
+            };
+            crawls.settings.insert(f.group, own);
+        });
         f.pass(0);
         let open = f.store().open_scans().unwrap();
-        assert_eq!(open.len(), 2);
-        assert_eq!(open.iter().filter(|scan| scan.older).count(), 1);
-        // The other group gets its turn once the first has finished, not at its next regular scan.
-        f.finish(100);
-        f.finish(100);
-        f.pass(1);
-        let open = f.store().open_scans().unwrap();
         assert_eq!(open.len(), 1);
-        assert!(open[0].older);
-        // Switching older posts off ends it.
-        cancel_older_scans(f.state(), |_| true).unwrap();
-        assert!(f.store().open_scans().unwrap().is_empty());
+        assert_eq!(open[0].endpoint_id, Some(second));
+    }
+
+    #[test]
+    fn with_fewer_places_the_last_groups_go_back_to_the_queue() {
+        let f = fixture();
+        let two = f.follow("alt.binaries.two");
+        f.pass(0);
+        let jobs = JobStore(&f.state().catalog);
+        assert!(jobs.claim_next().unwrap().is_some() && jobs.claim_next().unwrap().is_some());
+        let crawls = GroupCrawls {
+            order: vec![two, f.group],
+            ..Default::default()
+        };
+        give_back_places(f.state(), &crawls, 1).unwrap();
+        let scans = f.store().open_scans().unwrap();
+        let running: Vec<_> = scans.iter().filter(|s| s.running).collect();
+        assert_eq!((scans.len(), running.len()), (2, 1));
+        assert_eq!(running[0].group_id, Some(two));
+        assert!(scans.iter().all(|scan| !scan.paused));
+        // It waits there until there is a place for it.
+        let waiting = jobs.crawls_without_a_place(1, &[]).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert!(jobs.crawls_without_a_place(2, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn switching_older_posts_off_ends_the_scans_that_read_them() {
+        let f = fixture();
+        f.pass(0);
+        assert_eq!(f.open(), [(f.group, true)]);
+        cancel_automatic_scans(f.state(), |scan| scan.older).unwrap();
+        assert!(f.open().is_empty());
         f.pass(2);
-        assert!(f.store().open_scans().unwrap().is_empty());
+        assert!(f.open().is_empty());
         let g = fixture();
         g.store()
             .save(&WorkSchedule {
@@ -1103,6 +1324,7 @@ mod tests {
                 auto_refresh: Some(true),
                 headers_per_refresh: Some(HeaderLimit { most: Some(7_000) }),
                 read_older: Some(false),
+                ..Default::default()
             };
             crawls.settings.insert(f.group, own);
         });
@@ -1176,6 +1398,7 @@ mod tests {
         let f = fixture();
         let [two, three] = ["alt.binaries.two", "alt.binaries.three"].map(|name| f.follow(name));
         f.change_groups(|crawls| crawls.order = vec![three, two, f.group]);
+        f.set_places(2);
         f.pass(0);
         assert_eq!(
             f.scanned_groups(),
@@ -1310,39 +1533,20 @@ mod tests {
     }
 
     #[test]
-    fn history_keeps_its_share_of_a_provider() {
+    fn a_crawl_that_someone_queued_takes_one_place() {
         let f = fixture();
-        let catalog = &f.state().catalog;
-        for name in ["alt.binaries.two", "alt.binaries.three"] {
-            catalog
-                .ensure_followed_newsgroup(f.endpoint, name, true)
-                .unwrap();
-        }
-        let (group, epoch) = catalog
-            .ensure_followed_newsgroup(f.endpoint, "alt.binaries.test", true)
-            .unwrap();
-        JobStore(catalog)
-            .enqueue(
-                JobKind::HeaderCrawl,
-                &json!({"group_id":group,"epoch_id":epoch,"group_name":"alt.binaries.test","direction":"backward"}).to_string(),
-                None,
-                1,
-            )
+        f.set_places(2);
+        let [two, _] = ["alt.binaries.two", "alt.binaries.three"].map(|name| f.follow(name));
+        let request = json!({"group_id":f.group,"epoch_id":f.epoch(),"group_name":"alt.binaries.test","direction":"backward"});
+        JobStore(&f.state().catalog)
+            .enqueue(JobKind::HeaderCrawl, &request.to_string(), None, 1)
             .unwrap();
         f.pass(0);
-        let automatic = |f: &Fixture| {
-            f.store()
-                .open_scans()
-                .unwrap()
-                .iter()
-                .filter(|scan| scan.automatic)
-                .count()
-        };
-        assert_eq!(automatic(&f), 1);
-        // Without history two groups are scanned at once.
-        f.finish(0);
-        f.pass(5);
-        assert_eq!(automatic(&f), 2);
+        // New posts of its own newsgroup are read next to it, and one other fits.
+        let automatic: Vec<_> = f.store().open_scans().unwrap();
+        let automatic = automatic.iter().filter(|scan| scan.automatic);
+        let groups: Vec<_> = automatic.map(|scan| scan.group_id.unwrap()).collect();
+        assert_eq!(groups, [f.group, two]);
     }
 
     #[test]

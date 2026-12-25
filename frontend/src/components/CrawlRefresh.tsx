@@ -1,6 +1,6 @@
 import { useId, useState } from "react";
 import type { ApiClient } from "../api";
-import type { GroupReadBackDto, GroupScheduleDto, GroupSourceDto, WorkScheduleResponse } from "../contracts";
+import type { GroupReadBackDto, GroupScheduleDto, GroupSourceDto, ProviderDto, WorkScheduleResponse } from "../contracts";
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatDay, plural } from "./format";
 
@@ -19,13 +19,27 @@ function share(covered: number, articles: number) {
   return `${(Math.floor(Math.min(percent, 99.9) * 10) / 10).toLocaleString()}%`;
 }
 
-/** How far back a followed newsgroup has been read at one provider. Empty until a refresh has looked. */
+/** The day of the oldest posts crawled from one provider. Empty before the first crawl. */
+export function crawledBackTo({ oldest_post_utc, read_back }: GroupSourceDto): string {
+  const oldest = oldest_post_utc ?? read_back?.oldest_post_utc;
+  return oldest == null ? "" : formatDay(oldest);
+}
+
+/** The same for all providers together. They are named where they differ. */
+export function groupCrawledBackText({ sources }: GroupScheduleDto, providers: readonly ProviderDto[] | null): string {
+  const reached = sources.filter(source => source.used).map(source => ({ day: crawledBackTo(source), name: providers?.find(p => p.endpoint_id === source.endpoint_id)?.name }))
+    .filter(source => source.day);
+  if (!reached.length) return "";
+  const same = reached.every(source => source.day === reached[0].day);
+  return `Crawled back to ${same ? reached[0].day : reached.map(({ day, name }) => name ? `${day} at ${name}` : day).join(" and ")}`;
+}
+
+/** How much of a followed newsgroup has been read at one provider. Empty until a refresh has looked. */
 export function readBackText({ read_back: read, reading_older }: GroupSourceDto, keep_days: number | null): string {
   if (!read) return reading_older ? "Reading older posts" : "";
   if (read.reached === "start") return "The whole newsgroup has been read";
   if (reachedLimit(read, keep_days)) return `Read back to your limit of ${plural(keep_days!, "day")}`;
-  const reach = read.oldest_post_utc === null ? "" : ` back to ${formatDay(read.oldest_post_utc)}`;
-  return `Read${reach}, ${share(read.covered, read.articles)} of the newsgroup${reading_older ? ", reading older posts now" : ""}`;
+  return `${share(read.covered, read.articles)} of the newsgroup read${reading_older ? ", reading older posts now" : ""}`;
 }
 
 const reachedLimit = (read: GroupReadBackDto, keep_days: number | null) =>
@@ -37,7 +51,7 @@ export const olderLeft = ({ read_back: read }: GroupSourceDto, keep_days: number
 
 /** The same for all providers together. */
 export function groupReadBackText({ sources, keep_days }: GroupScheduleDto): string {
-  const looked = sources.filter(source => source.read_back || source.reading_older);
+  const looked = sources.filter(source => source.used && (source.read_back || source.reading_older));
   if (looked.length < 2) return looked.length ? readBackText(looked[0], keep_days) : "";
   const texts = new Set(looked.map(source => readBackText(source, keep_days)));
   if (texts.size === 1) return [...texts][0];
