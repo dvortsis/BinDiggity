@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "../api";
 import type { DirectoryGroupEntryDto, DirectorySearchPageDto, DurableJobDto, NewsgroupDto, ProviderDto, WorkScheduleResponse } from "../contracts";
 import { workSchedule } from "../test-fixtures";
+import { formatDay } from "./format";
 import { NewsgroupsView } from "./NewsgroupsView";
 
 const group: NewsgroupDto = { group_id: "7", group_name: "alt.photos", followed: true };
@@ -371,6 +372,7 @@ function withSchedule(client: ApiClient, change: Partial<WorkScheduleResponse> =
   vi.spyOn(client, "getWorkSchedule").mockResolvedValue({ ...workSchedule, ...change });
 }
 const plan = workSchedule.groups[0];
+const source = { ...plan.sources[0], endpoint_id: "3" };
 const settle = () => act(async () => {});
 
 it("opens the files of a group from its header", async () => {
@@ -439,17 +441,19 @@ it("joins how far each provider was read, and names the one that failed", async 
   const cadence = { interval_secs: 900, next_due_utc: 1, last_completed_utc: 1, last_new_articles: 3, error_streak: 1 };
   const client = new ApiClient();
   withSchedule(client, { groups: [{ ...plan, sources: [
-    { endpoint_id: "3", cadence: cadence as never, read_back, reading_older: false },
-    { endpoint_id: "4", cadence: null, read_back: { ...read_back, covered: 80 }, reading_older: false }] }] });
+    { ...source, cadence: cadence as never, read_back, oldest_post_utc: Date.UTC(2023, 5, 5, 12) / 1000 },
+    { ...source, endpoint_id: "4", read_back: { ...read_back, covered: 80 }, oldest_post_utc: Date.UTC(2024, 2, 3, 12) / 1000 }] }] });
   mount(client);
   await settle();
   const status = host.querySelector(".group-status")!;
   expect(status.textContent).toContain("25% read, at 2 providers together");
   expect(status.textContent).toContain("The last crawl from Primary failed");
+  const days = [Date.UTC(2023, 5, 5, 12), Date.UTC(2024, 2, 3, 12)].map(time => formatDay(time / 1000));
+  expect(status.textContent).toContain(`Crawled back to ${days[0]} at Primary and ${days[1]}`);
   await click("Settings");
-  const sources = host.querySelector(".group-sources")!;
-  expect(sources.textContent).toContain("Read, 42% of the newsgroup");
-  expect(sources.textContent).toContain("Read, 8% of the newsgroup");
+  const sources = Array.from(host.querySelectorAll(".group-sources dd"), dd => dd.textContent);
+  expect(sources[0]).toContain(`Crawled back to ${days[0]} · 42% of the newsgroup read`);
+  expect(sources[1]).toContain(`Crawled back to ${days[1]} · 8% of the newsgroup read`);
 });
 
 it("follows the defaults until a group gets its own settings", async () => {
@@ -464,7 +468,7 @@ it("follows the defaults until a group gets its own settings", async () => {
   expect(choose("Headers per refresh").selectedOptions[0].textContent).toBe("Default (500,000)");
   await click("default refresh");
   expect(callbacks.onSettings).toHaveBeenCalledWith("Automation");
-  const nothing = { auto_refresh: null, headers_per_refresh: null, read_older: null };
+  const nothing = { auto_refresh: null, headers_per_refresh: null, read_older: null, providers: null };
   await act(async () => changeCrawlOption("Automatic refresh", "off"));
   expect(save).toHaveBeenLastCalledWith("7", { ...nothing, auto_refresh: false });
   changeCrawlOption("Headers per refresh", "own");
@@ -499,6 +503,94 @@ it("puts the groups in crawl order and lets them take turns again", async () => 
   expect(order).toHaveBeenLastCalledWith([]);
 });
 
+it("starts one group while another is still stopping, and keeps the newest answer", async () => {
+  const client = new ApiClient();
+  const groups = ["7", "8"].map(id => ({ group_id: id, group_name: "alt.g" + id, followed: true }));
+  withSchedule(client, { groups: groups.map(g => ({ ...plan, ...g })) });
+  let stopped!: (data: WorkScheduleResponse) => void;
+  vi.spyOn(client, "pauseWork").mockReturnValue(new Promise(resolve => { stopped = resolve; }));
+  const start = vi.spyOn(client, "startGroup").mockResolvedValue({ ...workSchedule, groups: groups.map(g => ({ ...plan, ...g, started: g.group_id === "8" })) });
+  mount(client, groups, [crawlJob("running", 1, 10)]);
+  await settle();
+  await press("Stop alt.g7");
+  expect(labelled("Stop alt.g7")).toHaveProperty("disabled", true);
+  expect(labelled("Start alt.g8")).toHaveProperty("disabled", false);
+  await press("Start alt.g8");
+  expect(start).toHaveBeenCalledWith("8");
+  expect(labelled("Stop alt.g8")).toHaveProperty("disabled", false);
+  await act(async () => stopped(workSchedule));
+});
+
+it("lets you choose how many groups are crawled at once, and says that the others wait", async () => {
+  const client = new ApiClient();
+  const groups = ["7", "8"].map(id => ({ group_id: id, group_name: "alt.g" + id, followed: true }));
+  const planned = { groups: groups.map(g => ({ ...plan, ...g, started: true })) };
+  withSchedule(client, planned);
+  const save = vi.spyOn(client, "updateGroupsAtOnce").mockImplementation(async groups_at_once =>
+    ({ ...workSchedule, ...planned, schedule: { ...workSchedule.schedule, groups_at_once } }));
+  mount(client, groups, [crawlJob("running", 1, 10)]);
+  await settle();
+  const status = () => host.querySelectorAll(".group-status")[1].textContent;
+  expect(status()).toContain("Starting");
+  await act(async () => changeCrawlOption("Groups crawled at once", "1"));
+  expect(save).toHaveBeenCalledWith(1);
+  expect(status()).toContain("Waiting for its turn");
+});
+
+it("crawls a group only from the accounts chosen for it", async () => {
+  const client = new ApiClient();
+  const both = (used: string[]) => ["3", "4"].map(id => ({ ...source, endpoint_id: id, used: used.includes(id) }));
+  withSchedule(client, { groups: [{ ...plan, sources: both(["3", "4"]) }] });
+  const save = vi.spyOn(client, "updateGroupRefresh").mockImplementation(async (_, settings) =>
+    ({ ...workSchedule, groups: [{ ...plan, settings, sources: both(settings.providers ?? ["3", "4"]) }] }));
+  mount(client);
+  await settle();
+  await click("Settings");
+  await act(async () => checkbox("Provider 4").click());
+  expect(save).toHaveBeenLastCalledWith("7", { ...plan.settings, providers: ["3"] });
+  expect(host.querySelectorAll(".group-sources dd")[1].textContent).toContain("Not crawled from here");
+  // One account has to stay.
+  expect(checkbox("Primary").disabled).toBe(true);
+  await act(async () => checkbox("Provider 4").click());
+  expect(save).toHaveBeenLastCalledWith("7", plan.settings);
+});
+
+it("turns the settings button into one that closes them", async () => {
+  mount(new ApiClient());
+  const icon = button("Settings").innerHTML;
+  await click("Settings");
+  const close = labelled("Close settings of alt.photos");
+  expect(close.textContent).toBe("Close");
+  expect(close.innerHTML).not.toBe(icon);
+  await click("Close");
+  expect(host.querySelector(".group-panel")).toBeNull();
+  expect(button("Settings").getAttribute("aria-expanded")).toBe("false");
+});
+
+it("removes a large group without counting it first", async () => {
+  await withDialogs(async () => {
+    const client = new ApiClient();
+    const count = vi.spyOn(client, "planGroupRemoval").mockReturnValue(new Promise(() => {}));
+    let removed!: () => void;
+    const remove = vi.spyOn(client, "removeGroup").mockReturnValue(new Promise((_, reject) => { removed = () => reject(new Error("The drive is full.")); }));
+    mount(client, { ...group, catalog_stats: { total_files: 2_000_000 } as never });
+    await click("Settings");
+    await click("Remove…");
+    expect(count).not.toHaveBeenCalled();
+    expect(host.querySelector("dialog")!.textContent).toContain("It lists 2,000,000 files.");
+    await click("Count what would be removed");
+    expect(count).toHaveBeenCalledOnce();
+    await act(async () => checkbox("Also delete the downloaded files from disk").click());
+    await click("Remove group");
+    expect(remove).toHaveBeenCalledWith("7", { confirmed: true, delete_local_copies: true, override_protections: false });
+    expect(host.querySelector("dialog")).toBeNull();
+    expect(host.querySelector(".group-row")!.textContent).toContain("Removing…");
+    await act(async () => removed());
+    expect(host.querySelector('[role="alert"]')!.textContent).toBe("alt.photos: The drive is full.");
+    expect(host.querySelector(".group-row")!.textContent).not.toContain("Removing…");
+  });
+});
+
 it("unfollows a group and offers a working standalone Undo", async () => {
   const client = new ApiClient();
   const follow = vi.spyOn(client, "setGroupFollowed").mockResolvedValue(group);
@@ -512,14 +604,24 @@ it("unfollows a group and offers a working standalone Undo", async () => {
   expect(refresh).toHaveBeenCalledTimes(2);
 });
 
-it("reviews exact removal metrics and confirms with both deletion options off by default", async () => {
+async function withDialogs(run: () => Promise<void>) {
   const proto = HTMLDialogElement.prototype;
   const shim = !proto.showModal;
   if (shim) {
     proto.showModal = function () { this.open = true; };
     proto.close = function () { this.open = false; };
   }
-  try {
+  try { await run(); }
+  finally {
+    if (shim) {
+      Reflect.deleteProperty(proto, "showModal");
+      Reflect.deleteProperty(proto, "close");
+    }
+  }
+}
+
+it("reviews exact removal metrics and confirms with both deletion options off by default", async () => {
+  await withDialogs(async () => {
     const client = new ApiClient();
     const plan = vi.spyOn(client, "planGroupRemoval").mockResolvedValue({ ...group, exclusive_files: 11,
       exclusive_articles: 22, emptied_sets: 3, shared_files_preserved: 4, active_jobs: 5,
@@ -544,10 +646,5 @@ it("reviews exact removal metrics and confirms with both deletion options off by
     expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
     expect(callbacks.onGroupRemoved).toHaveBeenCalledOnce();
     expect(callbacks.onStatus).toHaveBeenCalledWith("Removed alt.photos.");
-  } finally {
-    if (shim) {
-      Reflect.deleteProperty(proto, "showModal");
-      Reflect.deleteProperty(proto, "close");
-    }
-  }
+  });
 });

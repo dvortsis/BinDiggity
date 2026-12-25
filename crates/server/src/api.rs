@@ -1744,7 +1744,9 @@ async fn create_group(
 }
 
 /// Runs work that may wait for the drive, so that other requests go on meanwhile.
-async fn off_the_runtime(work: impl FnOnce() -> ApiResult + Send + 'static) -> ApiResult {
+pub(crate) async fn off_the_runtime(
+    work: impl FnOnce() -> ApiResult + Send + 'static,
+) -> ApiResult {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|err| ContractError::Persistence(format!("request task failed: {err}")))?
@@ -1752,9 +1754,13 @@ async fn off_the_runtime(work: impl FnOnce() -> ApiResult + Send + 'static) -> A
 
 async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
     off_the_runtime(move || {
-        Ok(json_ok(
-            json!({"groups":s.catalog.list_newsgroups_enriched()?}),
-        ))
+        let removing = s.jobs_runner.removing().clone();
+        let mut groups = json!(s.catalog.list_newsgroups_enriched()?);
+        for group in groups.as_array_mut().into_iter().flatten() {
+            let id = serde_json::from_value(group["group_id"].clone());
+            group["removing"] = json!(id.is_ok_and(|id| removing.contains(&id)));
+        }
+        Ok(json_ok(json!({ "groups": groups })))
     })
     .await
 }
@@ -1888,6 +1894,11 @@ async fn remove_group(
             }
             s.media_coordinator.purge_files(ids);
         };
+        let _removal = s
+            .jobs_runner
+            .begin_removal(id)
+            .ok_or_else(|| invalid("this newsgroup is already being removed"))?;
+        s.events.publish("groups_updated", json!({"group_id":id}));
         let (files, articles, sets) = s.jobs_runner.remove_group_in_steps(id, evict)?;
         let _claims = s.jobs_runner.lock_claims();
         let storage = if req.delete_local_copies {

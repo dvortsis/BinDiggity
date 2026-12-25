@@ -110,7 +110,7 @@ async fn start(State(s): State<Arc<AppState>>) -> ApiResult {
         )
         .into());
     }
-    if s.jobs_runner.is_removing_group() {
+    if !s.jobs_runner.removing().is_empty() {
         return Err(invalid(
             "A newsgroup is being removed. Compact the catalog when it is finished.",
         )

@@ -56,6 +56,32 @@ pub struct ProviderCoverage {
 }
 
 impl SqliteCatalog {
+    /// The date of the oldest posts on record under each numbering. It is the middle one of the
+    /// few with the lowest article numbers, because posters set the dates and some are wrong.
+    pub fn oldest_posts(
+        &self,
+        epochs: impl IntoIterator<Item = EpochId>,
+    ) -> Result<BTreeMap<EpochId, i64>, ContractError> {
+        self.with_reader(|db| {
+            let mut stmt = db
+                .prepare(
+                    "SELECT a.post_date_utc FROM article_locations l JOIN articles a USING (article_id)
+                     WHERE l.epoch_id=?1 ORDER BY l.article_number LIMIT 5",
+                )
+                .map_err(persistence)?;
+            let mut oldest = BTreeMap::new();
+            for epoch in epochs {
+                let mut dates = stmt
+                    .query_map([epoch.get()], |r| r.get::<_, Option<i64>>(0))
+                    .and_then(|rows| rows.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>())
+                    .map_err(persistence)?;
+                dates.sort_unstable();
+                oldest.extend(dates.get(dates.len() / 2).map(|&date| (epoch, date)));
+            }
+            Ok(oldest)
+        })
+    }
+
     pub(crate) fn record_group_bounds(
         &self,
         epoch: EpochId,
