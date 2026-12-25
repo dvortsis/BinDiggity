@@ -204,6 +204,8 @@ export interface CountState {
   total_is_exact?: boolean;
   /** The server is still counting. */
   pending?: boolean;
+  /** Sizes of some files are still being added up. Asking again gets them. */
+  sizes_pending?: boolean;
 }
 
 export interface QuerySummary extends CountState {
@@ -362,6 +364,8 @@ export interface FacetQueryRequest extends GroupedQueryFilter {
   ascending?: boolean;
   /** Only values that contain this text. */
   containing?: string | null;
+  /** Counts files only, which is much cheaper for a large newsgroup. */
+  without_sizes?: boolean;
 }
 
 export interface FacetQueryResponse {
@@ -369,6 +373,8 @@ export interface FacetQueryResponse {
   total_matching: number;
   facets: FacetGroupDto[];
   pending?: boolean;
+  /** Sizes of some files are still being added up. Asking again gets them. */
+  sizes_pending?: boolean;
 }
 
 export interface CategoryPolicyResponse {

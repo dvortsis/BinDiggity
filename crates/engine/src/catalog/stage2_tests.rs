@@ -23,6 +23,7 @@ fn eq(field: AttributeKey, value: &str) -> MemberExpr {
 }
 fn facets(dimensions: Vec<FacetDimension>) -> FacetQueryRequest {
     FacetQueryRequest {
+        without_sizes: false,
         scope: QueryScope::FollowedGroups,
         content_type: None,
         member_selector: None,

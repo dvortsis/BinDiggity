@@ -123,7 +123,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
     void client.queryFacets({
       scope, content_type: null, search_phrase: phrase || null,
       member_selector: selector && branchFilter ? { node: "and", value: [selector, branchFilter] } : selector ?? branchFilter,
-      hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, dimensions: ["content_type"],
+      hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, dimensions: ["content_type"], without_sizes: true,
       ...(within !== "[]" && { within: JSON.parse(within) as ThreadPathSegment[] }),
     }).then(result => {
       if (!current) return;
@@ -330,7 +330,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const { clicks, saveClicks } = useClickActions(client, autoLoad, setStatus);
   const [facetRevision, setFacetRevision] = useState(0);
   const contentTypeCounts = useContentTypeCounts(client, autoLoad, query, facetRevision);
-  const page = useBrowsePage(client, query, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
+  // The threaded view has levels of its own, so its page needs no groups, which take long to make.
+  const listed = presentation === "threaded" ? { ...query, levels: undefined } : query;
+  const page = useBrowsePage(client, listed, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
   const { refresh: refreshPage } = page;
   const markCatalogUpdated = useCallback(() => {
     refreshPage?.();

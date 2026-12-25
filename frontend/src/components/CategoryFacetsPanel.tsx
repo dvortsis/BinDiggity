@@ -233,14 +233,18 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
       while (active && result.pending) result = await read(limit);
       return result;
     };
-    wait().then(result => { if (active) show(result); }).catch(err => { if (active) setError(errorText(err, "Could not load the counts.")); });
+    wait().then(result => {
+      if (!active) return;
+      show(result);
+      if (result.sizes_pending) refresh();
+    }).catch(err => { if (active) setError(errorText(err, "Could not load the counts.")); });
     return () => { active = false; };
   }, [client, request, dimension, attempt, limit]);
   const { request: refresh } = useLiveRefresh(async () => {
     const result = await read(limit);
     if (result.pending) return false;
     show(result);
-    return true;
+    return !result.sizes_pending;
   }, !!buckets && !error);
   const tick = useRef(props.catalogTick);
   useEffect(() => {

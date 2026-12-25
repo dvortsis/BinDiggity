@@ -9,6 +9,10 @@ import { UNLIMITED } from "./pageSize";
 
 export interface BrowsePage {
   result: QueryResponse | null;
+  /** The list that was shown before, while the first part of this one is read. Nothing may act on its rows. */
+  outgoing?: QueryResponse | null;
+  /** Counts from one. */
+  pageNumber?: number;
   loading: boolean;
   error: string | null;
   previous: (() => void) | null;
@@ -110,16 +114,22 @@ function readPage(client: ApiClient, query: BrowseQuery, cursor: string | null, 
   return isGrouped(query) ? client.queryGrouped(payload, groupedOptions(query, folds)) : client.queryCatalog(payload);
 }
 
+type PageState = { identity: string; history: (string | null)[]; index: number };
+type ReadState = { identity: string; cursor: string | null; result: QueryResponse | null; loading: boolean; error: string | null };
+/** Lists that are kept after the reader left them, such as the one from before a filter. */
+const KEPT_LISTS = 6;
+const KEPT_ROWS = 200_000;
+/** What decides whether the rows of one list can stand in for another while that one is read. */
+const sameShape = (a: BrowseQuery, b: BrowseQuery) => a.ast.content_type === b.ast.content_type && a.ast.projection === b.ast.projection;
+
 // Keep one owner of the catalog page so the shell, inspector and viewer see the same publication.
 export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (message: string) => void, autoLoad = true, live = true): BrowsePage {
   const identity = JSON.stringify(query);
-  const [page, setPage] = useState({ identity, history: [null] as (string | null)[], index: 0 });
+  const [page, setPage] = useState<PageState>({ identity, history: [null], index: 0 });
   const sameQuery = page.identity === identity;
   const cursor = sameQuery ? page.history[page.index] : null;
   const [revision, setRevision] = useState(0);
-  const [read, setRead] = useState<{ identity: string; cursor: string | null; result: QueryResponse | null; loading: boolean; error: string | null }>({
-    identity, cursor: null, result: null, loading: true, error: null,
-  });
+  const [read, setRead] = useState<ReadState>({ identity, cursor: null, result: null, loading: true, error: null });
   const unlimited = query.ast.page_size === UNLIMITED;
   const [tail, setTail] = useState<{ loading: boolean; error: string | null; stale?: boolean }>({ loading: false, error: null });
   const list = useRef<{ identity: string; result: QueryResponse } | null>(null);
@@ -129,7 +139,11 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
   const recovery = useRef<string | null>(null);
   const latest = useRef({ query, onStatus });
   latest.current = { query, onStatus };
-  const retry = useCallback(() => setRevision(n => n + 1), []);
+  const reread = useCallback(() => setRevision(n => n + 1), []);
+  const readRevision = useRef(0);
+  const kept = useRef(new Map<string, { client: ApiClient; page: PageState; read: ReadState; folds: Folds }>());
+  /** After a change by the user, a list from before it could show what is gone. */
+  const retry = useCallback(() => { kept.current.clear(); reread(); }, [reread]);
   // Which groups are closed belongs to the attributes and not to the filters.
   const grouping = JSON.stringify(query.levels?.map(level => level.key) ?? []);
   const [foldState, setFolds] = useState({ grouping, folds: NO_FOLDS });
@@ -137,8 +151,41 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
   const latestFolds = useRef(folds);
   latestFolds.current = folds;
   function changeFolds(next: Folds) { setFolds({ grouping, folds: next }); }
+  /** Where a list was shown again from memory. The first read of that place is a refresh. */
+  const returned = useRef<string | null>(null);
+  const outgoing = useRef<{ query: BrowseQuery; result: QueryResponse } | null>(null);
+  useEffect(() => {
+    if (!read.result || read.loading || read.error || read.identity !== identity || !sameQuery) return;
+    outgoing.current = { query, result: read.result };
+    const lists = kept.current;
+    lists.delete(identity);
+    lists.set(identity, { client, page, read, folds });
+    let rows = 0;
+    for (const [key, { read: { result } }] of [...lists].reverse()) {
+      rows += entries(result!);
+      if (key !== identity && (rows > KEPT_ROWS || lists.size > KEPT_LISTS || result!.meta.policy_generation !== read.result.meta.policy_generation)) lists.delete(key);
+    }
+  }, [client, identity, sameQuery, page, read, folds]);
+  if (read.identity !== identity) {
+    const list = kept.current.get(identity);
+    // A group that was opened or closed meanwhile is a different list.
+    if (list?.client === client && list.folds === folds) {
+      returned.current = [identity, list.read.cursor].join("/");
+      setPage(list.page);
+      setRead(list.read);
+    }
+  }
   useEffect(() => {
     if (!autoLoad && revision === 0) return;
+    if (returned.current === [identity, cursor].join("/") && revision === readRevision.current) {
+      setTail({ loading: false, error: null });
+      setWaiting(0);
+      if (list.current) latest.current.onStatus(showing(list.current.result));
+      refreshNow();
+      return;
+    }
+    returned.current = null;
+    readRevision.current = revision;
     let active = true;
     const { ast, phrase, branch } = latest.current.query;
     // A reload of an unlimited list brings back as many rows as it had, so the place in it is kept.
@@ -174,7 +221,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         recovery.current = null;
         const counted = await count(result);
         // The server gives the list as it was before, while it makes a new one. Nothing may report that later.
-        if (active && !counted.pending && counted.total_is_exact === false) refresh();
+        if (active && !counted.pending && (counted.total_is_exact === false || counted.sizes_pending)) refresh();
       } catch (err) {
         if (!active) return;
         if (cursor !== null && err instanceof ApiError && err.status === 409) {
@@ -223,7 +270,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       const merged = mergeLive(shown, fresh, place.current?.() ?? "top", unlimited ? null : ast.page_size);
       setRead(prev => prev.result === shown ? { ...prev, result: merged.result } : prev);
       setWaiting(merged.waiting);
-      return !fresh.pending && fresh.total_is_exact !== false;
+      return !fresh.pending && fresh.total_is_exact !== false && !fresh.sizes_pending;
     } catch (err) {
       if (cursor === null || !(err instanceof ApiError) || err.status !== 409) return false;
       // This kind of query can only be read from its start after a change.
@@ -253,20 +300,22 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       else setTail({ loading: false, error: errorText(err, "Could not load more results.") });
     }
   }
-  if (read.identity !== identity) return { result: null, loading: true, error: null, previous: null, next: null, retry, refresh, place };
+  const before = outgoing.current && sameShape(outgoing.current.query, query) ? outgoing.current.result : null;
+  if (read.identity !== identity) return { result: null, outgoing: before, pageNumber: 1, loading: true, error: null, previous: null, next: null, retry, refresh, place };
   const view = { refresh, place, folds: { closed: folds.closed,
       toggle: (path: string[], close: boolean) => {
         changeFolds(toggleFold(folds, path));
         if (close) setRead(prev => prev.identity === identity && prev.result ? { ...prev, result: closeGroup(prev.result, path) } : prev);
         // The groups that follow fill up a page. A list without pages reads them when they come near.
-        if (!close || read.loading || (!unlimited && read.result?.next_cursor)) retry();
+        if (!close || read.loading || (!unlimited && read.result?.next_cursor)) reread();
         else setTail({ loading: false, error: null });
       },
       setAll: (closed: boolean) => {
         changeFolds({ closed, toggled: [] });
         setPage({ identity, history: [null], index: 0 });
-        retry();
-      } }, waiting: waiting === 0 ? null : { count: waiting, show: waiting === null ? retry : refreshNow }, result: read.result, loading: read.loading, error: read.error, retry,
+        reread();
+      } }, waiting: waiting === 0 ? null : { count: waiting, show: waiting === null ? retry : refreshNow }, result: read.result, outgoing: read.loading && !read.result ? before : null,
+    pageNumber: sameQuery ? page.index + 1 : 1, loading: read.loading, error: read.error, retry,
     refreshing: read.loading && !!read.result && read.cursor === cursor };
   if (unlimited) return { ...view, previous: null, next: null, loadingMore: tail.loading, moreError: tail.error,
     more: read.result?.next_cursor && !read.loading && !tail.loading ? tail.stale ? retry : () => void loadMore() : null };

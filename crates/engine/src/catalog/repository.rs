@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub(crate) fn persistence(error: impl std::fmt::Display) -> ContractError {
@@ -74,6 +74,7 @@ pub struct SqliteCatalog {
     readers: Mutex<Readers>,
     readers_changed: Condvar,
     pub(super) aggregates: super::aggregate::Aggregates,
+    pub(super) posted_sizes: Arc<super::posted_size::PostedSizes>,
     pub(super) directory: super::directory_list::DirectoryCache,
     /// Held while something writes a second copy of the whole catalog.
     copying: Mutex<()>,
@@ -731,6 +732,7 @@ impl SqliteCatalog {
             copying: Mutex::new(()),
             writing: AtomicU8::new(WRITABLE),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
+            posted_sizes: Default::default(),
             directory: Default::default(),
             config,
         })

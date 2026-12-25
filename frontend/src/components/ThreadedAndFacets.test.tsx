@@ -15,10 +15,12 @@ const query: BrowseQuery = { ast: buildDefaultQueryAst("archives"), phrase: "", 
 const file: FileRowDto = { file_id: "5", display_filename: "sample.zip", content_type: "archives",
   extension: "zip", normalized_sender: "alice", normalized_subject: null, post_date_utc: 100,
   known_bytes: 1200, completeness: "structurally_complete", availability: "available" };
-const client = new ApiClient();
+// The client keeps the trees that were read, so each test has its own.
+let client = new ApiClient();
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  client = new ApiClient();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
 });
@@ -177,12 +179,12 @@ it("requeries the ordered pipeline using move buttons, Alt+arrows and the all-ty
   expect(props.onThreadLevelsChange.mock.lastCall?.[0].map((l: { key: string }) => l.key)).toEqual(expected);
   expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected);
   await click("Move Group up");
-  expect(read.mock.lastCall?.[0].levels).toEqual(DEFAULT_THREAD_LEVELS);
+  await vi.waitFor(() => expect(read.mock.lastCall?.[0].levels).toEqual(DEFAULT_THREAD_LEVELS));
   host.querySelector('.level-editor')!.removeAttribute('popover'); // jsdom keeps closed popovers hidden and unfocusable.
   const pill = host.querySelector<HTMLElement>('[aria-label="Group level"]')!;
   act(() => pill.focus()); await key(pill, "ArrowDown", true);
   expect(document.activeElement).toBe(pill);
-  expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected);
+  await vi.waitFor(() => expect(read.mock.lastCall?.[0].levels.map(l => l.key)).toEqual(expected));
   await check("Include all file types");
   expect(read.mock.lastCall?.[0]).toMatchObject({ path: [], content_type: null });
 });
@@ -195,6 +197,33 @@ it("discards child pages from a newer publication and restarts at the root", asy
   await click("Expand old");
   expect(items().map(el => el.getAttribute("aria-label"))).toEqual(["current"]);
   expect(read.mock.calls.map(([r]) => r.path.length)).toEqual([0, 1, 0]);
+});
+
+it("keeps the tree and what is open in it when a filter is used and cleared", async () => {
+  let answer: (() => void) | undefined;
+  const read = vi.spyOn(client, "queryThreadNodes").mockImplementation(async request => {
+    const filtered = !!request.search_phrase;
+    if (filtered && !request.path.length) await new Promise<void>(done => { answer = done; });
+    return request.path.length ? { ...leaves, files: [{ ...leaves.files[0], display_filename: filtered ? "found.zip" : "sample.zip" }] } : branches("group_name", "alt.samples");
+  });
+  const props = { ...threadProps(), threadLevels: [DEFAULT_THREAD_LEVELS[0]] };
+  const names = () => items().map(row => row.getAttribute("aria-label"));
+  await render(<ThreadedBrowseView {...props} />);
+  await click("Expand alt.samples");
+  expect(names()).toEqual(["alt.samples", "sample.zip"]);
+
+  await render(<ThreadedBrowseView {...props} query={{ ...props.query, phrase: "found" }} />);
+  // The rows from before stay in view, but nothing can act on them.
+  expect(names()).toEqual(["alt.samples", "sample.zip"]);
+  expect(host.querySelector('[role="tree"]')!.hasAttribute("inert")).toBe(true);
+  await act(async () => answer!());
+  expect(names()).toEqual(["alt.samples", "found.zip"]);
+  expect(host.querySelector('[role="tree"]')!.hasAttribute("inert")).toBe(false);
+
+  read.mockImplementation(() => new Promise(() => {}));
+  await render(<ThreadedBrowseView {...props} />);
+  expect(names()).toEqual(["alt.samples", "sample.zip"]);
+  expect(host.querySelector('[role="tree"]')!.hasAttribute("inert")).toBe(false);
 });
 
 it("appends a branch cursor page without replacing its siblings or refetching the root", async () => {

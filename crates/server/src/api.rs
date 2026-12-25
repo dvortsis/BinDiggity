@@ -2765,6 +2765,7 @@ async fn query_grouped(
         "total_is_exact": page.total_is_exact,
         "total_groups": page.groups,
         "pending": page.pending,
+        "sizes_pending": page.sizes_pending,
         "hierarchy": [],
     })))
 }

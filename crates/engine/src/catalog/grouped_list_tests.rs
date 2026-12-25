@@ -298,6 +298,7 @@ fn subjects_are_counted_paged_searched_and_opened_as_a_filter() {
     let sort = sorted(AttributeKey::PostDateUtc, SortDirection::Desc);
     let ast = ast(QueryScope::FollowedGroups, sort, 25);
     let mut facets = FacetQueryRequest {
+        without_sizes: false,
         scope: ast.scope.clone(),
         content_type: Some(ast.content_type),
         member_selector: None,
@@ -521,6 +522,7 @@ fn sizes_of_files_that_only_the_posts_tell_are_added_and_marked() {
     assert_eq!(sizes[0], ("b".into(), 1000, huge, 0));
     assert!(sizes.contains(&("a".into(), 1000, posted, 1)));
     let request = FacetQueryRequest {
+        without_sizes: false,
         scope: ast.scope.clone(),
         content_type: Some(ast.content_type),
         member_selector: None,
@@ -552,6 +554,49 @@ fn sizes_of_files_that_only_the_posts_tell_are_added_and_marked() {
     let files = [1, 2, 3, 4].map(FileId);
     let posted_sizes = cat.posted_sizes(files).unwrap();
     assert_eq!(posted_sizes, [(1, posted as i64), (2, i64::MAX)].into());
+}
+
+#[test]
+fn a_list_does_not_wait_for_sizes_that_take_long_to_find() {
+    let (fx, _, _) = catalog(300);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET known_bytes=NULL;
+         UPDATE file_segments SET range_start=0,range_end=500;",
+    );
+    cat.posted_sizes.slow();
+    let ast = ast(QueryScope::FollowedGroups, vec![], 1_000);
+    let options = by(&[ThreadGroupKey::Sender]);
+    let read = || cat.browse_grouped(request(&ast), &options).unwrap();
+    let first = read();
+    assert!(!first.pending && first.total_is_exact && first.sizes_pending);
+    let files = first.total;
+    assert!(
+        first
+            .headings
+            .iter()
+            .all(|h| h.unknown_size_count == h.file_count)
+    );
+
+    let until = std::time::Instant::now() + LIST_WAIT;
+    let last = loop {
+        let page = read();
+        assert!(!page.pending && page.total == files, "the list stays there");
+        if !page.sizes_pending {
+            break page;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!((last.headings.iter()).all(|h| h.estimated_bytes >= h.file_count * 500));
+    assert!(last.headings.iter().all(|h| h.unknown_size_count == 0));
+
+    // Other lists of these files have them at once.
+    let day = cat
+        .browse_grouped(request(&ast), &by(&[ThreadGroupKey::DateDay]))
+        .unwrap();
+    assert!(!day.sizes_pending && day.headings.iter().all(|h| h.unknown_size_count == 0));
 }
 
 #[test]

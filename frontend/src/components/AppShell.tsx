@@ -133,15 +133,23 @@ function usePageBar(main: React.RefObject<HTMLElement | null>, bar: React.RefObj
 
 const RETURN_FRAMES = 20;
 
-/** Remembers how far the results were scrolled while another page is open. */
+/** Lists whose place is remembered, such as the one from before a filter. */
+const PLACES = 20;
+
+/** Remembers how far each of the last lists was scrolled, for when the reader comes back to it. */
 function useScrollPlace(main: React.RefObject<HTMLElement | null>, key: string, results: boolean) {
-  const place = useRef({ key: "", top: 0 });
+  const places = useRef(new Map<string, number>());
   useLayoutEffect(() => {
     const scroller = main.current!;
-    const top = results && place.current.key === key ? place.current.top : 0;
+    const top = results && places.current.get(key) || 0;
     scroller.scrollTop = top;
     if (!results) return;
-    place.current = { key, top };
+    const keep = (top: number) => {
+      places.current.delete(key);
+      places.current.set(key, top);
+      for (const old of places.current.keys()) if (places.current.size > PLACES) places.current.delete(old);
+    };
+    keep(top);
     // A long list first guesses its height and measures it as it is drawn, so the place may not exist yet.
     let frames = top ? RETURN_FRAMES : 0, frame = 0;
     const settle = () => {
@@ -149,7 +157,7 @@ function useScrollPlace(main: React.RefObject<HTMLElement | null>, key: string, 
       frame = --frames > 0 ? requestAnimationFrame(settle) : 0;
     };
     if (frames) frame = requestAnimationFrame(settle);
-    const remember = () => { if (!frame) place.current = { key, top: scroller.scrollTop }; };
+    const remember = () => { if (!frame) keep(scroller.scrollTop); };
     const stop = () => { cancelAnimationFrame(frame); frame = 0; };
     scroller.addEventListener("scroll", remember, { passive: true });
     for (const type of ["wheel", "pointerdown", "keydown"]) scroller.addEventListener(type, stop, { passive: true });

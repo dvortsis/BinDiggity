@@ -54,6 +54,8 @@ struct Entry {
     started: u64,
     finished: Instant,
     used: u64,
+    /// Has to be made anew, although the catalog is the same.
+    expired: bool,
 }
 
 struct Running {
@@ -152,6 +154,13 @@ impl Aggregates {
         state.edited = state.clock;
     }
 
+    /// Has this result made anew when it is asked for again. It is served until then.
+    pub fn expire(&self, key: &Key) {
+        if let Some(entry) = self.shared.lock().entries.get_mut(key) {
+            entry.expired = true;
+        }
+    }
+
     /// Number of computations started.
     #[cfg(test)]
     pub fn runs(&self) -> u64 {
@@ -204,10 +213,11 @@ impl Aggregates {
                     .map_err(|_| persistence("aggregate cache key collision"))?,
                 meta: entry.meta.clone(),
             };
-            if entry.meta.catalog_revision == meta.catalog_revision {
+            if entry.expired {
+                stale = Some(found);
+            } else if entry.meta.catalog_revision == meta.catalog_revision {
                 return Ok(Some(found));
-            }
-            if entry.cost > CHEAP {
+            } else if entry.cost > CHEAP {
                 // A crawl publishes many revisions a minute. Refresh at most a
                 // tenth of the time rather than once per revision.
                 if entry.started > edited
@@ -363,6 +373,7 @@ fn run<T: Held + Send + Sync + 'static>(
                     started,
                     finished: Instant::now(),
                     used,
+                    expired: false,
                 },
             );
         }

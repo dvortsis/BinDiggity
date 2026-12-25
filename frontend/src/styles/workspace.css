@@ -195,6 +195,12 @@
   .new-rows, .new-rows[data-rows] { inset-block-start: calc(var(--page-bar-height, 0px) - var(--page-title-height, 0px) - var(--canvas-padding) + 8px); }
 }
 .new-rows button { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding-inline: 14px; border-radius: 999px; box-shadow: 0 4px 16px rgb(10 14 30 / 30%); font-weight: 600; }
+/* The rows of the last list, until the first ones of the new list are here. A quick answer shows none of this. */
+.results-list[data-outgoing] { opacity: .4; transition: opacity 150ms 200ms; }
+@starting-style { .results-list[data-outgoing] { opacity: 1; } }
+.reading-list { position: sticky; inset-block-start: calc(var(--page-bar-height, 0px) + 44px); z-index: 2; display: flex; justify-content: center; height: 0; margin: 0; animation: reading-list 150ms 300ms both; }
+.reading-list > span { height: 36px; padding: 0 16px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); box-shadow: 0 4px 16px rgb(10 14 30 / 30%); font-size: .875rem; font-weight: 600; line-height: 34px; }
+@keyframes reading-list { from { opacity: 0; } }
 .size-slider { display: grid; gap: 6px; font-size: .875rem; font-weight: 600; }
 .size-slider > span { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .size-slider input { flex: 1; min-width: 8rem; min-height: 24px; }
