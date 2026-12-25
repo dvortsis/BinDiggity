@@ -3,7 +3,7 @@ application/about-logo.png,PNG,1024,1024,"(0, 255)",,727531,b99fa0611c36bd77dce2
 application/background-1920x1080.png,PNG,1920,1080,,,11623,46abb27820f12803909e63e3247545d1f47b8f1f6cc2bccd324c7c5a709279c0
 application/retro-synthwave-splash-native.png,PNG,1672,941,,,1845482,bbbec77c8d5cba66a60fd5a59fbb2cff02b697e4f7cdc4878afba6220cd96a03
 application/splash-1600x900.png,PNG,1600,900,,,1627365,bae641964bf7912255c63503e8c2d967153fb1c90cec46ba12d246fe81701ca1
-asset-preview.jpg,JPEG,1500,2785,,,1187946,7ed38ebadba947267ff7134ea1410d6b2010d3abb122367cd53e03149d3ee79b
+asset-preview.jpg,JPEG,1500,2785,,,1728659,0071521fb3113329464c64efbce655c214017e46f11e6474cec978e624781dc0
 banners/arcade-adventure-native.png,PNG,1731,909,,,1691854,133e88d06b9b5756a6aacd058e10df92221d6108f2626c0e4a806a91fe46b924
 banners/arcade-hero-native.png,PNG,1672,941,,,1756408,aaf57d0cd61ee01008ec5ad2a1bcf0794e923e1660842d1404eee191f06735b0
 banners/arcade-wide-native.png,PNG,2172,724,,,1692445,87d9f5e8ad999649718ccd67991a5c22688d509e325efe4953f816e05de1d13c
@@ -159,8 +159,8 @@ reference/scenario-concept-board.png,PNG,1536,1024,"(0, 254)",,3022977,f9067b54a
 reference/sticker-concept-board.png,PNG,1536,1024,"(0, 254)",,2708773,9955d86cfc629e7eabf3ce74a9d8c4f097383cb466c4700f8b08133970eabd2f
 reference/ui-component-concept-board.png,PNG,1536,1024,"(0, 253)",,2748794,10d89a8b1bea5dca7c9522f2e8d07e79a1b2769d307a96776a5591d8203d2039
 screen-examples/01-dashboard.png,PNG,1672,941,,,1922581,233a9a501ebf6c9003b50fd5631bfb32dd7f301d0de9769a8586ef161a555b65
-screen-examples/02-browse-and-preview.png,PNG,1672,941,,,2104822,17697daa291f6949bf6f839a8d4dc2c83197408f71b5e05fbb96da69f42e341a
-screen-examples/03-newsgroup-browser.png,PNG,1672,941,,,2006614,592fe4f9fa8660c0276a57808d580533c250347b36049ff1db1558bd2d9fa486
+screen-examples/02-browse-and-preview.png,PNG,1672,941,,,2007701,9f9c087b582ce59b8ed3fa5f9e11f349db0c853c8bd8b538e1a04747f77e1d5d
+screen-examples/03-newsgroup-browser.png,PNG,1672,941,,,1845469,58633e6ef34c91f7368ebc2a8664bef7fed2a796cc726f5ad2a646f5400702a0
 screen-examples/04-download-queue.png,PNG,1672,941,,,2026221,6dec06bd370fd028dd0123a9b9ed0e3752d8e3d310a399bc6de53068ce48d1a7
 screen-examples/05-download-detail.png,PNG,1672,941,,,2002642,050660371f4470fed450b7621b191ee50e15f500c3c5a6f76e882c8d94abe7cd
-screen-examples/06-completed-library.png,PNG,1672,941,,,2079345,7417ebb48b63a826a1a7107cbd9976cfd584451b3d6fdad9c38a5ecbb7b2a2c5
+screen-examples/06-completed-library.png,PNG,1672,941,,,1969795,e4b42b740bd5f79a60872158d7e43c5d5898bda454ec8e0795580a49e8b0f38c
