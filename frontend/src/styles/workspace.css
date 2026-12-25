@@ -606,6 +606,9 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .job-details :is(p, h3) { margin: 0; }
 .job-details h3 { font-size: .9rem; }
 .job-supplement { display: grid; gap: var(--space-2); justify-items: start; }
+.job-actions button { white-space: nowrap; }
+.downloads-folder > p { margin: 0; }
+.downloads-folder code { overflow-wrap: anywhere; }
 .copy-size { font-variant-numeric: tabular-nums; color: var(--muted); }
 .job-details code { overflow-wrap: anywhere; font-size: .75rem; }
 

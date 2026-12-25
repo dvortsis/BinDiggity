@@ -52,6 +52,7 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   .job-list, .copy-list { grid-template-columns: 36px minmax(0, 1fr) auto auto; }
   :is(.job-row, .copy-row) > :is(.job-progress, .copy-size, .job-actions) { grid-column: 2 / -1; justify-content: start; }
   :is(.job-row, .copy-row) > .job-progress:empty { display: none; }
+  :is(.job-row, .copy-row) > .job-actions { flex-wrap: wrap; }
   .job-row > .job-actions:has(> .row-toggle:only-child) { grid-area: 1 / 4; }
 }
 .status-footer, .footer-summary { flex-wrap: wrap; }

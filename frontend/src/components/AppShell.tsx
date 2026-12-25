@@ -342,6 +342,7 @@ export function AppShell(props: AppShellProps) {
       <div className="brand" role="img" aria-label="BinDiggity" title="BinDiggity">
         <img className="brand-logo brand-logo-default" src="/branding/logos/horizontal.webp" alt="" width="520" height="168" />
         <img className="brand-logo brand-logo-retro" src="/branding/logos/retro-horizontal.webp" alt="" width="520" height="174" />
+        <img className="brand-logo brand-logo-word" src="/branding/logos/wordmark.webp" alt="" width="400" height="140" />
         <span className="brand-tagline" aria-hidden="true"><b>No diggity. Just binaries.</b><i>Dig where others don’t.</i></span>
         <img className="brand-mark" src="/branding/favicons/favicon-192.png" alt="" width="44" height="44" />
       </div>

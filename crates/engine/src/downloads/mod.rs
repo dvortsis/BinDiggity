@@ -15,6 +15,32 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// Types that a program only shows or plays. Downloads come from strangers, so everything else,
+/// such as programs, scripts, shortcuts, web pages, disk images and documents that can hold
+/// macros, is only shown in its folder. This list says what is safe, not what is dangerous: a
+/// type that nobody thought of stays closed.
+const OPENS_DIRECTLY: [&str; 4] = [
+    // Not svg, which opens in a browser and can hold scripts.
+    "jpg jpeg jpe jfif png gif bmp webp tif tiff avif heic heif jxl",
+    // Not playlists, which can point anywhere.
+    "mp4 m4v mkv webm avi mov mpg mpeg m2ts mts ts vob ogv flv 3gp divx wmv",
+    "mp3 m4a m4b aac flac ogg oga opus wav wma",
+    // An archive lists what is inside before anything is unpacked.
+    "txt pdf zip rar 7z",
+];
+
+/// Whether a downloaded file may be opened with the program for its type. Only the last extension
+/// counts, as in Windows, so `film.mp4.exe` is a program.
+pub fn opens_directly(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        OPENS_DIRECTLY
+            .iter()
+            .flat_map(|types| types.split(' '))
+            .any(|known| known.eq_ignore_ascii_case(extension))
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadOutcome {
     /// The publication. `None` when the finished file was there already, so nothing was fetched.
@@ -217,6 +243,42 @@ pub async fn download_and_publish_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_types_that_run_nothing_open_directly() {
+        for name in ["downloads/a/Film.MKV", "photo.jpg", "x.exe.png", "set.7z"] {
+            assert!(opens_directly(name), "{name}");
+        }
+        for name in [
+            "film.mp4.exe",
+            "photo.jpg.lnk",
+            "a.scr",
+            "a.bat",
+            "a.cmd",
+            "a.com",
+            "a.ps1",
+            "a.vbs",
+            "a.js",
+            "a.hta",
+            "a.msi",
+            "a.reg",
+            "a.url",
+            "a.html",
+            "a.svg",
+            "a.iso",
+            "a.docm",
+            "a.nfo",
+            "a.m3u",
+            "a.jpg ",
+            "a.jpg.",
+            "a.exe:b.jpg/c",
+            "jpg",
+            "folder.jpg/file",
+            "",
+        ] {
+            assert!(!opens_directly(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_time_that_exfat_rounded_up_counts_as_written_before() {

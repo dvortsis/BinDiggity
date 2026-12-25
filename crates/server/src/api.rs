@@ -74,6 +74,8 @@ pub struct AppState {
     pub(crate) scan_now: std::sync::atomic::AtomicBool,
     pub(crate) backups: crate::backups_api::BackupRuns,
     pub(crate) compact: crate::compact_api::CompactState,
+    /// Present where the browser runs on the computer that has the files.
+    pub(crate) file_opener: std::sync::OnceLock<Arc<dyn crate::saved_files_api::FileOpener>>,
 }
 
 impl AppState {
@@ -110,6 +112,7 @@ impl AppState {
             scan_now: Default::default(),
             backups: Default::default(),
             compact: Default::default(),
+            file_opener: Default::default(),
         }))
     }
 
@@ -157,6 +160,12 @@ impl AppState {
 
     pub fn attach_thumbnail_decoder(&self, decoder: Arc<dyn ThumbnailDecoder>) {
         self.media_coordinator.attach_thumbnail_decoder(decoder);
+    }
+
+    /// Lets the page open downloaded files on this computer. Only for an application that
+    /// nobody can reach from another one.
+    pub fn attach_file_opener(&self, opener: Arc<dyn crate::saved_files_api::FileOpener>) {
+        let _ = self.file_opener.set(opener);
     }
 
     pub fn configure_provider_runtime(
@@ -413,6 +422,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(crate::schedule_api::router())
         .merge(crate::playback_api::router())
         .merge(crate::passwords_api::router())
+        .merge(crate::saved_files_api::router())
         .merge(crate::thumbnail_api::router())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
@@ -1262,6 +1272,7 @@ async fn downloads_list_handler(
                 json!({
                     "local_copy_id": r.local_copy_id.to_string(),
                     "file_id": r.file_id,
+                    "openable": downloads::opens_directly(&r.managed_rel_path),
                     "managed_rel_path": r.managed_rel_path,
                     "blake3_hex": r.blake3_hex,
                     "byte_size": r.byte_size,

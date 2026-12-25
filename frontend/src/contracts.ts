@@ -557,10 +557,22 @@ export type JobState =
   | "failed"
   | "cancelled";
 
-export interface LocalCopyDto {
+/** A downloaded file on the disk. */
+export interface SavedCopyDto {
   local_copy_id: DecimalId;
-  file_id: DecimalId;
   managed_rel_path: string;
+  /** Whether it may be opened directly. Files that could run something may not. */
+  openable: boolean;
+}
+
+export interface DownloadLocationDto {
+  folder: string;
+  /** Whether the application runs on this computer and can open files on it. */
+  opens_files: boolean;
+}
+
+export interface LocalCopyDto extends SavedCopyDto {
+  file_id: DecimalId;
   blake3_hex: string;
   byte_size: number;
   state: string;
@@ -1083,6 +1095,8 @@ export interface FileStatusDto {
   file_id: DecimalId;
   queued: boolean;
   local_copy: "present" | "modified" | "missing" | null;
+  /** The copy in the downloads folder. Absent when that file is missing or was replaced. */
+  saved?: SavedCopyDto | null;
   history:
     | { state: "off" }
     | { state: "completed"; completed_at_utc: number }

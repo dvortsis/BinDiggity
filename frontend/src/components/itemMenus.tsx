@@ -1,5 +1,5 @@
 import { createContext, useContext, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import type { ContentType, DecimalId, FileRowDto, GroupHeadingDto, MemberExpr, SetRowDto } from "../contracts";
+import type { ContentType, DecimalId, DownloadLocationDto, FileRowDto, GroupHeadingDto, MemberExpr, SavedCopyDto, SetRowDto } from "../contracts";
 import { titleCase, type BrowseQuery } from "./BrowseQueryControls";
 import type { FileClick, SetClick, ClickActions } from "./clickActions";
 import { ask, openMenu, type MenuAction, type MenuEntries } from "./contextMenu";
@@ -10,6 +10,7 @@ import { GROUP_LABELS, groupValueLabel, headingLabel, samePath, withinGroup, typ
 import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, ExternalIcon, EyeOffIcon, FileIcon, FilterIcon, FolderIcon, LayersIcon,
   PanelRightIcon, PreviewIcon, ShieldIcon, TrashIcon } from "./Icons";
 import { exportWarnings, saveNzb } from "./NzbExchange";
+import { savedFileEntries, useDownloadLocation } from "./SavedFiles";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { normalizePredicateText } from "./queryValidation";
 import { SetDialog, suggestedName, type FilesForSet } from "./SetDialog";
@@ -90,6 +91,7 @@ export interface MenuServices extends FileActionHandlers {
   contentType?: ContentType;
   /** Absent where there is no list to filter. */
   onFilter?: (expr: MemberExpr) => void;
+  downloads?: DownloadLocationDto | null;
 }
 export type SetTarget = Pick<SetRowDto, "set_id" | "content_type"> & { title?: string | null };
 interface Selecting { selected: boolean; disabled?: boolean; toggle: () => void }
@@ -99,6 +101,8 @@ export interface FileMenuOptions {
   select?: Selecting;
   /** Entries of the place that opens the menu, such as the buttons of the viewer. */
   extra?: MenuEntries;
+  /** Its downloaded copy, where the list knows of one. */
+  saved?: SavedCopyDto | null;
   /** In the viewer the file is open already. */
   opened?: boolean;
   onUnavailable?: (id: DecimalId) => void;
@@ -120,8 +124,9 @@ const Menus = createContext<ItemMenus>({ file: nothing, set: nothing, facts: not
 export const useItemMenus = () => useContext(Menus);
 
 export function ItemMenusProvider({ services, children }: { services: MenuServices; children: ReactNode }) {
+  const downloads = useDownloadLocation();
   const latest = useRef(services);
-  latest.current = services;
+  latest.current = { ...services, downloads };
   const [presetFor, setPresetFor] = useState<FileRowDto | null>(null);
   const [collecting, setCollecting] = useState<FilesForSet | null>(null);
   const filters = !!services.onFilter, opens = !!services.onOpenFile;
@@ -229,6 +234,7 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
       !options.opened && open("viewer", "Open in the viewer", PreviewIcon),
       !options.opened && { label: "Open in", icon: ExternalIcon, entries: [open("corner", "A small player in the corner", undefined), open("window", "A separate window", undefined)] },
     ] : []),
+    "separator", ...savedFileEntries(client, services.downloads ?? null, options.saved),
     "separator", ...(options.extra ?? []), "separator",
     { label: "Download", icon: DownloadIcon, hint: clickHint("download", clicks?.file, clicks?.file_double), run: () => downloadFile(services, file) },
     typeof client.previewPreset === "function" && { label: "Download with a preset…", run: dialogs.preset },

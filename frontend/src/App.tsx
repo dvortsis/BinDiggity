@@ -15,6 +15,7 @@ import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./compon
 import { useViews } from "./components/views";
 import { announceReconnected } from "./components/connection";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
+import { DownloadLocationProvider } from "./components/SavedFiles";
 import { ContextMenuHost } from "./components/contextMenu";
 import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
 import { segments } from "./components/grouping";
@@ -271,7 +272,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
     errorMessage={authError ?? "Unable to determine the session mode."} onRetryStatus={() => setAttempt(n => n + 1)} />;
   if (authState === "unauthenticated" && authMode) return <AuthGate mode={authMode} busy={authBusy} errorMessage={authError}
     onLogin={authenticate} onBootstrap={authenticate} onRetryStatus={() => setAttempt(n => n + 1)} />;
-  if (detachedId !== null) return <DetachedViewer id={detachedId} client={client} onExpired={expire} />;
+  if (detachedId !== null) return <DownloadLocationProvider client={client} enabled><DetachedViewer id={detachedId} client={client} onExpired={expire} /></DownloadLocationProvider>;
   return <Workspace source={client} autoLoad={autoLoad} onExpired={expire} sessionMode={authMode}
     appearance={appearance} onAppearanceChange={changeAppearance}
     signOut={typeof client.logout === "function" ? signOut : undefined} signingOut={authBusy} />;
@@ -581,7 +582,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
+  return <DownloadLocationProvider client={client} enabled={autoLoad}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
@@ -636,5 +637,5 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       catalogRevision={page.result?.meta.catalog_revision} onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
-  </AppShell></ItemMenusProvider>;
+  </AppShell></ItemMenusProvider></DownloadLocationProvider>;
 }

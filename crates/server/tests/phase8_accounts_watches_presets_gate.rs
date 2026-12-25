@@ -466,6 +466,145 @@ async fn preset_downloads_use_the_previewed_paths_and_leave_facts_behind() {
     assert_eq!(statuses["files"][1]["history"]["state"], "no_record");
 }
 
+/// Remembers what it was asked for in place of opening it.
+#[derive(Default)]
+struct RecordingOpener(std::sync::Mutex<Vec<(&'static str, std::path::PathBuf)>>);
+
+impl bindiggity_server::saved_files_api::FileOpener for RecordingOpener {
+    fn open(&self, file: &std::path::Path) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(("open", file.into()));
+        Ok(())
+    }
+    fn show(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(("show", path.into()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn downloaded_files_are_opened_by_number_and_only_when_they_cannot_run() {
+    let f = Fixture::start("open").await;
+    f.crawl().await;
+    let files = f.files().await;
+    for (file, name) in [(&files[0], "photo.bmp"), (&files[1], "setup.exe")] {
+        let request = json!({"file_id":file,"dest_rel_path":name});
+        let queued = f.api("POST", "downloads", Some(request), 201).await;
+        f.finish(&queued["jobs"][0]).await;
+    }
+    let listed = f.get("downloads").await["local_copies"].clone();
+    let copy = |name: &str| {
+        let path = format!("downloads/{name}");
+        let copies = listed.as_array().unwrap();
+        copies
+            .iter()
+            .find(|c| c["managed_rel_path"] == path.as_str())
+            .unwrap()
+            .clone()
+    };
+    let (photo, program) = (copy("photo.bmp"), copy("setup.exe"));
+    assert_eq!(photo["openable"], true);
+    assert_eq!(program["openable"], false);
+    let status = f
+        .api(
+            "POST",
+            "files/status",
+            Some(json!({"file_ids":[files[0],files[2]]})),
+            200,
+        )
+        .await;
+    let saved = &status["files"][0]["saved"];
+    assert_eq!(saved["local_copy_id"], photo["local_copy_id"]);
+    assert_eq!(saved["openable"], true);
+    assert_eq!(status["files"][1]["saved"], Value::Null);
+    let route = |copy: &Value, action: &str| {
+        format!(
+            "downloads/{}/{action}",
+            copy["local_copy_id"].as_str().unwrap()
+        )
+    };
+
+    // Without a desktop, as in Docker, nothing opens and the browser gets a copy to save.
+    assert_eq!(f.get("downloads/location").await["opens_files"], false);
+    let refused = f
+        .api("POST", &route(&photo, "open"), Some(json!({})), 400)
+        .await;
+    assert!(refused["message"].as_str().unwrap().contains("Windows app"));
+    f.api("POST", "downloads/location/show", None, 400).await;
+    let content = format!("/api/v1/{}", route(&program, "content"));
+    let sent = f.client.get(&content).await;
+    assert_eq!(sent.status, 200);
+    assert_eq!(sent.body, bitmap(2));
+    assert_eq!(
+        sent.header("content-disposition").unwrap(),
+        "attachment; filename*=UTF-8''setup.exe"
+    );
+    assert_eq!(
+        sent.header("content-type").unwrap(),
+        "application/octet-stream"
+    );
+
+    let opener = Arc::new(RecordingOpener::default());
+    f.state.attach_file_opener(opener.clone());
+    assert_eq!(f.get("downloads/location").await["opens_files"], true);
+    f.api("POST", &route(&photo, "open"), Some(json!({})), 200)
+        .await;
+    let in_folder = || Some(json!({"in_folder":true}));
+    f.api("POST", &route(&program, "open"), in_folder(), 200)
+        .await;
+    f.api("POST", "downloads/location/show", None, 200).await;
+    let folder = f.root.path().join("downloads");
+    let expected = [
+        ("open", folder.join("photo.bmp")),
+        ("show", folder.join("setup.exe")),
+        ("show", folder.clone()),
+    ];
+    let without_prefix = |path: &std::path::Path| {
+        let text = path
+            .to_string_lossy()
+            .replace('/', std::path::MAIN_SEPARATOR_STR);
+        text.trim_start_matches(r"\\?\").to_owned()
+    };
+    for (asked, expected) in opener.0.lock().unwrap().iter().zip(&expected) {
+        assert_eq!(asked.0, expected.0);
+        assert_eq!(without_prefix(&asked.1), without_prefix(&expected.1));
+    }
+
+    // A program is never started, and neither a path nor an unknown number opens anything.
+    let refused = f
+        .api("POST", &route(&program, "open"), Some(json!({})), 400)
+        .await;
+    assert!(refused["message"].as_str().unwrap().contains("could run"));
+    f.api("POST", "downloads/photo.bmp/open", Some(json!({})), 400)
+        .await;
+    f.api("POST", "downloads/999999/open", Some(json!({})), 404)
+        .await;
+    let path = Some(json!({"path":"setup.exe"}));
+    let extra = f
+        .client
+        .request(
+            "POST",
+            &format!("/api/v1/{}", route(&photo, "open")),
+            path,
+            None,
+        )
+        .await;
+    assert_eq!(extra.status, 422);
+    std::fs::remove_file(folder.join("photo.bmp")).unwrap();
+    f.api("POST", &route(&photo, "open"), in_folder(), 404)
+        .await;
+    f.api(
+        "POST",
+        &format!("files/{}/block", files[1].as_str()),
+        None,
+        200,
+    )
+    .await;
+    f.api("POST", &route(&program, "open"), in_folder(), 403)
+        .await;
+    assert_eq!(f.client.get(&content).await.status, 403);
+    assert_eq!(opener.0.lock().unwrap().len(), 3);
+}
+
 #[tokio::test]
 async fn files_with_a_common_subject_are_saved_in_one_folder() {
     let f = Fixture::start("subject_folder").await;

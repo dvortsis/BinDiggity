@@ -47,11 +47,22 @@ pub enum HistoryFact {
     NoRecord { since_utc: i64 },
 }
 
+/// A downloaded copy that is on the disk, and what the page needs to open it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SavedCopy {
+    /// A string, because JavaScript cannot hold every number.
+    pub local_copy_id: String,
+    pub managed_rel_path: String,
+    pub openable: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FileStatus {
     pub file_id: FileId,
     pub queued: bool,
     pub local_copy: Option<LocalCopyFact>,
+    /// The copy in the downloads folder. Absent when that file is missing or was replaced.
+    pub saved: Option<SavedCopy>,
     pub history: HistoryFact,
     /// Files with an equal key share their first article, so they are the same post.
     pub source_key: Option<String>,
@@ -136,32 +147,47 @@ fn local_copy(
     db: &Connection,
     root: Option<&Path>,
     file_id: FileId,
-) -> Result<Option<LocalCopyFact>, ContractError> {
-    let copies: Vec<(String, i64, String)> = db
-        .prepare_cached("SELECT managed_rel_path,byte_size,state FROM local_copies WHERE file_id=?")
+) -> Result<(Option<LocalCopyFact>, Option<SavedCopy>), ContractError> {
+    let copies: Vec<(String, i64, String, i64)> = db
+        .prepare_cached("SELECT managed_rel_path,byte_size,state,local_copy_id FROM local_copies WHERE file_id=?")
         .and_then(|mut q| {
-            q.query_map([file_id.get()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            q.query_map([file_id.get()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect()
         })
         .map_err(persistence)?;
-    let facts = copies.into_iter().map(|(path, size, state)| {
+    let facts = copies.into_iter().map(|(path, size, state, id)| {
         // The recorded state can be older than the disk, so look at the file itself too.
-        let on_disk = root.map(|root| std::fs::symlink_metadata(root.join(path)));
-        match (state.as_str(), on_disk) {
+        let on_disk = root.map(|root| std::fs::symlink_metadata(root.join(&path)));
+        let fact = match (state.as_str(), on_disk) {
             (_, Some(Err(_))) | ("missing", None) => LocalCopyFact::Missing,
             ("modified", _) => LocalCopyFact::Modified,
             (_, Some(Ok(meta))) if !meta.is_file() || meta.len() != size as u64 => {
                 LocalCopyFact::Modified
             }
             _ => LocalCopyFact::Present,
-        }
+        };
+        let openable = crate::downloads::opens_directly(&path);
+        let saved = SavedCopy {
+            local_copy_id: id.to_string(),
+            managed_rel_path: path,
+            openable,
+        };
+        (fact, saved)
     });
     // One intact copy is enough.
-    Ok(facts.min_by_key(|fact| match fact {
+    let best = facts.min_by_key(|(fact, _)| match fact {
         LocalCopyFact::Present => 0,
         LocalCopyFact::Modified => 1,
         LocalCopyFact::Missing => 2,
-    }))
+    });
+    Ok(match best {
+        Some((fact, saved)) => (
+            Some(fact),
+            (fact == LocalCopyFact::Present && saved.managed_rel_path.starts_with("downloads/"))
+                .then_some(saved),
+        ),
+        None => (None, None),
+    })
 }
 
 fn status(
@@ -183,6 +209,7 @@ fn status(
         .map_err(persistence)?
         .flatten();
     let article = first_article(db, file_id)?;
+    let (local_copy, saved) = local_copy(db, root, file_id)?;
     let history = if history.enabled {
         let digest = article
             .as_ref()
@@ -207,7 +234,8 @@ fn status(
     Ok(FileStatus {
         file_id,
         queued,
-        local_copy: local_copy(db, root, file_id)?,
+        local_copy,
+        saved,
         history,
         source_key: article.map(|(id, _)| id.to_string()),
         content_key,

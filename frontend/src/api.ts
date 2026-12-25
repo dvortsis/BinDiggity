@@ -46,6 +46,7 @@ import type {
   GroupRemovalPlanDto,
   JobKind,
   LocalCopyDto,
+  DownloadLocationDto,
   MemberExpr,
   NewsgroupDto,
   FilePasswordsDto,
@@ -669,6 +670,24 @@ export class ApiClient {
       target_kind: targetKind,
       target_id: targetId,
     });
+  }
+
+  getDownloadLocation(): Promise<DownloadLocationDto> {
+    return this.request("GET", "/api/v1/downloads/location");
+  }
+
+  showDownloadsFolder(): Promise<{ opened: boolean }> {
+    return this.request("POST", "/api/v1/downloads/location/show");
+  }
+
+  /** Opens a downloaded file on the computer that the application runs on, or shows it in its folder. */
+  openSavedFile(localCopyId: DecimalId, inFolder = false): Promise<{ opened: boolean }> {
+    return this.request("POST", `/api/v1/downloads/${encodeURIComponent(localCopyId)}/open`, { in_folder: inFolder });
+  }
+
+  /** Where the browser gets a downloaded file to save it. */
+  savedFileUrl(localCopyId: DecimalId): string {
+    return `/api/v1/downloads/${encodeURIComponent(localCopyId)}/content`;
   }
 
   deleteLocalCopy(localCopyId: DecimalId): Promise<{ local_copy_id: DecimalId; deleted: boolean }> {

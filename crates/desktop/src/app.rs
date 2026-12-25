@@ -272,6 +272,10 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
     let _verified = crate::container_fs::verify_catalog_directory(&catalog_dir)?;
     let catalog = Arc::new(SqliteCatalog::open(&catalog_dir)?);
     let scratch = root.path().join("scratch");
+    // In this mode only this computer can reach the application, so it is also the one to open
+    // files on.
+    #[cfg(windows)]
+    let own_computer = matches!(mode, DeploymentMode::WindowsLoopback { .. });
     let state = AppState::new(
         catalog,
         AuthManager::new(mode),
@@ -288,6 +292,10 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
         .map(PathBuf::from),
     );
     state.reload_provider_pools()?;
+    #[cfg(windows)]
+    if own_computer {
+        state.attach_file_opener(Arc::new(crate::file_opener::WindowsShell));
+    }
     if let Some(worker) = media_worker()? {
         attach_video_tools(&state, &worker, &scratch)?;
         state.attach_thumbnail_decoder(Arc::new(crate::worker_broker::WorkerBroker::new(&worker)?));
