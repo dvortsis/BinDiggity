@@ -1,12 +1,13 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, GroupRemovalPlanDto, NewsgroupDto, ProviderDto } from "../contracts";
+import { PillSelect } from "./PillSelect";
 import { GroupCrawl } from "./GroupCrawl";
 import { readBackText, RefreshSettings } from "./CrawlRefresh";
 import { useCrawlQueue } from "./crawlQueue";
 import { Modal } from "./interaction";
 import { formatBytes, formatUtc } from "./format";
-import { ChevronDownIcon, CompassIcon, RefreshIcon } from "./Icons";
+import { CompassIcon, RefreshIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { useOperation } from "./FileDetails";
 import { ReadStatus, useResource } from "./WorkspacePanels";
@@ -240,15 +241,15 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
   return <section className="panel group-directory">
     <div className="panel-toolbar">
       <label className="directory-search"><span className="visually-hidden">Search all groups</span><input type="search" placeholder="Search by name or description" value={search} onChange={e => setSearch(e.target.value)} /></label>
-      {providers.length > 1 && <label className="pill pill-select"><span className="pill-label">Provider</span><select aria-label="Provider" value={endpoint ?? ""} disabled={op.busy} onChange={e => filter({ endpoint_id: e.target.value || undefined })}>
+      {providers.length > 1 && <PillSelect label="Provider" text="Provider" value={endpoint ?? ""} disabled={op.busy} onChange={id => filter({ endpoint_id: id || undefined })}>
         <option value="">All</option>
-        {providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select><ChevronDownIcon size={16} /></label>}
-      <label className="pill pill-select"><span className="pill-label">Show</span><select aria-label="Show" value={options.followed_only ? "followed" : options.crawled_only ? "indexed" : "all"}
-        onChange={e => filter({ followed_only: e.target.value === "followed", crawled_only: e.target.value === "indexed" })}>
-        <option value="all">All groups</option><option value="followed">Followed</option><option value="indexed">Already crawled</option></select><ChevronDownIcon size={16} /></label>
-      <label className="pill pill-select"><span className="pill-label">Sort</span><select aria-label="Sort by" value={options.sort} onChange={e => filter({ sort: e.target.value as DirectoryOptions["sort"] })}>
+        {providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</PillSelect>}
+      <PillSelect label="Show" text="Show" value={options.followed_only ? "followed" : options.crawled_only ? "indexed" : "all"}
+        onChange={show => filter({ followed_only: show === "followed", crawled_only: show === "indexed" })}>
+        <option value="all">All groups</option><option value="followed">Followed</option><option value="indexed">Already crawled</option></PillSelect>
+      <PillSelect label="Sort by" text="Sort" value={options.sort} onChange={sort => filter({ sort: sort as DirectoryOptions["sort"] })}>
         <option value="estimated_articles_desc">Most headers</option><option value="name_asc">Name, A–Z</option>
-        <option value="indexed_files_desc">Most files in your catalog</option></select><ChevronDownIcon size={16} /></label>
+        <option value="indexed_files_desc">Most files in your catalog</option></PillSelect>
     </div>
     <details className="directory-sync" open={page !== null && page.last_synced_utc == null ? true : undefined}>
       <summary>Update the list{page?.last_synced_utc != null && <span className="muted">Last updated {formatUtc(page.last_synced_utc)}</span>}</summary>

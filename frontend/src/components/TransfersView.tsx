@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NzbDocument } from "../contracts";
+import { PillSelect } from "./PillSelect";
 import { readNzbFile, SupplementalNzb } from "./NzbExchange";
 import type { BrowseGroup, NzbIntake } from "./NzbIntake";
 import { RepairPanel } from "./RepairPanel";
@@ -269,10 +270,10 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
             {label}{total !== undefined && <span className="tab-count" data-zero={!total || undefined}>{total}</span>}</button>;
         })}</div>
       <div className="toolbar-end">
-        <label className="pill pill-select"><span className="pill-label">Show</span><select aria-label="Job filter" value={downloadFilter ? "downloads" : "all"}
-          onChange={e => selectInventory(e.target.value === "downloads")}><option value="all">All jobs</option><option value="downloads">Downloads only</option></select><ChevronDownIcon size={16} /></label>
-        <label className="pill pill-select"><span className="pill-label">Sort</span><select aria-label="Job sort order" value={newestFirst ? "newest" : "oldest"}
-          onChange={e => { setNewestFirst(e.target.value === "newest"); setPage(0); }}><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select><ChevronDownIcon size={16} /></label>
+        <PillSelect label="Job filter" text="Show" value={downloadFilter ? "downloads" : "all"}
+          onChange={value => selectInventory(value === "downloads")}><option value="all">All jobs</option><option value="downloads">Downloads only</option></PillSelect>
+        <PillSelect label="Job sort order" text="Sort" value={newestFirst ? "newest" : "oldest"}
+          onChange={value => { setNewestFirst(value === "newest"); setPage(0); }}><option value="newest">Newest first</option><option value="oldest">Oldest first</option></PillSelect>
         {refreshButton}</div></div>
       {jobsError && <p role="alert">{jobsError}{jobsStale && " The list below is the last one that loaded."}</p>}
       {downloadFilter && downloadsError && <p role="alert">{downloadsError}{downloadsStale && " The list below is the last one that loaded."}</p>}

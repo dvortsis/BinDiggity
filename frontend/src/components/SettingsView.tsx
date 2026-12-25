@@ -5,6 +5,7 @@ import { defaultAppearancePreferences, FONT_SCALES, resolvePaletteTokens, SKINS,
 import { AccountsPanel } from "./AccountsPanel";
 import { BrowsingSettings } from "./BrowsingSettings";
 import type { ClickActions } from "./clickActions";
+import type { DefaultViews } from "./views";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { RefreshIcon } from "./Icons";
 import { PlaybackPanel } from "./PlaybackPanel";
@@ -199,6 +200,8 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
 interface SettingsProps extends AppearanceProps {
   clicks: ClickActions;
   onClicksChange: (clicks: ClickActions) => void;
+  views: DefaultViews;
+  onViewsChange: (views: DefaultViews) => void;
   onProviderCreated?: (id: string) => void;
   /** Changes when the server reports new usage. */
   usageRevision?: number;
@@ -210,7 +213,7 @@ export function SettingsView(props: SettingsProps) {
   const { tab, setTab } = props;
   return <SectionTabs label="Settings" tabs={tabs} value={tab} change={setTab}>
     {tab === "Appearance" && <Appearance {...props}/>}
-    {tab === "Browsing" && <BrowsingSettings clicks={props.clicks} onChange={props.onClicksChange} />}
+    {tab === "Browsing" && <BrowsingSettings clicks={props.clicks} onChange={props.onClicksChange} views={props.views} onViewsChange={props.onViewsChange} />}
     {tab === "Providers" && <Providers {...props}/>}
     {tab === "Automation" && <Automation {...props}/>}
     {tab === "Storage" && <StorageBackupPanel {...props}/>}

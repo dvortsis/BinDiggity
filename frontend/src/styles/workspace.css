@@ -118,19 +118,13 @@
 .pill[data-active] > svg { color: inherit; }
 .pill-text { max-width: 14rem; overflow: hidden; text-overflow: ellipsis; }
 .pill-count { min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--accent-fill); color: var(--accent-text); font-size: .72rem; line-height: 20px; }
-.pill-select { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
-.pill-select:hover { border-color: var(--accent); }
+/* The real drop-down lies over the whole button and is not drawn, so that every part of the button opens it. */
+.pill-select { position: relative; display: inline-flex; align-items: center; }
+.pill-select:hover:not(:has(> select:disabled)) { border-color: var(--accent); }
+.pill-select:has(> select:disabled) { opacity: .6; }
 .pill-select:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-.pill-select select {
-  appearance: none; min-height: 34px; padding: 0 22px 0 0; margin-inline-end: -22px; border: 0; background: transparent;
-  color: inherit; font-weight: inherit; cursor: pointer; max-width: 15rem; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; field-sizing: content;
-}
-.pill-select select:focus-visible { outline: none; }
-.pill-select > svg:last-child { pointer-events: none; }
-@supports (appearance: base-select) {
-  .pill-select select { appearance: base-select; }
-  .pill-select select::picker-icon { display: none; }
-}
+.pill-select > select { position: absolute; inset: 0; width: 100%; max-width: none; height: 100%; min-height: 0; margin: 0; padding: 0; opacity: 0; }
+.pill-value { max-width: 14rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* The menu bar as icons in the bar at the very top. */
 .top-tools { display: flex; flex: none; align-items: center; min-width: 0; }
 .top-tools:empty { display: none; }
@@ -158,11 +152,13 @@
 .icon-menu .pill-select { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; padding: 0; border: 0; background: transparent; color: var(--text); }
 .icon-menu .pill-select > .pill-label { display: block; grid-column: 1 / -1; color: var(--text); font-weight: 600; }
 .icon-menu .pill-select > svg:first-child { display: none; }
-.icon-menu .pill-select > select {
-  grid-area: 2 / 1 / auto / -1; width: 100%; max-width: none; min-height: 38px; margin: 0; padding: 0 32px 0 10px;
+.icon-menu .pill-select > :is(select, .pill-value) { grid-area: 2 / 1 / auto / -1; }
+.icon-menu .pill-select > select { position: static; }
+.icon-menu .pill-select > .pill-value {
+  max-width: none; padding: 0 32px 0 10px; line-height: 36px;
   border: 1px solid var(--control-border, var(--border)); border-radius: var(--control-radius); background: var(--surface);
 }
-.icon-menu .pill-select > svg:last-child { grid-area: 2 / 2; margin-inline-end: 10px; }
+.icon-menu .pill-select > .pill-value + svg { grid-area: 2 / 2; margin-inline-end: 10px; }
 .sender-filter { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
 .sender-filter input { width: 100%; }
 /* Below this width the icons have a row of their own under the search. */
@@ -324,7 +320,7 @@
 .set-cover:not([data-count="4"]) .cover-extra { position: absolute; inset: auto 8px 8px auto; padding: 4px 10px; border-radius: 8px; background: rgb(14 17 32 / 80%); }
 
 /* Details presentation. Fixed widths, because a long list draws only the rows in view and must not shift. */
-.browse-results .table-scroll { position: relative; padding: 0; overflow: auto; }
+.browse-results .table-scroll { position: relative; padding: 0; overflow: auto; container-type: inline-size; }
 .results-table { table-layout: fixed; min-width: 40rem; }
 /* The whole table fits, so nothing needs to scroll sideways and its headings can stay below the menu bar. */
 @container canvas (width >= 42rem) {
@@ -347,6 +343,10 @@
 .results-table .col-size { text-align: end; }
 .results-table td:is(.col-type, .col-size, .col-posted, .col-sender) { color: var(--muted); font-size: .875rem; }
 .results-table .group-row-heading > * { height: 44px; background: var(--surface); }
+/* The checkbox of a group stands above those of its files. The heading may run on over the
+   empty cells beside it, up to the edge of the table. */
+.results-table .group-row-heading > th { padding-inline-start: 14px; overflow: visible; }
+.results-table .group-heading { width: max-content; max-width: calc(100cqi - 28px); }
 .sort-head { min-height: 28px; padding: 0; gap: 4px; border: 0; background: transparent; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; }
 main .sort-head:not(:disabled):hover { background: transparent; color: var(--text); }
 [aria-sort] > .sort-head { color: var(--text); }
@@ -588,7 +588,7 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 @container canvas (width < 80rem) {
   .filter-row > .pill > svg:first-child, .toolbar-end > .pill > svg:first-child { display: none; }
 }
-@container canvas (width < 1080px) { .pill-select select { max-width: 10rem; } }
+@container canvas (width < 1080px) { .pill-value { max-width: 9rem; } }
 @container canvas (width < 720px) {
   .page-tools { width: 100%; }
   .page-tools .view-controls { flex: 1; }

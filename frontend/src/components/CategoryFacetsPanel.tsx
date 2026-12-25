@@ -3,9 +3,9 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { errorText, type ApiClient } from "../api";
 import { MEDIA_GROUP_KEYS } from "../contracts";
 import type { CategoryDeletePlanDto, ContentType, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope, ThreadSortBy } from "../contracts";
+import { PillSelect } from "./PillSelect";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
 import { ConfirmButton } from "./ConfirmButton";
-import { ChevronDownIcon } from "./Icons";
 import { useOperation } from "./FileDetails";
 import { Modal } from "./interaction";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
@@ -189,12 +189,11 @@ export function CategoryFacetsPanel({ open, ...props }: FacetProps & { open: boo
   const request = JSON.stringify({ ...groupedFilter(props.query, contentType), dimensions: [dimension],
     sort_by: ORDERS.find(o => o.id === order)!.sort_by, ascending: ORDERS.find(o => o.id === order)!.ascending, containing: containing || null });
   return <>{open && <section className="category-panel panel" aria-label="Counts">
-      <div className="panel-toolbar"><label className="pill pill-select"><span className="pill-label">Count by</span>
-        <select aria-label="Category dimension" value={dimension} onChange={e => setDimension(e.target.value as FacetDimension)}>{Object.entries(dimensions).filter(([key]) => !mediaKeys.includes(key) ||
+      <div className="panel-toolbar"><PillSelect label="Category dimension" text="Count by" value={dimension} onChange={value => setDimension(value as FacetDimension)}>{Object.entries(dimensions).filter(([key]) => !mediaKeys.includes(key) ||
         mediaGroupsFor(props.query.ast.content_type).includes(key as MediaGroupKey)).map(([key, text]) =>
-          <option key={key} value={key}>{text}</option>)}</select><ChevronDownIcon size={16} /></label>
-        <label className="pill pill-select"><span className="pill-label">Order</span><select aria-label="Order of the counts" value={order} onChange={e => setOrder(e.target.value as typeof order)}>
-          {ORDERS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}</select><ChevronDownIcon size={16} /></label>
+          <option key={key} value={key}>{text}</option>)}</PillSelect>
+        <PillSelect label="Order of the counts" text="Order" value={order} onChange={value => setOrder(value as typeof order)}>
+          {ORDERS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}</PillSelect>
         <input type="search" className="facet-search" aria-label="Find in the counts" placeholder={`Find a ${VALUES[dimension]?.[0] ?? "value"}`} value={draft} onChange={e => setDraft(e.target.value)} />
         </div>
       <p className="muted">Click a name to see only its files. Hide and Block apply to your whole catalog, also to files that arrive later. Delete removes the files that match now.</p>

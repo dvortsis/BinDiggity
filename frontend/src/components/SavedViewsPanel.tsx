@@ -9,6 +9,7 @@ import { groupExpr } from "./itemMenus";
 import { describeSearch, type BrowseQuery } from "./BrowseQueryControls";
 import { watchInput, WatchesPanel } from "./WatchesPanel";
 import { humanizeKey } from "./ThemesSettings";
+import { VIEW_LABELS } from "./views";
 
 type SaveKind = "search" | "collection" | "watch";
 const SAVE_KINDS: Record<SaveKind, string> = {
@@ -26,7 +27,8 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   threadLevels?: ThreadLevelSpec[];
   onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
-  onLoad: (ast: QueryAst, presentation: Presentation, threadConfig?: string | ThreadLevelSpec[] | null) => void;
+  /** A collection keeps no view of its own. */
+  onLoad: (ast: QueryAst, presentation: Presentation | undefined, threadConfig?: string | ThreadLevelSpec[] | null) => void;
   onJump: (bookmark: BookmarkDto) => void;
 }) {
   const searches = useResource(() => inventoryResponse(client.listSavedSearches(), "searches"));
@@ -49,8 +51,8 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   const saveDisabled = op.busy || !title || !!blocked || (kind === "search" ? !searches.data : kind === "collection" && !scopes.data);
   const omitted = kind !== "watch" && [query.phrase && "the search words", query.branch && "the chosen category", query.within?.length && "the chosen group"].filter(Boolean).join(" and ");
 
-  function load(json: string, layout: string, threadConfig?: string | null) {
-    void op.run(async () => onLoad(readSavedQuery(json), ["grid", "details", "threaded", "gallery"].includes(layout) ? layout as Presentation : "grid", threadConfig ?? null));
+  function load(json: string, layout?: string, threadConfig?: string | null) {
+    void op.run(async () => onLoad(readSavedQuery(json), layout === undefined || Object.hasOwn(VIEW_LABELS, layout) ? layout as Presentation | undefined : "grid", threadConfig ?? null));
   }
   function save() {
     return op.run(async () => {
@@ -96,7 +98,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
       {scopes.data?.scopes.length === 0 && <p className="empty-note">No collections yet. A collection counts what is new since you last looked.</p>}
       <ul className="member-list">{scopes.data?.scopes.map(s => <li key={s.scope_id} className="inventory-row">
         <div className="grow"><strong>{s.name}</strong><small>{s.new_since_reviewed_count ? s.new_since_reviewed_count.toLocaleString() + " new since you last looked" : "Nothing new"}</small></div>
-        <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open collection ${s.name}`} onClick={() => load(s.query_ast_json, presentation)}>Open</button>
+        <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open collection ${s.name}`} onClick={() => load(s.query_ast_json)}>Open</button>
         {s.new_since_reviewed_count > 0 && <button type="button" className="quiet-btn" aria-label={`Mark ${s.name} reviewed`} disabled={op.busy} onClick={() => op.run(async () => {
           await client.markVirtualScopeReviewed(s.scope_id); await scopes.refresh();
         })}>Mark reviewed</button>}

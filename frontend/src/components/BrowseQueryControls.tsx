@@ -8,6 +8,7 @@ import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFi
 import { ignoreKey } from "./interaction";
 import { GROUP_LABELS, GROUP_ORDERS, groupKeysFor, levelFor, orderOf, type WithinGroup } from "./grouping";
 import { PAGE_SIZES, UNLIMITED } from "./pageSize";
+import { PillSelect } from "./PillSelect";
 import { MY_SETS } from "./SetDialog";
 import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
 import { normalizePredicateText } from "./queryValidation";
@@ -169,15 +170,6 @@ export function MenuChoices<T extends string>({ label, value, choices, onChange 
       event.currentTarget.closest<HTMLElement>("[popover]")?.hidePopover?.();
       onChange(id);
     }}>{Icon && <Icon size={18} />}{label}{count !== undefined && <span className="item-count">{count.toLocaleString()}</span>}</button>)}</div>;
-}
-
-/** A drop-down that sits in a row of buttons. The label is spoken. It is shown when `text` is given, and always in an icon menu. */
-function PillSelect({ label, text, icon, active, value, onChange, children }: {
-  label: string; text?: string; icon?: ReactNode; active?: boolean; value: string | number; onChange: (value: string) => void; children: ReactNode;
-}) {
-  return <label className="pill pill-select" data-active={active || undefined}>{icon}
-    <span className="pill-label" data-spoken={!text || undefined} aria-hidden="true">{text ?? label}</span>
-    <select aria-label={label} value={value} onChange={e => onChange(e.target.value)}>{children}</select><ChevronDownIcon size={16} /></label>;
 }
 
 export function QueryControls({ query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,

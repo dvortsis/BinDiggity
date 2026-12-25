@@ -64,7 +64,7 @@ it("continues past stretches of a huge newsgroup without a match", async () => {
 const branches = (value: string, extra: Partial<ThreadNodesResponse> = {}): ThreadNodesResponse => ({ kind: "branches", meta, files: [],
   branches: [{ value, label: value, file_count: 3, total_known_bytes: 0, unknown_size_count: 0, predicate: null,
     key: "group_name", set_id: null, latest_post_date_utc: null }], total_distinct: 1, next_cursor: null, ...extra });
-const tree = () => <ThreadedBrowseView client={client} query={query} selected={[]} onToggle={vi.fn()} onPreview={vi.fn()} onInspect={vi.fn()}
+const tree = () => <ThreadedBrowseView client={client} query={query} selected={new Set()} known={new Map()} onSelectBranch={vi.fn()} onToggle={vi.fn()} onPreview={vi.fn()} onInspect={vi.fn()}
   onInspectSet={vi.fn()} onRefresh={vi.fn()} onThreadLevelsChange={vi.fn()} threadLevels={DEFAULT_THREAD_LEVELS.slice(0, 2)} />;
 const labels = () => Array.from(host.querySelectorAll('[role="treeitem"]')).map(el => el.getAttribute("aria-label"));
 

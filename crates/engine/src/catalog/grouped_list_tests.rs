@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::threaded::ThreadNodesRequest;
 use crate::catalog::{
     browse_tests::{NOW, ast, catalog, sql},
     facets::{FacetDimension, FacetQueryRequest},
@@ -367,6 +368,70 @@ fn subjects_are_counted_paged_searched_and_opened_as_a_filter() {
         .unwrap();
     assert_eq!(ids.len() as u64, garden.file_count);
     assert!(ids.iter().all(|id| id.get() % 4 == 0));
+}
+
+#[test]
+fn the_files_of_a_branch_of_the_threaded_view_can_be_read_at_once() {
+    let (fx, _, _) = catalog(400);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET normalized_sender='poster '||(file_id%5),
+            known_bytes=CASE file_id%2 WHEN 0 THEN 10 ELSE 5000000 END;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let ast = ast(QueryScope::FollowedGroups, vec![], 50);
+    let segment = |key, value: &str| ThreadPathSegment {
+        key,
+        value: Some(value.into()),
+        set_id: None,
+    };
+    let sender = segment(ThreadGroupKey::Sender, "poster 3");
+    let mut nodes = ThreadNodesRequest {
+        scope: ast.scope.clone(),
+        content_type: Some(ast.content_type),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: by(&[ThreadGroupKey::Sender, ThreadGroupKey::SizeBucket]).levels,
+        path: vec![sender.clone()],
+        within: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(5_000),
+    };
+    let sizes = cat.browse_thread_nodes(&nodes, NOW).unwrap();
+    assert_eq!(sizes.branches.len(), 2);
+    let read = |within: Vec<ThreadPathSegment>| {
+        let options = GroupedOptions {
+            within,
+            ..Default::default()
+        };
+        let mut ids = cat
+            .grouped_files(request(&ast), &options, &[])
+            .unwrap()
+            .unwrap();
+        ids.sort_by_key(|id| id.get());
+        ids
+    };
+    let mut parts = Vec::new();
+    for size in &sizes.branches {
+        let size = segment(ThreadGroupKey::SizeBucket, size.value.as_deref().unwrap());
+        nodes.path = vec![sender.clone(), size.clone()];
+        let page = cat.browse_thread_nodes(&nodes, NOW).unwrap();
+        let mut shown: Vec<FileId> = page.files.iter().map(|f| f.file_id).collect();
+        shown.sort_by_key(|id| id.get());
+        assert!(!shown.is_empty() && page.next_cursor.is_none());
+        assert_eq!(read(vec![sender.clone(), size.clone()]), shown);
+        // The groups that the list is limited to come on top of the levels of the tree.
+        let deep = [vec![sender.clone(); 7], vec![size]].concat();
+        assert_eq!(read(deep), shown);
+        parts.extend(shown);
+    }
+    parts.sort_by_key(|id| id.get());
+    assert_eq!(read(vec![sender]), parts);
 }
 
 #[test]

@@ -3,8 +3,9 @@ import { errorText } from "../api";
 import type { DecimalId, FileRowDto, SetRowDto } from "../contracts";
 import { canDetach, type EndBehavior, type PlaybackPosition, type ViewerState } from "../viewer/handoff";
 import { MediaPlayer } from "../viewer/MediaPlayer";
+import { PillSelect } from "./PillSelect";
 import { ArchiveMembers, FileActions, fileName, type FileActionHandlers } from "./FileDetails";
-import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, DockIcon, ExternalIcon, MaximizeIcon, MinimizeIcon, SlideshowIcon } from "./Icons";
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, DockIcon, ExternalIcon, MaximizeIcon, MinimizeIcon, SlideshowIcon } from "./Icons";
 import { editableTarget, ignoreKey, Modal } from "./interaction";
 import { useItemMenus } from "./itemMenus";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
@@ -200,13 +201,13 @@ function Viewer(props: MediaViewerDialogProps) {
           onClick={() => step(1, true)}><ChevronRightIcon /></button>
         {isMedia(file) && <><button type="button" className="icon-button" title={playing ? "Stop slideshow" : "Start slideshow"} aria-label={playing ? "Stop slideshow" : "Start slideshow"}
           aria-pressed={playing} onClick={() => playing ? stop() : setPlaying(true)}><SlideshowIcon /></button>
-        <label className="pill pill-select"><span className="pill-label">At end</span><select aria-label="At end" value={end} onChange={e => {
-          const next = e.target.value as EndBehavior;
+        <PillSelect label="At end" text="At end" value={end} onChange={value => {
+          const next = value as EndBehavior;
           stop(); setEnd(next);
           try { localStorage.setItem(endKey, next); } catch { /* Storage may be disabled. */ }
         }}>
           <option value="stop">Stop</option><option value="next_set">Next set</option><option value="loop">Start again</option>
-        </select><ChevronDownIcon size={16} /></label></>}
+        </PillSelect></>}
       </div>}
       <div className="viewer-window-actions">
         {fullscreen.supported && <button type="button" className="icon-button" aria-pressed={fullscreen.active} aria-keyshortcuts="f" onClick={toggleFullscreen}
