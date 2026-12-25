@@ -23,6 +23,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY migrations/ migrations/
 COPY tests/ tests/
+# The commit and its time, which the About page shows:
+#   --build-arg BINDIGGITY_BUILD="$(git log -1 --format='%H %cI')"
+ARG BINDIGGITY_BUILD=
 RUN cargo build --locked --release --bin bindiggity-app --bin bindiggity-media-worker
 # Licence notices and an SBOM for exactly what this image contains.
 COPY scripts/generate_third_party.py scripts/

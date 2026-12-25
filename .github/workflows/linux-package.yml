@@ -50,9 +50,11 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
-      - run: docker build -f packaging/docker/Dockerfile -t ghcr.io/dvortsis/bindiggity:build .
-      - run: docker build -f packaging/docker/Dockerfile --target linux-download --output packages .
-      - run: docker run --rm --read-only --cap-drop=ALL ghcr.io/dvortsis/bindiggity:build --version
+      # The About page names the commit, and the image is built without the Git history.
+      - run: echo "BINDIGGITY_BUILD=$(git log -1 --format='%H %cI')" >> "$GITHUB_ENV"
+      - run: docker build -f packaging/docker/Dockerfile --build-arg BINDIGGITY_BUILD -t ghcr.io/dvortsis/bindiggity:build .
+      - run: docker build -f packaging/docker/Dockerfile --build-arg BINDIGGITY_BUILD --target linux-download --output packages .
+      - run: docker run --rm --read-only --cap-drop=ALL ghcr.io/dvortsis/bindiggity:build --version | grep -F "(${GITHUB_SHA::7}, "
       # The catalog, the interface, sign-in and both sandboxes work inside the container.
       - run: docker run --rm --read-only --cap-drop=ALL --tmpfs /tmp ghcr.io/dvortsis/bindiggity:build --self-check
       - run: docker run --rm --entrypoint /bin/ls ghcr.io/dvortsis/bindiggity:build /app/bindiggity-media-worker /app/dist/index.html /app/LICENSE /app/third-party/THIRD_PARTY_NOTICES.txt /app/third-party/sbom.cdx.json /app/third-party/ffmpeg/COPYING.LGPLv2.1

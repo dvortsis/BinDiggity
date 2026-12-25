@@ -1,5 +1,6 @@
 //! Axum HTTP + SSE + RFC 9110 Range server & unified same-origin auth (Phase 1 Integrator).
 
+pub mod about_api;
 mod accounts_api;
 pub mod api;
 pub mod auth;

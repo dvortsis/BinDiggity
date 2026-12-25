@@ -3,9 +3,11 @@ use super::{TITLE, Theme, UserEvent, Window, WindowId, limit, origin};
 use crate::{
     allows_webview_request,
     app::AppResult,
+    file_opener::open_page,
     shell_state::{Place, ShellState, is_dark, parse_colour},
 };
-use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc};
+use bindiggity_server::about_api::is_link;
+use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, thread};
 use tao::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event_loop::{EventLoopProxy, EventLoopWindowTarget},
@@ -290,7 +292,8 @@ fn start_address(port: u16, code: &str) -> String {
     format!("{}/#bootstrap={code}", origin(port))
 }
 
-/// Opens the application's detached viewer in a window of its own, and nothing else.
+/// Opens the application's detached viewer in a window of its own, and the links of the About
+/// page in the web browser. Nothing else opens.
 pub(super) fn viewer_opener(
     target: &EventLoopWindowTarget<UserEvent>,
     proxy: &EventLoopProxy<UserEvent>,
@@ -299,6 +302,15 @@ pub(super) fn viewer_opener(
 ) -> Opener {
     let (target, proxy, viewers) = (target.clone(), proxy.clone(), viewers.clone());
     Box::new(move |uri, features| {
+        if is_link(&uri) {
+            // Windows can take seconds to start a browser, and the window must not wait for it.
+            thread::spawn(move || {
+                if let Err(err) = open_page(&uri) {
+                    tracing::warn!(error = %err, "Windows could not open a page in the browser");
+                }
+            });
+            return NewWindowResponse::Deny;
+        }
         if !uri.starts_with(&format!("{}/viewer#", origin(port))) {
             return NewWindowResponse::Deny;
         }

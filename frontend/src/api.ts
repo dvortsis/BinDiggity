@@ -47,6 +47,7 @@ import type {
   GroupRemovalPlanDto,
   JobKind,
   LocalCopyDto,
+  AboutDto,
   DownloadLocationDto,
   MemberExpr,
   NewsgroupDto,
@@ -696,6 +697,10 @@ export class ApiClient {
       target_kind: targetKind,
       target_id: targetId,
     });
+  }
+
+  getAbout(): Promise<AboutDto> {
+    return this.request("GET", "/api/v1/about");
   }
 
   getDownloadLocation(): Promise<DownloadLocationDto> {

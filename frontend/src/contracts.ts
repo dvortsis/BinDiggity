@@ -581,6 +581,17 @@ export interface SavedCopyDto {
   openable: boolean;
 }
 
+/** Which build is running, and the pages about BinDiggity on the web. */
+export interface AboutDto {
+  version: string;
+  /** Null for a program that was built without its Git history. */
+  build: { commit: string; committed_at: string } | null;
+  /** The operating system and the processor, such as "windows x86_64". */
+  system: string;
+  /** `support` is null while there is no page for donations. */
+  links: { source: string; changes: string; guide: string; issues: string; license: string; support: string | null };
+}
+
 export interface DownloadLocationDto {
   folder: string;
   /** Whether the application runs on this computer and can open files on it. */
