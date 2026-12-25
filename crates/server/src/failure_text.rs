@@ -7,6 +7,9 @@ use bindiggity_engine::retrieval::DownloadProgress;
 
 const CATALOG_BUSY_TEXT: &str = "The catalog is being compacted. Try again in a few minutes.";
 
+/// For a job that waits in the queue until its provider answers again.
+pub(crate) const GOES_ON: &str = "Your provider could not be reached or stopped answering. Finished work is kept, and this is tried again by itself.";
+
 /// Repair writes its own readable sentence after one of these class tags.
 const REPAIR_TAGS: [&str; 2] = ["SourceAbsent: ", "IntegrityOrSecurity: "];
 
@@ -90,6 +93,9 @@ pub(crate) fn classify(err: &ContractError) -> FailureClass {
         }
         ContractError::Persistence(m) if m.contains("UserOrConfigAction") => {
             FailureClass::UserOrConfigAction
+        }
+        ContractError::Persistence(m) if m.contains("(UnsupportedOrAmbiguous)") => {
+            FailureClass::UnsupportedOrAmbiguous
         }
         ContractError::Persistence(m)
             if m.contains("NNTP")
@@ -197,6 +203,9 @@ pub(crate) fn common(err: &ContractError) -> String {
         (FailureClass::TransientRemote, _) => {
             "Your provider could not be reached or stopped answering. Finished work is kept. If this keeps happening, check the provider in Settings."
         }
+        (FailureClass::UnsupportedOrAmbiguous, _) => {
+            "Your provider does not support a request that this needs, or its answer made no sense. Finished work is kept. Another provider may work."
+        }
         (FailureClass::ResourcePressure, _) => {
             "There is not enough free disk space, or the disk could not be written. Free some space, then try again."
         }
@@ -226,6 +235,18 @@ mod tests {
 
     fn failed(detail: &str) -> ContractError {
         ContractError::Persistence(detail.into())
+    }
+
+    #[test]
+    fn only_a_passing_problem_at_the_provider_is_tried_again() {
+        let class = |detail: &str| classify(&failed(&format!("NNTP crawl error {detail}")));
+        assert_eq!(
+            class("(TransientRemote): connection interrupted"),
+            FailureClass::TransientRemote
+        );
+        let unsupported = "(UnsupportedOrAmbiguous): NNTP status 503";
+        assert_eq!(class(unsupported), FailureClass::UnsupportedOrAmbiguous);
+        assert!(common(&failed(unsupported)).contains("does not support"));
     }
 
     #[test]

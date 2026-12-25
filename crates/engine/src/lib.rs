@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod archives;
+pub mod blocking;
 pub mod catalog;
 pub mod downloads;
 pub mod duplicates;

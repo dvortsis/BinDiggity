@@ -23,6 +23,11 @@ fn transient_backoff(failures: u32) -> Duration {
     }
 }
 
+/// Longest pause between attempts of a job that fails while its provider works for others.
+const LONGEST_JOB_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// An attempt to reach a lost provider takes less, unless hanging connections hold every place.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// What network jobs wait for after a failure that should pass.
 #[derive(Default)]
 pub(crate) struct NetworkWaits {
@@ -31,6 +36,8 @@ pub(crate) struct NetworkWaits {
     pauses: HashMap<Option<ProviderEndpointId>, (u32, Instant)>,
     /// Jobs that need one of these providers, which could not be reached.
     parked: HashMap<JobId, Vec<ProviderEndpointId>>,
+    /// Failures in a row and the end of the pause, for jobs that fail for another reason.
+    put_off: HashMap<JobId, (u32, Instant)>,
 }
 
 /// What may not be claimed now.
@@ -53,10 +60,30 @@ impl NetworkWaits {
         *until = Instant::now() + transient_backoff(*failures);
     }
 
+    /// The job failed for a passing reason, although its provider can be reached. `moved`
+    /// means that it got something done before.
+    pub fn put_off(&mut self, job: JobId, moved: bool) {
+        let (failures, until) = self.put_off.entry(job).or_insert((0, Instant::now()));
+        *failures = if moved { 1 } else { *failures + 1 };
+        let pause = Duration::from_secs(1u64 << (*failures - 1).min(9));
+        *until = Instant::now() + pause.min(LONGEST_JOB_PAUSE);
+    }
+
+    pub fn forget(&mut self, job: JobId) {
+        self.put_off.remove(&job);
+        self.parked.remove(&job);
+    }
+
+    /// Ends every pause.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// Time until the first pause ends.
     pub fn next_end(&self) -> Option<Duration> {
         let now = Instant::now();
-        let ends = self.pauses.values().map(|(_, until)| *until);
+        let put_off = self.put_off.values();
+        let ends = self.pauses.values().chain(put_off).map(|p| p.1);
         Some(ends.filter(|until| *until > now).min()? - now)
     }
 
@@ -78,13 +105,22 @@ impl JobRunner {
         waits
             .parked
             .retain(|_, needed| needed.iter().any(|id| lost.contains(id)));
+        let now = Instant::now();
+        // Of jobs that were cancelled meanwhile.
+        waits
+            .put_off
+            .retain(|_, (_, until)| *until + LONGEST_JOB_PAUSE > now);
+        let put_off = waits.put_off.iter().filter(|(_, p)| p.1 > now);
         let paused = pools.iter().map(|pool| pool.endpoint_id());
         HeldNow {
             downloads: waits.is_paused(None),
             providers: paused
                 .filter(|&id| lost.contains(&id) || waits.is_paused(Some(id)))
                 .collect(),
-            jobs: waits.parked.keys().copied().collect(),
+            jobs: put_off
+                .map(|(id, _)| *id)
+                .chain(waits.parked.keys().copied())
+                .collect(),
         }
     }
 
@@ -114,9 +150,22 @@ impl JobRunner {
         let mut told = BTreeMap::new();
         let mut was_lost = HashSet::new();
         let mut attempts = tokio::task::JoinSet::new();
+        let mut trying = HashSet::new();
+        let mut check: Option<tokio::task::JoinHandle<()>> = None;
+        self.trust_known_accounts().await;
         while !stopping.load(Ordering::Acquire) {
             tokio::time::sleep(TICK).await;
-            while attempts.try_join_next().is_some() {}
+            while let Some(ended) = attempts.try_join_next() {
+                trying.remove(&ended.unwrap_or(ProviderEndpointId(0)));
+            }
+            if check.as_ref().is_none_or(|check| check.is_finished()) {
+                let runner = Arc::clone(&self);
+                check = Some(tokio::task::spawn_blocking(move || {
+                    if let Err(err) = runner.restart_stuck_jobs() {
+                        tracing::warn!(error = %err, "unable to restart a job that stands still");
+                    }
+                }));
+            }
             let pools = self.media_coordinator.pools();
             let lost: HashSet<_> = pools
                 .iter()
@@ -129,6 +178,7 @@ impl JobRunner {
                 {
                     let mut waits = self.waits();
                     waits.pauses.remove(&None);
+                    waits.put_off.clear();
                     for id in back {
                         waits.pauses.remove(&Some(id));
                     }
@@ -152,9 +202,36 @@ impl JobRunner {
                 continue;
             }
             for pool in pools.into_iter().filter(|pool| pool.is_probe_due()) {
-                attempts.spawn(async move { pool.probe().await.is_ok() });
+                let id = pool.endpoint_id();
+                if !trying.insert(id) {
+                    continue;
+                }
+                attempts.spawn(async move {
+                    if tokio::time::timeout(PROBE_TIMEOUT, pool.probe())
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(endpoint = %id, "no connection became free; starting afresh");
+                        pool.renew();
+                    }
+                    id
+                });
             }
         }
+    }
+
+    /// Accounts that crawled before worked, whatever a provider that still counts the
+    /// connections from before the restart says first.
+    async fn trust_known_accounts(&self) {
+        let (pools, catalog) = (self.media_coordinator.pools(), self.catalog.clone());
+        let known = tokio::task::spawn_blocking(move || {
+            for pool in pools {
+                if matches!(catalog.crawl_speed(pool.endpoint_id()), Ok(Some(_))) {
+                    pool.trust();
+                }
+            }
+        });
+        let _ = known.await;
     }
 
     /// Offline mode and "pause all" allow no new connections.

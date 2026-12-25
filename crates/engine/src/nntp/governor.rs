@@ -279,6 +279,8 @@ struct SlotState {
     soft: usize,
     /// What the provider accepted when it refused a viewer's connection, and when that was.
     crowded: Option<(usize, Instant)>,
+    /// How often everything was given up. A slot from before no longer counts.
+    generation: u64,
 }
 
 impl SlotState {
@@ -397,6 +399,22 @@ impl Slots {
         self.changed.notify_waiters();
     }
 
+    /// Forgets the connections that are open now, so that new ones can take their places even
+    /// if an old one is never given back.
+    pub fn renew(&self) {
+        {
+            let mut state = self.lock();
+            state.generation += 1;
+            (state.active, state.background, state.crowded) = (0, 0, None);
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn slot(self: &Arc<Self>, state: &mut SlotState, use_: Use) -> Slot {
+        state.occupy(use_);
+        Slot(self.clone(), use_, state.generation)
+    }
+
     /// The provider refused the connection in `slot`: do with fewer for a while.
     pub fn refused(&self, slot: Slot) {
         {
@@ -424,8 +442,7 @@ impl Slots {
         if background.min(free) < 2 {
             return None;
         }
-        state.occupy(Use::Background);
-        Some(Slot(self.clone(), Use::Background))
+        Some(self.slot(&mut state, Use::Background))
     }
 
     /// Callers are served in order, so a crawl that hands over its slot and asks again cannot
@@ -435,8 +452,7 @@ impl Slots {
             let mut state = self.lock();
             let (_, free, background) = state.admit(0);
             if free > 0 && (use_ == Use::Viewer || background > 0) {
-                state.occupy(use_);
-                return Slot(self.clone(), use_);
+                return self.slot(&mut state, use_);
             }
             let ticket = state.next_ticket;
             state.next_ticket += 1;
@@ -453,8 +469,7 @@ impl Slots {
                 let mut state = self.lock();
                 if state.admit(0).0.contains(&ticket) {
                     state.waiting.retain(|waiter| waiter.ticket != ticket);
-                    state.occupy(use_);
-                    return Slot(self.clone(), use_);
+                    return self.slot(&mut state, use_);
                 }
             }
             changed.await;
@@ -462,12 +477,22 @@ impl Slots {
     }
 }
 
-pub(super) struct Slot(Arc<Slots>, Use);
+pub(super) struct Slot(Arc<Slots>, Use, u64);
+
+impl Slot {
+    /// Whether it still counts, see [`Slots::renew`].
+    pub fn is_current(&self) -> bool {
+        self.0.lock().generation == self.2
+    }
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
         {
             let mut state = self.0.lock();
+            if state.generation != self.2 {
+                return;
+            }
             state.active -= 1;
             state.background -= usize::from(self.1 == Use::Background);
         }

@@ -13,7 +13,7 @@ import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "
 import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { useViews } from "./components/views";
-import { announceReconnected } from "./components/connection";
+import { announceReconnected, refreshedText } from "./components/connection";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { DownloadLocationProvider } from "./components/SavedFiles";
 import { ContextMenuHost } from "./components/contextMenu";
@@ -575,6 +575,11 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       } catch (err) { setStatus(errorText(err, "Could not load the files of this set.")); }
     }
   }
+  async function refreshConnections() {
+    setStatus("Refreshing the providers…");
+    setStatus(refreshedText(await client.refreshProviders()));
+    void transfers.refresh();
+  }
   const offline = switches.data?.switches.find(s => s.switch_key === "offline_mode");
   const paused = switches.data?.switches.find(s => s.switch_key === "pause_all");
   // Set mutations can return an identity before the next catalog page contains its metadata.
@@ -588,10 +593,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (!browsing) navigate("discover");
   } };
   return <DownloadLocationProvider client={client} enabled={autoLoad}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
-    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
+    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
-    onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} sessionMode={sessionMode}
+    onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections().catch(err => setStatus(errorText(err, "Could not refresh the providers.")))} sessionMode={sessionMode}
     transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
     signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}

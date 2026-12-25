@@ -25,8 +25,9 @@ async function mount(providers: ProviderDto[] = []) {
   const test = vi.spyOn(client, "testProviderDraft");
   const create = vi.spyOn(client, "createProvider");
   const update = vi.spyOn(client, "updateProvider");
+  const refresh = vi.spyOn(client, "refreshProviders");
   await act(async () => root.render(<ProvidersPanel client={client} providers={providers} onChanged={async () => {}} />));
-  return { test, create, update };
+  return { test, create, update, refresh };
 }
 function button(name: string) {
   const found = [...host.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === name);
@@ -91,6 +92,20 @@ describe("CFW-003 testing a provider before it is saved", () => {
     await click("Test connection");
     expect(result()?.textContent).toContain("sign-in was not tested");
     expect(result()?.textContent).not.toContain("The connection works.");
+  });
+
+  it("refreshes the providers and says what that started", async () => {
+    await mount([]);
+    expect(host.textContent).not.toContain("Refresh providers");
+    act(() => root.unmount());
+    root = createRoot(host);
+    const { refresh } = await mount([saved]);
+    refresh.mockResolvedValueOnce({ restarted_jobs: 2, resumed_jobs: 0 });
+    await click("Refresh providers");
+    expect(host.textContent).toContain("Refreshed the providers. Restarted 2 jobs.");
+    refresh.mockRejectedValueOnce(new Error("offline"));
+    await click("Refresh providers");
+    expect(host.querySelector('[role="alert"]')).not.toBeNull();
   });
 
   it("explains that a stored login stays with its server when the host changes", async () => {

@@ -188,6 +188,10 @@ entries:
   - crates/engine/src/nntp/reach.rs::a_refusal_passes_only_for_an_account_that_worked
   - crates/engine/src/nntp/tests.rs::an_outage_is_noticed_once_and_leaves_tuning_alone
   - crates/server/tests/connection_loss_gate.rs::work_waits_for_the_connection_and_goes_on_without_help
+  - crates/server/tests/connection_loss_gate.rs::connections_that_keep_breaking_never_end_a_job
+  - crates/engine/src/nntp/tests.rs::a_refusal_right_after_a_restart_is_a_passing_problem_too
+  - crates/server/src/stuck_jobs.rs::a_crawl_that_stands_still_is_restarted_with_new_connections
+  - crates/server/src/stuck_jobs.rs::a_refresh_restarts_what_hangs_and_queues_what_the_provider_broke
   gap: The state of an outage is held in memory and starts afresh with the app.
 - id: AID-018
   status: partial

@@ -416,6 +416,11 @@ export class ApiClient {
     return this.request("GET", "/api/v1/providers");
   }
 
+  /** Gives up all connections and starts the network jobs again, for when they seem stuck. */
+  refreshProviders(): Promise<{ restarted_jobs: number; resumed_jobs: number }> {
+    return this.request("POST", "/api/v1/providers/refresh");
+  }
+
   /** Tries providers that cannot be reached at once, instead of after the next pause. */
   reconnectProviders(): Promise<{ trying: boolean }> {
     return this.request("POST", "/api/v1/providers/reconnect");
@@ -591,7 +596,8 @@ export class ApiClient {
     return this.request("POST", "/api/v1/cache/purge", {});
   }
 
-  listJobs(): Promise<{ jobs: DurableJobDto[] }> {
+  /** `now_utc` is the server's time, to compare with that of the jobs. */
+  listJobs(): Promise<{ jobs: DurableJobDto[]; now_utc?: number }> {
     return this.request("GET", "/api/v1/jobs");
   }
 

@@ -2174,23 +2174,30 @@ fn progress_restores_attempts_and_busy_jobs_are_passed_over() {
     };
     assert_eq!(claim(&[first]), Some((second, 1)));
     assert_eq!(claim(&[first, second]), None);
-    let fail = |patience| {
+    let fail = || {
         store
-            .fail_with_patience(first, FailureClass::TransientRemote, "outage", patience)
+            .fail(first, FailureClass::TransientRemote, "outage")
             .unwrap()
     };
     // Without progress the limit of two attempts holds.
     assert_eq!(claim(&[]), Some((first, 1)));
-    assert_eq!(fail(0), JobState::Queued);
+    assert_eq!(fail(), JobState::Queued);
     assert_eq!(claim(&[]), Some((first, 2)));
     // Progress makes the count start over, so the next outage is the first again.
     store.restart_attempts(first).unwrap();
-    assert_eq!(fail(0), JobState::Queued);
+    assert_eq!(fail(), JobState::Queued);
     assert_eq!(claim(&[]), Some((first, 2)));
-    // Patience extends the limit, but not for permanent failures.
-    assert_eq!(fail(3), JobState::Queued);
-    assert_eq!(claim(&[]), Some((first, 3)));
-    assert_eq!(fail(3), JobState::Failed);
+    // A job that only waits for its provider is not charged for it, however often.
+    let last_error = || store.get(first).unwrap().unwrap().last_error;
+    for _ in 0..5 {
+        assert!(store.requeue(first, Some("no answer")).unwrap());
+        assert_eq!(last_error().as_deref(), Some("no answer"));
+        // What went wrong before says nothing about a job that runs again.
+        assert_eq!(claim(&[]), Some((first, 2)));
+        assert_eq!(last_error(), None);
+    }
+    assert_eq!(fail(), JobState::Failed);
+    assert!(!store.requeue(first, None).unwrap());
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
