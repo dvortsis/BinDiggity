@@ -170,7 +170,8 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   const [checked, setChecked] = useState<FacetBucketDto[]>([]);
   const [error, setError] = useState("");
   const [attempt, retry] = useState(0);
-  const read = (count: number) => client.queryFacets({ ...JSON.parse(request), limit: count });
+  const reading = useRef<AbortSignal>(undefined);
+  const read = (count: number, signal = reading.current) => client.queryFacets({ ...JSON.parse(request), limit: count }, signal);
   function show(result: FacetQueryResponse) {
     const next = named(result, dimension);
     setBuckets(next);
@@ -179,11 +180,13 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   }
   useEffect(() => {
     let active = true;
+    const stop = new AbortController();
+    const signal = reading.current = stop.signal;
     setError("");
     const wait = async () => {
-      let result = await read(limit);
+      let result = await read(limit, signal);
       // Each request waits on the server until the counts are ready or ten seconds have passed.
-      while (active && result.pending) result = await read(limit);
+      while (active && result.pending) result = await read(limit, signal);
       return result;
     };
     wait().then(result => {
@@ -191,7 +194,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
       show(result);
       if (result.sizes_pending) refresh();
     }).catch(err => { if (active) setError(errorText(err, "Could not load the counts.")); });
-    return () => { active = false; };
+    return () => { active = false; stop.abort(); };
   }, [client, request, dimension, attempt, limit]);
   const { request: refresh } = useLiveRefresh(async () => {
     const result = await read(limit);

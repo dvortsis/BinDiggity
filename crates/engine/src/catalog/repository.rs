@@ -1,7 +1,7 @@
 use super::ingest::IngestCounts;
 use super::{
-    CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, containment,
-    content_type_name, open_contained_read_connection,
+    Asker, CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, aggregate, asker,
+    containment, content_type_name, open_contained_read_connection,
 };
 use bindiggity_contracts::{
     CURRENT_SEMANTIC_VERSION, ContentType, ContractError, EpochId, FileId, GroupId, MembershipId,
@@ -235,6 +235,8 @@ impl Drop for WithoutTriggers<'_> {
 pub struct PooledReader<'a> {
     catalog: &'a SqliteCatalog,
     conn: Option<Connection>,
+    /// Its queries stop when their asker leaves.
+    watched: bool,
 }
 
 impl std::ops::Deref for PooledReader<'_> {
@@ -255,6 +257,10 @@ impl Drop for PooledReader<'_> {
     fn drop(&mut self) {
         // Closing a connection also rolls back an abandoned transaction.
         let reusable = self.conn.take().filter(|c| c.is_autocommit());
+        let reusable = reusable.and_then(|mut conn| {
+            let unwatched = !self.watched || conn.progress_handler(0, None::<fn() -> bool>).is_ok();
+            unwatched.then_some(conn)
+        });
         self.catalog.readers().idle.push(reusable);
         // Not only one, because the wait for idle readers uses the same signal.
         self.catalog.readers_changed.notify_all();
@@ -1089,22 +1095,37 @@ impl SqliteCatalog {
     }
 
     pub fn checkout_reader(&self) -> Result<PooledReader<'_>, ContractError> {
-        let mut readers = self
-            .readers_changed
-            .wait_while(self.readers(), |r| r.held || r.idle.is_empty())
-            .unwrap_or_else(|e| e.into_inner());
+        let asker = Asker::current();
+        let mut readers = self.readers();
+        while readers.held || readers.idle.is_empty() {
+            Asker::check(asker.as_ref())?;
+            readers = if asker.is_some() {
+                let woken = self.readers_changed.wait_timeout(readers, asker::LOOK);
+                woken.unwrap_or_else(|e| e.into_inner()).0
+            } else {
+                let woken = self.readers_changed.wait(readers);
+                woken.unwrap_or_else(|e| e.into_inner())
+            };
+        }
+        Asker::check(asker.as_ref())?;
         let conn = readers.idle.pop().expect("available reader");
         drop(readers);
         // The guard returns the capacity even if opening the connection fails.
         let mut reader = PooledReader {
             catalog: self,
             conn,
+            watched: false,
         };
         if reader.conn.is_none() {
             reader.conn = Some(open_contained_read_connection(
                 &self.catalog_dir,
                 &self.config,
             )?);
+        }
+        if let (Some(asker), Some(conn)) = (asker, &mut reader.conn) {
+            conn.progress_handler(aggregate::CANCEL_CHECK_OPS, Some(move || asker.has_left()))
+                .map_err(persistence)?;
+            reader.watched = true;
         }
         Ok(reader)
     }

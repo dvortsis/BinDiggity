@@ -3,7 +3,7 @@ import type { ApiClient } from "../api";
 import type { DecimalId, FileRowDto } from "../contracts";
 import { MediaPlayer } from "../viewer/MediaPlayer";
 import type { PlaybackPosition } from "../viewer/handoff";
-import { FileTypeIcon, PhotoThumbnail, fileName } from "./FileDetails";
+import { FileTypeIcon, PhotoThumbnail, fileName, stopWhenGone } from "./FileDetails";
 import { PlayIcon } from "./Icons";
 import { ResizeHandle } from "./ResizeHandle";
 import { parseSize, useStored } from "./stored";
@@ -26,7 +26,7 @@ function SharpPhoto({ client, file }: { client: ApiClient; file: FileRowDto }) {
     const timer = window.setTimeout(() => setShown(file.file_id), DWELL_MS);
     return () => window.clearTimeout(timer);
   }, [file.file_id]);
-  return shown === file.file_id && <img className="sharp-photo" src={client.mediaUrl(file.file_id)} alt="" data-loaded={loaded || undefined}
+  return shown === file.file_id && <img ref={stopWhenGone} className="sharp-photo" src={client.mediaUrl(file.file_id)} alt="" data-loaded={loaded || undefined}
     onLoad={() => setLoaded(true)} onError={() => setShown(null)} />;
 }
 

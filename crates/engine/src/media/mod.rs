@@ -153,46 +153,49 @@ async fn cached<K: Copy + Eq + Hash>(
     key: K,
     load: impl Future<Output = Reply>,
 ) -> (Reply, bool) {
-    let (leader, mut receiver) = {
-        let mut state = cache.lock().unwrap();
-        if let Some(bytes) = state.hit(key) {
-            return (Ok(bytes), false);
-        }
-        if let Some(flight) = state.flights.get(&key) {
-            (None, flight.subscribe())
-        } else {
-            let (sender, receiver) = watch::channel(None);
-            state.flights.insert(key, sender.clone());
-            (Some(Leader { cache, key, sender }), receiver)
-        }
-    };
-    let led = leader.is_some();
-    if let Some(leader) = leader {
-        let result = load.await;
-        let mut state = cache.lock().unwrap();
-        if state
-            .flights
-            .get(&key)
-            .is_some_and(|f| f.same_channel(&leader.sender))
-        {
-            state.flights.remove(&key);
-            if let Ok(bytes) = &result {
-                state.insert(key, bytes.clone());
+    let mut load = std::pin::pin!(load);
+    loop {
+        let (leader, mut receiver) = {
+            let mut state = cache.lock().unwrap();
+            if let Some(bytes) = state.hit(key) {
+                return (Ok(bytes), false);
             }
+            if let Some(flight) = state.flights.get(&key) {
+                (None, flight.subscribe())
+            } else {
+                let (sender, receiver) = watch::channel(None);
+                state.flights.insert(key, sender.clone());
+                (Some(Leader { cache, key, sender }), receiver)
+            }
+        };
+        let led = leader.is_some();
+        if let Some(leader) = leader {
+            let result = load.as_mut().await;
+            let mut state = cache.lock().unwrap();
+            if state
+                .flights
+                .get(&key)
+                .is_some_and(|f| f.same_channel(&leader.sender))
+            {
+                state.flights.remove(&key);
+                if let Ok(bytes) = &result {
+                    state.insert(key, bytes.clone());
+                }
+            }
+            leader.sender.send_replace(Some(result));
+        } else if receiver.changed().await.is_err() {
+            // The caller that loaded it has left, for example for another view of the same files.
+            continue;
         }
-        leader.sender.send_replace(Some(result));
-    } else if receiver.changed().await.is_err() {
-        let cancelled = ContractError::Persistence("media retrieval cancelled".into());
-        return (Err(cancelled), false);
+        let reply = receiver
+            .borrow()
+            .as_ref()
+            .expect("published result")
+            .as_ref()
+            .cloned()
+            .map_err(copy_error);
+        return (reply, led);
     }
-    let reply = receiver
-        .borrow()
-        .as_ref()
-        .expect("published result")
-        .as_ref()
-        .cloned()
-        .map_err(copy_error);
-    (reply, led)
 }
 
 /// Who asked for a file. Decides which provider accounts may be used to fetch it.
@@ -1435,13 +1438,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_flight_releases_waiters_and_allows_retry() {
+    async fn a_waiter_takes_over_a_cancelled_flight() {
         let cache = Mutex::new(Cache::new(1));
+        let started = std::cell::Cell::new(0);
         let mut first = Box::pin(cached(&cache, 1, std::future::pending()));
-        let mut second = Box::pin(cached(&cache, 1, async { panic!("duplicate leader") }));
+        let mut second = Box::pin(cached(&cache, 1, async {
+            started.set(started.get() + 1);
+            Ok(Arc::new(vec![3, 4]))
+        }));
         tokio::select! { biased; _ = &mut first => panic!(), _ = &mut second => panic!(), _ = std::future::ready(()) => {} }
+        assert_eq!(started.get(), 0, "only one caller loads at a time");
         drop(first);
-        assert!(matches!(second.await.0, Err(ContractError::Persistence(_))));
+        let (reply, led) = second.await;
+        assert_eq!(
+            (&**reply.unwrap(), led, started.get()),
+            (&[3, 4][..], true, 1)
+        );
+        assert!(cache.lock().unwrap().flights.is_empty());
         let bytes = cached(&cache, 1, async { Ok(Arc::new(vec![1, 2])) })
             .await
             .0

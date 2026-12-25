@@ -20,6 +20,7 @@ export function useFileStatuses(client: ApiClient, ids: readonly DecimalId[]): F
   useEffect(() => {
     if (!key || typeof client.getFileStatuses !== "function") { setStatuses(NONE); return; }
     let current = true;
+    const stop = new AbortController();
     // An unlimited page grows. Ask only about the files it did not have before.
     const before = known.current.client === client ? known.current.statuses : NONE;
     const all = key.split(",");
@@ -28,7 +29,7 @@ export function useFileStatuses(client: ApiClient, ids: readonly DecimalId[]): F
     for (const id of all) { const status = before.get(id); if (status) next.set(id, status); }
     void (async () => {
       for (let start = 0; start < missing.length; start += STATUS_BATCH) {
-        const { files } = await inventoryResponse(client.getFileStatuses(missing.slice(start, start + STATUS_BATCH)), "files");
+        const { files } = await inventoryResponse(client.getFileStatuses(missing.slice(start, start + STATUS_BATCH), stop.signal), "files");
         if (!current) return;
         for (const file of files) next.set(file.file_id, file);
       }
@@ -37,7 +38,7 @@ export function useFileStatuses(client: ApiClient, ids: readonly DecimalId[]): F
       known.current = { client, statuses: next };
       setStatuses(next);
     });
-    return () => { current = false; };
+    return () => { current = false; stop.abort(); };
   }, [client, key]);
   return statuses;
 }
