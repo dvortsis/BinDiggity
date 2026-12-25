@@ -2,12 +2,15 @@ import { useEffect, useId, useMemo, useRef, useState, type DragEvent } from "rea
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NewsgroupDto, ProviderDto } from "../contracts";
 import { openMenu } from "./contextMenu";
-import { busyGroups, crawlsByGroup, groupCrawlState, type GroupCrawlState } from "./groupCrawlState";
+import { busyGroups, crawlOf, crawlsByGroup, groupCrawlState, inFilter, type GroupFilter } from "./groupCrawlState";
 import { GroupDirectory } from "./GroupDirectory";
-import { GroupHead } from "./GroupHead";
-import { GroupPanel } from "./GroupPanel";
+import { GroupPanel, type GroupTab } from "./GroupPanel";
+import { GroupRow } from "./GroupRow";
 import { GroupRemoval, type RemovalChoice } from "./GroupRemoval";
-import { ArrowDownIcon, ArrowUpIcon, ChevronUpIcon, CloseIcon, CompassIcon, PauseIcon, PlayIcon, SlidersIcon, SortIcon, TrashIcon } from "./Icons";
+import { ArrowDownIcon, ArrowUpIcon, ChevronUpIcon, ClockIcon, CloseIcon, CompassIcon, PauseIcon, PlayIcon, RefreshIcon, SlidersIcon, SortIcon, TrashIcon } from "./Icons";
+import { isDownloadJob, JobList } from "./JobList";
+import { PillSelect } from "./PillSelect";
+import { useStored } from "./stored";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { useOperation } from "./FileDetails";
 import { ReadStatus, useResource } from "./WorkspacePanels";
@@ -19,8 +22,14 @@ interface Props {
   client: ApiClient;
   providers: ProviderDto[] | null;
   groups: NewsgroupDto[] | null;
-  /** Everything in the queue, for the progress of each newsgroup. */
+  /** All jobs, for the crawls of each newsgroup. */
   jobs: DurableJobDto[] | null;
+  jobsError?: string;
+  jobsStale?: boolean;
+  jobsBusy?: boolean;
+  reconcileJob?: (job: DurableJobDto) => void;
+  /** Shows this crawl in the list of all crawls. */
+  focusJob?: DecimalId | null;
   error: string;
   refresh: () => void;
   onJobChanged: () => void;
@@ -31,48 +40,74 @@ interface Props {
   onBrowse: (id: DecimalId) => void;
   onProviders: () => void;
   onSettings: (tab: "Automation" | "Storage") => void;
-  onTransfers: (id: DecimalId) => void;
 }
 
 const REFRESH_MS = 15_000;
+const FILES_MS = 5_000;
 const AT_ONCE = [1, 2, 3, 4, 5, 6, 8, 10, 15, 20];
+const TABS = ["catalog", "crawls", "directory"] as const;
+type Tab = typeof TABS[number];
+const TAB_NAMES: Record<Tab, string> = { catalog: "Your groups", crawls: "All crawls", directory: "Find groups" };
+const FILTERS: ReadonlyArray<[GroupFilter, string]> = [["all", "All"], ["crawling", "Crawling"], ["waiting", "Waiting"], ["stopped", "Stopped"], ["attention", "Problems"]];
+const SORTS = { order: "Crawl order", name: "Name", files: "Most files" } as const;
+type Sort = keyof typeof SORTS;
+const noop = () => {};
 
-export function NewsgroupsView({ client, providers, groups, jobs, error, refresh, onJobChanged, initialGroup = "", initialProvider, onBrowse, onProviders, onSettings, onTransfers, onGroupRemoved, onStatus, onUndoNotice }: Props) {
-  const [tab, setTab] = useState<"catalog" | "directory">(initialProvider ? "directory" : "catalog");
+export function NewsgroupsView({ client, providers, groups, jobs, error, refresh, onJobChanged, jobsError = "", jobsStale = false, jobsBusy = false, reconcileJob = noop, focusJob = null, initialGroup = "", initialProvider, onBrowse, onProviders, onSettings, onGroupRemoved, onStatus, onUndoNotice }: Props) {
+  const [tab, setTab] = useState<Tab>(initialProvider ? "directory" : focusJob ? "crawls" : "catalog");
+  useEffect(() => { if (focusJob) setTab("crawls"); }, [focusJob]);
   const id = useId();
-  const catalogTab = useRef<HTMLButtonElement>(null);
-  const directoryTab = useRef<HTMLButtonElement>(null);
-  function selectTab(next: typeof tab) {
+  const tabs = useRef<HTMLDivElement>(null);
+  function selectTab(next: Tab) {
     setTab(next);
-    (next === "catalog" ? catalogTab : directoryTab).current?.focus();
+    tabs.current?.querySelectorAll<HTMLButtonElement>("[role=tab]")[TABS.indexOf(next)].focus();
   }
   const localUndo = useUndoNotice();
   const [status, setStatus] = useState("");
   const [remove, setRemove] = useState<NewsgroupDto | null>(null);
   const [search, setSearch] = useState("");
-  const [open, setOpen] = useState(initialGroup);
+  const [filter, setFilter] = useState<GroupFilter>("all");
+  const [sort, setSort] = useStored<Sort>("bindiggity.groupSort", stored => stored && stored in SORTS ? stored as Sort : "order");
+  /** The newsgroup whose panel is open, and what it shows. */
+  const [open, setOpen] = useState<{ name: string; tab: GroupTab; job?: DecimalId } | null>(initialGroup ? { name: initialGroup, tab: "Settings" } : null);
   const [ordering, setOrdering] = useState(false);
   const op = useOperation();
   const { data: schedule, refresh: refreshSchedule, setData: setSchedule } = useResource(() => client.getWorkSchedule());
   const crawls = useMemo(() => crawlsByGroup(jobs), [jobs]);
   const busy = busyGroups(crawls);
   // Read again when a crawl begins or ends, because that is when a newsgroup's own state changes.
-  const crawlStates = [...crawls.values()].flat().map(job => job.job_id + job.state).join();
+  const crawlStates = useMemo(() => [...crawls.values()].flat().map(job => job.job_id + job.state).join(), [crawls]);
   useEffect(() => {
     if (groups) void refreshSchedule();
     const timer = window.setInterval(() => { if (!document.hidden) void refreshSchedule(); }, REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [refreshSchedule, groups, crawlStates]);
 
+  // The number of files grows while a crawl runs.
+  const latestRefresh = useRef(refresh);
+  latestRefresh.current = refresh;
+  useEffect(() => {
+    if (!busy) return;
+    const timer = window.setInterval(() => { if (!document.hidden) latestRefresh.current(); }, FILES_MS);
+    return () => window.clearInterval(timer);
+  }, [busy > 0]);
+
   const active = providers?.filter(p => p.role !== "disabled") ?? [];
   const term = search.trim().toLowerCase();
   const places = new Map(schedule?.crawl_order.map((group, index) => [group, index]));
   // The server lists the followed ones in the order in which it crawls them.
-  const sorted = groups && [...groups].sort((a, b) => Number(b.followed) - Number(a.followed) ||
+  const inOrder = groups && [...groups].sort((a, b) => Number(b.followed) - Number(a.followed) ||
     (places.get(a.group_id) ?? places.size) - (places.get(b.group_id) ?? places.size));
-  const followed = sorted?.filter(g => g.followed) ?? [];
-  const visible = (ordering ? followed : sorted)?.filter(g => ordering || g.group_name.toLowerCase().includes(term) ||
-    g.description?.toLowerCase().includes(term) || g.group_id === term.replace(/^#/, ""));
+  const sorted = inOrder && (sort === "order" ? inOrder : [...inOrder].sort((a, b) => Number(b.followed) - Number(a.followed) ||
+    (sort === "files" ? (b.catalog_stats?.total_files ?? 0) - (a.catalog_stats?.total_files ?? 0) : 0) || a.group_name.localeCompare(b.group_name)));
+  const followed = inOrder?.filter(g => g.followed) ?? [];
+  const states = useMemo(() => new Map(groups?.map(g => [g.group_id, groupCrawlState(g, crawls.get(g.group_id) ?? [], schedule, providers, busy)])),
+    [groups, crawls, schedule, providers, busy]);
+  const visible = sorted?.filter(g => inFilter(states.get(g.group_id)!, filter) && (g.group_name.toLowerCase().includes(term) ||
+    g.description?.toLowerCase().includes(term) || g.group_id === term.replace(/^#/, "")));
+  /** The provider that a crawl reads from: each one numbers its posts in its own way. */
+  const endpoints = useMemo(() => new Map(schedule?.groups.flatMap(g => g.sources.map(source => [source.epoch_id, source.endpoint_id] as const))), [schedule]);
+  const providerOf = (job: DurableJobDto) => providers?.find(p => p.endpoint_id === endpoints.get(crawlOf(job).epoch_id ?? null))?.name;
 
   const say = onStatus ?? setStatus;
   // During a crawl the answer can take some seconds. The button says what it is doing, and those of the other newsgroups go on working.
@@ -93,6 +128,14 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
       setSchedule(await client.startGroup(g.group_id));
     }
     onJobChanged();
+  }
+  const [retrying, setRetrying] = useState<DecimalId | null>(null);
+  async function retry(g: NewsgroupDto) {
+    setFailure("");
+    setRetrying(g.group_id);
+    try { for (const job of states.get(g.group_id)!.failed) reconcileJob((await client.retryJob(job.job_id)).job); }
+    catch (error) { setFailure(`${g.group_name}: ${errorText(error, "The crawl could not be started again.")}`); }
+    finally { setRetrying(null); onJobChanged(); }
   }
   const [removing, setRemoving] = useState<ReadonlySet<DecimalId>>(new Set());
   async function removeGroup(g: NewsgroupDto, choice: RemovalChoice) {
@@ -150,47 +193,56 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
 
   return <div className="groups-view">
     <ReadStatus error={error} retry={refresh} loading={!providers || !groups} />
-    <div role="tablist" aria-label="Newsgroups" className="tablist section-tabs" onKeyDown={event => {
+    <div role="tablist" aria-label="Newsgroups" className="tablist section-tabs" ref={tabs} onKeyDown={event => {
       if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      const at = TABS.indexOf(tab);
+      const to = ({ ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: TABS.length - 1 } as Record<string, number>)[event.key];
+      if (to === undefined) return;
       event.preventDefault();
-      if (event.key === "Home") selectTab("catalog");
-      else if (event.key === "End") selectTab("directory");
-      else selectTab(tab === "catalog" ? "directory" : "catalog");
+      selectTab(TABS[(to + TABS.length) % TABS.length]);
     }}>
-      {(["catalog", "directory"] as const).map(key => <button key={key} id={id + key} role="tab"
-        ref={key === "catalog" ? catalogTab : directoryTab} aria-selected={tab === key} tabIndex={tab === key ? 0 : -1}
-        aria-controls={id + key + "-panel"} onClick={() => selectTab(key)}>
-        {key === "catalog" ? "Your groups" : "Find groups"}</button>)}
+      {TABS.map(key => <button key={key} id={id + key} role="tab" aria-selected={tab === key} tabIndex={tab === key ? 0 : -1}
+        aria-controls={id + key + "-panel"} onClick={() => selectTab(key)}>{TAB_NAMES[key]}</button>)}
     </div>
     <div role="tabpanel" hidden={tab !== "directory"} id={id + "directory-panel"} aria-labelledby={id + "directory"}>
       {tab === "directory" && <GroupDirectory {...{ client, initialProvider, refresh, onJobChanged, onBrowse, onProviders }} providers={active} onStatus={say} />}
     </div>
+    <div role="tabpanel" hidden={tab !== "crawls"} id={id + "crawls-panel"} aria-labelledby={id + "crawls"}>
+      {tab === "crawls" && <JobList {...{ client, focusJob, providerOf }} label="All crawls" jobs={jobs && jobs.filter(job => !isDownloadJob(job))} error={jobsError} stale={jobsStale}
+        busy={jobsBusy} refresh={onJobChanged} reconcile={reconcileJob} status={say} empty="Nothing has been crawled yet. Follow a newsgroup on the Find groups tab to begin." />}
+    </div>
     <div role="tabpanel" hidden={tab !== "catalog"} id={id + "catalog-panel"} aria-labelledby={id + "catalog"} className="groups-own">
     <section className="panel" aria-label="Your groups">
-      {(followed.length > 1 || (groups?.length ?? 0) > 5) && <div className="panel-toolbar group-toolbar">
-        {(groups?.length ?? 0) > 5 && !ordering && <label className="group-search field"><span className="visually-hidden">Search groups</span><input type="search" placeholder="Search your groups" value={search} onChange={e => setSearch(e.target.value)} /></label>}
-        {followed.length > 1 && <div className="crawl-plan">
-          {schedule && !ordering && <label>Groups crawled at once <select value={schedule.schedule.groups_at_once} title="The others wait for their turn. All of them share the connections of your accounts."
-            onChange={e => void crawlAtOnce(Number(e.target.value))}>{[...new Set([...AT_ONCE, schedule.schedule.groups_at_once])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n}</option>)}</select></label>}
-          <span className="muted">{places.size ? "From top to bottom." : ordering ? "Move the most important newsgroup to the top." : "They take turns."}</span>
-          {places.size > 0 && ordering && <button type="button" onClick={() => void reorder([])}>Take turns instead</button>}
-          <button type="button" className={ordering ? "primary-btn" : undefined} aria-pressed={ordering} onClick={() => setOrdering(!ordering)}>
-            {ordering ? "Done" : <><SortIcon size={16} />Crawl order…</>}</button></div>}
-      </div>}
+      {ordering ? <div className="queue-filters"><p className="muted">Move the most important newsgroup to the top. When a place is free, the first one that waits gets it.</p>
+        <div className="toolbar-end">{places.size > 0 && <button type="button" onClick={() => void reorder([])}>Take turns instead</button>}
+          <button type="button" className="primary-btn" aria-pressed={true} onClick={() => setOrdering(false)}>Done</button></div></div>
+        : (groups?.length ?? 0) > 1 && <div className="queue-filters">
+          <div className="segmented-control" role="group" aria-label="Show groups">{FILTERS.map(([key, label]) => {
+            const count = [...states.values()].filter(state => inFilter(state, key)).length;
+            return <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label}<span className="tab-count" data-zero={!count || undefined}>{count}</span></button>;
+          })}</div>
+          <div className="toolbar-end">
+            {groups!.length > 5 && <label className="group-search"><span className="visually-hidden">Search groups</span><input type="search" placeholder="Search your groups" value={search} onChange={e => setSearch(e.target.value)} /></label>}
+            <PillSelect label="Sort groups" text="Sort" value={sort} onChange={value => setSort(value as Sort)}>{Object.entries(SORTS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</PillSelect>
+            {schedule && followed.length > 1 && <PillSelect label="Groups crawled at once" text="At once" value={schedule.schedule.groups_at_once} onChange={value => void crawlAtOnce(Number(value))}>
+              {[...new Set([...AT_ONCE, schedule.schedule.groups_at_once])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n}</option>)}</PillSelect>}
+            {followed.length > 1 && <button type="button" title={places.size ? "Groups are crawled from top to bottom" : "Groups take turns until you put them in order"} onClick={() => setOrdering(true)}><SortIcon size={16} />Set order…</button>}
+          </div></div>}
       {(failure || op.error || orderError) && <p role="alert">{failure || op.error || orderError}</p>}
-      {visible && (ordering ? <CrawlOrder groups={followed} onOrder={reorder} />
-        : visible.length ? <ul className="member-list">{visible.map(g => {
-          if (g.removing || removing.has(g.group_id)) return <li key={g.group_id} className="group-row" aria-busy="true">
-            <GroupHead group={g} providers={providers}><div className="group-status"><span role="status">Removing…</span></div></GroupHead></li>;
-          const state = groupCrawlState(g, crawls.get(g.group_id) ?? [], schedule, providers, busy);
-          const expanded = open === g.group_name;
+      {ordering ? <CrawlOrder groups={followed} onOrder={reorder} />
+        : visible && (visible.length ? <ul className="member-list group-list">{visible.map(g => {
+          if (g.removing || removing.has(g.group_id)) return <li key={g.group_id} className="group-item" aria-busy="true">
+            <GroupRow group={g} providers={providers} state={null} onRetry={noop} retrying={false} /></li>;
+          const state = states.get(g.group_id)!;
+          const shown = open?.name === g.group_name ? open : null;
           const place = places.get(g.group_id);
-          const settings = () => setOpen(expanded ? "" : g.group_name);
-          return <li key={g.group_id} className="group-row" onContextMenu={event => openMenu(event, () => [
+          const settings = () => setOpen(shown ? null : { name: g.group_name, tab: "Settings" });
+          return <li key={g.group_id} className="group-item" data-open={!!shown || undefined} onContextMenu={event => openMenu(event, () => [
             { label: "Browse", icon: CompassIcon, run: () => onBrowse(g.group_id) },
             (state.active || active.length > 0) && { label: state.active ? "Stop" : "Start", icon: state.active ? PauseIcon : PlayIcon, disabled: toggling.has(g.group_id), run: () => toggle(g, state.active) },
-            { label: "Settings", icon: SlidersIcon, checked: expanded, run: settings },
+            state.failed.length > 0 && { label: "Try the failed crawl again", icon: RefreshIcon, run: () => retry(g) },
+            { label: "Settings", icon: SlidersIcon, checked: shown?.tab === "Settings", run: () => setOpen({ name: g.group_name, tab: "Settings" }) },
+            { label: "Crawls", icon: ClockIcon, checked: shown?.tab === "Crawls", run: () => setOpen({ name: g.group_name, tab: "Crawls" }) },
             "separator",
             g.followed && followed.length > 1 && { label: "Crawl first", icon: ArrowUpIcon, disabled: place === 0,
               run: () => reorder([g, ...followed.filter(other => other !== g)].map(other => other.group_id)) },
@@ -198,22 +250,23 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
             { label: g.followed ? "Unfollow" : "Follow", icon: g.followed ? CloseIcon : undefined, run: () => toggleFollow(g) },
             { label: "Remove…", icon: TrashIcon, danger: true, run: () => setRemove(g) },
           ], g.group_name)}>
-            <GroupHead group={g} providers={providers} place={place === undefined ? undefined : place + 1} onBrowse={() => onBrowse(g.group_id)}>
-              <CrawlStatus state={state} name={g.group_name} /></GroupHead>
-            <div className="row-actions">
+            <GroupRow group={g} providers={providers} place={place === undefined ? undefined : place + 1} state={state} onBrowse={() => onBrowse(g.group_id)}
+              onRetry={() => void retry(g)} retrying={retrying === g.group_id}>
               {(state.active || active.length > 0) && <button type="button" className="group-toggle" aria-label={(state.active ? "Stop " : g.followed ? "Start " : "Follow and start ") + g.group_name}
                 disabled={toggling.has(g.group_id)} onClick={() => void toggle(g, state.active)}>
                 {toggling.get(g.group_id) ?? (state.active ? <><PauseIcon size={16} />Stop</> : <><PlayIcon size={16} />{g.followed ? "Start" : "Follow and start"}</>)}</button>}
-              <button type="button" className="group-settings" aria-label={`${expanded ? "Close settings" : "Settings"} of ${g.group_name}`} aria-expanded={expanded} onClick={settings}>
-                {expanded ? <><ChevronUpIcon size={16} />Close</> : <><SlidersIcon size={16} />Settings</>}</button>
-            </div>
-            {expanded && <GroupPanel client={client} group={g} providers={active} schedule={schedule} onSchedule={setSchedule} {...{ refresh, onJobChanged, onTransfers, onSettings }}>
+              <button type="button" className="group-settings" aria-label={`${shown ? "Close settings" : "Settings"} of ${g.group_name}`} aria-expanded={!!shown} onClick={settings}>
+                {shown ? <><ChevronUpIcon size={16} />Close</> : <><SlidersIcon size={16} />Settings</>}</button>
+            </GroupRow>
+            {shown && <GroupPanel client={client} group={g} providers={active} schedule={schedule} onSchedule={setSchedule} {...{ refresh, onJobChanged, onSettings, providerOf, reconcileJob }}
+              onStatus={say} tab={shown.tab} onTab={(tab, job) => setOpen({ name: g.group_name, tab, job })} focusJob={shown.job} crawls={crawls.get(g.group_id) ?? []} onAllCrawls={() => selectTab("crawls")}>
               <button type="button" className="quiet-btn" aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy}
                 onClick={() => void toggleFollow(g)}>{g.followed ? "Unfollow" : "Follow"}</button>
               <button type="button" className="quiet-btn" data-danger aria-label={"Remove " + g.group_name} onClick={event => { event.currentTarget.focus(); setRemove(g); }}>Remove…</button>
             </GroupPanel>}
           </li>;
-        })}</ul> : <p className="empty-note">{groups?.length ? "No group matches." : "No groups yet. Find one, or add one by name, on the Find groups tab."}</p>)}
+        })}</ul> : groups?.length ? <div className="empty-note"><p>No group matches.</p><button type="button" onClick={() => { setFilter("all"); setSearch(""); }}>Show all</button></div>
+          : <p className="empty-note">No groups yet. Find one, or add one by name, on the Find groups tab.</p>)}
       {groups?.length === 0 && (active.length ? <button className="primary-btn" onClick={() => selectTab("directory")}>Find groups</button>
         : providers && <button className="primary-btn" onClick={onProviders}>Add a provider first</button>)}
     </section>
@@ -222,23 +275,6 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
     {localUndo.toast}
     {status && <p role="status">{status}</p>}
     </div>;
-}
-
-/** All crawls of a newsgroup as one line, with a bar while there is something to measure. */
-function CrawlStatus({ state, name }: { state: GroupCrawlState; name: string }) {
-  const { progress, found, text, problem, back, covered, waiting } = state;
-  const percent = progress?.total ? Math.floor(Math.min(1, progress.done / progress.total) * 100) : null;
-  const read = progress && (progress.done > 0 || percent !== null) && (percent === null ? `${progress.done.toLocaleString()} headers`
-    : `${percent}%, ${progress.done.toLocaleString()} of ${progress.total!.toLocaleString()} headers`);
-  if (!text && !problem && !back && !covered) return null;
-  return <div className="group-status">
-    {progress && <progress value={percent ?? undefined} max={100} aria-label={`Crawl of ${name}`} />}
-    <span>{[text, read].filter(Boolean).join(": ")}{waiting && `, ${waiting}`}</span>
-    {found && <span>{found}</span>}
-    {problem && <span className="group-problem">{problem}</span>}
-    {back && <span>{back}</span>}
-    {covered && <span>{covered}</span>}
-  </div>;
 }
 
 /** The followed newsgroups to put in order, by dragging or with the buttons. Each move is saved at once. */

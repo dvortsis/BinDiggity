@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { ApiClient, ApiError } from "../api";
 import type { DirectoryGroupEntryDto, DirectorySearchPageDto, DurableJobDto, NewsgroupDto, ProviderDto, WorkScheduleResponse } from "../contracts";
 import { workSchedule } from "../test-fixtures";
@@ -32,7 +32,7 @@ const crawlJob = (state: DurableJobDto["state"], done: number, total: number | n
 
 function mount(client: ApiClient, catalogGroup: NewsgroupDto | NewsgroupDto[] = group, jobs: DurableJobDto[] = []) {
   const callbacks = { refresh: vi.fn(), onJobChanged: vi.fn(), onGroupRemoved: vi.fn(), onStatus: vi.fn(),
-    onBrowse: vi.fn(), onProviders: vi.fn(), onTransfers: vi.fn(), onSettings: vi.fn() };
+    onBrowse: vi.fn(), onProviders: vi.fn(), onSettings: vi.fn() };
   act(() => root.render(<NewsgroupsView {...callbacks} client={client} groups={[catalogGroup].flat()} providers={[provider]} jobs={jobs} error="" />));
   return callbacks;
 }
@@ -84,13 +84,17 @@ async function openCrawlOptions(followed = true) {
     failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
   const callbacks = mount(client, { ...group, followed });
   await click("Settings");
+  await click("Crawl more");
   return { create, enqueue, estimate, callbacks };
 }
 
 it("counts the new files of all running crawls of a group in its row", () => {
   const found = (outcome: object) => ({ ...crawlJob("running", 50, 100), payload_json: JSON.stringify({ group_id: "7", outcome }) });
-  mount(new ApiClient(), group, [found({ headers: 50, photos: 1200, videos: 3 }), found({ headers: 50, photos: 40 })]);
-  expect(host.querySelector(".group-status")!.textContent).toContain("1,240 new photos, 3 new videos");
+  mount(new ApiClient(), { ...group, catalog_stats: { photos: 5000, videos: 9, archives: 1, unidentified: 0, total_files: 5010 } }, [found({ headers: 50, photos: 1200, videos: 3 }), found({ headers: 50, photos: 40 })]);
+  const counts = Array.from(host.querySelectorAll(".group-files > li"), kind => kind.textContent);
+  expect(counts[0]).toContain("+1,240 new");
+  expect(counts[1]).toContain("+3 new");
+  expect(counts[2]).not.toContain("new");
 });
 
 it("queues the selected recent window and full group on the confirmed epoch", async () => {
@@ -100,7 +104,7 @@ it("queues the selected recent window and full group on the confirmed epoch", as
   await click("Crawl now");
   expect(button("Crawl now").disabled).toBe(true);
   changeCrawlOption("What to crawl", "full");
-  expect(host.textContent).not.toContain("Show in Queue");
+  expect(host.textContent).not.toContain("Show this crawl");
   await click("Crawl now");
   expect(enqueue.mock.calls).toEqual([
     [{ kind: "header_crawl", payload: { ...crawlIds, initial_window: 250000 } }],
@@ -114,6 +118,7 @@ it("says why the size of a crawl is unknown", async () => {
   vi.spyOn(client, "estimateCrawl").mockRejectedValue(new ApiError(503, "Offline mode is on. Turn it off, then try again."));
   mount(client, group);
   await click("Settings");
+  await click("Crawl more");
   await act(async () => { await new Promise(done => setTimeout(done, 550)); });
   expect(host.textContent).toContain("The size is unknown. Offline mode is on.");
 });
@@ -141,7 +146,7 @@ it("asks before a very large crawl and sends the size that was confirmed", async
     [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0, confirmed_headers: huge.headers } }],
   ]);
   expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
-  expect(host.textContent).toContain("Show in Queue");
+  expect(host.textContent).toContain("Show this crawl");
   expect(host.textContent).not.toContain("174,200,000,000 headers");
 });
 
@@ -224,25 +229,27 @@ it("blocks invalid custom ranges before following and queues inclusive bounds", 
 
 it("queues older headers directly for a followed group with the selected count", async () => {
   const { create, enqueue } = await openCrawlOptions();
-  changeCrawlOption("Load older posts", "1000000");
-  await click("Crawl older headers");
+  changeCrawlOption("What to crawl", "older");
+  changeCrawlOption("How many", "1000000");
+  await click("Crawl now");
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: group.group_name, followed: true });
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, direction: "backward", backfill_count: 1000000 } }]]);
 });
 
 it("allows a default backfill immediately after following and queuing a forward crawl", async () => {
   const { create, enqueue, callbacks } = await openCrawlOptions(false);
-  expect(host.textContent).not.toContain("Crawl older headers");
+  expect(host.textContent).not.toContain("Older posts only");
   await click("Follow and crawl");
-  await click("Crawl older headers");
+  changeCrawlOption("What to crawl", "older");
+  await click("Crawl now");
   expect(enqueue.mock.calls).toEqual([
     [{ kind: "header_crawl", payload: { ...crawlIds, initial_window: 50000 } }],
     [{ kind: "header_crawl", payload: { ...crawlIds, direction: "backward", backfill_count: 50000 } }],
   ]);
   expect(create).toHaveBeenCalledOnce();
   expect(callbacks.onJobChanged).toHaveBeenCalledTimes(2);
-  await click("Show in Queue");
-  expect(callbacks.onTransfers).toHaveBeenCalledWith("19");
+  await click("Show this crawl");
+  expect(host.querySelector('.group-panel [aria-selected="true"]')!.textContent).toBe("Crawls");
 });
 
 it("syncs descriptions only after the user opts in", async () => {
@@ -391,7 +398,7 @@ it("shows all crawls of a group as one and stops them together", async () => {
     crawlJob("running", 5, 10, "8"), crawlJob("running", 7, 10, "7", "file_download")]);
   await settle();
   const status = host.querySelector(".group-status")!;
-  expect(status.textContent).toContain("15%, 300 of 2,000 headers");
+  expect(status.textContent).toContain("15% · 300 of 2,000 headers");
   expect(status.textContent).toContain("1 crawl waiting");
   expect(status.querySelector("progress")!.value).toBe(15);
   await press("Stop alt.photos");
@@ -410,7 +417,7 @@ it("starts a stopped group and says why a started one waits", async () => {
   expect(host.querySelector(".group-status")!.textContent).toBe("Stopped");
   await press("Start alt.photos");
   expect(start).toHaveBeenCalledWith("7");
-  expect(host.querySelector(".group-status")!.textContent).toBe("Stopped because the disk is almost full.");
+  expect(host.querySelector(".group-status")!.textContent).toBe("WaitingStopped because the disk is almost full.");
   labelled("Stop alt.photos");
 });
 
@@ -429,7 +436,7 @@ it("stops one group for the chosen time and starts it again (AID-018)", async ()
     lengths.dispatchEvent(new Event("change", { bubbles: true }));
   });
   expect(stop).toHaveBeenCalledWith({ scope: "group", id: "7" }, 60);
-  expect(host.querySelector(".group-status")!.textContent).toMatch(/^Stopped until .+/);
+  expect(host.querySelector(".group-status")!.textContent).toMatch(/^StoppedUntil .+/);
   await press("Start alt.photos");
   expect(start).toHaveBeenCalledWith("7");
   expect(host.querySelector(".group-status")!.textContent).toBe("Starting");
@@ -451,7 +458,7 @@ it("joins how far each provider was read, and names the one that failed", async 
   const days = [Date.UTC(2023, 5, 5, 12), Date.UTC(2024, 2, 3, 12)].map(time => formatDay(time / 1000));
   expect(status.textContent).toContain(`Crawled back to ${days[0]} at Primary and ${days[1]}`);
   await click("Settings");
-  const sources = Array.from(host.querySelectorAll(".group-sources dd"), dd => dd.textContent);
+  const sources = Array.from(host.querySelectorAll(".group-sources > li > p:not(.group-problem)"), facts => facts.textContent);
   expect(sources[0]).toContain(`Crawled back to ${days[0]} · 42% of the newsgroup read`);
   expect(sources[1]).toContain(`Crawled back to ${days[1]} · 8% of the newsgroup read`);
 });
@@ -489,7 +496,7 @@ it("puts the groups in crawl order and lets them take turns again", async () => 
   const order = vi.spyOn(client, "updateCrawlOrder").mockImplementation(async crawl_order => ({ ...workSchedule, crawl_order }));
   mount(client, groups);
   await settle();
-  await click("Crawl order…");
+  await click("Set order…");
   await press("Move alt.g8 up");
   expect(order).toHaveBeenLastCalledWith(["8", "7", "9"]);
   expect(document.activeElement).toBe(labelled("Move alt.g8 down"));
@@ -498,7 +505,7 @@ it("puts the groups in crawl order and lets them take turns again", async () => 
   expect(Array.from(host.querySelectorAll(".order-list strong"), e => e.textContent)).toEqual(["alt.g9", "alt.g8", "alt.g7"]);
   await click("Done");
   expect(Array.from(host.querySelectorAll(".group-place"), e => e.textContent)).toEqual(["1", "2", "3"]);
-  await click("Crawl order…");
+  await click("Set order…");
   await click("Take turns instead");
   expect(order).toHaveBeenLastCalledWith([]);
 });
@@ -532,7 +539,11 @@ it("lets you choose how many groups are crawled at once, and says that the other
   await settle();
   const status = () => host.querySelectorAll(".group-status")[1].textContent;
   expect(status()).toContain("Starting");
-  await act(async () => changeCrawlOption("Groups crawled at once", "1"));
+  await act(async () => {
+    const atOnce = labelled("Groups crawled at once") as HTMLSelectElement;
+    atOnce.value = "1";
+    atOnce.dispatchEvent(new Event("change", { bubbles: true }));
+  });
   expect(save).toHaveBeenCalledWith(1);
   expect(status()).toContain("Waiting for its turn");
 });
@@ -548,7 +559,7 @@ it("crawls a group only from the accounts chosen for it", async () => {
   await click("Settings");
   await act(async () => checkbox("Provider 4").click());
   expect(save).toHaveBeenLastCalledWith("7", { ...plan.settings, providers: ["3"] });
-  expect(host.querySelectorAll(".group-sources dd")[1].textContent).toContain("Not crawled from here");
+  expect(host.querySelectorAll(".group-sources > li > p")[1].textContent).toContain("Not crawled from here");
   // One account has to stay.
   expect(checkbox("Primary").disabled).toBe(true);
   await act(async () => checkbox("Provider 4").click());
@@ -573,7 +584,7 @@ it("removes a large group without counting it first", async () => {
     const count = vi.spyOn(client, "planGroupRemoval").mockReturnValue(new Promise(() => {}));
     let removed!: () => void;
     const remove = vi.spyOn(client, "removeGroup").mockReturnValue(new Promise((_, reject) => { removed = () => reject(new Error("The drive is full.")); }));
-    mount(client, { ...group, catalog_stats: { total_files: 2_000_000 } as never });
+    mount(client, { ...group, catalog_stats: { photos: 2_000_000, videos: 0, archives: 0, unidentified: 0, total_files: 2_000_000 } });
     await click("Settings");
     await click("Remove…");
     expect(count).not.toHaveBeenCalled();
@@ -584,10 +595,10 @@ it("removes a large group without counting it first", async () => {
     await click("Remove group");
     expect(remove).toHaveBeenCalledWith("7", { confirmed: true, delete_local_copies: true, override_protections: false });
     expect(host.querySelector("dialog")).toBeNull();
-    expect(host.querySelector(".group-row")!.textContent).toContain("Removing…");
+    expect(host.querySelector(".group-main")!.textContent).toContain("Removing…");
     await act(async () => removed());
     expect(host.querySelector('[role="alert"]')!.textContent).toBe("alt.photos: The drive is full.");
-    expect(host.querySelector(".group-row")!.textContent).not.toContain("Removing…");
+    expect(host.querySelector(".group-main")!.textContent).not.toContain("Removing…");
   });
 });
 
@@ -647,4 +658,99 @@ it("reviews exact removal metrics and confirms with both deletion options off by
     expect(callbacks.onGroupRemoved).toHaveBeenCalledOnce();
     expect(callbacks.onStatus).toHaveBeenCalledWith("Removed alt.photos.");
   });
+});
+
+const named = (id: string, group_name: string, files: number): NewsgroupDto => ({ group_id: id, group_name, followed: true,
+  catalog_stats: { photos: files, videos: 0, archives: 0, unidentified: 0, total_files: files } });
+const shownGroups = () => Array.from(host.querySelectorAll(".group-open"), open => open.lastChild!.textContent);
+const crawlFrom = (id: string, epoch: string, state: DurableJobDto["state"], more: Partial<DurableJobDto> = {}): DurableJobDto =>
+  ({ ...crawlJob(state, 10, 100), job_id: id, payload_json: JSON.stringify({ group_id: "7", group_name: "alt.photos", epoch_id: epoch, refresh: true }), ...more });
+
+it("shows only the groups in the chosen state, and says how many there are", async () => {
+  const client = new ApiClient();
+  withSchedule(client, { groups: [], schedule: { ...workSchedule.schedule, groups: { "9": { until_utc: null } } } });
+  mount(client, [named("7", "alt.a", 1), named("8", "alt.b", 1), named("9", "alt.c", 1)],
+    [crawlJob("running", 1, 10, "7"), { ...crawlJob("failed", 1, 10, "8"), last_error: "The provider refused the login." }]);
+  await settle();
+  const filters = host.querySelector('[aria-label="Show groups"]')!;
+  expect(Array.from(filters.children, filter => filter.textContent)).toEqual(["All3", "Crawling1", "Waiting0", "Stopped1", "Problems1"]);
+  await click("Crawling1");
+  expect(shownGroups()).toEqual(["alt.a"]);
+  await click("Stopped1");
+  expect(shownGroups()).toEqual(["alt.c"]);
+  await click("Problems1");
+  expect(shownGroups()).toEqual(["alt.b"]);
+  expect(host.querySelector(".group-problem")!.textContent).toContain("The provider refused the login.");
+  await click("Waiting0");
+  await click("Show all");
+  expect(shownGroups()).toHaveLength(3);
+});
+
+it("sorts the groups by name or number of files, and remembers it", async () => {
+  onTestFinished(() => localStorage.removeItem("bindiggity.groupSort"));
+  const client = new ApiClient();
+  withSchedule(client, { crawl_order: ["8", "7", "9"] });
+  mount(client, [named("7", "alt.a", 5), named("8", "alt.c", 9), named("9", "alt.b", 20)]);
+  await settle();
+  expect(shownGroups()).toEqual(["alt.c", "alt.a", "alt.b"]);
+  const sortBy = (value: string) => act(async () => {
+    const sort = labelled("Sort groups") as HTMLSelectElement;
+    sort.value = value;
+    sort.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await sortBy("name");
+  expect(shownGroups()).toEqual(["alt.a", "alt.b", "alt.c"]);
+  await sortBy("files");
+  expect(shownGroups()).toEqual(["alt.b", "alt.c", "alt.a"]);
+  expect(localStorage.getItem("bindiggity.groupSort")).toBe("files");
+});
+
+it("says which provider failed and why, and tries that crawl again from the row", async () => {
+  const client = new ApiClient();
+  withSchedule(client, { groups: [{ ...plan, sources: [{ ...source, epoch_id: "31" }] }] });
+  const retry = vi.spyOn(client, "retryJob").mockResolvedValue({ job: crawlFrom("12", "31", "queued"), changed: true });
+  const { onJobChanged } = mount(client, group, [
+    crawlFrom("11", "31", "failed", { last_error: "An older reason." }), crawlFrom("12", "31", "failed", { last_error: "The provider refused the login." }),
+    crawlFrom("9", "32", "failed"), crawlFrom("10", "32", "succeeded")]);
+  await settle();
+  expect(host.querySelector(".group-problem span")!.textContent).toBe("The last crawl from Primary failed. The provider refused the login.");
+  await press("Try the crawl of alt.photos again");
+  expect(retry.mock.calls).toEqual([["12"]]);
+  expect(onJobChanged).toHaveBeenCalledOnce();
+});
+
+it("does not call a crawl failed while a new one from the same provider is under way", async () => {
+  const client = new ApiClient();
+  const cadence = { interval_secs: 900, next_due_utc: 1, last_completed_utc: 1, last_new_articles: 3, error_streak: 1 };
+  withSchedule(client, { groups: [{ ...plan, sources: [{ ...source, epoch_id: "31", cadence: cadence as never }] }] });
+  mount(client, group, [crawlFrom("12", "31", "running")]);
+  await settle();
+  expect(host.querySelector(".group-status")!.textContent).toContain("Crawling");
+  expect(host.querySelector(".group-problem")).toBeNull();
+});
+
+it("lists the crawls of one group in its panel, and all of them without the downloads on their own tab", async () => {
+  const client = new ApiClient();
+  withSchedule(client, { groups: [{ ...plan, sources: [{ ...source, epoch_id: "31" }] }] });
+  const many = Array.from({ length: 11 }, (_, index) => crawlFrom(String(20 + index), "31", "succeeded", { created_at_utc: 20 + index, updated_at_utc: 20 + index }));
+  mount(client, group, [...many, crawlFrom("5", "31", "running"), { ...crawlJob("running", 1, 10, "8"), job_id: "6" },
+    { ...crawlJob("running", 1, 10, "7", "file_download"), job_id: "7" }]);
+  await settle();
+  await click("Settings");
+  await act(async () => Array.from(host.querySelectorAll<HTMLElement>(".group-panel [role=tab]"))[1].click());
+  const rows = (list = ".group-panel") => host.querySelectorAll(list + " .job-row");
+  expect(rows()).toHaveLength(10);
+  expect(rows()[0].textContent).toContain("New posts, then older ones");
+  expect(rows()[0].textContent).toContain("Primary");
+  expect(rows()[0].textContent).toContain("Running");
+  await click("Show all crawls");
+  expect(host.querySelector('[role="tab"][aria-selected="true"]')!.textContent).toBe("All crawls");
+  expect(rows('[role="tabpanel"]:not([hidden]) > .panel')).toHaveLength(13);
+});
+
+it("opens the list of all crawls at the crawl that was asked for", () => {
+  act(() => root.render(<NewsgroupsView client={new ApiClient()} groups={[group]} providers={[provider]} jobs={[crawlFrom("5", "31", "running")]} error="" focusJob="5"
+    refresh={vi.fn()} onJobChanged={vi.fn()} onBrowse={vi.fn()} onProviders={vi.fn()} onSettings={vi.fn()} />));
+  expect(host.querySelector('[role="tab"][aria-selected="true"]')!.textContent).toBe("All crawls");
+  expect(document.activeElement!.closest(".job-row")!.textContent).toContain("alt.photos");
 });

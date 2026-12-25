@@ -1783,7 +1783,7 @@ describe("reversible and confirmed workspace actions", () => {
     await flushAsync();
     for (const id of ["10", "11"]) await clickAndFlush(byLabel(root, "Select set Set " + id));
     await confirm("Merge sets…", "Confirm merge", "/api/v1/sets/merge", {target_set_id: "10", source_set_ids: ["11"]});
-    await openSection(root, "Queue");
+    await clickAndFlush(button(await openSection(root, "Groups"), "All crawls"));
     await confirm("Cancel", "Confirm Cancel job", "/api/v1/jobs/88/cancel", {});
     expect(root.querySelector(".job-list")?.textContent).toContain("Cancelled");
   });
@@ -1976,10 +1976,11 @@ describe("provider and newsgroup configuration", () => {
     await flushAsync();
     const view = await openSection(root, "Groups");
     await clickAndFlush(button(view, "Settings"));
+    await clickAndFlush(button(view, "Crawl more"));
     await clickAndFlush(button(view, "Crawl now"));
     expect(view.textContent).toContain("Retry crawl");
     await clickAndFlush(button(view, "Crawl now"));
-    expect(view.textContent).toContain("Show in Queue");
+    expect(view.textContent).toContain("Show this crawl");
     const posts = requests.mock.calls.filter(([, init]) => init.method === "POST");
     expect(posts.filter(([url]) => url.endsWith("/groups"))).toHaveLength(1);
     const payload = { group_id: "7", group_name: "alt.test.photos", epoch_id: "91", refresh: true };

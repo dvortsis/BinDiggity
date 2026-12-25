@@ -117,34 +117,111 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-open:focus-visible { outline: 0; }
 .group-open:focus-visible::after { outline: 2px solid var(--accent); outline-offset: 2px; }
 .group-place { min-width: 1.75em; padding: 0 .4em; border-radius: 999px; background: var(--surface-alt); color: var(--muted); font-size: .8125rem; font-variant-numeric: tabular-nums; text-align: center; }
-.group-status { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-4); font-size: .85rem; font-variant-numeric: tabular-nums; }
-.group-status > progress { flex: 0 1 12rem; min-width: 6rem; height: 6px; accent-color: var(--accent); }
-.group-status > span + span:not(.group-problem) { color: var(--muted); }
-.group-problem { color: var(--danger); }
-.group-toggle { min-width: 5.5rem; }
+/* Your newsgroups. One grid for the whole list, so that states, files and buttons line up from row to row. */
+.group-list > .group-item:is(li) { padding: 0; }
+.group-main { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2) var(--space-6); align-items: center; padding: var(--space-3); border-radius: var(--control-radius); }
+.group-main:hover { background: var(--surface-alt); }
+.group-main > .group-identity { font-size: 1rem; }
+.group-main .group-name { font-weight: 600; }
+.panel .group-main p { margin: 0; }
+.group-origin { color: var(--muted); font-size: .8125rem; }
+.group-origin:empty { display: none; }
+.group-main > .row-actions { position: relative; z-index: 1; }
+.group-status { display: grid; gap: var(--space-1); min-width: 0; font-size: .85rem; font-variant-numeric: tabular-nums; }
+.group-status .state-pill { justify-self: start; text-transform: none; }
+.group-now { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); }
+.group-progress { display: grid; gap: 2px; }
+.group-progress > progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.group-reach { color: var(--muted); font-size: .8125rem; }
+.group-problem { display: flex; flex-wrap: wrap; align-items: start; gap: 2px var(--space-2); color: var(--danger); font-size: .8125rem; }
+.group-problem > svg { flex: none; margin-block-start: 3px; }
+.group-problem > span { flex: 1 1 10rem; min-width: 0; }
+.group-problem > .link-button { position: relative; z-index: 1; }
+.group-files { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 var(--space-3); margin: 0; padding: 0; list-style: none; font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.group-files > li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 6px; }
+.group-files svg { color: var(--muted); }
+.group-files b { font-size: .9375rem; font-weight: 600; }
+.group-files > li > :is(span, small) { grid-column: 2; }
+.group-files > li > span { color: var(--muted); }
+.group-files small { color: var(--accent-soft-text); font-size: .75rem; font-weight: 600; }
+.group-files > li[data-none] :is(b, svg) { color: var(--muted); font-weight: 400; opacity: .7; }
+.group-files-none { color: var(--muted); font-size: .8125rem; }
+.group-files :is(b, span, small) { white-space: nowrap; }
+@container canvas (width < 70rem) {
+  .group-files { grid-template-columns: repeat(4, auto); justify-content: space-between; }
+  .group-files > li { grid-template-columns: minmax(0, 1fr); }
+  .group-files > li > :is(span, small) { grid-column: 1; }
+  .group-files svg { display: none; }
+}
+@container canvas (width >= 44rem) {
+  .group-main { grid-template: auto 1fr / minmax(0, 1fr) minmax(0, 17rem) auto; }
+  .group-main > .group-status { grid-area: 1 / 2 / span 2 / auto; }
+  .group-main > :is(.group-files, .group-files-none) { grid-area: 2 / 1; align-self: start; max-width: 24rem; }
+  .group-main > .row-actions { grid-area: 1 / 3 / span 2 / auto; flex-wrap: nowrap; justify-content: flex-end; }
+}
+@container canvas (width >= 70rem) {
+  .group-main { grid-template: auto / minmax(11rem, 1fr) minmax(17rem, 1fr) minmax(22rem, 1fr) auto; }
+  .group-main > .group-status, .group-main > :is(.group-files, .group-files-none), .group-main > .row-actions { grid-area: auto; align-self: center; max-width: none; }
+}
+.group-toggle { min-width: 6rem; }
 /* As wide open as closed, so that a second click lands on it again. */
 .group-settings { min-width: 6.75rem; }
-.group-sources + .muted { font-size: .875rem; }
-.crawl-plan > label { display: inline-flex; align-items: center; gap: var(--space-2); margin: 0; }
-.group-toolbar { justify-content: space-between; margin-block-end: var(--space-3); }
-.group-toolbar > .group-search { flex: 1 1 14rem; margin-block-end: 0; }
-.crawl-plan { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); margin-inline-start: auto; font-size: .875rem; }
+.queue-filters > .segmented-control { min-width: 0; }
+.queue-filters > .toolbar-end { flex-wrap: wrap; }
+.queue-filters .group-search { flex: 1 1 11rem; max-width: 16rem; margin: 0; }
+@container canvas (width < 48rem) {
+  .queue-filters > .segmented-control { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; }
+  .queue-filters > .segmented-control > button { flex: none; }
+}
+/* On a phone a job's name gets the whole width, and its state goes below it. */
+@container canvas (width < 30rem) {
+  .job-row > .job-identity { grid-column: 2 / -1; }
+  .job-row > .state-pill { grid-column: 2; justify-self: start; }
+  .job-row > .job-kind-icon { align-self: start; }
+}
+/* A crawl has more to say about itself than about its name. */
+@container canvas (width >= 56rem) { .groups-view .job-list { grid-template-columns: 36px minmax(13rem, 1fr) auto minmax(0, 1.2fr) auto; } }
 .order-list { list-style: none; padding: 0; }
 .order-list > li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding-block: var(--space-2); cursor: grab; }
 .order-list > li > strong { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
 .order-list > li[data-dragged] { opacity: .5; }
 .order-list > li[data-over] { box-shadow: inset 0 0 0 2px var(--accent); }
 /* What belongs to one newsgroup, opened under its row. */
-.group-panel { display: grid; gap: var(--space-4); margin-block-start: var(--space-2); padding: var(--space-4); border-radius: var(--control-radius); background: var(--surface-alt); }
-.group-panel > section > h3 { margin: 0 0 var(--space-2); font-size: .9375rem; }
-.group-panel .field-row { align-items: end; }
-.group-panel form > p { margin-block-start: var(--space-2); font-size: .875rem; }
+.group-list > .group-item[data-open] { margin-block: var(--space-2); border: 1px solid var(--border); border-radius: var(--control-radius); overflow: clip; }
+.group-list > .group-item[data-open] + .group-item:not([data-open]) { border-block-start: 0; }
+.group-item[data-open] > .group-main { border-radius: 0; background: var(--surface-alt); }
+.group-panel { padding: 0 var(--space-4) var(--space-4); }
+.group-panel .section-tabs button { min-height: 40px; font-size: .9rem; }
+.group-panel [role="tabpanel"] { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+.group-columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-6) var(--space-8); align-items: start; }
+@container canvas (width >= 64rem) { .group-columns:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.panel .group-panel h3 { margin: 0 0 var(--space-2); font-size: 1rem; }
 .group-panel .link-button { display: inline; padding: 0; }
+.group-panel :is(section, form, [role="tabpanel"]) > p.muted { margin: var(--space-3) 0 0; font-size: .875rem; }
+.group-panel .group-columns > .recrawl > p.muted { margin: 0; }
 .group-panel-footer { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding-block-start: var(--space-3); border-block-start: 1px solid var(--border-soft); }
-.group-sources { display: grid; gap: var(--space-1); margin: 0; font-size: .875rem; }
-.group-sources > div { display: flex; flex-wrap: wrap; gap: 0 var(--space-3); }
-.group-sources dt { min-width: 8rem; font-weight: 600; }
-.group-sources dd { margin: 0; color: var(--muted); }
+.group-panel-footer > .grow { flex: 1; }
+/* Settings one below the other: what it is and does on the left, its control on the right. */
+.setting-rows { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; border: 0; min-width: 0; }
+.setting-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-4); padding-block: var(--space-3); }
+.setting-row + .setting-row { border-block-start: 1px solid var(--border-soft); }
+.setting-row:first-child { padding-block-start: var(--space-1); }
+.setting-row > div { flex: 1 1 14rem; min-width: 0; }
+.setting-row :is(label, strong) { margin: 0; font-size: .9375rem; font-weight: 600; }
+.panel .setting-row p { margin: 0; color: var(--muted); font-size: .8125rem; }
+.panel .setting-row p[role="alert"] { padding: 0; border: 0; background: none; color: var(--danger); }
+.setting-row > select { width: 15.5rem; max-width: 100%; }
+.setting-row > .link-button { font-size: .875rem; }
+.setting-row input[type="number"] { width: 8.5rem; }
+.group-sources { display: grid; margin: 0; padding: 0; list-style: none; }
+.group-sources > li { display: grid; gap: var(--space-1); padding-block: var(--space-3); }
+.group-sources > li:first-child { padding-block-start: var(--space-1); }
+.group-sources > li + li { border-block-start: 1px solid var(--border-soft); }
+.group-sources :is(.check-row, strong) { margin: 0; font-size: .9375rem; font-weight: 600; }
+.panel .group-sources p { margin: 0; color: var(--muted); font-size: .8125rem; }
+.panel .group-sources .group-problem { color: var(--danger); }
+.group-sources progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.group-sources > li[data-off] progress { opacity: .5; }
 /* The directory is a long list to scan: one line of text, its size, and its actions. */
 .group-row-compact { position: relative; grid-template-columns: minmax(0, 1fr) 7.5rem 17rem; }
 @container canvas (width >= 68rem) {

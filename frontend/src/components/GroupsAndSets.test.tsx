@@ -166,7 +166,7 @@ const member = (id: number, content_type: "photos" | "archives" = "photos"): Set
 const drawer = (item: Parameters<typeof InspectorDrawer>[0]["item"], more = {}) => {
   const nothing = vi.fn();
   return <InspectorDrawer open client={client} item={item} contentType="photos" onClose={nothing} onViewer={nothing} onBrowseSet={nothing} onInspectSet={nothing}
-    onTransfers={nothing} onOpenQueue={nothing} onStatus={nothing} onRefresh={nothing} onUndoNotice={nothing} onViewJob={nothing} onProtect={nothing} onUnavailable={nothing} {...more} />;
+    onTransfers={nothing} onOpenQueue={nothing} onStatus={nothing} onRefresh={nothing} onUndoNotice={nothing} onViewJob={nothing} onViewCrawl={nothing} onProtect={nothing} onUnavailable={nothing} {...more} />;
 };
 const at = () => [host.querySelector(".slide-position")?.textContent, host.querySelector(".set-filmstrip [aria-pressed='true']")?.getAttribute("aria-label")];
 const press = (target: Element, key: string) => act(async () => { target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); });

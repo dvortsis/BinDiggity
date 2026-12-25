@@ -8,7 +8,7 @@ export function activeJob(job: DurableJobDto) { return job.state === "running" |
 type Downloads = Awaited<ReturnType<ApiClient["listDownloads"]>>;
 type ReadMode = "footer" | "full" | "poll";
 
-export function useTransfers(client: ApiClient, tab: TransferTab | null, downloadFilter: boolean, onGrouping: () => void, autoLoad = true) {
+export function useTransfers(client: ApiClient, tab: TransferTab | null, onGrouping: () => void, autoLoad = true) {
   const [jobs, setJobs] = useState<DurableJobDto[] | null>(null);
   const [downloads, setDownloads] = useState<Downloads | null>(null);
   const [jobError, setJobError] = useState("");
@@ -17,19 +17,19 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, downloa
   const snapshot = useRef<DurableJobDto[]>([]);
   const downloadJobs = useRef<DurableJobDto[]>([]);
   const request = useRef<(mode: ReadMode) => void>(() => {});
-  const context = useRef({ tab, downloadFilter, onGrouping });
-  context.current = { tab, downloadFilter, onGrouping };
+  const context = useRef({ tab, onGrouping });
+  context.current = { tab, onGrouping };
 
   useEffect(() => {
     let alive = true, inFlight = false, failures = 0, generation = 0;
     let pending = false, needsFooter = autoLoad;
     let timer: number | undefined;
     function resources(mode: ReadMode) {
-      const { tab, downloadFilter } = context.current;
+      const { tab } = context.current;
       const activeDownload = downloadJobs.current.some(activeJob) || snapshot.current.some(j => j.kind === "file_download" && activeJob(j));
       return {
         jobs: mode !== "poll" || tab === "Queue" || snapshot.current.some(activeJob) || activeDownload,
-        downloads: mode === "full" || tab === "Local copies" || (tab === "Queue" && downloadFilter) || activeDownload,
+        downloads: mode === "full" || tab === "Local copies" || activeDownload,
       };
     }
     async function read(mode: ReadMode) {
@@ -100,7 +100,7 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, downloa
       document.removeEventListener("visibilitychange", visibility);
     };
   }, [client, autoLoad]);
-  useEffect(() => { request.current(tab ? "full" : "poll"); }, [client, tab, downloadFilter]);
+  useEffect(() => { request.current(tab ? "full" : "poll"); }, [client, tab]);
 
   function reconcileJob(job: DurableJobDto) {
     const replace = (rows: DurableJobDto[]) => rows.map(previous => previous.job_id === job.job_id ? job : previous);

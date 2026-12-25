@@ -2,7 +2,7 @@ import type { ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NewsgroupDto, ProviderDto } from "../contracts";
 import type { WorkspaceSection } from "./AppShell";
 import { relativeAge } from "./FileDetails";
-import { jobFailureText, jobLabel, jobStateLabel, jobTitle } from "./TransfersView";
+import { isDownloadJob, jobFailureText, jobLabel, jobStateLabel, jobTitle } from "./JobList";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { BookmarkIcon, CheckCircleIcon, ChevronRightIcon, CompassIcon, DownloadIcon, GroupsIcon,
   LayersIcon, SavedViewsIcon, UploadIcon, ZapIcon } from "./Icons";
@@ -17,7 +17,7 @@ export interface HomeViewProps {
   offlineMode?: boolean;
   pauseAll?: boolean;
   onNavigate: (section: WorkspaceSection) => void;
-  onViewJob: (id: DecimalId) => void;
+  onViewJob: (job: DurableJobDto) => void;
   onProviders: () => void;
   onImportNzb: () => void;
 }
@@ -73,7 +73,7 @@ export function HomeView(props: HomeViewProps) {
         <header><span className="home-card-icon"><LayersIcon /></span><h2>Crawls</h2></header>
         <p className="home-figure">{show(crawls("running"))}<small> running · {show(crawls("queued"))} queued</small></p>
         <p className="muted">{props.jobsError || (props.pauseAll ? "Pause all is on. New work will not start." : "Crawls add new posts to your catalog.")}</p>
-        <button type="button" className="link-button" onClick={() => props.onNavigate("queue")}>Open Queue <ChevronRightIcon size={16} /></button>
+        <button type="button" className="link-button" onClick={() => props.onNavigate("groups")}>See them in Groups <ChevronRightIcon size={16} /></button>
       </article>
       <article className="home-card" data-state={failed ? "attention" : undefined}>
         <header><span className="home-card-icon"><DownloadIcon /></span><h2>Downloads</h2></header>
@@ -90,7 +90,7 @@ export function HomeView(props: HomeViewProps) {
         {props.jobsError && <p role="alert">{props.jobsError}</p>}
         {recent?.length === 0 && <p className="empty-note">No jobs yet. Crawl a group or queue a download to see activity here.</p>}
         <ul className="activity-list">{recent?.map(job => <li key={job.job_id}>
-          <button type="button" onClick={() => props.onViewJob(job.job_id)} aria-label={`${jobLabel(job)}: ${jobTitle(job)}, ${jobStateLabel(job.state)}. Show in Queue`}>
+          <button type="button" onClick={() => props.onViewJob(job)} aria-label={`${jobLabel(job)}: ${jobTitle(job)}, ${jobStateLabel(job.state)}. Show in ${isDownloadJob(job) ? "Queue" : "Groups"}`}>
             <span className="job-kind-icon" aria-hidden="true">{job.kind === "header_crawl" ? <GroupsIcon /> : job.kind === "grouping_refresh" ? <LayersIcon /> : <DownloadIcon />}</span>
             <span className="activity-text"><strong>{jobTitle(job)}</strong>
               <small>{jobTitle(job) !== jobLabel(job) && jobLabel(job) + " · "}{relativeAge(job.updated_at_utc)}{job.last_error ? " · " + jobFailureText(job) : ""}</small></span>

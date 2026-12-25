@@ -635,6 +635,8 @@ async fn a_newsgroup_has_its_own_settings_order_start_and_stop() {
     assert_eq!(chosen["groups"][0]["settings"]["providers"], json!(["1"]));
     for source in chosen["groups"][0]["sources"].as_array().unwrap() {
         assert_eq!(source["used"], source["endpoint_id"] == "1");
+        // It names the provider of each crawl on the page.
+        assert!(source["epoch_id"].is_string(), "{source}");
     }
     assert_eq!(c.put(&path, json!({"providers":[]})).await.status, 400);
     // Back to the defaults.

@@ -1,4 +1,5 @@
 import type { DurableJobDto } from "../contracts";
+import { formatDay } from "./format";
 
 export interface CrawlSummary {
   running: number;
@@ -36,8 +37,27 @@ export function isRecrawl(job: DurableJobDto): boolean {
   try { return (JSON.parse(job.payload_json) as { recrawl?: unknown }).recrawl === true; } catch { return false; }
 }
 
+const day = (utc: unknown) => typeof utc === "number" ? formatDay(utc) : "";
+
+/** Which headers a crawl reads, in words. Empty for any other job. */
+export function crawlScope(job: DurableJobDto): string {
+  if (job.kind !== "header_crawl") return "";
+  let asked: Record<string, unknown>;
+  try { asked = JSON.parse(job.payload_json); } catch { return "Crawl"; }
+  const since = day(asked.since_utc), until = typeof asked.until_utc === "number" ? day(asked.until_utc - 1) : "";
+  const newest = typeof asked.initial_window === "number" && asked.initial_window > 0 ? asked.initial_window : 0;
+  const part = since ? `posts from ${since}${until ? ` to ${until}` : " on"}` : asked.range_start ? `articles ${Number(asked.range_start).toLocaleString()} to ${Number(asked.range_end).toLocaleString()}` : "";
+  if (asked.recrawl === true) return `Recrawl of ${part || (newest ? `the newest ${newest.toLocaleString()} headers` : "everything")}`;
+  if (part) return part[0].toUpperCase() + part.slice(1);
+  if (asked.direction === "backward") return "Older posts";
+  if (asked.refresh === true || asked.then_older === true) return "New posts, then older ones";
+  if (asked.max_articles) return "New posts";
+  if (asked.backfill === true) return "The full group";
+  return newest ? `The newest ${newest.toLocaleString()} headers` : "New posts";
+}
+
 /** What a crawl has found so far. The server writes it to the job while the crawl runs. */
-function outcomeOf(job: DurableJobDto): Outcome | null {
+export function outcomeOf(job: DurableJobDto): Outcome | null {
   if (job.kind !== "header_crawl") return null;
   try {
     const { outcome } = JSON.parse(job.payload_json) as { outcome?: unknown };
