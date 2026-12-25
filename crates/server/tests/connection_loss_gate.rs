@@ -32,6 +32,8 @@ struct Link {
     addr: SocketAddr,
     /// Bytes that may still come from the provider.
     left: watch::Sender<usize>,
+    /// Bytes that may come through each new connection.
+    each: watch::Sender<usize>,
 }
 
 const UP: usize = usize::MAX;
@@ -41,28 +43,35 @@ impl Link {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (left, _) = watch::channel(UP);
+        let (each, limit) = watch::channel(UP);
         let budget = left.clone();
         tokio::spawn(async move {
             loop {
                 let (near, _) = listener.accept().await.unwrap();
                 if *budget.borrow() > 0 {
-                    tokio::spawn(relay(near, target, budget.clone()));
+                    tokio::spawn(relay(near, target, budget.clone(), *limit.borrow()));
                 }
             }
         });
-        Self { addr, left }
+        Self { addr, left, each }
     }
 
     fn cut_after(&self, bytes: usize) {
         self.left.send_replace(bytes);
     }
 
+    /// Connections come about, but none of them lasts.
+    fn break_each_after(&self, bytes: usize) {
+        self.each.send_replace(bytes);
+    }
+
     fn restore(&self) {
+        self.each.send_replace(UP);
         self.left.send_replace(UP);
     }
 }
 
-async fn relay(near: TcpStream, target: SocketAddr, left: watch::Sender<usize>) {
+async fn relay(near: TcpStream, target: SocketAddr, left: watch::Sender<usize>, mut own: usize) {
     let far = TcpStream::connect(target).await.unwrap();
     let (mut near_in, mut near_out) = near.into_split();
     let (mut far_in, mut far_out) = far.into_split();
@@ -72,11 +81,12 @@ async fn relay(near: TcpStream, target: SocketAddr, left: watch::Sender<usize>) 
         while let Ok(n @ 1..) = far_in.read(&mut chunk).await {
             let mut allowed = 0;
             left.send_modify(|left| {
-                allowed = n.min(*left);
+                allowed = n.min(*left).min(own);
                 if *left != UP {
                     *left -= allowed;
                 }
             });
+            own -= if own == UP { 0 } else { allowed };
             if near_out.write_all(&chunk[..allowed]).await.is_err() || allowed < n {
                 return;
             }
@@ -300,6 +310,18 @@ impl Fixture {
         }
     }
 
+    /// The job once it is back in the queue. It must not have ended.
+    async fn waits_again(&self, id: &str) -> Value {
+        loop {
+            let job = self.job(id).await;
+            match job["state"].as_str().unwrap() {
+                "queued" => return job,
+                "running" => tokio::time::sleep(Duration::from_millis(50)).await,
+                _ => panic!("{job}"),
+            }
+        }
+    }
+
     /// Whether the page is told that the provider cannot be reached.
     async fn is_reported_lost(&self, provider: usize) -> bool {
         let id = json!(self.providers[provider].endpoint);
@@ -341,6 +363,29 @@ async fn work_waits_for_the_connection_and_goes_on_without_help() {
         f.succeeds(id, BY_ITSELF).await;
     }
     assert!(!f.is_reported_lost(0).await);
+}
+
+/// The provider answers, so this is no outage, and yet nothing ever arrives in full.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_that_keep_breaking_never_end_a_job() {
+    let f = Fixture::start("keeps_breaking", &[2]).await;
+    let first = f.start_crawl(0).await;
+    f.succeeds(&first, SOON).await;
+
+    f.providers[0].link.break_each_after(PART_BYTES / 2);
+    f.providers[0].pool.renew();
+    let download = f.start_download("photo-1.jpg").await;
+    // Long enough for more attempts than the three that a job starts with.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let job = f.waits_again(&download).await;
+    let text = job["last_error"].as_str().unwrap();
+    assert!(text.contains("tried again by itself"), "{text}");
+    assert!(!f.is_reported_lost(0).await);
+
+    f.providers[0].link.restore();
+    let reply = f.client.post("/api/v1/providers/refresh", json!({})).await;
+    assert_eq!(reply.status, 200);
+    f.succeeds(&download, SOON).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1930,3 +1930,24 @@ fn exact_subrange_states_sender_dictionary_and_atomic_replay() {
     assert_eq!(count(cat, "SELECT count(*) FROM crawl_ranges"), 3);
     fx.cleanup();
 }
+
+#[test]
+fn a_panic_in_the_middle_of_a_write_undoes_it_and_stops_no_later_one() {
+    use crate::jobs::{JobKind, JobStore};
+    let fx = Fixture::new("poisoned_writer");
+    let store = JobStore(&fx.catalog);
+    let queue = || store.enqueue(JobKind::GroupingRefresh, "{}", None, 1);
+    queue().unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let writer = fx.catalog.lock().unwrap();
+        writer
+            .conn
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM durable_jobs")
+            .unwrap();
+        panic!("while the catalog is written");
+    }));
+    assert!(panicked.is_err());
+    queue().unwrap();
+    assert_eq!(store.list().unwrap().len(), 2);
+    fx.cleanup();
+}

@@ -379,7 +379,8 @@ impl<'a> JobStore<'a> {
         }
         tx.execute(
             "UPDATE durable_jobs
-             SET state='running', attempts=attempts+1, updated_at_utc=unixepoch()
+             SET state='running', attempts=attempts+1, failure_class=NULL, last_error=NULL,
+                 updated_at_utc=unixepoch()
              WHERE job_id=?1 AND state='queued'",
             [job_id],
         )
@@ -426,19 +427,6 @@ impl<'a> JobStore<'a> {
                 params![job_id.get(), priority],
             )
             .map(|n| n > 0)
-            .map_err(persistence)
-    }
-
-    /// Takes back the attempt charged to a running job, because it made progress.
-    pub fn refund_attempt(&self, job_id: JobId) -> Result<(), ContractError> {
-        self.0
-            .lock()?
-            .conn
-            .execute(
-                "UPDATE durable_jobs SET attempts=attempts-1 WHERE job_id=?1 AND state='running' AND attempts>0",
-                [job_id.get()],
-            )
-            .map(drop)
             .map_err(persistence)
     }
 
@@ -573,23 +561,60 @@ impl<'a> JobStore<'a> {
         Ok(())
     }
 
+    /// Puts a running job back in the queue without counting the attempt. `trouble` is what
+    /// the provider did, for a job that waits until that is over.
+    pub fn requeue(&self, job_id: JobId, trouble: Option<&str>) -> Result<bool, ContractError> {
+        self.0
+            .lock()?
+            .conn
+            .execute(
+                "UPDATE durable_jobs
+                 SET state='queued', attempts=max(attempts-1,0), updated_at_utc=unixepoch(),
+                     failure_class=iif(?2 IS NULL, failure_class, 'transient_remote'),
+                     last_error=coalesce(?2, last_error)
+                 WHERE job_id=?1 AND state='running'",
+                params![job_id.get(), trouble],
+            )
+            .map(|n| n > 0)
+            .map_err(persistence)
+    }
+
+    /// Queues the crawls and downloads again that an earlier version gave up because of the
+    /// provider, unless a later job has the same target.
+    pub fn retry_unreachable(&self) -> Result<Vec<JobId>, ContractError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut again = Vec::new();
+        for job in self.list()?.into_iter().rev() {
+            let key = match job.kind {
+                JobKind::HeaderCrawl => "epoch_id",
+                JobKind::FileDownload => "file_id",
+                _ => continue,
+            };
+            let payload: serde_json::Value =
+                serde_json::from_str(&job.payload_json).unwrap_or_default();
+            let target = payload[key].to_string();
+            if seen.insert((key, target.trim_matches('"').to_owned()))
+                && job.state == JobState::Failed
+                && job.failure_class == Some(FailureClass::TransientRemote)
+            {
+                again.push(job.job_id);
+            }
+        }
+        again.reverse();
+        again.retain(|&id| {
+            self.retry(id).unwrap_or_else(|err| {
+                tracing::info!(job_id = %id, error = %err, "not queued again");
+                false
+            })
+        });
+        Ok(again)
+    }
+
     pub fn fail(
         &self,
         job_id: JobId,
         class: FailureClass,
         message: &str,
-    ) -> Result<JobState, ContractError> {
-        self.fail_with_patience(job_id, class, message, 0)
-    }
-
-    /// Like [`Self::fail`], but a transient failure is retried at least
-    /// `min_attempts` times whatever limit the job was queued with.
-    pub fn fail_with_patience(
-        &self,
-        job_id: JobId,
-        class: FailureClass,
-        message: &str,
-        min_attempts: i64,
     ) -> Result<JobState, ContractError> {
         let mut handle = self.0.lock()?;
         let tx = handle
@@ -611,9 +636,7 @@ impl<'a> JobStore<'a> {
         if current_state != JobState::Running {
             return Ok(current_state);
         }
-        let next_state = if class == FailureClass::TransientRemote
-            && attempts < max_attempts.max(min_attempts)
-        {
+        let next_state = if class == FailureClass::TransientRemote && attempts < max_attempts {
             JobState::Queued
         } else {
             JobState::Failed

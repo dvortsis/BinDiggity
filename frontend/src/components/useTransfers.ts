@@ -10,6 +10,7 @@ type ReadMode = "footer" | "full" | "poll";
 
 export function useTransfers(client: ApiClient, tab: TransferTab | null, onGrouping: () => void, autoLoad = true) {
   const [jobs, setJobs] = useState<DurableJobDto[] | null>(null);
+  const [jobsAtUtc, setJobsAtUtc] = useState<number | null>(null);
   const [downloads, setDownloads] = useState<Downloads | null>(null);
   const [jobError, setJobError] = useState("");
   const [downloadError, setDownloadError] = useState("");
@@ -66,6 +67,7 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, onGroup
             snapshot.current.some(old => old.job_id === j.job_id && old.state !== "succeeded"))) context.current.onGrouping();
           snapshot.current = updated;
           setJobs(updated);
+          setJobsAtUtc(all.value.now_utc ?? null);
           setJobError("");
           needsFooter = false;
         }
@@ -111,7 +113,7 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, onGroup
   }
   const summary = useMemo(() => jobs && [...new Map([...(downloads?.jobs ?? []), ...jobs].map(j => [j.job_id, j])).values()], [jobs, downloads]);
   return {
-    jobs, downloads, summary, busy, reconcileJob,
+    jobs, jobsAtUtc, downloads, summary, busy, reconcileJob,
     errors: [jobError, downloadError].filter(Boolean).join(" "),
     jobsError: jobError,
     downloadsError: downloadError,

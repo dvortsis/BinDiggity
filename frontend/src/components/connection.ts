@@ -18,6 +18,13 @@ export function useReconnected(retry: () => void) {
   }, []);
 }
 
+/** What a refresh of the providers did, in words. */
+export function refreshedText({ restarted_jobs: restarted, resumed_jobs: resumed }: { restarted_jobs: number; resumed_jobs: number }): string {
+  const jobs = (count: number) => `${count.toLocaleString()} ${count === 1 ? "job" : "jobs"}`;
+  return ["Refreshed the providers.", restarted > 0 && `Restarted ${jobs(restarted)}.`, resumed > 0 && `Queued ${jobs(resumed)} again that had failed.`]
+    .filter(Boolean).join(" ");
+}
+
 export function lostProviders(providers: readonly ProviderDto[] | null): ProviderDto[] {
   return (providers ?? []).filter(p => p.unreachable_since_utc != null && p.role !== "disabled");
 }

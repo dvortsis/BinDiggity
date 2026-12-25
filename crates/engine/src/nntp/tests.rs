@@ -1359,6 +1359,36 @@ async fn a_refusal_right_after_the_account_worked_is_a_passing_problem() {
 }
 
 #[tokio::test]
+async fn a_refusal_right_after_a_restart_is_a_passing_problem_too() {
+    let pool = greeting_pool(&["502", "400"]).await;
+    pool.trust();
+    for _ in 0..2 {
+        let error = pool.acquire().await.err().unwrap();
+        assert!(matches!(error, Error::TurnedAway(_)), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_renewed_pool_does_not_wait_for_connections_that_hang() {
+    let pool = greeting_pool(&["200", "200"]).await;
+    let hanging = pool.acquire().await.unwrap();
+    let waiting = pool.clone();
+    let mut waiting = tokio::spawn(async move { waiting.acquire().await });
+    let soon = Duration::from_millis(200);
+    assert!(timeout(soon, &mut waiting).await.is_err(), "one at a time");
+    pool.renew();
+    let fresh = waiting.await.unwrap().unwrap();
+    assert_eq!(pool.load().active, 1);
+    // The old one neither frees a place nor is used again.
+    drop(hanging);
+    assert_eq!(pool.load().active, 1);
+    assert!(pool.0.idle.lock().unwrap().is_empty());
+    drop(fresh);
+    assert_eq!(pool.load().active, 0);
+    assert_eq!(pool.0.idle.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn an_outage_is_noticed_once_and_leaves_tuning_alone() {
     let pool = greeting_pool(&["200"]).await;
     drop(pool.acquire().await.unwrap());

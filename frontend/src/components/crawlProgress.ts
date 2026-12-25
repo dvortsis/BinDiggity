@@ -15,6 +15,10 @@ export interface CrawlSummary {
   finds: CrawlFind[];
   /** What to say while they have read something and found nothing. Empty otherwise. */
   nothingFound: string;
+  /** Minutes since the last news from any running crawl, once that is long. */
+  quietMinutes: number;
+  /** Queued crawls that wait until their provider answers again. */
+  waitingForProvider: number;
   /** One line for each running crawl. */
   lines: string[];
 }
@@ -113,8 +117,14 @@ export function recrawlText(outcome: object, ended: boolean): string {
 const share = (done: number, total: number) => Math.floor(Math.min(1, done / total) * 100);
 const known = (job: DurableJobDto) => job.progress_total !== null && job.progress_total > 0;
 
-/** The running crawls together, for the indicator in the top bar and the counts in the bottom bar. */
-export function summarizeCrawls(jobs: readonly DurableJobDto[] | null): CrawlSummary {
+/** The server writes the progress about once a second, so a running crawl without news for a minute stands out. */
+export function quietMinutes(job: DurableJobDto, nowUtc: number | null | undefined): number {
+  return nowUtc == null ? 0 : Math.max(0, Math.floor((nowUtc - job.updated_at_utc) / 60));
+}
+
+/** The running crawls together, for the indicator in the top bar and the counts in the bottom bar.
+ *  `nowUtc` is the server's time when it listed the jobs. */
+export function summarizeCrawls(jobs: readonly DurableJobDto[] | null, nowUtc?: number | null): CrawlSummary {
   const crawls = (jobs ?? []).filter(job => job.kind === "header_crawl");
   const running = crawls.filter(job => job.state === "running");
   const done = running.reduce((sum, job) => sum + job.progress_done, 0);
@@ -125,9 +135,11 @@ export function summarizeCrawls(jobs: readonly DurableJobDto[] | null): CrawlSum
     running: running.length, queued: crawls.filter(job => job.state === "queued").length, done, total,
     percent: total === null ? null : share(done, total),
     groups: new Set(running.map(groupName)).size,
+    quietMinutes: running.length ? Math.min(...running.map(job => quietMinutes(job, nowUtc))) : 0,
+    waitingForProvider: crawls.filter(job => job.state === "queued" && job.failure_class === "transient_remote").length,
     finds, nothingFound: finds.length ? "" : nothingText(outcomes, { ended: false, recrawl }),
     lines: running.map(job => `${groupName(job)}: ` + [known(job)
       ? `${share(job.progress_done, job.progress_total!)}%, ${job.progress_done.toLocaleString()} of ${job.progress_total!.toLocaleString()} headers`
-      : job.progress_done ? `${job.progress_done.toLocaleString()} headers` : "starting", foundText([job])].filter(Boolean).join(", ")),
+      : job.progress_done ? `${job.progress_done.toLocaleString()} headers` : "starting", quietMinutes(job, nowUtc) > 0 && `no news for ${quietMinutes(job, nowUtc)} min`, foundText([job])].filter(Boolean).join(", ")),
   };
 }

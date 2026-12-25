@@ -3,6 +3,7 @@ use super::{
     Asker, CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, aggregate, asker,
     containment, content_type_name, open_contained_read_connection,
 };
+use crate::blocking;
 use bindiggity_contracts::{
     CURRENT_SEMANTIC_VERSION, ContentType, ContractError, EpochId, FileId, GroupId, MembershipId,
     ProviderEndpointId, QueryPublicationMeta, SetId,
@@ -1055,10 +1056,7 @@ impl SqliteCatalog {
         replace: impl FnOnce() -> Result<(), ContractError>,
         undo: impl FnOnce() -> Result<(), ContractError>,
     ) -> Result<(), ContractError> {
-        let mut handle = self
-            .handle
-            .lock()
-            .map_err(|_| persistence("catalog lock poisoned"))?;
+        let mut handle = self.handle()?;
         let unused = Connection::open_in_memory().map_err(persistence)?;
         if let Err((conn, err)) = std::mem::replace(&mut handle.conn, unused).close() {
             handle.conn = conn;
@@ -1104,13 +1102,15 @@ impl SqliteCatalog {
         let mut readers = self.readers();
         while readers.held || readers.idle.is_empty() {
             Asker::check(asker.as_ref())?;
-            readers = if asker.is_some() {
-                let woken = self.readers_changed.wait_timeout(readers, asker::LOOK);
-                woken.unwrap_or_else(|e| e.into_inner()).0
-            } else {
-                let woken = self.readers_changed.wait(readers);
-                woken.unwrap_or_else(|e| e.into_inner())
-            };
+            readers = blocking::waiting(|| {
+                if asker.is_some() {
+                    let woken = self.readers_changed.wait_timeout(readers, asker::LOOK);
+                    woken.unwrap_or_else(|e| e.into_inner()).0
+                } else {
+                    let woken = self.readers_changed.wait(readers);
+                    woken.unwrap_or_else(|e| e.into_inner())
+                }
+            });
         }
         Asker::check(asker.as_ref())?;
         let conn = readers.idle.pop().expect("available reader");
@@ -1159,13 +1159,23 @@ impl SqliteCatalog {
         Ok(writer)
     }
 
+    /// Whoever panicked in the middle of a write leaves a transaction open. It is undone, so
+    /// that one failure does not stop every later write until the next start.
+    fn handle(&self) -> Result<MutexGuard<'_, ContainedCatalogHandle>, ContractError> {
+        let handle = blocking::lock(&self.handle);
+        if self.handle.is_poisoned() {
+            if !handle.conn.is_autocommit() {
+                handle.conn.execute_batch("ROLLBACK").map_err(persistence)?;
+            }
+            self.handle.clear_poison();
+        }
+        Ok(handle)
+    }
+
     /// The writer, also while writes are refused.
     pub(super) fn writer(&self) -> Result<CatalogWriter<'_>, ContractError> {
-        let turn = self.next_writer.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = self
-            .handle
-            .lock()
-            .map_err(|_| persistence("catalog lock poisoned"))?;
+        let turn = blocking::lock(&self.next_writer);
+        let handle = self.handle()?;
         drop(turn);
         let initial_changes = handle
             .conn
