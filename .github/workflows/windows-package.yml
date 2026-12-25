@@ -5,14 +5,15 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-  pull_request:
-    paths:
+    paths: &paths
       - .github/actions/windows-ffmpeg/**
       - .github/workflows/windows-package.yml
       - crates/desktop/**
       - packaging/ffmpeg/**
       - packaging/windows/**
       - scripts/test_windows_packages.py
+  pull_request:
+    paths: *paths
 
 permissions:
   contents: read

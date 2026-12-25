@@ -12,9 +12,37 @@ on:
       keep:
         type: boolean
         default: false
+  push:
+    branches: [main]
+  # Other changes are built and tested here once they are in main.
+  pull_request:
+    paths:
+      - .cargo/**
+      - .dockerignore
+      - .github/workflows/linux-package.yml
+      - Cargo.lock
+      - Cargo.toml
+      - LICENSE
+      - crates/*/Cargo.toml
+      - crates/*/build.rs
+      - crates/cold-store/**
+      - crates/desktop/**
+      - crates/media-worker/**
+      - crates/video-job/**
+      - docker-compose.yml
+      - frontend/package*.json
+      - packaging/**
+      - rust-toolchain.toml
+      - scripts/generate_third_party.py
+      - scripts/test_packages.py
 
 permissions:
   contents: read
+
+# A new push replaces the run before it. A release has a group of its own.
+concurrency:
+  group: linux-packages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:

@@ -12,7 +12,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Main repeats nothing that the pull request already tested on the same files.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      dependencies: ${{ steps.plan.outputs.dependencies }}
+      tested: ${{ steps.plan.outputs.tested }}
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          # Git's own hashes, so that Windows and Linux get the same key.
+          dependencies=$(git ls-files -s Cargo.toml '*/Cargo.toml' Cargo.lock .cargo rust-toolchain.toml | sha256sum | cut -c 1-16)
+          tested() {
+            [ "$GITHUB_EVENT_NAME" = push ] || return 1
+            # Only a full run on main leaves the compiled dependencies that pull requests use.
+            for os in Linux Windows; do
+              [ "$(gh api "$repo/actions/caches?ref=refs/heads/main&key=rust-$os-$dependencies" --jq .total_count)" -gt 0 ] || return 1
+            done
+            # The pull request held all of main, and merging it changed no file.
+            read -r tree main branch more < <(gh api "$repo/commits/$GITHUB_SHA" --jq '[.commit.tree.sha, .parents[].sha] | join(" ")')
+            [ -n "$branch" ] && [ -z "$more" ] || return 1
+            [ "$(gh api "$repo/commits/$branch" --jq .commit.tree.sha)" = "$tree" ] || return 1
+            [ "$(gh api "$repo/compare/$main...$branch" --jq .behind_by)" = 0 ] || return 1
+            [ "$(gh api "$repo/actions/workflows/ci.yml/runs?head_sha=$branch&event=pull_request&status=success" --jq .total_count)" -gt 0 ]
+          }
+          if tested; then tested=true; else tested=false; fi
+          echo "dependencies=$dependencies tested=$tested"
+          echo "dependencies=$dependencies" >> "$GITHUB_OUTPUT"
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+
   rust:
+    needs: plan
+    if: needs.plan.outputs.tested != 'true'
     # Linux is the only job that compiles and tests the Landlock/seccomp media
     # sandbox, the container filesystem checks and the cfg(unix) storage code
     # that ships in the Docker image. Windows covers DPAPI, AppContainer and NTFS.
@@ -26,6 +65,16 @@ jobs:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
       # rust-toolchain.toml pins the compiler (1.99.1) and its components.
       - run: rustup toolchain install
+      # The compiled dependencies. RocksDB alone takes most of a run without them.
+      - id: dependencies
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: &dependencies |
+            ~/.cargo/registry
+            target
+          key: rust-${{ runner.os }}-${{ needs.plan.outputs.dependencies }}
+          # A pull request that changes a dependency starts from those of main.
+          restore-keys: ${{ github.event_name == 'pull_request' && format('rust-{0}-', runner.os) || '' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Several suites launch bindiggity-app and bindiggity-media-worker, which
@@ -71,8 +120,18 @@ jobs:
           if (-not (Test-Path R:\)) { exit 1 }
           "BINDIGGITY_TEST_EXFAT=R:\" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked --no-fail-fast
+      # Pull requests can read what main saves, but not what other pull requests save.
+      - if: github.ref == 'refs/heads/main' && steps.dependencies.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
+      - if: github.ref == 'refs/heads/main' && steps.dependencies.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: *dependencies
+          key: ${{ steps.dependencies.outputs.cache-primary-key }}
 
   traceability-and-frontend:
+    needs: plan
+    if: needs.plan.outputs.tested != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -103,7 +162,3 @@ jobs:
           done
       - name: Licence notices and SBOM
         run: python3 scripts/generate_third_party.py --out "$RUNNER_TEMP/third-party"
-
-  docker-image:
-    # The Docker image and the Linux download, installed and started the way a user does.
-    uses: ./.github/workflows/linux-package.yml
