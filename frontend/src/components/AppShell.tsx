@@ -8,6 +8,7 @@ import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, Rules
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { JumpButtons } from "./JumpButtons";
+import { isDownloadJob } from "./JobList";
 import { summarizeCrawls } from "./crawlProgress";
 import { speedText, useCrawlSpeed } from "./crawlSpeed";
 import { CrawlFinds, SpeedLine } from "./CrawlStatus";
@@ -211,7 +212,7 @@ export function AppShell(props: AppShellProps) {
   const covered = railOpen || inspectorOverlay;
   const current = WORKSPACE_SECTIONS.find(s => s.id === section)!;
   // The queue holds files. Crawls and the sets made from them belong to Groups.
-  const queueJobs = useMemo(() => props.jobs?.filter(job => job.kind === "file_download" || job.kind === "file_retrieve"), [props.jobs]);
+  const queueJobs = useMemo(() => props.jobs?.filter(isDownloadJob), [props.jobs]);
   const activeJobs = queueJobs?.filter(job => job.state === "running" || job.state === "queued").length;
   const crawl = useMemo(() => summarizeCrawls(props.jobs), [props.jobs]);
   const speed = useCrawlSpeed(props.jobs);
