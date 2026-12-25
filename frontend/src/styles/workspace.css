@@ -29,7 +29,7 @@
   border-inline-start: 1px solid var(--chrome-border); background: transparent; color: var(--chrome-text); text-align: start;
 }
 .status-widget:not(:disabled):hover { background: var(--chrome-hover); border-color: var(--chrome-border); }
-.status-widget > span:last-child { display: grid; line-height: 1.2; }
+.widget-words { display: grid; line-height: 1.2; }
 .status-widget strong { font-size: .95rem; white-space: nowrap; }
 .status-widget small { color: var(--chrome-muted); font-size: .82rem; font-weight: 500; max-width: 15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; }
@@ -40,24 +40,30 @@
 .crawl-widget[data-measured] .crawl-ring { position: relative; display: grid; place-items: center; border: 0; animation: none; }
 .crawl-widget[data-measured] .crawl-ring::before {
   content: ""; position: absolute; inset: 0; border-radius: 50%;
-  background: conic-gradient(#1fc8b8 var(--crawled), color-mix(in srgb, var(--chrome-text) 22%, transparent) 0);
+  background: conic-gradient(var(--crawl-color) var(--crawled), color-mix(in srgb, var(--chrome-text) 22%, transparent) 0);
   mask: radial-gradient(closest-side, transparent calc(100% - 4.5px), #000 calc(100% - 4px));
 }
 .crawl-widget strong > i { margin-inline-start: 8px; color: var(--chrome-muted); font-size: .82rem; font-style: normal; font-weight: 500; }
+/* The text color of the bar makes the line darker on a light bar and lighter on a dark one. */
+.crawl-widget { --crawl-color: color-mix(in oklab, #1fc8b8 72%, var(--chrome-text)); }
+.crawl-speed[data-measured] { color: var(--chrome-text); font-weight: 650; }
+.speed-line { flex: none; margin-inline-start: 4px; color: var(--crawl-color); }
+.speed-line circle { fill: currentColor; stroke: var(--chrome-bg); stroke-width: 1.5; }
+.speed-line-stroke { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.speed-line-base { stroke: color-mix(in srgb, var(--chrome-text) 22%, transparent); }
 .crawl-widget small, .crawl-widget strong { font-variant-numeric: tabular-nums; }
-@media (width >= 1360px) { .crawl-widget small { max-width: 19rem; } }
-@media (width >= 1600px) { .crawl-widget small { max-width: 26rem; } }
+.crawl-widget small { max-width: 26rem; }
+.count-short { display: none; }
 /* The search keeps room for a few words. */
 @media (1100px <= width < 1360px) {
   .status-widget:not(.crawl-widget) small { display: none; }
-  .crawl-widget small { max-width: 11.5rem; }
   .status-widget { padding-inline: 12px; }
 }
 .crawl-ring {
   width: 32px; height: 32px; border-radius: 50%; flex: none;
   border: 4px solid color-mix(in srgb, var(--chrome-text) 22%, transparent);
 }
-.status-widget[data-state="busy"]:not([data-measured]) .crawl-ring { border-color: #1fc8b8; border-inline-end-color: transparent; animation: spin 1.1s linear infinite; }
+.status-widget[data-state="busy"]:not([data-measured]) .crawl-ring { border-color: var(--crawl-color); border-inline-end-color: transparent; animation: spin 1.1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .top-bar > .icon-button, .session-button {
   position: relative; border-color: transparent; background: transparent; color: var(--chrome-text);
@@ -675,23 +681,36 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 }
 
 /* ============ Responsive header (after the component rules it overrides) ============ */
+/* The tooltip of the crawl indicator has the full numbers, the groups and the queue. */
+@media (width < 1600px) {
+  .count-full, .crawl-extras { display: none; }
+  .count-short { display: inline; }
+  .speed-line { width: 76px; }
+}
+@media (width < 1960px) {
+  [data-toolbar-collapsed] :is(.count-full, .crawl-extras) { display: none; }
+  [data-toolbar-collapsed] .count-short { display: inline; }
+}
+/* Between these widths the words need the room, and below them the search does. */
+@media (960px <= width < 1100px), (width < 768px) { .speed-line { display: none; } }
 /* The icon menus take the place of words that the icons beside them say too. */
 @media (width < 1700px) {
   [data-toolbar-collapsed] .session-button > :not(.avatar) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   [data-toolbar-collapsed] .status-widget { padding-inline: 12px; }
 }
 @media (width < 1500px) {
-  [data-toolbar-collapsed] .status-widget:not(.crawl-widget) > span:last-child { display: none; }
+  [data-toolbar-collapsed] .speed-line { display: none; }
+  [data-toolbar-collapsed] .status-widget:not(.crawl-widget) > .widget-words { display: none; }
 }
 @media (width < 1240px) {
-  [data-toolbar-collapsed] .status-widget > span:last-child { display: none; }
+  [data-toolbar-collapsed] .widget-words { display: none; }
 }
 @media (width < 1100px) {
-  .status-widgets small { display: none; }
+  .status-widget:not(.crawl-widget) small { display: none; }
   .status-widget { padding: 4px 12px; }
 }
 @media (width < 960px) {
-  .status-widget > span:last-child { display: none; }
+  .widget-words { display: none; }
   .status-widget { padding: 4px 10px; }
 }
 @media (width < 960px) { .crawl-ring > b { display: block; } }

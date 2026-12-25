@@ -273,13 +273,23 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
   .footer-summary { flex-wrap: nowrap; }
 }
 @media (768px <= width < 1000px) { .footer-provider { max-width: 14rem; overflow: hidden; text-overflow: ellipsis; } }
-.footer-item { display: inline-flex; align-items: center; gap: 7px; padding-inline: 14px; white-space: nowrap; }
+.footer-item { display: inline-flex; vertical-align: middle; align-items: center; gap: 7px; padding-inline: 14px; white-space: nowrap; }
 .footer-provider { padding-inline-start: 0; }
 .footer-item + .footer-item { border-inline-start: 1px solid var(--footer-border); }
 .footer-summary a { color: inherit; text-decoration: none; font-weight: 550; }
 .footer-summary a:hover { text-decoration: underline; }
 .status-footer .switch-button, .status-footer .switch-button[aria-pressed] { color: inherit; white-space: nowrap; flex: none; }
 .status-footer .switch-button[aria-pressed]:disabled, .status-footer .switch-button:disabled { color: var(--footer-muted); background: transparent; border-color: transparent; }
+.crawl-finds { gap: 14px; font-variant-numeric: tabular-nums; }
+.crawl-finds-label { color: var(--footer-muted); margin-inline-end: -4px; }
+.crawl-find { display: inline-flex; align-items: center; gap: 5px; font-weight: 550; }
+.crawl-find > svg { flex: none; color: var(--footer-muted); }
+@media (768px <= width < 1360px) {
+  .crawl-finds { gap: 10px; }
+  .crawl-finds-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+/* Here it stands on a row of its own. */
+@media (768px <= width < 960px) { .crawl-finds.footer-item { padding-inline-start: 0; border: 0; } }
 .footer-switches { display: flex; gap: var(--space-2); }
 .footer-status { flex: 1 1 0; min-width: 0; color: var(--footer-muted); text-align: end; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

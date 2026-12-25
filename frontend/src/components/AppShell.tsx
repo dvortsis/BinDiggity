@@ -9,8 +9,11 @@ import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { JumpButtons } from "./JumpButtons";
 import { summarizeCrawls } from "./crawlProgress";
+import { speedText, useCrawlSpeed } from "./crawlSpeed";
+import { CrawlFinds, SpeedLine } from "./CrawlStatus";
 import { lostProviders, outageText } from "./connection";
 import { clearRecentSearches, recentSearches, rememberSearch } from "./recentSearches";
+import { compactCount } from "./format";
 import { ResizeHandle } from "./ResizeHandle";
 import { parseSize, useStored } from "./stored";
 import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog";
@@ -207,23 +210,29 @@ export function AppShell(props: AppShellProps) {
   const inspectorOverlay = inspector && (overlayWidth || (collapsed ? tightCollapsed : tightWithRail)) && !railOpen;
   const covered = railOpen || inspectorOverlay;
   const current = WORKSPACE_SECTIONS.find(s => s.id === section)!;
-  const activeJobs = props.jobs?.filter(job => job.state === "running" || job.state === "queued").length;
+  // The queue holds files. Crawls and the sets made from them belong to Groups.
+  const queueJobs = useMemo(() => props.jobs?.filter(job => job.kind === "file_download" || job.kind === "file_retrieve"), [props.jobs]);
+  const activeJobs = queueJobs?.filter(job => job.state === "running" || job.state === "queued").length;
   const crawl = useMemo(() => summarizeCrawls(props.jobs), [props.jobs]);
+  const speed = useCrawlSpeed(props.jobs);
   const enabledProviders = props.providers?.filter(p => p.role !== "disabled").length ?? 0;
   // Nothing is tried in offline mode or while all work is paused.
   const lost = props.offlineMode || props.pauseAll ? [] : lostProviders(props.providers);
   const providersHealthy = !!props.providers && enabledProviders > 0 && props.offlineMode === false && !lost.length;
   const primaryProvider = props.providers?.find(p => p.role === "primary") ?? props.providers?.find(p => p.role !== "disabled");
-  const jobCount = (state: DurableJobDto["state"]) => props.jobs?.filter(job => job.state === state).length ?? 0;
+  const jobCount = (state: DurableJobDto["state"]) => queueJobs?.filter(job => job.state === state).length ?? 0;
   const providerDetail = props.providers === null ? (props.providersError ? "Providers unavailable" : "Loading providers")
     : lost.length ? lost.length === 1 ? `No connection to ${lost[0].name}` : `No connection to ${lost.length} providers`
     : props.providers.length ? `${enabledProviders} of ${props.providers.length} enabled` : "No provider configured";
-  const crawlProgress = !crawl.running ? "Crawls idle" : crawl.total !== null ? `${crawl.done.toLocaleString()} of ${crawl.total.toLocaleString()}`
-    : crawl.done ? `${crawl.done.toLocaleString()} headers` : "Starting";
-  const crawlExtras = [crawl.groups > 1 && `${crawl.groups} groups`,
+  const headersText = (count: (n: number) => string) => crawl.total !== null ? `${count(crawl.done)} of ${count(crawl.total)}` : crawl.done ? count(crawl.done) : "";
+  const crawlHeaders = headersText(n => n.toLocaleString());
+  const crawlState = props.jobsError ? "Crawls unavailable" : props.jobs === null ? "Loading crawls" : !crawl.running ? "Crawls idle"
+    : speed.now !== null ? speedText(speed.now) : crawl.done ? "Measuring speed" : "Starting";
+  const crawlExtras = props.jobsError || !props.jobs ? [] : [crawl.groups > 1 && `${crawl.groups} groups`,
     crawl.queued > 0 && `${crawl.queued.toLocaleString()} queued${props.pauseAll ? " · paused" : ""}`].filter(Boolean);
-  const crawlDetail = props.jobsError ? "Crawls unavailable" : props.jobs === null ? "Loading crawls"
-    : [crawlProgress, crawl.found, ...crawlExtras].filter(Boolean).join(" · ");
+  const crawlRates = speed.points.map(point => point.rate);
+  const speedRange = crawl.running > 0 && crawlRates.length > 1
+    && `Speed in the last 2 minutes: ${speedText(Math.min(...crawlRates))} to ${speedText(Math.max(...crawlRates))}`;
   const pageTitle = [crawl.percent !== null && `${crawl.percent}%`, current.title, "BinDiggity"].filter(Boolean).join(" · ");
   useEffect(() => { document.title = pageTitle; }, [pageTitle]);
   const sessionLabel = props.sessionMode === "docker" ? "Docker session" : "Local session";
@@ -365,13 +374,15 @@ export function AppShell(props: AppShellProps) {
         <button type="button" className="status-widget" data-state={providersHealthy ? "ok" : "attention"} onClick={props.onProviders}
           title="Provider settings" aria-label={`Providers: ${providerDetail}`}>
           <span className="status-icon">{providersHealthy ? <CheckCircleIcon /> : <AlertIcon />}</span>
-          <span><strong>Providers</strong><small>{providerDetail}</small></span></button>
+          <span className="widget-words"><strong>Providers</strong><small>{providerDetail}</small></span></button>
         <button type="button" className="status-widget crawl-widget" data-state={crawl.running ? "busy" : "idle"} data-measured={crawl.percent !== null || undefined}
-          style={crawl.percent === null ? undefined : { "--crawled": crawl.percent + "%" } as CSSProperties} onClick={() => navigate("queue")}
-          title={["Open the queue", ...crawl.lines].join("\n")} aria-label={`Crawl: ${crawl.percent === null ? "" : crawl.percent + "%, "}${crawlDetail}`}>
+          style={crawl.percent === null ? undefined : { "--crawled": crawl.percent + "%" } as CSSProperties} onClick={() => navigate("groups")}
+          title={["Open Groups", speedRange, ...crawl.lines].filter(Boolean).join("\n")}
+          aria-label={"Crawl: " + [crawl.percent !== null && `${crawl.percent}%`, crawlHeaders && crawlHeaders + " headers", crawlState, ...crawlExtras].filter(Boolean).join(", ")}>
           <span className="crawl-ring" aria-hidden="true">{crawl.percent !== null && <b>{crawl.percent}</b>}</span>
-          <span><strong>Crawl{crawl.percent !== null && ` ${crawl.percent}%`}{crawl.found && <i>{crawlProgress}</i>}</strong>
-            <small>{crawl.found ? [crawl.found, ...crawlExtras].join(" · ") : crawlDetail}</small></span></button>
+          <span className="widget-words"><strong>Crawl{crawl.percent !== null && ` ${crawl.percent}%`}{crawlHeaders && <i><span className="count-full">{crawlHeaders} headers</span><span className="count-short">{headersText(compactCount)}</span></i>}</strong>
+            <small><span className="crawl-speed" data-measured={(crawl.running > 0 && speed.now !== null) || undefined}>{crawlState}</span>{crawlExtras.length > 0 && <span className="crawl-extras">{crawlExtras.map(extra => ` · ${extra}`)}</span>}</small></span>
+          {crawl.running > 0 && <SpeedLine points={speed.points} />}</button>
       </div>
       <button type="button" className="session-button" popoverTarget={sessionId} title="Session and appearance" aria-label={sessionLabel}>
         <span className="avatar" aria-hidden="true"><UserIcon size={18} /></span>
@@ -437,6 +448,7 @@ export function AppShell(props: AppShellProps) {
         {props.jobs ? (["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
           .map(state => `${jobCount(state)} ${state}`).join(" · ") || "Queue idle" : "Queue"}
         {props.transfersStale && " · Stale"}</a>
+      {!props.jobsError && <CrawlFinds finds={crawl.finds} empty={crawl.nothingFound} onOpen={() => navigate("groups")} />}
       {props.compacting != null && <span className="footer-item footer-compacting">Compacting catalog {props.compacting}%</span>}
       </details>
       <div className="footer-switches">

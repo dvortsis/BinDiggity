@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
 import type { DurableJobDto } from "../contracts";
 import { inventoryResponse } from "./WorkspacePanels";
@@ -109,7 +109,7 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, onGroup
     setJobs(rows => rows && replace(rows));
     setDownloads(value => value && { ...value, jobs: replace(value.jobs) });
   }
-  const summary = jobs && [...new Map([...(downloads?.jobs ?? []), ...jobs].map(j => [j.job_id, j])).values()];
+  const summary = useMemo(() => jobs && [...new Map([...(downloads?.jobs ?? []), ...jobs].map(j => [j.job_id, j])).values()], [jobs, downloads]);
   return {
     jobs, downloads, summary, busy, reconcileJob,
     errors: [jobError, downloadError].filter(Boolean).join(" "),
