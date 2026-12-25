@@ -525,7 +525,7 @@ pub(crate) fn list_nzb_newsgroup(
 }
 
 /// An existing group keeps its followed flag during crawl enrollment.
-fn ensure_group_epoch(
+pub(super) fn ensure_group_epoch(
     db: &Connection,
     endpoint: i64,
     name: &str,
