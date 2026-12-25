@@ -300,6 +300,12 @@ impl CrawlRequest {
 
 type CancelSignal = AtomicBool;
 
+async fn cancelled(signal: &CancelSignal) {
+    while !signal.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// Crawls that may run side by side. Two let a quick scan of one group through
 /// while a long history crawl of another is under way.
 const MAX_CONCURRENT_CRAWLS: usize = 2;
@@ -1057,8 +1063,14 @@ impl JobRunner {
             .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
         let (group_id, epoch_id) = req.target()?;
         let (pool, epoch_id) = self.crawl_pool(epoch_id)?;
-        let epoch_id =
-            settle_numbering(&self.catalog, &pool, &req.group_name, group_id, epoch_id).await?;
+        let settled = settle_numbering(&self.catalog, &pool, &req.group_name, group_id, epoch_id);
+        // A silent provider must not hold up a cancelled job.
+        let epoch_id = tokio::select! {
+            settled = settled => settled?,
+            _ = cancelled(signal) => {
+                return Err(ContractError::Persistence("cancelled by user".into()));
+            }
+        };
         let (profile, limits) = Coordinator(&self.catalog).get_profile()?;
         let (group_name, chunk_size) = (req.group_name.clone(), req.chunk_size);
         let (options, keep_days) = req.resolve(&self.catalog)?;
