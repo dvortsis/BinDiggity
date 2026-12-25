@@ -973,6 +973,44 @@ impl PolicyEngine<'_> {
             .collect())
     }
 
+    /// Runs `apply` if the catalog and the rules are still as they were at `cursor`, and says
+    /// whether they are. Nothing can change them until `apply` is done.
+    pub fn if_current(
+        &self,
+        cursor: PolicySyncCursor,
+        apply: impl FnOnce(),
+    ) -> Result<bool, ContractError> {
+        let writer = self.0.lock()?;
+        let current = Self::cursor(&writer.conn)? == cursor;
+        if current {
+            apply();
+        }
+        Ok(current)
+    }
+
+    fn cursor(db: &Connection) -> Result<PolicySyncCursor, ContractError> {
+        db.query_row(
+            "SELECT catalog_revision,policy_generation,(SELECT COALESCE(MAX(file_id),0) FROM files)
+             FROM catalog_meta WHERE id=1",
+            [],
+            |r| {
+                Ok(PolicySyncCursor {
+                    catalog_revision: r.get(0)?,
+                    policy_generation: r.get(1)?,
+                    max_file_id: r.get(2)?,
+                })
+            },
+        )
+        .map_err(persistence)
+    }
+
+    /// Whether [`Self::list_effective_blocked_file_ids`] would list this file.
+    pub fn is_effectively_blocked(&self, file_id: FileId) -> Result<bool, ContractError> {
+        let handle = self.0.checkout_reader()?;
+        let tx = handle.unchecked_transaction().map_err(persistence)?;
+        Ok(!Self::effective_blocked_ids(&tx, Some(&BTreeSet::from([file_id])))?.is_empty())
+    }
+
     /// Synchronize without assuming anything about mutations to existing files.
     pub fn sync_blocked_file_ids(
         &self,
@@ -992,14 +1030,7 @@ impl PolicyEngine<'_> {
     ) -> Result<PolicySyncDelta, ContractError> {
         let handle = self.0.checkout_reader()?;
         let tx = handle.unchecked_transaction().map_err(persistence)?;
-        let cursor = tx.query_row(
-            "SELECT catalog_revision,policy_generation,(SELECT COALESCE(MAX(file_id),0) FROM files)
-             FROM catalog_meta WHERE id=1", [], |r| Ok(PolicySyncCursor {
-                catalog_revision: r.get(0)?,
-                policy_generation: r.get(1)?,
-                max_file_id: r.get(2)?,
-            })
-        ).map_err(persistence)?;
+        let cursor = Self::cursor(&tx)?;
         if previous == Some(cursor) && cursor.max_file_id >= 0 {
             return Ok(PolicySyncDelta::Unchanged { cursor });
         }

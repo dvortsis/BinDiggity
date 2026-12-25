@@ -14,7 +14,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// one-time code comes in one. The page contains nothing foreign, so its nonce is no secret.
 const PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width\">\
-<script nonce=\"starting\">setTimeout(()=>location.reload(),5000)</script>\
+<script nonce=\"starting\">setTimeout(()=>location.reload(),1000)</script>\
 <noscript><meta http-equiv=\"refresh\" content=\"5\"></noscript>\
 <title>BinDiggity is starting</title>\
 <style>:root{color-scheme:light dark;--bg:#f2f3f8;--surface:#fff;--text:#161b30;--muted:#535a6e}\

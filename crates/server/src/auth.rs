@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use bindiggity_contracts::FileId;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
@@ -65,6 +65,55 @@ struct AuthInner {
     recent_login_failures: Vec<Instant>,
     blocked_files: HashSet<FileId>,
     policy_sync_failed: bool,
+    /// Present until all blocked files are known.
+    rules: Option<Arc<RuleCheck>>,
+}
+
+/// Asks the rules about one file at a time.
+struct RuleCheck {
+    /// `None` if it can't tell.
+    is_blocked: Box<dyn Fn(FileId) -> Option<bool> + Send + Sync>,
+    allowed: Mutex<Allowed>,
+}
+
+/// Files found not to be blocked, and when. A stream asks for every piece it sends.
+#[derive(Default)]
+struct Allowed {
+    files: HashMap<FileId, Instant>,
+    /// Goes up when the rules change, so that an older answer is not kept.
+    rules: u64,
+}
+
+impl RuleCheck {
+    const VALID: Duration = Duration::from_secs(1);
+
+    fn is_blocked(&self, file_id: FileId) -> Option<bool> {
+        let lock = || self.allowed.lock().unwrap_or_else(|err| err.into_inner());
+        let now = Instant::now();
+        let fresh = |at: &Instant| now.saturating_duration_since(*at) < Self::VALID;
+        let rules = {
+            let allowed = lock();
+            if allowed.files.get(&file_id).is_some_and(fresh) {
+                return Some(false);
+            }
+            allowed.rules
+        };
+        let blocked = (self.is_blocked)(file_id);
+        if blocked == Some(false) {
+            let mut allowed = lock();
+            if allowed.rules == rules {
+                allowed.files.retain(|_, at| fresh(at));
+                allowed.files.insert(file_id, now);
+            }
+        }
+        blocked
+    }
+
+    fn rules_changed(&self) {
+        let mut allowed = self.allowed.lock().unwrap_or_else(|err| err.into_inner());
+        allowed.files.clear();
+        allowed.rules += 1;
+    }
 }
 
 struct Session {
@@ -192,9 +241,28 @@ impl AuthManager {
         })
     }
 
-    pub fn seed_blocked_files(&self, blocked: impl IntoIterator<Item = FileId>) {
-        if let Ok(mut inner) = self.inner.write() {
-            inner.blocked_files.extend(blocked);
+    /// Finding every blocked file can mean reading the whole catalog, which takes minutes on a
+    /// slow drive. Until [`Self::replace_blocked_files`] brings them, `is_blocked` decides about
+    /// each file that is asked for, from the same rules. A file counts as blocked when it
+    /// answers `None`.
+    pub fn check_each_file(
+        &self,
+        is_blocked: impl Fn(FileId) -> Option<bool> + Send + Sync + 'static,
+    ) {
+        let mut inner = self.inner.write().unwrap_or_else(|err| err.into_inner());
+        inner.rules = Some(Arc::new(RuleCheck {
+            is_blocked: Box::new(is_blocked),
+            allowed: Mutex::default(),
+        }));
+    }
+
+    /// Call this once a change of the rules is saved. Running streams check their file again.
+    pub fn rules_changed(&self) {
+        let inner = self.inner.read().unwrap_or_else(|err| err.into_inner());
+        if let Some(rules) = &inner.rules {
+            rules.rules_changed();
+            self.revocation_tx
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
         }
     }
 
@@ -223,13 +291,14 @@ impl AuthManager {
 
     pub fn replace_blocked_files(&self, blocked: impl IntoIterator<Item = FileId>) {
         let blocked = blocked.into_iter().collect();
-        if let Ok(mut inner) = self.inner.write()
-            && (inner.policy_sync_failed || inner.blocked_files != blocked)
-        {
-            inner.blocked_files = blocked;
-            inner.policy_sync_failed = false;
-            self.revocation_tx
-                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        if let Ok(mut inner) = self.inner.write() {
+            if inner.policy_sync_failed || inner.blocked_files != blocked {
+                inner.blocked_files = blocked;
+                inner.policy_sync_failed = false;
+                self.revocation_tx
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
+            }
+            inner.rules = None;
         }
     }
 
@@ -605,10 +674,27 @@ impl AuthManager {
     }
 
     pub fn is_file_blocked(&self, file_id: FileId) -> bool {
-        self.inner
-            .read()
-            .map(|inner| inner.policy_sync_failed || inner.blocked_files.contains(&file_id))
-            .unwrap_or(true)
+        self.rule_on(file_id).unwrap_or(true)
+    }
+
+    /// Unlike [`Self::is_file_blocked`], `false` when that is not known. For what must not
+    /// happen to any other file, such as deleting its copies.
+    pub fn is_known_to_be_blocked(&self, file_id: FileId) -> bool {
+        self.rule_on(file_id).unwrap_or(false)
+    }
+
+    fn rule_on(&self, file_id: FileId) -> Option<bool> {
+        let rules = {
+            let inner = self.inner.read().ok()?;
+            if inner.policy_sync_failed {
+                return None;
+            }
+            if inner.blocked_files.contains(&file_id) {
+                return Some(true);
+            }
+            inner.rules.clone()
+        };
+        rules.map_or(Some(false), |rules| rules.is_blocked(file_id))
     }
 
     pub fn session_set_cookie_header(&self, token: &str) -> String {
@@ -681,6 +767,39 @@ mod tests {
         assert!(!auth.is_file_blocked(FileId(1)));
         assert!(auth.is_file_blocked(FileId(2)));
         assert!(!auth.is_file_blocked(FileId(3)));
+    }
+
+    #[test]
+    fn each_file_is_checked_until_all_blocked_files_are_known() {
+        let auth = docker();
+        let rules = Arc::new(Mutex::new((HashSet::from([FileId(1)]), 0)));
+        auth.check_each_file({
+            let rules = rules.clone();
+            move |id| {
+                let mut rules = rules.lock().unwrap();
+                rules.1 += 1;
+                (id != FileId(9)).then(|| rules.0.contains(&id))
+            }
+        });
+        assert!(auth.is_file_blocked(FileId(1)) && !auth.is_file_blocked(FileId(2)));
+        // A file that can't be checked is refused, but it is not known to be blocked.
+        assert!(auth.is_file_blocked(FileId(9)) && !auth.is_known_to_be_blocked(FileId(9)));
+        assert!(auth.is_known_to_be_blocked(FileId(1)));
+
+        let asked = rules.lock().unwrap().1;
+        assert!(!auth.is_file_blocked(FileId(2)));
+        assert_eq!(rules.lock().unwrap().1, asked, "a stream asks all the time");
+        rules.lock().unwrap().0.insert(FileId(2));
+        auth.rules_changed();
+        assert!(auth.is_file_blocked(FileId(2)));
+
+        auth.mark_policy_sync_failed();
+        assert!(auth.is_file_blocked(FileId(3)) && !auth.is_known_to_be_blocked(FileId(3)));
+        auth.replace_blocked_files([FileId(3)]);
+        let asked = rules.lock().unwrap().1;
+        let blocked = [1, 2, 3, 9].map(|id| auth.is_file_blocked(FileId(id)));
+        assert_eq!(blocked, [false, false, true, false]);
+        assert_eq!(rules.lock().unwrap().1, asked);
     }
 
     #[test]

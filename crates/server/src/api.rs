@@ -54,6 +54,10 @@ struct ProviderRuntimeState {
 struct PolicySyncState {
     policy_cursor: Option<PolicySyncCursor>,
     blocked: HashSet<FileId>,
+    /// `list_blocked_files` is at work. Each file is checked against the rules until it is done,
+    /// so a change of the rules counts without a list, and reading the catalog a second time at
+    /// the same moment would only slow both down.
+    listing: bool,
 }
 
 pub struct AppState {
@@ -87,9 +91,18 @@ impl AppState {
     ) -> Result<Arc<Self>, ContractError> {
         // Reconcile any interrupted `running` jobs from an unclean shutdown fail-closed at startup.
         JobStore(&catalog).reconcile_interrupted_jobs()?;
-        // Hydrate persisted personal blocks from `policy_rules` fail-closed at startup.
-        let blocked = catalog.list_blocked_file_ids()?;
-        auth.seed_blocked_files(blocked);
+        // Personal blocks hold from the first request on. `list_blocked_files` lists them all.
+        auth.check_each_file({
+            let catalog = catalog.clone();
+            move |id| {
+                PolicyEngine(&catalog)
+                    .is_effectively_blocked(id)
+                    .inspect_err(|err| {
+                        tracing::warn!(error = %err, "unable to check a file against the rules");
+                    })
+                    .ok()
+            }
+        });
         let media_coordinator =
             MediaCoordinator::new(catalog.clone(), 64 * 1024 * 1024, 16 * 1024 * 1024);
         Ok(Arc::new_cyclic(|state| Self {
@@ -2701,6 +2714,7 @@ pub(crate) fn sync_policy(state: &AppState) -> Result<(), ContractError> {
 
 fn invalidate_policy(state: &AppState, cache: &mut PolicySyncState) {
     state.auth.mark_policy_sync_failed();
+    cache.listing = false;
     cache.policy_cursor = None;
     cache.blocked.clear();
 }
@@ -2716,10 +2730,92 @@ fn lock_policy_sync(
     })
 }
 
+/// Lists the blocked files after the start, so that they need not be checked one by one.
+/// On a thread of its own, which the application does not wait for when it stops.
+pub(crate) fn list_blocked_files(state: &Arc<AppState>) {
+    match lock_policy_sync(state) {
+        Ok(mut cache) => cache.listing = true,
+        Err(err) => tracing::warn!(error = %err, "unable to prepare the list of blocked files"),
+    }
+    let state = Arc::downgrade(state);
+    std::thread::spawn(move || keep_listing(&state, std::time::Duration::from_secs(5)));
+}
+
+/// Tries until it works, with longer and longer waits.
+fn keep_listing(state: &std::sync::Weak<AppState>, mut wait: std::time::Duration) {
+    let started = std::time::Instant::now();
+    while let Some(state) = state.upgrade() {
+        // Reading a large catalog takes long, and a request to block a file must not wait for
+        // the lock meanwhile.
+        let listed = PolicyEngine(&state.catalog).sync_blocked_file_ids(None);
+        match use_blocked_list(&state, listed) {
+            Ok(()) => {
+                let ms = started.elapsed().as_millis();
+                tracing::info!(ms, "listed the blocked files");
+                return;
+            }
+            // Every file counts as blocked until this, or a change of the rules, works.
+            Err(err) => {
+                tracing::warn!(error = %err, "unable to list the blocked files; trying again");
+            }
+        }
+        drop(state);
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(std::time::Duration::from_secs(120));
+    }
+}
+
+/// Puts the list to use unless the rules or the catalog changed since it was read.
+fn use_blocked_list(
+    state: &AppState,
+    listed: Result<PolicySyncDelta, ContractError>,
+) -> Result<(), ContractError> {
+    let mut cache = lock_policy_sync(state)?;
+    if cache.policy_cursor.is_some() {
+        return Ok(());
+    }
+    if let Ok(PolicySyncDelta::FullRebuild {
+        cursor,
+        blocked_file_ids,
+    }) = listed
+    {
+        // Nothing can change the rules between the comparison and the moment the list counts.
+        let current = PolicyEngine(&state.catalog).if_current(cursor, || {
+            state
+                .auth
+                .replace_blocked_files(blocked_file_ids.iter().copied());
+        })?;
+        if current {
+            cache.listing = false;
+            apply_policy(
+                state,
+                &mut cache,
+                PolicySyncDelta::FullRebuild {
+                    cursor,
+                    blocked_file_ids,
+                },
+            );
+            return Ok(());
+        }
+    }
+    // Something changed. What was just read makes the second time fast.
+    cache.listing = false;
+    sync_policy_locked(state, &mut cache)
+}
+
 fn sync_policy_locked(state: &AppState, cache: &mut PolicySyncState) -> Result<(), ContractError> {
+    if cache.listing {
+        state.auth.rules_changed();
+        return Ok(());
+    }
     let delta = PolicyEngine(&state.catalog)
         .sync_blocked_file_ids(cache.policy_cursor.take())
         .inspect_err(|_| invalidate_policy(state, cache))?;
+    apply_policy(state, cache, delta);
+    Ok(())
+}
+
+fn apply_policy(state: &AppState, cache: &mut PolicySyncState, delta: PolicySyncDelta) {
     let cursor = match delta {
         PolicySyncDelta::Unchanged { cursor } => cursor,
         PolicySyncDelta::Incremental {
@@ -2756,7 +2852,6 @@ fn sync_policy_locked(state: &AppState, cache: &mut PolicySyncState) -> Result<(
         }
     };
     cache.policy_cursor = Some(cursor);
-    Ok(())
 }
 
 async fn query_facets(
@@ -3640,6 +3735,9 @@ fn read_archive_header(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod start_tests;
 
 #[cfg(test)]
 mod tests {

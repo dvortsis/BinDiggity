@@ -192,6 +192,67 @@ impl Compiler {
         }
     }
 
+    /// A statement that lists the files matching `expr` from indexes alone, without reading the
+    /// files themselves. `None` if there is none.
+    pub(super) fn listed(&mut self, expr: &MemberExpr) -> Option<String> {
+        let (all, operator) = match expr {
+            MemberExpr::Leaf(FieldPredicate::Eq { field, value }) => {
+                let column = match field {
+                    AttributeKey::Sender => "normalized_sender",
+                    AttributeKey::Subject => "normalized_subject",
+                    AttributeKey::Filename => "display_filename",
+                    AttributeKey::Extension => "extension",
+                    _ => return None,
+                };
+                let value = self.text(value);
+                // The indexes leave the unidentified files out, so those are read one by one.
+                return Some(format!(
+                    "SELECT file_id FROM files WHERE content_type IN ('photos','videos','archives')
+                       AND content_type<>'unidentified' AND {column}={value}
+                     UNION ALL SELECT file_id FROM files
+                       WHERE content_type='unidentified' AND {column}={value}"
+                ));
+            }
+            MemberExpr::And(all) => (all, " INTERSECT "),
+            MemberExpr::Or(any) => (any, " UNION "),
+            _ => return None,
+        };
+        let each = self.each(all, Self::listed)?;
+        let each = each.iter().map(|s| format!("SELECT file_id FROM ({s})"));
+        Some(each.collect::<Vec<_>>().join(operator))
+    }
+
+    /// A condition on `raw` that every file matching `expr` meets, and that indexes answer
+    /// without reading the whole catalog. `None` if there is none.
+    pub(super) fn indexed(&mut self, expr: &MemberExpr) -> Option<String> {
+        if let Some(files) = self.listed(expr) {
+            return Some(format!("raw.file_id IN ({files})"));
+        }
+        match expr {
+            MemberExpr::And(all) => all.iter().find_map(|e| self.indexed(e)),
+            MemberExpr::Or(any) => {
+                let each = self.each(any, Self::indexed)?;
+                Some(format!("({})", each.join(" OR ")))
+            }
+            _ => None,
+        }
+    }
+
+    /// `make` for each one, or `None` when it is `None` for any of them or there are none.
+    fn each(
+        &mut self,
+        exprs: &[MemberExpr],
+        make: fn(&mut Self, &MemberExpr) -> Option<String>,
+    ) -> Option<Vec<String>> {
+        let bound = self.params.len();
+        let each: Option<Vec<_>> = exprs.iter().map(|e| make(self, e)).collect();
+        if each.is_none() {
+            // SQLite refuses values that the statement does not use.
+            self.params.truncate(bound);
+        }
+        each.filter(|each| !each.is_empty())
+    }
+
     pub(super) fn gate(&mut self, expr: &SetGateExpr) -> String {
         use SetGateExpr::*;
         match expr {

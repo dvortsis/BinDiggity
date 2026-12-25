@@ -163,10 +163,19 @@ fn correlated_candidate() -> String {
 }
 
 fn predicate_selection(c: &mut Compiler, expr: &MemberExpr, only: Option<FileId>) -> String {
+    if only.is_none()
+        && let Some(files) = c.listed(expr)
+    {
+        return format!("SELECT f.file_id FROM ({files}) f");
+    }
     let selector = c.member(expr);
-    let restrict = only
-        .map(|id| format!("WHERE raw.file_id={}", c.integer(id.get())))
-        .unwrap_or_default();
+    let restrict = match only {
+        Some(id) => format!("WHERE raw.file_id={}", c.integer(id.get())),
+        None => c
+            .indexed(expr)
+            .map(|condition| format!("WHERE {condition}"))
+            .unwrap_or_default(),
+    };
     format!(
         "WITH candidates AS ({} {restrict}) SELECT f.file_id FROM candidates f WHERE ({selector}) IS TRUE",
         predicate_candidates()
