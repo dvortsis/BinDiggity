@@ -33,6 +33,7 @@ pub mod maintenance;
 #[cfg(test)]
 mod media_fields_tests;
 pub(crate) mod message_index;
+pub(crate) mod numbering;
 mod posted_size;
 pub mod published_cut;
 mod read;

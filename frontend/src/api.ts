@@ -568,8 +568,8 @@ export class ApiClient {
     return this.request("GET", "/api/v1/files/hidden");
   }
 
-  /** IDs may be left out for a group that is not followed yet. */
-  async estimateCrawl(payload: Omit<HeaderCrawlPayload, "group_id" | "epoch_id"> & Partial<HeaderCrawlPayload>,
+  /** IDs may be left out for a group that is not followed yet. The provider then says whom to ask. */
+  async estimateCrawl(payload: Omit<HeaderCrawlPayload, "group_id" | "epoch_id"> & Partial<HeaderCrawlPayload> & { endpoint_id?: DecimalId },
     { onSearching, signal }: { onSearching?: (share: number) => void; signal?: AbortSignal } = {}): Promise<CrawlEstimateDto> {
     // Finding a date can take a while, so the server reports how far it is and
     // carries on with the next request.

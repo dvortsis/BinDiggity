@@ -150,7 +150,7 @@ it("shows the size of the chosen crawl before it starts", async () => {
   const { estimate, enqueue } = await openCrawlOptions(false);
   expect(host.textContent).toContain("Checking the size…");
   await act(async () => { vi.advanceTimersByTime(500); });
-  expect(estimate).toHaveBeenLastCalledWith({ group_name: group.group_name, initial_window: 50000 }, expect.anything());
+  expect(estimate).toHaveBeenLastCalledWith({ group_name: group.group_name, endpoint_id: "3", initial_window: 50000 }, expect.anything());
   expect(host.textContent).toContain("50,000 headers, estimated at under a minute and 20 MB.");
   expect(host.textContent).toContain("The catalog is 1.2 GB and 300 GB is free.");
 
@@ -158,7 +158,7 @@ it("shows the size of the chosen crawl before it starts", async () => {
   changeCrawlOption("What to crawl", "full");
   changeCrawlOption("Stop when the catalog reaches (GB)", "50");
   await act(async () => { vi.advanceTimersByTime(500); });
-  expect(estimate).toHaveBeenLastCalledWith({ group_name: group.group_name, backfill: true, initial_window: 0,
+  expect(estimate).toHaveBeenLastCalledWith({ group_name: group.group_name, endpoint_id: "3", backfill: true, initial_window: 0,
     stop_at_catalog_bytes: 50_000_000_000 }, expect.anything());
   expect(host.textContent).toContain("about 202 days");
   expect(host.textContent).toContain("will probably stop at your limit");

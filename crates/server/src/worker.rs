@@ -4,7 +4,7 @@ use crate::api::{AppState, sync_policy};
 use crate::failure_text;
 use crate::sse::EventBus;
 use bindiggity_contracts::{
-    ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId,
+    ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId, ProviderEndpointId,
 };
 use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
 use bindiggity_engine::downloads::{
@@ -16,9 +16,11 @@ use bindiggity_engine::jobs::crawl::{
     CrawlDirection, CrawlOptions, CrawlProgress, CrawlSizing, DEFAULT_INITIAL_CRAWL_WINDOW,
     UNCONFIRMED_CRAWL_LIMIT, estimate_header_crawl, run_header_crawl_with_progress,
 };
+use bindiggity_engine::jobs::numbering::settle_numbering;
 use bindiggity_engine::jobs::schedule::{GroupReadBack, ScheduleStore};
 use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
 use bindiggity_engine::media::MediaCoordinator;
+use bindiggity_engine::nntp::Pool;
 use bindiggity_engine::repair::repair_and_publish;
 use bindiggity_engine::retrieval::DownloadProgress;
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
@@ -187,6 +189,9 @@ pub(crate) fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<()
 
 #[derive(Deserialize)]
 struct CrawlRequest {
+    /// The provider to ask about a group that has no epoch there yet. Only estimates use it.
+    #[serde(default)]
+    endpoint_id: Option<ProviderEndpointId>,
     group_id: Option<GroupId>,
     epoch_id: Option<EpochId>,
     group_name: String,
@@ -297,6 +302,12 @@ impl CrawlRequest {
 }
 
 type CancelSignal = AtomicBool;
+
+async fn cancelled(signal: &CancelSignal) {
+    while !signal.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
 
 /// Crawls that may run side by side, with one provider. Two let a quick scan of one group
 /// through while a long history crawl of another is under way. Each further provider adds one.
@@ -967,6 +978,35 @@ impl JobRunner {
         );
     }
 
+    fn first_pool(&self) -> Result<Arc<Pool>, ContractError> {
+        let mut pools = self.media_coordinator.pools().into_iter();
+        pools
+            .next()
+            .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))
+    }
+
+    fn pool_of(&self, endpoint: ProviderEndpointId) -> Result<Arc<Pool>, ContractError> {
+        // Without any provider the job waits, as it does while they are being reloaded.
+        self.first_pool()?;
+        self.media_coordinator
+            .pool_for_endpoint(endpoint)
+            .ok_or_else(|| {
+                ContractError::InvalidQuery(
+                    "the provider of this crawl is switched off; turn it on in Settings, or crawl the group from another provider".into(),
+                )
+            })
+    }
+
+    /// The provider whose article numbers an epoch holds, and the epoch in use there now.
+    /// Every provider numbers a newsgroup its own way, so a crawl may not ask any other.
+    fn crawl_pool(&self, epoch: EpochId) -> Result<(Arc<Pool>, EpochId), ContractError> {
+        let (endpoint, epoch) = self
+            .catalog
+            .epoch_provider(epoch)?
+            .ok_or_else(|| ContractError::InvalidQuery("unknown numbering epoch".into()))?;
+        Ok((self.pool_of(endpoint)?, epoch))
+    }
+
     /// Size of the crawl that this job payload would start now.
     pub(crate) async fn estimate_crawl(
         &self,
@@ -974,25 +1014,32 @@ impl JobRunner {
     ) -> Result<serde_json::Value, ContractError> {
         let mut req: CrawlRequest = serde_json::from_value(payload)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
-        let pools = self.media_coordinator.pools();
-        let pool = pools
-            .first()
-            .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
         // A group can be sized before it is followed, when it has no IDs yet.
         // Nothing is on record under these placeholders.
+        let unknown = EpochId(i64::MAX);
+        let pool = match (req.epoch_id, req.endpoint_id) {
+            (None, Some(endpoint)) => self.pool_of(endpoint)?,
+            (None, None) => self.first_pool()?,
+            (Some(epoch), _) => self.crawl_pool(epoch)?.0,
+        };
         if req.epoch_id.is_none() {
             let known = self
                 .catalog
                 .active_epoch(pool.endpoint_id(), &req.group_name)?;
-            req.epoch_id = known.or(EpochId::new(i64::MAX));
+            req.epoch_id = Some(known.unwrap_or(unknown));
         }
         req.group_id = req.group_id.or(GroupId::new(i64::MAX));
-        let (group_id, epoch_id) = req.target()?;
+        let (group_id, mut epoch_id) = req.target()?;
         let group_name = req.group_name.clone();
+        if epoch_id != unknown {
+            epoch_id = self.crawl_pool(epoch_id)?.1;
+            epoch_id =
+                settle_numbering(&self.catalog, &pool, &group_name, group_id, epoch_id).await?;
+        }
         let (options, _) = req.resolve(&self.catalog)?;
         let sizing = estimate_header_crawl(
             &self.catalog,
-            pool,
+            &pool,
             &group_name,
             group_id,
             epoch_id,
@@ -1019,10 +1066,15 @@ impl JobRunner {
         let req: CrawlRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid crawl payload: {e}")))?;
         let (group_id, epoch_id) = req.target()?;
-        let pools = self.media_coordinator.pools();
-        let pool = pools
-            .first()
-            .ok_or_else(|| ContractError::Persistence("no crawl pools configured".into()))?;
+        let (pool, epoch_id) = self.crawl_pool(epoch_id)?;
+        let settled = settle_numbering(&self.catalog, &pool, &req.group_name, group_id, epoch_id);
+        // A silent provider must not hold up a cancelled job.
+        let epoch_id = tokio::select! {
+            settled = settled => settled?,
+            _ = cancelled(signal) => {
+                return Err(ContractError::Persistence("cancelled by user".into()));
+            }
+        };
         let (profile, limits) = Coordinator(&self.catalog).get_profile()?;
         let (group_name, chunk_size) = (req.group_name.clone(), req.chunk_size);
         let (options, keep_days) = req.resolve(&self.catalog)?;
@@ -1091,7 +1143,7 @@ impl JobRunner {
         });
         let summary = run_header_crawl_with_progress(
             &self.catalog,
-            pool,
+            &pool,
             &group_name,
             group_id,
             epoch_id,
