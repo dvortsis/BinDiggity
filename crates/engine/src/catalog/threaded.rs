@@ -84,6 +84,9 @@ pub struct ThreadBranchNode {
     pub label: String,
     pub file_count: u64,
     pub total_known_bytes: u64,
+    /// Of the files whose own size is not known, by the size of their posts.
+    pub estimated_bytes: u64,
+    /// Files that count in neither.
     pub unknown_size_count: u64,
     pub latest_post_date_utc: Option<i64>,
     pub predicate: Option<MemberExpr>,
@@ -221,6 +224,7 @@ fn branch_nodes(
             label: b.label.clone(),
             file_count: b.files,
             total_known_bytes: b.bytes,
+            estimated_bytes: b.estimated,
             unknown_size_count: b.unknown_sizes,
             latest_post_date_utc: b.latest,
             predicate: b.predicate.clone(),

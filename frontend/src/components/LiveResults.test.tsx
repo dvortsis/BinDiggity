@@ -158,6 +158,18 @@ it("reads again until the server has counted the last change", async () => {
   expect(read).toHaveBeenCalledTimes(4);
 });
 
+it("reads a list again that the server gave as it was before", async () => {
+  const read = vi.spyOn(client, "queryCatalog").mockResolvedValueOnce(list([5], null, { total_is_exact: false }))
+    .mockResolvedValueOnce(list([5], null, { total_is_exact: false })).mockResolvedValue(list([6, 5]));
+  await act(async () => root.render(<Browse size={UNLIMITED} />));
+  expect(shown()).toEqual(["5"]);
+  await wait();
+  await wait(3000);
+  expect(shown()).toEqual(["6", "5"]);
+  await wait(60_000);
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
 it("starts the list anew when hide or block rules changed", async () => {
   const read = vi.spyOn(client, "queryCatalog").mockResolvedValueOnce(list([5, 4]));
   await act(async () => root.render(<Browse size={UNLIMITED} />));

@@ -17,7 +17,8 @@ import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoI
   ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, FilterIcon, DownloadIcon, MoreIcon, RefreshIcon } from "./Icons";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
-import { formatBytes, formatDay, formatUtc, plural, senderName } from "./format";
+import { formatBytes, formatDay, formatUtc, plural, senderName, totalSize } from "./format";
+import { suggestedName } from "./SetDialog";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { LoadMore, LongList, useViewportCheck } from "./LongList";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
@@ -441,7 +442,7 @@ function Results(props: BrowseViewProps & {
   }
   function collectSelected() {
     menus.collect?.({ files: () => selectedFiles("download_entire_set"), count: selectionProjection === "files" ? selected.length : null,
-      title: shared(items.filter((row): row is FileRowDto => "file_id" in row && selected.includes(row.file_id)).map(row => row.subject_pattern)) });
+      title: suggestedName(shared(items.filter((row): row is FileRowDto => "file_id" in row && selected.includes(row.file_id)).map(row => row.subject_pattern))) });
   }
   /** Fixes the exact files on the server. The question that follows names their number and size. */
   async function freeze(kind: ActionKind) {
@@ -490,7 +491,7 @@ function Results(props: BrowseViewProps & {
         if (mounted.current) { setSelected(old => [...new Set([...old, ...ids])]); setNotice(null); props.onManifest(null); }
       } },
       heading.set_id === null && menus.collect && { label: "Make a set of these files…", icon: LayersIcon,
-        run: () => menus.collect!({ files: read, count: heading.file_count, title: heading.single || heading.value === null ? "" : label }) },
+        run: () => menus.collect!({ files: read, count: heading.file_count, title: heading.single || heading.value === null ? "" : heading.key === "subject_pattern" ? suggestedName(heading.value) : label }) },
       "separator",
       { label: "Close all groups", icon: ChevronUpIcon, run: () => page.folds?.setAll(true) },
       { label: "Open all groups", icon: ChevronDownIcon, run: () => page.folds?.setAll(false) },
@@ -502,7 +503,7 @@ function Results(props: BrowseViewProps & {
       <button type="button" className="group-toggle" aria-expanded={!heading.closed} aria-label={`${heading.closed ? "Open" : "Close"} group ${label}`}
         onClick={() => page.folds?.toggle(heading.path, !heading.closed)}>{heading.closed ? <ChevronRightIcon size={16} /> : <ChevronDownIcon size={16} />}
         <span className="group-label" title={heading.value ?? undefined}>{label}</span></button>
-      <span className="item-count">{plural(heading.file_count, "file")}{heading.total_known_bytes > 0 && <span className="group-size"> · {formatBytes(heading.total_known_bytes)}</span>}
+      <span className="item-count">{plural(heading.file_count, "file")}{totalSize(heading) && <span className="group-size"> · {totalSize(heading)}</span>}
         {heading.continued && " · continued"}</span>
       <button type="button" className="icon-button" aria-label={"More actions for group " + label} title="More actions" aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
     </div>;

@@ -733,6 +733,7 @@ fn ordered_branch_and_leaf_pages_preserve_nulls_and_six_level_paths() {
         &fx,
         "UPDATE files SET post_date_utc=0,known_bytes=8,extension='jpg';
         UPDATE files SET extension=NULL,known_bytes=NULL,post_date_utc=NULL WHERE file_id=1;
+        UPDATE file_segments SET range_start=0,range_end=0 WHERE file_id=1;
         UPDATE files SET extension='png',known_bytes=9,post_date_utc=100 WHERE file_id=2",
     );
     let mut req = threads(&[Extension]);

@@ -32,6 +32,7 @@ pub mod maintenance;
 #[cfg(test)]
 mod media_fields_tests;
 pub(crate) mod message_index;
+mod posted_size;
 pub mod published_cut;
 mod read;
 mod rejoin;
@@ -55,6 +56,7 @@ pub use grouping_ops::GroupingRefreshSummary;
 pub use hand_made_sets::FileSet;
 pub use ingest::*;
 pub use interface::*;
+pub(crate) use posted_size::posted_bytes;
 pub(crate) use read::content_type_name;
 pub use read::{BrowseSetItem, FilePageWithHierarchy, HierarchyBucket};
 pub(crate) use rejoin::REJOIN_KEY;

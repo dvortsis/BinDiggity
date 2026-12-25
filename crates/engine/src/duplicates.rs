@@ -211,30 +211,8 @@ fn status(
         history,
         source_key: article.map(|(id, _)| id.to_string()),
         content_key,
-        posted_bytes: posted_bytes(db, file_id)?,
+        posted_bytes: crate::catalog::posted_bytes(db, file_id)?,
     })
-}
-
-/// The size of a file's posts, from its first and last part. All parts but the last are equally
-/// large, so this reads two rows where a sum would read thousands.
-fn posted_bytes(db: &Connection, file_id: FileId) -> Result<Option<i64>, ContractError> {
-    let part = |order: &str| -> Result<Option<(i64, i64)>, ContractError> {
-        db.prepare_cached(&format!(
-            "SELECT s.part_number,s.range_end-s.range_start FROM files f
-             CROSS JOIN file_segments s ON s.file_id=f.file_id AND s.variant_id=1
-             WHERE f.file_id=? AND f.known_bytes IS NULL ORDER BY s.part_number {order} LIMIT 1"
-        ))
-        .and_then(|mut q| {
-            q.query_row([file_id.get()], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-        })
-        .map_err(persistence)
-    };
-    let (Some((_, usual)), Some((parts, last))) = (part("ASC")?, part("DESC")?) else {
-        return Ok(None);
-    };
-    let total = usual.saturating_mul(parts - 1).saturating_add(last);
-    Ok((total > 0).then_some(total))
 }
 
 /// A name that says something. Short or numeric names repeat across unrelated posts.

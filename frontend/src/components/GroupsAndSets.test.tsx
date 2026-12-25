@@ -11,7 +11,7 @@ import { closeGroup, filesOfGroup, groupValueLabel } from "./grouping";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { limitTo } from "./itemMenus";
 import { UNLIMITED } from "./pageSize";
-import { MY_SETS, SetDialog } from "./SetDialog";
+import { MY_SETS, SetDialog, suggestedName } from "./SetDialog";
 import { watchInput } from "./WatchesPanel";
 
 const meta = { semantic_version: 1, catalog_revision: 17, policy_generation: 4 };
@@ -184,11 +184,38 @@ it.each(["photos", "archives"] as const)("steps through every file of a set of %
   await press(pane, "ArrowRight"); expect(at()).toEqual(["4 of 502", "Show 4.jpg"]);
   await press(pane, "ArrowLeft"); await press(pane, "ArrowLeft"); expect(at()[0]).toBe("2 of 502");
   await press(pane, "End"); expect(at()).toEqual(["502 of 502", "Show 502.jpg"]);
-  expect(labelled<HTMLButtonElement>("Next file of the set").disabled).toBe(true);
+  // The button stays there at the end, so the keys go on from it.
+  const next = labelled<HTMLButtonElement>("Next file of the set");
+  await press(pane, "ArrowLeft"); next.focus(); await click("Next file of the set"); await click("Next file of the set");
+  expect(at()[0]).toBe("502 of 502"); expect(next.getAttribute("aria-disabled")).toBe("true");
+  expect(document.activeElement).toBe(next);
+  await press(document.activeElement!, "ArrowLeft"); expect(at()[0]).toBe("501 of 502");
+  // The picture and its place in the filmstrip are new ones after a step.
+  labelled("Show 501.jpg").focus(); await press(document.activeElement!, "Home"); expect(at()[0]).toBe("1 of 502");
+  expect(pane.contains(document.activeElement)).toBe(true);
+  await press(document.activeElement!, "End");
   // The tabs below have arrow keys of their own.
   await press(host.querySelector('[role="tab"]')!, "Home"); expect(at()[0]).toBe("502 of 502");
   await click("Take the set apart"); expect(dissolve).not.toHaveBeenCalled();
   await click("Confirm Take apart"); expect(dissolve).toHaveBeenCalledWith("7");
+});
+
+it("says about how large a set and its files are while only the posts are known", async () => {
+  const members = [{ ...member(1), known_bytes: 1_000_000 }, { ...member(2), known_bytes: null, posted_bytes: 1_500_000 }];
+  const read = vi.spyOn(client, "listSetMembers").mockImplementation(async set_id => ({ set_id, members }));
+  vi.spyOn(client, "listFileSets").mockResolvedValue({ sets: [] });
+  const set = { set_id: "7", content_type: "photos" as const, title: "Mine" };
+  await render(drawer(set, { setStart: { set: "7", file: "2" } }));
+  expect(host.querySelector(".stage-caption")!.textContent).toContain("~1.5 MB");
+  expect(host.querySelector(".set-facts")!.textContent).toContain("Total size~2.5 MB");
+  read.mockResolvedValue({ set_id: "7", members: [...members, { ...member(3), known_bytes: null, posted_bytes: null }] });
+  await render(drawer({ ...set, set_id: "8" }));
+  expect(host.querySelector(".set-facts")!.textContent).toContain("Total sizeat least 2.5 MB");
+});
+
+it("suggests a name without the marks that stand for numbers", () => {
+  expect(["tower#.jpg", "img_#-#.part#.rar", "elegant ladies retro", "vol. 2 (#)", "Release 1.5", "a_#_b.r#", "#.jpg", null].map(suggestedName))
+    .toEqual(["tower", "img", "elegant ladies retro", "vol. 2", "Release 1.5", "a b", "", ""]);
 });
 
 it("offers the sets of a file, and opens one at that file", async () => {

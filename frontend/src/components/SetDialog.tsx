@@ -19,6 +19,12 @@ export interface FilesForSet {
   contentType?: ContentType;
 }
 
+/** A name for a set from the subject pattern of its files. "tower#.jpg" stands for tower1.jpg, tower2.jpg and so on, and gives "tower". */
+export function suggestedName(pattern: string | null | undefined): string {
+  return (pattern ?? "").replace(/(\.part#)?\.(?=[a-z\d#]*[a-z])[a-z\d#]{1,5}$/i, "").replace(/[\s_.-]*#+[\s_.-]*/g, " ")
+    .replace(/\(\s*\)|\[\s*\]/g, "").replace(/[\s_]+/g, " ").replace(/^[\s\-–,.:]+|[\s\-–,.:(\[]+$/g, "");
+}
+
 /** The sets that the user made, newest first. */
 export async function listMySets(client: ApiClient, contentType: ContentType): Promise<SetRowDto[]> {
   const groups = (await client.listGroups()).groups.map(group => group.group_id);

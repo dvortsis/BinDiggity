@@ -2,6 +2,7 @@
 use super::{
     AggregateWait, BrowseSetItem, CrawlCandidate, FileBrowseRequest, IngestRecord, SqliteCatalog,
     generate_synthetic_corpus,
+    repository::publication,
     test_support::count,
     tests::Fixture,
     threaded::{
@@ -10,6 +11,7 @@ use super::{
 };
 use crate::policies::PolicyEngine;
 use bindiggity_contracts::*;
+use rusqlite::Connection;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -578,6 +580,41 @@ fn a_browse_request_evaluates_its_population_once() {
     let next = page.next_cursor.unwrap();
     cat.browse_files(request(&ast, Some(&next)), NOW).unwrap();
     assert_eq!(cat.aggregates.runs(), before + 1, "later pages reuse it");
+    fx.cleanup();
+}
+
+#[test]
+fn a_costly_result_is_made_anew_at_once_after_the_user_changes_a_set() {
+    let (fx, _, _) = catalog(20);
+    let cat = &fx.catalog;
+    let read = |answer: i64| {
+        let meta = cat.with_reader(|db| Ok(publication(db).unwrap())).unwrap();
+        let slow = move |_: &Connection| {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(vec![answer])
+        };
+        let found = (cat.aggregates).get([7; 32], meta, Duration::from_secs(10), slow);
+        found.unwrap().unwrap().value[0]
+    };
+    let crawl = || {
+        sql(
+            cat,
+            "UPDATE catalog_meta SET catalog_revision=catalog_revision+1",
+        )
+    };
+    assert_eq!(read(1), 1);
+    crawl();
+    let runs = cat.aggregates.runs();
+    assert_eq!(read(2), 1);
+    assert_eq!(cat.aggregates.runs(), runs, "a crawl alone has to wait");
+    cat.create_set(&[FileId(1), FileId(2)], Some("mine"), None)
+        .unwrap();
+    assert_eq!(read(3), 1, "the old one shows meanwhile");
+    assert_eq!(cat.aggregates.runs(), runs + 1);
+    while cat.aggregates.runs() == runs + 1 && read(4) != 3 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(cat.aggregates.runs(), runs + 1, "made once for one change");
     fx.cleanup();
 }
 

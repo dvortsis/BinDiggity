@@ -172,7 +172,9 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         latest.current.onStatus(recovery.current === identity ? "Catalog updated. Reloaded page 1." :
           showing(result));
         recovery.current = null;
-        await count(result);
+        const counted = await count(result);
+        // The server gives the list as it was before, while it makes a new one. Nothing may report that later.
+        if (active && !counted.pending && counted.total_is_exact === false) refresh();
       } catch (err) {
         if (!active) return;
         if (cursor !== null && err instanceof ApiError && err.status === 409) {
@@ -186,7 +188,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         }
       }
     }
-    async function count(result: QueryResponse) {
+    async function count(result: QueryResponse): Promise<QueryResponse> {
       let current: QueryResponse = result;
       while (active && current.pending) {
         try {
@@ -196,8 +198,9 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
           current = { ...result, ...counted };
           // Keep the rows that were read into the list meanwhile.
           if (active && !pending) setRead(prev => prev.identity === identity && prev.result ? { ...prev, result: { ...prev.result, ...counted } } : prev);
-        } catch { return; } // The page stays usable with its approximate count.
+        } catch { break; } // The page stays usable with its approximate count.
       }
+      return current;
     }
     void load();
     return () => { active = false; };

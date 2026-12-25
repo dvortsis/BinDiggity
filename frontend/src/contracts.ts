@@ -140,6 +140,8 @@ export interface FileRowDto {
   subject_pattern?: string | null;
   post_date_utc: number | null;
   known_bytes: number | null;
+  /** About how large it is by its posts, while `known_bytes` is null. Not in lists, which ask for the statuses of their files. */
+  posted_bytes?: number | null;
   completeness: string;
   availability: string;
 }
@@ -294,12 +296,19 @@ export interface GroupRemovalOutcomeDto {
 export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "subject_pattern" | "date_day" | "date_month" |
   "age_bucket" | "size_bucket" | "completeness" | "availability" | "set_status" | "set_tag" | MediaGroupKey;
 
-export interface FacetBucketDto {
+/** The size of many files. */
+export interface TotalSizeDto {
+  total_known_bytes: number;
+  /** Of the files whose own size is not known, by the size of their posts. */
+  estimated_bytes?: number;
+  /** Files that count in neither. */
+  unknown_size_count?: number;
+}
+
+export interface FacetBucketDto extends TotalSizeDto {
   value: string | null;
   label: string;
   file_count: number;
-  total_known_bytes: number;
-  unknown_size_count: number;
   predicate: MemberExpr | null;
 }
 
@@ -396,7 +405,7 @@ export interface ThreadPathSegment {
 }
 
 /** A heading above files that have a value in common. */
-export interface GroupHeadingDto extends ThreadPathSegment {
+export interface GroupHeadingDto extends ThreadPathSegment, TotalSizeDto {
   /** Names the group. It stays the same on every page and after a crawl. */
   path: string[];
   label: string;
@@ -404,7 +413,6 @@ export interface GroupHeadingDto extends ThreadPathSegment {
   single: boolean;
   /** Counts every file of the group, not only those on the page. */
   file_count: number;
-  total_known_bytes: number;
   latest_post_date_utc: number | null;
   predicate: MemberExpr | null;
   /** The heading stands before this item of the page. */

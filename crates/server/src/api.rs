@@ -1910,6 +1910,7 @@ async fn single_file(State(s): State<Arc<AppState>>, Path(id): Path<FileId>) -> 
     row["is_personally_hidden"] = json!(file.is_personally_hidden);
     row["is_personally_blocked"] = json!(file.is_personally_blocked);
     row["original_subject"] = json!(s.catalog.original_subject(id)?);
+    row["posted_bytes"] = json!(s.catalog.posted_sizes([id])?.get(&id.get()));
     Ok(json_ok(row))
 }
 async fn retry_job(State(s): State<Arc<AppState>>, Path(id): Path<JobId>) -> ApiResult {
@@ -2213,11 +2214,15 @@ async fn set_members_handler(
         Err(resp) => return resp,
     };
     let ct = query.content_type.unwrap_or(ContentType::Photos);
-    match state
-        .catalog
+    let page = (state.catalog)
         .eligible_members(set_id, ct, query.offset, query.limit)
-    {
-        Ok(rows) => {
+        .and_then(|rows| {
+            let unsized_files = rows.iter().filter(|(_, f)| f.known_bytes.is_none());
+            let posted = (state.catalog).posted_sizes(unsized_files.map(|(_, f)| f.file_id))?;
+            Ok((rows, posted))
+        });
+    match page {
+        Ok((rows, posted)) => {
             let members: Vec<Value> = rows
                 .into_iter()
                 .map(|(m, f)| {
@@ -2233,6 +2238,7 @@ async fn set_members_handler(
                         "normalized_subject": f.normalized_subject,
                         "post_date_utc": f.post_date_utc,
                         "known_bytes": f.known_bytes,
+                        "posted_bytes": posted.get(&f.file_id.get()),
                         "completeness": f.completeness,
                         "availability": f.availability,
                     })

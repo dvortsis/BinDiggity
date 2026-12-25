@@ -70,6 +70,9 @@ pub struct FacetBucket {
     pub label: String,
     pub file_count: u64,
     pub total_known_bytes: u64,
+    /// Of the files whose own size is not known, by the size of their posts.
+    pub estimated_bytes: u64,
+    /// Files that count in neither.
     pub unknown_size_count: u64,
     pub predicate: Option<MemberExpr>,
 }
@@ -167,6 +170,7 @@ fn zero_bucket(ty: ContentType) -> FacetBucket {
         label: name.into(),
         file_count: 0,
         total_known_bytes: 0,
+        estimated_bytes: 0,
         unknown_size_count: 0,
         predicate: Some(MemberExpr::Leaf(FieldPredicate::Eq {
             field: AttributeKey::ContentType,
@@ -298,6 +302,7 @@ impl FacetQueryRequest {
                 label: b.label.clone(),
                 file_count: b.files,
                 total_known_bytes: b.bytes,
+                estimated_bytes: b.estimated,
                 unknown_size_count: b.unknown_sizes,
                 predicate: b.predicate.clone(),
             })
