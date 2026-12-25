@@ -602,6 +602,62 @@ async fn pauses_and_quiet_hours_hold_automatic_scans() {
 }
 
 #[tokio::test]
+async fn a_newsgroup_has_its_own_settings_order_start_and_stop() {
+    let f = fixture().await;
+    let c = &f.client;
+    let before = c.get("/api/v1/automation/schedule").await.json();
+    let group = &before["groups"][0];
+    let id = group["group_id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/automation/groups/{id}");
+    let defaults = json!({"auto_refresh":true,"headers_per_refresh":500_000,"read_older":true});
+    assert_eq!(group["effective"], defaults);
+    assert_eq!(group["settings"]["auto_refresh"], Value::Null);
+    assert_eq!(group["started"], false);
+
+    let own = json!({"auto_refresh":false,"headers_per_refresh":{"most":null},"read_older":null});
+    let saved = c.put(&path, own.clone()).await;
+    assert_eq!(saved.status, 200);
+    let group = &saved.json()["groups"][0];
+    assert_eq!(group["settings"], own);
+    assert_eq!(
+        group["effective"],
+        json!({"auto_refresh":false,"headers_per_refresh":null,"read_older":true})
+    );
+    // A limit out of range, an unknown field, and an ID that is none.
+    let small = json!({"headers_per_refresh":{"most":10}});
+    assert_eq!(c.put(&path, small).await.status, 400);
+    let unknown = c.put(&path, json!({"often":true})).await;
+    assert!((400..500).contains(&unknown.status));
+    let nonsense = c.put("/api/v1/automation/groups/x", json!({})).await;
+    assert_eq!(nonsense.status, 400);
+    // Back to the defaults.
+    let cleared = c.put(&path, json!({})).await.json();
+    assert_eq!(cleared["groups"][0]["effective"], defaults);
+
+    let order = |ids: Value| c.put("/api/v1/automation/crawl-order", json!({"group_ids": ids}));
+    let ordered = order(json!([id])).await;
+    assert_eq!(ordered.json()["crawl_order"], json!([id]));
+    assert_eq!(order(json!([id, id])).await.status, 400);
+    assert_eq!(order(json!([])).await.json()["crawl_order"], json!([]));
+
+    let scope = json!({"scope":"group","id":id,"minutes":null});
+    let stopped = c.post("/api/v1/automation/pause", scope).await.json();
+    assert_ne!(stopped["schedule"]["groups"][&id], Value::Null);
+    let started = c.post(&format!("{path}/start"), json!({})).await;
+    let missing = c
+        .post("/api/v1/automation/groups/999/start", json!({}))
+        .await;
+    assert_eq!(missing.status, 400);
+    if before["connections"].as_array().unwrap().is_empty() {
+        // Without a provider there is nothing to start, and the stop stays.
+        assert_eq!(started.status, 400);
+    } else {
+        assert_eq!(started.json()["schedule"]["groups"][&id], Value::Null);
+        assert_eq!(started.json()["groups"][0]["started"], true);
+    }
+}
+
+#[tokio::test]
 async fn a_pause_does_not_lose_the_cleanup_of_a_blocked_file() {
     let f = fixture().await;
     let c = &f.client;

@@ -66,7 +66,7 @@ function CrawlPrompt({ client, payload, estimate, onQueued, close }: PendingCraw
   return <div role="group" aria-label={`Confirm large crawl of ${payload.group_name}`} className="confirm-box">
     <span>This crawl covers <strong>{estimate.headers.toLocaleString()} headers</strong>. Expect
       about {roughDuration(estimate.seconds)} and {formatBytes(estimate.catalog_bytes)} of disk space, or more with a slow
-      provider. For a quicker start, cancel and choose a recent window in Crawl options.</span>
+      provider. For a quicker start, cancel and choose fewer headers.</span>
     <button type="button" className="confirm-default-btn" disabled={busy} onClick={start}>Start large crawl</button>
     <button type="button" ref={cancel} disabled={busy} onClick={close}>Cancel</button>
     {error && <span role="alert">{error}</span>}

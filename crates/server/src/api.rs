@@ -70,6 +70,8 @@ pub struct AppState {
     pub(crate) playback: crate::playback_api::PlaybackSessions,
     /// What stopped automatic scans at the scheduler's last pass.
     pub(crate) scan_hold: std::sync::Mutex<Option<crate::scheduler::ScanHold>>,
+    /// Set to have the scheduler look at once for scans to start.
+    pub(crate) scan_now: std::sync::atomic::AtomicBool,
     pub(crate) backups: crate::backups_api::BackupRuns,
     pub(crate) compact: crate::compact_api::CompactState,
 }
@@ -105,6 +107,7 @@ impl AppState {
             schedule_changes: Default::default(),
             playback: Default::default(),
             scan_hold: Default::default(),
+            scan_now: Default::default(),
             backups: Default::default(),
             compact: Default::default(),
         }))

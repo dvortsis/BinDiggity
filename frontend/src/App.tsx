@@ -603,7 +603,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         if (scope.scope === "group") setGroupDraft(groups.data?.groups.find(g => g.group_id === scope.value)?.group_name ?? "");
       }} onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} onManagePresets={() => showTransfers("Presets")}
       initialSelection={selected} onSelectionChange={(_, ids) => setSelection({ snapshot, ids })} />}
-    {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null}
+    {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null} jobs={transfers.summary} onSettings={settings}
       error={[groups.error, providers.error].filter(Boolean).join(" ")} refresh={() => { void groups.refresh(); void providers.refresh(); }}
       initialGroup={groupDraft} initialProvider={groupProvider} onStatus={setStatus} onUndoNotice={onUndoNotice} onJobChanged={transfers.refresh} onBrowse={id => browseScope({ scope: "group", value: id })} onProviders={beginProviderSetup} onTransfers={viewJob} />}
     {section === "saved" && <SavedViewsPanel {...threadPreferences} {...{client, query, presentation, contentTypeCounts}} onLoad={(ast, layout, threadConfig?: string | ThreadLevelSpec[] | null) => {
@@ -617,7 +617,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       {...{ downloadFilter, setDownloadFilter }} selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
     {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
-    {section === "settings" && <SettingsView usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
+    {section === "settings" && <SettingsView onGroups={() => navigate("groups")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       catalogRevision={page.result?.meta.catalog_revision} onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}

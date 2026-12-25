@@ -1,6 +1,7 @@
 import type {
   PauseScope,
   QuietHoursDto,
+  GroupRefreshDto,
   WorkScheduleResponse,
   ActionKind,
   AuthStatusDto,
@@ -882,6 +883,21 @@ export class ApiClient {
 
   updateCrawlRefresh(settings: { headers_per_refresh: number | null; read_older: boolean }): Promise<WorkScheduleResponse> {
     return this.request("PUT", "/api/v1/automation/refresh", settings);
+  }
+
+  /** What a newsgroup has instead of the defaults. */
+  updateGroupRefresh(groupId: DecimalId, settings: GroupRefreshDto): Promise<WorkScheduleResponse> {
+    return this.request("PUT", `/api/v1/automation/groups/${encodeURIComponent(groupId)}`, settings);
+  }
+
+  /** Crawls a followed newsgroup now, at each provider that has it. Also ends its stop. */
+  startGroup(groupId: DecimalId): Promise<WorkScheduleResponse> {
+    return this.request("POST", `/api/v1/automation/groups/${encodeURIComponent(groupId)}/start`, {});
+  }
+
+  /** From first to last. An empty list lets the newsgroups take turns. */
+  updateCrawlOrder(groupIds: DecimalId[]): Promise<WorkScheduleResponse> {
+    return this.request("PUT", "/api/v1/automation/crawl-order", { group_ids: groupIds });
   }
 
   /** Pauses until resumed by hand when `minutes` is null. */
