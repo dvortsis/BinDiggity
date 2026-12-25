@@ -93,6 +93,23 @@ describe("downloads", () => {
     expect(onRefresh).not.toHaveBeenCalled(); // It would replace the status.
   });
 
+  it("saves into the folder that was entered, under the name of the file", async () => {
+    const client = { enqueueDownload: vi.fn().mockResolvedValue({ jobs: [] }) } as unknown as ApiClient;
+    const other = vi.fn();
+    const file = { file_id: "4", display_filename: "a: b.jpg", content_type: "photos" } as FileRowDto;
+    render(<FileActions file={file} client={client} onStatus={other} onRefresh={other}
+      onProtect={other} onViewJob={other} onUnavailable={other} onUndoNotice={other} />);
+    await click("Download");
+    expect(client.enqueueDownload).toHaveBeenLastCalledWith("4", undefined);
+    const input = host.querySelector<HTMLInputElement>(".download-options input")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "trips\\rome/");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("Download");
+    expect(client.enqueueDownload).toHaveBeenLastCalledWith("4", "trips/rome/a_ b.jpg");
+  });
+
   it("resumes or discards an interrupted download, but not a running one", async () => {
     const partial = { file_id: "31", dest_rel_path: "show.part1.rar", bytes_done: 5_000_000, byte_size: 9_000_000, updated_at_utc: 5 };
     const client = { enqueueDownload: vi.fn().mockResolvedValue({ jobs: [] }), discardPartialDownload: vi.fn().mockResolvedValue({ discarded: true }) };

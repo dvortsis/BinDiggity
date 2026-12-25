@@ -68,6 +68,9 @@ entries:
   - crates/engine/src/accounts.rs::a_timed_bandwidth_cap_falls_back_to_the_chosen_one
   - crates/engine/src/nntp/governor.rs::bandwidth_is_shared_and_a_new_cap_releases_waiters
   - crates/engine/src/jobs/tests.rs::a_higher_priority_job_starts_first_and_equal_jobs_keep_their_order
+  - crates/engine/src/downloads/folders.rs::files_with_one_title_share_a_folder
+  - crates/engine/src/downloads/folders.rs::folder_names_are_safe_and_reuse_a_folder_that_exists
+  - crates/server/tests/phase8_accounts_watches_presets_gate.rs::files_with_a_common_subject_are_saved_in_one_folder
   - crates/server/tests/phase8_accounts_watches_presets_gate.rs::preset_downloads_use_the_previewed_paths_and_leave_facts_behind
   - crates/server/tests/phase8_accounts_watches_presets_gate.rs::bandwidth_cap_and_connection_limit_apply_without_a_restart
   - "frontend/src/components/AccountsAndEvidence.test.tsx::queues exactly the previewed paths, and plans again when they changed"

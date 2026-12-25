@@ -4,7 +4,7 @@
 use crate::auth::{AuthError, AuthManager};
 use crate::range::{MediaRegistry, serve_media, serve_reader_with_range};
 use crate::sse::{EventBus, stream_events, unauthorized_sse_response};
-use crate::worker::{DownloadRequest, JobRunner};
+use crate::worker::{DownloadRequest, JobRunner, automatic_destinations};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -1330,16 +1330,27 @@ async fn downloads_enqueue_handler(
                 Err(e) => return contract_err_response(e),
             },
         };
-        let mut payloads = Vec::new();
-        for mut req in requests {
+        let mut payloads = requests;
+        let mut automatic = Vec::new();
+        for req in &payloads {
             if let Err(err) = require_retrieval(&state, req.file_id) {
                 return contract_err_response(err);
             }
-            req.dest_rel_path = match req.destination(&state.catalog) {
-                Ok(path) => Some(path),
-                Err(e) => return contract_err_response(e),
-            };
-            payloads.push(req);
+            if req.dest_rel_path.is_none() {
+                automatic.push(req.file_id);
+            } else if let Err(e) = req.destination(&state.catalog, None) {
+                return contract_err_response(e);
+            }
+        }
+        // Worked out for all files at once, because files with a common subject share a folder.
+        let storage = state.media_coordinator.storage_root();
+        match automatic_destinations(&state.catalog, storage.as_deref(), &automatic) {
+            Ok(paths) => payloads
+                .iter_mut()
+                .filter(|req| req.dest_rel_path.is_none())
+                .zip(paths)
+                .for_each(|(req, path)| req.dest_rel_path = Some(path)),
+            Err(e) => return contract_err_response(e),
         }
         if !offline {
             return enqueue_downloads(&state, payloads, 0);
@@ -3487,7 +3498,7 @@ pub(crate) async fn publish_offline_downloads(
         };
         let _claims = state.jobs_runner.lock_claims();
         require_retrieval(state, id)?;
-        let destination = request.destination(&state.catalog)?;
+        let destination = request.destination(&state.catalog, Some(&root))?;
         let managed = format!("downloads/{destination}");
         if state
             .catalog

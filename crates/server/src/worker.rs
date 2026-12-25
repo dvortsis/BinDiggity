@@ -8,7 +8,8 @@ use bindiggity_contracts::{
 };
 use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
 use bindiggity_engine::downloads::{
-    DownloadControl, DownloadOutcome, download_and_publish_cancellable,
+    DownloadControl, DownloadOutcome, already_downloaded, download_and_publish_cancellable,
+    subject_folders,
 };
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::{
@@ -56,7 +57,12 @@ pub(crate) struct DownloadRequest {
 }
 
 impl DownloadRequest {
-    pub(crate) fn destination(&self, catalog: &SqliteCatalog) -> Result<String, ContractError> {
+    /// The path below the downloads folder.
+    pub(crate) fn destination(
+        &self,
+        catalog: &SqliteCatalog,
+        root: Option<&PrivateRootManager>,
+    ) -> Result<String, ContractError> {
         if let Some(path) = &self.dest_rel_path {
             if path.split('/').all(valid_filename) {
                 return Ok(path.clone());
@@ -65,11 +71,39 @@ impl DownloadRequest {
                 "invalid download destination".into(),
             ));
         }
-        Ok(catalog
-            .get_file_display_filename(self.file_id)?
-            .filter(|name| valid_filename(name))
-            .unwrap_or_else(|| format!("file_{}.bin", self.file_id)))
+        Ok(automatic_destinations(catalog, root, &[self.file_id])?.remove(0))
     }
+}
+
+/// Where files go when the user chose no place: files with a common subject into a folder with
+/// that name, any other file directly into the downloads folder.
+pub(crate) fn automatic_destinations(
+    catalog: &SqliteCatalog,
+    root: Option<&PrivateRootManager>,
+    files: &[FileId],
+) -> Result<Vec<String>, ContractError> {
+    let downloads = root.map(|root| root.path().join("downloads"));
+    let folders = subject_folders(catalog, downloads.as_deref(), files)?;
+    files
+        .iter()
+        .zip(folders)
+        .map(|(&file, folder)| {
+            let name = catalog
+                .get_file_display_filename(file)?
+                .filter(|name| valid_filename(name))
+                .unwrap_or_else(|| format!("file_{file}.bin"));
+            let Some(folder) = folder.filter(|folder| valid_filename(folder)) else {
+                return Ok(name);
+            };
+            // A copy from before there were folders is not fetched again.
+            if let Some(root) = root
+                && already_downloaded(root, catalog, file, &format!("downloads/{name}"))?
+            {
+                return Ok(name);
+            }
+            Ok(format!("{folder}/{name}"))
+        })
+        .collect()
 }
 
 pub(crate) fn valid_filename(name: &str) -> bool {
@@ -795,13 +829,13 @@ impl JobRunner {
     ) -> Result<serde_json::Value, ContractError> {
         let req: DownloadRequest = serde_json::from_str(&job.payload_json)
             .map_err(|e| ContractError::InvalidQuery(format!("invalid download payload: {e}")))?;
-        let dest = req.destination(&self.catalog)?;
         let pools = self.media_coordinator.queue_pools();
         let root = self
             .media_coordinator
             .storage_root()
             .filter(|_| !pools.is_empty())
             .ok_or_else(|| ContractError::Persistence("download sources unavailable".into()))?;
+        let dest = req.destination(&self.catalog, Some(&root))?;
         ensure_parents(&root, &dest)?;
         if req.repair {
             return self.execute_repair(job.job_id, &req, &dest, signal).await;

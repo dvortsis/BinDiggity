@@ -3,7 +3,7 @@
 
 mod subject;
 
-pub use subject::subject_pattern;
+pub use subject::{shared_names, subject_pattern};
 
 use bindiggity_contracts::FileId;
 use std::cmp::Ordering;
@@ -133,7 +133,7 @@ fn stem(filename: &str) -> &str {
     filename.rsplit_once('.').map_or(filename, |(s, _)| s)
 }
 
-fn normalized(text: &str) -> String {
+pub(crate) fn normalized(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase)

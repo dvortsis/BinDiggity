@@ -122,16 +122,26 @@ fn drop_counter_word(kept: &mut String, bracketed: bool) -> bool {
 
 /// The title of a post whose filenames start with it: `artist - album` in `artist - album - 01.jpg`.
 fn title_in_name(filename: &str) -> Option<SubjectParts> {
-    let name = filename.to_lowercase();
-    let stem = name
-        .rsplit_once('.')
-        .map_or(name.as_str(), |(stem, _)| stem);
+    let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
     let (title, rest) = stem.rsplit_once(" - ")?;
     let parts = read(title, None);
     (!parts.title.is_empty() && !rest.trim().is_empty()).then_some(parts)
 }
 
 pub(super) fn read(subject: &str, filename: Option<&str>) -> SubjectParts {
+    let mut parts = read_outside_name(subject, filename);
+    if parts.title.is_empty()
+        && parts.names_file
+        && let Some(named) = filename.and_then(|name| title_in_name(&name.to_lowercase()))
+    {
+        parts.title = named.title;
+        parts.counter = parts.counter.or(named.counter);
+    }
+    parts
+}
+
+/// Like `read`, but never takes the title out of the filename.
+fn read_outside_name(subject: &str, filename: Option<&str>) -> SubjectParts {
     let mut parts = SubjectParts::default();
     let mut text = subject.to_owned();
     if let Some(name) = filename.map(str::to_lowercase) {
@@ -191,13 +201,91 @@ pub(super) fn read(subject: &str, filename: Option<&str>) -> SubjectParts {
     let title = title.trim_matches(|c: char| c.is_whitespace() || SEPARATORS.contains(&c));
     if title.contains(char::is_alphanumeric) {
         parts.title = title.to_owned();
-    } else if parts.names_file
-        && let Some(named) = filename.and_then(title_in_name)
-    {
-        parts.title = named.title;
-        parts.counter = parts.counter.or(named.counter);
     }
     parts
+}
+
+/// The subject without "Re:" and the like, which replies put before it.
+fn without_reply_prefix(mut title: &str) -> &str {
+    while let Some((prefix, rest)) = title.split_once(':')
+        && ["re", "aw", "sv", "antw", "fw", "fwd"]
+            .iter()
+            .any(|known| prefix.trim().eq_ignore_ascii_case(known))
+    {
+        title = rest.trim_start();
+    }
+    title
+}
+
+/// The title without a sequence number at its start or end: `beach trip` in `beach trip part 03`
+/// and in `03 - beach trip`, and `show s01` in `show s01e05`.
+fn without_number(title: &str) -> &str {
+    let filler = |c: char| c.is_whitespace() || "()[]{}".contains(c) || SEPARATORS.contains(&c);
+    let end = title.trim_end_matches(filler);
+    let mut root = end.trim_end_matches(|c: char| c.is_ascii_digit());
+    if root.len() < end.len() {
+        let word = root
+            .rfind(filler)
+            .map_or(root, |at| root[at..].trim_start_matches(filler));
+        let season = word
+            .strip_prefix(['s', 'S'])
+            .and_then(|w| w.strip_suffix(['e', 'E']))
+            .is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()));
+        if season {
+            root = &root[..root.len() - 1];
+        } else {
+            root = root.trim_end_matches(filler);
+            let counts = |word: &str| {
+                [
+                    "part", "pt", "vol", "volume", "no", "nr", "disc", "cd", "file", "page",
+                ]
+                .iter()
+                .any(|known| word.eq_ignore_ascii_case(known))
+            };
+            if let Some((before, last)) = root.rsplit_once(filler)
+                && counts(last)
+            {
+                root = before;
+            }
+        }
+        return root.trim_matches(filler);
+    }
+    let start = title.trim_start_matches(filler);
+    let rest = start.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() < start.len() && rest.starts_with(filler) {
+        return rest.trim_matches(filler);
+    }
+    title
+}
+
+/// The names under which this file can belong with others: what its subject says besides the
+/// filename, then the same without a sequence number. If the subject only names the file, they
+/// come from the filename. The spelling is kept.
+pub fn shared_names(subject: Option<&str>, filename: Option<&str>, is_media: bool) -> Vec<String> {
+    let title = subject
+        .map(|s| read_outside_name(without_reply_prefix(s), filename).title)
+        .filter(|title| !title.is_empty() && !is_size(title))
+        .or_else(|| filename.and_then(title_in_name).map(|named| named.title));
+    let distinctive = |name: &str| super::distinctive(&super::normalized(name));
+    if let Some(title) = title {
+        let root = without_number(&title);
+        let root = (root != title && distinctive(root)).then(|| root.to_owned());
+        return std::iter::once(title).chain(root).collect();
+    }
+    let Some(stem) = filename.map(crate::passwords::release_stem) else {
+        return Vec::new();
+    };
+    let root = without_number(stem);
+    // `beach 01.jpg` and `beach 01.png` are two of a series. The volumes of an archive and the
+    // text file beside it have the whole name in common.
+    let whole = (root == stem || !is_media).then_some(stem);
+    let root = (root != stem).then_some(root);
+    whole
+        .into_iter()
+        .chain(root)
+        .filter(|name| distinctive(name))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The filename with its numbers and random parts as `#`, so that `IMG_001.jpg` gives `img_#.jpg`.
@@ -331,6 +419,75 @@ mod tests {
         assert_eq!(title("trip file [1/9] a.jpg", "a.jpg"), "trip");
         assert_eq!(title("my photo [1/9] a.jpg", "a.jpg"), "my photo");
         assert_eq!(title("profile 1 of 9 a.jpg", "a.jpg"), "profile");
+    }
+
+    #[test]
+    fn shared_names_keep_the_spelling_and_leave_out_the_sequence_number() {
+        let names = |subject: &str, filename: &str, is_media: bool| {
+            shared_names(Some(subject), Some(filename), is_media)
+        };
+        for (subject, filename, expected) in [
+            (
+                "Elegant Ladies Retro - 1a.jpg",
+                "1a.jpg",
+                &["Elegant Ladies Retro"][..],
+            ),
+            (
+                r#"Trip to Rome [03/12] - "beach.jpg""#,
+                "beach.jpg",
+                &["Trip to Rome"],
+            ),
+            (
+                r#"Re: Trip to Rome "beach.jpg""#,
+                "beach.jpg",
+                &["Trip to Rome"],
+            ),
+            (
+                r#"Beach Trip part 03 "a.jpg""#,
+                "a.jpg",
+                &["Beach Trip part 03", "Beach Trip"],
+            ),
+            (
+                r#"03 - Beach Trip "a.jpg""#,
+                "a.jpg",
+                &["03 - Beach Trip", "Beach Trip"],
+            ),
+            (
+                r#"Beach Trip (3) "a.jpg""#,
+                "a.jpg",
+                &["Beach Trip (3)", "Beach Trip"],
+            ),
+            // Without the number nothing is left that could name a folder.
+            (r#"F-104 "a.jpg""#, "a.jpg", &["F-104"]),
+            (
+                r#""Artist - Album - 01.jpg""#,
+                "Artist - Album - 01.jpg",
+                &["Artist - Album"],
+            ),
+            (r#""Beach_012.jpg""#, "Beach_012.jpg", &["Beach"]),
+            (
+                r#""Show S01E05.mkv" 700 MB"#,
+                "Show S01E05.mkv",
+                &["Show S01"],
+            ),
+            (r#""IMG_0012.jpg""#, "IMG_0012.jpg", &[]),
+        ] {
+            assert_eq!(names(subject, filename, true), expected, "{subject}");
+        }
+        for name in [
+            "Holiday.part03.rar",
+            "Holiday.r07",
+            "Holiday.7z.002",
+            "Holiday.vol03+04.par2",
+            "Holiday.nfo",
+        ] {
+            assert_eq!(
+                names(&format!("\"{name}\""), name, false),
+                ["Holiday"],
+                "{name}"
+            );
+        }
+        assert!(shared_names(None, None, true).is_empty());
     }
 
     #[test]
