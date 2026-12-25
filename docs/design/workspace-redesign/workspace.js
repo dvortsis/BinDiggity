@@ -6,7 +6,7 @@ import "../../../frontend/src/styles.css";
 
 const now = 1797357600;
 const meta = {catalog_revision:7, policy_generation:1, semantic_version:1};
-const groups = ["alt.binaries.photos","alt.binaries.landscapes"].map((group_name,i) =>
+const groups = ["alt.binaries.photos","alt.binaries.example"].map((group_name,i) =>
   ({group_name,group_id:String(i+1),followed:true}));
 const names = ["Fuji in bloom","Forest falls","Alpine aster","Last light","Forest path","Sawtooth reflection",
   "Autumn crossing","Red fox","Sandstone curves","Water lily","Pacific cliffs","Kyoto garden",

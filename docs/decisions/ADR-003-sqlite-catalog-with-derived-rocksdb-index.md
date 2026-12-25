@@ -74,7 +74,7 @@ The ingest target of 50,000 articles/s is not met by either store. It is also no
 
 ### Groups of billions of articles
 
-The largest groups at a real provider hold 59 to 174 billion articles. Extrapolated from the figures above, alt.binaries.boneless with 174.2 billion would need about 70 TB in SQLite and 26 TB in the hybrid store, and reading its headers at 4,612/s would take about 437 days. Neither store makes that practical. The application therefore crawls a chosen window (dates, article range or newest headers), shows its size first, and can stop at a catalog size.
+The largest groups at a real provider hold 59 to 174 billion articles. Extrapolated from the figures above, a group with 174.2 billion would need about 70 TB in SQLite and 26 TB in the hybrid store, and reading its headers at 4,612/s would take about 437 days. Neither store makes that practical. The application therefore crawls a chosen window (dates, article range or newest headers), shows its size first, and can stop at a catalog size.
 
 One billion articles would need about 400 GB, 2.5 days of crawling at 4,612/s, and about 10 hours of storing. The page times suggest that SQLite can carry that, but nothing above 100 million was measured.
 
@@ -88,7 +88,7 @@ A sample of 3 million real headers from the five largest groups, at four dates, 
 - In recent posts only 1 to 66% do. It would save little there, unless the other posts could no longer be browsed or searched.
 - It would not make a crawl faster.
 
-A few weeks of the very largest groups are still too much to store. alt.binaries.boneless received about 282 million posts in one day in December 2026, which is about 110 GB of catalog and 17 hours of crawling at 4,612 headers/s. For such groups the crawl window has to be days or less.
+A few weeks of the very largest groups are still too much to store. One of them received about 282 million posts in one day in December 2026, which is about 110 GB of catalog and 17 hours of crawling at 4,612 headers/s. For such groups the crawl window has to be days or less.
 
 ### Removing old posts
 

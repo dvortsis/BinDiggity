@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
-const GROUP: &str = "alt.binaries.pictures.trains";
+const GROUP: &str = "alt.binaries.example";
 
 fn article(number: u64, post: u64) -> SimArticle {
     SimArticle {

@@ -5,7 +5,7 @@ import { ApiClient } from "../api";
 import type { CrawlEstimateDto, DurableJobDto, HeaderCrawlPayload, NewsgroupDto, ProviderCoverageDto, ProviderDto } from "../contracts";
 import { RecrawlPanel } from "./RecrawlPanel";
 
-const group = { group_id: "7", group_name: "alt.binaries.rail", followed: true } as NewsgroupDto;
+const group = { group_id: "7", group_name: "alt.binaries.example", followed: true } as NewsgroupDto;
 const providers = [{ endpoint_id: "1", name: "First" }, { endpoint_id: "2", name: "Second" }] as ProviderDto[];
 const part: ProviderCoverageDto = { endpoint_id: "1", epoch_id: "11", first_article: 1, last_article: 1000, listed: 1000,
   read: 989, unread: 6, unanswered: 4, unreadable: 0, removed: 1, last_recrawl: null };
@@ -82,30 +82,30 @@ it("queues one recrawl for each chosen provider, under that provider's own numbe
   vi.spyOn(client, "estimateCrawl").mockResolvedValue(small);
   const enqueue = vi.spyOn(client, "enqueueJob").mockResolvedValue({ job_id: "9" } as DurableJobDto);
   const root = await open();
-  await act(async () => named(root, "Recrawl alt.binaries.rail").click());
-  await act(async () => named(root, "Start recrawl of alt.binaries.rail").click());
+  await act(async () => named(root, "Recrawl alt.binaries.example").click());
+  await act(async () => named(root, "Start recrawl of alt.binaries.example").click());
   const target = { recrawl: true, group_name: group.group_name, group_id: "7" };
   expect(enqueue.mock.calls.map(([job]) => job)).toEqual([
     { kind: "header_crawl", payload: { ...target, epoch_id: "11" }, dedupe_key: "recrawl:11" },
     { kind: "header_crawl", payload: { ...target, epoch_id: "12" }, dedupe_key: "recrawl:12" },
   ]);
   expect(root.textContent).toContain("Queued.");
-  expect(named(root, "Start recrawl of alt.binaries.rail").disabled).toBe(true);
+  expect(named(root, "Start recrawl of alt.binaries.example").disabled).toBe(true);
 });
 
 it("reads only the newest headers at the providers that stay ticked", async () => {
   vi.spyOn(client, "estimateCrawl").mockResolvedValue(small);
   const enqueue = vi.spyOn(client, "enqueueJob").mockResolvedValue({ job_id: "9" } as DurableJobDto);
   const root = await open();
-  await act(async () => named(root, "Recrawl alt.binaries.rail").click());
+  await act(async () => named(root, "Recrawl alt.binaries.example").click());
   await act(async () => root.querySelector<HTMLInputElement>("input[type=checkbox]")!.click());
   const select = root.querySelector("select")!;
   await act(async () => { select.value = "newest"; select.dispatchEvent(new Event("change", { bubbles: true })); });
   const count = root.querySelector<HTMLInputElement>("input[type=number]")!;
   await act(async () => changeInput(count, "0"));
-  expect(named(root, "Start recrawl of alt.binaries.rail").disabled).toBe(true);
+  expect(named(root, "Start recrawl of alt.binaries.example").disabled).toBe(true);
   await act(async () => changeInput(count, "2500"));
-  await act(async () => named(root, "Start recrawl of alt.binaries.rail").click());
+  await act(async () => named(root, "Start recrawl of alt.binaries.example").click());
   expect(enqueue.mock.calls.map(([job]) => (job.payload as HeaderCrawlPayload))).toEqual([
     { recrawl: true, initial_window: 2500, group_name: group.group_name, group_id: "7", epoch_id: "12" }]);
 });
@@ -114,8 +114,8 @@ it("asks once before a very large recrawl, with the size of all providers togeth
   vi.spyOn(client, "estimateCrawl").mockResolvedValue({ ...small, headers: 11_000_000, confirmation_required: true });
   const enqueue = vi.spyOn(client, "enqueueJob").mockResolvedValue({ job_id: "9" } as DurableJobDto);
   const root = await open();
-  await act(async () => named(root, "Recrawl alt.binaries.rail").click());
-  await act(async () => named(root, "Start recrawl of alt.binaries.rail").click());
+  await act(async () => named(root, "Recrawl alt.binaries.example").click());
+  await act(async () => named(root, "Start recrawl of alt.binaries.example").click());
   expect(enqueue).not.toHaveBeenCalled();
   const prompt = root.querySelector<HTMLElement>("[role=group]")!;
   expect(prompt.textContent).toContain("22,000,000 headers");

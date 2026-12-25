@@ -76,14 +76,14 @@ describe("a click beside a dialog", () => {
 });
 
 describe("the crawl indicator", () => {
-  const crawl = (state: string, progress_done: number, progress_total: number | null, group_name = "alt.binaries.rail") =>
+  const crawl = (state: string, progress_done: number, progress_total: number | null, group_name = "alt.binaries.example") =>
     ({ kind: "header_crawl", state, progress_done, progress_total, payload_json: JSON.stringify({ group_name }) }) as DurableJobDto;
 
   it("adds up the running crawls and counts the queued ones", () => {
-    const summary = summarizeCrawls([crawl("running", 999, 1000), crawl("running", 0, 1000, "alt.binaries.aviation"),
+    const summary = summarizeCrawls([crawl("running", 999, 1000), crawl("running", 0, 1000, "alt.binaries.test"),
       crawl("queued", 0, null), crawl("succeeded", 50, 50), { ...crawl("running", 7, 9), kind: "file_download" }]);
     expect(summary).toMatchObject({ running: 2, groups: 2, queued: 1, done: 999, total: 2000, percent: 49 });
-    expect(summary.lines).toEqual(["alt.binaries.rail: 99%, 999 of 1,000 headers", "alt.binaries.aviation: 0%, 0 of 1,000 headers"]);
+    expect(summary.lines).toEqual(["alt.binaries.example: 99%, 999 of 1,000 headers", "alt.binaries.test: 0%, 0 of 1,000 headers"]);
   });
 
   it("gives no share while one crawl does not know its size, and never says 100 too early", () => {
@@ -94,13 +94,13 @@ describe("the crawl indicator", () => {
   });
 
   it("counts the new files that the running crawls found, and says nothing before the first headers", () => {
-    const finds = (state: string, outcome: object, name = "alt.binaries.rail") =>
+    const finds = (state: string, outcome: object, name = "alt.binaries.example") =>
       ({ ...crawl(state, 10, 100), payload_json: JSON.stringify({ group_name: name, outcome }) });
     const rail = finds("running", { headers: 900, posts: 700, photos: 1640, videos: 1, archives: 0, unidentified: 2 });
-    const summary = summarizeCrawls([rail, finds("running", { headers: 5, photos: 60, archives: 3 }, "alt.binaries.aviation"),
+    const summary = summarizeCrawls([rail, finds("running", { headers: 5, photos: 60, archives: 3 }, "alt.binaries.test"),
       finds("succeeded", { headers: 9, photos: 5000 })]);
     expect(summary.found).toBe("New: 1,700 photos, 1 video, 3 archives, 2 unidentified files");
-    expect(summary.lines[0]).toBe("alt.binaries.rail: 10%, 10 of 100 headers, 1,640 new photos, 1 new video, 2 new unidentified files");
+    expect(summary.lines[0]).toBe("alt.binaries.example: 10%, 10 of 100 headers, 1,640 new photos, 1 new video, 2 new unidentified files");
     expect(summarizeCrawls([rail, rail])).toMatchObject({ running: 2, groups: 1 });
     expect(foundText([finds("running", { headers: 0, photos: 0 })])).toBe("");
     expect(foundText([finds("running", { headers: 80, photos: 0 })])).toBe("No new files yet");
