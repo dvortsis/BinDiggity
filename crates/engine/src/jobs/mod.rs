@@ -5,6 +5,7 @@ pub mod coordinator;
 pub mod crawl;
 pub(crate) mod date_search;
 mod header_text;
+pub mod numbering;
 pub mod schedule;
 pub use crawl::{parse_binary_subject, parse_rfc5322_date_utc as parse_rfc5322_date};
 #[cfg(test)]

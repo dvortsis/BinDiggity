@@ -513,7 +513,7 @@ pub fn parse_rfc5322_date_utc(input: &str) -> Option<i64> {
     local_secs.checked_sub(tz_offset_secs)
 }
 
-fn nntp_err(e: NntpError) -> ContractError {
+pub(super) fn nntp_err(e: NntpError) -> ContractError {
     ContractError::Persistence(format!("NNTP crawl error ({:?}): {e}", e.failure_class()))
 }
 
@@ -1137,6 +1137,8 @@ impl<'a> Writer<'a> {
             // record. Withhold only the chunks that contradict the catalog, and
             // leave them unresolved so that a later run checks them again.
             Err(_) => {
+                // The next crawl compares the numbers with the provider again.
+                self.db.set_numbering_checked(self.epoch, false)?;
                 for ((lo, hi), subranges, share) in chunks {
                     let part = match ingest(&subranges, &rows[share]) {
                         Err(err) if is_numbering_conflict(&err) => {

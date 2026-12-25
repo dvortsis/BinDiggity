@@ -126,7 +126,7 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
         onChange={e => change(() => setLimit(e.target.value))} /></label>
     </div>
     {problem ? <p className="muted" role="status" id={problemId}>{problem}</p>
-      : "options" in checked && <CrawlSize client={client} groupName={group.group_name} follow={confirmed} options={checked.options} />}
+      : "options" in checked && <CrawlSize client={client} groupName={group.group_name} provider={provider} follow={confirmed} options={checked.options} />}
     <div className="form-actions">
       <button type="button" className="primary-btn" aria-label={(followed ? "Crawl now " : "Follow and crawl ") + group.group_name}
         disabled={!available || op.busy || !!problem || job?.direction === "forward"}
@@ -148,10 +148,10 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
   </div>;
 }
 
-function CrawlSize({ client, groupName, follow, options }: {
-  client: ApiClient; groupName: string; follow: FollowResult | null; options: CrawlOptions;
+function CrawlSize({ client, groupName, provider, follow, options }: {
+  client: ApiClient; groupName: string; provider: DecimalId; follow: FollowResult | null; options: CrawlOptions;
 }) {
-  const request = JSON.stringify({ group_name: groupName,
+  const request = JSON.stringify({ group_name: groupName, endpoint_id: provider,
     ...(follow && { group_id: follow.group.group_id, epoch_id: follow.epoch_id }), ...options });
   const [answer, setAnswer] = useState<{ request: string; estimate: CrawlEstimateDto | string } | null>(null);
   const [found, setFound] = useState<{ request: string; share: number } | null>(null);
