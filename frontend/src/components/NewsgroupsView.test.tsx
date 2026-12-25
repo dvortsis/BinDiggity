@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "../api";
-import type { DirectoryGroupEntryDto, DurableJobDto, NewsgroupDto, ProviderDto, WorkScheduleResponse } from "../contracts";
+import type { DirectoryGroupEntryDto, DirectorySearchPageDto, DurableJobDto, NewsgroupDto, ProviderDto, WorkScheduleResponse } from "../contracts";
 import { workSchedule } from "../test-fixtures";
 import { NewsgroupsView } from "./NewsgroupsView";
 
@@ -259,7 +259,7 @@ it("debounces directory searches and shows only available metadata for each grou
   const client = new ApiClient();
   const search = vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [entry, { ...entry,
     group_name: "alt.indexed", description: "Indexed photos", catalog_stats: {
-      photos: 4, videos: 0, archives: 1, unidentified: 0, total_files: 5, observed_articles: 6 } }],
+      photos: 4, videos: 0, archives: 1, unidentified: 0, total_files: 5 } }],
     total: 2, last_synced_utc: null });
   mount(client);
   await click("Find groups");
@@ -278,6 +278,36 @@ it("debounces directory searches and shows only available metadata for each grou
   expect(indexed.textContent).toContain("Indexed photos");
   expect(indexed.textContent).toContain("4 photos");
   expect(indexed.textContent).toContain("1 archive");
+});
+
+it("keeps the groups on screen while the next search runs, and shows only the newest answer", async () => {
+  vi.useFakeTimers();
+  const client = new ApiClient();
+  const answers: ((page: DirectorySearchPageDto) => void)[] = [];
+  vi.spyOn(client, "searchGroupDirectory").mockImplementation(() => new Promise(resolve => { answers.push(resolve); }));
+  const named = (group_name: string) => ({ items: [{ ...entry, group_name }], total: 1, last_synced_utc: 1 });
+  mount(client);
+  await click("Find groups");
+  const panel = host.querySelector('[role="tabpanel"]:not([hidden])')!;
+  expect(panel.textContent).toContain("Loading groups…");
+  await act(async () => answers[0](named("alt.first")));
+  const input = panel.querySelector<HTMLInputElement>('input[type="search"]')!;
+  for (const text of ["tr", "trains"]) {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { vi.advanceTimersByTime(250); });
+  }
+  expect(answers).toHaveLength(3);
+  expect(panel.textContent).toContain("alt.first");
+  expect(panel.textContent).not.toContain("Loading groups…");
+  expect(panel.querySelector("ul")!.getAttribute("aria-busy")).toBe("true");
+  await act(async () => answers[2](named("alt.trains")));
+  await act(async () => answers[1](named("alt.trash")));
+  expect(panel.textContent).toContain("alt.trains");
+  expect(panel.textContent).not.toContain("alt.trash");
+  expect(panel.querySelector("ul")!.getAttribute("aria-busy")).toBe("false");
 });
 
 it("pages directory results and returns to the first page when filtering", async () => {

@@ -109,7 +109,6 @@ fn directory_search_aggregates_servers_and_uses_only_local_observations() {
     assert_eq!(
         g.catalog_stats,
         Some(GroupCatalogStats {
-            observed_articles: 2,
             total_files: 2,
             photos: 2,
             videos: 0,
@@ -155,6 +154,128 @@ fn directory_search_aggregates_servers_and_uses_only_local_observations() {
             .total,
         1
     );
+    fx.cleanup();
+}
+
+#[test]
+fn directory_search_follows_every_change_of_the_lists() {
+    use crate::nntp::ActiveGroupEntry;
+    use bindiggity_contracts::ProviderEndpointId;
+    let fx = Fixture::new("directory_changes");
+    let cat = &fx.catalog;
+    let entry = |name: &str, count, status: &str| ActiveGroupEntry {
+        group_name: name.into(),
+        low: 1,
+        high: count,
+        estimated_articles: count,
+        status: status.into(),
+    };
+    let search = |q: &str, sort, endpoint_id| {
+        let query = DirectorySearchQuery {
+            q: Some(q.into()),
+            sort,
+            endpoint_id,
+            ..Default::default()
+        };
+        let page = cat.search_group_directory(&query).unwrap();
+        assert_eq!(page.total, page.items.len() as u64);
+        let names: Vec<String> = page.items.into_iter().map(|g| g.group_name).collect();
+        names.join(" ")
+    };
+    let most = DirectorySort::EstimatedArticlesDesc;
+    assert_eq!(search("", most, None), "");
+    let a = ProviderEndpointId(1);
+    let b = cat
+        .upsert_provider_endpoint(
+            None,
+            &ProviderEndpointInput {
+                name: "second".into(),
+                host: "localhost".into(),
+                role: "primary".into(),
+                tls_mode: "implicit_tls".into(),
+                port: 563,
+                max_connections: 1,
+            },
+        )
+        .unwrap()
+        .endpoint_id;
+    let about = |name: &str, text: &str| HashMap::from([(name.to_owned(), text.to_owned())]);
+    let first = [
+        entry("alt.Trains", 5, "y"),
+        entry("alt.b", 9, "y"),
+        entry("alt.c", 9, "m"),
+    ];
+    cat.upsert_directory_entries(a, &first, &about("alt.b", "Narrow gauge"), true)
+        .unwrap();
+    assert_eq!(search("", most, None), "alt.b alt.c alt.Trains");
+    assert_eq!(
+        search("", DirectorySort::NameAsc, None),
+        "alt.Trains alt.b alt.c"
+    );
+    assert_eq!(search("TRAINS", most, None), "alt.Trains");
+    assert_eq!(search("gauge ALT", most, None), "alt.b");
+    assert_eq!(search("gauge trains", most, None), "");
+    assert_eq!(search("%", most, None), "", "no wildcards");
+
+    let second = [entry("alt.Trains", 50, "n"), entry("alt.d", 1, "y")];
+    cat.upsert_directory_entries(b, &second, &about("alt.Trains", "Steam"), true)
+        .unwrap();
+    assert_eq!(search("", most, None), "alt.Trains alt.b alt.c alt.d");
+    assert_eq!(search("", most, Some(a)), "alt.b alt.c alt.Trains");
+    assert_eq!(search("steam", most, None), "alt.Trains");
+    assert_eq!(
+        search("steam", most, Some(a)),
+        "",
+        "only the other one says so"
+    );
+    let trains = cat
+        .search_group_directory(&DirectorySearchQuery {
+            limit: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(trains.total, 4);
+    assert_eq!(trains.items[0].endpoint_ids, [a, b]);
+    assert_eq!(trains.items[0].posting_status, "n");
+
+    cat.delete_provider_endpoint(b).unwrap();
+    assert_eq!(search("", most, None), "alt.b alt.c alt.Trains");
+    fx.cleanup();
+}
+
+/// The group list and the browse pages take their numbers from the same counters.
+#[test]
+fn group_file_numbers_match_the_stored_files() {
+    let fx = Fixture::new("group_numbers");
+    let cat = &fx.catalog;
+    cat.ingest_batch(&generate_synthetic_corpus(1, 40)).unwrap();
+    let groups = cat.list_newsgroups_enriched().unwrap();
+    let stats = groups[0].catalog_stats.clone().unwrap();
+    let kinds: [u64; 4] = cat
+        .with_reader(|db| {
+            db.query_row(
+                "SELECT count(DISTINCT f.file_id) FILTER(WHERE f.content_type='photos'),
+                        count(DISTINCT f.file_id) FILTER(WHERE f.content_type='videos'),
+                        count(DISTINCT f.file_id) FILTER(WHERE f.content_type='archives'),
+                        count(DISTINCT f.file_id) FILTER(WHERE f.content_type='unidentified')
+                 FROM article_locations JOIN file_segments USING(article_id) JOIN files f USING(file_id)",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?].map(|n: i64| n as u64)),
+            )
+            .map_err(|e| bindiggity_contracts::ContractError::Persistence(e.to_string()))
+        })
+        .unwrap();
+    assert!(stats.total_files > 0);
+    assert_eq!(
+        [
+            stats.photos,
+            stats.videos,
+            stats.archives,
+            stats.unidentified
+        ],
+        kinds
+    );
+    assert_eq!(stats.total_files, kinds.iter().sum::<u64>());
     fx.cleanup();
 }
 

@@ -28,6 +28,7 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
   const [wildmat, setWildmat] = useState("");
   const [descriptions, setDescriptions] = useState(false);
   const [page, setPage] = useState<DirectorySearchPageDto | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const op = useOperation();
@@ -45,13 +46,14 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
   }, [search]);
   useEffect(() => {
     let current = true;
-    setPage(null); setError("");
+    // The groups already shown stay until the answer is there.
+    setLoading(true); setError("");
     client.searchGroupDirectory({ ...options, endpoint_id: endpoint, limit: pageSize }).then(result => {
       if (!current) return;
       if (offset > 0 && offset >= result.total) {
         setOptions(value => ({ ...value, offset: Math.max(0, Math.floor((result.total - 1) / pageSize) * pageSize) }));
-      } else setPage(result);
-    }).catch(reason => { if (current) setError(errorText(reason, "The list of groups could not be read.")); });
+      } else { setPage(result); setLoading(false); }
+    }).catch(reason => { if (current) { setError(errorText(reason, "The list of groups could not be read.")); setLoading(false); } });
     return () => { current = false; };
   }, [client, options, endpoint, offset, revision]);
   function providerFor(g: DirectoryGroupEntryDto) {
@@ -101,7 +103,7 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
     {op.error && <p role="alert">{op.error}</p>}
     {error ? <p role="alert">{error} <button onClick={() => setRevision(v => v + 1)}>Retry</button></p> :
       !page ? <p role="status">Loading groups…</p> : <>
-        {page.items.length ? <ul className="member-list">{page.items.map(g => <li className="group-row group-row-compact" key={g.group_name}>
+        {page.items.length ? <ul className="member-list" aria-busy={loading}>{page.items.map(g => <li className="group-row group-row-compact" key={g.group_name}>
           <GroupHead group={g} onBrowse={g.group_id ? () => onBrowse(g.group_id!) : undefined} />
           <div className="row-actions">
             <button aria-label={(g.followed ? "Start " : "Follow and start ") + g.group_name} disabled={op.busy || !providerFor(g)} onClick={() => act(g, true)}>{g.followed ? "Start" : "Follow and start"}</button>

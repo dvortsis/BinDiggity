@@ -787,27 +787,30 @@ async fn query_summary(
     State(s): State<Arc<AppState>>,
     Json(payload): Json<QueryPayload>,
 ) -> ApiResult {
-    let (ast, search_phrase, branch, _) = payload.into_parts();
-    let request = FileBrowseRequest {
-        ast: &ast,
-        search_phrase: search_phrase.as_deref(),
-        branch: branch.as_ref(),
-        cursor: None,
-    };
-    let wait = AggregateWait {
-        small: SUMMARY_WAIT,
-        large: SUMMARY_WAIT,
-    };
-    let (meta, summary) = if SqliteCatalog::browses_sets_by_position(&ast) {
-        s.catalog.browse_sets_summary(request, wait)?
-    } else if SqliteCatalog::browses_by_position(&ast) {
-        s.catalog.browse_summary(request, wait)?
-    } else {
-        return Err(invalid("this query always returns its counts with the page").into());
-    };
-    let mut body = summary_fields(summary);
-    body["meta"] = json!(meta);
-    Ok(json_ok(body))
+    off_the_runtime(move || {
+        let (ast, search_phrase, branch, _) = payload.into_parts();
+        let request = FileBrowseRequest {
+            ast: &ast,
+            search_phrase: search_phrase.as_deref(),
+            branch: branch.as_ref(),
+            cursor: None,
+        };
+        let wait = AggregateWait {
+            small: SUMMARY_WAIT,
+            large: SUMMARY_WAIT,
+        };
+        let (meta, summary) = if SqliteCatalog::browses_sets_by_position(&ast) {
+            s.catalog.browse_sets_summary(request, wait)?
+        } else if SqliteCatalog::browses_by_position(&ast) {
+            s.catalog.browse_summary(request, wait)?
+        } else {
+            return Err(invalid("this query always returns its counts with the page").into());
+        };
+        let mut body = summary_fields(summary);
+        body["meta"] = json!(meta);
+        Ok(json_ok(body))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1739,16 +1742,26 @@ async fn create_group(
     ))
 }
 
+/// Runs work that may wait for the drive, so that other requests go on meanwhile.
+async fn off_the_runtime(work: impl FnOnce() -> ApiResult + Send + 'static) -> ApiResult {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| ContractError::Persistence(format!("request task failed: {err}")))?
+}
+
 async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
-    Ok(json_ok(
-        json!({"groups":s.catalog.list_newsgroups_enriched()?}),
-    ))
+    off_the_runtime(move || {
+        Ok(json_ok(
+            json!({"groups":s.catalog.list_newsgroups_enriched()?}),
+        ))
+    })
+    .await
 }
 async fn group_directory(
     State(s): State<Arc<AppState>>,
     Query(query): Query<DirectorySearchQuery>,
 ) -> ApiResult {
-    Ok(json_ok(json!(s.catalog.search_group_directory(&query)?)))
+    off_the_runtime(move || Ok(json_ok(json!(s.catalog.search_group_directory(&query)?)))).await
 }
 #[derive(Deserialize)]
 struct SyncDirectoryRequest {
@@ -1805,12 +1818,12 @@ async fn sync_directory(
         } else {
             Default::default()
         };
-        let stats = s.catalog.upsert_directory_entries(
-            pool.endpoint_id(),
-            &entries,
-            &descriptions,
-            req.wildmat.is_none(),
-        )?;
+        let (state, endpoint, whole) = (s.clone(), pool.endpoint_id(), req.wildmat.is_none());
+        let stats = tokio::task::spawn_blocking(move || {
+            (state.catalog).upsert_directory_entries(endpoint, &entries, &descriptions, whole)
+        })
+        .await
+        .map_err(|err| ContractError::Persistence(format!("directory task failed: {err}")))??;
         s.events.publish("groups_updated", json!(&stats));
         results.push(stats);
     }
@@ -2711,7 +2724,7 @@ async fn query_facets(
     State(s): State<Arc<AppState>>,
     Json(req): Json<FacetQueryRequest>,
 ) -> ApiResult {
-    Ok(json_ok(json!(s.catalog.browse_facets(&req, SUMMARY_WAIT)?)))
+    off_the_runtime(move || Ok(json_ok(json!(s.catalog.browse_facets(&req, SUMMARY_WAIT)?)))).await
 }
 
 #[derive(Deserialize)]

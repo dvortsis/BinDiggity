@@ -229,7 +229,6 @@ export interface NewsgroupDto {
 }
 
 export interface GroupCatalogStatsDto {
-  observed_articles: number;
   total_files: number;
   photos: number;
   videos: number;
