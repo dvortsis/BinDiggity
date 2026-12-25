@@ -41,6 +41,20 @@ function view(client: Partial<ApiClient>, mode: "queue" | "downloads", over: Par
 const plan: RepairPlanDto = { file_id: "31", verdict: "possible", block_size: 1_000_000, total_blocks: 100, missing_blocks: 3, recovery_blocks: 8,
   recovery_files: 4, fetch_bytes: 4_000_000, files: [{ filename: "show.part1.rar", file_id: "31", byte_size: 9, blocks: 50, missing_blocks: 3, state: "partly_downloaded" }] };
 
+describe("crawls", () => {
+  const crawl = (state: DurableJobDto["state"], payload: object) => job({ kind: "header_crawl", state, failure_class: null, last_error: null,
+    payload_json: JSON.stringify({ group_name: "alt.binaries.rail", ...payload }), progress_done: 500, progress_total: 1000 });
+  it("shows what a crawl has found while it runs, and keeps it afterwards", () => {
+    view({}, "queue", { jobs: [crawl("running", { outcome: { headers: 500, photos: 640, videos: 31, parts: 9 } })] });
+    expect(host.querySelector(".job-progress")!.textContent).toBe("50% · 500 of 1,000640 new photos, 31 new videos");
+    act(() => root.unmount());
+    host.remove();
+    view({}, "queue", { jobs: [crawl("succeeded", { recrawl: true, outcome: { headers: 1000, photos: 0, parts: 9, identified: 1 } })] });
+    expect(host.querySelector(".job-progress")!.textContent).toBe("9 missing parts, 1 newly identified file");
+    expect(host.textContent).toContain("Recrawl · ");
+  });
+});
+
 describe("downloads", () => {
   it("shows byte progress and queues a PAR2 repair after a check", async () => {
     const client = { getRepairPlan: vi.fn().mockResolvedValue(plan), enqueueRepair: vi.fn().mockResolvedValue({ jobs: [job({ job_id: "8" })] }) };

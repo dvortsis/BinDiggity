@@ -204,11 +204,12 @@ export function AppShell(props: AppShellProps) {
   const jobCount = (state: DurableJobDto["state"]) => props.jobs?.filter(job => job.state === state).length ?? 0;
   const providerDetail = props.providers === null ? (props.providersError ? "Providers unavailable" : "Loading providers")
     : props.providers.length ? `${enabledProviders} of ${props.providers.length} enabled` : "No provider configured";
+  const crawlProgress = !crawl.running ? "Crawls idle" : crawl.total !== null ? `${crawl.done.toLocaleString()} of ${crawl.total.toLocaleString()}`
+    : crawl.done ? `${crawl.done.toLocaleString()} headers` : "Starting";
+  const crawlExtras = [crawl.groups > 1 && `${crawl.groups} groups`,
+    crawl.queued > 0 && `${crawl.queued.toLocaleString()} queued${props.pauseAll ? " · paused" : ""}`].filter(Boolean);
   const crawlDetail = props.jobsError ? "Crawls unavailable" : props.jobs === null ? "Loading crawls"
-    : [!crawl.running ? "Crawls idle" : crawl.total !== null ? `${crawl.done.toLocaleString()} of ${crawl.total.toLocaleString()}`
-      : crawl.done ? `${crawl.done.toLocaleString()} headers` : "Starting",
-      crawl.running > 1 && `${crawl.running} groups`,
-      crawl.queued > 0 && `${crawl.queued.toLocaleString()} queued${props.pauseAll ? " · paused" : ""}`].filter(Boolean).join(" · ");
+    : [crawlProgress, crawl.found, ...crawlExtras].filter(Boolean).join(" · ");
   const pageTitle = [crawl.percent !== null && `${crawl.percent}%`, current.title, "BinDiggity"].filter(Boolean).join(" · ");
   useEffect(() => { document.title = pageTitle; }, [pageTitle]);
   const sessionLabel = props.sessionMode === "docker" ? "Docker session" : "Local session";
@@ -354,7 +355,8 @@ export function AppShell(props: AppShellProps) {
           style={crawl.percent === null ? undefined : { "--crawled": crawl.percent + "%" } as CSSProperties} onClick={() => navigate("queue")}
           title={["Open the queue", ...crawl.lines].join("\n")} aria-label={`Crawl: ${crawl.percent === null ? "" : crawl.percent + "%, "}${crawlDetail}`}>
           <span className="crawl-ring" aria-hidden="true">{crawl.percent !== null && <b>{crawl.percent}</b>}</span>
-          <span><strong>Crawl{crawl.percent !== null && ` ${crawl.percent}%`}</strong><small>{crawlDetail}</small></span></button>
+          <span><strong>Crawl{crawl.percent !== null && ` ${crawl.percent}%`}{crawl.found && <i>{crawlProgress}</i>}</strong>
+            <small>{crawl.found ? [crawl.found, ...crawlExtras].join(" · ") : crawlDetail}</small></span></button>
       </div>
       <button type="button" className="session-button" popoverTarget={sessionId} title="Session and appearance" aria-label={sessionLabel}>
         <span className="avatar" aria-hidden="true"><UserIcon size={18} /></span>

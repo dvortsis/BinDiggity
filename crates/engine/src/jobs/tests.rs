@@ -725,6 +725,11 @@ async fn initial_crawl_window_clamps_to_group_and_reports_each_chunk() {
                 scanned_articles: done as usize,
                 inserted: done as usize,
                 high_water: Some(hi),
+                found: crate::catalog::Found {
+                    posts: done,
+                    unidentified: done,
+                    ..Default::default()
+                },
             });
         }
         assert_eq!(events, expected);
@@ -1089,6 +1094,135 @@ async fn posts_removed_by_a_keep_limit_are_read_again_once_it_is_raised() {
         assert_eq!(again.inserted, 100);
         assert_eq!(again.read_back.unwrap().reached, Reached::Start);
     }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_recrawl_adds_what_is_missing_and_leaves_removed_posts_alone() {
+    use super::crawl::{CrawlOptions, CrawlSizing, estimate_header_crawl};
+    use crate::catalog::Found;
+    use bindiggity_contracts::{EpochId, GroupId};
+    use bindiggity_nntp_sim::{SimArticle, SimGroup};
+    let article = |n| SimArticle {
+        article_number: n,
+        message_id: format!("<{n}@example.org>"),
+        subject: format!("photo-{n}.jpg"),
+        from: "poster".into(),
+        date: SIM_DATE(n),
+        declared_bytes: 100_000,
+        raw_body_lines: Vec::new(),
+    };
+    let group = SimGroup {
+        name: "alt.binaries.test".into(),
+        articles: (1..=100).map(|n| (n, article(n))).collect(),
+    };
+    let (_sim, pool) = serve_sim(group, 2, None).await;
+    let dir = unique_temp_dir("recrawl");
+    let db = std::sync::Arc::new(SqliteCatalog::open(&dir).unwrap());
+    crate::catalog::test_support::seed_epoch(&db);
+    let (group, epoch) = (GroupId(1), EpochId(1));
+    // Posts removed on purpose, ones that are on record as read but were never stored, and one
+    // whose type an earlier version did not know.
+    db.ingest_crawl_batch(epoch, 1, 20, "pruned", &[]).unwrap();
+    db.ingest_crawl_batch(epoch, 40, 49, "processed", &[])
+        .unwrap();
+    let untyped = CrawlCandidate {
+        message_id: Some("<60@example.org>".into()),
+        raw_subject: "photo-60.jpg".into(),
+        base_subject: "photo-60.jpg".into(),
+        sender: Some("poster".into()),
+        post_date_utc: Some(1_797_163_200),
+        declared_bytes: Some(100_000),
+        article_number: 60,
+        observed_at_utc: 1_797_163_200,
+        filename: None,
+        content_type: ContentType::Unidentified,
+        part_number: 1,
+        total_parts: 1,
+        range_start: 0,
+        range_end: 100,
+    };
+    db.ingest_crawl_batch(epoch, 60, 60, "processed", &[untyped])
+        .unwrap();
+    let photos = || {
+        let groups = db.list_newsgroups_enriched().unwrap();
+        let stats = groups[0].catalog_stats.clone().unwrap();
+        (stats.photos, stats.unidentified)
+    };
+
+    let first = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    let fresh = |photos| Found {
+        posts: photos,
+        photos,
+        ..Default::default()
+    };
+    assert_eq!((first.scanned_articles, first.found), (69, fresh(69)));
+    assert_eq!(photos(), (69, 1));
+    let again = crawl_options(&db, &pool, CrawlOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(again.scanned_articles, 0, "everything counts as read");
+    let part = &db.group_coverage(group).unwrap()[0];
+    assert_eq!(
+        (part.first_article, part.last_article, part.listed),
+        (Some(1), Some(100), 100)
+    );
+    assert_eq!((part.read, part.unread, part.removed), (80, 0, 20));
+
+    let recrawl = CrawlOptions {
+        recrawl: true,
+        ..Default::default()
+    };
+    let newest = CrawlOptions {
+        initial_window: Some(15),
+        ..recrawl
+    };
+    let done = crawl_options(&db, &pool, newest).await.unwrap();
+    assert_eq!((done.scanned_articles, done.found), (15, Found::default()));
+    let budget = std::time::Duration::from_secs(5);
+    let size = estimate_header_crawl(
+        &db,
+        &pool,
+        "alt.binaries.test",
+        group,
+        epoch,
+        recrawl,
+        budget,
+    );
+    let CrawlSizing::Done(size) = size.await.unwrap() else {
+        panic!("no date to search");
+    };
+    assert_eq!((size.headers, size.catalog_bytes), (80, 0));
+    let done = crawl_options(&db, &pool, recrawl).await.unwrap();
+    assert_eq!(done.scanned_articles, 80);
+    let found = Found {
+        identified: 1,
+        ..fresh(10)
+    };
+    assert_eq!(done.found, found);
+    assert_eq!(photos(), (80, 0));
+    let named: i64 = db
+        .lock()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'display_filename:\"photo-60.jpg\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(named, 1);
+
+    // From where it stopped, and with nothing left to find.
+    let rest = CrawlOptions {
+        range_start: Some(91),
+        ..recrawl
+    };
+    let done = crawl_options(&db, &pool, rest).await.unwrap();
+    assert_eq!((done.scanned_articles, done.found), (10, Found::default()));
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

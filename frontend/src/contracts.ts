@@ -21,6 +21,29 @@ export interface HeaderCrawlPayload {
   confirmed_headers?: number;
   /** Read new posts, then older ones, up to the saved limit. */
   refresh?: boolean;
+  /** Read headers on record again, to find missing posts. */
+  recrawl?: boolean;
+}
+
+/** One provider's part of a newsgroup. Each listed header is in exactly one of the five counts below `listed`. */
+export interface ProviderCoverageDto {
+  endpoint_id: DecimalId;
+  epoch_id: DecimalId;
+  /** Null until a crawl has asked for them. */
+  first_article: number | null;
+  last_article: number | null;
+  listed: number;
+  read: number;
+  unread: number;
+  unanswered: number;
+  unreadable: number;
+  removed: number;
+  last_recrawl: {
+    job_id: DecimalId;
+    state: string;
+    updated_at_utc: number;
+    outcome: { headers: number; parts: number; identified: number; photos: number; videos: number; archives: number; unidentified: number };
+  } | null;
 }
 
 export interface CrawlEstimateDto {

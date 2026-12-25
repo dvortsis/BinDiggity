@@ -8,6 +8,10 @@ export interface CrawlSummary {
   total: number | null;
   /** Whole percent, rounded down so that it says 100 only at the end. Null without a total. */
   percent: number | null;
+  /** The newsgroups that they read. Each provider has its own crawl of a group. */
+  groups: number;
+  /** The new files that the running crawls found, in short. */
+  found: string;
   /** One line for each running crawl. */
   lines: string[];
 }
@@ -18,6 +22,46 @@ function groupName(job: DurableJobDto): string {
     if (typeof group_name === "string" && group_name) return group_name;
   } catch { /* The kind of the job is enough. */ }
   return "Crawl";
+}
+
+type Outcome = Record<string, unknown>;
+/** New files by kind, in the order in which they are listed. */
+const KINDS = [["photos", "new photo"], ["videos", "new video"], ["archives", "new archive"], ["unidentified", "new unidentified file"]] as const;
+/** What only a recrawl can report: in any other crawl, most parts belong to files that it found itself. */
+const REPAIRS = [["parts", "missing part"], ["identified", "newly identified file"]] as const;
+
+/** Whether a crawl reads headers on record again, to find missing posts. */
+export function isRecrawl(job: DurableJobDto): boolean {
+  if (job.kind !== "header_crawl") return false;
+  try { return (JSON.parse(job.payload_json) as { recrawl?: unknown }).recrawl === true; } catch { return false; }
+}
+
+/** What a crawl has found so far. The server writes it to the job while the crawl runs. */
+function outcomeOf(job: DurableJobDto): Outcome | null {
+  if (job.kind !== "header_crawl") return null;
+  try {
+    const { outcome } = JSON.parse(job.payload_json) as { outcome?: unknown };
+    return outcome && typeof outcome === "object" ? outcome as Outcome : null;
+  } catch { return null; }
+}
+
+function findsText(outcomes: readonly Outcome[], { ended, recrawl }: { ended: boolean; recrawl: boolean }): string {
+  const sum = (key: string) => outcomes.reduce((total, one) => total + (Number(one[key]) || 0), 0);
+  if (!sum("headers")) return "";
+  return [...KINDS, ...(recrawl ? REPAIRS : [])].map(([key, name]) => [sum(key), name] as const).filter(([count]) => count > 0)
+    .map(([count, name]) => `${count.toLocaleString()} ${name}${count === 1 ? "" : "s"}`).join(", ")
+    || (recrawl ? ended ? "Nothing was missing" : "Nothing missing so far" : ended ? "No new files" : "No new files yet");
+}
+
+/** The new files that these crawls found together, such as "640 new photos, 31 new videos".
+ *  Empty until one has read something. `ended` is for crawls that find nothing more. */
+export function foundText(jobs: readonly DurableJobDto[], ended = false): string {
+  return findsText(jobs.map(outcomeOf).filter(one => one !== null), { ended, recrawl: jobs.length > 0 && jobs.every(isRecrawl) });
+}
+
+/** What a recrawl found, for one that is known without its job. */
+export function recrawlText(outcome: object, ended: boolean): string {
+  return findsText([outcome as Outcome], { ended, recrawl: true });
 }
 const share = (done: number, total: number) => Math.floor(Math.min(1, done / total) * 100);
 const known = (job: DurableJobDto) => job.progress_total !== null && job.progress_total > 0;
@@ -31,8 +75,10 @@ export function summarizeCrawls(jobs: readonly DurableJobDto[] | null): CrawlSum
   return {
     running: running.length, queued: crawls.filter(job => job.state === "queued").length, done, total,
     percent: total === null ? null : share(done, total),
-    lines: running.map(job => `${groupName(job)}: ` + (known(job)
+    groups: new Set(running.map(groupName)).size,
+    found: foundText(running).replace(/^\d.*/, text => "New: " + text.replaceAll(/ (new|newly) /g, " ")),
+    lines: running.map(job => `${groupName(job)}: ` + [known(job)
       ? `${share(job.progress_done, job.progress_total!)}%, ${job.progress_done.toLocaleString()} of ${job.progress_total!.toLocaleString()} headers`
-      : job.progress_done ? `${job.progress_done.toLocaleString()} headers` : "starting")),
+      : job.progress_done ? `${job.progress_done.toLocaleString()} headers` : "starting", foundText([job])].filter(Boolean).join(", ")),
   };
 }

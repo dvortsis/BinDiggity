@@ -43,8 +43,10 @@
   background: conic-gradient(#1fc8b8 var(--crawled), color-mix(in srgb, var(--chrome-text) 22%, transparent) 0);
   mask: radial-gradient(closest-side, transparent calc(100% - 4.5px), #000 calc(100% - 4px));
 }
+.crawl-widget strong > i { margin-inline-start: 8px; color: var(--chrome-muted); font-size: .82rem; font-style: normal; font-weight: 500; }
 .crawl-widget small, .crawl-widget strong { font-variant-numeric: tabular-nums; }
-@media (width >= 1800px) { .crawl-widget small { max-width: 24rem; } }
+@media (width >= 1360px) { .crawl-widget small { max-width: 19rem; } }
+@media (width >= 1600px) { .crawl-widget small { max-width: 26rem; } }
 /* The search keeps room for a few words. */
 @media (1100px <= width < 1360px) {
   .status-widget:not(.crawl-widget) small { display: none; }

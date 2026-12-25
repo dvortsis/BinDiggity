@@ -163,6 +163,11 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-crawl > .field-row { align-items: end; }
 .group-crawl > .field-row > small { grid-column: 1 / -1; order: 1; }
 .group-crawl > p { font-size: .9rem; }
+.recrawl { display: grid; gap: var(--space-3); }
+.panel .recrawl > :is(h3, p) { margin: 0; }
+.recrawl > p { font-size: .875rem; }
+.recrawl .member-list p { font-size: .85rem; font-variant-numeric: tabular-nums; }
+.recrawl progress { display: block; width: min(100%, 26rem); height: 6px; margin-block: var(--space-1); accent-color: var(--accent); }
 .pager { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); font-variant-numeric: tabular-nums; }
 @container canvas (width < 44rem) {
   .group-row { grid-template-columns: minmax(0, 1fr); }

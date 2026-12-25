@@ -1,6 +1,6 @@
 import type { DecimalId, DurableJobDto, GroupScheduleDto, NewsgroupDto, ProviderDto, ScanHold, WorkScheduleResponse } from "../contracts";
 import { groupReadBackText, olderLeft } from "./CrawlRefresh";
-import { summarizeCrawls } from "./crawlProgress";
+import { foundText, summarizeCrawls } from "./crawlProgress";
 import { formatUtc, plural } from "./format";
 
 export const SCAN_HOLDS: Record<ScanHold, string> = {
@@ -22,6 +22,8 @@ export interface GroupCrawlState {
   active: boolean;
   /** Headers read, of how many, by all unfinished crawls together. Null without one, and a null total while one of them does not know yet. */
   progress: { done: number; total: number | null } | null;
+  /** The new files that these crawls found. */
+  found?: string;
   /** What it does now, or when it goes on. */
   text: string;
   /** The same for a problem that needs attention. */
@@ -58,7 +60,7 @@ export function groupCrawlState(group: NewsgroupDto, jobs: readonly DurableJobDt
   const sized = unfinished.filter(job => job.state === "running" || job.progress_total);
   const summary = summarizeCrawls(sized.map(job => ({ ...job, state: "running" as const })));
   const progress = sized.length ? { done: summary.done, total: summary.total } : null;
-  const say = (text: string, more: Partial<GroupCrawlState> = {}): GroupCrawlState => ({ active: false, progress, text, covered, ...more });
+  const say = (text: string, more: Partial<GroupCrawlState> = {}): GroupCrawlState => ({ active: false, progress, found: foundText(sized), text, covered, ...more });
 
   if (running.length) return say("Crawling", { active: true, waiting: queued.length ? `${plural(queued.length, "crawl")} waiting` : undefined });
   if (queued.length) return say(hold && HOLDS_ALL.includes(hold) ? SCAN_HOLDS[hold] : "Waiting for its turn", { active: true });

@@ -7,6 +7,7 @@ pub mod compact;
 #[cfg(test)]
 mod compact_tests;
 pub mod containment;
+mod crawl_coverage;
 mod crawl_ingest;
 pub mod directory;
 mod directory_list;
@@ -55,6 +56,7 @@ pub use containment::{
     CatalogRuntimeConfig, ContainedCatalogHandle, DEFAULT_MIN_FREE_BYTES, SqliteRuntimeInfo,
     open_contained_catalog, open_contained_read_connection, verify_sqlite_runtime,
 };
+pub use crawl_coverage::{CrawlOutcome, LastRecrawl, ProviderCoverage};
 pub use grouping_ops::GroupingRefreshSummary;
 pub use hand_made_sets::FileSet;
 pub use ingest::*;

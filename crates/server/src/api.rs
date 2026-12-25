@@ -345,6 +345,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             axum::routing::patch(update_group).delete(remove_group),
         )
         .route("/api/v1/groups/{id}/remove/plan", post(plan_group))
+        .route("/api/v1/groups/{id}/coverage", get(group_coverage))
         .route("/api/v1/policies/{id}", delete(delete_rule))
         .route("/api/v1/virtual-scopes/{id}", delete(delete_scope))
         .route("/api/v1/files/{id}", get(single_file))
@@ -1756,6 +1757,10 @@ async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
         ))
     })
     .await
+}
+/// How completely the group was read from each provider.
+async fn group_coverage(State(s): State<Arc<AppState>>, Path(id): Path<GroupId>) -> ApiResult {
+    Ok(json_ok(json!({"providers":s.catalog.group_coverage(id)?})))
 }
 async fn group_directory(
     State(s): State<Arc<AppState>>,

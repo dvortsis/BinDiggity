@@ -86,6 +86,12 @@ async function openCrawlOptions(followed = true) {
   return { create, enqueue, estimate, callbacks };
 }
 
+it("counts the new files of all running crawls of a group in its row", () => {
+  const found = (outcome: object) => ({ ...crawlJob("running", 50, 100), payload_json: JSON.stringify({ group_id: "7", outcome }) });
+  mount(new ApiClient(), group, [found({ headers: 50, photos: 1200, videos: 3 }), found({ headers: 50, photos: 40 })]);
+  expect(host.querySelector(".group-status")!.textContent).toContain("1,240 new photos, 3 new videos");
+});
+
 it("queues the selected recent window and full group on the confirmed epoch", async () => {
   const { create, enqueue } = await openCrawlOptions();
   changeCrawlOption("What to crawl", "newest");
