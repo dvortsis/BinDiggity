@@ -396,7 +396,7 @@ mod tests {
         rounds
     }
 
-    /// Eweka takes about a second per small request on boneless, with 174 billion
+    /// Eweka takes about a second per small request on a group of 174 billion
     /// articles. One halving at a time took over 45 seconds.
     #[test]
     fn a_day_among_174_billion_articles_takes_few_rounds() {

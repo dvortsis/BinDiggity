@@ -607,11 +607,11 @@ mod tests {
 
         // A file known only from an NZB has the groups the NZB names.
         let sql = "DELETE FROM article_locations;
-            INSERT INTO nzb_file_groups(file_id,group_name) VALUES(1,'alt.binaries.nzb')";
+            INSERT INTO nzb_file_groups(file_id,group_name) VALUES(1,'alt.binaries.example')";
         c.lock().unwrap().conn.execute_batch(sql).unwrap();
         let input = preset("{group}", Collision::Reject);
         let plan = Presets(&c).plan(None, &input, &[FileId(1)]).unwrap();
-        assert_eq!(plan[0].dest_rel_path, "alt.binaries.nzb/one.jpg");
+        assert_eq!(plan[0].dest_rel_path, "alt.binaries.example/one.jpg");
     }
 
     #[test]

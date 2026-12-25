@@ -43,7 +43,7 @@ const plan: RepairPlanDto = { file_id: "31", verdict: "possible", block_size: 1_
 
 describe("crawls", () => {
   const crawl = (state: DurableJobDto["state"], payload: object) => job({ kind: "header_crawl", state, failure_class: null, last_error: null,
-    payload_json: JSON.stringify({ group_name: "alt.binaries.rail", ...payload }), progress_done: 500, progress_total: 1000 });
+    payload_json: JSON.stringify({ group_name: "alt.binaries.example", ...payload }), progress_done: 500, progress_total: 1000 });
   it("shows what a crawl has found while it runs, and keeps it afterwards", () => {
     view({}, "queue", { jobs: [crawl("running", { outcome: { headers: 500, photos: 640, videos: 31, parts: 9 } })] });
     expect(host.querySelector(".job-progress")!.textContent).toBe("50% · 500 of 1,000640 new photos, 31 new videos");
