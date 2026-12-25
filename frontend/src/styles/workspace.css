@@ -588,16 +588,28 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
   .filter-row > .pill > svg:first-child, .toolbar-end > .pill > svg:first-child { display: none; }
 }
 @container canvas (width < 1080px) { .pill-select select { max-width: 10rem; } }
-/* A narrow canvas keeps the filters on one scrollable line instead of stacking rows of buttons. */
 @container canvas (width < 720px) {
-  .filter-row { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; padding-block: 4px; margin-block: -4px; }
-  .filter-row > * { flex: none; }
-  .page-toolbar .section-tabs { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
-  .page-toolbar .section-tabs [role="tab"] { flex: none; }
-  .filter-row .toolbar-end { margin-inline-start: 0; flex-wrap: nowrap; }
   .page-tools { width: 100%; }
   .page-tools .view-controls { flex: 1; }
   .view-controls .view-toggles { margin-inline-start: auto; }
+  /* The menu bar stays in view, so it gives up its extras before it takes another row. */
+  .view-controls .save-search { width: 36px; padding: 0; justify-content: center; }
+  .view-controls .save-search > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .page-toolbar .section-tabs [role="tab"] { padding-inline: 10px; }
+  .page-toolbar .section-tabs [role="tab"] > svg { display: none; }
+}
+/* A narrow window keeps the filters on one line that a finger swipes. In a wide window with a wide preview pane
+   the rows wrap instead: a mouse needs no scroll bar to reach the last button. */
+@media (width < 768px) {
+  .filter-row { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; padding-block: 4px; margin-block: -4px; }
+  .filter-row > * { flex: none; }
+  .filter-row .toolbar-end { margin-inline-start: 0; flex-wrap: nowrap; }
+}
+@container canvas (width < 520px) {
+  .page-toolbar .tab-count { display: none; }
+  .view-controls { gap: 4px; }
+  .view-controls .view-toggles button { width: 28px; }
+  .view-controls .pill-select { padding-inline: 8px; }
 }
 @container canvas (width < 480px) {
   .items-grid, .items-gallery, .browse-results :is(.items-grid, .items-gallery):has(.set-cover) { grid-template-columns: minmax(0, 1fr); }

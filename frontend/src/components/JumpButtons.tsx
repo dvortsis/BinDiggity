@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { ArrowDownIcon, ArrowUpIcon } from "./Icons";
 
 /** Shown once the page is this many screens long. */
@@ -7,10 +7,19 @@ const LONG_PAGE = 1.75;
 const SMOOTH_SCREENS = 3;
 /** A long list measures its last rows after they are drawn, which moves the end of the page. */
 const SETTLE_FRAMES = 12;
+/** The room that the arrows take at the side of the page. */
+const SIDE_ROOM = 72;
+
+/** How far the arrows move up, so that they don't cover the bar of the selected files. That bar stands in the middle. */
+function liftOver(page: HTMLElement): number {
+  const bar = page.querySelector(".bulk-bar")?.getBoundingClientRect();
+  if (!bar?.height || bar.width <= page.clientWidth - 2 * SIDE_ROOM) return 0;
+  return Math.max(0, Math.round(page.getBoundingClientRect().bottom - bar.top) + 8);
+}
 
 /** Two arrows over the lower right corner of a long page: to its top and to its bottom. */
 export function JumpButtons({ scroller, watch }: { scroller: RefObject<HTMLElement | null>; watch: string }) {
-  const [{ up, down }, setShown] = useState({ up: false, down: false });
+  const [{ up, down, lift }, setShown] = useState({ up: false, down: false, lift: 0 });
   const frame = useRef(0);
   useEffect(() => {
     const page = scroller.current;
@@ -19,7 +28,8 @@ export function JumpButtons({ scroller, watch }: { scroller: RefObject<HTMLEleme
       const long = page.clientHeight > 0 && page.scrollHeight > page.clientHeight * LONG_PAGE;
       const up = long && page.scrollTop > page.clientHeight / 2;
       const down = long && page.scrollHeight - page.scrollTop - page.clientHeight > page.clientHeight / 2;
-      setShown(old => old.up === up && old.down === down ? old : { up, down });
+      const lift = up || down ? liftOver(page) : 0;
+      setShown(old => old.up === up && old.down === down && old.lift === lift ? old : { up, down, lift });
     };
     read();
     page.addEventListener("scroll", read, { passive: true });
@@ -49,7 +59,7 @@ export function JumpButtons({ scroller, watch }: { scroller: RefObject<HTMLEleme
     if (toEnd) frame.current = requestAnimationFrame(settle);
   }
   if (!up && !down) return null;
-  return <div className="jump-buttons" role="group" aria-label="Jump">
+  return <div className="jump-buttons" role="group" aria-label="Jump" style={lift ? { "--jump-lift": lift + "px" } as CSSProperties : undefined}>
     {up && <button type="button" className="icon-button" aria-label="Go to the top" title="Go to the top" onClick={() => jump(false)}><ArrowUpIcon /></button>}
     {down && <button type="button" className="icon-button" aria-label="Go to the bottom" title="Go to the bottom" onClick={() => jump(true)}><ArrowDownIcon /></button>}
   </div>;

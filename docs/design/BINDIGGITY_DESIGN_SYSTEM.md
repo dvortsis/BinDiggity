@@ -386,9 +386,9 @@ Rules that apply to every screen:
 - **Sizes.** A size that is worked out from the posts starts with “~” until the file's own size is known.
 - **Buttons.** One filled button for each area. Refresh is an icon button. An action that deletes is quiet until its confirmation opens.
 - **Dialogs.** Every dialog is a `Modal`. A click beside it closes it, like Escape. When text was typed into it, it stays and puts the focus on that text; `keepTyped={false}` is for text that is worth nothing, such as a search.
-- **Long pages.** `JumpButtons` shows arrows to the top and bottom at the lower right. Keep that corner free. Results return to the same place after a visit to another page, and a new list starts at its top.
+- **Long pages.** `JumpButtons` shows arrows to the top and bottom at the lower right. Keep that corner free. They move above the bar of selected files when it is wide. Results return to the same place after a visit to another page, and a new list starts at its top.
 - **Drop-downs.** Fields and filter pills share one arrow, height and corner. A menu closes with Escape and gives the focus back to its button.
-- **Width.** Test at 320, 390, 768, 1440 and 2250 px. Tabs and filters scroll sideways on one line below 768 px, and the page itself never does.
+- **Width.** Test at 320, 390, 768, 1440 and 2250 px. Tabs and filters scroll sideways on one line below 768 px, and the page itself never does. In a wider window beside a wide preview pane the filters wrap, and the menu bar first drops icons, words and counts. Test the pane at 480, 663 and 900 px in a 1500 px window.
 
 ### 3.12 Right-click menus and clicks
 
