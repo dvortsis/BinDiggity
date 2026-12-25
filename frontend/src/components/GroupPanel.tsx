@@ -36,7 +36,8 @@ export function GroupPanel({ client, group, providers, schedule, onSchedule, ref
         <dt>{providers.find(p => p.endpoint_id === source.endpoint_id)?.name ?? `Provider ${source.endpoint_id}`}</dt>
         <dd>{[readBackText(source, plan.keep_days) || (source.cadence?.last_completed_utc ? "New posts read" : "Not read yet"),
           source.cadence?.last_completed_utc ? `last crawl ${formatUtc(source.cadence.last_completed_utc)}` : "",
-          source.cadence?.last_new_articles != null ? `${source.cadence.last_new_articles.toLocaleString()} new` : ""].filter(Boolean).join(" · ")}
+          // The first crawl of a newsgroup counts as 1, whatever it read.
+          (source.cadence?.last_new_articles ?? 0) > 1 ? `${source.cadence!.last_new_articles!.toLocaleString()} new` : ""].filter(Boolean).join(" · ")}
           {(source.cadence?.error_streak ?? 0) > 0 && ` · the last crawl failed`}</dd></div>)}</dl></section>}
     {providers.length > 0 && <section aria-labelledby={id + "crawl"}><h3 id={id + "crawl"}>Crawl a part of it</h3>
       <GroupCrawl {...{ client, group, providers, refresh, onJobChanged, onTransfers }} /></section>}

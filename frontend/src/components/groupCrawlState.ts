@@ -72,7 +72,9 @@ export function groupCrawlState(group: NewsgroupDto, jobs: readonly DurableJobDt
   const older = plan.effective.read_older && plan.sources.some(source => olderLeft(source, plan.keep_days));
   if (plan.started) {
     if (hold && HOLDS_ALL.includes(hold)) return say(SCAN_HOLDS[hold], { active: true, problem });
-    return say(older ? "Goes on with older posts in a few minutes" : "Starting", { active: true, problem });
+    // Once a crawl is over, only older posts are left to do.
+    const begun = plan.sources.some(source => source.read_back || source.cadence?.last_completed_utc);
+    return say(begun ? "Goes on with older posts in a few minutes" : "Starting", { active: true, problem });
   }
   if (!auto_refresh) return say("Refreshes only when you start it", { problem });
   if (hold && hold !== "switched_off") return say(SCAN_HOLDS[hold], { problem });

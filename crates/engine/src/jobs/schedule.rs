@@ -315,11 +315,8 @@ pub struct OpenScan {
     pub paused: bool,
 }
 
-pub(super) fn read_setting<T: DeserializeOwned + Default>(
-    catalog: &SqliteCatalog,
-    key: &str,
-) -> Result<T, ContractError> {
-    let row: Option<String> = catalog
+fn saved_setting(catalog: &SqliteCatalog, key: &str) -> Result<Option<String>, ContractError> {
+    catalog
         .checkout_reader()?
         .query_row(
             "SELECT effective_value_json FROM settings WHERE key=?1",
@@ -327,8 +324,14 @@ pub(super) fn read_setting<T: DeserializeOwned + Default>(
             |r| r.get(0),
         )
         .optional()
-        .map_err(persistence)?;
-    row.map_or_else(
+        .map_err(persistence)
+}
+
+pub(super) fn read_setting<T: DeserializeOwned + Default>(
+    catalog: &SqliteCatalog,
+    key: &str,
+) -> Result<T, ContractError> {
+    saved_setting(catalog, key)?.map_or_else(
         || Ok(T::default()),
         |json| serde_json::from_str(&json).map_err(persistence),
     )
@@ -340,6 +343,10 @@ pub(super) fn write_setting(
     value: &impl Serialize,
 ) -> Result<(), ContractError> {
     let json = serde_json::to_string(value).map_err(persistence)?;
+    // During a crawl every write waits its turn, so nothing is written without a change.
+    if saved_setting(catalog, key)?.is_some_and(|saved| saved == json) {
+        return Ok(());
+    }
     crate::settings::write(&catalog.lock()?.conn, key, &json)
 }
 

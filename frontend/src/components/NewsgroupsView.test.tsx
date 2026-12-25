@@ -346,8 +346,9 @@ it("opens the files of a group from its header", async () => {
 it("shows all crawls of a group as one and stops them together", async () => {
   const client = new ApiClient();
   withSchedule(client);
-  const stop = vi.spyOn(client, "pauseWork").mockResolvedValue({ ...workSchedule,
-    schedule: { ...workSchedule.schedule, groups: { "7": { until_utc: null } } } });
+  let answer = () => {};
+  const stop = vi.spyOn(client, "pauseWork").mockImplementation(() => new Promise(done => { answer = () => done({ ...workSchedule,
+    schedule: { ...workSchedule.schedule, groups: { "7": { until_utc: null } } } }); }));
   const callbacks = mount(client, group, [crawlJob("running", 100, 1000), crawlJob("running", 200, 1000), crawlJob("queued", 0, null),
     crawlJob("running", 5, 10, "8"), crawlJob("running", 7, 10, "7", "file_download")]);
   await settle();
@@ -357,6 +358,8 @@ it("shows all crawls of a group as one and stops them together", async () => {
   expect(status.querySelector("progress")!.value).toBe(15);
   await press("Stop alt.photos");
   expect(stop).toHaveBeenCalledWith({ scope: "group", id: "7" }, null);
+  expect(labelled("Stop alt.photos").textContent).toBe("Stopping…");
+  await act(async () => answer());
   expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
 });
 
@@ -428,6 +431,7 @@ it("puts the groups in crawl order and lets them take turns again", async () => 
   await click("Crawl order…");
   await press("Move alt.g8 up");
   expect(order).toHaveBeenLastCalledWith(["8", "7", "9"]);
+  expect(document.activeElement).toBe(labelled("Move alt.g8 down"));
   await press("Move alt.g9 to the top");
   expect(order).toHaveBeenLastCalledWith(["9", "8", "7"]);
   expect(Array.from(host.querySelectorAll(".order-list strong"), e => e.textContent)).toEqual(["alt.g9", "alt.g8", "alt.g7"]);

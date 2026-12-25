@@ -548,10 +548,19 @@ impl Scheduler {
             if *running >= allowed {
                 continue;
             }
-            let (group_id, epoch_id) =
-                state
-                    .catalog
-                    .ensure_followed_newsgroup(endpoint, source.group_name, true)?;
+            let group_id = source.target.group_id;
+            // Only the first crawl at a provider has to write here, and wait for that.
+            let epoch_id = match source.epoch {
+                Some(epoch) => epoch,
+                None => {
+                    let ensure = state.catalog.ensure_followed_newsgroup(
+                        endpoint,
+                        source.group_name,
+                        true,
+                    )?;
+                    ensure.1
+                }
+            };
             let older = refresh.read_older
                 && plan.older_fits
                 && !reading_older.contains(&endpoint)

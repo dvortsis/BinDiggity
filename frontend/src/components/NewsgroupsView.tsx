@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type DragEvent } from "react";
-import type { ApiClient } from "../api";
+import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NewsgroupDto, ProviderDto } from "../contracts";
 import { openMenu } from "./contextMenu";
 import { crawlsByGroup, groupCrawlState, type GroupCrawlState } from "./groupCrawlState";
@@ -73,14 +73,21 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
     g.description?.toLowerCase().includes(term) || g.group_id === term.replace(/^#/, ""));
 
   const say = onStatus ?? setStatus;
-  const toggle = (g: NewsgroupDto, running: boolean) => op.run(async () => {
-    if (running) setSchedule(await client.pauseWork({ scope: "group", id: g.group_id }, null));
+  // During a crawl the answer can take some seconds, so the button says what it is doing.
+  const [toggling, setToggling] = useState<{ group: DecimalId; stopping: boolean } | null>(null);
+  const toggle = (g: NewsgroupDto, stopping: boolean) => op.run(async () => {
+    setToggling({ group: g.group_id, stopping });
+    try { await startOrStop(g, stopping); }
+    finally { setToggling(null); }
+  });
+  async function startOrStop(g: NewsgroupDto, stopping: boolean) {
+    if (stopping) setSchedule(await client.pauseWork({ scope: "group", id: g.group_id }, null));
     else {
       if (!g.followed) { await client.setGroupFollowed(g.group_id, true); refresh(); }
       setSchedule(await client.startGroup(g.group_id));
     }
     onJobChanged();
-  });
+  }
   const toggleFollow = (g: NewsgroupDto) => op.run(async () => {
     await client.setGroupFollowed(g.group_id, !g.followed);
     if (g.followed) (onUndoNotice ?? localUndo.onUndoNotice)({ message: `Unfollowed ${g.group_name}.`, onUndo: async () => {
@@ -89,7 +96,30 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
     } });
     refresh();
   });
-  const reorder = (ids: DecimalId[]) => op.run(async () => setSchedule(await client.updateCrawlOrder(ids)));
+  // The list moves at once. While an order is being saved only the newest one waits, so that several moves in a row need no pause.
+  const nextOrder = useRef<DecimalId[] | null>(null);
+  const savingOrder = useRef(false);
+  const [orderError, setOrderError] = useState("");
+  async function reorder(ids: DecimalId[]) {
+    if (!schedule) return;
+    setSchedule({ ...schedule, crawl_order: ids });
+    setOrderError("");
+    nextOrder.current = ids;
+    if (savingOrder.current) return;
+    savingOrder.current = true;
+    try {
+      while (nextOrder.current) {
+        const saving = nextOrder.current;
+        nextOrder.current = null;
+        const saved = await client.updateCrawlOrder(saving);
+        if (!nextOrder.current) setSchedule(saved);
+      }
+    } catch (error) {
+      nextOrder.current = null;
+      setOrderError(errorText(error, "The crawl order was not saved. Try again."));
+      void refreshSchedule();
+    } finally { savingOrder.current = false; }
+  }
 
   return <div className="groups-view">
     <ReadStatus error={error} retry={refresh} loading={!providers || !groups} />
@@ -115,12 +145,12 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
         {(groups?.length ?? 0) > 5 && !ordering && <label className="group-search field"><span className="visually-hidden">Search groups</span><input type="search" placeholder="Search your groups" value={search} onChange={e => setSearch(e.target.value)} /></label>}
         {followed.length > 1 && <div className="group-order">
           <span className="muted">{places.size ? "Crawled from top to bottom." : ordering ? "Move the most important newsgroup to the top." : "Crawls take turns."}</span>
-          {places.size > 0 && ordering && <button type="button" disabled={op.busy} onClick={() => void reorder([])}>Take turns instead</button>}
+          {places.size > 0 && ordering && <button type="button" onClick={() => void reorder([])}>Take turns instead</button>}
           <button type="button" className={ordering ? "primary-btn" : undefined} aria-pressed={ordering} onClick={() => setOrdering(!ordering)}>
             {ordering ? "Done" : <><SortIcon size={16} />Crawl order…</>}</button></div>}
       </div>}
-      {op.error && <p role="alert">{op.error}</p>}
-      {visible && (ordering ? <CrawlOrder groups={followed} busy={op.busy} onOrder={reorder} />
+      {(op.error || orderError) && <p role="alert">{op.error || orderError}</p>}
+      {visible && (ordering ? <CrawlOrder groups={followed} onOrder={reorder} />
         : visible.length ? <ul className="member-list">{visible.map(g => {
           const state = groupCrawlState(g, crawls.get(g.group_id) ?? [], schedule, providers);
           const expanded = open === g.group_name;
@@ -142,7 +172,8 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
             <div className="row-actions">
               {(state.active || active.length > 0) && <button type="button" className="group-toggle" aria-label={(state.active ? "Stop " : g.followed ? "Start " : "Follow and start ") + g.group_name}
                 disabled={op.busy} onClick={() => void toggle(g, state.active)}>
-                {state.active ? <><PauseIcon size={16} />Stop</> : <><PlayIcon size={16} />{g.followed ? "Start" : "Follow and start"}</>}</button>}
+                {toggling?.group === g.group_id ? toggling.stopping ? "Stopping…" : "Starting…"
+                  : state.active ? <><PauseIcon size={16} />Stop</> : <><PlayIcon size={16} />{g.followed ? "Start" : "Follow and start"}</>}</button>}
               <button type="button" aria-label={`Settings of ${g.group_name}`} aria-expanded={expanded} onClick={settings}><SlidersIcon size={16} />Settings</button>
             </div>
             {expanded && <GroupPanel client={client} group={g} providers={active} schedule={schedule} onSchedule={setSchedule} {...{ refresh, onJobChanged, onTransfers, onSettings }}>
@@ -180,18 +211,19 @@ function CrawlStatus({ state, name }: { state: GroupCrawlState; name: string }) 
 }
 
 /** The followed newsgroups to put in order, by dragging or with the buttons. Each move is saved at once. */
-function CrawlOrder({ groups, busy, onOrder }: { groups: NewsgroupDto[]; busy: boolean; onOrder: (ids: DecimalId[]) => void }) {
+function CrawlOrder({ groups, onOrder }: { groups: NewsgroupDto[]; onOrder: (ids: DecimalId[]) => void }) {
   const [dragged, setDragged] = useState<DecimalId | null>(null);
   const [over, setOver] = useState<DecimalId | null>(null);
   const list = useRef<HTMLOListElement>(null);
-  const focus = useRef<string | null>(null);
+  const pressed = useRef<{ group: DecimalId; button: string } | null>(null);
   useEffect(() => {
-    // The buttons are off while a move is saved, and that takes the focus from the one that was pressed.
-    if (busy || !focus.current) return;
-    const row = list.current?.querySelector(`[data-group="${focus.current}"]`);
-    row?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
-    focus.current = null;
-  }, [busy, groups]);
+    // The row that moves takes the focus away from its button.
+    if (!pressed.current) return;
+    const row = list.current?.querySelector(`[data-group="${pressed.current.group}"]`);
+    (row?.querySelector<HTMLButtonElement>(`[data-move="${pressed.current.button}"]:not(:disabled)`)
+      ?? row?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus();
+    pressed.current = null;
+  }, [groups]);
   function move(group: DecimalId, to: number) {
     const ids = groups.map(g => g.group_id).filter(other => other !== group);
     ids.splice(to, 0, group);
@@ -199,10 +231,10 @@ function CrawlOrder({ groups, busy, onOrder }: { groups: NewsgroupDto[]; busy: b
   }
   const drop = (event: DragEvent, to: number) => {
     event.preventDefault();
-    if (dragged && !busy && groups[to].group_id !== dragged) move(dragged, to);
+    if (dragged && groups[to].group_id !== dragged) move(dragged, to);
     setDragged(null); setOver(null);
   };
-  return <ol className="member-list order-list" ref={list} aria-label="Crawl order">{groups.map((g, index) => <li key={g.group_id} data-group={g.group_id} draggable={!busy}
+  return <ol className="member-list order-list" ref={list} aria-label="Crawl order">{groups.map((g, index) => <li key={g.group_id} data-group={g.group_id} draggable
     data-dragged={dragged === g.group_id || undefined} data-over={(over === g.group_id && dragged !== g.group_id) || undefined}
     onDragStart={event => { setDragged(g.group_id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", g.group_name); }}
     onDragEnd={() => { setDragged(null); setOver(null); }}
@@ -210,6 +242,7 @@ function CrawlOrder({ groups, busy, onOrder }: { groups: NewsgroupDto[]; busy: b
     <span className="group-place">{index + 1}</span><strong>{g.group_name}</strong>
     <span className="row-actions">{([["first", "to the top", 0], ["up", "up", index - 1], ["down", "down", index + 1]] as const).map(([key, label, to]) =>
       <button key={key} type="button" className={key === "first" ? "quiet-btn" : "icon-button"} aria-label={`Move ${g.group_name} ${label}`} title={`Move ${label}`}
-        disabled={busy || (key === "down" ? index === groups.length - 1 : index === 0)} onClick={() => { focus.current = g.group_id; move(g.group_id, to); }}>
+        data-move={key}
+        disabled={key === "down" ? index === groups.length - 1 : index === 0} onClick={() => { pressed.current = { group: g.group_id, button: key }; move(g.group_id, to); }}>
         {key === "first" ? "To the top" : key === "up" ? <ArrowUpIcon size={16} /> : <ArrowDownIcon size={16} />}</button>)}</span></li>)}</ol>;
 }
