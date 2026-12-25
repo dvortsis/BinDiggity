@@ -1,5 +1,5 @@
 //! The windows and the WebView2 browsers inside them.
-use super::{TITLE, Theme, UserEvent, Window, WindowId, origin};
+use super::{TITLE, Theme, UserEvent, Window, WindowId, limit, origin};
 use crate::{
     allows_webview_request,
     app::AppResult,
@@ -194,6 +194,7 @@ impl Browser {
         opener: Opener,
     ) -> AppResult<Self> {
         // The browser keeps its data inside the private data folder.
+        let _limit = limit::opening("main window");
         let mut context = WebContext::new(Some(profile.to_owned()));
         let (loaded, colours) = (proxy.clone(), proxy.clone());
         let web = configure(
@@ -331,6 +332,7 @@ fn open_viewer(
         .with_theme(Some(theme(background)))
         .build(target)?;
     let id = window.id();
+    let _limit = limit::opening("viewer");
     let titles = proxy.clone();
     let web = configure(WebViewBuilder::new(), port, background)
         .with_environment(features.opener.environment)

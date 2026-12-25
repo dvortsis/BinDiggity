@@ -3,6 +3,7 @@
 //! The window is an ordinary browser for the application's own address. Nothing here is a
 //! second way to give the application commands: that stays HTTP.
 mod check;
+mod limit;
 mod tray;
 mod view;
 
@@ -494,9 +495,12 @@ impl Shell {
         if std::mem::replace(&mut self.quitting, true) {
             return;
         }
+        // First: hiding the window can already wait for a browser that is stuck.
+        limit::quitting(self.stop.clone());
         self.save();
         self.window.set_visible(false);
         self.close_browsers();
+        tracing::info!("the browsers are closed");
         self.auth = None;
         self.stop.stop();
         send_later(&self.proxy, QUIT_TIMEOUT, UserEvent::GiveUp);
@@ -580,6 +584,9 @@ impl Shell {
     /// Also reached when the user signs out of Windows or shuts it down.
     /// The process then exits without dropping anything.
     fn finish(&mut self) {
+        if !std::mem::replace(&mut self.quitting, true) {
+            limit::quitting(self.stop.clone());
+        }
         self.save();
         self.tray.remove_icon();
         self.close_browsers();
