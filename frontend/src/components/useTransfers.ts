@@ -17,11 +17,13 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, onGroup
   const snapshot = useRef<DurableJobDto[]>([]);
   const downloadJobs = useRef<DurableJobDto[]>([]);
   const request = useRef<(mode: ReadMode) => void>(() => {});
+  /** Counts the jobs that a click changed. A list that was asked for before that is too old. */
+  const changes = useRef(0);
   const context = useRef({ tab, onGrouping });
   context.current = { tab, onGrouping };
 
   useEffect(() => {
-    let alive = true, inFlight = false, failures = 0, generation = 0;
+    let alive = true, inFlight = false, failures = 0;
     let pending = false, needsFooter = autoLoad;
     let timer: number | undefined;
     function resources(mode: ReadMode) {
@@ -37,12 +39,14 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, onGroup
       if (!alive) return;
       if (document.hidden) { if (mode === "full") pending = true; return; }
       if (inFlight) {
-        if (mode === "full") { pending = true; generation++; }
+        // The answer under way still counts. A running crawl asks every second, and on a slow
+        // catalog no answer would ever be shown otherwise.
+        if (mode === "full") pending = true;
         return;
       }
       const needed = resources(pending ? "full" : mode);
       if (!needed.jobs && !needed.downloads) return;
-      const version = generation;
+      const version = changes.current;
       pending = false;
       inFlight = true;
       setBusy(true);
@@ -57,7 +61,8 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, onGroup
         alive = false;
         return;
       }
-      if (version === generation) {
+      if (version !== changes.current) pending = true;
+      else {
         if (all.status === "rejected") {
           setJobError(errorText(all.reason, "Job inventory unavailable."));
         } else if (all.value) {
@@ -103,6 +108,7 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, onGroup
   useEffect(() => { request.current(tab ? "full" : "poll"); }, [client, tab]);
 
   function reconcileJob(job: DurableJobDto) {
+    changes.current++;
     const replace = (rows: DurableJobDto[]) => rows.map(previous => previous.job_id === job.job_id ? job : previous);
     snapshot.current = replace(snapshot.current);
     downloadJobs.current = replace(downloadJobs.current);

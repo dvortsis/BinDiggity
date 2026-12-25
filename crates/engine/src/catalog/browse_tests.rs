@@ -658,6 +658,61 @@ fn reads_finish_while_a_crawl_commit_holds_the_writer() {
 }
 
 #[test]
+fn removing_an_empty_group_does_not_read_the_others() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (fx, _, _) = catalog(5_000);
+    let cat = &fx.catalog;
+    let (_, empty, _) = cat
+        .ensure_provider_group_epoch("p", "news.example.net", 563, "alt.test.empty")
+        .unwrap();
+    // With these numbers, starting from the files looks cheaper than starting from the group.
+    cat.lock().unwrap().conn.execute_batch("ANALYZE").unwrap();
+    assert!(!cat.group_removal_needs_steps(empty).unwrap());
+    let steps = std::sync::Arc::new(AtomicU64::new(0));
+    let counted = steps.clone();
+    let count = move || {
+        counted.fetch_add(100, Ordering::Relaxed);
+        false
+    };
+    let mut writer = cat.lock().unwrap();
+    writer.conn.progress_handler(100, Some(count)).unwrap();
+    drop(writer);
+    cat.execute_group_removal(empty, false, false).unwrap();
+    let steps = steps.load(Ordering::Relaxed);
+    assert!(steps < 5_000, "{steps} steps for a group without posts");
+    fx.cleanup();
+}
+
+#[test]
+fn what_someone_clicks_goes_before_the_queued_batches_of_crawls() {
+    let (fx, _, epochs) = catalog(1);
+    let cat = &fx.catalog;
+    let order = std::sync::Mutex::new(Vec::new());
+    let writer = cat.lock().unwrap();
+    std::thread::scope(|scope| {
+        for n in 0..3 {
+            let (order, epoch) = (&order, epochs[0]);
+            scope.spawn(move || {
+                let range = 1_000 + n * 10;
+                cat.ingest_crawl_batch(epoch, range, range + 9, "processed", &[])
+                    .unwrap();
+                order.lock().unwrap().push("batch");
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        scope.spawn(|| {
+            let writer = cat.lock().unwrap();
+            order.lock().unwrap().push("click");
+            drop(writer);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        drop(writer);
+    });
+    assert_eq!(*order.lock().unwrap(), ["click", "batch", "batch", "batch"]);
+    fx.cleanup();
+}
+
+#[test]
 fn crawl_batches_group_parts_and_cross_posts_and_keep_derived_rows() {
     let (fx, _, epochs) = catalog(0);
     let cat = &fx.catalog;

@@ -630,7 +630,7 @@ impl SqliteCatalog {
                 return Err(persistence("article outside recorded crawl subranges"));
             }
         }
-        let mut handle = self.lock()?;
+        let mut handle = self.lock_after_others()?;
         let header_bytes: u64 = candidates
             .iter()
             .map(|r| {

@@ -1335,6 +1335,7 @@ pub fn restore_tier_a_bundle(
                 | crate::catalog::RETENTION_KEY
                 | crate::jobs::schedule::READ_BACK_KEY
                 | crate::jobs::group_crawl::GROUP_CRAWL_KEY
+                | crate::jobs::group_crawl::REMOVALS_KEY
                 | crate::catalog::REJOIN_KEY
                 | crate::catalog::GROUPING_RULES_KEY
         ) {

@@ -8,6 +8,7 @@ pub mod backups_api;
 pub mod compact_api;
 mod connections;
 mod failure_text;
+mod group_removal;
 mod grouping;
 mod library_api;
 mod passwords_api;
@@ -214,6 +215,7 @@ async fn serve(
         "BinDiggity listening"
     );
     api::list_blocked_files(&state);
+    group_removal::resume(&state);
     let router = build_router_with_static_ui(state.clone(), static_dir);
     let stopping = Arc::new(AtomicBool::new(false));
     let runner = state.jobs_runner.spawn_until(stopping.clone());
@@ -247,6 +249,7 @@ async fn serve(
         }
     };
     stopping.store(true, Ordering::Release);
+    state.jobs_runner.close();
     state.backups.stop();
     state.compact.stop();
     // Hand running jobs back to the queue and cancel them, so the

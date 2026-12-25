@@ -6,6 +6,8 @@ export interface ConfirmButtonProps {
   label: string;
   ariaLabel?: string;
   confirmLabel?: string;
+  /** What the button says until the action has ended. */
+  busyLabel?: string;
   target: string;
   description?: ReactNode;
   onReview?: () => boolean;
@@ -21,7 +23,7 @@ export function ConfirmButton(props: ConfirmButtonProps) {
 }
 
 function Confirmation({
-  label, ariaLabel, confirmLabel = label, target, description, onReview, onConfirm,
+  label, ariaLabel, confirmLabel = label, busyLabel, target, description, onReview, onConfirm,
   disabled, busy, variant = "danger",
 }: ConfirmButtonProps) {
   const [armed, setArmed] = useState(false);
@@ -96,7 +98,7 @@ function Confirmation({
     {armed ? <>
       <span id={id}>{description ?? target}</span>
       <button key="confirm" type="button" className={variant === "default" ? "confirm-default-btn" : "danger-btn"}
-        aria-describedby={id} disabled={disabled || busy || pending} onClick={confirm}><span className="visually-hidden">Confirm </span>{confirmLabel}</button>
+        aria-describedby={id} disabled={disabled || busy || pending} onClick={confirm}>{pending && busyLabel ? <span role="status">{busyLabel}</span> : <><span className="visually-hidden">Confirm </span>{confirmLabel}</>}</button>
       <button key="cancel" type="button" ref={cancelBtn} disabled={pending || busy} onClick={cancel}>Cancel</button>
     </> : <button key="trigger" type="button" ref={triggerBtn} className={variant === "danger" ? "danger-btn" : variant === "quiet" ? "quiet-btn" : "confirm-default-btn"}
       aria-label={ariaLabel} disabled={disabled || busy || pending} onClick={review}>{label}</button>}

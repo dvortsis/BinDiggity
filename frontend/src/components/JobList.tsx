@@ -147,7 +147,7 @@ function JobRow({ job, copy, client, refresh, status, reconcile, focus, provider
         }}>{PRIORITIES.map(([value, label]) => <option key={value} value={value}>{label} priority</option>)}</select>}
       {activeJob(job) && <button type="button" aria-label={`Pause job ${id}`} disabled={op.busy} onClick={() => transition("pauseJob")}><PauseIcon size={16} />Pause</button>}
       {job.state === "paused" && <button type="button" aria-label={`Resume job ${id}`} disabled={op.busy} onClick={() => transition("resumeJob")}><PlayIcon size={16} />Resume</button>}
-      {(activeJob(job) || job.state === "paused") && <ConfirmButton variant="quiet" ariaLabel={`Cancel job ${id}`} label="Cancel" confirmLabel="Cancel job" target={id + job.state}
+      {(activeJob(job) || job.state === "paused") && <ConfirmButton variant="quiet" ariaLabel={`Cancel job ${id}`} label="Cancel" confirmLabel="Cancel job" busyLabel="Cancelling…" target={id}
         description={`Cancel ${title}? A cancelled job can’t resume.`}
         disabled={op.busy} onConfirm={() => transition("cancelJob")} />}
       {canRetry && <button type="button" aria-label={`Retry job ${id}`} disabled={op.busy}
@@ -196,10 +196,14 @@ const JOB_FILTER_STATES = [
 ] as const;
 const PAGE_SIZE = 50;
 
-function oldestFirst(a: DurableJobDto, b: DurableJobDto) {
+const open = (job: DurableJobDto) => activeJob(job) || job.state === "paused";
+
+/** What still runs or waits comes first. It keeps its place although each step of its progress updates it, so that no row moves away under the pointer. */
+function inOrder(jobs: readonly DurableJobDto[], newestFirst: boolean) {
+  const way = newestFirst ? -1 : 1;
   // IDs are decimal strings and may exceed Number.MAX_SAFE_INTEGER.
-  return a.updated_at_utc - b.updated_at_utc || a.job_id.length - b.job_id.length ||
-    (a.job_id < b.job_id ? -1 : a.job_id > b.job_id ? 1 : 0);
+  const byId = (a: DurableJobDto, b: DurableJobDto) => a.job_id.length - b.job_id.length || (a.job_id < b.job_id ? -1 : a.job_id > b.job_id ? 1 : 0);
+  return [...jobs].sort((a, b) => Number(open(b)) - Number(open(a)) || way * ((open(a) ? 0 : a.updated_at_utc - b.updated_at_utc) || byId(a, b)));
 }
 
 /** Jobs with their progress, errors and controls, to filter by state and to page through. */
@@ -213,8 +217,7 @@ export function JobList({ label, jobs, error, stale, busy, focusJob = null, copy
   const [stateFilter, setStateFilter] = useState<"all" | DurableJobDto["state"]>("all");
   const [newestFirst, setNewestFirst] = useState(true);
   const [page, setPage] = useState(0);
-  const shown = (jobs ?? []).filter(job => stateFilter === "all" || job.state === stateFilter)
-    .sort((a, b) => newestFirst ? oldestFirst(b, a) : oldestFirst(a, b));
+  const shown = inOrder((jobs ?? []).filter(job => stateFilter === "all" || job.state === stateFilter), newestFirst);
   const pageCount = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
   const visibleJobs = shown.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
@@ -260,8 +263,5 @@ export function JobList({ label, jobs, error, stale, busy, focusJob = null, copy
 
 /** The newest jobs of one newsgroup, in short. */
 export function RecentJobs({ jobs, most, focusJob = null, ...row }: RowProps & { jobs: readonly DurableJobDto[]; most: number; focusJob?: DecimalId | null }) {
-  // What still runs or waits comes first, whatever its age.
-  const sorted = [...jobs].sort((a, b) => Number(open(b)) - Number(open(a)) || oldestFirst(b, a)).slice(0, most);
-  return <ul className="job-list">{sorted.map(job => <JobRow key={job.job_id} {...row} job={job} focus={job.job_id === focusJob} />)}</ul>;
+  return <ul className="job-list">{inOrder(jobs, true).slice(0, most).map(job => <JobRow key={job.job_id} {...row} job={job} focus={job.job_id === focusJob} />)}</ul>;
 }
-const open = (job: DurableJobDto) => activeJob(job) || job.state === "paused";

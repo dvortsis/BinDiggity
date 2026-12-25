@@ -664,6 +664,7 @@ it("turns the settings button into one that closes them", async () => {
 it("removes a large group without counting it first", async () => {
   await withDialogs(async () => {
     const client = new ApiClient();
+    vi.spyOn(client, "getWorkSchedule").mockResolvedValue(workSchedule);
     const count = vi.spyOn(client, "planGroupRemoval").mockReturnValue(new Promise(() => {}));
     let removed!: () => void;
     const remove = vi.spyOn(client, "removeGroup").mockReturnValue(new Promise((_, reject) => { removed = () => reject(new Error("The drive is full.")); }));
@@ -683,6 +684,51 @@ it("removes a large group without counting it first", async () => {
     expect(host.querySelector('[role="alert"]')!.textContent).toBe("alt.photos: The drive is full.");
     expect(host.querySelector(".group-main")!.textContent).not.toContain("Removing…");
   });
+});
+
+it("follows a removal that takes longer than its request until the group is gone", async () => {
+  await withDialogs(async () => {
+    const client = new ApiClient();
+    vi.spyOn(client, "getWorkSchedule").mockResolvedValue(workSchedule);
+    vi.spyOn(client, "planGroupRemoval").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(client, "removeGroup").mockResolvedValue({ removing: true });
+    mount(client);
+    await click("Settings");
+    await click("Remove…");
+    await click("Remove group");
+    const row = () => host.querySelector(".group-main")!.textContent;
+    expect(row()).toContain("Removing…");
+    // The list that comes next may be from before the removal began.
+    mount(client, { ...group });
+    expect(row()).toContain("Removing…");
+    const { onStatus } = await act(async () => mount(client, []));
+    expect(onStatus).toHaveBeenCalledWith("Removed alt.photos.");
+  });
+});
+
+it("says why a group is still here when its removal failed later", async () => {
+  const client = new ApiClient();
+  vi.spyOn(client, "getWorkSchedule").mockResolvedValue(workSchedule);
+  mount(client, { ...group, removing: false, removal_error: "It was not removed completely. Remove it again to go on." });
+  expect(host.querySelector(".group-problem")!.textContent).toContain("Remove it again to go on.");
+  expect(button("Settings").disabled).toBe(false);
+});
+
+it("says that the settings load, and why they could not be read, instead of leaving them blank", async () => {
+  const client = new ApiClient();
+  let fail!: () => void;
+  const read = vi.spyOn(client, "getWorkSchedule").mockReturnValue(new Promise((_, reject) => { fail = () => reject(new Error("The catalog is busy.")); }));
+  mount(client);
+  await click("Settings");
+  const panel = () => host.querySelector(".group-panel")!.textContent;
+  expect(panel()).toContain("Loading its settings…");
+  await act(async () => fail());
+  expect(panel()).toContain("Its settings could not be read.");
+  expect(host.querySelector('[role="alert"]')!.textContent).toContain("The catalog is busy.");
+  read.mockResolvedValue({ ...workSchedule, groups: [] });
+  await click("Retry");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(panel()).toContain("Follow this newsgroup to refresh it by itself.");
 });
 
 it("unfollows a group and offers a working standalone Undo", async () => {

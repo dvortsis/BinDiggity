@@ -112,14 +112,15 @@ export function groupCrawlState(group: NewsgroupDto, jobs: readonly DurableJobDt
   // A new crawl from there is the answer to a failed one.
   const again = new Set([...running, ...queued].map(job => crawlOf(job).epoch_id));
   const streak = used.filter(source => (source.cadence?.error_streak ?? 0) > 0 && !(source.epoch_id && again.has(source.epoch_id)));
-  const problem = reasons.length ? [...new Set(reasons)].join(" ") : streak.length ? `The last crawl ${names(streak, providers)}failed.` : undefined;
+  const problem = group.removal_error ? group.removal_error : reasons.length ? [...new Set(reasons)].join(" ") : streak.length ? `The last crawl ${names(streak, providers)}failed.` : undefined;
   const say = (label: string, tone: GroupCrawlState["tone"], text = "", more: Partial<GroupCrawlState> = {}): GroupCrawlState =>
     ({ active: tone === "running" || tone === "queued", label, tone, text, progress, found, problem, failed, back, covered, ...more });
   const quiet = (text: string) => problem ? say("Problem", "failed", text) : say("", undefined, text);
   const wait = (reason = "") => say(reason ? "Waiting" : TURN, "queued", reason);
 
   if (running.length) return say("Crawling", "running", queued.length ? `${plural(queued.length, "crawl")} waiting` : "");
-  if (queued.length) return wait(hold && HOLDS_ALL.includes(hold) ? SCAN_HOLDS[hold] : "");
+  if (queued.length) return wait(hold && HOLDS_ALL.includes(hold) ? SCAN_HOLDS[hold]
+    : queued.every(job => job.failure_class === "transient_remote") ? jobFailureText(queued[0]) : "");
   if (stop) return say("Stopped", "paused", stop.until_utc === null ? "" : `Until ${formatUtc(stop.until_utc)}`);
   if (paused.length) return say("Paused", "paused");
   if (!data || !plan) return quiet("");

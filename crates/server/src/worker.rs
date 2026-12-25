@@ -27,7 +27,7 @@ use bindiggity_engine::retrieval::DownloadProgress;
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -342,6 +342,10 @@ pub struct JobRunner {
     held: AtomicBool,
     /// Newsgroups that are being removed.
     removals: Mutex<BTreeSet<GroupId>>,
+    /// Why a removal that nobody waited for did not end well.
+    removal_errors: Mutex<BTreeMap<GroupId, String>>,
+    /// The application is about to end.
+    closing: AtomicBool,
 }
 
 /// Keeps every job in the queue for as long as it lives.
@@ -355,9 +359,15 @@ impl Drop for Held<'_> {
 }
 
 /// Marks a newsgroup as being removed for as long as it lives.
-pub(crate) struct Removal<'a>(&'a JobRunner, GroupId);
+pub(crate) struct Removal(Arc<JobRunner>, GroupId);
 
-impl Drop for Removal<'_> {
+impl Removal {
+    pub(crate) fn group_id(&self) -> GroupId {
+        self.1
+    }
+}
+
+impl Drop for Removal {
     fn drop(&mut self) {
         self.0.removing().remove(&self.1);
     }
@@ -404,6 +414,8 @@ impl JobRunner {
             active: Mutex::default(),
             held: AtomicBool::new(false),
             removals: Mutex::default(),
+            removal_errors: Mutex::default(),
+            closing: AtomicBool::new(false),
         })
     }
 
@@ -423,8 +435,19 @@ impl JobRunner {
         self.notify.notify_one();
     }
 
+    /// Only what a download publishes has to be ordered against its end. For any other job the
+    /// durable state decides, so that ending one never waits for a long step of other work.
+    fn transition_of(
+        &self,
+        job_id: JobId,
+    ) -> Result<Option<std::sync::RwLockWriteGuard<'_, ()>>, ContractError> {
+        let job = JobStore(&self.catalog).get(job_id)?;
+        let ordered = job.is_some_and(|job| job.kind == JobKind::FileDownload);
+        Ok(ordered.then(|| self.transition()))
+    }
+
     pub(crate) fn cancel_job(&self, job_id: JobId) -> Result<bool, ContractError> {
-        let _guard = self.transition();
+        let _guard = self.transition_of(job_id)?;
         let store = JobStore(&self.catalog);
         let changed = store.cancel(job_id)?;
         if changed {
@@ -441,7 +464,7 @@ impl JobRunner {
 
     /// Pausing a running job also stops its work; it starts again from its last durable step.
     pub(crate) fn pause_job(&self, job_id: JobId) -> Result<bool, ContractError> {
-        let _guard = self.transition();
+        let _guard = self.transition_of(job_id)?;
         let changed = JobStore(&self.catalog).pause(job_id)?;
         if changed {
             self.signal_cancel(job_id);
@@ -507,7 +530,9 @@ impl JobRunner {
         id: GroupId,
         mut removed: impl FnMut(&[FileId]),
     ) -> Result<(usize, usize, usize), ContractError> {
-        const STEP_ARTICLES: u32 = 20_000;
+        const MOST: u32 = 20_000;
+        // A step holds up everything that is written, so it is kept to a fraction of a second.
+        let mut size = 2_000;
         if !self.catalog.group_removal_needs_steps(id)? {
             return Ok((0, 0, 0));
         }
@@ -520,10 +545,21 @@ impl JobRunner {
         let mut totals = (0, 0, 0);
         let mut cursor = Default::default();
         loop {
+            if self.is_closing() {
+                return Err(ContractError::Persistence(
+                    "the application is closing".into(),
+                ));
+            }
+            let started = Instant::now();
             let step = {
                 let _claims = self.lock_claims();
                 let _guard = self.transition();
-                self.catalog.remove_group_step(id, cursor, STEP_ARTICLES)?
+                self.catalog.remove_group_step(id, cursor, size)?
+            };
+            size = match started.elapsed().as_millis() {
+                ..250 => MOST.min(size * 2),
+                1_000.. => 200.max(size / 2),
+                _ => size,
             };
             let Some(step) = step else {
                 return Ok(totals);
@@ -626,9 +662,26 @@ impl JobRunner {
         self.removals.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn removal_errors(&self) -> std::sync::MutexGuard<'_, BTreeMap<GroupId, String>> {
+        self.removal_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// `None` while the newsgroup is already being removed.
-    pub(crate) fn begin_removal(&self, id: GroupId) -> Option<Removal<'_>> {
-        self.removing().insert(id).then_some(Removal(self, id))
+    pub(crate) fn begin_removal(self: &Arc<Self>, id: GroupId) -> Option<Removal> {
+        self.removal_errors().remove(&id);
+        let begun = self.removing().insert(id);
+        begun.then(|| Removal(self.clone(), id))
+    }
+
+    /// Long work that goes on by itself after the next start ends early from now on.
+    pub(crate) fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
     }
 
     /// Puts running jobs back in the queue, where they stay until the result is dropped, and
@@ -1517,8 +1570,14 @@ mod runner_tests {
         reaches(&db, grouping, JobState::Succeeded).await;
         reaches(&db, crawls[2], JobState::Queued).await;
 
-        // Cancelling one frees its slot at once.
-        assert!(runner.cancel_job(crawls[0]).unwrap());
+        // Cancelling one frees its slot at once, also while other work keeps downloads waiting.
+        let long_step = runner.download_transition.read().unwrap();
+        let (cancelling, id) = (runner.clone(), crawls[0]);
+        let (done, is_done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(cancelling.cancel_job(id)));
+        let cancelled = is_done.recv_timeout(Duration::from_secs(5));
+        drop(long_step);
+        assert!(cancelled.expect("waits for nothing").unwrap());
         reaches(&db, crawls[2], JobState::Running).await;
 
         stopping.store(true, Ordering::Release);
