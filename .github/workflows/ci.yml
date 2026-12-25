@@ -121,10 +121,9 @@ jobs:
           "BINDIGGITY_TEST_EXFAT=R:\" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked --no-fail-fast
       # Pull requests can read what main saves, but not what other pull requests save.
-      - if: steps.dependencies.outputs.cache-hit != 'true'
-        run: cargo clean --workspace && du -sh target ~/.cargo/registry
-        shell: bash
-      - if: steps.dependencies.outputs.cache-hit != 'true'
+      - if: github.ref == 'refs/heads/main' && steps.dependencies.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
+      - if: github.ref == 'refs/heads/main' && steps.dependencies.outputs.cache-hit != 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: *dependencies
