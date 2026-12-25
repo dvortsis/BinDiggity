@@ -19,10 +19,10 @@ export function GroupSort({ levels, labels = GROUP_LABELS, onChange }: {
   return <><button type="button" className="pill pill-menu" popoverTarget={id} aria-label="Sort groups"
       title={levels.map(level => `${labels[level.key]}: ${nameOf(level)}`).join("\n")}><SortIcon size={16} />
       <span className="pill-label">Sort groups</span><span className="pill-text">{same ? nameOf(levels[0]) : "By level"}</span><ChevronDownIcon size={16} /></button>
-    <section id={id} popover="auto" className="panel browse-popover" aria-label="Sort groups"><h3>Sort groups</h3>
-      <label>All levels <select value={same ? orderOf(levels[0]) : ""} onChange={e => setAll(e.target.value)}>
+    <section id={id} popover="auto" className="panel browse-popover sort-popover" aria-label="Sort groups"><h3>Sort groups</h3><div className="sort-levels">
+      <label><span className="sort-position">All levels</span><select value={same ? orderOf(levels[0]) : ""} onChange={e => setAll(e.target.value)}>
         {!same && <option value="" disabled>Different orders</option>}{orders}</select></label>
-      {levels.map((level, index) => <label key={index}>{labels[level.key]} <select value={orderOf(level)}
+      {levels.map((level, index) => <label key={index}><span className="sort-position">{labels[level.key]}</span><select value={orderOf(level)}
         onChange={e => onChange(levels.map((old, i) => i === index ? withOrder(old, e.target.value) : old))}>{orders}</select></label>)}
-    </section></>;
+    </div></section></>;
 }

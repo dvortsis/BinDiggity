@@ -412,8 +412,8 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
         {groupControl}
         <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={sortDescription(ast.sort_keys)}>
           <SortIcon size={16} /><span className="pill-label">{sortTitle}</span>{sortSummary(ast.sort_keys)}<ChevronDownIcon size={16} /></button>
-        <div popover="auto" id={sortId} className="panel browse-popover" aria-label="Sort options">
-          {sortTitle !== "Sort" && <h3>Sort files in each group</h3>}{sortEditor}</div>
+        <div popover="auto" id={sortId} className="panel browse-popover sort-popover" aria-label="Sort options">
+          <h3>{sortTitle === "Sort" ? "Sort" : "Sort files in each group"}</h3>{sortEditor}</div>
       </div>
     </div>
     {appliedFilters}
