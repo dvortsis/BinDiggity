@@ -281,3 +281,52 @@ async fn a_crawl_for_a_provider_that_is_switched_off_says_so() {
     assert!(error.contains("switched off"), "{error}");
     assert_eq!(f.photos(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recrawl_reports_its_finds_and_goes_on_where_it_stopped() {
+    let f = Fixture::start("recrawl").await;
+    let job = f.crawl(f.first.payload()).await;
+    let outcome = |job: &Value| {
+        let payload: Value = serde_json::from_str(job["payload_json"].as_str().unwrap()).unwrap();
+        payload["outcome"].clone()
+    };
+    let first = outcome(&job);
+    assert_eq!(
+        (&first["headers"], &first["photos"]),
+        (&json!(4), &json!(4))
+    );
+
+    // As a restart finds it: two of the five headers were read, with one find among them.
+    let mut payload = f.second.payload();
+    payload["recrawl"] = json!(true);
+    payload["outcome"] = json!({"headers":2,"photos":1,"next_article":5});
+    let job = f.crawl(payload).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    let second = outcome(&job);
+    assert_eq!(
+        (
+            &second["headers"],
+            &second["photos"],
+            &second["next_article"]
+        ),
+        (&json!(5), &json!(2), &json!(8))
+    );
+    assert_eq!(f.second_numbers(), numbers(5, 3..=5));
+
+    let path = format!("/api/v1/groups/{}/coverage", f.second.group_id);
+    let providers = f.client.get(&path).await.json()["providers"].clone();
+    let part = |provider: &Provider| {
+        let id = json!(provider.endpoint);
+        let all = providers.as_array().unwrap();
+        all.iter().find(|p| p["endpoint_id"] == id).unwrap().clone()
+    };
+    let (first, second) = (part(&f.first), part(&f.second));
+    assert_eq!((&first["listed"], &first["read"]), (&json!(4), &json!(4)));
+    assert_eq!(first["last_recrawl"], Value::Null);
+    assert_eq!(
+        (&second["listed"], &second["unread"]),
+        (&json!(5), &json!(2))
+    );
+    assert_eq!(second["last_recrawl"]["state"], "succeeded");
+    assert_eq!(second["last_recrawl"]["outcome"]["photos"], 2);
+}

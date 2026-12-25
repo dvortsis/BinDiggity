@@ -6,13 +6,13 @@
 //! triggers, which would make SQLite journal every single insert.
 use super::{
     CrawlCandidate, SqliteCatalog, allocate_file_id, content_type_name, file_id_floor,
-    ingest::{IngestCounts, MAX_INGEST_BATCH, NUMBERING_CONFLICT, estimated_header_bytes},
+    ingest::{Found, IngestCounts, MAX_INGEST_BATCH, NUMBERING_CONFLICT, estimated_header_bytes},
     message_index::Messages,
     preserve_file_id_floor,
     repository::{WithoutTriggers, persistence, publication, record_range, validate_bounds},
 };
 use crate::jobs::crawl::{ParsedSubject, classify_subject};
-use bindiggity_contracts::{ContractError, EpochId};
+use bindiggity_contracts::{ContentType, ContractError, EpochId};
 use rusqlite::{Connection, OptionalExtension, Statement, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 
@@ -79,6 +79,19 @@ pub(super) fn is_misread(parsed: &ParsedSubject, stored_subject: &str) -> bool {
         && parsed.base_subject.to_lowercase() != stored_subject
 }
 
+/// A stored file without a type whose post names one that this version knows.
+pub(super) struct Identified {
+    file: i64,
+    kind: ContentType,
+    filename: Option<String>,
+}
+
+fn extension_of(filename: Option<&str>) -> Option<String> {
+    filename
+        .and_then(|name| std::path::Path::new(name).extension()?.to_str())
+        .map(str::to_lowercase)
+}
+
 /// Files that share a name and sender, newest first, loaded as far as needed.
 struct Family {
     files: Vec<(i64, HashSet<i64>)>,
@@ -101,6 +114,8 @@ pub(super) struct Batch<'a> {
     group_counts: HashMap<(i64, i64), i64>,
     /// Files that reached another newsgroup.
     joined: HashSet<i64>,
+    found: Found,
+    identified: Vec<Identified>,
     segment_of: Statement<'a>,
     match_filename: Statement<'a>,
     match_subject: Statement<'a>,
@@ -140,8 +155,12 @@ impl<'a> Batch<'a> {
             families: HashMap::new(),
             group_counts: HashMap::new(),
             joined: HashSet::new(),
+            found: Found::default(),
+            identified: Vec::new(),
             segment_of: db.prepare(
-                "SELECT 1 FROM file_segments s CROSS JOIN files f ON f.file_id=s.file_id
+                "SELECT f.file_id,f.content_type='unidentified' AND f.display_filename IS NULL
+                        OR f.content_type='unidentified' AND f.display_filename IS ?4
+                 FROM file_segments s CROSS JOIN files f ON f.file_id=s.file_id
                  WHERE s.article_id=?1 AND s.variant_id=1 AND s.part_number=?2
                    AND (?3 OR (f.normalized_sender IS ?5 AND CASE
                         -- Earlier versions left files of an unknown type without a name.
@@ -336,6 +355,7 @@ impl<'a> Batch<'a> {
                     Some(&article) => article,
                     None => {
                         stored_article = false;
+                        self.found.posts += 1;
                         let sender_id = sender
                             .as_deref()
                             .map(|s| self.sender_id(s))
@@ -389,18 +409,22 @@ impl<'a> Batch<'a> {
             // A repeated article belongs to a file already, and so does a cross-post
             // of the same file. The stored byte range stays, because NNTP OVER byte
             // counts are advisory (RFC 3977 section 8.3.2).
-            if self
+            let stored: Option<(i64, bool)> = self
                 .segment_of
-                .exists(params![
-                    article,
-                    c.part_number,
-                    located,
-                    c.filename,
-                    sender,
-                    subject
-                ])
-                .map_err(persistence)?
-            {
+                .query_row(
+                    params![article, c.part_number, located, c.filename, sender, subject],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(persistence)?;
+            if let Some((file, untyped)) = stored {
+                if untyped && c.content_type != ContentType::Unidentified {
+                    self.identified.push(Identified {
+                        file,
+                        kind: c.content_type,
+                        filename: c.filename.clone(),
+                    });
+                }
                 return Ok(!located);
             }
         }
@@ -432,14 +456,16 @@ impl<'a> Batch<'a> {
         };
         let kind = c.content_type as i64;
         let file = match matched {
-            Some(file) => file,
+            Some(file) => {
+                if file < self.first_new_file {
+                    self.found.parts += 1;
+                }
+                file
+            }
             None => {
                 let file = allocate_file_id(next_file)?.get();
-                let extension = c
-                    .filename
-                    .as_deref()
-                    .and_then(|name| std::path::Path::new(name).extension()?.to_str())
-                    .map(str::to_lowercase);
+                self.found.add_file(c.content_type);
+                let extension = extension_of(c.filename.as_deref());
                 self.insert_file
                     .execute(params![
                         file,
@@ -489,7 +515,7 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(self, db: &Connection) -> rusqlite::Result<()> {
+    pub(super) fn finish(self, db: &Connection) -> rusqlite::Result<(Found, Vec<Identified>)> {
         let mut add = db.prepare(
             "INSERT INTO group_file_counts(group_id,kind,file_count) VALUES(?1,?2,max(?3,0))
              ON CONFLICT(group_id,kind) DO UPDATE SET file_count=file_count+?3",
@@ -518,8 +544,40 @@ impl<'a> Batch<'a> {
                AND file_id<=(SELECT max(cursor_file_id) FROM watches WHERE enabled=1)",
             [self.first_new_file],
         )?;
-        Ok(())
+        Ok((self.found, self.identified))
     }
+}
+
+/// Gives files the type that their post names. Needs the triggers, which keep the newsgroup
+/// counts and the watches right.
+fn identify(db: &Connection, files: &[Identified]) -> rusqlite::Result<u64> {
+    let mut update = db.prepare(
+        "UPDATE files SET content_type=?2,display_filename=coalesce(display_filename,?3),
+                extension=coalesce(extension,?4)
+         WHERE file_id=?1 AND content_type='unidentified'",
+    )?;
+    let mut renamed = db.prepare(
+        "INSERT INTO files_fts(rowid,display_filename,normalized_subject,normalized_sender)
+         SELECT file_id,display_filename,normalized_subject,normalized_sender
+         FROM files WHERE file_id=?1",
+    )?;
+    let mut forget = db.prepare(
+        "INSERT INTO files_fts(files_fts,rowid,display_filename,normalized_subject,normalized_sender)
+         SELECT 'delete',file_id,display_filename,normalized_subject,normalized_sender
+         FROM files WHERE file_id=?1",
+    )?;
+    let mut changed = 0;
+    for file in files {
+        forget.execute([file.file])?;
+        changed += update.execute(params![
+            file.file,
+            content_type_name(file.kind),
+            file.filename,
+            extension_of(file.filename.as_deref()),
+        ])? as u64;
+        renamed.execute([file.file])?;
+    }
+    Ok(changed)
 }
 
 impl SqliteCatalog {
@@ -530,6 +588,17 @@ impl SqliteCatalog {
         subranges: &[(u64, u64, &str)],
         candidates: &[CrawlCandidate],
     ) -> Result<IngestCounts, ContractError> {
+        self.ingest_crawl_found(epoch_id, subranges, candidates)
+            .map(|(counts, _)| counts)
+    }
+
+    /// [`Self::ingest_crawl_subranges`], and what the batch had that the catalog lacked.
+    pub fn ingest_crawl_found(
+        &self,
+        epoch_id: EpochId,
+        subranges: &[(u64, u64, &str)],
+        candidates: &[CrawlCandidate],
+    ) -> Result<(IngestCounts, Found), ContractError> {
         if candidates.len() > MAX_INGEST_BATCH {
             return Err(persistence(format!(
                 "ingest batch exceeds {MAX_INGEST_BATCH} observations"
@@ -587,6 +656,8 @@ impl SqliteCatalog {
             .checked_add(1)
             .ok_or_else(|| persistence("catalog revision overflow"))?;
         let mut counts = IngestCounts::default();
+        let mut found = Found::default();
+        let mut identified = Vec::new();
         if !candidates.is_empty() {
             let _off = WithoutTriggers::new(&tx).map_err(persistence)?;
             let mut next_file = file_id_floor(&tx)?;
@@ -602,9 +673,12 @@ impl SqliteCatalog {
                     counts.ignored += 1;
                 }
             }
-            batch.finish(&tx).map_err(persistence)?;
+            (found, identified) = batch.finish(&tx).map_err(persistence)?;
         }
-        if counts.inserted > 0 {
+        if !identified.is_empty() {
+            found.identified = identify(&tx, &identified).map_err(persistence)?;
+        }
+        if counts.inserted > 0 || found.identified > 0 {
             preserve_file_id_floor(&tx)?;
             tx.execute(
                 "UPDATE catalog_meta SET catalog_revision=? WHERE id=1",
@@ -616,6 +690,6 @@ impl SqliteCatalog {
             record_range(&tx, epoch_id, start as i64, end as i64, state)?;
         }
         tx.commit().map_err(persistence)?;
-        Ok(counts)
+        Ok((counts, found))
     }
 }

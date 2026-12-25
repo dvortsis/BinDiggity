@@ -3,7 +3,7 @@
 use super::date_search::{self, DateSearch, Edge};
 use super::header_text::decode_header_text;
 use crate::catalog::{
-    CrawlCandidate, IngestCounts, MAX_INGEST_BATCH, NUMBERING_CONFLICT, SqliteCatalog,
+    CrawlCandidate, Found, IngestCounts, MAX_INGEST_BATCH, NUMBERING_CONFLICT, SqliteCatalog,
 };
 use crate::nntp::{
     Client, Error as NntpError, OverviewRow, OverviewUnresolvedStats, Pool, ReservedSlot,
@@ -79,6 +79,10 @@ pub struct CrawlOptions {
     /// them quickly. Many providers take about as long for one header as for
     /// thousands, so small requests waste most of a connection's time.
     pub grow_requests: bool,
+    /// Read articles on record again, to find what is missing. `range_start`, `range_end`,
+    /// `initial_window` and the dates choose which; the default is all of them. Numbers whose
+    /// posts were removed from the catalog stay out.
+    pub recrawl: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +92,7 @@ pub struct CrawlProgress {
     pub scanned_articles: usize,
     pub inserted: usize,
     pub high_water: Option<u64>,
+    pub found: Found,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -98,6 +103,7 @@ pub struct CrawlSummary {
     pub unresolved: usize,
     pub unresolved_stats: OverviewUnresolvedStats,
     pub high_water: Option<u64>,
+    pub found: Found,
     /// How far a crawl with `then_older` has read the group.
     pub read_back: Option<ReadBack>,
 }
@@ -162,7 +168,11 @@ fn is_text_post(subject: &str, parsed: &ParsedSubject, bytes: Option<u64>) -> bo
         });
     let ext = parsed.filename.as_deref().and_then(|f| f.rsplit_once('.'));
     let needs_room = parsed.content_type == ContentType::Videos
-        || ext.is_some_and(|(_, e)| ["jpg", "jpeg"].iter().any(|j| e.eq_ignore_ascii_case(j)));
+        || ext.is_some_and(|(_, e)| {
+            ["jpg", "jpeg", "jpe", "jfif"]
+                .iter()
+                .any(|j| e.eq_ignore_ascii_case(j))
+        });
     if !parsed.counted && needs_room && bytes.is_some_and(|n| n < NO_ROOM_BYTES) {
         return true;
     }
@@ -188,7 +198,9 @@ fn classify_extension(filename: Option<&str>) -> ContentType {
         return ContentType::Unidentified;
     };
     match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" => ContentType::Photos,
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" => {
+            ContentType::Photos
+        }
         // The formats that the media worker can read.
         "mkv" | "mp4" | "avi" | "mov" | "webm" | "wmv" | "m4v" | "ts" | "m2ts" | "mts" | "flv"
         | "f4v" | "mpg" | "mpeg" | "vob" | "asf" | "ogv" | "3gp" | "divx" | "rm" | "rmvb" => {
@@ -1127,11 +1139,11 @@ impl<'a> Writer<'a> {
         let ingest = |subranges: &[Subrange], rows: &[CrawlCandidate]| {
             // Checks the configured disk reserve, including estimated DB and WAL
             // growth, immediately before the transaction.
-            self.db.ingest_crawl_subranges(self.epoch, subranges, rows)
+            self.db.ingest_crawl_found(self.epoch, subranges, rows)
         };
         let mut counts = IngestCounts::default();
         match ingest(&subranges, &rows) {
-            Ok(all) => counts = all,
+            Ok(all) => (counts, summary.found) = all,
             Err(err) if !is_numbering_conflict(&err) => return Err(err),
             // The provider now serves other articles under numbers already on
             // record. Withhold only the chunks that contradict the catalog, and
@@ -1140,7 +1152,7 @@ impl<'a> Writer<'a> {
                 // The next crawl compares the numbers with the provider again.
                 self.db.set_numbering_checked(self.epoch, false)?;
                 for ((lo, hi), subranges, share) in chunks {
-                    let part = match ingest(&subranges, &rows[share]) {
+                    let (part, found) = match ingest(&subranges, &rows[share]) {
                         Err(err) if is_numbering_conflict(&err) => {
                             tracing::warn!(
                                 lo,
@@ -1153,6 +1165,7 @@ impl<'a> Writer<'a> {
                     };
                     counts.inserted += part.inserted;
                     counts.ignored += part.ignored;
+                    summary.found += found;
                 }
             }
         }
@@ -1244,6 +1257,8 @@ struct CrawlPlan {
     /// Older articles to read once the rest of the plan is done, and where they are.
     older: Option<(u64, Range)>,
     reading_older: bool,
+    /// Read what is on record again.
+    recrawl: bool,
 }
 
 enum Page {
@@ -1278,8 +1293,18 @@ impl CrawlPlan {
             extent: (start, end),
             older: None,
             reading_older: false,
+            recrawl: opt.recrawl,
         };
         if start > end {
+            return Ok(plan);
+        }
+        if opt.recrawl {
+            if !explicit && let Some(newest) = opt.initial_window.filter(|&n| n > 0) {
+                plan.low = end.saturating_sub(newest - 1).max(start);
+            }
+            plan.extent = (plan.low, end);
+            let removed = w.db.removed_ranges(w.epoch, plan.low, end)?;
+            plan.total = end - plan.low + 1 - removed.iter().map(|r| r.1 - r.0 + 1).sum::<u64>();
             return Ok(plan);
         }
         let mut covered = w.db.covered_ranges(w.epoch, start, end)?;
@@ -1392,6 +1417,7 @@ impl CrawlPlan {
             return Ok(page);
         }
         let (lo, hi, batch, backward) = (self.low, self.high, self.batch, self.backward);
+        let recrawl = self.recrawl;
         let chunks = writer
             .call(move |w| match backward {
                 Some(count) => w.db.plan_backward_ranges(
@@ -1401,6 +1427,7 @@ impl CrawlPlan {
                     count.min(batch * size as u64),
                     batch,
                 ),
+                None if recrawl => w.db.plan_recrawl_ranges(w.epoch, lo, hi, batch, size),
                 None => {
                     w.db.plan_missing_forward_ranges(w.epoch, lo, hi, batch, size)
                 }
@@ -1441,6 +1468,10 @@ impl CrawlPlan {
         let page = self.page(writer).await?;
         if !page.is_empty() {
             return Ok(Page::Ready(page));
+        }
+        if self.recrawl {
+            // What another crawl held in the meantime, it reads itself.
+            return Ok(Page::End);
         }
         if let Some(left) = self.backward.take() {
             // With some of the count left, planning reached the low end.
@@ -1736,10 +1767,20 @@ pub async fn estimate_header_crawl(
     let (db, endpoint) = (catalog.clone(), pool.endpoint_id());
     let plan = tokio::task::spawn_blocking(move || {
         let plan = CrawlPlan::new(&Writer::new(&db, epoch_id), low, high, 1, options)?;
-        Ok::<_, ContractError>((plan, db.crawl_speed(endpoint)?))
+        let mut unread = plan.total;
+        if plan.recrawl && plan.extent.0 <= plan.extent.1 {
+            let (lo, hi) = plan.extent;
+            let known = db.covered_ranges(epoch_id, lo, hi)?;
+            unread = hi - lo + 1 - known.iter().map(|r| r.1 - r.0 + 1).sum::<u64>();
+        }
+        Ok::<_, ContractError>((plan, unread, db.crawl_speed(endpoint)?))
     });
-    let (plan, speed) = plan.await.map_err(worker_error)??;
+    let (plan, unread, speed) = plan.await.map_err(worker_error)??;
     let mut estimate = CrawlEstimate::new(plan.total, speed);
+    if plan.recrawl {
+        // Posts on record take no more space.
+        estimate.catalog_bytes = unread.saturating_mul(CATALOG_BYTES_PER_HEADER);
+    }
     if plan.total > 0
         && plan.backward.is_none()
         && plan.older.is_none()
@@ -1840,6 +1881,7 @@ impl CrawlSession<'_> {
                 w.stop_at_bytes = options.stop_at_catalog_bytes;
                 w.endpoint = Some(endpoint);
                 w.check_catalog_size()?;
+                w.db.record_group_bounds(w.epoch, (low, high))?;
                 let plan = CrawlPlan::new(w, low, high, batch, options)?;
                 Ok((plan, w.db.crawl_speed(endpoint)?))
             })
@@ -1864,6 +1906,7 @@ impl CrawlSession<'_> {
             summary.ignored += delta.ignored;
             summary.unresolved += delta.unresolved;
             summary.high_water = summary.high_water.max(delta.high_water);
+            summary.found += delta.found;
             merge_stats(&mut summary.unresolved_stats, delta.unresolved_stats);
             progress(CrawlProgress {
                 done,
@@ -1871,6 +1914,7 @@ impl CrawlSession<'_> {
                 scanned_articles: summary.scanned_articles,
                 inserted: summary.inserted,
                 high_water: summary.high_water,
+                found: summary.found,
             });
         };
 
@@ -2078,6 +2122,7 @@ impl CrawlSession<'_> {
                 scanned_articles: summary.scanned_articles,
                 inserted: summary.inserted,
                 high_water: summary.high_water,
+                found: summary.found,
             });
         }
         Ok(summary)

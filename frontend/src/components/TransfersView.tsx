@@ -13,6 +13,7 @@ import { openMenu, type MenuAction } from "./contextMenu";
 import { copyText } from "./editMenu";
 import { useItemMenus } from "./itemMenus";
 import { rowEntries } from "./rowEntries";
+import { foundText, isRecrawl } from "./crawlProgress";
 import { formatBytes, formatUtc } from "./format";
 import { activeJob, type TransfersInventory, type TransferTab } from "./useTransfers";
 import { HistoryPanel } from "./FileEvidence";
@@ -24,7 +25,7 @@ const KIND_LABELS: Record<string, string> = {
   file_download: "Download", grouping_refresh: "Set rebuild",
 };
 const KIND_ICONS = { header_crawl: GroupsIcon, file_retrieve: DownloadIcon, file_download: DownloadIcon, grouping_refresh: LayersIcon };
-export function jobLabel(job: DurableJobDto) { return KIND_LABELS[job.kind] ?? job.kind.replaceAll("_", " "); }
+export function jobLabel(job: DurableJobDto) { return isRecrawl(job) ? "Recrawl" : KIND_LABELS[job.kind] ?? job.kind.replaceAll("_", " "); }
 
 /** What a job works on: the file, the newsgroup, or else the kind of job. */
 export function jobTitle(job: DurableJobDto): string {
@@ -108,6 +109,7 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
   const title = jobTitle(job);
   const kind = target?.repair ? "PAR2 repair" : jobLabel(job);
   const finished = job.state === "succeeded" || job.state === "cancelled";
+  const found = foundText([job], finished);
   return <li ref={row} tabIndex={-1} className="job-row" data-state={job.state} data-focused={focus || undefined} onContextMenu={e => openMenu(e, () => [
     openFile(target?.fileId), "separator", ...rowEntries(e.currentTarget),
     hasFailure && { label: "Copy the error message", run: () => copyText(job.last_error ?? jobFailureText(job)) }], title)}>
@@ -117,7 +119,7 @@ function JobRow({ job, client, refresh, status, reconcile, focus }: {
     <span className="state-pill" data-state={job.state}>{jobStateLabel(job.state)}</span>
     <div className="job-progress">{!finished && (measured ? <><progress value={job.progress_done} max={total!}
       aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {amount(job.progress_done)} of {amount(total!)}</span></>
-      : job.state === "running" && <span className="muted">Starting…</span>)}</div>
+      : job.state === "running" && <span className="muted">Starting…</span>)}{found && <span>{found}</span>}</div>
     <div className="job-actions">
       {job.kind === "file_download" && job.state === "queued" && typeof client.setJobPriority === "function" &&
         <select aria-label={`Priority of job ${id}`} title="Priority" disabled={op.busy} value={job.priority ?? 0} onChange={e => {

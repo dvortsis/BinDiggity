@@ -5,6 +5,7 @@ import { DEFAULT_HEADERS, headerProblem, MAX_HEADERS, MIN_HEADERS, readBackText,
 import { useOperation } from "./FileDetails";
 import { formatUtc, plural } from "./format";
 import { GroupCrawl } from "./GroupCrawl";
+import { RecrawlPanel } from "./RecrawlPanel";
 
 interface Props {
   client: ApiClient;
@@ -34,13 +35,14 @@ export function GroupPanel({ client, group, providers, schedule, onSchedule, ref
     {plan && plan.sources.length > 0 && <section aria-labelledby={id + "read"}><h3 id={id + "read"}>At each provider</h3>
       <dl className="group-sources">{plan.sources.map(source => <div key={source.endpoint_id}>
         <dt>{providers.find(p => p.endpoint_id === source.endpoint_id)?.name ?? `Provider ${source.endpoint_id}`}</dt>
-        <dd>{[readBackText(source, plan.keep_days) || (source.cadence?.last_completed_utc ? "New posts read" : "Not read yet"),
+        <dd>{[readBackText(source, plan.keep_days) || (source.cadence?.last_completed_utc ? "New posts read" : "Not refreshed yet"),
           source.cadence?.last_completed_utc ? `last crawl ${formatUtc(source.cadence.last_completed_utc)}` : "",
           // The first crawl of a newsgroup counts as 1, whatever it read.
           (source.cadence?.last_new_articles ?? 0) > 1 ? `${source.cadence!.last_new_articles!.toLocaleString()} new` : ""].filter(Boolean).join(" · ")}
           {(source.cadence?.error_streak ?? 0) > 0 && ` · the last crawl failed`}</dd></div>)}</dl></section>}
     {providers.length > 0 && <section aria-labelledby={id + "crawl"}><h3 id={id + "crawl"}>Crawl a part of it</h3>
       <GroupCrawl {...{ client, group, providers, refresh, onJobChanged, onTransfers }} /></section>}
+    {providers.length > 0 && <RecrawlPanel {...{ client, group, providers, onJobChanged }} />}
     <div className="group-panel-footer">
       {plan && !schedule?.schedule.groups[group.group_id] && <select aria-label={`Stop ${group.group_name} for a while`} disabled={op.busy} value="" onChange={e => {
         const minutes = Number(e.target.value);

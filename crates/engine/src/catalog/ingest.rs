@@ -62,6 +62,46 @@ pub struct IngestCounts {
     pub ignored: usize,
 }
 
+/// What a crawl brought in that the catalog did not have.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Found {
+    /// Posts that no crawl had seen, at any provider and in any newsgroup.
+    pub posts: u64,
+    /// New files by type.
+    pub photos: u64,
+    pub videos: u64,
+    pub archives: u64,
+    pub unidentified: u64,
+    /// Parts added to files that were known already.
+    pub parts: u64,
+    /// Known files without a type that now have one.
+    pub identified: u64,
+}
+
+impl Found {
+    pub(super) fn add_file(&mut self, kind: ContentType) {
+        *match kind {
+            ContentType::Photos => &mut self.photos,
+            ContentType::Videos => &mut self.videos,
+            ContentType::Archives => &mut self.archives,
+            ContentType::Unidentified => &mut self.unidentified,
+        } += 1;
+    }
+}
+
+impl std::ops::AddAssign for Found {
+    fn add_assign(&mut self, other: Self) {
+        self.posts += other.posts;
+        self.photos += other.photos;
+        self.videos += other.videos;
+        self.archives += other.archives;
+        self.unidentified += other.unidentified;
+        self.parts += other.parts;
+        self.identified += other.identified;
+    }
+}
+
 impl SqliteCatalog {
     pub fn ingest_batch(&self, records: &[IngestRecord]) -> Result<IngestCounts, ContractError> {
         if records.len() > MAX_INGEST_BATCH {

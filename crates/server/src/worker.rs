@@ -6,7 +6,7 @@ use crate::sse::EventBus;
 use bindiggity_contracts::{
     ContentType, ContractError, EpochId, FailureClass, FileId, GroupId, JobId, ProviderEndpointId,
 };
-use bindiggity_engine::catalog::{CatalogReadRepository, SqliteCatalog};
+use bindiggity_engine::catalog::{CatalogReadRepository, CrawlOutcome, SqliteCatalog};
 use bindiggity_engine::downloads::{
     DownloadControl, DownloadOutcome, already_downloaded, download_and_publish_cancellable,
     subject_folders,
@@ -224,6 +224,12 @@ struct CrawlRequest {
     /// Read what an automatic refresh reads: new posts, then older ones, up to the saved limit.
     #[serde(default)]
     refresh: bool,
+    /// Read what is on record again, to find what is missing.
+    #[serde(default)]
+    recrawl: bool,
+    /// Written while the crawl runs. A recrawl goes on from there after a pause or a restart.
+    #[serde(default)]
+    outcome: CrawlOutcome,
     /// The size the user saw and accepted for a crawl over the limit.
     #[serde(default)]
     confirmed_headers: Option<u64>,
@@ -274,13 +280,17 @@ impl CrawlRequest {
     }
 
     fn options(&self) -> CrawlOptions {
-        let full = self.backfill || self.initial_window == Some(0);
+        let full = self.backfill
+            || self.initial_window == Some(0)
+            || self.recrawl && self.initial_window.is_none();
         CrawlOptions {
             initial_window: (!full)
                 .then(|| self.initial_window.unwrap_or(DEFAULT_INITIAL_CRAWL_WINDOW)),
-            catch_up: !full && (self.initial_window.is_none() || self.max_articles.is_some()),
-            max_articles: self.max_articles.filter(|_| !full),
-            then_older: self.then_older && !full && self.max_articles.is_some(),
+            catch_up: !full
+                && !self.recrawl
+                && (self.initial_window.is_none() || self.max_articles.is_some()),
+            max_articles: self.max_articles.filter(|_| !full && !self.recrawl),
+            then_older: self.then_older && !full && !self.recrawl && self.max_articles.is_some(),
             oldest_utc: None,
             // New posts keep arriving after the user confirmed a size.
             refuse_above: Some(
@@ -289,7 +299,7 @@ impl CrawlRequest {
                     .saturating_add(UNCONFIRMED_CRAWL_LIMIT),
             ),
             direction: self.direction,
-            range_start: self.range_start,
+            range_start: self.outcome.next_article.max(self.range_start),
             range_end: self.range_end,
             since_utc: self.since_utc,
             until_utc: self.until_utc,
@@ -297,6 +307,7 @@ impl CrawlRequest {
             backfill_count: self.backfill_count,
             max_fetch_workers: None,
             grow_requests: self.chunk_size.is_none(),
+            recrawl: self.recrawl,
         }
     }
 }
@@ -1076,6 +1087,21 @@ impl JobRunner {
             }
         };
         let (profile, limits) = Coordinator(&self.catalog).get_profile()?;
+        let (before, recrawl) = (req.outcome, req.recrawl);
+        let outcome = move |progress: &CrawlProgress| {
+            let mut found = before.found;
+            found += progress.found;
+            CrawlOutcome {
+                headers: before.headers + progress.scanned_articles as u64,
+                found,
+                // Chunks are stored in order, so everything up to here was read.
+                next_article: progress
+                    .high_water
+                    .filter(|_| recrawl)
+                    .map(|n| n + 1)
+                    .or(before.next_article),
+            }
+        };
         let (group_name, chunk_size) = (req.group_name.clone(), req.chunk_size);
         let (options, keep_days) = req.resolve(&self.catalog)?;
         // Progress writes wait for the catalog writer, which a crawl keeps busy.
@@ -1097,6 +1123,7 @@ impl JobRunner {
                 }
                 let done = i64::try_from(progress.done).unwrap_or(i64::MAX);
                 let total = i64::try_from(progress.total).unwrap_or(i64::MAX);
+                let outcome = outcome(&progress);
                 let restart = done > 0 && !std::mem::replace(&mut restarted, done > 0);
                 let publish = progress.inserted > last_inserted
                     && last_catalog_emit.elapsed() >= Duration::from_secs(5);
@@ -1104,6 +1131,7 @@ impl JobRunner {
                 let written = tokio::task::spawn_blocking(move || {
                     let store = JobStore(&db);
                     store.update_progress(job_id, done, Some(total))?;
+                    db.record_crawl_outcome(job_id, &outcome)?;
                     if restart {
                         store.restart_attempts(job_id)?;
                     }
@@ -1130,6 +1158,7 @@ impl JobRunner {
                         "state": "running",
                         "progress_done": done,
                         "progress_total": total,
+                        "outcome": outcome,
                     }),
                 );
                 // At most one update a second, but never delay the last one.

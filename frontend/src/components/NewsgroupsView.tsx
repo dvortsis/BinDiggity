@@ -197,7 +197,7 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
 
 /** All crawls of a newsgroup as one line, with a bar while there is something to measure. */
 function CrawlStatus({ state, name }: { state: GroupCrawlState; name: string }) {
-  const { progress, text, problem, covered, waiting } = state;
+  const { progress, found, text, problem, covered, waiting } = state;
   const percent = progress?.total ? Math.floor(Math.min(1, progress.done / progress.total) * 100) : null;
   const read = progress && (progress.done > 0 || percent !== null) && (percent === null ? `${progress.done.toLocaleString()} headers`
     : `${percent}%, ${progress.done.toLocaleString()} of ${progress.total!.toLocaleString()} headers`);
@@ -205,6 +205,7 @@ function CrawlStatus({ state, name }: { state: GroupCrawlState; name: string }) 
   return <div className="group-status">
     {progress && <progress value={percent ?? undefined} max={100} aria-label={`Crawl of ${name}`} />}
     <span>{[text, read].filter(Boolean).join(": ")}{waiting && `, ${waiting}`}</span>
+    {found && <span>{found}</span>}
     {problem && <span className="group-problem">{problem}</span>}
     {covered && <span>{covered}</span>}
   </div>;

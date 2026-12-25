@@ -19,13 +19,13 @@ type Checked = { options: CrawlOptions } | { problem: string };
 const olderCounts = [[50000, "50K"], [250000, "250K"], [1000000, "1M"]] as const;
 const GB = 1e9;
 
-const wholeNumber = (text: string) => {
+export const wholeNumber = (text: string) => {
   const value = Number(text);
   return text.trim() && Number.isSafeInteger(value) && value >= 1 ? value : null;
 };
 
 /** Start of a local calendar day in Unix seconds, `days` after the one given. */
-function dayStart(date: string, days = 0) {
+export function dayStart(date: string, days = 0) {
   const [year, month, day] = date.split("-").map(Number);
   const time = new Date(year, month - 1, day + days).getTime();
   return date && Number.isFinite(time) ? Math.floor(time / 1000) : null;
@@ -148,7 +148,7 @@ export function GroupCrawl({ client, group, providers, onJobChanged, onTransfers
   </div>;
 }
 
-function CrawlSize({ client, groupName, provider, follow, options }: {
+export function CrawlSize({ client, groupName, provider, follow, options }: {
   client: ApiClient; groupName: string; provider: DecimalId; follow: FollowResult | null; options: CrawlOptions;
 }) {
   const request = JSON.stringify({ group_name: groupName, endpoint_id: provider,
@@ -177,7 +177,7 @@ function CrawlSize({ client, groupName, provider, follow, options }: {
 
 function describe(estimate: CrawlEstimateDto, stopAt?: number) {
   const { headers, seconds, catalog_bytes, catalog_total_bytes, volume_free_bytes } = estimate;
-  if (headers === 0) return "There are no headers left to read.";
+  if (headers === 0) return "Everything that this provider lists has been read. To look for missing files, recrawl the group.";
   const after = catalog_total_bytes + catalog_bytes;
   return [
     `${headers.toLocaleString()} header${headers === 1 ? "" : "s"}, estimated at ${seconds < 60 ? "under a minute" : `about ${roughDuration(seconds)}`} and ${formatBytes(catalog_bytes)}.`,

@@ -7,7 +7,9 @@ entries:
   - crates/engine/src/jobs/tests.rs::crawl_reconnects_after_dropped_connections_without_losing_articles
   - crates/engine/src/jobs/tests.rs::initial_crawl_window_clamps_to_group_and_reports_each_chunk
   - crates/server/src/worker.rs::jobs_run_side_by_side_and_shutdown_requeues_them_promptly
-  gap: No crawl of a full-size group on a live provider has been run, and only the first configured provider is crawled.
+  - crates/server/tests/crawl_provider_gate.rs::each_crawl_reads_from_its_own_provider
+  - crates/engine/src/jobs/tests.rs::a_recrawl_adds_what_is_missing_and_leaves_removed_posts_alone
+  gap: No crawl of a full-size group on a live provider has been run, and crawls from several providers were tried only on simulated ones.
 - id: EFM-001
   status: partial
   tests:
@@ -20,7 +22,8 @@ entries:
   status: partial
   tests:
   - crates/engine/src/jobs/tests.rs::renumbered_articles_withhold_only_their_chunk
-  gap: A contradictory range is withheld and checked again, but no corroborating check or new epoch is started automatically.
+  - crates/server/tests/crawl_provider_gate.rs::numbers_filed_under_the_wrong_provider_are_read_again
+  gap: A contradictory range is withheld, and the next crawl compares up to eight stored posts with the provider before it starts a new epoch. No second connection corroborates the answer.
 - id: EFM-019
   status: partial
   tests:

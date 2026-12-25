@@ -99,6 +99,7 @@ import type {
   WatchDto,
   WatchPayload,
   CrawlEstimateDto,
+  ProviderCoverageDto,
   HeaderCrawlPayload,
 } from "./contracts";
 
@@ -413,6 +414,11 @@ export class ApiClient {
 
   listGroups(): Promise<{ groups: NewsgroupDto[] }> {
     return this.request("GET", "/api/v1/groups");
+  }
+
+  /** How completely a group was read from each provider that was crawled for it. */
+  groupCoverage(groupId: DecimalId): Promise<{ providers: ProviderCoverageDto[] }> {
+    return this.request("GET", `/api/v1/groups/${encodeURIComponent(groupId)}/coverage`);
   }
 
   syncGroupDirectory(req: { endpoint_id?: DecimalId; wildmat?: string | null; include_descriptions?: boolean }):
