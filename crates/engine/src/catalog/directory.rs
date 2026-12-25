@@ -1,14 +1,14 @@
+use super::directory_list::Added;
 use super::repository::persistence;
 use super::{NewsgroupRow, SqliteCatalog};
 use crate::nntp::ActiveGroupEntry;
 use bindiggity_contracts::{ContractError, GroupId, ProviderEndpointId};
-use rusqlite::{Row, TransactionBehavior, params, params_from_iter, types::Value};
+use rusqlite::{Connection, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupCatalogStats {
-    pub observed_articles: u64,
     pub total_files: u64,
     pub photos: u64,
     pub videos: u64,
@@ -87,33 +87,24 @@ pub struct EnrichedNewsgroupRow {
     pub catalog_stats: Option<GroupCatalogStats>,
 }
 
-// Count distinct logical articles/files: multiple servers, segments and crossposts can refer to one file.
-fn stats_cte(restrict: &str) -> String {
-    format!("stats AS (
- SELECT e.group_id, count(DISTINCT l.article_id) observed_articles, count(DISTINCT f.file_id) total_files,
- count(DISTINCT f.file_id) FILTER(WHERE f.content_type='photos') photos,
- count(DISTINCT f.file_id) FILTER(WHERE f.content_type='videos') videos,
- count(DISTINCT f.file_id) FILTER(WHERE f.content_type='archives') archives,
- count(DISTINCT f.file_id) FILTER(WHERE f.content_type='unidentified') unidentified
- FROM numbering_epochs e JOIN article_locations l USING(epoch_id)
- LEFT JOIN file_segments seg USING(article_id) LEFT JOIN files f USING(file_id)
- {restrict} GROUP BY e.group_id)")
-}
-fn stats(row: &Row<'_>) -> rusqlite::Result<Option<GroupCatalogStats>> {
-    let Some(observed_articles) = row
-        .get::<_, Option<i64>>("observed_articles")?
-        .map(|v| v as u64)
-    else {
-        return Ok(None);
-    };
-    Ok(Some(GroupCatalogStats {
-        observed_articles,
-        total_files: row.get::<_, i64>("total_files")? as u64,
-        photos: row.get::<_, i64>("photos")? as u64,
-        videos: row.get::<_, i64>("videos")? as u64,
-        archives: row.get::<_, i64>("archives")? as u64,
-        unidentified: row.get::<_, i64>("unidentified")? as u64,
-    }))
+/// Files of each newsgroup by kind, from the counters that every change of the catalog keeps exact.
+fn file_counts(db: &Connection) -> rusqlite::Result<HashMap<i64, GroupCatalogStats>> {
+    let mut counts = HashMap::new();
+    let mut stmt =
+        db.prepare("SELECT group_id,kind,file_count FROM group_file_counts WHERE file_count>0")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let stats: &mut GroupCatalogStats = counts.entry(row.get(0)?).or_default();
+        let files = row.get::<_, i64>(2)? as u64;
+        stats.total_files += files;
+        match row.get(1)? {
+            0 => stats.photos = files,
+            1 => stats.videos = files,
+            2 => stats.archives = files,
+            _ => stats.unidentified = files,
+        }
+    }
+    Ok(counts)
 }
 fn endpoints(row: &Row<'_>) -> rusqlite::Result<Vec<ProviderEndpointId>> {
     let json: String = row.get("endpoint_ids")?;
@@ -121,6 +112,35 @@ fn endpoints(row: &Row<'_>) -> rusqlite::Result<Vec<ProviderEndpointId>> {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
     Ok(ids.into_iter().map(ProviderEndpointId).collect())
+}
+
+fn added_groups(
+    db: &Connection,
+    with_crawled: bool,
+    files: &HashMap<i64, GroupCatalogStats>,
+) -> rusqlite::Result<HashMap<String, Added>> {
+    let crawled: HashSet<i64> = if with_crawled {
+        db.prepare(
+            "SELECT group_id FROM numbering_epochs e WHERE EXISTS(
+                 SELECT 1 FROM article_locations l WHERE l.epoch_id=e.epoch_id)",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    } else {
+        HashSet::new()
+    };
+    db.prepare("SELECT group_name,group_id,followed FROM newsgroups")?
+        .query_map([], |r| {
+            let group_id = r.get(1)?;
+            let group = Added {
+                group_id,
+                followed: r.get(2)?,
+                crawled: crawled.contains(&group_id),
+                files: files.get(&group_id).map_or(0, |f| f.total_files as i64),
+            };
+            Ok((r.get(0)?, group))
+        })?
+        .collect()
 }
 
 impl SqliteCatalog {
@@ -170,6 +190,7 @@ impl SqliteCatalog {
                 params![endpoint_id.get(),serde_json::to_string(&names).map_err(persistence)?]).map_err(persistence)?;
         }
         tx.commit().map_err(persistence)?;
+        self.directory.changed();
         Ok(DirectorySyncStats {
             endpoint_id,
             total_groups: entries.len(),
@@ -181,92 +202,36 @@ impl SqliteCatalog {
         &self,
         query: &DirectorySearchQuery,
     ) -> Result<DirectorySearchPage, ContractError> {
-        let handle = self.checkout_reader()?;
-        let tx = handle.unchecked_transaction().map_err(persistence)?;
-        let mut args: Vec<Value> = Vec::new();
-        let filter = if let Some(endpoint) = query.endpoint_id {
-            args.push(endpoint.get().into());
-            "WHERE endpoint_id=?1"
-        } else {
-            ""
-        };
-        let mut predicates = vec!["1".to_owned()];
-        if query.followed_only {
-            predicates.push("g.followed=1".into())
-        }
-        if query.crawled_only {
-            predicates.push("EXISTS(SELECT 1 FROM numbering_epochs e JOIN article_locations l USING(epoch_id) WHERE e.group_id=g.group_id)".into())
-        }
-        if let Some(n) = query.min_articles {
-            if let Ok(n) = i64::try_from(n) {
-                args.push(n.into());
-                predicates.push(format!("d.estimated_articles>=?{}", args.len()));
-            } else {
-                predicates.push("0".into());
-            }
-        }
-        // Bind tokens as one JSON array so a search cannot exhaust SQLite's variable or expression depth limits.
-        if let Some(q) = &query.q {
-            args.push(
-                serde_json::json!(q.split_whitespace().collect::<Vec<_>>())
-                    .to_string()
-                    .into(),
-            );
-            predicates.push(format!("NOT EXISTS(SELECT 1 FROM json_each(?{}) WHERE instr(lower(d.group_name),lower(value))=0 AND instr(lower(coalesce(d.description,'')),lower(value))=0)",args.len()));
-        }
-        let where_clause = predicates.join(" AND ");
-        let cte=format!("WITH filtered AS (SELECT * FROM newsgroup_directory {filter}), d AS (
-            SELECT group_name, MIN(low_water) low_water, MAX(high_water) high_water, MAX(estimated_articles) estimated_articles,
-            MIN(posting_status) posting_status, json_group_array(endpoint_id ORDER BY endpoint_id) endpoint_ids,
-            (json_group_array(description ORDER BY endpoint_id) FILTER (WHERE description IS NOT NULL))->>0 description,
-            MAX(synced_at_utc) synced_at_utc FROM filtered GROUP BY group_name),
-            matches AS (SELECT d.*,g.group_id,coalesce(g.followed,0) followed
-            FROM d LEFT JOIN newsgroups g USING(group_name) WHERE {where_clause})");
-        let (total, last_synced_utc) = tx
-            .query_row(
-                &format!("{cte} SELECT count(*),max(synced_at_utc) FROM matches"),
-                params_from_iter(&args),
-                |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
-            )
-            .map_err(persistence)?;
-        let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
-        let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
-        let order = match query.sort {
-            DirectorySort::NameAsc => "group_name",
-            DirectorySort::EstimatedArticlesDesc => "estimated_articles DESC,group_name",
-            DirectorySort::IndexedFilesDesc => "coalesce(total_files,0) DESC,group_name",
-        };
-        let sql = if matches!(query.sort, DirectorySort::IndexedFilesDesc) {
-            let stats = stats_cte("WHERE e.group_id IN (SELECT group_id FROM matches)");
-            format!(
-                "{cte}, {stats} SELECT * FROM matches LEFT JOIN stats USING(group_id) ORDER BY {order} LIMIT {limit} OFFSET {offset}"
-            )
-        } else {
-            let stats = stats_cte("WHERE e.group_id IN (SELECT group_id FROM page)");
-            format!("{cte},page AS MATERIALIZED (SELECT * FROM matches ORDER BY {order} LIMIT {limit} OFFSET {offset}),{stats}
-                SELECT * FROM page LEFT JOIN stats USING(group_id) ORDER BY {order}")
-        };
-        let items = tx
-            .prepare(&sql)
-            .and_then(|mut s| {
-                s.query_map(params_from_iter(&args), |r| {
-                    Ok(DirectoryGroupEntry {
-                        group_name: r.get("group_name")?,
-                        group_id: r.get::<_, Option<i64>>("group_id")?.map(GroupId),
-                        followed: r.get("followed")?,
-                        endpoint_ids: endpoints(r)?,
-                        low_water: r.get::<_, i64>("low_water")? as u64,
-                        high_water: r.get::<_, i64>("high_water")? as u64,
-                        estimated_articles: r.get::<_, i64>("estimated_articles")? as u64,
-                        posting_status: r.get("posting_status")?,
-                        description: r.get("description")?,
-                        synced_at_utc: r.get("synced_at_utc")?,
-                        catalog_stats: stats(r)?,
-                    })
-                })?
-                .collect()
+        let list = self.directory.current(self)?;
+        let (added, mut files) = self.with_reader(|db| {
+            // One snapshot for both.
+            let tx = db.unchecked_transaction().map_err(persistence)?;
+            let files = file_counts(&tx).map_err(persistence)?;
+            let added = added_groups(&tx, query.crawled_only, &files).map_err(persistence)?;
+            Ok((added, files))
+        })?;
+        let (page, total, last_synced_utc) = list.search(query, &added);
+        let items = page
+            .into_iter()
+            .map(|found| {
+                let group = added.get(found.name);
+                DirectoryGroupEntry {
+                    group_name: found.name.to_owned(),
+                    group_id: group.map(|g| GroupId(g.group_id)),
+                    followed: group.is_some_and(|g| g.followed),
+                    endpoint_ids: (found.endpoints.into_iter())
+                        .map(ProviderEndpointId)
+                        .collect(),
+                    low_water: found.low_water as u64,
+                    high_water: found.high_water as u64,
+                    estimated_articles: found.estimated_articles as u64,
+                    posting_status: found.posting_status.to_owned(),
+                    description: found.description.map(str::to_owned),
+                    synced_at_utc: found.synced_at_utc,
+                    catalog_stats: group.and_then(|g| files.remove(&g.group_id)),
+                }
             })
-            .map_err(persistence)?;
+            .collect();
         Ok(DirectorySearchPage {
             items,
             total,
@@ -274,19 +239,21 @@ impl SqliteCatalog {
         })
     }
     pub fn list_newsgroups_enriched(&self) -> Result<Vec<EnrichedNewsgroupRow>, ContractError> {
-        let stats_sql = stats_cte("");
-        let sql = format!("WITH {stats_sql} SELECT g.*,
+        let sql = "SELECT g.*,
             (SELECT json_group_array(endpoint_id ORDER BY endpoint_id) FROM
             (SELECT endpoint_id FROM numbering_epochs WHERE group_id=g.group_id UNION SELECT endpoint_id FROM newsgroup_directory WHERE group_name=g.group_name)) endpoint_ids,
             (SELECT max(estimated_articles) FROM newsgroup_directory WHERE group_name=g.group_name) estimated_articles,
-            (SELECT description FROM newsgroup_directory WHERE group_name=g.group_name AND description IS NOT NULL ORDER BY endpoint_id LIMIT 1) description, st.*
-            FROM newsgroups g LEFT JOIN stats st USING(group_id) ORDER BY g.group_name");
+            (SELECT description FROM newsgroup_directory WHERE group_name=g.group_name AND description IS NOT NULL ORDER BY endpoint_id LIMIT 1) description
+            FROM newsgroups g ORDER BY g.group_name";
         let handle = self.checkout_reader()?;
-        let mut stmt = handle.prepare(&sql).map_err(persistence)?;
+        let tx = handle.unchecked_transaction().map_err(persistence)?;
+        let mut files = file_counts(&tx).map_err(persistence)?;
+        let mut stmt = tx.prepare(sql).map_err(persistence)?;
         let rows = stmt
             .query_map([], |row| {
+                let group_id = row.get("group_id")?;
                 Ok(EnrichedNewsgroupRow {
-                    group_id: GroupId(row.get("group_id")?),
+                    group_id: GroupId(group_id),
                     group_name: row.get("group_name")?,
                     followed: row.get("followed")?,
                     endpoint_ids: endpoints(row)?,
@@ -294,7 +261,7 @@ impl SqliteCatalog {
                         .get::<_, Option<i64>>("estimated_articles")?
                         .map(|n| n as u64),
                     description: row.get("description")?,
-                    catalog_stats: stats(row)?,
+                    catalog_stats: files.remove(&group_id),
                 })
             })
             .map_err(persistence)?;

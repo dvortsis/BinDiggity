@@ -183,6 +183,7 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
   const [wildmat, setWildmat] = useState("");
   const [descriptions, setDescriptions] = useState(false);
   const [page, setPage] = useState<DirectorySearchPageDto | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [queued, setQueued] = useState<DecimalId | null>(null);
@@ -201,13 +202,14 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
   }, [search]);
   useEffect(() => {
     let current = true;
-    setPage(null); setError("");
+    // The groups already shown stay until the answer is there.
+    setLoading(true); setError("");
     client.searchGroupDirectory({ ...options, endpoint_id: endpoint, limit: pageSize }).then(result => {
       if (!current) return;
       if (offset > 0 && offset >= result.total) {
         setOptions(value => ({ ...value, offset: Math.max(0, Math.floor((result.total - 1) / pageSize) * pageSize) }));
-      } else setPage(result);
-    }).catch(reason => { if (current) setError(errorText(reason, "The list of groups could not be read.")); });
+      } else { setPage(result); setLoading(false); }
+    }).catch(reason => { if (current) { setError(errorText(reason, "The list of groups could not be read.")); setLoading(false); } });
     return () => { current = false; };
   }, [client, options, endpoint, offset, revision]);
   function providerFor(g: DirectoryGroupEntryDto) {
@@ -265,7 +267,7 @@ function Directory({ client, providers, refresh, onJobChanged, onBrowse, onStatu
     {queued && <div><button type="button" onClick={() => onTransfers(queued)}>Show the crawl in Queue</button></div>}
     {error ? <p role="alert">{error} <button onClick={() => setRevision(v => v + 1)}>Retry</button></p> :
       !page ? <p role="status">Loading groups…</p> : <>
-        {page.items.length ? <ul className="member-list">{page.items.map(g => <li className="group-row group-row-compact" key={g.group_name}>
+        {page.items.length ? <ul className="member-list" aria-busy={loading}>{page.items.map(g => <li className="group-row group-row-compact" key={g.group_name}>
           <GroupMetadata group={g} />
           <div className="row-actions">
             {g.group_id && <button onClick={() => onBrowse(g.group_id!)}>Browse</button>}

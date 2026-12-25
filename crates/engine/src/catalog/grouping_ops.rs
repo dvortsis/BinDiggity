@@ -1062,12 +1062,12 @@ impl SqliteCatalog {
             .prepare(
                 "SELECT f.*, 1 AS is_personally_hidden, 0 AS is_personally_blocked
                  FROM files f
-                 WHERE EXISTS (
-                     SELECT 1 FROM policy_rules p
+                 -- From the few rules to their files, not through every file.
+                 WHERE f.file_id IN (
+                     SELECT p.target_id FROM policy_rules p
                      WHERE p.enabled = 1
                        AND p.axis = 'hide'
                        AND p.target_kind = 'logical_file'
-                       AND p.target_id = f.file_id
                  )
                    AND NOT EXISTS (
                      SELECT 1 FROM policy_rules p

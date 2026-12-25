@@ -9,6 +9,7 @@ mod compact_tests;
 pub mod containment;
 mod crawl_ingest;
 pub mod directory;
+mod directory_list;
 pub mod facets;
 mod grouped;
 pub mod grouped_list;
