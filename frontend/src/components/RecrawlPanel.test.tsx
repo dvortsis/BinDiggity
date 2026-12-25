@@ -45,7 +45,7 @@ const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(600); }
 const named = (root: HTMLElement, label: string) =>
   [...root.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === label || b.textContent === label)!;
 async function open() {
-  const root = mountTree(<RecrawlPanel client={client} group={group} providers={providers} onJobChanged={() => {}} />);
+  const root = mountTree(<RecrawlPanel client={client} group={group} providers={providers} unused={[]} onJobChanged={() => {}} />);
   await settle();
   return root;
 }

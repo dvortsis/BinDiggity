@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { errorText } from "../api";
 import { ignoreKey } from "./interaction";
 
@@ -16,7 +16,7 @@ export function useResource<T>(read: () => Promise<T>, enabled = true) {
   const currentRead = useRef(read);
   currentRead.current = read;
   const generation = useRef(0);
-  const [data, setData] = useState<T | null>(null);
+  const [data, setRead] = useState<T | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const refresh = useCallback(async () => {
@@ -25,7 +25,7 @@ export function useResource<T>(read: () => Promise<T>, enabled = true) {
     try {
       const result = await currentRead.current();
       if (generation.current === version) {
-        setData(result);
+        setRead(result);
         setError("");
       }
     } catch (err) {
@@ -39,6 +39,12 @@ export function useResource<T>(read: () => Promise<T>, enabled = true) {
     else setPending(false);
     return () => { generation.current++; };
   }, [enabled, refresh]);
+  /** Shows what a change answered. A reading that began before the change is older, and is dropped. */
+  const setData = useCallback((value: SetStateAction<T | null>) => {
+    generation.current++;
+    setPending(false);
+    setRead(value);
+  }, []);
   return { data, error, pending, stale: data !== null && Boolean(error), refresh, setData };
 }
 

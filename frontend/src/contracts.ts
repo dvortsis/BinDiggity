@@ -249,6 +249,8 @@ export interface NewsgroupDto {
   estimated_articles?: number | null;
   description?: string | null;
   catalog_stats?: GroupCatalogStatsDto | null;
+  /** It is being taken out of the catalog now. */
+  removing?: boolean;
 }
 
 export interface GroupCatalogStatsDto {
@@ -1267,6 +1269,8 @@ export interface GroupRefreshDto {
   /** `most` is null for no limit. */
   headers_per_refresh: { most: number | null } | null;
   read_older: boolean | null;
+  /** The accounts it is crawled from. Null for every one that has it. */
+  providers: DecimalId[] | null;
 }
 
 /** A followed newsgroup at one provider. */
@@ -1275,6 +1279,10 @@ export interface GroupSourceDto {
   cadence: ScanCadenceDto | null;
   read_back: GroupReadBackDto | null;
   reading_older: boolean;
+  /** The date of the oldest posts that were crawled here. */
+  oldest_post_utc: number | null;
+  /** Whether the newsgroup is crawled from here. */
+  used: boolean;
 }
 
 export interface GroupScheduleDto {
@@ -1303,6 +1311,8 @@ export interface WorkScheduleResponse {
     /** No limit when null. */
     headers_per_refresh: number | null;
     read_older: boolean;
+    /** How many newsgroups are crawled side by side. */
+    groups_at_once: number;
   };
   scan_hold: ScanHold | null;
   older_hold: OlderHold | null;

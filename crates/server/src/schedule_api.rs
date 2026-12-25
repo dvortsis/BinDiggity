@@ -1,10 +1,11 @@
 //! Quiet hours, pauses, scan cadence and connection use (`AID-013` to `AID-015`, `AID-018`), and
 //! the settings, the crawl order and the start and stop of each newsgroup.
 
-use crate::api::{ApiResult, AppState, json_ok};
+use crate::api::{ApiResult, AppState, json_ok, off_the_runtime};
 use crate::automation::now as utc_now;
 use crate::scheduler::{
-    cancel_older_scans, current_scan_hold, older_hold, pause_scans, resume_jobs,
+    cancel_automatic_scans, current_scan_hold, give_back_places, older_hold, pause_scans,
+    resume_jobs,
 };
 use axum::extract::{Path, State};
 use axum::routing::{get, post, put};
@@ -33,6 +34,10 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
         .route("/api/v1/automation/pause", post(pause))
         .route("/api/v1/automation/resume", post(resume))
         .route("/api/v1/automation/crawl-order", put(update_crawl_order))
+        .route(
+            "/api/v1/automation/groups-at-once",
+            put(update_groups_at_once),
+        )
         .route("/api/v1/automation/groups/{id}", put(update_group))
         .route("/api/v1/automation/groups/{id}/start", post(start_group))
 }
@@ -57,6 +62,10 @@ fn view(s: &AppState, schedule: &WorkSchedule) -> Result<Value, ContractError> {
         .collect();
     let mut groups = store.followed_groups()?;
     groups.sort_by_key(|group| crawls.rank(group.group_id));
+    let epochs = groups.iter().flat_map(|group| &group.sources);
+    let oldest = s
+        .catalog
+        .oldest_posts(epochs.filter_map(|source| source.1))?;
     let groups: Vec<_> = groups
         .into_iter()
         .map(|group| {
@@ -74,13 +83,15 @@ fn view(s: &AppState, schedule: &WorkSchedule) -> Result<Value, ContractError> {
                         "cadence": cadence.get(&target),
                         "read_back": epoch.and_then(|epoch| read_back.get(&epoch)),
                         "reading_older": reading.contains(&target),
+                        "oldest_post_utc": epoch.and_then(|epoch| oldest.get(&epoch)),
+                        "used": crawls.uses(id, endpoint_id),
                     })
                 })
                 .collect();
             json!({
                 "group_id": id,
                 "group_name": group.group_name,
-                "settings": crawls.settings.get(&id).copied().unwrap_or_default(),
+                "settings": crawls.settings.get(&id).cloned().unwrap_or_default(),
                 "effective": crawls.refresh(id, schedule, auto_default),
                 "started": crawls.started.contains_key(&id),
                 "sources": sources,
@@ -108,8 +119,11 @@ fn view(s: &AppState, schedule: &WorkSchedule) -> Result<Value, ContractError> {
 }
 
 async fn schedule(State(s): State<Arc<AppState>>) -> ApiResult {
-    let schedule = ScheduleStore(&s.catalog).load()?;
-    Ok(json_ok(view(&s, &schedule)?))
+    off_the_runtime(move || {
+        let schedule = ScheduleStore(&s.catalog).load()?;
+        Ok(json_ok(view(&s, &schedule)?))
+    })
+    .await
 }
 
 fn change(
@@ -139,11 +153,14 @@ async fn update_schedule(
     State(s): State<Arc<AppState>>,
     Json(req): Json<ScheduleRequest>,
 ) -> ApiResult {
-    change(&s, |schedule| {
-        schedule.quiet_hours = req.quiet_hours;
-        schedule.fixed_connections = req.fixed_connections;
-        Ok(())
+    off_the_runtime(move || {
+        change(&s, |schedule| {
+            schedule.quiet_hours = req.quiet_hours;
+            schedule.fixed_connections = req.fixed_connections;
+            Ok(())
+        })
     })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -159,30 +176,38 @@ async fn update_refresh(
     State(s): State<Arc<AppState>>,
     Json(req): Json<RefreshRequest>,
 ) -> ApiResult {
-    let crawls = ScheduleStore(&s.catalog).load_group_crawls()?;
-    let mut before = WorkSchedule::default();
-    change(&s, |schedule| {
-        before = schedule.clone();
-        schedule.headers_per_refresh = req.headers_per_refresh;
-        schedule.read_older = req.read_older;
-        Ok(())
-    })?;
-    let now = ScheduleStore(&s.catalog).load()?;
-    end_outdated_scans(&s, (&before, &crawls), (&now, &crawls))?;
-    Ok(json_ok(view(&s, &now)?))
+    off_the_runtime(move || {
+        let crawls = ScheduleStore(&s.catalog).load_group_crawls()?;
+        let mut before = WorkSchedule::default();
+        change(&s, |schedule| {
+            before = schedule.clone();
+            schedule.headers_per_refresh = req.headers_per_refresh;
+            schedule.read_older = req.read_older;
+            Ok(())
+        })?;
+        let now = ScheduleStore(&s.catalog).load()?;
+        end_outdated_scans(&s, (&before, &crawls), (&now, &crawls))?;
+        Ok(json_ok(view(&s, &now)?))
+    })
+    .await
 }
 
-/// Ends scans for older posts that read more than the new settings allow. What they have read is
-/// kept, and the next refresh goes on with the new settings.
+/// Ends scans for older posts that read more than the new settings allow, and all from a provider
+/// that is no longer used. What they have read is kept, and the next refresh goes on with the new
+/// settings.
 fn end_outdated_scans(
     s: &AppState,
     before: (&WorkSchedule, &GroupCrawls),
     now: (&WorkSchedule, &GroupCrawls),
 ) -> Result<(), ContractError> {
-    cancel_older_scans(s, |id| {
+    cancel_automatic_scans(s, |scan| {
+        let Some(id) = scan.group_id else {
+            return false;
+        };
         let old = before.1.refresh(id, before.0, true);
         let new = now.1.refresh(id, now.0, true);
-        !new.read_older || new.size() < old.size()
+        let unused = scan.endpoint_id.is_some_and(|p| !now.1.uses(id, p));
+        unused || scan.older && (!new.read_older || new.size() < old.size())
     })
 }
 
@@ -224,15 +249,43 @@ async fn update_group(
     Path(id): Path<String>,
     Json(own): Json<GroupRefresh>,
 ) -> ApiResult {
-    let id = group_id(&id)?;
-    change_groups(&s, |crawls| {
-        if own == GroupRefresh::default() {
-            crawls.settings.remove(&id);
-        } else {
-            crawls.settings.insert(id, own);
-        }
-        Ok(())
+    off_the_runtime(move || {
+        let id = group_id(&id)?;
+        change_groups(&s, |crawls| {
+            if own == GroupRefresh::default() {
+                crawls.settings.remove(&id);
+            } else {
+                crawls.settings.insert(id, own);
+            }
+            Ok(())
+        })
     })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupsAtOnceRequest {
+    count: usize,
+}
+
+/// How many newsgroups are crawled side by side. With fewer than before, the last ones go back to
+/// the queue at once.
+async fn update_groups_at_once(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<GroupsAtOnceRequest>,
+) -> ApiResult {
+    off_the_runtime(move || {
+        let reply = change(&s, |schedule| {
+            schedule.groups_at_once = req.count;
+            Ok(())
+        })?;
+        let crawls = ScheduleStore(&s.catalog).load_group_crawls()?;
+        give_back_places(&s, &crawls, req.count)?;
+        s.jobs_runner.notify();
+        Ok(reply)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -246,21 +299,26 @@ async fn update_crawl_order(
     State(s): State<Arc<AppState>>,
     Json(req): Json<CrawlOrderRequest>,
 ) -> ApiResult {
-    let mut seen = HashSet::new();
-    if !req.group_ids.iter().all(|id| seen.insert(*id)) {
-        return Err(
-            ContractError::InvalidQuery("a newsgroup is in the crawl order twice".into()).into(),
-        );
-    }
-    change_groups(&s, |crawls| {
-        crawls.order = req.group_ids;
-        Ok(())
+    off_the_runtime(move || {
+        let mut seen = HashSet::new();
+        if !req.group_ids.iter().all(|id| seen.insert(*id)) {
+            return Err(ContractError::InvalidQuery(
+                "a newsgroup is in the crawl order twice".into(),
+            )
+            .into());
+        }
+        change_groups(&s, |crawls| {
+            crawls.order = req.group_ids;
+            Ok(())
+        })
     })
+    .await
 }
 
 /// Crawls a newsgroup now, at every provider that has it, and until it is covered. Also ends a
 /// stop, and goes on with every paused crawl of the newsgroup.
 async fn start_group(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    off_the_runtime(move || {
     let id = group_id(&id)?;
     let store = ScheduleStore(&s.catalog);
     let group = store
@@ -274,13 +332,13 @@ async fn start_group(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> 
         .iter()
         .map(|pool| pool.endpoint_id())
         .collect();
-    let providers: BTreeSet<_> = group
+    let carriers: BTreeSet<_> = group
         .sources
         .iter()
         .map(|&(endpoint, _)| endpoint)
         .filter(|endpoint| usable.contains(endpoint))
         .collect();
-    if providers.is_empty() {
+    if carriers.is_empty() {
         return Err(ContractError::InvalidQuery(
             "no provider that is in use carries this newsgroup".into(),
         )
@@ -288,10 +346,20 @@ async fn start_group(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> 
     }
     let schedule = {
         let _changing = s.schedule_changes.lock().expect("schedule lock");
+        let mut crawls = store.load_group_crawls()?;
+        let providers: BTreeSet<_> = carriers
+            .into_iter()
+            .filter(|&endpoint| crawls.uses(id, endpoint))
+            .collect();
+        if providers.is_empty() {
+            return Err(ContractError::InvalidQuery(
+                "none of the accounts chosen for this newsgroup is in use; choose another in its settings".into(),
+            )
+            .into());
+        }
         let mut schedule = store.load()?;
         schedule.groups.remove(&id);
         store.save(&schedule)?;
-        let mut crawls = store.load_group_crawls()?;
         crawls.start(id, providers);
         store.save_group_crawls(&crawls)?;
         let paused: Vec<_> = store
@@ -305,6 +373,8 @@ async fn start_group(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> 
     };
     announce(&s);
     Ok(json_ok(view(&s, &schedule)?))
+    })
+    .await
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -325,63 +395,69 @@ struct PauseRequest {
 }
 
 async fn pause(State(s): State<Arc<AppState>>, Json(req): Json<PauseRequest>) -> ApiResult {
-    if req
-        .minutes
-        .is_some_and(|m| !(1..=MAX_PAUSE_MINUTES).contains(&m))
-    {
-        return Err(ContractError::InvalidQuery("invalid pause length".into()).into());
-    }
-    let until_utc = req.minutes.map(|minutes| utc_now() + minutes * 60);
-    change(&s, |schedule| {
-        match req.scope {
-            Scope::All => {
-                let _claims = s.jobs_runner.lock_claims();
-                Coordinator(&s.catalog).set_switch("pause_all", true, None)?;
-                schedule.pause_all_until_utc = until_utc;
-            }
-            Scope::Optional => {
-                schedule.optional = Some(Pause {
-                    until_utc,
-                    job_ids: Vec::new(),
-                });
-            }
-            Scope::Group { id } => {
-                let store = ScheduleStore(&s.catalog);
-                let mut crawls = store.load_group_crawls()?;
-                if crawls.started.remove(&id).is_some() {
-                    store.save_group_crawls(&crawls)?;
-                }
-                let pause = schedule.groups.entry(id).or_default();
-                pause.until_utc = until_utc;
-                pause
-                    .job_ids
-                    .extend(pause_scans(&s, |scan| scan.group_id == Some(id))?);
-            }
-            Scope::Provider { id } => {
-                let pause = schedule.providers.entry(id).or_default();
-                pause.until_utc = until_utc;
-                pause
-                    .job_ids
-                    .extend(pause_scans(&s, |scan| scan.endpoint_id == Some(id))?);
-            }
+    off_the_runtime(move || {
+        if req
+            .minutes
+            .is_some_and(|m| !(1..=MAX_PAUSE_MINUTES).contains(&m))
+        {
+            return Err(ContractError::InvalidQuery("invalid pause length".into()).into());
         }
-        Ok(())
+        let until_utc = req.minutes.map(|minutes| utc_now() + minutes * 60);
+        change(&s, |schedule| {
+            match req.scope {
+                Scope::All => {
+                    let _claims = s.jobs_runner.lock_claims();
+                    Coordinator(&s.catalog).set_switch("pause_all", true, None)?;
+                    schedule.pause_all_until_utc = until_utc;
+                }
+                Scope::Optional => {
+                    schedule.optional = Some(Pause {
+                        until_utc,
+                        job_ids: Vec::new(),
+                    });
+                }
+                Scope::Group { id } => {
+                    let store = ScheduleStore(&s.catalog);
+                    let mut crawls = store.load_group_crawls()?;
+                    if crawls.started.remove(&id).is_some() {
+                        store.save_group_crawls(&crawls)?;
+                    }
+                    let pause = schedule.groups.entry(id).or_default();
+                    pause.until_utc = until_utc;
+                    pause
+                        .job_ids
+                        .extend(pause_scans(&s, |scan| scan.group_id == Some(id))?);
+                }
+                Scope::Provider { id } => {
+                    let pause = schedule.providers.entry(id).or_default();
+                    pause.until_utc = until_utc;
+                    pause
+                        .job_ids
+                        .extend(pause_scans(&s, |scan| scan.endpoint_id == Some(id))?);
+                }
+            }
+            Ok(())
+        })
     })
+    .await
 }
 
 async fn resume(State(s): State<Arc<AppState>>, Json(scope): Json<Scope>) -> ApiResult {
-    change(&s, |schedule| {
-        let ended = match scope {
-            Scope::All => {
-                let _claims = s.jobs_runner.lock_claims();
-                Coordinator(&s.catalog).set_switch("pause_all", false, None)?;
-                schedule.pause_all_until_utc = None;
-                None
-            }
-            Scope::Optional => schedule.optional.take(),
-            Scope::Group { id } => schedule.groups.remove(&id),
-            Scope::Provider { id } => schedule.providers.remove(&id),
-        };
-        resume_jobs(&s, &ended.unwrap_or_default().job_ids)
+    off_the_runtime(move || {
+        change(&s, |schedule| {
+            let ended = match scope {
+                Scope::All => {
+                    let _claims = s.jobs_runner.lock_claims();
+                    Coordinator(&s.catalog).set_switch("pause_all", false, None)?;
+                    schedule.pause_all_until_utc = None;
+                    None
+                }
+                Scope::Optional => schedule.optional.take(),
+                Scope::Group { id } => schedule.groups.remove(&id),
+                Scope::Provider { id } => schedule.providers.remove(&id),
+            };
+            resume_jobs(&s, &ended.unwrap_or_default().job_ids)
+        })
     })
+    .await
 }

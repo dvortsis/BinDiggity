@@ -901,6 +901,11 @@ export class ApiClient {
     return this.request("POST", `/api/v1/automation/groups/${encodeURIComponent(groupId)}/start`, {});
   }
 
+  /** How many newsgroups are crawled side by side. The others wait for their turn. */
+  updateGroupsAtOnce(count: number): Promise<WorkScheduleResponse> {
+    return this.request("PUT", "/api/v1/automation/groups-at-once", { count });
+  }
+
   /** From first to last. An empty list lets the newsgroups take turns. */
   updateCrawlOrder(groupIds: DecimalId[]): Promise<WorkScheduleResponse> {
     return this.request("PUT", "/api/v1/automation/crawl-order", { group_ids: groupIds });

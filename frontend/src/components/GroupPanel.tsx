@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import type { ApiClient } from "../api";
 import type { DecimalId, GroupRefreshDto, GroupScheduleDto, NewsgroupDto, ProviderDto, WorkScheduleResponse } from "../contracts";
-import { DEFAULT_HEADERS, headerProblem, MAX_HEADERS, MIN_HEADERS, readBackText, validHeaders } from "./CrawlRefresh";
+import { crawledBackTo, DEFAULT_HEADERS, headerProblem, MAX_HEADERS, MIN_HEADERS, readBackText, validHeaders } from "./CrawlRefresh";
 import { useOperation } from "./FileDetails";
 import { formatUtc, plural } from "./format";
 import { GroupCrawl } from "./GroupCrawl";
@@ -29,20 +29,34 @@ export function GroupPanel({ client, group, providers, schedule, onSchedule, ref
   const id = useId();
   const plan = schedule?.groups.find(g => g.group_id === group.group_id);
   const op = useOperation();
+  const nameOf = (endpoint: DecimalId) => providers.find(p => p.endpoint_id === endpoint)?.name ?? `Provider ${endpoint}`;
+  const used = plan?.sources.filter(source => source.used).map(source => source.endpoint_id) ?? [];
+  const unused = plan?.sources.filter(source => !source.used).map(source => source.endpoint_id) ?? [];
+  const choose = (endpoint: DecimalId) => op.run(async () => {
+    const next = used.includes(endpoint) ? used.filter(other => other !== endpoint) : [...used, endpoint];
+    // With all of them it follows the default again, which includes accounts that are added later.
+    const all = plan!.sources.every(source => next.includes(source.endpoint_id));
+    onSchedule(await client.updateGroupRefresh(group.group_id, { ...plan!.settings, providers: all ? null : next }));
+    onJobChanged();
+  });
   return <div className="group-panel" role="region" aria-label={`Settings of ${group.group_name}`}>
     {plan && <section aria-labelledby={id + "settings"}><h3 id={id + "settings"}>Settings</h3>
       <GroupSettings client={client} plan={plan} defaults={schedule!} onSaved={onSchedule} onSettings={onSettings} /></section>}
-    {plan && plan.sources.length > 0 && <section aria-labelledby={id + "read"}><h3 id={id + "read"}>At each provider</h3>
+    {plan && plan.sources.length > 0 && <section aria-labelledby={id + "read"}><h3 id={id + "read"}>Accounts</h3>
       <dl className="group-sources">{plan.sources.map(source => <div key={source.endpoint_id}>
-        <dt>{providers.find(p => p.endpoint_id === source.endpoint_id)?.name ?? `Provider ${source.endpoint_id}`}</dt>
-        <dd>{[readBackText(source, plan.keep_days) || (source.cadence?.last_completed_utc ? "New posts read" : "Not refreshed yet"),
+        <dt>{plan.sources.length > 1 ? <label className="check-row"><input type="checkbox" checked={source.used}
+          disabled={op.busy || source.used && used.length === 1} onChange={() => void choose(source.endpoint_id)} />{nameOf(source.endpoint_id)}</label> : nameOf(source.endpoint_id)}</dt>
+        <dd>{[source.used ? "" : "Not crawled from here", crawledBackTo(source) && `Crawled back to ${crawledBackTo(source)}`,
+          readBackText(source, plan.keep_days) || (source.cadence?.last_completed_utc ? "New posts read" : source.used && !crawledBackTo(source) ? "Not crawled yet" : ""),
           source.cadence?.last_completed_utc ? `last crawl ${formatUtc(source.cadence.last_completed_utc)}` : "",
           // The first crawl of a newsgroup counts as 1, whatever it read.
           (source.cadence?.last_new_articles ?? 0) > 1 ? `${source.cadence!.last_new_articles!.toLocaleString()} new` : ""].filter(Boolean).join(" · ")}
-          {(source.cadence?.error_streak ?? 0) > 0 && ` · the last crawl failed`}</dd></div>)}</dl></section>}
+          {(source.cadence?.error_streak ?? 0) > 0 && ` · the last crawl failed`}</dd></div>)}</dl>
+      {plan.sources.length > 1 && <p className="muted">{plan.settings.providers ? "Crawled only from the accounts you chose here." : "By default it is crawled from every account that has it."}
+        {" "}Files still open and download from any of your accounts.</p>}</section>}
     {providers.length > 0 && <section aria-labelledby={id + "crawl"}><h3 id={id + "crawl"}>Crawl a part of it</h3>
-      <GroupCrawl {...{ client, group, providers, refresh, onJobChanged, onTransfers }} /></section>}
-    {providers.length > 0 && <RecrawlPanel {...{ client, group, providers, onJobChanged }} />}
+      <GroupCrawl key={unused.join()} {...{ client, group, providers, unused, refresh, onJobChanged, onTransfers }} /></section>}
+    {providers.length > 0 && <RecrawlPanel key={unused.join() + "again"} {...{ client, group, providers, unused, onJobChanged }} />}
     <div className="group-panel-footer">
       {plan && !schedule?.schedule.groups[group.group_id] && <select aria-label={`Stop ${group.group_name} for a while`} disabled={op.busy} value="" onChange={e => {
         const minutes = Number(e.target.value);
@@ -97,7 +111,7 @@ function GroupSettings({ client, plan, defaults, onSaved, onSettings }: {
     {limit === "own" && !valid && <p id={problemId} role="alert">{headerProblem}</p>}
     {op.error && <p role="alert">{op.error}</p>}
     <p className="muted">{own ? <>This newsgroup has its own settings. <button type="button" className="link-button" disabled={op.busy}
-        onClick={() => void save({ auto_refresh: null, headers_per_refresh: null, read_older: null })}>Use the defaults</button></>
+        onClick={() => void save({ auto_refresh: null, headers_per_refresh: null, read_older: null, providers: null })}>Use the defaults</button></>
       : <>These follow the <button type="button" className="link-button" onClick={() => onSettings("Automation")}>default refresh</button>, also when you change it.</>}
       {" "}Posts are kept {keep_days === null ? "for as long as you like" : `for ${plural(keep_days, "day")}`}. <button type="button" className="link-button"
         onClick={() => onSettings("Storage")}>Change how long</button></p>

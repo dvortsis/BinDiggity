@@ -2,12 +2,12 @@ import { useEffect, useId, useMemo, useRef, useState, type DragEvent } from "rea
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NewsgroupDto, ProviderDto } from "../contracts";
 import { openMenu } from "./contextMenu";
-import { crawlsByGroup, groupCrawlState, type GroupCrawlState } from "./groupCrawlState";
+import { busyGroups, crawlsByGroup, groupCrawlState, type GroupCrawlState } from "./groupCrawlState";
 import { GroupDirectory } from "./GroupDirectory";
 import { GroupHead } from "./GroupHead";
 import { GroupPanel } from "./GroupPanel";
-import { GroupRemoval } from "./GroupRemoval";
-import { ArrowDownIcon, ArrowUpIcon, CloseIcon, CompassIcon, PauseIcon, PlayIcon, SlidersIcon, SortIcon, TrashIcon } from "./Icons";
+import { GroupRemoval, type RemovalChoice } from "./GroupRemoval";
+import { ArrowDownIcon, ArrowUpIcon, ChevronUpIcon, CloseIcon, CompassIcon, PauseIcon, PlayIcon, SlidersIcon, SortIcon, TrashIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { useOperation } from "./FileDetails";
 import { ReadStatus, useResource } from "./WorkspacePanels";
@@ -35,6 +35,7 @@ interface Props {
 }
 
 const REFRESH_MS = 15_000;
+const AT_ONCE = [1, 2, 3, 4, 5, 6, 8, 10, 15, 20];
 
 export function NewsgroupsView({ client, providers, groups, jobs, error, refresh, onJobChanged, initialGroup = "", initialProvider, onBrowse, onProviders, onSettings, onTransfers, onGroupRemoved, onStatus, onUndoNotice }: Props) {
   const [tab, setTab] = useState<"catalog" | "directory">(initialProvider ? "directory" : "catalog");
@@ -54,6 +55,7 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
   const op = useOperation();
   const { data: schedule, refresh: refreshSchedule, setData: setSchedule } = useResource(() => client.getWorkSchedule());
   const crawls = useMemo(() => crawlsByGroup(jobs), [jobs]);
+  const busy = busyGroups(crawls);
   // Read again when a crawl begins or ends, because that is when a newsgroup's own state changes.
   const crawlStates = [...crawls.values()].flat().map(job => job.job_id + job.state).join();
   useEffect(() => {
@@ -73,13 +75,17 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
     g.description?.toLowerCase().includes(term) || g.group_id === term.replace(/^#/, ""));
 
   const say = onStatus ?? setStatus;
-  // During a crawl the answer can take some seconds, so the button says what it is doing.
-  const [toggling, setToggling] = useState<{ group: DecimalId; stopping: boolean } | null>(null);
-  const toggle = (g: NewsgroupDto, stopping: boolean) => op.run(async () => {
-    setToggling({ group: g.group_id, stopping });
+  // During a crawl the answer can take some seconds. The button says what it is doing, and those of the other newsgroups go on working.
+  const [toggling, setToggling] = useState<ReadonlyMap<DecimalId, "Stopping…" | "Starting…">>(new Map());
+  const [failure, setFailure] = useState("");
+  async function toggle(g: NewsgroupDto, stopping: boolean) {
+    if (toggling.has(g.group_id)) return;
+    setFailure("");
+    setToggling(now => new Map(now).set(g.group_id, stopping ? "Stopping…" : "Starting…"));
     try { await startOrStop(g, stopping); }
-    finally { setToggling(null); }
-  });
+    catch (error) { setFailure(`${g.group_name}: ${errorText(error, stopping ? "It was not stopped. Try again." : "It was not started. Try again.")}`); }
+    finally { setToggling(now => { const rest = new Map(now); rest.delete(g.group_id); return rest; }); }
+  }
   async function startOrStop(g: NewsgroupDto, stopping: boolean) {
     if (stopping) setSchedule(await client.pauseWork({ scope: "group", id: g.group_id }, null));
     else {
@@ -87,6 +93,27 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
       setSchedule(await client.startGroup(g.group_id));
     }
     onJobChanged();
+  }
+  const [removing, setRemoving] = useState<ReadonlySet<DecimalId>>(new Set());
+  async function removeGroup(g: NewsgroupDto, choice: RemovalChoice) {
+    setRemove(null);
+    setFailure("");
+    setRemoving(now => new Set(now).add(g.group_id));
+    try {
+      const outcome = await client.removeGroup(g.group_id, { confirmed: true, ...choice });
+      const failed = outcome.failed_local_paths?.length;
+      onJobChanged(); onGroupRemoved?.();
+      say(`Removed ${g.group_name}.` + (failed ? ` ${failed} downloaded files could not be deleted.` : ""));
+    } catch (error) { setFailure(`${g.group_name}: ${errorText(error, "It was not removed. Try again.")}`); }
+    refresh();
+    setRemoving(now => new Set([...now].filter(id => id !== g.group_id)));
+  }
+  async function crawlAtOnce(count: number) {
+    if (!schedule) return;
+    setFailure("");
+    setSchedule({ ...schedule, schedule: { ...schedule.schedule, groups_at_once: count } });
+    try { setSchedule(await client.updateGroupsAtOnce(count)); onJobChanged(); }
+    catch (error) { setFailure(errorText(error, "The number of groups was not saved. Try again.")); void refreshSchedule(); }
   }
   const toggleFollow = (g: NewsgroupDto) => op.run(async () => {
     await client.setGroupFollowed(g.group_id, !g.followed);
@@ -143,22 +170,26 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
     <section className="panel" aria-label="Your groups">
       {(followed.length > 1 || (groups?.length ?? 0) > 5) && <div className="panel-toolbar group-toolbar">
         {(groups?.length ?? 0) > 5 && !ordering && <label className="group-search field"><span className="visually-hidden">Search groups</span><input type="search" placeholder="Search your groups" value={search} onChange={e => setSearch(e.target.value)} /></label>}
-        {followed.length > 1 && <div className="group-order">
-          <span className="muted">{places.size ? "Crawled from top to bottom." : ordering ? "Move the most important newsgroup to the top." : "Crawls take turns."}</span>
+        {followed.length > 1 && <div className="crawl-plan">
+          {schedule && !ordering && <label>Groups crawled at once <select value={schedule.schedule.groups_at_once} title="The others wait for their turn. All of them share the connections of your accounts."
+            onChange={e => void crawlAtOnce(Number(e.target.value))}>{[...new Set([...AT_ONCE, schedule.schedule.groups_at_once])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n}</option>)}</select></label>}
+          <span className="muted">{places.size ? "From top to bottom." : ordering ? "Move the most important newsgroup to the top." : "They take turns."}</span>
           {places.size > 0 && ordering && <button type="button" onClick={() => void reorder([])}>Take turns instead</button>}
           <button type="button" className={ordering ? "primary-btn" : undefined} aria-pressed={ordering} onClick={() => setOrdering(!ordering)}>
             {ordering ? "Done" : <><SortIcon size={16} />Crawl order…</>}</button></div>}
       </div>}
-      {(op.error || orderError) && <p role="alert">{op.error || orderError}</p>}
+      {(failure || op.error || orderError) && <p role="alert">{failure || op.error || orderError}</p>}
       {visible && (ordering ? <CrawlOrder groups={followed} onOrder={reorder} />
         : visible.length ? <ul className="member-list">{visible.map(g => {
-          const state = groupCrawlState(g, crawls.get(g.group_id) ?? [], schedule, providers);
+          if (g.removing || removing.has(g.group_id)) return <li key={g.group_id} className="group-row" aria-busy="true">
+            <GroupHead group={g} providers={providers}><div className="group-status"><span role="status">Removing…</span></div></GroupHead></li>;
+          const state = groupCrawlState(g, crawls.get(g.group_id) ?? [], schedule, providers, busy);
           const expanded = open === g.group_name;
           const place = places.get(g.group_id);
           const settings = () => setOpen(expanded ? "" : g.group_name);
           return <li key={g.group_id} className="group-row" onContextMenu={event => openMenu(event, () => [
             { label: "Browse", icon: CompassIcon, run: () => onBrowse(g.group_id) },
-            (state.active || active.length > 0) && { label: state.active ? "Stop" : "Start", icon: state.active ? PauseIcon : PlayIcon, disabled: op.busy, run: () => toggle(g, state.active) },
+            (state.active || active.length > 0) && { label: state.active ? "Stop" : "Start", icon: state.active ? PauseIcon : PlayIcon, disabled: toggling.has(g.group_id), run: () => toggle(g, state.active) },
             { label: "Settings", icon: SlidersIcon, checked: expanded, run: settings },
             "separator",
             g.followed && followed.length > 1 && { label: "Crawl first", icon: ArrowUpIcon, disabled: place === 0,
@@ -171,10 +202,10 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
               <CrawlStatus state={state} name={g.group_name} /></GroupHead>
             <div className="row-actions">
               {(state.active || active.length > 0) && <button type="button" className="group-toggle" aria-label={(state.active ? "Stop " : g.followed ? "Start " : "Follow and start ") + g.group_name}
-                disabled={op.busy} onClick={() => void toggle(g, state.active)}>
-                {toggling?.group === g.group_id ? toggling.stopping ? "Stopping…" : "Starting…"
-                  : state.active ? <><PauseIcon size={16} />Stop</> : <><PlayIcon size={16} />{g.followed ? "Start" : "Follow and start"}</>}</button>}
-              <button type="button" aria-label={`Settings of ${g.group_name}`} aria-expanded={expanded} onClick={settings}><SlidersIcon size={16} />Settings</button>
+                disabled={toggling.has(g.group_id)} onClick={() => void toggle(g, state.active)}>
+                {toggling.get(g.group_id) ?? (state.active ? <><PauseIcon size={16} />Stop</> : <><PlayIcon size={16} />{g.followed ? "Start" : "Follow and start"}</>)}</button>}
+              <button type="button" className="group-settings" aria-label={`${expanded ? "Close settings" : "Settings"} of ${g.group_name}`} aria-expanded={expanded} onClick={settings}>
+                {expanded ? <><ChevronUpIcon size={16} />Close</> : <><SlidersIcon size={16} />Settings</>}</button>
             </div>
             {expanded && <GroupPanel client={client} group={g} providers={active} schedule={schedule} onSchedule={setSchedule} {...{ refresh, onJobChanged, onTransfers, onSettings }}>
               <button type="button" className="quiet-btn" aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy}
@@ -187,9 +218,7 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
         : providers && <button className="primary-btn" onClick={onProviders}>Add a provider first</button>)}
     </section>
     </div>
-    {remove && <GroupRemoval client={client} group={remove} close={() => setRemove(null)} onRemoved={message => {
-      setRemove(null); refresh(); onJobChanged(); onGroupRemoved?.(); say(message);
-    }} />}
+    {remove && <GroupRemoval client={client} group={remove} close={() => setRemove(null)} onRemove={choice => void removeGroup(remove, choice)} />}
     {localUndo.toast}
     {status && <p role="status">{status}</p>}
     </div>;
@@ -197,16 +226,17 @@ export function NewsgroupsView({ client, providers, groups, jobs, error, refresh
 
 /** All crawls of a newsgroup as one line, with a bar while there is something to measure. */
 function CrawlStatus({ state, name }: { state: GroupCrawlState; name: string }) {
-  const { progress, found, text, problem, covered, waiting } = state;
+  const { progress, found, text, problem, back, covered, waiting } = state;
   const percent = progress?.total ? Math.floor(Math.min(1, progress.done / progress.total) * 100) : null;
   const read = progress && (progress.done > 0 || percent !== null) && (percent === null ? `${progress.done.toLocaleString()} headers`
     : `${percent}%, ${progress.done.toLocaleString()} of ${progress.total!.toLocaleString()} headers`);
-  if (!text && !problem && !covered) return null;
+  if (!text && !problem && !back && !covered) return null;
   return <div className="group-status">
     {progress && <progress value={percent ?? undefined} max={100} aria-label={`Crawl of ${name}`} />}
     <span>{[text, read].filter(Boolean).join(": ")}{waiting && `, ${waiting}`}</span>
     {found && <span>{found}</span>}
     {problem && <span className="group-problem">{problem}</span>}
+    {back && <span>{back}</span>}
     {covered && <span>{covered}</span>}
   </div>;
 }

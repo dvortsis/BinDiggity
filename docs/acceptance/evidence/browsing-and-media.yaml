@@ -175,7 +175,8 @@ entries:
   - crates/engine/src/jobs/adaptive.rs::missed_scans_collapse_and_a_clock_change_cannot_block_scanning
   - crates/server/src/scheduler.rs::a_followed_group_is_scanned_once_per_interval
   - crates/server/src/scheduler.rs::downtime_leads_to_one_scan_and_a_restart_adopts_the_open_one
-  - crates/server/src/scheduler.rs::history_keeps_its_share_of_a_provider
+  - crates/server/src/scheduler.rs::groups_beyond_the_chosen_number_take_turns
+  - crates/server/src/scheduler.rs::starting_or_stopping_one_group_leaves_the_others_as_they_are
   gap: Only recent posts are scanned automatically. A crawl of older history is still started by hand, and the intervals were not qualified on live groups.
 - id: AID-018
   status: partial

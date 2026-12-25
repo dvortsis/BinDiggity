@@ -28,6 +28,10 @@ pub const MAX_HEADERS_PER_REFRESH: u64 = super::crawl::UNCONFIRMED_CRAWL_LIMIT;
 /// Without a limit one crawl follows another. Each ends after this many headers, so that new
 /// posts are read in between and other newsgroups get their turn.
 pub const UNLIMITED_PART: u64 = 5_000_000;
+/// Newsgroups crawled side by side. They share the connections and the one writer of the catalog,
+/// so more of them do not make the whole faster.
+pub const DEFAULT_GROUPS_AT_ONCE: usize = 3;
+pub const MAX_GROUPS_AT_ONCE: usize = 20;
 /// Posts past the keep limit are looked at again after this long, in case a gap opened.
 const RECHECK_KEPT_SECS: i64 = 86_400;
 const MINUTES_PER_DAY: u16 = 24 * 60;
@@ -122,6 +126,9 @@ pub struct WorkSchedule {
     pub headers_per_refresh: Option<u64>,
     /// Go on to older posts once the new ones are read, until the whole newsgroup is covered.
     pub read_older: bool,
+    /// How many newsgroups are crawled side by side, each at all of its providers. The others
+    /// wait for their turn.
+    pub groups_at_once: usize,
     pub providers: BTreeMap<ProviderEndpointId, Pause>,
     pub groups: BTreeMap<GroupId, Pause>,
 }
@@ -135,6 +142,7 @@ impl Default for WorkSchedule {
             fixed_connections: false,
             headers_per_refresh: Some(DEFAULT_HEADERS_PER_REFRESH),
             read_older: true,
+            groups_at_once: DEFAULT_GROUPS_AT_ONCE,
             providers: BTreeMap::new(),
             groups: BTreeMap::new(),
         }
@@ -313,6 +321,7 @@ pub struct OpenScan {
     /// A refresh that goes on to older posts.
     pub older: bool,
     pub paused: bool,
+    pub running: bool,
 }
 
 fn saved_setting(catalog: &SqliteCatalog, key: &str) -> Result<Option<String>, ContractError> {
@@ -360,6 +369,11 @@ impl ScheduleStore<'_> {
     pub fn save(&self, schedule: &WorkSchedule) -> Result<(), ContractError> {
         schedule.quiet_hours.validate()?;
         check_header_limit(schedule.headers_per_refresh)?;
+        if !(1..=MAX_GROUPS_AT_ONCE).contains(&schedule.groups_at_once) {
+            return Err(ContractError::InvalidQuery(format!(
+                "newsgroups crawled at once must be between 1 and {MAX_GROUPS_AT_ONCE}"
+            )));
+        }
         write_setting(self.0, SCHEDULE_KEY, schedule)
     }
 
@@ -430,7 +444,7 @@ impl ScheduleStore<'_> {
                         COALESCE(json_extract(j.payload_json,'$.direction')='backward',0)
                             OR COALESCE(json_extract(j.payload_json,'$.backfill'),0),
                         COALESCE(json_extract(j.payload_json,'$.then_older'),0),
-                        j.state='paused'
+                        j.state='paused', j.state='running'
                  FROM durable_jobs j LEFT JOIN numbering_epochs e
                    ON e.epoch_id=CAST(json_extract(j.payload_json,'$.epoch_id') AS INTEGER)
                  WHERE j.state IN ('queued','running','paused') AND j.kind='header_crawl'
@@ -446,6 +460,7 @@ impl ScheduleStore<'_> {
                 history: r.get(4)?,
                 older: r.get(5)?,
                 paused: r.get(6)?,
+                running: r.get(7)?,
             })
         })
         .and_then(|rows| rows.collect())
