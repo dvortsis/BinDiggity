@@ -1,25 +1,17 @@
 #!/usr/bin/env python3
-"""Scaffold and maintain a textbook-style guide in GitHub Markdown (references/structure.md).
+"""Scaffold and maintain complexity-adaptive GitHub Markdown docs (references/structure.md).
 
-  python3 scripts/docs_tool.py new docs --title "Beacon setup guide" --app Beacon \
-      --chapters "Before you start;Install Beacon;Set up Beacon;Keep Beacon safe;Everyday use;Troubleshooting" [--project DIR]
-  python3 scripts/docs_tool.py sync docs [--check]
-  python3 scripts/docs_tool.py figure docs/images/unraid-template-illustration.svg --title "Beacon container template" \
+  python3 -B scripts/docs_tool.py new . --profile simple --app TinyCLI
+  python3 -B scripts/docs_tool.py new docs --profile standard --app NoteWeb --topics "Installation;Configuration;Security;Troubleshooting"
+  python3 -B scripts/docs_tool.py new docs --profile comprehensive --title "GridHub docs" --app GridHub --topics "Architecture;Installation;Security;Troubleshooting"
+  python3 -B scripts/docs_tool.py new docs --profile user-guide --title "Beacon setup guide" --app Beacon --chapters "Before you start;Install Beacon;..."
+  python3 -B scripts/docs_tool.py sync docs [--profile auto|standard|comprehensive|user-guide] [--check]
+  python3 -B scripts/docs_tool.py figure docs/images/unraid-template-illustration.svg --title "Beacon container template" \
       --source "unraid/beacon.xml:11-17" --field "Web UI port=8484|Host port (TCP)" [--action "Apply"] [--project DIR]
 
-new writes the home page, one page per chapter, Appendix A (answers), Appendix B (settings reference), glossary,
-revisions, index and images/SHOTLIST.md from assets/templates, with the project logo on the home page when the brand
-has one (scripts/brand.py). It refuses to overwrite existing files. Every page it writes holds WRITE: markers that the
-lint fails (PLACEHOLDER) until they are replaced with real content.
-
-sync rewrites only the generated parts: chapter and appendix numbers in headings (Chapter N: / N.M / Appendix X:)
-and figure captions (*Figure N.M: ...*) from the file order, every link to a renumbered heading, the contents on the
-home page, the navigation footer on every page and index.md from <!-- index: term; term --> markers. --check changes
-nothing and exits 1 when sync would change a file (NAV, NUMBERING, INDEX are then stale).
-
-figure writes a source-gated, stamped SVG screen illustration (*-illustration.svg) from discovered project labels
-(--source and --field "Label=Value|Note"), styled in the project's brand colors and stamped
-"Illustration, not a live screenshot" so readers never mistake it for a live capture while screenshots are pending.
+new writes profile-appropriate starter pages from assets/templates (never overwriting existing files).
+sync maintains generated parts (contents, navigation footers, chapter/figure numbering in user-guide, and index where present).
+figure writes a source-gated, stamped SVG screen illustration (*-illustration.svg) from a verified project file:line.
 """
 import argparse, datetime, html, os, re, sys
 
@@ -47,23 +39,79 @@ def template(name, **kw):
     return t
 
 
+def _find_logo(docs, project):
+    try:
+        import brand as BR
+        b = BR.load(project=project or os.path.dirname(docs))
+        if b.logo:
+            relp = os.path.relpath(b.logo, docs).replace(os.sep, "/")
+            return '<p align="center"><img src="%s" alt="%s" width="160"></p>\n\n' % (relp, b.logo_alt())
+    except Exception:
+        pass
+    return ""
+
+
+def _write_new_files(base_dir, files):
+    clash = [f for f in files if os.path.exists(os.path.join(base_dir, f))]
+    if clash:
+        sys.exit("STOPPED: these files already exist and new never overwrites: %s" % ", ".join(clash))
+    for f, body in files.items():
+        full = os.path.join(base_dir, f)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        M.write_file(full, body)
+
+
 def cmd_new(a):
-    docs = os.path.abspath(a.docs)
-    os.makedirs(os.path.join(docs, "images"), exist_ok=True)
+    target = os.path.abspath(a.docs)
+    profile = a.profile
+    if not profile:
+        profile = "user-guide" if a.chapters else "standard"
+    today = datetime.date.today().isoformat()
+    if profile == "simple":
+        os.makedirs(target, exist_ok=True)
+        logo = _find_logo(target, a.project or target)
+        title = a.title or a.app
+        files = {"README.md": template("simple-readme.md", TITLE=title, APP=a.app, LOGO=logo)}
+        _write_new_files(target, files)
+        print("NEW (simple): README.md in %s. Replace every WRITE: marker, add real screenshots if visual, then run lint_docs.py --profile simple." % target)
+        return 0
+
+    os.makedirs(os.path.join(target, "images"), exist_ok=True)
+    logo = _find_logo(target, a.project)
+    if profile in ("standard", "comprehensive"):
+        raw_topics = a.topics or ("Architecture;Installation;Configuration;Security;Operations;Troubleshooting" if profile == "comprehensive"
+                                  else "Installation;Configuration;Security;Troubleshooting")
+        topics = [t.strip() for t in raw_topics.split(";") if t.strip()]
+        if len(topics) < (2 if profile == "comprehensive" else 1):
+            sys.exit("STOPPED: give at least %d topic(s) (--topics \"A;B\")" % (2 if profile == "comprehensive" else 1))
+        files = {}
+        topic_entries = []
+        for t in topics:
+            fname = "%s.md" % slugify(t)
+            topic_entries.append((t, fname))
+            if t.lower().startswith("troubleshoot"):
+                body = "# %s\n\nCommon problems and fixes for %s.\n\n## Common problems\n\n| Problem | Likely cause | Fix |\n|---|---|---|\n| WRITE: what the reader sees | WRITE: the usual cause | WRITE: the action, with where to do it |\n\n<!-- nav:start -->\n<!-- nav:end -->\n" % (t, a.app)
+            else:
+                body = template("topic.md", TITLE=t, APP=a.app)
+            files[fname] = body
+        if profile == "comprehensive":
+            title = a.title or ("%s documentation" % a.app)
+            rows = "\n".join("| WRITE: a task from %s | [%s](%s) |" % (t.lower(), t, fn) for t, fn in topic_entries)
+            files["README.md"] = template("hub-readme.md", TITLE=title, APP=a.app, LOGO=logo, TASKS=rows, DATE=today)
+        _write_new_files(target, files)
+        print("NEW (%s): %d pages in %s (%d topics). Replace every WRITE: marker, capture real screenshots in images/, then run sync --profile %s and lint." % (profile, len(files), target, len(topics), profile))
+        sync(target, check=False, profile=profile)
+        return 0
+
+    # user-guide (opt-in textbook manual)
+    if not a.chapters:
+        sys.exit("STOPPED: --profile user-guide requires --chapters \"A;B;...\"")
+    if not a.title:
+        sys.exit("STOPPED: --profile user-guide requires --title")
     chapters = [c.strip() for c in a.chapters.split(";") if c.strip()]
     if len(chapters) < 2:
         sys.exit("STOPPED: give at least two chapters (--chapters \"A;B\")")
     files = {}
-    logo = ""
-    try:
-        import brand as BR
-        b = BR.load(project=a.project or os.path.dirname(docs))
-        if b.logo:
-            relp = os.path.relpath(b.logo, docs).replace(os.sep, "/")
-            logo = '<p align="center"><img src="%s" alt="%s" width="160"></p>\n\n' % (relp, b.logo_alt())
-    except Exception:
-        pass
-    today = datetime.date.today().isoformat()
     rows = "\n".join("| WRITE: a task from %s | [Chapter %d](%02d-%s.md) |" % (c.lower(), n, n, slugify(c)) for n, c in enumerate(chapters, 1))
     files["README.md"] = template("home.md", TITLE=a.title, APP=a.app, LOGO=logo, TASKS=rows, DATE=today)
     for n, c in enumerate(chapters, 1):
@@ -75,20 +123,15 @@ def cmd_new(a):
     files["glossary.md"] = template("glossary.md", APP=a.app)
     files["revisions.md"] = template("revisions.md", APP=a.app, DATE=today)
     files["index.md"] = template("index.md", APP=a.app)
-    shot = os.path.join("images", "SHOTLIST.md")
-    clash = [f for f in list(files) + [shot] if os.path.exists(os.path.join(docs, f))]
-    if clash:
-        sys.exit("STOPPED: these files already exist and new never overwrites: %s" % ", ".join(clash))
-    for f, body in files.items():
-        M.write_file(os.path.join(docs, f), body)
-    M.write_file(os.path.join(docs, shot), template("shotlist.md", APP=a.app))
-    print("NEW: %d pages in %s (%d chapters) + images/SHOTLIST.md. Replace every WRITE: marker, then run sync and lint." % (len(files), docs, len(chapters)))
-    sync(docs, check=False)
+    files[os.path.join("images", "SHOTLIST.md")] = template("shotlist.md", APP=a.app)
+    _write_new_files(target, files)
+    print("NEW: %d pages in %s (%d chapters) + images/SHOTLIST.md. Replace every WRITE: marker, then run sync --profile user-guide and lint." % (len(files) - 1, target, len(chapters)))
+    sync(target, check=False, profile="user-guide")
     return 0
 
 
-def sync(docs, check=False):
-    order, pages, stale, stats = plan(docs)
+def sync(docs, check=False, profile="auto"):
+    order, pages, stale, stats = plan(docs, profile=profile)
     if check:
         print("SYNC CHECK: %s" % ("up to date" if not stale else "stale: " + ", ".join(stale)))
         return 1 if stale else 0
@@ -98,34 +141,45 @@ def sync(docs, check=False):
     return 0
 
 
-def plan(docs):
+def plan(docs, profile="auto"):
     """What sync would write: (page order, {name: Page}, names of pages that would change, (renumbered, links, index))."""
-    order, chapters, appx = M.guide_pages(docs)
+    eff_profile = M.detect_profile(docs) if profile == "auto" else profile
+    if eff_profile == "simple":
+        return [], {}, [], (0, 0, 0)
+    is_guide = eff_profile == "user-guide"
+    if is_guide:
+        order, chapters, appx = M.guide_pages(docs)
+    else:
+        order, chapters = M.topic_pages(docs)
+        appx = []
     pages = {n: M.Page(os.path.join(docs, n)) for n in order}
     texts = {n: p.text for n, p in pages.items()}
     remap = {}   # file -> {old anchor: new anchor}
     changed_headings = 0
-    # 1. numbers in headings
+    # 1. numbers in headings (user-guide chapters/appendices) and figure captions (where numbered)
     for n in order:
         p = pages[n]
         lines = p.lines[:]
         num = None
-        if n in chapters:
+        if is_guide and n in chapters:
             num = str(chapters.index(n) + 1)
-        letter = re.match(r"appendix-([a-z])-", n)
+        letter = re.match(r"appendix-([a-z])-", n) if is_guide else None
         sub = 0
         old_anchors = dict(p.anchors)
-        for i, lvl, t in p.headings:
-            bare = M.NUM_PREFIX.sub("", t).strip()
-            new = t
-            if lvl == 1 and num:
-                new = "Chapter %s: %s" % (num, bare)
-            elif lvl == 1 and letter:
-                new = "Appendix %s: %s" % (letter.group(1).upper(), bare)
-            elif lvl == 2 and num:
-                sub += 1; new = "%s.%d %s" % (num, sub, bare)
-            if new != t:
-                lines[i] = "#" * lvl + " " + new; changed_headings += 1
+        if is_guide:
+            for i, lvl, t in p.headings:
+                if i in p.html_headings:
+                    continue
+                bare = M.NUM_PREFIX.sub("", t).strip()
+                new = t
+                if lvl == 1 and num:
+                    new = "Chapter %s: %s" % (num, bare)
+                elif lvl == 1 and letter:
+                    new = "Appendix %s: %s" % (letter.group(1).upper(), bare)
+                elif lvl == 2 and num:
+                    sub += 1; new = "%s.%d %s" % (num, sub, bare)
+                if new != t:
+                    lines[i] = "#" * lvl + " " + new; changed_headings += 1
         fig_prefix = num or (letter.group(1).upper() if letter else None)
         if fig_prefix:
             fig_idx = 0
@@ -179,44 +233,47 @@ def plan(docs):
         home = pages["README.md"].text
         home = CONTENTS.sub(lambda _: block, home) if CONTENTS.search(home) else home
         pages["README.md"] = M.Page(pages["README.md"].path, home)
-    # 4. index
+    # 4. index (user-guide profile ONLY — never inject an index block into a plain docs/index.md home page)
     entries = []
-    for n in order:
-        if n == "index.md":
-            continue
-        p = pages[n]
-        for i, l in p.text_lines():
-            for m in MARKER.finditer(l):
-                h = p.section_of(i)
-                if not h:
-                    continue
-                anc = next(k for k, v in p.anchors.items() if v == h[0])
-                for term in [t.strip() for t in m.group(1).split(";") if t.strip()]:
-                    entries.append((term, n, anc, M.plain(h[2])))
-    if "index.md" in pages:
-        out, letter = [], None
-        for term, n, anc, where in sorted(set(entries), key=lambda e: (e[0].lower(), e[1], e[2])):
-            first = term[0].upper() if term[0].isalpha() else "#"
-            if first != letter:
-                out += ["", "## %s" % first, ""]; letter = first
-            out.append("- [%s](%s#%s) (%s)" % (term, n, anc, where))
-        block = "<!-- index:start -->" + "\n".join(out) + "\n\n<!-- index:end -->"
-        idx = pages["index.md"].text
-        idx = INDEX_BLOCK.sub(lambda _: block, idx) if INDEX_BLOCK.search(idx) else idx.rstrip("\n") + "\n\n" + block + "\n"
-        pages["index.md"] = M.Page(pages["index.md"].path, idx)
-    # 5. navigation footer
+    if is_guide:
+        for n in order:
+            if n == "index.md":
+                continue
+            p = pages[n]
+            for i, l in p.text_lines():
+                for m in MARKER.finditer(l):
+                    h = p.section_of(i)
+                    if not h:
+                        continue
+                    anc = next((k for k, v in p.anchors.items() if v == h[0]), M.slug(h[2]))
+                    for term in [t.strip() for t in m.group(1).split(";") if t.strip()]:
+                        entries.append((term, n, anc, M.plain(h[2])))
+        if "index.md" in pages:
+            out, letter = [], None
+            for term, n, anc, where in sorted(set(entries), key=lambda e: (e[0].lower(), e[1], e[2])):
+                first = term[0].upper() if term[0].isalpha() else "#"
+                if first != letter:
+                    out += ["", "## %s" % first, ""]; letter = first
+                out.append("- [%s](%s#%s) (%s)" % (term, n, anc, where))
+            block = "<!-- index:start -->" + "\n".join(out) + "\n\n<!-- index:end -->"
+            idx = pages["index.md"].text
+            idx = INDEX_BLOCK.sub(lambda _: block, idx) if INDEX_BLOCK.search(idx) else idx.rstrip("\n") + "\n\n" + block + "\n"
+            pages["index.md"] = M.Page(pages["index.md"].path, idx)
+    # 5. navigation footer (skip empty footer on single page with no README)
+    has_contents_anchor = "README.md" in pages and "contents" in pages["README.md"].anchors
     for k, n in enumerate(order):
         p = pages[n]
         parts = []
         if k > 0:
             parts.append("[← %s](%s)" % (M.plain(title_or(pages[order[k - 1]], order[k - 1])), order[k - 1]))
-        if n != "README.md":
-            parts.append("[Contents](README.md#contents)")
+        if n != "README.md" and "README.md" in pages:
+            parts.append("[Contents](README.md#contents)" if has_contents_anchor else "[Docs home](README.md)")
         if k + 1 < len(order):
             parts.append("[%s →](%s)" % (M.plain(title_or(pages[order[k + 1]], order[k + 1])), order[k + 1]))
-        block = "<!-- nav:start -->\n---\n\n" + " · ".join(parts) + "\n<!-- nav:end -->"
         t = p.text
-        t = NAV.sub(lambda _: block, t) if NAV.search(t) else t.rstrip("\n") + "\n\n" + block + "\n"
+        if parts:
+            block = "<!-- nav:start -->\n---\n\n" + " · ".join(parts) + "\n<!-- nav:end -->"
+            t = NAV.sub(lambda _: block, t) if NAV.search(t) else t.rstrip("\n") + "\n\n" + block + "\n"
         pages[n] = M.Page(p.path, t)
     stale = [n for n in order if pages[n].text != texts[n]]
     return order, pages, stale, (changed_headings, links_fixed, len(entries))
@@ -232,8 +289,57 @@ def cmd_figure(a):
     out_path = os.path.abspath(a.out)
     if not out_path.lower().endswith("-illustration.svg"):
         sys.exit("STOPPED: figure output file must end with '-illustration.svg' (got %s)" % os.path.basename(out_path))
-    if not a.source.strip():
+    src_spec = a.source.strip()
+    if not src_spec:
         sys.exit("STOPPED: --source <file:line> is required so every illustration traces to a project file")
+    m_win = re.match(r"^([A-Za-z]:[\\/].*?)(?::(\d+(?:-\d+)?))?$", src_spec)
+    if m_win:
+        src_file, src_line = m_win.group(1), m_win.group(2) or ""
+    else:
+        src_file, _, src_line = src_spec.rpartition(":") if re.search(r":\d+(?:-\d+)?$", src_spec) else (src_spec, "", "")
+    proj_root = a.project
+    if not proj_root:
+        # Pass 1: find .git repository root all the way up (never stop early at docs/README.md).
+        cur = os.path.dirname(out_path)
+        while True:
+            if os.path.isdir(os.path.join(cur, ".git")):
+                proj_root = cur; break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    if not proj_root:
+        # Pass 2: fallback to nearest manifest/README outside any folder named docs/images/assets.
+        cur = os.path.dirname(out_path)
+        for _ in range(6):
+            bn = os.path.basename(cur).lower()
+            if bn not in ("docs", "images", "assets") and (
+                os.path.isfile(os.path.join(cur, "README.md")) or os.path.isfile(os.path.join(cur, "package.json")) or os.path.isfile(os.path.join(cur, "pyproject.toml"))
+            ):
+                proj_root = cur; break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        proj_root = proj_root or os.path.dirname(os.path.dirname(os.path.dirname(out_path)))
+    resolved_src = src_file if os.path.isabs(src_file) else os.path.join(proj_root, src_file)
+    if not os.path.isfile(resolved_src):
+        sys.exit("STOPPED: --source file not found: %s (pass --project <repo> if running outside the repo root)" % resolved_src)
+    if src_line:
+        m_ln = re.match(r"^(\d+)(?:-(\d+))?$", src_line)
+        if not m_ln:
+            sys.exit("STOPPED: --source line spec must be N or N-M (got %r)" % src_line)
+        total_lines = len(M.read_file(resolved_src).splitlines())
+        end_ln = int(m_ln.group(2) or m_ln.group(1))
+        if int(m_ln.group(1)) < 1 or end_ln > total_lines:
+            sys.exit("STOPPED: --source %s out of range (file has %d lines)" % (src_spec, total_lines))
+    try:
+        rel_src = os.path.relpath(resolved_src, proj_root).replace(os.sep, "/")
+    except ValueError:
+        rel_src = os.path.basename(resolved_src)
+    if rel_src.startswith(".."):
+        rel_src = os.path.basename(resolved_src)
+    display_src = "%s:%s" % (rel_src, src_line) if src_line else rel_src
     fields = []
     for raw in a.field or []:
         if "=" not in raw:
@@ -301,7 +407,7 @@ def cmd_figure(a):
     svg.append('  <line x1="1" y1="%d" x2="%d" y2="%d" stroke="#%s" stroke-width="1"/>' % (fy, w - 1, fy, pal["card_line"]))
     sy = fy + (31 if a.action else 23)
     svg.append('  <text x="18" y="%d" fill="#%s" font-family="%s" font-size="11">Illustration, not a live screenshot · Source: %s</text>'
-               % (sy, pal["muted_text"], esc(fnt["body"]), esc(a.source)))
+               % (sy, pal["muted_text"], esc(fnt["body"]), esc(display_src)))
     if a.action:
         abw = max(88, len(a.action) * 8 + 28)
         abx, aby = w - abw - 18, fy + 12
@@ -318,9 +424,13 @@ def cmd_figure(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    n = sub.add_parser("new"); n.add_argument("docs"); n.add_argument("--title", required=True); n.add_argument("--app", required=True)
-    n.add_argument("--chapters", required=True); n.add_argument("--project")
+    n = sub.add_parser("new"); n.add_argument("docs"); n.add_argument("--title"); n.add_argument("--app", required=True)
+    n.add_argument("--profile", choices=("simple", "standard", "comprehensive", "user-guide"))
+    n.add_argument("--topics", help="Semicolon-separated topic titles for standard/comprehensive profiles")
+    n.add_argument("--chapters", help="Semicolon-separated chapter titles for opt-in user-guide profile")
+    n.add_argument("--project")
     s = sub.add_parser("sync"); s.add_argument("docs"); s.add_argument("--check", action="store_true")
+    s.add_argument("--profile", choices=("auto", "standard", "comprehensive", "user-guide"), default="auto")
     f = sub.add_parser("figure"); f.add_argument("out"); f.add_argument("--title", required=True); f.add_argument("--source", required=True)
     f.add_argument("--field", action="append", required=True); f.add_argument("--action", default=""); f.add_argument("--project")
     a = ap.parse_args(argv)
@@ -328,7 +438,7 @@ def main(argv=None):
         return cmd_new(a)
     if a.cmd == "figure":
         return cmd_figure(a)
-    return sync(os.path.abspath(a.docs), a.check)
+    return sync(os.path.abspath(a.docs), a.check, profile=a.profile)
 
 
 if __name__ == "__main__":

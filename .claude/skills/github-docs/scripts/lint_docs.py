@@ -1,35 +1,63 @@
 #!/usr/bin/env python3
-"""Gate for a textbook-style GitHub Markdown guide (references/structure.md, references/voice.md).
+"""Gate for complexity-adaptive GitHub Markdown documentation (references/structure.md, references/voice.md).
 
-  python3 scripts/lint_docs.py docs [--strict]
+  python3 -B scripts/lint_docs.py <target> [--profile auto|simple|standard|comprehensive|user-guide] [--ui] [--strict]
 
 Prints `LINT: <n> checks, <f> failed, <w> warnings`, then one FAIL/WARN line per finding as
 `FAIL [CODE] file:line: message`. Exit 1 on any FAIL. --strict also fails on warnings (use before a release).
 """
 import argparse, os, re, sys
+from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import mdlib as M  # noqa: E402
 
 SHELL = {"bash", "sh", "shell", "console", "zsh", "powershell", "ps1", "pwsh", "cmd", "bat", "batch", "fish"}
-WHERE = re.compile(r"(?i)\b(terminal|console|powershell|command prompt|shell|ssh|cmd|>_|on the server|on your server|"
-                   r"in the [\w ]{0,30}(window|tab|app|folder|panel)|run (this|these|it) (in|on|from)|paste (it |this )?(in|into))\b|>_")
-PAD_FAIL = re.compile(r"(?i)\b(don'?t worry|no need to worry|rest assured|needless to say|simply|obviously|of course|feel free to|"
-                      r"please note|it(?:'s| is) important to note|it(?:'s| is) worth noting|nothing can go wrong|don'?t panic)\b")
+WHERE = re.compile(
+    r"(?i)(?:\b(?:in|from|on|via|open|inside|connect\s+over)\s+(?:a|an|the|your)?\s*(?:[\w/`.-]+\s+){0,2}"
+    r"(?:terminal|console|powershell|command prompt|shell|bash|zsh|cmd|ssh|server|nas|host|machine|container|folder|directory|repo(?:sitory)?|project)\b"
+    r"|\bpaste (?:it |this )?(?:in|into)\b"
+    r"|>_)"
+)
+PAD_FAIL = re.compile(
+    r"(?i)\b(don'?t worry|no need to worry|rest assured|needless to say|simply|obviously|of course|feel free to|"
+    r"please note|it(?:'s| is) important to note|it(?:'s| is) worth noting|nothing can go wrong|don'?t panic)\b"
+)
 PAD_WARN = re.compile(r"(?i)\b(just|easy|easily|basically|in order to|very|really|actually|quickly and easily)\b")
 NEGATIVE = re.compile(r"(?i)\b(don'?t|do not|never|avoid|unsafe|not recommended|isn'?t safe)\b")
 ALTERNATIVE = re.compile(r"(?i)\b(instead|use|keep|choose|set|turn on|turn off|leave|safe|recommended|only|change|add|select)\b")
-SECRET = re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|pwd|access[_-]?key)[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_\-+/=.]{12,})")  # also BEACON_API_KEY=...
-TOKEN_SHAPES = re.compile(r"\b(ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[bap]-[A-Za-z0-9-]{20,})\b")
-PLACEHOLDER = re.compile(r"WRITE:|\bTODO\b|\bTBD\b|(?i:lorem ipsum)|\bFIXME\b")
+PLACEHOLDER_ALL = re.compile(r"WRITE:|(?i:lorem ipsum)")
+PLACEHOLDER_PROSE = re.compile(r"\b(?:TODO|TBD|FIXME)\b")
 BAD_OBJECTIVE = re.compile(r"(?i)^(understand|know|learn about|be aware|appreciate|grasp|get familiar)\b")
 CHOICE_HEAD = {"option", "choice", "value", "mode"}
+BAD_SOURCE = re.compile(
+    r"(?i)(?:^|[/\\_-])(?:clipart|stock-(?:photo|image|template|art|screenshot)|"
+    r"fake-(?:screen|ui|screenshot)|ai-generated|generated-mockup)(?:[/\\._-]|$)"
+)
+BADGE_URL = re.compile(
+    r"(?i)(?:img\.shields\.io|shields\.io/badge|badge\.fury\.io|sonarcloud\.io/api/project_badges|"
+    r"badge\.svg|/badges?/|actions/workflows/[^/]+/badge\.svg|codecov\.io/gh/.*/badge)"
+)
+TEXTBOOK_FILES = {"glossary.md", "revisions.md"}
+TEXTBOOK_MARKERS = re.compile(
+    r"(?im)^(?:#\s+Chapter\s+\d+:|>\s*\*\*What you will learn\*\*|>\s*\*\*Key takeaways\*\*|##\s+(?:\d+\.\d+\s+)?Check your understanding\b|<!--\s*index:start\s*-->)"
+)
+TIER_MIN_SCREENSHOTS = {"simple": 1, "standard": 3, "comprehensive": 6}
 
 
 class Lint:
-    def __init__(self, docs):
-        self.docs, self.checks, self.fails, self.warns = docs, 0, [], []
+    def __init__(self, target, profile="auto", ui=False, exclude=(), allow_existing=False):
+        self.target = os.path.abspath(target)
+        self.is_file = os.path.isfile(self.target)
+        self.docs = os.path.dirname(self.target) if self.is_file else self.target
+        self.profile = M.detect_profile(self.target) if profile == "auto" else profile
+        self.ui = ui
+        self.exclude = {e.strip("/").lower() for e in exclude if e.strip("/")}
+        self.allow_existing = allow_existing
+        self.checks, self.fails, self.warns = 0, [], []
+        self.figs, self.raster_figs, self.ui_procs = 0, 0, 0
+        self.local_raster_paths = set()
 
     def check(self, ok, code, where, msg, warn=False):
         self.checks += 1
@@ -38,16 +66,60 @@ class Lint:
         return ok
 
     def run(self):
+        if self.is_file:
+            name = os.path.basename(self.target)
+            self.pages = {name: M.Page(self.target)}
+            self.order, self.chapters, self.appx = [name], [], []
+            self.page(name, self.pages[name])
+            self.textbook_leak()
+            self.figures_gate()
+            return
         d = self.docs
         if not os.path.isdir(d):
             self.check(False, "STRUCTURE", d, "docs folder not found"); return
+        if self.profile == "simple":
+            readme = os.path.join(d, "README.md")
+            if not self.check(os.path.isfile(readme), "STRUCTURE", d, "README.md not found"):
+                return
+            self.pages = {"README.md": M.Page(readme)}
+            self.order, self.chapters, self.appx = ["README.md"], [], []
+            self.page("README.md", self.pages["README.md"])
+            self.textbook_leak()
+            self.figures_gate()
+            return
+        if self.profile in ("standard", "comprehensive"):
+            order, topics = M.topic_pages(d)
+            self.pages = {n: M.Page(os.path.join(d, n)) for n in order}
+            self.order, self.chapters, self.appx = order, topics, []
+            if self.profile == "comprehensive":
+                self.check("README.md" in self.pages, "STRUCTURE", "docs", "README.md hub is missing for comprehensive profile")
+                self.check(len(topics) >= 2, "STRUCTURE", "docs", "comprehensive profile needs at least two topic pages")
+                titles = {n: self.h1(n) for n in topics}
+                self.check(any(re.search(r"(?i)\bsafe|secur", n + " " + t) for n, t in titles.items()), "SECURITY_TOPIC", "docs",
+                           "no security topic page (filename or title with 'safe' or 'secure')")
+                trouble = any(self.is_trouble_table(h) for p in self.pages.values() for _, h, _r in p.tables())
+                self.check(trouble, "TROUBLESHOOTING", "docs", "no troubleshooting table (Problem | Likely cause | Fix)")
+                if "README.md" in self.pages:
+                    self.hub_home(self.pages["README.md"])
+            else:
+                self.check(len(topics) >= 1, "STRUCTURE", "docs", "standard profile needs at least one topic *.md page")
+            for n in order:
+                self.page(n, self.pages[n])
+            self.textbook_leak()
+            self.check_subdirs(d)
+            self.check_root_readme(d)
+            self.figures_gate()
+            self.sync_state()
+            return
+        # user-guide (opt-in textbook manual)
         order, chapters, appx = M.guide_pages(d)
         self.pages = {n: M.Page(os.path.join(d, n)) for n in order}
         self.order, self.chapters, self.appx = order, chapters, appx
-        self.figs, self.ui_procs = 0, 0
         self.structure()
         for n in order:
             self.page(n, self.pages[n])
+        self.check_subdirs(d)
+        self.check_root_readme(d)
         self.figures_gate()
         for n in chapters:
             self.chapter(n, self.pages[n])
@@ -55,7 +127,56 @@ class Lint:
         self.glossary()
         self.sync_state()
 
-    # ---------------- guide-wide
+    def textbook_leak(self):
+        if self.profile == "user-guide":
+            return
+        for n, p in self.pages.items():
+            is_tb_file = n in TEXTBOOK_FILES or bool(re.fullmatch(r"appendix-a-answers\.md", n))
+            if is_tb_file and not self.allow_existing:
+                has_markers = bool(TEXTBOOK_MARKERS.search(p.text))
+                if n == "appendix-a-answers.md" or has_markers:
+                    self.check(False, "TEXTBOOK_LEAK", n,
+                               "textbook user-guide file %r is only allowed in --profile user-guide" % n)
+                else:
+                    self.check(False, "TEXTBOOK_LEAK", n,
+                               "%r looks like a user-guide file; remove it or pass --allow-existing if the repo already maintains it" % n, warn=True)
+            for i, l in p.text_lines():
+                if TEXTBOOK_MARKERS.search(l):
+                    self.check(False, "TEXTBOOK_LEAK", "%s:%d" % (n, i + 1),
+                               "textbook user-guide element %r found in %s profile; use --profile user-guide only when explicitly requested"
+                               % (l.strip()[:60], self.profile))
+
+    def check_subdirs(self, d):
+        extras = [e for e in M.extra_subdirs_md(d) if e.split("/", 1)[0].lower() not in self.exclude]
+        if extras:
+            self.check(False, "SUBDIR_UNPROCESSED", "docs",
+                       "Markdown file(s) in subdirectories were not processed: %s (use --exclude <dir> to ignore)" % ", ".join(extras[:6]), warn=True)
+
+    def check_root_readme(self, d):
+        if os.path.basename(d).lower() != "docs":
+            return
+        root_readme = os.path.join(os.path.dirname(d), "README.md")
+        if not os.path.isfile(root_readme):
+            self.check(False, "ROOT_LINKS", os.path.dirname(d),
+                       "parent repository has no README.md linking to docs/", warn=True)
+            return
+        txt = M.read_file(root_readme)
+        has_link = bool(re.search(r"(?:\]\(\.?/?docs(?:/|\)|\b)|href=[\"']\.?/?docs(?:/|[\"']))", txt, re.I))
+        self.check(has_link, "ROOT_LINKS", root_readme,
+                   "root README.md does not link to docs/", warn=True)
+
+    def hub_home(self, p):
+        heads = [M.plain(t).lower() for _, lvl, t in p.headings if lvl == 2]
+        for need in ("where to find each task", "contents", "prerequisites", "about these docs"):
+            self.check(need in heads, "HOME_SECTIONS", "README.md", "missing the '%s' section" % need.capitalize())
+        self.check("<!-- contents:start -->" in p.text, "HOME_SECTIONS", "README.md", "Contents has no <!-- contents:start --> marker for sync")
+        finder = [t for t in p.tables() if [c.lower() for c in t[1][:2]] == ["if you want to", "go to"]]
+        linked = sum(1 for r in finder[0][2] if re.search(r"\]\([\w-]+\.md", " ".join(r))) if finder else 0
+        need_links = min(3, len(self.chapters))
+        self.check(linked >= need_links, "TASK_FINDER", "README.md",
+                   "the 'Where to find each task' table (If you want to | Go to) needs rows linking at least %d topic pages" % need_links)
+
+    # ---------------- guide-wide (user-guide)
     def structure(self):
         names = set(self.order)
         for need in ("README.md", "glossary.md", "revisions.md", "index.md"):
@@ -95,28 +216,91 @@ class Lint:
         self.check(bool(re.search(r"(?i)\breading paths\b", p.text)), "READING_PATHS", "README.md",
                    "How to use this guide has no **Reading paths.** note for first-time and returning readers", warn=True)
 
-    def figures_gate(self):
-        shot_path = os.path.join(self.docs, "images", "SHOTLIST.md")
+    def _shotlist_info(self):
+        candidates = [os.path.join(self.docs, "images", "SHOTLIST.md")]
+        if self.profile == "simple":
+            candidates = [
+                os.path.join(self.docs, "docs", "images", "SHOTLIST.md"),
+                os.path.join(self.docs, "assets", "SHOTLIST.md"),
+                os.path.join(self.docs, "images", "SHOTLIST.md"),
+            ]
+        shot_path = next((c for c in candidates if os.path.isfile(c)), None)
+        if not shot_path:
+            return None, False, False, 0
+        label = os.path.relpath(shot_path, self.docs).replace(os.sep, "/")
+        sp = M.Page(shot_path)
+        for i, l in enumerate(sp.lines):
+            if PLACEHOLDER_ALL.search(l) or (i not in sp.code and PLACEHOLDER_PROSE.search(l)):
+                self.check(False, "PLACEHOLDER", "%s:%d" % (label, i + 1), "unfinished text: %r" % l.strip()[:70])
         shot_ok = False
-        if os.path.isfile(shot_path):
-            sp = M.Page(shot_path)
-            for i, l in enumerate(sp.lines):
-                if PLACEHOLDER.search(l):
-                    self.check(False, "PLACEHOLDER", "images/SHOTLIST.md:%d" % (i + 1), "unfinished text: %r" % l.strip()[:70])
-            shot_ok = any(rows and not any(PLACEHOLDER.search(" ".join(r)) for r in rows) for _i, _h, rows in sp.tables())
-        self.check(self.ui_procs < 3 or self.figs > 0 or shot_ok, "FIGURE_NONE", "docs",
-                   "%d procedures quote UI labels (**bold**) but the guide has no figures and no images/SHOTLIST.md; add screenshots, source-gated illustrations (docs_tool.py figure), or list pending captures in images/SHOTLIST.md" % self.ui_procs)
-        if self.ui_procs >= 3 and self.figs == 0 and shot_ok:
-            self.check(False, "FIGURE_NONE", "images/SHOTLIST.md",
-                       "screenshots pending in images/SHOTLIST.md (%d procedures quote UI labels); add screenshots or source-gated illustrations before release" % self.ui_procs, warn=True)
+        pending_total = 0
+        blocked_count = 0
+        for _i, head, rows in sp.tables():
+            if not rows or any(PLACEHOLDER_ALL.search(" ".join(r)) or PLACEHOLDER_PROSE.search(" ".join(r)) for r in rows):
+                continue
+            shot_ok = True
+            hlow = [M.plain(h).lower() for h in head]
+            bcol = next((idx for idx, h in enumerate(hlow) if "blocker" in h or "reason" in h), None)
+            scol = next((idx for idx, h in enumerate(hlow) if "status" in h), None)
+            for r in rows:
+                status = M.plain(r[scol]).strip().lower() if scol is not None and len(r) > scol else "pending"
+                if status in ("captured", "done", "complete", "completed"):
+                    continue
+                pending_total += 1
+                if bcol is not None and len(r) > bcol and M.plain(r[bcol]).strip().lower() not in ("", "-", "—", "none", "n/a"):
+                    blocked_count += 1
+        all_pending_blocked = pending_total > 0 and blocked_count == pending_total
+        return label, shot_ok, all_pending_blocked, blocked_count
+
+    def _root_readme_captures(self):
+        found = set()
+        if os.path.basename(self.docs).lower() != "docs":
+            return found
+        root_dir = os.path.dirname(self.docs)
+        root_readme = os.path.join(root_dir, "README.md")
+        if not os.path.isfile(root_readme):
+            return found
+        rp = M.Page(root_readme)
+        for _i, alt, src in rp.images():
+            if BADGE_URL.search(src) or "logo" in alt.lower() or "logo" in os.path.basename(src).lower():
+                continue
+            if re.match(r"^[a-z]+:", src):
+                continue
+            clean = unquote(src.partition("?")[0].partition("#")[0])
+            p = os.path.normpath(os.path.join(root_dir, clean.lstrip("/")))
+            if os.path.isfile(p) and "illustration" not in os.path.basename(p).lower():
+                if re.search(r"\.(png|webp|jpe?g|gif|svg)$", p, re.I):
+                    found.add(p)
+        return found
+
+    def figures_gate(self):
+        shot_label, shot_ok, all_blocked, blocked_count = self._shotlist_info()
+        all_local = self.local_raster_paths | self._root_readme_captures()
+        has_any_fig = self.figs > 0 or bool(all_local)
+        has_real_capture = self.raster_figs > 0 or bool(all_local)
+        ui_active = self.ui or self.ui_procs >= 3
+        self.check(not ui_active or has_any_fig or shot_ok, "FIGURE_NONE", "docs",
+                   "%d procedures quote UI labels (**bold**) or --ui is set, but there are no figures and no SHOTLIST.md; add real screenshots, source-gated illustrations, or a SHOTLIST.md with blocker reasons" % self.ui_procs)
+        if ui_active and not has_any_fig and shot_ok and not all_blocked:
+            self.check(False, "FIGURE_NONE", shot_label or "images/SHOTLIST.md",
+                       "pending screenshots in %s lack a Blocker reason; capture real screenshots when runnable or document each blocker" % (shot_label or "images/SHOTLIST.md"), warn=True)
+        if ui_active and has_any_fig and not has_real_capture and not all_blocked:
+            self.check(False, "SCREENSHOT_PREFER", "docs",
+                       "UI docs use SVG/illustration figures only and no real captures (.png/.webp/.jpg or non-illustration .svg); capture actual screenshots if runnable, or record the blocker reason for each pending row in SHOTLIST.md", warn=True)
+        target_min = TIER_MIN_SCREENSHOTS.get(self.profile)
+        covered = len(all_local) + blocked_count
+        if target_min and self.ui and covered < target_min:
+            self.check(False, "SCREENSHOT_COUNT", "docs",
+                       "only %d unique local capture(s) (+ %d blocked row(s)) for %s UI docs (target %d+); capture more screens or record blockers in SHOTLIST.md"
+                       % (len(all_local), blocked_count, self.profile, target_min), warn=True)
 
     def sync_state(self):
         try:
             import docs_tool
-            _order, _pages, stale, _s = docs_tool.plan(self.docs)
-        except Exception as e:  # a broken page is reported by the page checks
+            _order, _pages, stale, _s = docs_tool.plan(self.docs, profile=self.profile)
+        except Exception as e:
             self.check(False, "SYNC_STALE", "docs", "sync could not run: %s" % e); return
-        self.check(not stale, "SYNC_STALE", "docs", "numbering, contents, navigation or index is out of date in %s; run docs_tool.py sync" % ", ".join(stale))
+        self.check(not stale, "SYNC_STALE", "docs", "numbering, contents, navigation or index is out of date in %s; run docs_tool.py sync --profile %s" % (", ".join(stale), self.profile))
 
     def answers(self):
         asked = {self.bare(self.h1(c)): (c, len(self.questions(self.pages[c]))) for c in self.chapters if self.questions(self.pages[c])}
@@ -144,7 +328,7 @@ class Lint:
             nav = p.text.find("<!-- nav:start -->")
             nav_line = p.text.count("\n", 0, nav) if nav >= 0 else len(p.lines)
             body = [(i, l) for i, l in p.text_lines() if not l.lstrip().startswith("#") and i < nav_line]
-            def visible(l):  # what a reader reads as prose: no comments, no UI labels in bold, no links elsewhere
+            def visible(l):
                 l = re.sub(r"<!--.*?-->", "", l)
                 l = re.sub(r"\*\*[^*]+\*\*", "", l)
                 return re.sub(r"\[[^\]]*\]\([^)]*\)", lambda m: m.group(0) if "glossary.md" in m.group(0) else "", l)
@@ -168,7 +352,7 @@ class Lint:
             self.check(not (len(words) >= 3 and all(w[0].isupper() for w in words)), "HEADING_CASE", "%s:%d" % (n, i + 1),
                        "heading looks like Title Case; GitHub docs use sentence case: %r" % t, warn=True)
         for i, l in enumerate(p.lines):
-            if PLACEHOLDER.search(l):
+            if PLACEHOLDER_ALL.search(l) or (i not in p.code and PLACEHOLDER_PROSE.search(l)):
                 self.check(False, "PLACEHOLDER", "%s:%d" % (n, i + 1), "unfinished text: %r" % l.strip()[:70])
         self.links(n, p)
         self.images(n, p)
@@ -178,15 +362,23 @@ class Lint:
         self.tables(n, p)
         self.procedures(n, p)
         self.settings(n, p)
-        self.check("<!-- nav:start -->" in p.text, "NAV", n, "no navigation footer markers; run docs_tool.py sync")
+        if self.profile != "simple" and len(self.order) >= 2:
+            self.check("<!-- nav:start -->" in p.text, "NAV", n, "no navigation footer markers; run docs_tool.py sync --profile %s" % self.profile)
+
+    def _resolve_target(self, target):
+        repo_root = os.path.dirname(self.docs) if os.path.basename(self.docs).lower() == "docs" else self.docs
+        raw_path = unquote(target.partition("?")[0])
+        if raw_path.startswith("/"):
+            return os.path.normpath(os.path.join(repo_root, raw_path.lstrip("/")))
+        return os.path.normpath(os.path.join(self.docs, raw_path)) if raw_path else None
 
     def links(self, n, p):
-        for i, text, target in p.links():
+        for i, _text, target in p.links():
             parts = M.split_link(target)
             if parts is None:
                 continue
             f, anc = parts
-            dest_path = os.path.normpath(os.path.join(self.docs, f)) if f else p.path
+            dest_path = self._resolve_target(f) if f else p.path
             where = "%s:%d" % (n, i + 1)
             if f and not self.check(os.path.exists(dest_path), "LINK_BROKEN", where, "link to %s: file not found" % f):
                 continue
@@ -197,37 +389,56 @@ class Lint:
 
     def images(self, n, p):
         m_app = re.match(r"appendix-([a-z])-", n)
-        fig_prefix = str(int(n[:2])) if n in self.chapters else (m_app.group(1).upper() if m_app else None)
+        is_guide = self.profile == "user-guide"
+        fig_prefix = (str(int(n[:2])) if n in self.chapters else (m_app.group(1).upper() if m_app else None)) if is_guide else None
+        require_caption = self.profile in ("comprehensive", "user-guide")
         fig_num = 0
         for i, alt, src in p.images():
             where = "%s:%d" % (n, i + 1)
-            img_path = None if re.match(r"^[a-z]+:", src) else os.path.normpath(os.path.join(self.docs, src))
+            if BADGE_URL.search(src):
+                continue
+            img_path = None if re.match(r"^[a-z]+:", src) else self._resolve_target(src)
             exists = bool(img_path and os.path.exists(img_path))
             if img_path is not None:
                 self.check(exists, "IMG_MISSING", where, "image %s not found" % src)
-            logo = "logo" in alt.lower()
+            logo = "logo" in alt.lower() or "logo" in os.path.basename(src).lower()
             self.check(logo or len(alt.split()) >= 4, "IMG_ALT", where, "alt text needs at least four words describing the image: %r" % alt)
             if logo:
                 continue
             self.figs += 1
-            self.check(not re.search(r"(?i)(?:^|[/\\_-])(stock|clipart|generated|fake)(?:[/\\._-]|$)", src), "FIGURE_SOURCE", where,
-                       "use only screenshots the user supplied or source-gated illustrations (*-illustration.svg), not %s" % src)
+            svg_text = M.read_file(img_path) if exists and (img_path or src).lower().endswith(".svg") else ""
+            is_illus = "illustration" in os.path.basename(src.partition("?")[0]).lower() or "illustration, not a live screenshot" in svg_text.lower()
+            if re.search(r"\.(png|webp|jpe?g|gif)$", src.partition("?")[0], re.I) or (src.partition("?")[0].lower().endswith(".svg") and not is_illus):
+                self.raster_figs += 1
+                if img_path is not None and exists:
+                    self.local_raster_paths.add(img_path)
+            self.check(not BAD_SOURCE.search(src), "FIGURE_SOURCE", where,
+                       "use only real screenshots or source-gated illustrations (*-illustration.svg), not %s" % src)
+            if p.in_details(i) and is_guide:
+                if is_illus and exists and src.lower().endswith(".svg"):
+                    self.check("illustration, not a live screenshot" in svg_text.lower(), "ILLUSTRATION_LABEL", where,
+                               "an SVG screen illustration must carry the visible stamp 'Illustration, not a live screenshot' (build with docs_tool.py figure)")
+                continue
             fig_num += 1
             k = i + 1
             while k < len(p.lines) and not p.lines[k].strip():
                 k += 1
             cap_line = p.lines[k].strip() if k < len(p.lines) else ""
-            m = re.match(r"^\*Figure\s+([A-Z0-9]+(?:\.\d+)?):\s*(.+?)\*$", cap_line)
-            cap_body = m.group(2).strip() if m else ""
-            self.check(bool(m) and len(cap_body.split()) >= 3, "FIGURE_CAPTION", where,
-                       "follow the figure with an italic caption of 3+ words (*Figure %s.%d: What it shows.*)" % (fig_prefix or "1", fig_num))
-            if m and fig_prefix:
-                self.check(m.group(1) == "%s.%d" % (fig_prefix, fig_num), "NUMBERING", "%s:%d" % (n, k + 1),
-                           "expected '*Figure %s.%d:' before %r; run docs_tool.py sync" % (fig_prefix, fig_num, cap_body))
+            m_num = re.match(r"^\*Figure\s+([A-Z0-9]+(?:\.\d+)?):\s*(.+?)\*$", cap_line)
+            m_unnum = re.match(r"^\*Figure:\s*(.+?)\*$", cap_line)
+            m_any = m_num or m_unnum
+            cap_body = (m_num.group(2) if m_num else (m_unnum.group(1) if m_unnum else "")).strip()
             svg_text = M.read_file(img_path) if exists and src.lower().endswith(".svg") else ""
             is_illus = "illustration" in os.path.basename(src).lower() or "illustration, not a live screenshot" in svg_text.lower()
+            if require_caption or is_illus or cap_line.startswith("*Figure"):
+                example_cap = "*Figure %s.%d: What it shows.*" % (fig_prefix or "1", fig_num) if is_guide else "*Figure: What it shows.*"
+                self.check(bool(m_any) and len(cap_body.split()) >= 3, "FIGURE_CAPTION", where,
+                           "follow the figure with an italic caption of 3+ words (%s)" % example_cap)
+            if is_guide and m_num and fig_prefix:
+                self.check(m_num.group(1) == "%s.%d" % (fig_prefix, fig_num), "NUMBERING", "%s:%d" % (n, k + 1),
+                           "expected '*Figure %s.%d:' before %r; run docs_tool.py sync --profile user-guide" % (fig_prefix, fig_num, cap_body))
             if is_illus:
-                self.check("illustration" in cap_body.lower(), "ILLUSTRATION_LABEL", "%s:%d" % (n, (k if m else i) + 1),
+                self.check("illustration" in cap_body.lower(), "ILLUSTRATION_LABEL", "%s:%d" % (n, (k if m_any else i) + 1),
                            'a screen illustration needs "Illustration" in its caption (for example "Illustration, not a live screenshot.")')
                 if exists and src.lower().endswith(".svg"):
                     self.check("illustration, not a live screenshot" in svg_text.lower(), "ILLUSTRATION_LABEL", where,
@@ -266,11 +477,8 @@ class Lint:
                 self.secret(n, k, p.lines[k])
 
     def secret(self, n, k, line):
-        m = SECRET.search(line)
-        if m and not re.search(r"<[^>]+>|x{6,}|\*{4,}|(?i:example|your[_-]|changeme|redacted|placeholder)", m.group(2)):
-            self.check(False, "SECRET_LITERAL", "%s:%d" % (n, k + 1), "looks like a real %s; use a <placeholder>" % m.group(1))
-        if TOKEN_SHAPES.search(line):
-            self.check(False, "SECRET_LITERAL", "%s:%d" % (n, k + 1), "looks like a real access token; use a <placeholder>")
+        for kind, _val in M.find_secrets(line):
+            self.check(False, "SECRET_LITERAL", "%s:%d" % (n, k + 1), "looks like a real %s; use a <placeholder>" % kind)
 
     def prose(self, n, p):
         para, start = [], None
@@ -282,6 +490,8 @@ class Lint:
                     self.check(words <= 70, "BACKGROUND_LONG", "%s:%d" % (n, start + 1),
                                "%d-word paragraph; keep the step short and put background in <details> or a linked page" % words, warn=True)
         for i, l in enumerate(p.lines):
+            if i not in p.code and l.strip() and not l.strip().startswith("<!--"):
+                self.secret(n, i, l)
             s = l.strip()
             if i in p.code or not s or s.startswith(("#", "|", "<!--", "- ", "* ")) or re.match(r"^\d+\.\s", s) or s.startswith(">"):
                 flush(); para, start = [], None
@@ -294,7 +504,6 @@ class Lint:
             clean = re.sub(r"`[^`]*`", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s))
             if s.startswith(("#", "!", "<")):
                 continue
-            self.secret(n, i, s)
             m = PAD_FAIL.search(clean)
             if m:
                 self.check(False, "VOICE_PADDING", "%s:%d" % (n, i + 1), "cut %r: state the fact or the action instead (references/voice.md)" % m.group(0))
@@ -368,13 +577,13 @@ class Lint:
                 self.check("**Recommended:**" in block, "SETTING_RECOMMENDED", "%s:%d" % (n, hi + 1),
                            "setting '%s' needs a **Recommended:** line with the safe value" % M.plain(ht))
 
-    # ---------------- chapters
+    # ---------------- chapters (user-guide)
     def chapter(self, n, p):
         h1 = self.h1(n)
         num = int(n[:2])
-        self.check(re.match(r"^Chapter %d: \S" % num, h1 or ""), "NUMBERING", n, "the # heading must be 'Chapter %d: <title>'; run docs_tool.py sync" % num)
+        self.check(re.match(r"^Chapter %d: \S" % num, h1 or ""), "NUMBERING", n, "the # heading must be 'Chapter %d: <title>'; run docs_tool.py sync --profile user-guide" % num)
         for k, (i, t, s, e) in enumerate(p.sections(2), 1):
-            self.check(t.startswith("%d.%d " % (num, k)), "NUMBERING", "%s:%d" % (n, i + 1), "expected '%d.%d ' before %r; run docs_tool.py sync" % (num, k, t))
+            self.check(t.startswith("%d.%d " % (num, k)), "NUMBERING", "%s:%d" % (n, i + 1), "expected '%d.%d ' before %r; run docs_tool.py sync --profile user-guide" % (num, k, t))
         if re.search(r"(?i)troubleshoot", h1 or ""):
             return
         al = p.alerts()
@@ -425,8 +634,12 @@ class Lint:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("docs"); ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--profile", choices=("auto", "simple", "standard", "comprehensive", "user-guide"), default="auto")
+    ap.add_argument("--ui", action="store_true", help="Enforce screenshot targets for UI apps even without 3+ bold-label procedures")
+    ap.add_argument("--exclude", action="append", default=[], help="Subdirectory under docs/ to ignore in SUBDIR_UNPROCESSED (repeatable)")
+    ap.add_argument("--allow-existing", action="store_true", help="Allow pre-existing glossary.md / revisions.md without textbook markers")
     a = ap.parse_args(argv)
-    L = Lint(os.path.abspath(a.docs))
+    L = Lint(os.path.abspath(a.docs), profile=a.profile, ui=a.ui, exclude=a.exclude, allow_existing=a.allow_existing)
     L.run()
     return L.report(a.strict)
 
