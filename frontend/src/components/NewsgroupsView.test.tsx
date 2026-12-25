@@ -269,6 +269,19 @@ it("syncs descriptions only after the user opts in", async () => {
   expect(host.textContent).toContain("Last updated");
 });
 
+it("tells a list that was never loaded from a search without a result", async () => {
+  const client = new ApiClient();
+  const search = vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [], total: 0, last_synced_utc: null });
+  vi.spyOn(client, "syncGroupDirectory").mockResolvedValue({ endpoints: [] });
+  mount(client);
+  await click("Find groups");
+  expect(host.querySelector(".group-directory .empty-note")!.textContent).toContain("have not been loaded yet");
+  expect(host.querySelector(".group-directory .pager")).toBeNull();
+  search.mockResolvedValue({ items: [], total: 0, last_synced_utc: 1 });
+  await click("Update now");
+  expect(host.querySelector(".group-directory .empty-note")!.textContent).toBe("No group matches.");
+});
+
 it("debounces directory searches and shows only available metadata for each group", async () => {
   vi.useFakeTimers();
   const client = new ApiClient();

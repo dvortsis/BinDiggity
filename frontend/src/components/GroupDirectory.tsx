@@ -111,10 +111,10 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
             <button type="button" className={g.followed ? "quiet-btn" : undefined} aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy || (!g.group_id && (g.followed || !providerFor(g)))}
               onClick={() => act(g, false)}>{g.followed ? "Unfollow" : "Follow"}</button>
           </div>
-        </li>)}</ul> : <p className="empty-note">No group matches. Update the list if you have not done so yet.</p>}
-        <nav className="pager" aria-label="Directory pages"><button disabled={offset === 0} onClick={() => filter({ offset: offset - pageSize })}>Previous</button>
-          <span>{page.total ? `${offset + 1}–${offset + page.items.length} of ${page.total.toLocaleString()}` : "0 groups"}</span>
-          <button disabled={offset + pageSize >= page.total} onClick={() => filter({ offset: offset + pageSize })}>Next</button></nav>
+        </li>)}</ul> : <p className="empty-note">{page.last_synced_utc == null ? "The names of the newsgroups have not been loaded yet. Press Update now to load them." : "No group matches."}</p>}
+        {page.total > pageSize && <nav className="pager" aria-label="Directory pages"><button disabled={offset === 0} onClick={() => filter({ offset: offset - pageSize })}>Previous</button>
+          <span>{`${offset + 1}–${offset + page.items.length} of ${page.total.toLocaleString()}`}</span>
+          <button disabled={offset + pageSize >= page.total} onClick={() => filter({ offset: offset + pageSize })}>Next</button></nav>}
       </>}
   </section></div>;
 }

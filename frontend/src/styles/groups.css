@@ -23,6 +23,7 @@
 .directory-sync > summary > .muted { margin-inline-start: var(--space-3); font-size: .85rem; font-weight: 400; }
 .directory-sync > .field-row { margin-block-start: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: 8px; background: var(--surface-alt); }
 .group-directory .member-list { border-block-start: 1px solid var(--border-soft); }
+.group-directory .member-list > li:first-child { padding-block-start: var(--space-2); }
 .groups-own:not([hidden]) { display: grid; gap: var(--space-4); }
 
 /* A newsgroup name with suggestions below it. */
