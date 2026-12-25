@@ -11,7 +11,7 @@ export const workSchedule: WorkScheduleResponse = {
   groups: [{ group_id: "7", group_name: "alt.photos", started: false, keep_days: null,
     settings: { auto_refresh: null, headers_per_refresh: null, read_older: null, providers: null },
     effective: { auto_refresh: true, headers_per_refresh: 500_000, read_older: true },
-    sources: [{ endpoint_id: "5", cadence: null, read_back: null, reading_older: false, oldest_post_utc: null, used: true }] }],
+    sources: [{ endpoint_id: "5", cadence: null, read_back: null, reading_older: false, epoch_id: null, oldest_post_utc: null, used: true }] }],
   connections: [{ endpoint_id: "5", load: { active: 1, waiting: 0, active_limit: 4, hard_cap: 20 } }],
   prefetch: { hold: null, ready_files: 0, ready_bytes: 0, used: 3, unused: 1 },
   now_utc: 1_700_000_000,

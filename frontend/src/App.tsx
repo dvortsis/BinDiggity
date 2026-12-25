@@ -31,6 +31,7 @@ import { useNzbIntake } from "./components/NzbIntake";
 import { RulesReviewView } from "./components/RulesReviewView";
 import { SavedViewsPanel } from "./components/SavedViewsPanel";
 import { SettingsView, type SettingsTab } from "./components/SettingsView";
+import { isDownloadJob } from "./components/JobList";
 import { TransfersView } from "./components/TransfersView";
 import { useUndoNotice } from "./components/UndoToast";
 import { useStored } from "./components/stored";
@@ -321,7 +322,6 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("Appearance");
   const [transferTab, setTransferTab] = useState<Exclude<TransferTab, "Queue">>("Local copies");
   const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
-  const [downloadFilter, setDownloadFilter] = useState(false);
   const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
   const [status, setStatus] = useState("");
   const { views, saveViews, presentation, choose: choosePresentation, borrow: borrowPresentation } = useViews(client, autoLoad, query.ast.content_type, setStatus);
@@ -361,7 +361,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     else { setFacetRevision(revision => revision + 1); page.retry(); }
   }
   const transfers = useTransfers(client, section === "queue" ? "Queue" : section === "downloads" ? transferTab : null,
-    downloadFilter, groupingFinished, autoLoad);
+    groupingFinished, autoLoad);
   const providers = useResource(() => inventoryResponse(client.listProviders(), "providers"), autoLoad);
   const groups = useResource(() => inventoryResponse(client.listGroups(), "groups"), autoLoad);
   const switches = useResource(() => inventoryResponse(client.listAutomationSwitches(), "switches"), autoLoad);
@@ -480,7 +480,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (tab === "Queue") navigate("queue");
     else { setTransferTab(tab); navigate("downloads"); }
   }
-  function viewJob(id: DecimalId) { showTransfers("Queue"); setDownloadFilter(false); setFocusJob(id); }
+  function viewJob(id: DecimalId) { showTransfers("Queue"); setFocusJob(id); }
+  /** Crawls and set rebuilds are listed on Groups. */
+  function viewCrawl(id: DecimalId) { navigate("groups"); setFocusJob(id); }
   function changeQuery(next: BrowseQuery) {
     // Another grouping shows the same files, so what is selected and inspected stays.
     if (selectionQueryKey(next) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
@@ -604,10 +606,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     </>}
     drawer={<InspectorDrawer {...actions} open={inspectorOpen} item={inspectedItem} contentType={query.ast.content_type}
       showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer} onSessionCheck={checkMediaSession}
-      onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} setStart={setStart} onTransfers={viewJob} onOpenQueue={() => showTransfers("Queue")}
+      onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} setStart={setStart} onTransfers={viewJob} onViewCrawl={viewCrawl} onOpenQueue={() => showTransfers("Queue")}
       groupName={query.ast.scope.scope === "group" ? groups.data?.groups.find(g => g.group_id === (query.ast.scope as {value: string}).value)?.group_name : undefined} />}>
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsError={jobsError}
-      offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={viewJob}
+      offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
     {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts }} catalogTick={facetRevision}
       showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
@@ -624,7 +626,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       initialSelection={selected} onSelectionChange={(_, ids) => setSelection({ snapshot, ids })} />}
     {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null} jobs={transfers.summary} onSettings={settings}
       error={[groups.error, providers.error].filter(Boolean).join(" ")} refresh={() => { void groups.refresh(); void providers.refresh(); }}
-      initialGroup={groupDraft} initialProvider={groupProvider} onStatus={setStatus} onUndoNotice={onUndoNotice} onJobChanged={transfers.refresh} onBrowse={id => browseScope({ scope: "group", value: id })} onProviders={beginProviderSetup} onTransfers={viewJob} />}
+      initialGroup={groupDraft} initialProvider={groupProvider} onStatus={setStatus} onUndoNotice={onUndoNotice} onJobChanged={transfers.refresh} onBrowse={id => browseScope({ scope: "group", value: id })} onProviders={beginProviderSetup}
+      jobsError={transfers.jobsError} jobsStale={transfers.jobsStale} jobsBusy={transfers.busy} reconcileJob={transfers.reconcileJob} focusJob={focusJob} />}
     {section === "saved" && <SavedViewsPanel {...threadPreferences} {...{client, query, presentation, contentTypeCounts}} onLoad={(ast, layout, threadConfig?: string | ThreadLevelSpec[] | null) => {
       const levels = readThreadLevels(threadConfig);
       if (levels) threadPreferences.onThreadLevelsChange(levels);
@@ -633,7 +636,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       onOpenFile={id => void openFile(id)} />}
     {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}
       setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} nzbIntake={nzbIntake} focusJob={focusJob}
-      {...{ downloadFilter, setDownloadFilter }} selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
+      selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
     {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
     {section === "settings" && <SettingsView onGroups={() => navigate("groups")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} views={views} onViewsChange={next => { borrowPresentation(query.ast.content_type); saveViews(next); }} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}

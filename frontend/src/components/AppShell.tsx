@@ -8,6 +8,7 @@ import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, Rules
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { JumpButtons } from "./JumpButtons";
+import { isDownloadJob } from "./JobList";
 import { summarizeCrawls } from "./crawlProgress";
 import { speedText, useCrawlSpeed } from "./crawlSpeed";
 import { CrawlFinds, SpeedLine } from "./CrawlStatus";
@@ -29,12 +30,12 @@ export interface SectionDefinition {
 export const WORKSPACE_SECTIONS: readonly SectionDefinition[] = [
   { id: "home", label: "Home", title: "Home", subtitle: "What is new, what is running and what needs you.", icon: HomeIcon, group: 0, shortcut: "Alt+1" },
   { id: "discover", label: "Discover", title: "Discover", subtitle: "Find, preview and download files from your newsgroups.", icon: CompassIcon, group: 0, shortcut: "Alt+2" },
-  { id: "groups", label: "Groups", title: "Groups", subtitle: "Follow newsgroups and load their headers.", icon: GroupsIcon, group: 0, shortcut: "Alt+3" },
+  { id: "groups", label: "Groups", title: "Groups", subtitle: "Your newsgroups, what they hold and how their crawls are doing.", icon: GroupsIcon, group: 0, shortcut: "Alt+3" },
   { id: "photos", label: "Photos", title: "Photos", subtitle: "All photos in the chosen groups.", icon: ImageIcon, group: 0 },
   { id: "videos", label: "Videos", title: "Videos", subtitle: "All videos in the chosen groups.", icon: VideoIcon, group: 0 },
   { id: "archives", label: "Archives", title: "Archives", subtitle: "All archives in the chosen groups.", icon: ArchiveIcon, group: 0 },
   { id: "saved", label: "Saved views", title: "Saved views", subtitle: "Saved searches, bookmarks and watches.", icon: SavedViewsIcon, group: 0, shortcut: "Alt+4" },
-  { id: "queue", label: "Queue", title: "Queue", subtitle: "Crawls, downloads and grouping, with their progress.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
+  { id: "queue", label: "Queue", title: "Queue", subtitle: "Downloads that wait, run or are finished.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
   { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Downloaded files, NZB import and export, and presets.", icon: DownloadIcon, group: 1, shortcut: "Alt+6" },
   { id: "rules", label: "Rules", title: "Rules & review", subtitle: "Files you hid, blocked or protected, and the rules that do it.", icon: RulesIcon, group: 2, shortcut: "Alt+7" },
   { id: "settings", label: "Settings", title: "Settings", subtitle: "Appearance, providers, automation, storage and shortcuts.", icon: SettingsIcon, group: 2, shortcut: "Alt+8" },
@@ -211,7 +212,7 @@ export function AppShell(props: AppShellProps) {
   const covered = railOpen || inspectorOverlay;
   const current = WORKSPACE_SECTIONS.find(s => s.id === section)!;
   // The queue holds files. Crawls and the sets made from them belong to Groups.
-  const queueJobs = useMemo(() => props.jobs?.filter(job => job.kind === "file_download" || job.kind === "file_retrieve"), [props.jobs]);
+  const queueJobs = useMemo(() => props.jobs?.filter(isDownloadJob), [props.jobs]);
   const activeJobs = queueJobs?.filter(job => job.state === "running" || job.state === "queued").length;
   const crawl = useMemo(() => summarizeCrawls(props.jobs), [props.jobs]);
   const speed = useCrawlSpeed(props.jobs);

@@ -34,6 +34,8 @@ export interface InspectorDrawerProps extends FileActionHandlers {
   /** The file that a set begins with in the pane. */
   setStart?: { set: DecimalId; file: DecimalId } | null;
   onTransfers: (id: DecimalId) => void;
+  /** Opens a set rebuild in the list of crawls. */
+  onViewCrawl: (id: DecimalId) => void;
   onOpenQueue: () => void;
   /** Asks whether the session is still valid, after a video did not load. */
   onSessionCheck?: () => void;
@@ -110,7 +112,7 @@ function FileSize({ client, file }: { client: ApiClient; file: FileRowDto }) {
   return size && <span title={file.known_bytes === null ? "By the size of its posts" : undefined}>{size}</span>;
 }
 
-function Grouping({ client, contentType, onStatus, onRefresh, onTransfers }: InspectorDrawerProps) {
+function Grouping({ client, contentType, onStatus, onRefresh, onViewCrawl }: InspectorDrawerProps) {
   const { run, busy, error } = useOperation();
   const [job, setJob] = useState<DecimalId | null>(null);
   return <section className="drawer-card" aria-busy={busy}><h3>Sets of {contentType}</h3><p className="muted">New files join their sets by themselves. Rebuild the sets if files that belong together are apart.</p><div className="row-inline">
@@ -123,7 +125,7 @@ function Grouping({ client, contentType, onStatus, onRefresh, onTransfers }: Ins
       const r = await client.enqueueJob({ kind: "grouping_refresh", payload: { content_type: contentType } });
       setJob(r.job_id); onStatus("Rebuilding sets in the background."); onRefresh();
     })}>Rebuild in the background</button>
-    {job && <button type="button" onClick={() => onTransfers(job)}>Show in Queue</button>}
+    {job && <button type="button" onClick={() => onViewCrawl(job)}>Show in Groups</button>}
     {error && <p role="alert">{error}</p>}
   </div></section>;
 }

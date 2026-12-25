@@ -7,7 +7,8 @@ import { exportWarnings, readNzbFile, SupplementalNzb } from "./NzbExchange";
 import type { NzbIntake } from "./NzbIntake";
 import { DownloadLocationProvider } from "./SavedFiles";
 import { downloadStatus, FileActions } from "./FileDetails";
-import { jobFailureText, TransfersView } from "./TransfersView";
+import { jobFailureText, JobList } from "./JobList";
+import { TransfersView } from "./TransfersView";
 import type { TransfersInventory } from "./useTransfers";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -35,8 +36,8 @@ function job(over: Partial<DurableJobDto>): DurableJobDto {
 function view(client: Partial<ApiClient>, mode: "queue" | "downloads", over: Partial<TransfersInventory> = {}) {
   const inventory = { jobs: [job({})], downloads: { jobs: [], local_copies: [], partials: [] }, summary: null, busy: false, errors: "", jobsError: "",
     downloadsError: "", jobsStale: false, downloadsStale: false, refresh: vi.fn(), reconcileJob: vi.fn(), ...over } as unknown as TransfersInventory;
-  render(<TransfersView client={client as ApiClient} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake} downloadFilter={false}
-    setDownloadFilter={vi.fn()} selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} onBrowseGroup={vi.fn()} focusJob={null} />);
+  render(<TransfersView client={client as ApiClient} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake}
+    selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} onBrowseGroup={vi.fn()} focusJob={null} />);
   return inventory;
 }
 const plan: RepairPlanDto = { file_id: "31", verdict: "possible", block_size: 1_000_000, total_blocks: 100, missing_blocks: 3, recovery_blocks: 8,
@@ -45,14 +46,31 @@ const plan: RepairPlanDto = { file_id: "31", verdict: "possible", block_size: 1_
 describe("crawls", () => {
   const crawl = (state: DurableJobDto["state"], payload: object) => job({ kind: "header_crawl", state, failure_class: null, last_error: null,
     payload_json: JSON.stringify({ group_name: "alt.binaries.example", ...payload }), progress_done: 500, progress_total: 1000 });
+  const list = (jobs: DurableJobDto[], client: Partial<ApiClient> = {}) => render(<JobList label="All crawls" client={client as ApiClient} jobs={jobs} error="" stale={false}
+    busy={false} refresh={vi.fn()} reconcile={vi.fn()} status={status} providerOf={() => "Example"} empty="" />);
+
+  it("are not in the queue, which holds only downloads", () => {
+    view({}, "queue", { jobs: [crawl("running", {}), job({ kind: "grouping_refresh", job_id: "8" }), job({ job_id: "9" })] });
+    expect([...host.querySelectorAll(".job-row strong")].map(title => title.textContent)).toEqual(["show.part1.rar"]);
+  });
+
+  it("can be tried again, and say why they failed and what they read", async () => {
+    const retryJob = vi.fn().mockResolvedValue({ job: crawl("queued", {}), changed: true });
+    list([{ ...crawl("failed", { direction: "backward" }), last_error: "The provider refused the login." }], { retryJob });
+    expect(host.querySelector(".job-error")!.textContent).toContain("The provider refused the login.");
+    expect(host.querySelector(".job-identity small")!.textContent).toContain("Older posts · Example · ");
+    await click("Retry job 7");
+    expect(retryJob).toHaveBeenCalledWith("7");
+  });
+
   it("shows what a crawl has found while it runs, and keeps it afterwards", () => {
-    view({}, "queue", { jobs: [crawl("running", { outcome: { headers: 500, photos: 640, videos: 31, parts: 9 } })] });
-    expect(host.querySelector(".job-progress")!.textContent).toBe("50% · 500 of 1,000640 new photos, 31 new videos");
+    list([crawl("running", { outcome: { headers: 500, photos: 640, videos: 31, parts: 9 } })]);
+    expect(host.querySelector(".job-progress")!.textContent).toBe("50% · 500 of 1,000 headers640 new photos, 31 new videos");
     act(() => root.unmount());
     host.remove();
-    view({}, "queue", { jobs: [crawl("succeeded", { recrawl: true, outcome: { headers: 1000, photos: 0, parts: 9, identified: 1 } })] });
+    list([crawl("succeeded", { recrawl: true, outcome: { headers: 1000, photos: 0, parts: 9, identified: 1 } })]);
     expect(host.querySelector(".job-progress")!.textContent).toBe("9 missing parts, 1 newly identified file");
-    expect(host.textContent).toContain("Recrawl · ");
+    expect(host.textContent).toContain("Recrawl of everything · ");
   });
 });
 
@@ -66,7 +84,7 @@ describe("downloaded files", () => {
     const found = { ...client, getDownloadLocation: vi.fn().mockResolvedValue({ folder: "D:\\Data\\downloads", opens_files }) } as unknown as ApiClient;
     const inventory = { jobs: [done], downloads, refresh: vi.fn(), reconcileJob: vi.fn() } as unknown as TransfersInventory;
     render(<DownloadLocationProvider client={found} enabled><TransfersView client={found} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake}
-      downloadFilter={false} setDownloadFilter={vi.fn()} selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} onBrowseGroup={vi.fn()} focusJob={null} /></DownloadLocationProvider>);
+      selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} onBrowseGroup={vi.fn()} focusJob={null} /></DownloadLocationProvider>);
     await act(async () => {});
   }
   const names = () => [...host.querySelectorAll("button")].map(b => b.getAttribute("aria-label") ?? b.textContent);

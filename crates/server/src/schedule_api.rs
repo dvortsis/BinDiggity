@@ -80,6 +80,7 @@ fn view(s: &AppState, schedule: &WorkSchedule) -> Result<Value, ContractError> {
                     };
                     json!({
                         "endpoint_id": endpoint_id,
+                        "epoch_id": epoch,
                         "cadence": cadence.get(&target),
                         "read_back": epoch.and_then(|epoch| read_back.get(&epoch)),
                         "reading_older": reading.contains(&target),
