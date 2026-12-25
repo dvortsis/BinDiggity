@@ -1015,6 +1015,13 @@ function setFieldValue(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectEl
   });
 }
 
+/** The text box inside a label that starts with these words. */
+function fieldLabelled(root: ParentNode, words: string) {
+  const label = [...root.querySelectorAll("label")].find(label => label.textContent!.trim().startsWith(words));
+  if (!label) throw new Error(`No field ${words}`);
+  return label.querySelector<HTMLTextAreaElement>("textarea")!;
+}
+
 const PAGE_TITLES: Record<string, string> = { Rules: "Rules & review" };
 
 function pageTitle(root: ParentNode) {
@@ -1680,12 +1687,64 @@ describe("reversible and confirmed workspace actions", () => {
     const filters = byLabel(root, "Filters");
     expect(trigger.getAttribute("popovertarget")).toBe(filters.id);
     setFieldValue(byLabel<HTMLSelectElement>(filters, "Filter field"), "sender");
-    setFieldValue(byLabel<HTMLInputElement>(filters, "Contains"), "alice");
+    setFieldValue(fieldLabelled(filters, "Contains"), "Alice");
     await clickAndFlush(button(filters, "Add"));
     const ast = () => (lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast;
-    expect(ast().member_selector).toEqual({node: "leaf", value: {op: "contains", field: "sender", value: "alice"}});
-    await clickAndFlush(root.querySelector(".filter-chips button")!);
+    expect(ast().member_selector).toEqual({node: "leaf", value: {op: "matches", field: "sender", value: "alice"}});
+    await clickAndFlush(byLabel(root, "Remove Sender contains alice"));
     expect(ast().member_selector).toBeNull();
+  });
+
+  it("combines an include and an exclude filter, and keeps each as one chip", async () => {
+    const {root, calls} = await setupPhase5Workspace();
+    const filters = byLabel(root, "Filters");
+    const selector = () => (lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast.member_selector;
+    const chips = () => [...root.querySelectorAll(".chip-pair")].map(chip => chip.textContent!.trim());
+    const matches = (field: string, value: string) => ({node: "leaf", value: {op: "matches", field, value}});
+    setFieldValue(fieldLabelled(filters, "Contains"), "beach day");
+    await clickAndFlush(button(filters, "Add"));
+    const both = {node: "and", value: [matches("filename", "beach"), matches("filename", "day")]};
+    // Alone, the two words still make one filter and one chip.
+    expect(selector()).toEqual({node: "and", value: [both]});
+    expect(chips()).toEqual(["Filename contains beach day"]);
+
+    setFieldValue(byLabel<HTMLSelectElement>(filters, "Exclude filter field"), "subject");
+    setFieldValue(fieldLabelled(filters, "Does not contain"), "party OR \"(1/3)\"");
+    await clickAndFlush(byLabel(filters, "Add exclusion"));
+    const known = {node: "not", value: {node: "leaf", value: {op: "is_unknown", field: "subject"}}};
+    expect(selector()).toEqual({node: "and", value: [both, {node: "not", value: {node: "or", value: [
+      {node: "and", value: [known, matches("subject", "party")]}, {node: "and", value: [known, matches("subject", "(1/3)")]}]}}]});
+    expect(chips()).toEqual(["Filename contains beach day", "Subject does not contain party OR \"(1/3)\""]);
+    expect(fieldLabelled(filters, "Does not contain").value).toBe("");
+  });
+
+  it("changes an applied filter in place", async () => {
+    const {root, calls} = await setupPhase5Workspace();
+    const filters = byLabel(root, "Filters");
+    for (const text of ["beach", "lake"]) {
+      setFieldValue(fieldLabelled(filters, "Contains"), text);
+      await clickAndFlush(button(filters, "Add"));
+    }
+    await clickAndFlush(byLabel(root, "Change Filename contains beach"));
+    expect(fieldLabelled(filters, "Contains").value).toBe("beach");
+    setFieldValue(fieldLabelled(filters, "Contains"), "be?ch");
+    await clickAndFlush(button(filters, "Update"));
+    expect((lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast.member_selector).toEqual({node: "and", value: ["be?ch", "lake"]
+      .map(value => ({node: "leaf", value: {op: "matches", field: "filename", value}}))});
+    expect(button(filters, "Add")).toBeTruthy();
+  });
+
+  it("explains a filter that it cannot read, and sends nothing", async () => {
+    const {root, calls} = await setupPhase5Workspace();
+    const filters = byLabel(root, "Filters");
+    const before = calls.length;
+    setFieldValue(fieldLabelled(filters, "Contains"), "(beach");
+    await clickAndFlush(button(filters, "Add"));
+    expect(filters.querySelector("[role=alert]")!.textContent).toContain("A bracket is not closed");
+    expect(calls.length).toBe(before);
+    expect(fieldLabelled(filters, "Contains").value).toBe("(beach");
+    setFieldValue(fieldLabelled(filters, "Contains"), "(beach)");
+    expect(filters.querySelector("[role=alert]")).toBeNull();
   });
 
   it("undoes a hide and restores a hidden file from review", async () => {

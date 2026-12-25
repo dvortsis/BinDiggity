@@ -136,6 +136,7 @@ fn only_field(expr: &MemberExpr, field: AttributeKey) -> bool {
         MemberExpr::Leaf(
             Eq { field: f, .. }
             | Contains { field: f, .. }
+            | Matches { field: f, .. }
             | GteI64 { field: f, .. }
             | LteI64 { field: f, .. }
             | IsUnknown { field: f }

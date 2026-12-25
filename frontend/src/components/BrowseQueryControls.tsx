@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, GalleryIcon, ThreadedIcon, FilterIcon, LayersIcon,
   UserIcon, CountsIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon } from "./Icons";
@@ -12,7 +12,8 @@ import { PAGE_SIZES, UNLIMITED } from "./pageSize";
 import { PillSelect } from "./PillSelect";
 import { MY_SETS } from "./SetDialog";
 import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
-import { normalizePredicateText } from "./queryValidation";
+import { describeTextFilter, TextFilters, useTextFilterDrafts } from "./TextFilters";
+import { readFilter } from "./filterSyntax";
 import { formatBytes, formatDay } from "./format";
 
 export interface BrowseQuery {
@@ -30,7 +31,6 @@ export function clearBrowseFilters(query: BrowseQuery): BrowseQuery {
 }
 
 export const contentTypes: readonly ContentType[] = ["photos", "videos", "archives", "unidentified"];
-const filterFields = ["filename", "sender", "extension", "subject"] as const;
 export const titleCase = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
 const CONTENT_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
 export function ContentTabs({ value, onChange, counts }: {
@@ -62,10 +62,12 @@ function describeValue(field: AttributeKey, value: string | number) {
   return COMPLETENESS_FILTERS.find(([key]) => field === "completeness" && key === value)?.[1] ?? String(value);
 }
 function describe(expr: MemberExpr): string {
+  const textFilter = describeTextFilter(expr);
+  if (textFilter) return textFilter;
   if (expr.node === "leaf") {
     const p = expr.value;
     const date = p.field === "post_date_utc";
-    const words = { eq: "is", contains: "contains", gte_i64: date ? "since" : "at least", lte_i64: date ? "until" : "at most",
+    const words = { eq: "is", contains: "contains", matches: "matches", gte_i64: date ? "since" : "at least", lte_i64: date ? "until" : "at most",
       is_unknown: isMediaAttribute(p.field) ? "not read yet" : "unknown", is_not_applicable: "does not apply", has_conflict: "in conflict",
       none_in_collection: "not in" }[p.op];
     return [fieldLabels[p.field] ?? titleCase(p.field), words, "value" in p ? describeValue(p.field, p.value) : ""].join(" ").trim();
@@ -180,8 +182,8 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   const { ast, phrase, branch } = query;
   const [senderDraft, setSenderDraft] = useState("");
   const senderId = useId();
-  const [field, setField] = useState<AttributeKey>("filename");
-  const [contains, setContains] = useState("");
+  const textDrafts = useTextFilterDrafts();
+  const filterPanel = useRef<HTMLElement>(null);
   const filterId = useId();
   const sortId = useId();
   const viewId = useId();
@@ -193,7 +195,14 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   }
   const selectors = ast.member_selector?.node === "and" ? ast.member_selector.value : ast.member_selector ? [ast.member_selector] : [];
   function setSelectors(parts: MemberExpr[]) {
-    update({ member_selector: !parts.length ? null : parts.length === 1 ? parts[0] : { node: "and", value: parts } });
+    update({ member_selector: !parts.length ? null :
+      // A list of its own keeps a single "and" filter in one piece.
+      parts.length === 1 && parts[0].node !== "and" ? parts[0] : { node: "and", value: parts } });
+  }
+  function applyTextFilter(expr: MemberExpr, replaced?: MemberExpr) {
+    const at = replaced ? selectors.indexOf(replaced) : -1;
+    const others = selectors.filter((s, i) => i === at || JSON.stringify(s) !== JSON.stringify(expr));
+    setSelectors(at < 0 ? [...others, expr] : others.map(s => s === replaced ? expr : s));
   }
   function quickFilter(field: AttributeKey, op: "eq" | "gte_i64" | "lte_i64", value: number | string) {
     const parts = selectors.filter(s => !(s.node === "leaf" && s.value.field === field && s.value.op === op));
@@ -273,18 +282,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     {toolbarToggle}
   </div>;
   const textFilter = <>
-    <form className="filter-text" onSubmit={e => {
-      e.preventDefault();
-      if (contains.trim()) {
-        setSelectors([...selectors, { node: "leaf", value: { op: "contains", field, value: normalizePredicateText(field, contains.trim()) } }]);
-        setContains("");
-      }
-    }}>
-      <label>Look in <select aria-label="Filter field" value={field} onChange={e => setField(e.target.value as AttributeKey)}>
-        {filterFields.map(f => <option value={f} key={f}>{titleCase(f)}</option>)}</select></label>
-      <label>Contains <input value={contains} onChange={e => setContains(e.target.value)} /></label>
-      <button type="submit" disabled={!contains.trim()}>Add</button>
-    </form>
+    <TextFilters {...textDrafts} onApply={applyTextFilter} />
     <label>Completeness <select aria-label="File completeness" value={filterValue("completeness", "eq")} onChange={e => quickFilter("completeness", "eq", e.target.value)}>
       <option value="">Any</option>{COMPLETENESS_FILTERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
     <label className="check-row"><input type="checkbox" checked={ast.hide_known_incomplete} onChange={e => update({ hide_known_incomplete: e.target.checked })} />
@@ -354,8 +352,18 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   const sortEditor = <SortEditor mediaFields={mediaFields} keys={ast.sort_keys} onChange={sort_keys => update({ sort_keys })} />;
   const appliedFilters = chips && <div className="filter-chips" aria-label="Applied filters" role="group">
     {phrase && <button type="button" className="chip" aria-label={"Remove search " + phrase} onClick={() => onQueryChange({ ...query, phrase: "" })}>“{phrase}” <CloseIcon size={14} /></button>}
-    {selectors.map((s, i) => <button type="button" className="chip" key={i} aria-label={"Remove " + describe(s)}
-      onClick={() => setSelectors(selectors.filter((_, j) => i !== j))}>{describe(s)} <CloseIcon size={14} /></button>)}
+    {selectors.map((s, i) => {
+      const words = describe(s), filter = readFilter(s);
+      const remove = () => setSelectors(selectors.filter((_, j) => i !== j));
+      if (!filter) return <button type="button" className="chip" key={i} aria-label={"Remove " + words} onClick={remove}>{words} <CloseIcon size={14} /></button>;
+      return <span className="chip chip-pair" key={i} data-exclude={filter.exclude || undefined}>
+        <button type="button" aria-label={"Change " + words} title={words} onClick={() => {
+          textDrafts.edit(filter, s);
+          const panel = filterPanel.current;
+          if (panel && !panel.matches(":popover-open")) panel.showPopover?.();
+        }}>{words}</button>
+        <button type="button" aria-label={"Remove " + words} title="Remove" onClick={remove}><CloseIcon size={14} /></button></span>;
+    })}
     {query.within?.map(group => <button type="button" className="chip" key={group.key} aria-label={`Remove ${GROUP_LABELS[group.key]} is ${group.label}`}
       onClick={() => onQueryChange({ ...query, within: query.within!.filter(other => other !== group) })}>{GROUP_LABELS[group.key]} is {group.label} <CloseIcon size={14} /></button>)}
     {ast.hide_known_incomplete && <button type="button" className="chip" aria-label="Show incomplete files again" onClick={() => update({ hide_known_incomplete: false })}>Incomplete files hidden <CloseIcon size={14} /></button>}
@@ -389,7 +397,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       <button type="button" className="pill pill-menu" popoverTarget={filterId}><FilterIcon size={16} />Filters
         {filterCount > 0 && <span className="pill-count" aria-hidden="true">{filterCount}</span>}
         <ChevronDownIcon size={16} /></button>
-      <section popover="auto" id={filterId} className="panel browse-popover filter-popover" aria-label="Filters">
+      <section popover="auto" id={filterId} ref={filterPanel} className="panel browse-popover filter-popover" aria-label="Filters">
         <h3>Filters</h3>
         {textFilter}
       </section>

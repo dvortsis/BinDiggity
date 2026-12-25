@@ -1,3 +1,4 @@
+use super::pattern::{MAX_PATTERNS, Pattern};
 use super::*;
 
 pub(crate) fn scalar(field: AttributeKey) -> String {
@@ -107,6 +108,22 @@ fn boolean(items: Vec<String>, and: bool) -> String {
 }
 
 impl Compiler {
+    fn pattern(&mut self, field: AttributeKey, value: &str) -> Result<String, ContractError> {
+        if !field.is_free_text() {
+            return Err(ContractError::InvalidQuery(format!(
+                "{field:?} has no text to match a pattern with"
+            )));
+        }
+        self.patterns += 1;
+        if self.patterns > MAX_PATTERNS {
+            return Err(ContractError::InvalidQuery(format!(
+                "a query can have at most {MAX_PATTERNS} filter patterns"
+            )));
+        }
+        let like = Pattern::parse(value)?.like();
+        Ok(self.text(&like))
+    }
+
     fn predicate(&mut self, p: &FieldPredicate) -> String {
         use FieldPredicate::*;
         match p {
@@ -135,6 +152,13 @@ impl Compiler {
                     format!("({test})")
                 }
             }
+            Matches { field, value } => match self.pattern(*field, value) {
+                Ok(like) => format!("({} LIKE {like} ESCAPE '\\')", scalar(*field)),
+                Err(error) => {
+                    self.error.get_or_insert(error);
+                    "NULL".into()
+                }
+            },
             GteI64 { field, value } | LteI64 { field, value } => {
                 if !field.is_numeric() {
                     return "NULL".into();

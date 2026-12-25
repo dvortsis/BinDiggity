@@ -448,3 +448,117 @@ fn rejects_unknown_versions_and_binds_fts_and_predicate_literals() {
     assert!(!compile_query(&query).unwrap().sql.contains(literal));
     assert!(file_ids(&db, &query, &inputs).is_empty());
 }
+
+/// Four files: a sender that is not known, and names in mixed case.
+fn text_fixture() -> Connection {
+    let (db, _) = load(&fixture());
+    db.execute_batch(
+        "UPDATE policy_rules SET enabled=0;
+         UPDATE files SET normalized_sender=NULL WHERE file_id=4;
+         UPDATE files SET display_filename='IMG_0042.JPG',normalized_subject='beach day (1/3)' WHERE file_id=1;
+         UPDATE files SET display_filename='img_0043.jpg',normalized_subject='beach party 100% new' WHERE file_id=2;
+         UPDATE files SET display_filename='Draft*.png',normalized_subject='holiday notes' WHERE file_id=3;
+         UPDATE files SET display_filename='map.png' WHERE file_id=4;",
+    )
+    .unwrap();
+    db
+}
+
+fn files_matching(db: &Connection, selector: MemberExpr) -> Result<Vec<i64>, ContractError> {
+    let query = QueryAst {
+        projection: Projection::Files,
+        member_selector: Some(selector),
+        ..ast()
+    };
+    let request = compile_query(&query)?;
+    let mut ids = execute(db, &request, |r| r.get::<_, i64>("file_id")).unwrap();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[test]
+fn matches_finds_patterns_and_combines_with_and_or_not() {
+    use AttributeKey::*;
+    let db = text_fixture();
+    let find = |expr| files_matching(&db, expr).unwrap();
+    let text = |field, value: &str| {
+        MemberExpr::Leaf(FieldPredicate::Matches {
+            field,
+            value: value.into(),
+        })
+    };
+    let not = |expr| MemberExpr::Not(Box::new(expr));
+    assert_eq!(find(text(Filename, "img*jpg")), [1, 2]);
+    assert_eq!(find(text(Filename, "img_004?.jpg")), [1, 2]);
+    assert_eq!(find(text(Filename, "draft\\*")), [3]);
+    assert_eq!(find(text(Subject, "100%")), [2]);
+    assert_eq!(find(text(Subject, "day (1/3)")), [1]);
+    assert_eq!(
+        find(MemberExpr::Or(vec![
+            text(Subject, "holiday"),
+            MemberExpr::And(vec![text(Subject, "beach"), not(text(Subject, "party"))]),
+        ])),
+        [1, 3]
+    );
+    // A file without a sender neither matches nor fails to match, as with every other condition.
+    let sender = text(Sender, "a");
+    assert_eq!(find(sender.clone()), [1, 3]);
+    assert_eq!(find(not(sender.clone())), [2]);
+    // The filter of the screens names unknown values, so that leaving out a sender keeps the file.
+    let known = MemberExpr::And(vec![
+        not(MemberExpr::Leaf(FieldPredicate::IsUnknown {
+            field: Sender,
+        })),
+        sender,
+    ]);
+    assert_eq!(find(known.clone()), [1, 3]);
+    assert_eq!(find(not(known)), [2, 4]);
+}
+
+/// Saved searches and rules hold `contains`, and must keep their meaning beside `matches`.
+#[test]
+fn contains_stays_literal_and_case_sensitive() {
+    let db = text_fixture();
+    let find = |value: &str| {
+        let json = format!(
+            r#"{{"node":"leaf","value":{{"op":"contains","field":"filename","value":"{value}"}}}}"#
+        );
+        let expr = serde_json::from_str::<MemberExpr>(&json).unwrap();
+        assert_eq!(serde_json::to_string(&expr).unwrap(), json);
+        files_matching(&db, expr).unwrap()
+    };
+    assert_eq!(find("img"), [2]);
+    assert_eq!(find("IMG"), [1]);
+    assert_eq!(find("*"), [3]);
+    assert_eq!(find("i*g"), [0; 0]);
+    assert_eq!(find("?"), [0; 0]);
+}
+
+#[test]
+fn matches_refuses_other_fields_and_costly_patterns() {
+    let db = text_fixture();
+    let leaf = |field, value: String| MemberExpr::Leaf(FieldPredicate::Matches { field, value });
+    let subject = |value: &str| leaf(AttributeKey::Subject, value.into());
+    for selector in [
+        leaf(AttributeKey::SizeBytes, "1".into()),
+        leaf(AttributeKey::GroupName, "test".into()),
+        subject("*"),
+        subject(&"a*".repeat(40)),
+        subject(&"x".repeat(5000)),
+        MemberExpr::Or(vec![subject("x"); pattern::MAX_PATTERNS + 1]),
+        MemberExpr::Not(Box::new(subject("**"))),
+    ] {
+        assert!(matches!(
+            files_matching(&db, selector.clone()),
+            Err(ContractError::InvalidQuery(_))
+        ));
+        // A rule is refused when it is made, not later when it is applied.
+        let json = serde_json::to_string(&selector).unwrap();
+        assert!(crate::policies::parse_predicate_rule(&json).is_err());
+        let gate = QueryAst {
+            set_gate: Some(SetGateExpr::AnyMember(selector)),
+            ..ast()
+        };
+        assert!(compile_query(&gate).is_err());
+    }
+}

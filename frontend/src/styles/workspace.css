@@ -175,13 +175,33 @@
 .view-toggles { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--control-border, var(--border)); border-radius: var(--control-radius); background: var(--surface); }
 .view-toggles button { width: 34px; min-height: 30px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
 .view-toggles button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-soft-text); }
-.filter-popover { width: min(22rem, calc(100vw - 1rem)); max-height: min(80dvh, 40rem); overflow: auto; }
+.browse-popover.filter-popover { width: min(34rem, calc(100vw - 1rem)); max-width: none; max-height: min(80dvh, 44rem); overflow: auto; }
 .filter-popover select { width: 100%; }
-.filter-popover .filter-text { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr) auto; align-items: end; gap: var(--space-2); }
-.filter-popover .filter-text input { width: 100%; }
+/* Text filters: two boxes that grow with their text. */
+.text-filters { display: grid; gap: var(--space-3); padding-block-end: var(--space-3); border-block-end: 1px solid var(--border-soft); }
+.text-filters-head { display: flex; align-items: center; justify-content: space-between; }
+.text-filters-head h4 { margin: 0; font-size: .9375rem; }
+.filter-popover .filter-text { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr) auto; align-items: end; gap: var(--space-2); }
+.filter-text label { align-self: start; }
+.filter-text textarea { width: 100%; min-height: var(--control-height, 38px); max-height: 14rem; padding-block: 8px; field-sizing: content; font-weight: 400; line-height: 1.35; overflow-wrap: anywhere; }
+.filter-text textarea[aria-invalid] { border-color: var(--danger); }
+.filter-text-actions { display: flex; gap: var(--space-1); }
+.filter-text > [role="alert"] { grid-column: 1 / -1; margin: 0; color: var(--danger); font-size: .875rem; }
+.syntax-help .icon-button { width: 32px; height: 32px; min-height: 32px; border-color: transparent; background: transparent; color: var(--muted); anchor-name: --syntax-help; }
+.syntax-tip { width: min(30rem, calc(100vw - 1rem)); max-height: 80dvh; overflow: auto; padding: var(--space-4); font-size: .875rem; font-weight: 400; box-shadow: 0 18px 40px rgb(10 14 30 / 22%); }
+@supports (position-area: bottom) {
+  .syntax-tip { inset: auto; margin: 0 6px; position-anchor: --syntax-help; position-area: right span-bottom; position-try-fallbacks: flip-inline, bottom span-left, bottom; }
+}
+.syntax-tip h3 { margin: 0 0 var(--space-2); font-size: 1rem; }
+.syntax-tip dl { display: grid; gap: 6px; margin: 0 0 var(--space-3); }
+.syntax-tip dl > div { display: grid; grid-template-columns: 11.5rem minmax(0, 1fr); gap: var(--space-3); align-items: baseline; }
+.syntax-tip dd { margin: 0; color: var(--muted); }
+.syntax-tip p { margin: 0; }
+.syntax-tip p + p { margin-block-start: var(--space-2); }
 @media (width < 480px) {
   .filter-popover .filter-text { grid-template-columns: minmax(0, 1fr) auto; }
   .filter-popover .filter-text label:first-child { grid-column: 1 / -1; }
+  .syntax-tip dl > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
 .media-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .media-filters > :is(legend, p) { grid-column: 1 / -1; }
@@ -206,6 +226,13 @@
 .size-slider input { flex: 1; min-width: 8rem; min-height: 24px; }
 .filter-chips { gap: 6px; }
 .filter-chips .chip svg { width: 14px; height: 14px; }
+/* A text filter: its words open it for a change, and the cross removes it. */
+.chip-pair { display: inline-flex; align-items: center; max-width: min(32rem, 100%); padding: 0; overflow: hidden; border-width: 1px; border-style: solid; }
+.chip-pair > button { min-height: 28px; padding: 2px 4px 2px 10px; border: 0; border-radius: 0; background: transparent; color: inherit; font: inherit; }
+.chip-pair > button:first-child { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-pair > button:last-child { flex: none; padding-inline: 4px 10px; }
+.chip-pair > button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+.chip-pair > button:focus-visible { outline-offset: -2px; border-radius: 999px; }
 .result-count { display: flex; align-items: center; flex-wrap: wrap; gap: 4px var(--space-3); min-height: 24px; margin: 0 0 var(--space-2); color: var(--muted); font-size: .875rem; font-variant-numeric: tabular-nums; }
 .result-count strong { color: var(--text); font-weight: 650; }
 .result-group-heading { grid-column: 1 / -1; min-width: 0; margin-block-end: -8px; border-block-end: 1px solid var(--border-soft); }

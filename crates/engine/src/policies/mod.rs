@@ -165,6 +165,7 @@ pub fn parse_predicate_rule(json: &str) -> Result<MemberExpr, ContractError> {
             "predicate rules accept only canonical MemberExpr fields; category or spam labels are unsupported",
         ));
     }
+    crate::query::check_predicate(&expr)?;
     Ok(expr)
 }
 
@@ -348,11 +349,14 @@ pub(crate) fn category_union(predicates: &[MemberExpr]) -> Result<MemberExpr, Co
     for p in predicates {
         parse_predicate_rule(&serde_json::to_string(p).map_err(persistence)?)?;
     }
-    Ok(if predicates.len() == 1 {
+    let union = if predicates.len() == 1 {
         predicates[0].clone()
     } else {
         MemberExpr::Or(predicates.to_vec())
-    })
+    };
+    // Each one can be within the limits while all together are not.
+    crate::query::check_predicate(&union)?;
+    Ok(union)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -1715,6 +1719,125 @@ mod tests {
             )
             .unwrap();
         handle.conn.last_insert_rowid()
+    }
+
+    /// Finds the file with this name, and holds 100 patterns in all.
+    fn hundred_patterns(name: &str) -> MemberExpr {
+        let words = (0..99).map(|n| format!("absent word {n}"));
+        MemberExpr::Or(
+            words
+                .chain([name.to_owned()])
+                .map(|value| {
+                    MemberExpr::Leaf(FieldPredicate::Matches {
+                        field: AttributeKey::Filename,
+                        value,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn name_files(catalog: &SqliteCatalog) {
+        let sql = "UPDATE files SET display_filename='named-' || file_id || '.jpg'";
+        catalog.lock().unwrap().conn.execute(sql, []).unwrap();
+    }
+
+    #[test]
+    fn many_long_rules_hide_their_files_and_leave_the_search_its_own_allowance() {
+        let (catalog, dir) = catalog_with_files("policy_pattern_rules", 6);
+        name_files(&catalog);
+        let engine = PolicyEngine(&catalog);
+        for id in 1..=4 {
+            let json = serde_json::to_string(&hundred_patterns(&format!("NAMED-{id}."))).unwrap();
+            engine
+                .create_rule("hide", "predicate", None, Some(&json))
+                .unwrap();
+        }
+        let denied = (1..=4).map(FileId).collect();
+        assert_eq!(visible_photo_ids(&catalog, Some(denied)), [5, 6]);
+
+        // A search as long as is allowed still works beside them, and a longer one is refused.
+        let search = |patterns: usize| {
+            let word = MemberExpr::Leaf(FieldPredicate::Matches {
+                field: AttributeKey::Filename,
+                value: "named-6".into(),
+            });
+            let ast = QueryAst {
+                semantic_version: CURRENT_SEMANTIC_VERSION,
+                content_type: ContentType::Photos,
+                projection: Projection::Files,
+                scope: QueryScope::FollowedGroups,
+                set_gate: None,
+                member_selector: Some(MemberExpr::Or(vec![word; patterns])),
+                hierarchy_keys: vec![],
+                sort_keys: vec![],
+                include_singletons_in_sets: false,
+                hide_known_incomplete: false,
+                evaluated_at_utc_secs: 0,
+                timezone_offset_secs: 0,
+                page_size: 100,
+            };
+            let inputs = QueryInputs {
+                inline_predicate_rules: Some(engine.query_predicate_rules().unwrap().1),
+                ..Default::default()
+            };
+            let request = compile_with_inputs(&ast, &inputs)?;
+            let handle = catalog.lock().unwrap();
+            Ok::<_, ContractError>(
+                execute(&handle.conn, &request, |r| r.get::<_, i64>("file_id")).unwrap(),
+            )
+        };
+        assert_eq!(search(256).unwrap(), [6]);
+        assert!(matches!(search(257), Err(ContractError::InvalidQuery(_))));
+
+        // A stored rule that cannot be read still stops every list.
+        let broken = r#"{"node":"leaf","value":{"op":"matches","field":"filename","value":"*"}}"#;
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE policy_rules SET predicate_json=? WHERE rule_id=1",
+                [broken],
+            )
+            .unwrap();
+        assert!(search(1).is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn categories_with_too_many_patterns_together_are_refused_and_never_miscounted() {
+        let (catalog, dir) = catalog_with_files("policy_pattern_categories", 4);
+        name_files(&catalog);
+        let engine = PolicyEngine(&catalog);
+        let request = |count: i64, mode| CategoryPolicyRequest {
+            action: "hide".into(),
+            predicates: (1..=count)
+                .map(|id| hundred_patterns(&format!("named-{id}.")))
+                .collect(),
+            mode,
+        };
+        for mode in [
+            CategoryPolicyMode::Combined,
+            CategoryPolicyMode::PerCategory,
+        ] {
+            assert!(matches!(
+                engine.apply_category_policy(&request(3, mode)),
+                Err(ContractError::InvalidQuery(_))
+            ));
+        }
+        assert!(engine.list_rules().unwrap().is_empty());
+        let applied = engine
+            .apply_category_policy(&request(2, CategoryPolicyMode::Combined))
+            .unwrap();
+        assert_eq!(applied.affected_files, 2);
+
+        let too_many = MemberExpr::Or(vec![hundred_patterns("named-1."); 3]);
+        let handle = catalog.lock().unwrap();
+        assert!(crate::query::predicate_match_count(&handle.conn, &too_many).is_err());
+        assert!(predicate_matching_file_ids(&handle.conn, &too_many, None).is_err());
+        drop(handle);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

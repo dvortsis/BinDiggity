@@ -95,6 +95,8 @@ export type MediaAttribute =
 export type FieldPredicate =
   | { op: "eq"; field: AttributeKey; value: string }
   | { op: "contains"; field: AttributeKey; value: string }
+  /** A pattern anywhere in the text: `*` is any run of characters, `?` one character, `\` makes the next one literal. Ignores the case of A to Z. */
+  | { op: "matches"; field: AttributeKey; value: string }
   | { op: "gte_i64"; field: AttributeKey; value: number }
   | { op: "lte_i64"; field: AttributeKey; value: number }
   | { op: "is_unknown"; field: AttributeKey }
