@@ -1223,7 +1223,7 @@ export interface ScanCadenceDto {
 }
 
 export type ScanHold =
-  | "pause_all" | "offline" | "switched_off" | "optional_paused"
+  | "pause_all" | "offline" | "automation_off" | "switched_off" | "optional_paused"
   | "quiet_hours" | "no_provider" | "low_disk" | "backlog";
 
 export type OlderHold = "switched_off" | "low_disk";
@@ -1236,6 +1236,33 @@ export interface GroupReadBackDto {
   oldest_post_utc: number | null;
   keep_days: number | null;
   updated_utc: number;
+}
+
+/** What a newsgroup has instead of the default. Null follows the default. */
+export interface GroupRefreshDto {
+  auto_refresh: boolean | null;
+  /** `most` is null for no limit. */
+  headers_per_refresh: { most: number | null } | null;
+  read_older: boolean | null;
+}
+
+/** A followed newsgroup at one provider. */
+export interface GroupSourceDto {
+  endpoint_id: DecimalId;
+  cadence: ScanCadenceDto | null;
+  read_back: GroupReadBackDto | null;
+  reading_older: boolean;
+}
+
+export interface GroupScheduleDto {
+  group_id: DecimalId;
+  group_name: string;
+  settings: GroupRefreshDto;
+  effective: { auto_refresh: boolean; headers_per_refresh: number | null; read_older: boolean };
+  /** Started by hand, and not covered yet. */
+  started: boolean;
+  sources: GroupSourceDto[];
+  keep_days: number | null;
 }
 
 export type PrefetchHold =
@@ -1256,8 +1283,12 @@ export interface WorkScheduleResponse {
   };
   scan_hold: ScanHold | null;
   older_hold: OlderHold | null;
-  groups: Array<{ group_id: DecimalId; group_name: string; cadence: ScanCadenceDto | null;
-    read_back: GroupReadBackDto | null; reading_older: boolean; keep_days: number | null }>;
+  /** Whether newsgroups without their own setting refresh by themselves. */
+  auto_refresh: boolean;
+  /** Empty while the newsgroups take turns. */
+  crawl_order: DecimalId[];
+  /** The followed newsgroups, in crawl order. */
+  groups: GroupScheduleDto[];
   connections: Array<{ endpoint_id: DecimalId; load: { active: number; waiting: number; active_limit: number; hard_cap: number } }>;
   prefetch: { hold: PrefetchHold | null; ready_files: number; ready_bytes: number; used: number; unused: number };
   now_utc: number;

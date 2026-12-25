@@ -16,7 +16,7 @@ The rail groups its entries as shown below. Entries with a key keep `Alt+1`…`A
 |---|---|---|---|
 | `Alt+1` | **Home** | Home | Overview: provider, group, crawl and download status cards, the next setup step, recent jobs, saved-view counts and quick links. |
 | `Alt+2` | **Discover** | Discover | Find, inspect and act on media. Photos, Videos, Archives and Unidentified tabs. Sets/Files projection. Group by Sender, Subject pattern, Sequence or Date. Grid, Gallery, Details and Threaded view toggles with thumbnail size. Filter pills, sort, applied chips, hierarchy, pagination, bulk selection, File Details, Set Inspector, Media Viewer, slideshow and archive members. |
-| `Alt+3` | **Groups** | Groups | Group inventory, followed state, provider picker, Add a group by name, Crawl now and Browse. |
+| `Alt+3` | **Groups** | Groups | Your groups: one row per newsgroup, whose head opens its files, with the combined progress, Start or Stop, and Settings; crawl order. Find groups: Add a group by name, and the list of the providers. |
 | — | **Photos**, **Videos**, **Archives** | Photos / Videos / Archives | The Discover surface preset to one content type, without the content tabs. |
 | `Alt+4` | **Saved views** | Saved views | Saved searches, Bookmarks and Virtual scopes. |
 | `Alt+5` | **Queue** | Queue | Running/queued/paused/failed/completed counts. All jobs and Download jobs filters, measured progress, pause/resume/cancel, errors and Job Details with supplemental NZB. |
@@ -96,6 +96,11 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 |---|---|---|
 | `listGroups` | `GET /groups` | Newsgroups, Browse scope picker, group counts and optional prune group. |
 | `createGroup` | `POST /groups` | Add a group by name with `endpoint_id`, `group_name`, `followed:true`. Keep returned `group` and `epoch_id`. |
+| `getWorkSchedule` | `GET /automation/schedule` | Default refresh, holds and pauses in Settings → Automation. On Groups: settings, crawl order and what was read at each provider. |
+| `updateGroupRefresh` | `PUT /automation/groups/{groupId}` | Groups → Settings. A field that is null follows the default. |
+| `startGroup` | `POST /automation/groups/{groupId}/start` | Groups → Start. Ends the stop of the group, resumes its paused crawls and reads until it is covered. |
+| `pauseWork` | `POST /automation/pause` | Groups → Stop, and the pauses in Settings → Automation. |
+| `updateCrawlOrder` | `PUT /automation/crawl-order` | Groups → Crawl order. An empty list lets the groups take turns. |
 | `listProviders` | `GET /providers` | Provider settings, group provider picker and configured count. |
 | `createProvider` | `POST /providers` | Add Provider. Reconcile returned provider and credential-lock state. |
 | `testProviderDraft` | `POST /providers/test` | Test the entered provider settings before saving. Nothing is stored. |
@@ -103,7 +108,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `deleteProvider` | `DELETE /providers/{endpointId}` | Confirm Remove provider. Report `deleted` or `disabled_in_use`, then refresh. |
 | `listProviderStats` | `GET /providers/stats` | Providers → Contribution → Refresh Activity. |
 | `listJobs` | `GET /jobs` | Transfers → All jobs and footer counts. |
-| `enqueueJob` | `POST /jobs` | Newsgroups → Crawl Now uses `header_crawl`. Sets → Queue Grouping Job uses `grouping_refresh`. |
+| `enqueueJob` | `POST /jobs` | Groups → Settings → Crawl a part of it uses `header_crawl`. Sets → Queue Grouping Job uses `grouping_refresh`. |
 | `pauseJob` | `POST /jobs/{jobId}/pause` | Pause queued/running job; reconcile `changed` and returned `job`. |
 | `resumeJob` | `POST /jobs/{jobId}/resume` | Resume paused job. |
 | `cancelJob` | `POST /jobs/{jobId}/cancel` | Confirm Cancel Job for a queued/running/paused job. |

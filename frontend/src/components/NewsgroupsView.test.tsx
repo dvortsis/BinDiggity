@@ -2,7 +2,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "../api";
-import type { DirectoryGroupEntryDto, DirectorySearchPageDto, NewsgroupDto, ProviderDto } from "../contracts";
+import type { DirectoryGroupEntryDto, DirectorySearchPageDto, DurableJobDto, NewsgroupDto, ProviderDto, WorkScheduleResponse } from "../contracts";
+import { workSchedule } from "../test-fixtures";
 import { NewsgroupsView } from "./NewsgroupsView";
 
 const group: NewsgroupDto = { group_id: "7", group_name: "alt.photos", followed: true };
@@ -24,10 +25,14 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function mount(client: ApiClient, catalogGroup = group) {
+const crawlJob = (state: DurableJobDto["state"], done: number, total: number | null, group_id = "7", kind: DurableJobDto["kind"] = "header_crawl"): DurableJobDto => ({
+  job_id: `${group_id}-${state}-${done}`, kind, state, payload_json: JSON.stringify({ group_id }), dedupe_key: null, attempts: 0, max_attempts: 3,
+  failure_class: null, last_error: null, progress_done: done, progress_total: total, created_at_utc: 1, updated_at_utc: 1 });
+
+function mount(client: ApiClient, catalogGroup: NewsgroupDto | NewsgroupDto[] = group, jobs: DurableJobDto[] = []) {
   const callbacks = { refresh: vi.fn(), onJobChanged: vi.fn(), onGroupRemoved: vi.fn(), onStatus: vi.fn(),
-    onBrowse: vi.fn(), onProviders: vi.fn(), onTransfers: vi.fn() };
-  act(() => root.render(<NewsgroupsView {...callbacks} client={client} groups={[catalogGroup]} providers={[provider]} error="" />));
+    onBrowse: vi.fn(), onProviders: vi.fn(), onTransfers: vi.fn(), onSettings: vi.fn() };
+  act(() => root.render(<NewsgroupsView {...callbacks} client={client} groups={[catalogGroup].flat()} providers={[provider]} jobs={jobs} error="" />));
   return callbacks;
 }
 function button(name: string) {
@@ -36,6 +41,12 @@ function button(name: string) {
   return element;
 }
 async function click(name: string) { await act(async () => button(name).click()); }
+function labelled(name: string) {
+  const element = host.querySelector<HTMLElement>(`[aria-label="${name}"]`);
+  if (!element) throw new Error("Missing " + name);
+  return element;
+}
+async function press(name: string) { await act(async () => labelled(name).click()); }
 function checkbox(name: string) {
   const label = Array.from(host.querySelectorAll("label")).find(l => l.textContent?.trim() === name);
   if (!(label?.control instanceof HTMLInputElement)) throw new Error("Missing checkbox " + name);
@@ -71,7 +82,7 @@ async function openCrawlOptions(followed = true) {
     state: "queued", payload_json: "{}", dedupe_key: null, attempts: 0, max_attempts: 3,
     failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
   const callbacks = mount(client, { ...group, followed });
-  await click("Crawl…");
+  await click("Settings");
   return { create, enqueue, estimate, callbacks };
 }
 
@@ -95,7 +106,7 @@ it("says why the size of a crawl is unknown", async () => {
   const client = new ApiClient();
   vi.spyOn(client, "estimateCrawl").mockRejectedValue(new ApiError(503, "Offline mode is on. Turn it off, then try again."));
   mount(client, group);
-  await click("Crawl…");
+  await click("Settings");
   await act(async () => { await new Promise(done => setTimeout(done, 550)); });
   expect(host.textContent).toContain("The size is unknown. Offline mode is on.");
 });
@@ -316,29 +327,177 @@ it("pages directory results and returns to the first page when filtering", async
   expect(button("Previous").disabled).toBe(true);
 });
 
-it("follows and crawls using the epoch returned for the group's available provider", async () => {
+it("follows a group at its available provider and starts it everywhere", async () => {
   const client = new ApiClient();
-  vi.spyOn(client, "estimateCrawl").mockResolvedValue(small);
   vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [{ ...entry, group_id: null, endpoint_ids: ["4", "3"] }],
     total: 1, last_synced_utc: null });
   const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: "18" });
-  const enqueue = vi.spyOn(client, "enqueueJob").mockResolvedValue({ job_id: "19", kind: "header_crawl",
-    state: "queued", payload_json: "{}", dedupe_key: null, attempts: 0, max_attempts: 3,
-    failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
+  const start = vi.spyOn(client, "startGroup").mockResolvedValue(workSchedule);
   const callbacks = mount(client);
   await click("Find groups");
-  await click("Follow and crawl");
+  await press("Follow and start alt.photos");
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: group.group_name, followed: true });
-  expect(enqueue).toHaveBeenCalledWith({ kind: "header_crawl", payload: { ...crawlIds, refresh: true } });
+  expect(start).toHaveBeenCalledWith("7");
   expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
-  await click("Show the crawl in Queue");
-  expect(callbacks.onTransfers).toHaveBeenCalledWith("19");
+  expect(callbacks.onStatus).toHaveBeenCalledWith("Crawling alt.photos. Its progress is under Your groups.");
+});
+
+it("adds a group by its name under Find groups only", async () => {
+  const client = new ApiClient();
+  vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [], total: 0, last_synced_utc: null });
+  const create = vi.spyOn(client, "createGroup").mockResolvedValue({ group, epoch_id: "18" });
+  const callbacks = mount(client);
+  expect(host.textContent).not.toContain("Add a group by name");
+  await click("Find groups");
+  expect(host.textContent).toContain("Add a group by name");
+  const name = host.querySelector<HTMLInputElement>('input[name="group"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "alt.photos");
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click("Follow");
+  expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: "alt.photos", followed: true });
+  await click("Browse alt.photos");
+  expect(callbacks.onBrowse).toHaveBeenCalledWith("7");
+});
+
+function withSchedule(client: ApiClient, change: Partial<WorkScheduleResponse> = {}) {
+  vi.spyOn(client, "getWorkSchedule").mockResolvedValue({ ...workSchedule, ...change });
+}
+const plan = workSchedule.groups[0];
+const settle = () => act(async () => {});
+
+it("opens the files of a group from its header", async () => {
+  const callbacks = mount(new ApiClient());
+  await click("Browse alt.photos");
+  expect(callbacks.onBrowse).toHaveBeenCalledWith("7");
+});
+
+it("shows all crawls of a group as one and stops them together", async () => {
+  const client = new ApiClient();
+  withSchedule(client);
+  let answer = () => {};
+  const stop = vi.spyOn(client, "pauseWork").mockImplementation(() => new Promise(done => { answer = () => done({ ...workSchedule,
+    schedule: { ...workSchedule.schedule, groups: { "7": { until_utc: null } } } }); }));
+  const callbacks = mount(client, group, [crawlJob("running", 100, 1000), crawlJob("running", 200, 1000), crawlJob("queued", 0, null),
+    crawlJob("running", 5, 10, "8"), crawlJob("running", 7, 10, "7", "file_download")]);
+  await settle();
+  const status = host.querySelector(".group-status")!;
+  expect(status.textContent).toContain("15%, 300 of 2,000 headers");
+  expect(status.textContent).toContain("1 crawl waiting");
+  expect(status.querySelector("progress")!.value).toBe(15);
+  await press("Stop alt.photos");
+  expect(stop).toHaveBeenCalledWith({ scope: "group", id: "7" }, null);
+  expect(labelled("Stop alt.photos").textContent).toBe("Stopping…");
+  await act(async () => answer());
+  expect(callbacks.onJobChanged).toHaveBeenCalledOnce();
+});
+
+it("starts a stopped group and says why a started one waits", async () => {
+  const client = new ApiClient();
+  withSchedule(client, { schedule: { ...workSchedule.schedule, groups: { "7": { until_utc: null } } } });
+  const start = vi.spyOn(client, "startGroup").mockResolvedValue({ ...workSchedule, scan_hold: "low_disk", groups: [{ ...plan, started: true }] });
+  mount(client);
+  await settle();
+  expect(host.querySelector(".group-status")!.textContent).toBe("Stopped");
+  await press("Start alt.photos");
+  expect(start).toHaveBeenCalledWith("7");
+  expect(host.querySelector(".group-status")!.textContent).toBe("Stopped because the disk is almost full.");
+  labelled("Stop alt.photos");
+});
+
+it("stops one group for the chosen time and starts it again (AID-018)", async () => {
+  const client = new ApiClient();
+  withSchedule(client);
+  const stop = vi.spyOn(client, "pauseWork").mockResolvedValue({ ...workSchedule,
+    schedule: { ...workSchedule.schedule, groups: { "7": { until_utc: 1_700_003_600 } } } });
+  const start = vi.spyOn(client, "startGroup").mockResolvedValue({ ...workSchedule, groups: [{ ...plan, started: true }] });
+  mount(client);
+  await settle();
+  await click("Settings");
+  await act(async () => {
+    const lengths = labelled("Stop alt.photos for a while") as HTMLSelectElement;
+    lengths.value = "60";
+    lengths.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(stop).toHaveBeenCalledWith({ scope: "group", id: "7" }, 60);
+  expect(host.querySelector(".group-status")!.textContent).toMatch(/^Stopped until .+/);
+  await press("Start alt.photos");
+  expect(start).toHaveBeenCalledWith("7");
+  expect(host.querySelector(".group-status")!.textContent).toBe("Starting");
+});
+
+it("joins how far each provider was read, and names the one that failed", async () => {
+  const read_back = { epoch_id: "3", reached: "more" as const, covered: 420, articles: 1000,
+    oldest_post_utc: null, keep_days: null, updated_utc: 1_700_000_000 };
+  const cadence = { interval_secs: 900, next_due_utc: 1, last_completed_utc: 1, last_new_articles: 3, error_streak: 1 };
+  const client = new ApiClient();
+  withSchedule(client, { groups: [{ ...plan, sources: [
+    { endpoint_id: "3", cadence: cadence as never, read_back, reading_older: false },
+    { endpoint_id: "4", cadence: null, read_back: { ...read_back, covered: 80 }, reading_older: false }] }] });
+  mount(client);
+  await settle();
+  const status = host.querySelector(".group-status")!;
+  expect(status.textContent).toContain("25% read, at 2 providers together");
+  expect(status.textContent).toContain("The last crawl from Primary failed");
+  await click("Settings");
+  const sources = host.querySelector(".group-sources")!;
+  expect(sources.textContent).toContain("Read, 42% of the newsgroup");
+  expect(sources.textContent).toContain("Read, 8% of the newsgroup");
+});
+
+it("follows the defaults until a group gets its own settings", async () => {
+  const client = new ApiClient();
+  withSchedule(client);
+  const save = vi.spyOn(client, "updateGroupRefresh").mockImplementation(async (_, settings) => ({ ...workSchedule, groups: [{ ...plan, settings }] }));
+  const callbacks = mount(client);
+  await settle();
+  await click("Settings");
+  const choose = (label: string) => Array.from(host.querySelectorAll("label")).find(l => l.firstChild?.textContent === label)!.control as HTMLSelectElement;
+  expect(choose("Automatic refresh").selectedOptions[0].textContent).toBe("Default (on)");
+  expect(choose("Headers per refresh").selectedOptions[0].textContent).toBe("Default (500,000)");
+  await click("default refresh");
+  expect(callbacks.onSettings).toHaveBeenCalledWith("Automation");
+  const nothing = { auto_refresh: null, headers_per_refresh: null, read_older: null };
+  await act(async () => changeCrawlOption("Automatic refresh", "off"));
+  expect(save).toHaveBeenLastCalledWith("7", { ...nothing, auto_refresh: false });
+  changeCrawlOption("Headers per refresh", "own");
+  changeCrawlOption("Number of headers", "10");
+  expect(button("Save").disabled).toBe(true);
+  changeCrawlOption("Number of headers", "20000");
+  await click("Save");
+  expect(save).toHaveBeenLastCalledWith("7", { ...nothing, auto_refresh: false, headers_per_refresh: { most: 20000 } });
+  await click("Use the defaults");
+  expect(save).toHaveBeenLastCalledWith("7", nothing);
+  expect(host.textContent).toContain("These follow the");
+});
+
+it("puts the groups in crawl order and lets them take turns again", async () => {
+  const client = new ApiClient();
+  const groups = ["7", "8", "9"].map(id => ({ group_id: id, group_name: "alt.g" + id, followed: true }));
+  withSchedule(client, { crawl_order: [] });
+  const order = vi.spyOn(client, "updateCrawlOrder").mockImplementation(async crawl_order => ({ ...workSchedule, crawl_order }));
+  mount(client, groups);
+  await settle();
+  await click("Crawl order…");
+  await press("Move alt.g8 up");
+  expect(order).toHaveBeenLastCalledWith(["8", "7", "9"]);
+  expect(document.activeElement).toBe(labelled("Move alt.g8 down"));
+  await press("Move alt.g9 to the top");
+  expect(order).toHaveBeenLastCalledWith(["9", "8", "7"]);
+  expect(Array.from(host.querySelectorAll(".order-list strong"), e => e.textContent)).toEqual(["alt.g9", "alt.g8", "alt.g7"]);
+  await click("Done");
+  expect(Array.from(host.querySelectorAll(".group-place"), e => e.textContent)).toEqual(["1", "2", "3"]);
+  await click("Crawl order…");
+  await click("Take turns instead");
+  expect(order).toHaveBeenLastCalledWith([]);
 });
 
 it("unfollows a group and offers a working standalone Undo", async () => {
   const client = new ApiClient();
   const follow = vi.spyOn(client, "setGroupFollowed").mockResolvedValue(group);
   const { refresh } = mount(client);
+  await click("Settings");
   await click("Unfollow");
   expect(follow).toHaveBeenLastCalledWith("7", false);
   expect(host.textContent).toContain("Unfollowed alt.photos");
@@ -363,6 +522,7 @@ it("reviews exact removal metrics and confirms with both deletion options off by
       deleted_sets: 3, shared_files_preserved: 4, deleted_file_ids: [], deleted_local_paths: [],
       meta: { semantic_version: 1, catalog_revision: 2, policy_generation: 1 } });
     const callbacks = mount(client);
+    await click("Settings");
     await click("Remove…");
     expect(plan).toHaveBeenCalledWith("7");
     expect(remove).not.toHaveBeenCalled();

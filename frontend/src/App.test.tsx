@@ -1916,7 +1916,7 @@ describe("provider and newsgroup configuration", () => {
     const root = mountApp(new ApiClient());
     await flushAsync();
     const view = await openSection(root, "Groups");
-    await clickAndFlush(button(view, "Crawl…"));
+    await clickAndFlush(button(view, "Settings"));
     await clickAndFlush(button(view, "Crawl now"));
     expect(view.textContent).toContain("Retry crawl");
     await clickAndFlush(button(view, "Crawl now"));
@@ -1927,7 +1927,7 @@ describe("provider and newsgroup configuration", () => {
     expect(posts.filter(([url]) => url.endsWith("/jobs")).map(([, init]) => JSON.parse(String(init.body)).payload))
       .toEqual([payload, payload]);
   });
-  it("manages write-only credentials, follows a group, queues its epoch, and handles both removal outcomes", async () => {
+  it("manages write-only credentials, follows and starts a group, and handles both removal outcomes", async () => {
     const client = new ApiClient();
     let providers: ProviderDto[] = [];
     const groups: {group_name: string; group_id: string; followed: boolean}[] = [];
@@ -1944,7 +1944,8 @@ describe("provider and newsgroup configuration", () => {
         groups.push({group_name: JSON.parse(String(init.body)).group_name, group_id: "7", followed: true});
         return Response.json({group: groups[0], epoch_id: "8"});
       }
-      if (url.endsWith("/jobs") && init.method === "POST") return Response.json({job_id: "88"});
+      if (url.endsWith("/start")) return Response.json(workSchedule);
+      if (url.includes("/groups/directory")) return Response.json({ items: [], total: 0, last_synced_utc: null });
       if (init.method === "DELETE") {
         const inUse = providers[0].role !== "disabled";
         providers = inUse ? [{ ...providers[0], role: "disabled" }] : [];
@@ -1987,16 +1988,17 @@ describe("provider and newsgroup configuration", () => {
     expect(confirmed.headers).toMatchObject({"X-CSRF-Token": "active"});
     expect(view.textContent).toContain("None");
     await openSection(root, "Groups");
+    await clickAndFlush(Array.from(view.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(tab => tab.textContent === "Find groups")!);
     setFieldValue(input(view, "group"), "alt.test");
     await clickAndFlush(button(view, "Follow"));
-    await clickAndFlush(button(view, "Crawl now"));
+    await clickAndFlush(button(view, "Start"));
     const bodyFor = (path: string) => JSON.parse(String(fetchMock.mock.calls.find(([url, init]) =>
       url === path && init.method === "POST")![1].body));
     expect(bodyFor("/api/v1/groups")).toEqual({ endpoint_id: "5", group_name: "alt.test", followed: true });
     await clickAndFlush(button(view, "Browse alt.test"));
     expect(JSON.parse(String(fetchMock.mock.calls.filter(([url]) => url.endsWith("/query")).at(-1)![1].body)).ast.scope).toEqual({scope: "group", value: "7"});
     await openSection(root, "Settings", "Providers");
-    expect(bodyFor("/api/v1/jobs")).toEqual({ kind: "header_crawl", payload: { group_name: "alt.test", group_id: "7", epoch_id: "8", refresh: true } });
+    expect(bodyFor("/api/v1/automation/groups/7/start")).toEqual({});
     await clickAndFlush(button(view, "Remove"));
     expect(fetchMock.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(0);
     await clickAndFlush(button(view, "Confirm Remove provider"));

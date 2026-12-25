@@ -13,8 +13,10 @@ use bindiggity_engine::jobs::adaptive::{
 };
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::crawl::DEFAULT_INITIAL_CRAWL_WINDOW;
+use bindiggity_engine::jobs::group_crawl::GroupCrawls;
 use bindiggity_engine::jobs::schedule::{
-    FollowedGroup, HoldReason, ScheduleStore, UNLIMITED_PART, WorkSchedule,
+    FollowedGroup, GroupReadBack, HoldReason, ScanTarget, ScheduleStore, UNLIMITED_PART,
+    WorkSchedule,
 };
 use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
 use bindiggity_engine::nntp::{Pool, PoolLoad};
@@ -39,6 +41,9 @@ const SCAN_ATTEMPTS: i64 = 3;
 pub enum ScanHold {
     PauseAll,
     Offline,
+    /// All automatic work is switched off.
+    AutomationOff,
+    /// Newsgroups do not refresh by default. Those with their own setting still can.
     SwitchedOff,
     OptionalPaused,
     QuietHours,
@@ -82,9 +87,9 @@ fn normalized_bytes(bytes: u64, window: Duration) -> u64 {
 struct Inner {
     started: Instant,
     started_utc: i64,
-    scans: HashMap<GroupId, Tracked>,
+    scans: HashMap<ScanTarget, Tracked>,
     /// The last scan failed or was cancelled: older posts wait for the next regular scan.
-    unsettled: HashSet<GroupId>,
+    unsettled: HashSet<ScanTarget>,
     tuned: HashMap<ProviderEndpointId, Tuned>,
     next_sample: Duration,
 }
@@ -128,7 +133,10 @@ impl Scheduler {
             }
             last_error = error;
             let wake = tokio::time::Instant::now() + TICK;
-            while !stopping.load(Ordering::Acquire) && tokio::time::Instant::now() < wake {
+            while !stopping.load(Ordering::Acquire)
+                && tokio::time::Instant::now() < wake
+                && !scheduler.state.scan_now.swap(false, Ordering::AcqRel)
+            {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
@@ -300,42 +308,65 @@ impl Scheduler {
         Ok((waiting > MAX_WAITING_GROUPING).then_some(ScanHold::Backlog))
     }
 
-    fn scan_hold(
-        &self,
-        schedule: &WorkSchedule,
-        wall_utc: i64,
-    ) -> Result<Option<ScanHold>, ContractError> {
-        if let Some(hold) = scan_policy_hold(&self.state, schedule, wall_utc)? {
-            return Ok(Some(hold));
-        }
-        self.storage_hold()
-    }
-
     fn scan(&self, inner: &mut Inner, now_utc: i64, wall_utc: i64) -> Result<(), ContractError> {
         let state = &self.state;
         let store = ScheduleStore(&state.catalog);
-        let mut cadence = store.load_cadence()?;
-        let before = cadence.clone();
-        self.record_finished(inner, &mut cadence, now_utc)?;
-
         let groups = store.followed_groups()?;
-        let followed: HashSet<_> = groups.iter().map(|g| g.group_id).collect();
-        cadence.retain(|id, _| followed.contains(id));
-        for group in &groups {
+        let storage_hold = self.storage_hold()?;
+        // Someone who stops a newsgroup or changes its settings waits for this, so that no scan
+        // starts from what applied before.
+        let _changing = state.schedule_changes.lock().expect("schedule lock");
+        let mut cadence = store.load_cadence()?;
+        let cadence_before = cadence.clone();
+        let mut crawls = store.load_group_crawls()?;
+        let crawls_before = crawls.clone();
+        let schedule = store.load()?;
+        let targets: Vec<_> = groups.iter().flat_map(targets_of).collect();
+        let known: HashSet<_> = targets.iter().map(|t| t.target).collect();
+        cadence.retain(|target, _| known.contains(target));
+        for target in &known {
             cadence
-                .entry(group.group_id)
+                .entry(*target)
                 .or_insert_with(|| ScanCadence::new(now_utc));
         }
+        let plan = ScanPlan {
+            auto_default: Coordinator(&state.catalog).is_switch_enabled("auto_crawl")?,
+            read_back: store.load_read_back()?,
+            keep_days: state.catalog.keep_days()?,
+            older_fits: room_for_history(state.catalog.volume_free_bytes()?),
+            schedule,
+            now_utc,
+        };
+        self.record_finished(inner, &mut cadence, &mut crawls, &plan)?;
+        crawls.keep_started(|group_id, endpoint_id| {
+            known.contains(&ScanTarget {
+                group_id,
+                endpoint_id,
+            })
+        });
 
-        let schedule = store.load()?;
-        let hold = self.scan_hold(&schedule, wall_utc)?;
-        let started = if hold.is_none() {
-            self.start_due(inner, &groups, &cadence, &schedule, now_utc)?
+        let policy_hold = scan_policy_hold(state, &plan.schedule, wall_utc)?;
+        let hold = policy_hold.or(storage_hold);
+        // What someone starts is not held by quiet hours or by switches for automatic work.
+        let started_hold = policy_hold
+            .filter(|hold| {
+                !matches!(
+                    hold,
+                    ScanHold::AutomationOff | ScanHold::OptionalPaused | ScanHold::QuietHours
+                )
+            })
+            .or(storage_hold);
+        let started = if hold.is_none() || (started_hold.is_none() && !crawls.started.is_empty()) {
+            self.start_due(inner, &targets, &cadence, &crawls, &plan, hold.is_none())?
         } else {
             0
         };
-        if cadence != before {
+        if cadence != cadence_before {
             store.save_cadence(&cadence)?;
+        }
+        if crawls != crawls_before {
+            store.save_group_crawls(&crawls)?;
+            state.events.publish("automation_updated", json!({}));
         }
         if started > 0 {
             state.jobs_runner.notify();
@@ -347,12 +378,14 @@ impl Scheduler {
     fn record_finished(
         &self,
         inner: &mut Inner,
-        cadence: &mut BTreeMap<GroupId, ScanCadence>,
-        now_utc: i64,
+        cadence: &mut BTreeMap<ScanTarget, ScanCadence>,
+        crawls: &mut GroupCrawls,
+        plan: &ScanPlan,
     ) -> Result<(), ContractError> {
         let catalog = &self.state.catalog;
+        let now_utc = plan.now_utc;
         let mut finished = Vec::new();
-        for (group_id, scan) in &inner.scans {
+        for (target, scan) in &inner.scans {
             let outcome = match JobStore(catalog).get(scan.job_id)?.map(|job| job.state) {
                 Some(JobState::Queued | JobState::Running | JobState::Paused) => continue,
                 Some(JobState::Succeeded) => {
@@ -372,16 +405,28 @@ impl Scheduler {
                 Some(JobState::Failed) => ScanOutcome::Failed,
                 Some(JobState::Cancelled) | None => ScanOutcome::Interrupted,
             };
-            finished.push((*group_id, scan.early, outcome));
+            finished.push((*target, scan.early, scan.epoch_id, outcome));
         }
-        for (group_id, early, outcome) in finished {
-            inner.scans.remove(&group_id);
-            if matches!(outcome, ScanOutcome::Completed { .. }) {
-                inner.unsettled.remove(&group_id);
+        for (target, early, epoch, outcome) in finished {
+            inner.scans.remove(&target);
+            let completed = matches!(outcome, ScanOutcome::Completed { .. });
+            if completed {
+                inner.unsettled.remove(&target);
             } else {
-                inner.unsettled.insert(group_id);
+                inner.unsettled.insert(target);
             }
-            if let Some(cadence) = cadence.get_mut(&group_id) {
+            // A newsgroup that refreshes by itself goes on without having been started.
+            let refresh = crawls.refresh(target.group_id, &plan.schedule, plan.auto_default);
+            let more = completed
+                && !refresh.auto_refresh
+                && refresh.read_older
+                && plan.read_back.get(&epoch).is_none_or(|read| {
+                    let limited = refresh.headers_per_refresh.is_some();
+                    read.next_due_utc(plan.kept(target.group_id), limited)
+                        .is_some()
+                });
+            crawls.provider_read(target.group_id, target.endpoint_id, more);
+            if let Some(cadence) = cadence.get_mut(&target) {
                 match outcome {
                     ScanOutcome::Completed { new_articles } if early => {
                         cadence.record_early(now_utc, new_articles);
@@ -393,54 +438,74 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Queues what is due. Without `automatic`, only crawls that someone started.
     fn start_due(
         &self,
         inner: &mut Inner,
-        groups: &[FollowedGroup],
-        cadence: &BTreeMap<GroupId, ScanCadence>,
-        schedule: &WorkSchedule,
-        now_utc: i64,
+        targets: &[Source],
+        cadence: &BTreeMap<ScanTarget, ScanCadence>,
+        crawls: &GroupCrawls,
+        plan: &ScanPlan,
+        automatic: bool,
     ) -> Result<usize, ContractError> {
         let state = &self.state;
         let store = ScheduleStore(&state.catalog);
-        let read_older = older_hold(state, schedule)?.is_none();
-        let limited = schedule.headers_per_refresh.is_some();
-        let (read_back, keep_days) = if read_older {
-            (store.load_read_back()?, state.catalog.keep_days()?)
-        } else {
-            Default::default()
-        };
-        let kept = |id: &GroupId| keep_days.get(id).copied();
+        let now_utc = plan.now_utc;
+        let pools: Vec<_> = state
+            .media_coordinator
+            .background_pools()
+            .iter()
+            .map(|pool| pool.endpoint_id())
+            .collect();
         // Due for new posts, or for the next part of the older ones: since when, and which.
         let mut due = Vec::new();
-        for group in groups {
-            let id = group.group_id;
-            if inner.scans.contains_key(&id) || schedule.group_paused(id, now_utc) {
+        for source in targets {
+            let target = source.target;
+            let id = target.group_id;
+            if inner.scans.contains_key(&target)
+                || !pools.contains(&target.endpoint_id)
+                || plan.schedule.group_paused(id, now_utc)
+            {
                 continue;
             }
-            let Some(cadence) = cadence.get(&id) else {
+            let Some(cadence) = cadence.get(&target) else {
                 continue;
             };
-            let older = match read_back.get(&id) {
-                _ if !read_older || inner.unsettled.contains(&id) => None,
-                Some(read) if read.is_due(kept(&id), limited, now_utc) => {
-                    read.next_due_utc(kept(&id), limited)
+            let refresh = crawls.refresh(id, &plan.schedule, plan.auto_default);
+            let started = crawls.started.get(&id);
+            let first = started.is_some_and(|s| s.first.contains(&target.endpoint_id));
+            let more = started.is_some_and(|s| s.more.contains(&target.endpoint_id));
+            let regular = automatic && refresh.auto_refresh;
+            if !(regular || first || more) {
+                continue;
+            }
+            let limited = refresh.headers_per_refresh.is_some();
+            let read_older = refresh.read_older && plan.older_fits;
+            let read = source.epoch.and_then(|epoch| plan.read_back.get(&epoch));
+            let older = match read {
+                _ if !read_older || inner.unsettled.contains(&target) => None,
+                Some(read) if read.is_due(plan.kept(id), limited, now_utc) => {
+                    read.next_due_utc(plan.kept(id), limited)
                 }
                 Some(_) => None,
                 // Another group was reading older posts when this one was first scanned.
                 None => cadence.last_completed_utc,
             };
-            let new = cadence.is_due(now_utc).then_some(cadence.next_due_utc);
+            let new = if first {
+                Some(0)
+            } else {
+                (regular && cadence.is_due(now_utc)).then_some(cadence.next_due_utc)
+            };
             if let Some(since) = new.into_iter().chain(older).min() {
-                due.push((since, new.is_some(), group));
+                due.push((crawls.rank(id), since, new.is_some(), source, refresh));
             }
         }
         if due.is_empty() {
             return Ok(0);
         }
-        due.sort_by_key(|&(since, ..)| since);
+        due.sort_by_key(|&(rank, since, ..)| (rank, since));
 
-        let mut automatic: HashMap<ProviderEndpointId, usize> = HashMap::new();
+        let mut running: HashMap<ProviderEndpointId, usize> = HashMap::new();
         let mut history = HashSet::new();
         // One crawl at a time reads older posts, so that new ones and crawls that someone
         // starts find room next to it.
@@ -452,34 +517,29 @@ impl Scheduler {
             }
             if let Some(endpoint) = scan.endpoint_id {
                 if scan.automatic {
-                    *automatic.entry(endpoint).or_default() += 1;
+                    *running.entry(endpoint).or_default() += 1;
                 } else if scan.history {
                     history.insert(endpoint);
                 }
                 if scan.older || scan.history {
                     reading_older.insert(endpoint);
                 }
-            }
-            // A scan someone started covers the same new articles.
-            if !scan.history && !scan.automatic {
-                scanning.extend(scan.group_id);
+                // A scan someone started covers the same new articles.
+                if !scan.history && !scan.automatic {
+                    scanning.extend(scan.group_id.map(|group_id| ScanTarget {
+                        group_id,
+                        endpoint_id: endpoint,
+                    }));
+                }
             }
         }
-        let pools: Vec<_> = state
-            .media_coordinator
-            .background_pools()
-            .iter()
-            .map(|pool| pool.endpoint_id())
-            .collect();
-        let mut started = 0;
-        for (_, new_due, group) in due {
-            if scanning.contains(&group.group_id) {
+        let mut queued = 0;
+        for (_, _, new_due, source, refresh) in due {
+            let endpoint = source.target.endpoint_id;
+            if scanning.contains(&source.target) {
                 continue;
             }
-            let Some(&endpoint) = pools.iter().find(|id| group.endpoint_ids.contains(id)) else {
-                continue;
-            };
-            let running = automatic.entry(endpoint).or_default();
+            let running = running.entry(endpoint).or_default();
             let allowed = if history.contains(&endpoint) {
                 1
             } else {
@@ -488,24 +548,35 @@ impl Scheduler {
             if *running >= allowed {
                 continue;
             }
-            let (group_id, epoch_id) =
-                state
-                    .catalog
-                    .ensure_followed_newsgroup(endpoint, &group.group_name, true)?;
-            let older = read_older
+            let group_id = source.target.group_id;
+            // Only the first crawl at a provider has to write here, and wait for that.
+            let epoch_id = match source.epoch {
+                Some(epoch) => epoch,
+                None => {
+                    let ensure = state.catalog.ensure_followed_newsgroup(
+                        endpoint,
+                        source.group_name,
+                        true,
+                    )?;
+                    ensure.1
+                }
+            };
+            let older = refresh.read_older
+                && plan.older_fits
                 && !reading_older.contains(&endpoint)
-                && read_back
-                    .get(&group_id)
-                    .is_none_or(|read| read.wants_older(epoch_id, kept(&group_id), now_utc));
+                && plan
+                    .read_back
+                    .get(&epoch_id)
+                    .is_none_or(|read| read.wants_older(plan.kept(group_id), now_utc));
             if !older && !new_due {
                 continue;
             }
-            let size = schedule.headers_per_refresh.unwrap_or(self.unlimited_part);
+            let size = refresh.headers_per_refresh.unwrap_or(self.unlimited_part);
             let next_article = state.catalog.next_new_crawl_start(epoch_id)?;
             let request = json!({
                 "group_id": group_id,
                 "epoch_id": epoch_id,
-                "group_name": group.group_name,
+                "group_name": source.group_name,
                 "direction": "forward",
                 // Read on its own for a new group, or when the last scan is hopelessly far behind.
                 "initial_window": DEFAULT_INITIAL_CRAWL_WINDOW.min(size),
@@ -515,11 +586,11 @@ impl Scheduler {
             let job_id = JobStore(&state.catalog).enqueue(
                 JobKind::HeaderCrawl,
                 &request.to_string(),
-                Some(&ScheduleStore::auto_scan_key(group_id)),
+                Some(&ScheduleStore::auto_scan_key(source.target)),
                 SCAN_ATTEMPTS,
             )?;
             inner.scans.insert(
-                group_id,
+                source.target,
                 Tracked {
                     job_id,
                     epoch_id,
@@ -532,16 +603,52 @@ impl Scheduler {
                 reading_older.insert(endpoint);
             }
             *running += 1;
-            started += 1;
+            queued += 1;
             state
                 .events
                 .publish("job_updated", json!({"job_id":job_id,"state":"queued"}));
         }
-        Ok(started)
+        Ok(queued)
     }
 }
 
-/// The settings that stop automatic scans, without looking at the disk or the backlog.
+/// A newsgroup at one provider, with the active numbering when there is one.
+struct Source<'a> {
+    target: ScanTarget,
+    epoch: Option<EpochId>,
+    group_name: &'a str,
+}
+
+fn targets_of(group: &FollowedGroup) -> impl Iterator<Item = Source<'_>> {
+    group.sources.iter().map(|&(endpoint_id, epoch)| Source {
+        target: ScanTarget {
+            group_id: group.group_id,
+            endpoint_id,
+        },
+        epoch,
+        group_name: &group.group_name,
+    })
+}
+
+/// What one pass goes by.
+struct ScanPlan {
+    schedule: WorkSchedule,
+    /// Whether newsgroups without their own setting refresh by themselves.
+    auto_default: bool,
+    read_back: BTreeMap<EpochId, GroupReadBack>,
+    keep_days: BTreeMap<GroupId, u32>,
+    /// The drive has room for older posts.
+    older_fits: bool,
+    now_utc: i64,
+}
+
+impl ScanPlan {
+    fn kept(&self, group: GroupId) -> Option<u32> {
+        self.keep_days.get(&group).copied()
+    }
+}
+
+/// The settings that stop all automatic scans, without looking at the disk or the backlog.
 fn scan_policy_hold(
     state: &AppState,
     schedule: &WorkSchedule,
@@ -552,10 +659,8 @@ fn scan_policy_hold(
         Some(ScanHold::PauseAll)
     } else if coordinator.is_offline()? {
         Some(ScanHold::Offline)
-    } else if !coordinator.is_switch_enabled("optional_automation")?
-        || !coordinator.is_switch_enabled("auto_crawl")?
-    {
-        Some(ScanHold::SwitchedOff)
+    } else if !coordinator.is_switch_enabled("optional_automation")? {
+        Some(ScanHold::AutomationOff)
     } else if let Some(hold) = schedule.optional_hold(wall_utc) {
         Some(match hold {
             HoldReason::OptionalPaused => ScanHold::OptionalPaused,
@@ -568,7 +673,7 @@ fn scan_policy_hold(
     })
 }
 
-/// What stops automatic scans from going on to older posts, beyond what stops the scans.
+/// What stops scans from going on to older posts by default, beyond what stops the scans.
 pub(crate) fn older_hold(
     state: &AppState,
     schedule: &WorkSchedule,
@@ -585,13 +690,15 @@ pub(crate) fn older_hold(
 /// What stops automatic scans now, for display. A full disk or a backlog comes from the last pass.
 pub(crate) fn current_scan_hold(state: &AppState) -> Result<Option<ScanHold>, ContractError> {
     let schedule = ScheduleStore(&state.catalog).load()?;
-    Ok(scan_policy_hold(state, &schedule, utc_now())?.or_else(|| {
-        state
-            .scan_hold
-            .lock()
-            .expect("scan hold lock")
-            .filter(|hold| matches!(hold, ScanHold::LowDisk | ScanHold::Backlog))
-    }))
+    if let Some(hold) = scan_policy_hold(state, &schedule, utc_now())? {
+        return Ok(Some(hold));
+    }
+    let last = *state.scan_hold.lock().expect("scan hold lock");
+    if let Some(hold @ (ScanHold::LowDisk | ScanHold::Backlog)) = last {
+        return Ok(Some(hold));
+    }
+    let on = Coordinator(&state.catalog).is_switch_enabled("auto_crawl")?;
+    Ok((!on).then_some(ScanHold::SwitchedOff))
 }
 
 /// Pauses every unfinished scan that `matches` and returns those that were not paused already.
@@ -612,10 +719,17 @@ pub(crate) fn pause_scans(
     Ok(paused)
 }
 
-/// Ends the automatic scans that read older posts.
-pub(crate) fn cancel_older_scans(state: &AppState) -> Result<(), ContractError> {
+/// Ends the automatic scans that read older posts, in the newsgroups that `matches`.
+pub(crate) fn cancel_older_scans(
+    state: &AppState,
+    matches: impl Fn(GroupId) -> bool,
+) -> Result<(), ContractError> {
     for scan in ScheduleStore(&state.catalog).open_scans()? {
-        if scan.automatic && scan.older && state.jobs_runner.cancel_job(scan.job_id)? {
+        if scan.automatic
+            && scan.older
+            && scan.group_id.is_some_and(&matches)
+            && state.jobs_runner.cancel_job(scan.job_id)?
+        {
             state.events.publish(
                 "job_updated",
                 json!({"job_id":scan.job_id,"state":"cancelled"}),
@@ -643,8 +757,9 @@ mod tests {
     use bindiggity_engine::catalog::SqliteCatalog;
     use bindiggity_engine::jobs::adaptive::CADENCE_START_SECS;
     use bindiggity_engine::jobs::crawl::{Reached, ReadBack};
+    use bindiggity_engine::jobs::group_crawl::GroupRefresh;
     use bindiggity_engine::jobs::schedule::{
-        DEFAULT_HEADERS_PER_REFRESH, GroupReadBack, Pause, QuietHours,
+        DEFAULT_HEADERS_PER_REFRESH, HeaderLimit, Pause, QuietHours,
     };
     use bindiggity_engine::nntp::{Endpoint, Pool};
     use std::num::NonZeroUsize;
@@ -717,6 +832,19 @@ mod tests {
                 .pass(Duration::from_secs(seconds), wall)
                 .unwrap();
         }
+        fn target(&self) -> ScanTarget {
+            ScanTarget {
+                group_id: self.group,
+                endpoint_id: self.endpoint,
+            }
+        }
+        fn epoch(&self) -> EpochId {
+            let catalog = &self.state().catalog;
+            catalog
+                .active_epoch(self.endpoint, "alt.binaries.test")
+                .unwrap()
+                .unwrap()
+        }
         fn base(&self) -> i64 {
             self.scheduler.inner.lock().unwrap().started_utc
         }
@@ -734,7 +862,6 @@ mod tests {
                 .unwrap();
             let epoch = serde_json::from_str::<serde_json::Value>(&job.payload_json).unwrap();
             let older = epoch["then_older"] == json!(true);
-            let group = serde_json::from_value(epoch["group_id"].clone()).unwrap();
             let epoch: EpochId = serde_json::from_value(epoch["epoch_id"].clone()).unwrap();
             if older {
                 let read = GroupReadBack {
@@ -746,7 +873,7 @@ mod tests {
                     keep_days: None,
                     updated_utc: self.base() + seconds as i64,
                 };
-                self.store().record_read_back(group, read).unwrap();
+                self.store().record_read_back(read).unwrap();
             }
             if end > 0 {
                 self.state()
@@ -771,7 +898,7 @@ mod tests {
         f.finish(100);
         f.pass(10);
         assert_eq!(f.scans().len(), 1);
-        let cadence = f.store().load_cadence().unwrap()[&f.group].clone();
+        let cadence = f.store().load_cadence().unwrap()[&f.target()].clone();
         assert_eq!(cadence.last_new_articles, Some(1));
         f.pass(10 + CADENCE_START_SECS as u64 - 1);
         assert_eq!(f.scans().len(), 1);
@@ -779,7 +906,7 @@ mod tests {
         assert_eq!(f.scans().len(), 2);
         f.finish(140);
         f.pass(20 + CADENCE_START_SECS as u64);
-        let cadence = f.store().load_cadence().unwrap()[&f.group].clone();
+        let cadence = f.store().load_cadence().unwrap()[&f.target()].clone();
         assert_eq!(cadence.last_new_articles, Some(40));
     }
 
@@ -888,7 +1015,7 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert!(open[0].older);
         // Switching older posts off ends it.
-        cancel_older_scans(f.state()).unwrap();
+        cancel_older_scans(f.state(), |_| true).unwrap();
         assert!(f.store().open_scans().unwrap().is_empty());
         f.pass(2);
         assert!(f.store().open_scans().unwrap().is_empty());
@@ -907,6 +1034,166 @@ mod tests {
         assert_eq!(g.scans().len(), 1);
     }
 
+    impl Fixture {
+        fn follow(&self, name: &str) -> GroupId {
+            self.state()
+                .catalog
+                .ensure_followed_newsgroup(self.endpoint, name, true)
+                .unwrap()
+                .0
+        }
+        fn change_groups(&self, edit: impl FnOnce(&mut GroupCrawls)) {
+            let mut crawls = self.store().load_group_crawls().unwrap();
+            edit(&mut crawls);
+            self.store().save_group_crawls(&crawls).unwrap();
+        }
+        fn started(&self) -> bool {
+            !self.store().load_group_crawls().unwrap().started.is_empty()
+        }
+        fn scanned_groups(&self) -> Vec<String> {
+            let mut scans = self.scans();
+            scans.sort_by_key(|job| job.job_id);
+            let name = |job: &bindiggity_engine::jobs::DurableJob| {
+                serde_json::from_str::<serde_json::Value>(&job.payload_json).unwrap()["group_name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            scans.iter().map(name).collect()
+        }
+    }
+
+    #[test]
+    fn a_group_is_scanned_at_every_provider_that_has_it() {
+        let f = fixture();
+        let (second, group, epoch) = f
+            .state()
+            .catalog
+            .ensure_provider_group_epoch("Second", "news.example.net", 563, "alt.binaries.test")
+            .unwrap();
+        assert_eq!(group, f.group);
+        f.state()
+            .media_coordinator
+            .replace_pools(vec![pool(f.endpoint, 4), pool(second, 4)]);
+        f.pass(0);
+        let open = f.store().open_scans().unwrap();
+        let endpoints: Vec<_> = open.iter().map(|scan| scan.endpoint_id.unwrap()).collect();
+        assert_eq!(endpoints, [f.endpoint, second]);
+        // Each reads older posts at its own provider, and one that is done does not end the other.
+        assert!(open.iter().all(|scan| scan.older));
+        f.set_limit(None);
+        f.finish_reading(Reached::Start, 1);
+        f.finish_reading(Reached::More, 1);
+        f.pass(2);
+        let open = f.store().open_scans().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].endpoint_id, Some(second));
+        let read = f.store().load_read_back().unwrap();
+        assert_eq!(read[&f.epoch()].progress.reached, Reached::Start);
+        assert_eq!(read[&epoch].progress.reached, Reached::More);
+    }
+
+    #[test]
+    fn the_settings_of_a_group_win_over_the_defaults() {
+        let f = fixture();
+        let quiet = f.follow("alt.binaries.quiet");
+        let coordinator = Coordinator(&f.state().catalog);
+        f.change_groups(|crawls| {
+            let own = GroupRefresh {
+                auto_refresh: Some(true),
+                headers_per_refresh: Some(HeaderLimit { most: Some(7_000) }),
+                read_older: Some(false),
+            };
+            crawls.settings.insert(f.group, own);
+        });
+        coordinator.set_switch("auto_crawl", false, None).unwrap();
+        f.pass(0);
+        assert_eq!(f.scanned_groups(), ["alt.binaries.test"]);
+        assert_eq!(f.last_request()["max_articles"], json!(7_000));
+        assert_eq!(f.last_request()["then_older"], json!(false));
+        // The other way round: on by default, off for one.
+        coordinator.set_switch("auto_crawl", true, None).unwrap();
+        f.change_groups(|crawls| {
+            let own = GroupRefresh {
+                auto_refresh: Some(false),
+                ..Default::default()
+            };
+            crawls.settings.insert(quiet, own);
+        });
+        f.finish(100);
+        f.pass(5);
+        f.pass(10 + CADENCE_START_SECS as u64);
+        assert_eq!(f.scanned_groups(), ["alt.binaries.test"; 2]);
+    }
+
+    #[test]
+    fn a_started_group_is_crawled_until_it_is_covered_whatever_is_automatic() {
+        let f = fixture();
+        f.set_limit(None);
+        Coordinator(&f.state().catalog)
+            .set_switch("optional_automation", false, None)
+            .unwrap();
+        f.change_groups(|crawls| {
+            let own = GroupRefresh {
+                auto_refresh: Some(false),
+                ..Default::default()
+            };
+            crawls.settings.insert(f.group, own);
+        });
+        f.follow("alt.binaries.two");
+        f.pass(0);
+        assert!(f.scans().is_empty());
+        f.change_groups(|crawls| crawls.start(f.group, [f.endpoint].into()));
+        f.pass(1);
+        f.finish_reading(Reached::More, 2);
+        f.pass(2);
+        assert_eq!(f.scanned_groups(), ["alt.binaries.test"; 2]);
+        assert!(f.started());
+        f.finish_reading(Reached::Start, 3);
+        f.pass(3);
+        assert!(!f.started());
+        f.pass(100_000);
+        assert_eq!(f.scans().len(), 2);
+        // All work being paused still holds it, and it goes on afterwards.
+        let coordinator = Coordinator(&f.state().catalog);
+        coordinator.set_switch("pause_all", true, None).unwrap();
+        f.change_groups(|crawls| crawls.start(f.group, [f.endpoint].into()));
+        f.pass(100_005);
+        assert_eq!(f.scans().len(), 2);
+        coordinator.set_switch("pause_all", false, None).unwrap();
+        f.pass(100_010);
+        assert_eq!(f.scans().len(), 3);
+        // Someone who cancels it does not get it back.
+        let open = f.store().open_scans().unwrap()[0].job_id;
+        assert!(JobStore(&f.state().catalog).cancel(open).unwrap());
+        f.pass(100_015);
+        assert!(!f.started());
+        assert_eq!(f.scans().len(), 3);
+    }
+
+    #[test]
+    fn groups_are_crawled_in_the_chosen_order() {
+        let f = fixture();
+        let [two, three] = ["alt.binaries.two", "alt.binaries.three"].map(|name| f.follow(name));
+        f.change_groups(|crawls| crawls.order = vec![three, two, f.group]);
+        f.pass(0);
+        assert_eq!(
+            f.scanned_groups(),
+            ["alt.binaries.three", "alt.binaries.two"]
+        );
+        // Scans that wait are claimed in the order that applies when a place is free.
+        f.change_groups(|crawls| crawls.order = vec![two, three, f.group]);
+        let next = || {
+            let job = JobStore(&f.state().catalog).claim_next().unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&job.payload_json).unwrap()["group_name"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(next(), "alt.binaries.two");
+        assert_eq!(next(), "alt.binaries.three");
+    }
+
     #[test]
     fn downtime_leads_to_one_scan_and_a_restart_adopts_the_open_one() {
         let f = fixture();
@@ -920,7 +1207,7 @@ mod tests {
         restarted
             .pass(Duration::from_secs(90_000), utc_now())
             .unwrap();
-        let cadence = f.store().load_cadence().unwrap()[&f.group].clone();
+        let cadence = f.store().load_cadence().unwrap()[&f.target()].clone();
         assert!(cadence.last_completed_utc.is_some());
     }
 
@@ -1207,7 +1494,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 covered.push(
-                    f.store().load_read_back().unwrap()[&f.group]
+                    f.store().load_read_back().unwrap()[&f.epoch()]
                         .progress
                         .covered,
                 );
@@ -1217,7 +1504,7 @@ mod tests {
             let _ = runner.await;
         }
         assert_eq!(covered, [1_000, 2_000, 3_000, 4_000, 5_000, 5_000]);
-        let read = f.store().load_read_back().unwrap()[&f.group];
+        let read = f.store().load_read_back().unwrap()[&f.epoch()];
         assert_eq!(read.progress.reached, Reached::Start);
     }
 

@@ -141,7 +141,24 @@ impl Default for WorkSchedule {
     }
 }
 
-/// How far one newsgroup has been read back.
+/// The most headers of one refresh, where leaving it out means something else than no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderLimit {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub most: Option<u64>,
+}
+
+pub(super) fn check_header_limit(limit: Option<u64>) -> Result<(), ContractError> {
+    if limit.is_some_and(|n| !(MIN_HEADERS_PER_REFRESH..=MAX_HEADERS_PER_REFRESH).contains(&n)) {
+        return Err(ContractError::InvalidQuery(format!(
+            "headers per refresh must be between {MIN_HEADERS_PER_REFRESH} and {MAX_HEADERS_PER_REFRESH}, or unlimited"
+        )));
+    }
+    Ok(())
+}
+
+/// How far one newsgroup has been read back at one provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupReadBack {
     pub epoch_id: EpochId,
@@ -176,9 +193,8 @@ impl GroupReadBack {
     }
 
     /// Whether a refresh should look for older posts at all.
-    pub fn wants_older(&self, epoch: EpochId, keep_days: Option<u32>, now_utc: i64) -> bool {
-        self.epoch_id != epoch
-            || self.unfinished(keep_days)
+    pub fn wants_older(&self, keep_days: Option<u32>, now_utc: i64) -> bool {
+        self.unfinished(keep_days)
             // Costs nothing when nothing is missing, and fills gaps left by a long absence.
             || self.progress.reached == Reached::Start
             || (now_utc - self.updated_utc).abs() >= RECHECK_KEPT_SECS
@@ -201,11 +217,6 @@ pub enum HoldReason {
 }
 
 impl WorkSchedule {
-    /// The most headers that one crawl of a refresh reads.
-    pub fn refresh_size(&self) -> u64 {
-        self.headers_per_refresh.unwrap_or(UNLIMITED_PART)
-    }
-
     /// Why work that nobody asked for right now has to wait, if it does.
     pub fn optional_hold(&self, now_utc: i64) -> Option<HoldReason> {
         if self.optional.as_ref().is_some_and(|p| !p.expired(now_utc)) {
@@ -262,7 +273,33 @@ impl WorkSchedule {
 pub struct FollowedGroup {
     pub group_id: GroupId,
     pub group_name: String,
-    pub endpoint_ids: Vec<ProviderEndpointId>,
+    /// The providers that carry it, each with its active numbering when it has one.
+    pub sources: Vec<(ProviderEndpointId, Option<EpochId>)>,
+}
+
+/// One newsgroup at one provider. Each is scanned on its own, because providers number and keep
+/// different posts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScanTarget {
+    pub group_id: GroupId,
+    pub endpoint_id: ProviderEndpointId,
+}
+
+impl std::fmt::Display for ScanTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.group_id, self.endpoint_id)
+    }
+}
+
+impl std::str::FromStr for ScanTarget {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let (group, endpoint) = text.split_once(':').ok_or(())?;
+        Ok(Self {
+            group_id: group.parse().map_err(|_| ())?,
+            endpoint_id: endpoint.parse().map_err(|_| ())?,
+        })
+    }
 }
 
 /// A header scan that has not finished.
@@ -278,11 +315,8 @@ pub struct OpenScan {
     pub paused: bool,
 }
 
-fn read_setting<T: DeserializeOwned + Default>(
-    catalog: &SqliteCatalog,
-    key: &str,
-) -> Result<T, ContractError> {
-    let row: Option<String> = catalog
+fn saved_setting(catalog: &SqliteCatalog, key: &str) -> Result<Option<String>, ContractError> {
+    catalog
         .checkout_reader()?
         .query_row(
             "SELECT effective_value_json FROM settings WHERE key=?1",
@@ -290,19 +324,29 @@ fn read_setting<T: DeserializeOwned + Default>(
             |r| r.get(0),
         )
         .optional()
-        .map_err(persistence)?;
-    row.map_or_else(
+        .map_err(persistence)
+}
+
+pub(super) fn read_setting<T: DeserializeOwned + Default>(
+    catalog: &SqliteCatalog,
+    key: &str,
+) -> Result<T, ContractError> {
+    saved_setting(catalog, key)?.map_or_else(
         || Ok(T::default()),
         |json| serde_json::from_str(&json).map_err(persistence),
     )
 }
 
-fn write_setting(
+pub(super) fn write_setting(
     catalog: &SqliteCatalog,
     key: &str,
     value: &impl Serialize,
 ) -> Result<(), ContractError> {
     let json = serde_json::to_string(value).map_err(persistence)?;
+    // During a crawl every write waits its turn, so nothing is written without a change.
+    if saved_setting(catalog, key)?.is_some_and(|saved| saved == json) {
+        return Ok(());
+    }
     crate::settings::write(&catalog.lock()?.conn, key, &json)
 }
 
@@ -315,14 +359,7 @@ impl ScheduleStore<'_> {
 
     pub fn save(&self, schedule: &WorkSchedule) -> Result<(), ContractError> {
         schedule.quiet_hours.validate()?;
-        if schedule
-            .headers_per_refresh
-            .is_some_and(|n| !(MIN_HEADERS_PER_REFRESH..=MAX_HEADERS_PER_REFRESH).contains(&n))
-        {
-            return Err(ContractError::InvalidQuery(format!(
-                "headers per refresh must be between {MIN_HEADERS_PER_REFRESH} and {MAX_HEADERS_PER_REFRESH}, or unlimited"
-            )));
-        }
+        check_header_limit(schedule.headers_per_refresh)?;
         write_setting(self.0, SCHEDULE_KEY, schedule)
     }
 
@@ -345,10 +382,16 @@ impl ScheduleStore<'_> {
         let mut stmt = reader
             .prepare(
                 "SELECT g.group_id, g.group_name,
-                        (SELECT json_group_array(endpoint_id ORDER BY endpoint_id) FROM (
-                            SELECT endpoint_id FROM numbering_epochs WHERE group_id=g.group_id
-                            UNION
-                            SELECT endpoint_id FROM newsgroup_directory WHERE group_name=g.group_name))
+                        (SELECT json_group_array(json_array(p.endpoint_id,
+                                (SELECT e.epoch_id FROM numbering_epochs e
+                                 WHERE e.endpoint_id=p.endpoint_id AND e.group_id=g.group_id
+                                   AND e.status='active' ORDER BY e.epoch_seq DESC LIMIT 1))
+                                ORDER BY p.endpoint_id)
+                         FROM provider_endpoints p
+                         WHERE EXISTS(SELECT 1 FROM numbering_epochs e
+                                      WHERE e.endpoint_id=p.endpoint_id AND e.group_id=g.group_id)
+                            OR EXISTS(SELECT 1 FROM newsgroup_directory d
+                                      WHERE d.endpoint_id=p.endpoint_id AND d.group_name=g.group_name))
                  FROM newsgroups g WHERE g.followed=1 ORDER BY g.group_id",
             )
             .map_err(persistence)?;
@@ -357,23 +400,23 @@ impl ScheduleStore<'_> {
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
             .map_err(persistence)?;
         rows.into_iter()
-            .map(|(id, group_name, endpoints)| {
+            .map(|(id, group_name, sources)| {
                 Ok(FollowedGroup {
                     group_id: GroupId(id),
                     group_name,
-                    endpoint_ids: serde_json::from_str::<Vec<i64>>(&endpoints)
+                    sources: serde_json::from_str::<Vec<(i64, Option<i64>)>>(&sources)
                         .map_err(persistence)?
                         .into_iter()
-                        .map(ProviderEndpointId)
+                        .map(|(endpoint, epoch)| (ProviderEndpointId(endpoint), epoch.map(EpochId)))
                         .collect(),
                 })
             })
             .collect()
     }
 
-    /// The dedupe key of a group's automatic scan. A group has at most one at a time.
-    pub fn auto_scan_key(group_id: GroupId) -> String {
-        format!("{AUTO_SCAN_PREFIX}{}", group_id.get())
+    /// The dedupe key of an automatic scan. A group has at most one at a time at each provider.
+    pub fn auto_scan_key(target: ScanTarget) -> String {
+        format!("{AUTO_SCAN_PREFIX}{target}")
     }
 
     /// Unfinished scans, so that recent scans, history and other work can share a provider.
@@ -422,37 +465,42 @@ impl ScheduleStore<'_> {
             .map_err(persistence)
     }
 
-    pub fn load_read_back(&self) -> Result<BTreeMap<GroupId, GroupReadBack>, ContractError> {
-        read_setting(self.0, READ_BACK_KEY)
+    /// By numbering, so that each provider of a newsgroup has its own.
+    pub fn load_read_back(&self) -> Result<BTreeMap<EpochId, GroupReadBack>, ContractError> {
+        // Versions that read one provider for each newsgroup saved it by newsgroup.
+        let saved: BTreeMap<String, GroupReadBack> = read_setting(self.0, READ_BACK_KEY)?;
+        Ok(saved.into_values().map(|r| (r.epoch_id, r)).collect())
     }
 
     /// Keeps the oldest date of an earlier crawl when this one read no older posts.
-    pub fn record_read_back(
-        &self,
-        group: GroupId,
-        mut read: GroupReadBack,
-    ) -> Result<(), ContractError> {
+    pub fn record_read_back(&self, mut read: GroupReadBack) -> Result<(), ContractError> {
         // Two crawls can finish at once.
         static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = self.load_read_back()?;
-        if let Some(old) = all.get(&group).filter(|old| old.epoch_id == read.epoch_id) {
+        if let Some(old) = all.get(&read.epoch_id) {
             let oldest = &mut read.progress.oldest_post_utc;
             *oldest = oldest.or(old.progress.oldest_post_utc);
         }
-        all.insert(group, read);
+        all.insert(read.epoch_id, read);
         write_setting(self.0, READ_BACK_KEY, &all)
     }
 
-    pub fn load_cadence(&self) -> Result<BTreeMap<GroupId, ScanCadence>, ContractError> {
-        read_setting(self.0, CADENCE_KEY)
+    pub fn load_cadence(&self) -> Result<BTreeMap<ScanTarget, ScanCadence>, ContractError> {
+        let saved: BTreeMap<String, ScanCadence> = read_setting(self.0, CADENCE_KEY)?;
+        // One that was saved for a whole newsgroup is left out: its scans are due once more.
+        Ok(saved
+            .into_iter()
+            .filter_map(|(key, cadence)| Some((key.parse().ok()?, cadence)))
+            .collect())
     }
 
     pub fn save_cadence(
         &self,
-        cadence: &BTreeMap<GroupId, ScanCadence>,
+        cadence: &BTreeMap<ScanTarget, ScanCadence>,
     ) -> Result<(), ContractError> {
-        write_setting(self.0, CADENCE_KEY, cadence)
+        let saved: BTreeMap<_, _> = cadence.iter().map(|(t, c)| (t.to_string(), c)).collect();
+        write_setting(self.0, CADENCE_KEY, &saved)
     }
 }
 
@@ -525,9 +573,8 @@ mod tests {
         assert!(!limited.is_due(Some(7), false, 5_000));
         assert!(limited.is_due(Some(30), false, 5_000));
         assert!(limited.is_due(None, false, 5_000));
-        assert!(!limited.wants_older(epoch, Some(14), 5_000));
-        assert!(limited.wants_older(epoch, Some(14), 1_000 + RECHECK_KEPT_SECS));
-        assert!(limited.wants_older(EpochId(5), Some(14), 5_000));
+        assert!(!limited.wants_older(Some(14), 5_000));
+        assert!(limited.wants_older(Some(14), 1_000 + RECHECK_KEPT_SECS));
         assert!(!read(Reached::Start, None).is_due(None, false, 5_000));
         assert!(read(Reached::Start, Some(14)).is_due(None, false, 5_000));
         let more = read(Reached::More, None);
@@ -543,7 +590,6 @@ mod tests {
         assert!(old.read_older);
         let none: WorkSchedule = serde_json::from_str(r#"{"headers_per_refresh":null}"#).unwrap();
         assert_eq!(none.headers_per_refresh, None);
-        assert_eq!(none.refresh_size(), UNLIMITED_PART);
     }
 
     #[test]

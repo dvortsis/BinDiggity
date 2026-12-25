@@ -110,8 +110,8 @@ function ProfileForm({ confirmed, save }: {
 const SWITCH_EFFECTS: Record<string, string> = {
   offline_mode: "Stops all contact with providers.",
   pause_all: "Pauses all jobs and watch checks.",
-  optional_automation: "Turns everything below on or off together, and automatic backups too.",
-  auto_crawl: "Reads new posts first, then older ones until each group is covered.",
+  optional_automation: "Turns everything below on or off together, and automatic refresh and backups too.",
+  auto_crawl: "Looks for new posts in the newsgroups you follow.",
   auto_prefetch: "Only when nothing you asked for is waiting.",
   auto_maintenance: "Checks the database and keeps it fast. Runs while no job is running.",
   auto_delete_on_block: "When you block a file, its downloaded copy is deleted too. Protected files are kept.",
@@ -119,7 +119,7 @@ const SWITCH_EFFECTS: Record<string, string> = {
 };
 
 /** The order of the automatic work, the most used first. */
-const ORDER = ["auto_crawl", "auto_prefetch", "auto_extract", "auto_delete_on_block", "auto_maintenance"];
+const ORDER = ["auto_prefetch", "auto_extract", "auto_delete_on_block", "auto_maintenance"];
 const MASTER_SWITCH = "optional_automation";
 
 function SwitchRow({ item, disabled, onSwitch }: { item: AutomationSwitchDto; disabled: boolean; onSwitch: (key: string, enabled: boolean) => void }) {
@@ -132,11 +132,11 @@ function SwitchRow({ item, disabled, onSwitch }: { item: AutomationSwitchDto; di
 }
 
 type Switches = ReturnType<typeof useResource<{switches: AutomationSwitchDto[]}>>;
-/** These have their own controls: backups under Storage, and Pause all beside the other pauses. */
-const SHOWN_ELSEWHERE = ["pause_all", "auto_backup", "auto_backup_full", "auto_backup_cleanup"];
-function Automation({ client, providers, switches, pendingSwitch, onSwitch, setTab }: {
+/** These have their own controls: backups under Storage, Pause all beside the other pauses, and automatic refresh with its settings. */
+const SHOWN_ELSEWHERE = ["auto_crawl", "pause_all", "auto_backup", "auto_backup_full", "auto_backup_cleanup"];
+function Automation({ client, providers, switches, pendingSwitch, onSwitch, setTab, onGroups }: {
   client: ApiClient; providers: Providers; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
-  setTab: (tab: SettingsTab) => void;
+  setTab: (tab: SettingsTab) => void; onGroups: () => void;
 }) {
   const profile = useResource(async () => {
     const result = await client.getProfileSettings();
@@ -147,6 +147,7 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch, setT
   const rows = new Map(switches.data?.switches.map(s => [s.switch_key, s]));
   const row = (s: AutomationSwitchDto) => <SwitchRow key={s.switch_key} item={s} disabled={pendingSwitch !== null} onSwitch={onSwitch} />;
   const master = rows.get(MASTER_SWITCH);
+  const refresh = rows.get("auto_crawl");
   const dependents = [...rows.values()].filter(s => s.switch_key.startsWith("auto_") && !SHOWN_ELSEWHERE.includes(s.switch_key))
     .sort((a, b) => (ORDER.indexOf(a.switch_key) + 1 || 99) - (ORDER.indexOf(b.switch_key) + 1 || 99));
   const general = [...rows.values()].filter(s => s !== master && !dependents.includes(s) && !SHOWN_ELSEWHERE.includes(s.switch_key));
@@ -165,7 +166,8 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch, setT
       profile.setData(saved);
       return saved;
     }} />}</section></div>
-    <div className="panel-column"><SchedulePanel client={client} providers={providers.data?.providers ?? []} onSwitchesChanged={() => void switches.refresh()}/></div></div>;
+    <div className="panel-column"><SchedulePanel client={client} providers={providers.data?.providers ?? []} refreshSwitch={refresh && row(refresh)}
+      switchState={[...rows.values()].map(s => s.switch_key + s.enabled).join()} onSwitchesChanged={() => void switches.refresh()} onGroups={onGroups}/></div></div>;
 }
 
 type Providers = ReturnType<typeof useResource<{providers: ProviderDto[]}>>;
@@ -198,6 +200,8 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
 }
 
 interface SettingsProps extends AppearanceProps {
+  /** Opens the newsgroups, where each has its own settings. */
+  onGroups: () => void;
   clicks: ClickActions;
   onClicksChange: (clicks: ClickActions) => void;
   views: DefaultViews;

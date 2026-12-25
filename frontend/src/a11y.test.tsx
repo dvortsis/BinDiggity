@@ -63,7 +63,7 @@ async function mount() {
       items: [{ file_id: "1", content_type: "photos", display_filename: "sample.jpg",
         known_bytes: 128, completeness: "unknown", availability: "unknown" }],
     },
-    "/api/v1/groups": { groups: [] }, "/api/v1/providers": { providers: [{endpoint_id: "5", name: "News", role: "primary"}] },
+    "/api/v1/groups": { groups: [] }, "/api/v1/groups/directory": { items: [], total: 0, last_synced_utc: null }, "/api/v1/providers": { providers: [{endpoint_id: "5", name: "News", role: "primary"}] },
     "/api/v1/policies": { rules: [], exceptions: [] }, "/api/v1/files/hidden": {files: []},
     "/api/v1/saved-searches": {searches: []}, "/api/v1/bookmarks": {bookmarks: []},
     "/api/v1/virtual-scopes": {scopes: []}, "/api/v1/providers/stats": {providers: []},
@@ -299,6 +299,7 @@ describe("authentication and configuration accessibility", () => {
     expect(document.getElementById(form.getAttribute("aria-labelledby")!)?.textContent).toBe("Add provider");
     auditControls(form);
     await sectionPage("Groups");
+    await act(async () => [...main.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(el => el.textContent === "Find groups")!.click());
     auditControls(main.querySelector('form[aria-label="Add and follow a group"]')!);
   });
 });

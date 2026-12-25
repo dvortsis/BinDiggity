@@ -158,7 +158,7 @@ entries:
   - crates/engine/src/jobs/adaptive.rs::refusal_and_pressure_lower_the_limit_at_once
   - crates/engine/src/jobs/adaptive.rs::a_lower_cap_applies_immediately
   - crates/server/src/scheduler.rs::connections_start_low_and_the_learned_limit_survives_a_restart
-  - "frontend/src/components/SchedulePanel.test.tsx::says why automatic scans wait and how connections are used (AID-013, AID-014)"
+  - "frontend/src/components/SchedulePanel.test.tsx::says why automatic refresh waits and how connections are used (AID-013, AID-014)"
   gap: Two provider entries that share one login are tuned separately.
 - id: AID-014
   status: partial
@@ -189,5 +189,6 @@ entries:
   - crates/server/src/scheduler.rs::a_timed_pause_ends_by_itself_and_resumes_what_it_paused
   - crates/server/tests/playback_and_schedule_gate.rs::pauses_and_quiet_hours_hold_automatic_scans
   - crates/server/tests/playback_and_schedule_gate.rs::a_pause_does_not_lose_the_cleanup_of_a_blocked_file
-  - "frontend/src/components/SchedulePanel.test.tsx::pauses one group for the chosen time and resumes it (AID-018)"
+  - "frontend/src/components/SchedulePanel.test.tsx::pauses one provider for the chosen time and resumes it (AID-018)"
+  - "frontend/src/components/NewsgroupsView.test.tsx::stops one group for the chosen time and starts it again (AID-018)"
   gap: What happens to background work when the native window closes is not configurable.

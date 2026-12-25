@@ -253,11 +253,14 @@ impl CrawlRequest {
         catalog: &SqliteCatalog,
     ) -> Result<(CrawlOptions, Option<u32>), ContractError> {
         if self.refresh {
-            let schedule = ScheduleStore(catalog).load()?;
-            let most = schedule.refresh_size();
-            self.max_articles = Some(most);
-            self.initial_window = Some(DEFAULT_INITIAL_CRAWL_WINDOW.min(most));
-            self.then_older = schedule.read_older;
+            let store = ScheduleStore(catalog);
+            let crawls = store.load_group_crawls()?;
+            // A newsgroup that is only sized before it is followed has no settings of its own.
+            let group = self.group_id.unwrap_or(GroupId(i64::MAX));
+            let refresh = crawls.refresh(group, &store.load()?, true);
+            self.max_articles = Some(refresh.size());
+            self.initial_window = Some(DEFAULT_INITIAL_CRAWL_WINDOW.min(refresh.size()));
+            self.then_older = refresh.read_older;
         }
         let keep_days = match self.group_id {
             Some(group) if self.then_older => catalog.keep_days()?.get(&group).copied(),
@@ -306,8 +309,8 @@ async fn cancelled(signal: &CancelSignal) {
     }
 }
 
-/// Crawls that may run side by side. Two let a quick scan of one group through
-/// while a long history crawl of another is under way.
+/// Crawls that may run side by side, with one provider. Two let a quick scan of one group
+/// through while a long history crawl of another is under way. Each further provider adds one.
 const MAX_CONCURRENT_CRAWLS: usize = 2;
 
 /// Consecutive outages a crawl that has worked before sits through. With the
@@ -734,7 +737,8 @@ impl JobRunner {
         if self.held.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let has_pools = self.media_coordinator.has_pools();
+        let providers = self.media_coordinator.pools().len();
+        let crawl_slots = MAX_CONCURRENT_CRAWLS + providers.saturating_sub(1);
         let can_download = self.media_coordinator.has_storage_and_pools()
             && !self.media_coordinator.queue_pools().is_empty();
         // A transiently failed job is re-queued at once. Without a pause it would
@@ -759,7 +763,7 @@ impl JobRunner {
                 .load()?
                 .holds_queue(crate::automation::now());
             if network_ready && !held && !coordinator.is_offline()? {
-                if has_pools && running(JobKind::HeaderCrawl) < MAX_CONCURRENT_CRAWLS {
+                if providers > 0 && running(JobKind::HeaderCrawl) < crawl_slots {
                     runnable_kinds.push(JobKind::HeaderCrawl);
                 }
                 let slots = coordinator.get_profile()?.1.max_concurrent_downloads as usize;
@@ -1161,15 +1165,12 @@ impl JobRunner {
         let _ = reporter.await;
         let summary = summary?;
         if let Some(progress) = summary.read_back {
-            ScheduleStore(&self.catalog).record_read_back(
-                group_id,
-                GroupReadBack {
-                    epoch_id,
-                    progress,
-                    keep_days,
-                    updated_utc: crate::automation::now(),
-                },
-            )?;
+            ScheduleStore(&self.catalog).record_read_back(GroupReadBack {
+                epoch_id,
+                progress,
+                keep_days,
+                updated_utc: crate::automation::now(),
+            })?;
             self.events.publish("automation_updated", json!({}));
         }
         let mut meta = json!(self.catalog.current_publication_meta()?);

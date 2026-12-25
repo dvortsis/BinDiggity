@@ -4,6 +4,7 @@ pub mod adaptive;
 pub mod coordinator;
 pub mod crawl;
 pub(crate) mod date_search;
+pub mod group_crawl;
 mod header_text;
 pub mod numbering;
 pub mod schedule;
@@ -349,7 +350,8 @@ impl<'a> JobStore<'a> {
             .iter()
             .map(|kind| kind.as_str())
             .collect();
-        let mut sql = String::from("SELECT job_id FROM durable_jobs WHERE state='queued'");
+        let mut sql =
+            String::from("SELECT job_id,kind,priority FROM durable_jobs WHERE state='queued'");
         names.sort_unstable();
         names.dedup();
         if !names.is_empty() {
@@ -363,13 +365,18 @@ impl<'a> JobStore<'a> {
             sql.push_str(&format!(" AND job_id NOT IN ({})", ids.join(",")));
         }
         sql.push_str(" ORDER BY priority DESC, job_id LIMIT 1");
-        let next_id: Option<i64> = tx
-            .query_row(&sql, rusqlite::params_from_iter(names), |row| row.get(0))
+        let next: Option<(i64, String, i64)> = tx
+            .query_row(&sql, rusqlite::params_from_iter(names), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()
             .map_err(persistence)?;
-        let Some(job_id) = next_id else {
+        let Some((mut job_id, kind, priority)) = next else {
             return Ok(None);
         };
+        if kind == JobKind::HeaderCrawl.as_str() {
+            job_id = group_crawl::first_in_order(&tx, job_id, priority, busy)?;
+        }
         tx.execute(
             "UPDATE durable_jobs
              SET state='running', attempts=attempts+1, updated_at_utc=unixepoch()

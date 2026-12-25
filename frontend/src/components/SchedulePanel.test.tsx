@@ -36,7 +36,7 @@ async function schedule(data: WorkScheduleResponse = workSchedule) {
   const client = new ApiClient();
   vi.spyOn(client, "getWorkSchedule").mockResolvedValue(data);
   const provider = { endpoint_id: "5", name: "News" } as ProviderDto;
-  await act(async () => root.render(<SchedulePanel client={client} providers={[provider]} onSwitchesChanged={() => {}} />));
+  await act(async () => root.render(<SchedulePanel client={client} providers={[provider]} onSwitchesChanged={() => {}} onGroups={() => {}} />));
   return client;
 }
 
@@ -45,35 +45,27 @@ it("reads and writes times of day", () => {
   expect(["07:05", "24:00", ""].map(timeToMinutes)).toEqual([425, null, null]);
 });
 
-it("pauses one group for the chosen time and resumes it (AID-018)", async () => {
+it("pauses one provider for the chosen time and resumes it (AID-018)", async () => {
   const client = await schedule();
-  const paused = { ...workSchedule, schedule: { ...workSchedule.schedule, groups: { "7": { until_utc: null } } } };
+  const paused = { ...workSchedule, schedule: { ...workSchedule.schedule, providers: { "5": { until_utc: null } } } };
   const pause = vi.spyOn(client, "pauseWork").mockResolvedValue(paused);
   const resume = vi.spyOn(client, "resumeWork").mockResolvedValue(workSchedule);
-  await choose("Pause alt.photos", "1");
-  expect(pause).toHaveBeenCalledWith({ scope: "group", id: "7" }, 60);
+  await choose("Pause News", "1");
+  expect(pause).toHaveBeenCalledWith({ scope: "provider", id: "5" }, 60);
   expect(host.textContent).toContain("Paused until you resume");
-  await act(async () => labelled("Resume alt.photos").click());
-  expect(resume).toHaveBeenCalledWith({ scope: "group", id: "7" });
+  await act(async () => labelled("Resume News").click());
+  expect(resume).toHaveBeenCalledWith({ scope: "provider", id: "5" });
 });
 
-it("says why automatic scans wait and how connections are used (AID-013, AID-014)", async () => {
+it("says why automatic refresh waits and how connections are used (AID-013, AID-014)", async () => {
   await schedule({ ...workSchedule, scan_hold: "low_disk", prefetch: { ...workSchedule.prefetch, hold: "quiet_hours" } });
   expect(host.textContent).toContain("Stopped because the disk is almost full.");
   expect(host.textContent).toContain("1 of 20 connections in use. Crawls and downloads use up to 4 for now.");
   expect(host.textContent).toContain("Loading ahead: waiting for quiet hours to end. You opened 3 of the 4 files it loaded.");
 });
 
-it("saves the headers per refresh, or no limit, and shows how far back each group is read", async () => {
-  const read_back = { epoch_id: "3", reached: "more" as const, covered: 420, articles: 1000,
-    oldest_post_utc: 1_699_000_000, keep_days: null, updated_utc: 1_700_000_000 };
-  const client = await schedule({ ...workSchedule, groups: [
-    { ...workSchedule.groups[0], read_back },
-    { ...workSchedule.groups[0], group_id: "8", read_back: { ...read_back, reached: "keep_limit", keep_days: 21 }, keep_days: 21 },
-    { ...workSchedule.groups[0], group_id: "9", read_back: { ...read_back, reached: "start" } }] });
-  expect(host.textContent).toContain("42% of the newsgroup");
-  expect(host.textContent).toContain("Read back to your limit of 21 days");
-  expect(host.textContent).toContain("The whole newsgroup has been read");
+it("saves the default headers per refresh, or no limit", async () => {
+  const client = await schedule();
   const save = vi.spyOn(client, "updateCrawlRefresh").mockImplementation(async s => ({ ...workSchedule, schedule: { ...workSchedule.schedule, ...s } }));
   const form = () => host.querySelector<HTMLFormElement>('form[aria-label="Headers per refresh"]')!;
   const count = () => form().querySelector<HTMLInputElement>('input[type="number"]')!;
