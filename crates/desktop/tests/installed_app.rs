@@ -5,6 +5,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+#[cfg(windows)]
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 const APP: &str = env!("CARGO_BIN_EXE_bindiggity-app");
 
@@ -110,6 +115,10 @@ fn the_app_window_works_with_its_data_on_an_exfat_drive() {
     }
 }
 
+/// The application has shorter limits of its own, so this one is for a process that is stuck.
+#[cfg(windows)]
+const WINDOW_CHECK: Duration = Duration::from_secs(180);
+
 #[cfg(windows)]
 fn window_check(dir: &TestDir, without_permissions: bool) {
     let Some(ui) = std::env::var_os("BINDIGGITY_TEST_UI") else {
@@ -117,7 +126,9 @@ fn window_check(dir: &TestDir, without_permissions: bool) {
         return;
     };
     let root = dir.0.join("root");
-    let done = Command::new(env!("CARGO_BIN_EXE_BinDiggity"))
+    // Files, because a browser process that stays behind could keep a pipe open.
+    let (out, err) = (dir.0.join("out.txt"), dir.0.join("err.txt"));
+    let mut app = Command::new(env!("CARGO_BIN_EXE_BinDiggity"))
         .arg("--window-check")
         .env("BINDIGGITY_STATIC_DIR", ui)
         .env("BINDIGGITY_DATA_ROOT", &root)
@@ -125,12 +136,30 @@ fn window_check(dir: &TestDir, without_permissions: bool) {
             "BINDIGGITY_ALLOW_DRIVE_WITHOUT_PERMISSIONS",
             without_permissions.to_string(),
         )
-        .output()
+        .stdout(fs::File::create(&out).unwrap())
+        .stderr(fs::File::create(&err).unwrap())
+        .spawn()
         .unwrap();
-    let text = String::from_utf8_lossy(&done.stdout);
-    let errors = String::from_utf8_lossy(&done.stderr);
-    let log = fs::read_to_string(root.join("logs/bindiggity.log")).unwrap_or_default();
-    assert!(done.status.success(), "{text}\n{errors}\n{log}");
+    let started = Instant::now();
+    let status = loop {
+        match app.try_wait().unwrap() {
+            None if started.elapsed() < WINDOW_CHECK => thread::sleep(Duration::from_millis(100)),
+            status => break status,
+        }
+    };
+    if status.is_none() {
+        let _ = app.kill();
+        let _ = app.wait();
+    }
+    let read = |path: &Path| match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) => format!("{}: {err}", path.display()),
+    };
+    let (text, errors) = (read(&out), read(&err));
+    let log = read(&root.join("logs/bindiggity.log"));
+    let status = status
+        .unwrap_or_else(|| panic!("still running after {WINDOW_CHECK:?}\n{text}\n{errors}\n{log}"));
+    assert!(status.success(), "{status}\n{text}\n{errors}\n{log}");
     for line in ["ok: it closes", "ok: the maximised window"] {
         assert!(text.contains(line), "{text}\n{errors}\n{log}");
     }
