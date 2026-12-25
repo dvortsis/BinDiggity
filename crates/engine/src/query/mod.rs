@@ -7,6 +7,7 @@ use rusqlite::{Connection, Row, params_from_iter, types::ToSql};
 use std::collections::BTreeMap;
 
 mod expr;
+pub(crate) mod pattern;
 pub(crate) use expr::{scalar, text_scalar as group_scalar};
 #[cfg(test)]
 mod tests;
@@ -68,12 +69,18 @@ pub enum Drive {
 #[derive(Default)]
 struct Compiler {
     params: Vec<SqlParam>,
+    patterns: usize,
+    /// The first condition that cannot be compiled. Whoever uses the SQL must look here first.
+    error: Option<ContractError>,
 }
 
 impl Compiler {
     fn bind(&mut self, param: SqlParam) -> String {
         self.params.push(param);
         format!("?{}", self.params.len())
+    }
+    fn checked(&mut self) -> Result<(), ContractError> {
+        self.error.take().map_or(Ok(()), Err)
     }
     fn integer(&mut self, val: i64) -> String {
         self.bind(SqlParam::I64(val))
@@ -168,6 +175,13 @@ fn sql_values(params: &[SqlParam]) -> impl Iterator<Item = &dyn ToSql> {
             SqlParam::Text(v) => v,
         }
     })
+}
+
+/// Whether a condition that is about to be stored can be compiled.
+pub(crate) fn check_predicate(expr: &MemberExpr) -> Result<(), ContractError> {
+    let mut c = Compiler::default();
+    c.member(expr);
+    c.checked()
 }
 
 pub(crate) fn predicate_match_count(db: &Connection, expr: &MemberExpr) -> rusqlite::Result<u64> {
@@ -483,6 +497,7 @@ pub(crate) fn grouped_population(
     let filter = selector
         .map(|expr| c.member(expr))
         .unwrap_or_else(|| "1".to_owned());
+    c.checked()?;
     sql.push_str(&format!(
         ", matching AS (SELECT f.* FROM scoped f WHERE ({filter}) IS TRUE)"
     ));
@@ -550,6 +565,7 @@ fn compile(
         .as_ref()
         .map(|g| c.gate(g))
         .unwrap_or_else(|| "1".into());
+    c.checked()?;
     let branch_having = if inputs.branch.is_some() {
         "AND count(*) FILTER (WHERE f.selected)>0"
     } else {

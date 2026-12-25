@@ -23,6 +23,7 @@ export function isMemberExpr(expr: unknown, depth = 0): expr is MemberExpr {
   if (op === "is_unknown" || op === "is_not_applicable" || op === "has_conflict") return keys(value, "op", "field");
   if (!keys(value, "op", "field", "value")) return false;
   if (op === "gte_i64" || op === "lte_i64") return numeric.includes(field) && Number.isSafeInteger(value.value);
+  if (op === "matches") return ["sender", "subject", "filename", "extension"].includes(field) && typeof value.value === "string" && /[^*]/.test(value.value);
   if (op === "none_in_collection") return field === "group_name" && typeof value.value === "string";
   // Categories match one exact media number as text, such as a frame rate.
   if (op === "eq" && numericMedia.includes(field)) return typeof value.value === "string" && /^\d+$/.test(value.value);

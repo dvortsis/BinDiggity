@@ -9,6 +9,9 @@ entries:
   - "frontend/src/components/groupSelection.test.tsx::selects a group from its heading, and shows how much of it is selected"
   - "frontend/src/components/groupSelection.test.tsx::selects a branch of the threaded view with everything below it"
   - "frontend/src/components/views.test.tsx::remembers the view of each file type, from the menu bar and from Settings"
+  - "frontend/src/App.test.tsx::combines an include and an exclude filter, and keeps each as one chip"
+  - crates/engine/src/query/tests.rs::matches_finds_patterns_and_combines_with_and_or_not
+  - crates/engine/src/query/tests.rs::contains_stays_literal_and_case_sensitive
   - crates/engine/src/catalog/grouped_list_tests.rs::the_files_of_a_branch_of_the_threaded_view_can_be_read_at_once
   - crates/server/tests/phase3_browsing_grouping_gate.rs::grouped_lists_counts_and_hand_made_sets_over_http
   gap: Results group by at most two attributes, and the threaded view by six. A saved search does not keep how the results were grouped.

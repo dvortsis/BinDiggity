@@ -6,6 +6,7 @@ use super::{
     read::file_row,
     repository::persistence,
 };
+use crate::query::pattern::Pattern;
 use bindiggity_cold_store::{
     cf::Family,
     codec::{
@@ -501,6 +502,12 @@ impl Facts {
                 HasConflict { .. } => Some(false),
                 GteI64 { field, value } => self.number(*field).map(|n| n >= *value),
                 LteI64 { field, value } => self.number(*field).map(|n| n <= *value),
+                Matches { field, value } if field.is_free_text() => {
+                    let pattern = Pattern::parse(value).ok()?;
+                    let strings = self.strings(*field);
+                    strings.first().map(|text| pattern.matches(text))
+                }
+                Matches { .. } => None,
                 Eq { field, value }
                 | Contains { field, value }
                 | NoneInCollection { field, value } => {
@@ -898,6 +905,23 @@ pub(super) mod tests {
         c.catalog.lock().unwrap().conn.execute("INSERT INTO policy_rule_exceptions(rule_id,target_kind,target_id,created_at_utc) VALUES(1,'logical_file',?,0)",[file.get()]).unwrap();
         assert!(c.authorize_file_now(file).unwrap().allowed);
         assert!(!c.authorize_file_now(FileId(999)).unwrap().allowed);
+    }
+
+    #[test]
+    fn a_pattern_rule_applies_to_a_header_that_is_not_in_sqlite() {
+        let fixture = Fixture::new();
+        let c = fixture.open().unwrap();
+        seed_epoch(&c.catalog);
+        let hit = ingest(&c, 1, 12, "<a>", "beach day");
+        let other = ingest(&c, 1, 13, "<b>", "beach party");
+        let rule = MemberExpr::Leaf(FieldPredicate::Matches {
+            field: AttributeKey::Subject,
+            value: "BEACH*d?y".into(),
+        });
+        c.catalog.lock().unwrap().conn.execute("INSERT INTO policy_rules(axis,target_kind,predicate_json) VALUES('hide','predicate',?)",
+            [serde_json::to_string(&rule).unwrap()]).unwrap();
+        assert!(!c.authorize_file_now(hit).unwrap().allowed);
+        assert!(c.authorize_file_now(other).unwrap().allowed);
     }
 
     #[test]

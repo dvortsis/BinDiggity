@@ -165,6 +165,7 @@ pub fn parse_predicate_rule(json: &str) -> Result<MemberExpr, ContractError> {
             "predicate rules accept only canonical MemberExpr fields; category or spam labels are unsupported",
         ));
     }
+    crate::query::check_predicate(&expr)?;
     Ok(expr)
 }
 

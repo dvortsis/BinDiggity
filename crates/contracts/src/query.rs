@@ -114,6 +114,14 @@ impl AttributeKey {
         self as u32 >= Self::Width as u32
     }
 
+    /// Free text from the article headers, which `FieldPredicate::Matches` accepts.
+    pub fn is_free_text(self) -> bool {
+        matches!(
+            self,
+            Self::Sender | Self::Subject | Self::Filename | Self::Extension
+        )
+    }
+
     /// Attributes with an integer value, which the range predicates accept.
     pub fn is_numeric(self) -> bool {
         matches!(self, Self::PostDateUtc | Self::SizeBytes)
@@ -143,6 +151,14 @@ pub enum FieldPredicate {
         value: String,
     },
     Contains {
+        field: AttributeKey,
+        value: String,
+    },
+    /// The text of `field` holds the pattern `value` somewhere. `*` stands for any run of
+    /// characters, `?` for one character, and `\` makes the character after it literal. The case
+    /// of the letters A to Z does not count. Only for sender, subject, filename and extension.
+    /// Like `Contains`, it is UNKNOWN when the file has no value.
+    Matches {
         field: AttributeKey,
         value: String,
     },
@@ -301,6 +317,10 @@ mod tests {
                     value: "vacation".into(),
                 },
             )))]),
+            MemberExpr::Leaf(FieldPredicate::Matches {
+                field: AttributeKey::Subject,
+                value: r"beach*(day\?)".into(),
+            }),
         ]);
         let gate = SetGateExpr::And(vec![
             SetGateExpr::SetTagEq("holiday".into()),
