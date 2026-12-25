@@ -28,8 +28,9 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 function show(count: number) {
   const client = new ApiClient();
-  vi.spyOn(client, "queryCatalog").mockImplementation(({ ast }) => new Promise(answer => {
+  vi.spyOn(client, "queryCatalog").mockImplementation(({ ast }, signal) => new Promise((answer, fail) => {
     requests.push({ set: String((ast.scope as { value: string }).value), answer });
+    signal!.addEventListener("abort", () => fail(signal!.reason));
   }));
   const items = sets(count);
   const ast = { ...buildDefaultQueryAst("photos"), projection: "sets" as const };
@@ -61,11 +62,12 @@ it("reads three covers at a time, and a set out of view gives up its turn", asyn
   for (let i = 0; i < 6; i++) see(i);
   await wait(200);
   expect(asked()).toBe("1 2 3");
-  // The server still works on the first, so leaving it does not make room for another.
-  see(0, false); see(3, false);
+  // The server stops working on the first when it is left, which makes room for another.
+  see(3, false);
   await wait(0);
   expect(asked()).toBe("1 2 3");
-  await answer(0);
+  see(0, false);
+  await wait(0);
   expect(asked()).toBe("1 2 3 5");
   see(0); await wait(200); await answer(1); await answer(2);
   expect(asked()).toBe("1 2 3 5 6 1");

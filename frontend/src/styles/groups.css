@@ -24,3 +24,20 @@
 .directory-sync > .field-row { margin-block-start: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: 8px; background: var(--surface-alt); }
 .group-directory .member-list { border-block-start: 1px solid var(--border-soft); }
 .groups-own:not([hidden]) { display: grid; gap: var(--space-4); }
+
+/* A newsgroup name with suggestions below it. */
+.field-row > .group-name-field { display: grid; gap: var(--space-1); flex: 1 1 14rem; max-width: 34rem; min-width: 0; }
+.group-name-field > label { font-size: .9rem; font-weight: 600; }
+.group-name-field > input { width: 100%; }
+:root .panel.group-suggestions { position: fixed; inset: auto; margin: 0; padding: 5px; overflow: hidden auto; border-radius: 10px; box-shadow: 0 14px 34px rgb(10 14 30 / 28%); }
+.group-suggestions > ul { list-style: none; margin: 0; padding: 0; }
+.group-suggestions > p { margin: 0; padding: var(--space-2) 10px; color: var(--muted); font-size: .9rem; }
+.group-suggestions [role="option"] { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px var(--space-3); padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+.group-suggestion-name { flex: 1 1 14rem; min-width: 0; overflow-wrap: anywhere; font-weight: 400; }
+.group-suggestion-name > small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-suggestions small { color: var(--muted); }
+.group-suggestions [role="option"]:hover { background: var(--surface-alt); }
+.group-suggestions [aria-selected="true"], .group-suggestions [aria-selected="true"]:hover { background: var(--accent-soft); color: var(--accent-soft-text); }
+.group-suggestions [aria-selected="true"] small { color: inherit; }
+@media (pointer: coarse) { .group-suggestions [role="option"] { min-height: 44px; align-items: center; } }
+@media (forced-colors: active) { .group-suggestions [aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; } }

@@ -9,6 +9,7 @@ import { ignoreKey } from "./interaction";
 import { GROUP_LABELS, groupKeysFor, levelFor, levelInstead, type WithinGroup } from "./grouping";
 import { GroupSort } from "./GroupSort";
 import { PAGE_SIZES, UNLIMITED } from "./pageSize";
+import { hasPictures, ListThumbnailChoice, type ListThumbnails } from "./listThumbnails";
 import { PillSelect } from "./PillSelect";
 import { MY_SETS } from "./SetDialog";
 import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
@@ -115,6 +116,9 @@ export interface QueryControlsProps {
   onPresentationChange: (presentation: Presentation) => void;
   thumbnailSize: number;
   onThumbnailSize: (size: number) => void;
+  /** The pictures in the rows of the list view. */
+  listThumbnails?: ListThumbnails;
+  onListThumbnails?: (size: ListThumbnails) => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onSaveSearch: () => void;
@@ -176,7 +180,7 @@ export function MenuChoices<T extends string>({ label, value, choices, onChange 
 }
 
 export function QueryControls({ query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
-  thumbnailSize, onThumbnailSize, inspectorOpen, onToggleInspector, onSaveSearch,
+  thumbnailSize, onThumbnailSize, listThumbnails = "none", onListThumbnails, inspectorOpen, onToggleInspector, onSaveSearch,
   categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot, onPageSize,
   toolbar, showContentTabs = false, contentTypeCounts }: QueryControlsProps) {
   const { ast, phrase, branch } = query;
@@ -246,6 +250,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   const thumbnails = presentation === "grid" || presentation === "gallery";
   const ContentIcon = CONTENT_ICONS[ast.content_type];
   const ViewIcon = PRESENTATIONS.find(({ id }) => id === presentation)!.icon;
+  const listPictures = presentation === "details" && !!onListThumbnails && hasPictures(ast.content_type);
   const canFold = ast.projection === "files" && !threaded && !!onCollapseDuplicates;
   const chooseContentType = (content_type: ContentType) => { if (content_type !== ast.content_type) update({ content_type }, true); };
   const filterCount = selectors.length + Number(ast.hide_known_incomplete);
@@ -258,6 +263,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     {thumbnails && <label className="size-slider">Thumbnail size
       <span><ImageIcon size={16} /><input type="range" min="160" max="340" value={thumbnailSize} aria-valuetext={thumbnailSize + " pixels"}
         onChange={e => onThumbnailSize(e.target.valueAsNumber)} /><ImageIcon size={20} /></span></label>}
+    {listPictures && <ListThumbnailChoice value={listThumbnails} onChange={onListThumbnails} />}
     {canFold && <div className="setting"><input type="checkbox" id={viewId + "fold"} aria-describedby={viewId + "fold-help"} checked={collapseDuplicates}
       onChange={e => onCollapseDuplicates(e.target.checked)} />
       <label htmlFor={viewId + "fold"}>Fold identical files shown</label>
@@ -272,7 +278,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     <button type="button" className="pill save-search" title="Save this search" onClick={onSaveSearch}><BookmarkIcon size={16} /><span>Save search</span></button>
     {pageSize}
     {/* Before the toggles, so that they stay under the pointer when this button goes away. */}
-    {(thumbnails || canFold) && <><button type="button" className="icon-button view-options-button" popoverTarget={viewId} aria-label="View options"
+    {(thumbnails || listPictures || canFold) && <><button type="button" className="icon-button view-options-button" popoverTarget={viewId} aria-label="View options"
       title="View options"><SlidersIcon /></button>
     <section popover="auto" id={viewId} className="panel browse-popover" aria-label="View options"><h3>View options</h3>{viewOptions}</section></>}
     <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>
@@ -412,8 +418,8 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
         {groupControl}
         <button type="button" className="pill pill-menu" popoverTarget={sortId} aria-label={sortDescription(ast.sort_keys)}>
           <SortIcon size={16} /><span className="pill-label">{sortTitle}</span>{sortSummary(ast.sort_keys)}<ChevronDownIcon size={16} /></button>
-        <div popover="auto" id={sortId} className="panel browse-popover" aria-label="Sort options">
-          {sortTitle !== "Sort" && <h3>Sort files in each group</h3>}{sortEditor}</div>
+        <div popover="auto" id={sortId} className="panel browse-popover sort-popover" aria-label="Sort options">
+          <h3>{sortTitle === "Sort" ? "Sort" : "Sort files in each group"}</h3>{sortEditor}</div>
       </div>
     </div>
     {appliedFilters}

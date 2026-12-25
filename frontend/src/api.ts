@@ -237,33 +237,34 @@ export class ApiClient {
     }
   }
 
+  // The server stops a query when its request is aborted. Abort one as soon as something else takes its place.
   queryCatalog(payload: {
     ast: QueryAst;
     search_phrase?: string | null;
     branch?: MemberExpr | null;
     cursor?: string | null;
-  }): Promise<QueryResponse> {
+  }, signal?: AbortSignal): Promise<QueryResponse> {
     return this.request("POST", "/api/v1/query", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
       cursor: payload.cursor ?? null,
-    });
+    }, signal);
   }
 
   /** Counts for a page that came back with `pending` set. Waits on the server for up to ten seconds. */
-  queryCatalogSummary(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }): Promise<QuerySummary> {
+  queryCatalogSummary(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }, signal?: AbortSignal): Promise<QuerySummary> {
     return this.request("POST", "/api/v1/query/summary", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
-    });
+    }, signal);
   }
 
   /** Files under the headings of their groups. */
   queryGrouped(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; cursor?: string | null },
-    options: GroupedListOptions): Promise<QueryResponse> {
-    return this.request("POST", "/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null }, ...options });
+    options: GroupedListOptions, signal?: AbortSignal): Promise<QueryResponse> {
+    return this.request("POST", "/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null }, ...options }, signal);
   }
 
   /** Every file of one group, in the order of the list. */
@@ -293,12 +294,12 @@ export class ApiClient {
     return this.request("POST", `/api/v1/selections/${encodeURIComponent(manifestId)}/execute`, options);
   }
 
-  queryFacets(req: FacetQueryRequest): Promise<FacetQueryResponse> {
-    return this.request("POST", "/api/v1/query/facets", req);
+  queryFacets(req: FacetQueryRequest, signal?: AbortSignal): Promise<FacetQueryResponse> {
+    return this.request("POST", "/api/v1/query/facets", req, signal);
   }
 
-  queryThreadNodes(req: ThreadNodesRequest): Promise<ThreadNodesResponse> {
-    return this.request("POST", "/api/v1/query/thread-nodes", req);
+  queryThreadNodes(req: ThreadNodesRequest, signal?: AbortSignal): Promise<ThreadNodesResponse> {
+    return this.request("POST", "/api/v1/query/thread-nodes", req, signal);
   }
 
   refreshGrouping(
@@ -456,7 +457,7 @@ export class ApiClient {
     followed_only?: boolean;
     crawled_only?: boolean;
     min_articles?: number;
-    sort?: "estimated_articles_desc" | "name_asc" | "indexed_files_desc";
+    sort?: "estimated_articles_desc" | "name_asc" | "indexed_files_desc" | "best_match";
     limit?: number;
     offset?: number;
   }): Promise<DirectorySearchPageDto> {
@@ -1062,8 +1063,8 @@ export class ApiClient {
 
   // ---- Duplicate evidence, history, media facts and export ----
 
-  getFileStatuses(ids: DecimalId[]): Promise<{ files: FileStatusDto[] }> {
-    return this.request("POST", "/api/v1/files/status", { file_ids: ids });
+  getFileStatuses(ids: DecimalId[], signal?: AbortSignal): Promise<{ files: FileStatusDto[] }> {
+    return this.request("POST", "/api/v1/files/status", { file_ids: ids }, signal);
   }
 
   getDuplicates(id: DecimalId): Promise<DuplicateReportDto> {

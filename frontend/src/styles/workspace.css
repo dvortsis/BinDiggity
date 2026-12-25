@@ -222,6 +222,7 @@
 .reading-list > span { height: 36px; padding: 0 16px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); box-shadow: 0 4px 16px rgb(10 14 30 / 30%); font-size: .875rem; font-weight: 600; line-height: 34px; }
 @keyframes reading-list { from { opacity: 0; } }
 .size-slider { display: grid; gap: 6px; font-size: .875rem; font-weight: 600; }
+.list-thumbnail-choice { display: grid; justify-items: start; gap: 6px; font-size: .875rem; font-weight: 600; }
 .size-slider > span { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .size-slider input { flex: 1; min-width: 8rem; min-height: 24px; }
 .filter-chips { gap: 6px; }
@@ -389,6 +390,26 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .browse-results .data-table :is([data-inspected="true"], [data-selected]) { background: var(--accent-soft); }
 .cell-name { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .cell-name > :is(svg, img) { flex: none; width: 18px; height: 18px; color: var(--muted); }
+/* The widths are those in listThumbnails.tsx. A narrow window leaves some room for the name. */
+.results-table[data-thumbnails="small"] { --row-picture: 56px; }
+.results-table[data-thumbnails="medium"] { --row-picture: 104px; }
+.results-table[data-thumbnails="large"] { --row-picture: 184px; }
+.row-picture {
+  position: relative; display: grid; place-items: center; flex: none; width: min(var(--row-picture), 50%); aspect-ratio: 4 / 3; overflow: hidden;
+  border-radius: 6px; background: var(--surface-alt); color: var(--muted);
+}
+/* Beside a picture a long name has room for more lines, without making the row higher. */
+.results-table[data-thumbnails] .file-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
+.results-table:is([data-thumbnails="medium"], [data-thumbnails="large"]) .file-title { -webkit-line-clamp: 3; }
+.row-picture > * { grid-area: 1 / 1; }
+.row-picture > :is(.media-tile, .thumbnail-placeholder) { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* Too small for the words, which a screen reader still says. */
+.row-picture > .thumbnail-placeholder { min-height: 0; font-size: 0; }
+.row-picture > .thumbnail-placeholder svg { width: 20px; height: 20px; }
+.row-picture .file-cover b { display: none; }
+.row-picture .file-cover svg { width: 40%; height: 40%; }
+.row-picture .play-glyph { width: 40%; height: auto; max-width: 48px; aspect-ratio: 1; box-shadow: none; }
+.row-picture > svg { width: 20px; height: 20px; }
 .cell-status { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .data-table .card-actions { position: static; flex-wrap: nowrap; opacity: 1; gap: 2px; }
 .data-table .card-actions button { width: 32px; padding: 0; background: transparent; color: var(--muted); border: 0; backdrop-filter: none; }
@@ -690,12 +711,29 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 }
 
 /* Sort editor: one row per key, in the order the keys apply. */
-.sort-editor { display: grid; gap: var(--space-3); justify-items: start; }
-.sort-editor ol { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
-.sort-editor li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.sort-position { min-width: 2.6rem; color: var(--muted); font-size: .85rem; font-weight: 600; }
-.sort-actions { display: inline-flex; gap: 4px; }
-.browse-popover:has(.sort-editor) { max-width: min(43rem, calc(100vw - 1rem)); }
+/* Sort menus: a name, the attribute and its direction in columns that line up from row to row. */
+.browse-popover:has(.sort-editor, .sort-levels) { max-width: none; }
+.sort-editor { width: min(25rem, calc(100vw - 4rem)); }
+.sort-levels { width: min(21rem, calc(100vw - 4rem)); }
+.sort-popover > h3 { margin: 0; }
+.sort-editor, .sort-editor ol, .sort-levels { display: grid; gap: var(--space-2); }
+.sort-editor ol { margin: 0; padding: 0; list-style: none; }
+.sort-editor li, .browse-popover .sort-levels > label { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr) minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
+.sort-editor li:not(:has(.sort-actions)) { grid-template-columns: 4.5rem minmax(0, 1fr) minmax(0, 1fr); }
+.browse-popover .sort-levels > label { grid-template-columns: 7rem minmax(0, 1fr); }
+.sort-levels select, .sort-editor select { width: 100%; min-width: 0; font-size: .9rem; font-weight: 550; }
+.sort-position { min-width: 0; overflow: hidden; color: var(--muted); font-size: .85rem; font-weight: 600; text-overflow: ellipsis; }
+.sort-actions { display: inline-flex; }
+.sort-actions > .icon-button { width: 28px; min-width: 28px; border-color: transparent; background: transparent; }
+.sort-foot > .quiet-btn { margin-inline-start: -10px; padding-inline: 10px; }
+.sort-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding-block-start: var(--space-3); border-block-start: 1px solid var(--border-soft); }
+/* With little room the name and the buttons stand above the two drop-downs. */
+@media (max-width: 480px) {
+  .sort-editor li, .sort-editor li:not(:has(.sort-actions)) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .sort-editor li > .sort-actions { grid-area: 1 / 2; justify-self: end; }
+  .sort-editor li > .sort-position { grid-column: 1; }
+  .sort-editor li > .sort-position + select { grid-column: 1; }
+}
 
 /* Media viewer: the same element is a dialog, a docked panel, full screen, or a whole window. */
 .viewer-body > header { flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin-block-end: var(--space-3); }

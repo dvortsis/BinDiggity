@@ -81,10 +81,10 @@ async function facets() {
   await render(<CategoryFacetsPanel {...props} open={false} />);
   expect(queryFacets).not.toHaveBeenCalled();
   await render(<CategoryFacetsPanel {...props} open />);
-  expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["sender"], content_type: "archives", sort_by: "count", ascending: false, limit: 100 }));
+  expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["sender"], content_type: "archives", sort_by: "count", ascending: false, limit: 100 }), expect.any(AbortSignal));
   await field("Category dimension", "extension");
   expect(queryFacets).toHaveBeenLastCalledWith(expect.objectContaining({ dimensions: ["extension"], content_type: "archives",
-    search_phrase: "sample", scope: q.ast.scope, hide_known_incomplete: true, member_selector: { node: "and", value: [q.ast.member_selector, q.branch] } }));
+    search_phrase: "sample", scope: q.ast.scope, hide_known_incomplete: true, member_selector: { node: "and", value: [q.ast.member_selector, q.branch] } }), expect.any(AbortSignal));
   await check("Select zip"); await check("Select par2");
   return { onRefresh, onQueryChange, queryFacets, q };
 }
