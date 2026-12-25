@@ -440,3 +440,64 @@ fn publish_and_recover_by_moving(
     drop(root);
     let _ = fs::remove_dir_all(parent);
 }
+
+#[test]
+fn a_start_opens_no_folder_for_finished_files_but_clears_their_leftovers() {
+    let parent = unique_temp_dir("settled");
+    let root_path = parent.join("UsenetData");
+    let mgr = PrivateRootManager::open(&root_path).unwrap();
+    let catalog = SqliteCatalog::open(&root_path.join("catalog")).unwrap();
+    seed_file_row(&catalog, 1);
+    let intents = FilesystemIntentManager::new(&mgr, &catalog);
+    let publish = |name: &str| {
+        intents
+            .publish(
+                FileId(1),
+                DestinationRoot::Downloads,
+                name,
+                Cursor::new(b"saved"),
+            )
+            .unwrap()
+    };
+    for folder in ["a", "b"] {
+        fs::create_dir_all(root_path.join("downloads").join(folder)).unwrap();
+    }
+    let [_, left] = [publish("a/one.jpg"), publish("b/two.jpg")];
+    // The state was saved, and the power failed before the stage was gone.
+    let stage = root_path.join("downloads/.inflight").join(&left);
+    fs::hard_link(root_path.join("downloads/b/two.jpg"), &stage).unwrap();
+
+    let unsettled = |expected: &[&String]| {
+        assert_eq!(
+            intents.unsettled().unwrap().iter().collect::<Vec<_>>(),
+            expected
+        );
+    };
+    unsettled(&[&left]);
+    intents.reconcile_intents().unwrap();
+    unsettled(&[]);
+    assert!(!stage.exists());
+    for name in ["a/one.jpg", "b/two.jpg"] {
+        let saved = fs::read(root_path.join("downloads").join(name)).unwrap();
+        assert_eq!(saved, b"saved");
+    }
+
+    let plan: String = catalog
+        .lock()
+        .unwrap()
+        .conn
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT op_id FROM filesystem_operations
+             WHERE state IN ('staging','publishing')",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("idx_filesystem_operations_unsettled"),
+        "{plan}"
+    );
+    drop(catalog);
+    drop(mgr);
+    let _ = fs::remove_dir_all(parent);
+}

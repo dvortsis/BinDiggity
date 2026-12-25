@@ -243,7 +243,7 @@ pub(crate) fn delete_blocked_copies(
 ) -> (u64, u64) {
     let blocked: Vec<_> = copies
         .into_iter()
-        .filter(|(_, file)| state.auth.is_file_blocked(*file))
+        .filter(|(_, file)| state.auth.is_known_to_be_blocked(*file))
         .collect();
     let Some(root) = state
         .media_coordinator

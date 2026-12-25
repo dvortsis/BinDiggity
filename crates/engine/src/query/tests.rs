@@ -562,3 +562,112 @@ fn matches_refuses_other_fields_and_costly_patterns() {
         assert!(compile_query(&gate).is_err());
     }
 }
+
+#[test]
+fn listing_by_index_finds_the_files_that_a_check_of_each_file_finds() {
+    use AttributeKey::*;
+    let folder = std::env::temp_dir().join(format!("bindiggity_index_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let catalog = crate::catalog::SqliteCatalog::open(&folder).unwrap();
+    let db = &catalog.lock().unwrap().conn;
+    let mut id = 0;
+    for kind in ["photos", "videos", "archives", "unidentified"] {
+        for sender in [Some("A"), Some("a"), Some("B"), None] {
+            for (name, extension) in [(Some("one.jpg"), Some("jpg")), (Some("two"), None)] {
+                id += 1;
+                db.execute(
+                    "INSERT INTO files(file_id,content_type,normalized_sender,normalized_subject,
+                       display_filename,extension,completeness,availability,created_revision)
+                     VALUES(?,?,?,?,?,?,'unknown','unknown',1)",
+                    params![id, kind, sender, name, name, extension],
+                )
+                .unwrap();
+            }
+        }
+    }
+    let and = |all: &[&MemberExpr]| MemberExpr::And(all.iter().copied().cloned().collect());
+    let or = |any: &[&MemberExpr]| MemberExpr::Or(any.iter().copied().cloned().collect());
+    let not = |one: &MemberExpr| MemberExpr::Not(Box::new(one.clone()));
+    let (a, jpg) = (eq(Sender, "A"), eq(Extension, "jpg"));
+    let (name, subject) = (eq(Filename, "two"), eq(Subject, "one.jpg"));
+    let contains = MemberExpr::Leaf(FieldPredicate::Contains {
+        field: Sender,
+        value: "b".into(),
+    });
+    // SQLite limits how many statements can be combined, and how deep.
+    let many = |n: usize, last: &MemberExpr, one: &dyn Fn(String) -> MemberExpr| {
+        let others = (1..n).map(|i| one(format!("sender {i}")));
+        MemberExpr::Or(others.chain([last.clone()]).collect())
+    };
+    let sender = |value: String| eq(Sender, &value);
+    let pair = |value: String| and(&[&eq(Sender, &value), &jpg]);
+    let deep = |inner: &MemberExpr| {
+        (0..20).fold(inner.clone(), |e, _| {
+            or(&[&and(&[&e, &or(&[&jpg, &a])]), &name])
+        })
+    };
+    let mut found = 0;
+    for expr in [
+        many(900, &a, &sender),
+        many(600, &and(&[&a, &jpg]), &pair),
+        many(600, &contains, &sender),
+        and(&[&many(600, &a, &pair), &jpg]),
+        many(600, &and(&[&contains, &jpg]), &sender),
+        or(&[
+            &many(450, &a, &sender),
+            &many(450, &name, &|v| eq(Subject, &v)),
+        ]),
+        MemberExpr::And(vec![a.clone(); 600]),
+        deep(&a),
+        deep(&contains),
+        a.clone(),
+        jpg.clone(),
+        name.clone(),
+        subject.clone(),
+        contains.clone(),
+        eq(Sender, "nobody"),
+        not(&a),
+        and(&[&a, &jpg]),
+        and(&[&contains, &jpg]),
+        and(&[&not(&a), &jpg]),
+        or(&[&a, &name]),
+        or(&[&and(&[&a, &jpg]), &name, &a]),
+        and(&[&or(&[&a, &name]), &or(&[&jpg, &subject])]),
+        and(&[&and(&[&a, &contains]), &jpg]),
+        // One of the two has no index, after a value was bound for the other.
+        or(&[&a, &contains]),
+        and(&[&or(&[&a, &contains]), &subject]),
+        or(&[&and(&[&a, &jpg]), &and(&[&contains, &name])]),
+        and(&[]),
+        or(&[]),
+    ] {
+        let list = |only| predicate_matching_file_ids(db, &expr, only).unwrap();
+        let each: Vec<_> = (1..=id).flat_map(|id| list(Some(FileId(id)))).collect();
+        assert_eq!(list(None), each, "{expr:?}");
+        found += each.len();
+    }
+    assert!(found > 50, "{found}");
+
+    let mixed = or(&[&and(&[&contains, &jpg]), &a, &name]);
+    for (expr, all) in [
+        (many(900, &a, &sender), false),
+        (mixed, false),
+        (and(&[&contains, &a]), false),
+        (contains.clone(), true),
+    ] {
+        let mut c = Compiler::default();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            predicate_selection(&mut c, &expr, None)
+        );
+        let mut statement = db.prepare(&sql).unwrap();
+        let steps = statement
+            .query_map(params_from_iter(sql_values(&c.params)), |r| r.get(3))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap();
+        let whole = |step: &&String| step.starts_with("SCAN raw") || *step == "SCAN files";
+        assert_eq!(steps.iter().any(|s| whole(&s)), all, "{steps:#?}");
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}

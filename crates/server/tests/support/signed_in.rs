@@ -23,7 +23,12 @@ impl Drop for Fixture {
         self.server.abort();
     }
 }
+#[allow(dead_code)]
 pub async fn fixture() -> Fixture {
+    fixture_after(|_, _| {}).await
+}
+/// With what `before` did to the catalog and the data folder before the server started.
+pub async fn fixture_after(before: impl FnOnce(&SqliteCatalog, &PrivateRootManager)) -> Fixture {
     let tmp = TempDir::new("transport");
     let root = Arc::new(PrivateRootManager::open(&tmp.0.join("root")).unwrap());
     let catalog = Arc::new(SqliteCatalog::open(&root.path().join("catalog")).unwrap());
@@ -33,6 +38,7 @@ pub async fn fixture() -> Fixture {
     catalog
         .ingest_batch(&generate_synthetic_corpus(6, 3))
         .unwrap();
+    before(&catalog, &root);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let host = addr.to_string();

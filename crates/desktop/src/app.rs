@@ -9,6 +9,8 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
+    time::Instant,
 };
 
 pub type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -155,7 +157,7 @@ pub fn watch_drive(
     root: &PrivateRootManager,
     gone: impl FnOnce(String) + Send + 'static,
 ) -> AppResult<Arc<bindiggity_engine::storage::DriveWatch>> {
-    use std::{thread, time::Duration};
+    use std::time::Duration;
     let watch = Arc::new(root.drive_watch()?);
     let text = format!(
         "The drive with the data folder {} is gone. Mount or connect it again, then start \
@@ -259,6 +261,15 @@ pub fn ffmpeg() -> AppResult<Option<PathBuf>> {
 
 /// Opens the catalog and everything that serves it. Upgrading a large catalog takes minutes.
 pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<Arc<AppState>> {
+    let started = Instant::now();
+    let scratch = root.path().join("scratch");
+    let worker = media_worker()?;
+    let ffmpeg = if worker.is_some() { ffmpeg()? } else { None };
+    // Starting FFmpeg is slow while a virus scanner sees it for the first time, so it is tried
+    // while the catalog opens.
+    let video_tools = worker.clone().zip(ffmpeg).map(|(worker, ffmpeg)| {
+        thread::spawn(move || crate::video_tools::VideoTools::new(&worker, &ffmpeg, &scratch))
+    });
     let root = Arc::new(root);
     #[cfg(not(windows))]
     if let Some(path) = env::var_os("BINDIGGITY_VAULT_KEY_FILE").filter(|p| !p.is_empty()) {
@@ -271,7 +282,7 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
     #[cfg(target_os = "linux")]
     let _verified = crate::container_fs::verify_catalog_directory(&catalog_dir)?;
     let catalog = Arc::new(SqliteCatalog::open(&catalog_dir)?);
-    let scratch = root.path().join("scratch");
+    let catalog_ms = started.elapsed().as_millis();
     // In this mode only this computer can reach the application, so it is also the one to open
     // files on.
     #[cfg(windows)]
@@ -296,22 +307,27 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
     if own_computer {
         state.attach_file_opener(Arc::new(crate::file_opener::WindowsShell));
     }
-    if let Some(worker) = media_worker()? {
-        attach_video_tools(&state, &worker, &scratch)?;
+    let state_ms = started.elapsed().as_millis();
+    if let Some(check) = video_tools {
+        match check
+            .join()
+            .map_err(|_| "the check of the video tools panicked")?
+        {
+            Ok(tools) => state
+                .media_coordinator
+                .attach_playback_engine(Arc::new(tools)),
+            Err(err) => tracing::warn!(error = %err, "video conversion is not available"),
+        }
+    }
+    if let Some(worker) = worker {
         state.attach_thumbnail_decoder(Arc::new(crate::worker_broker::WorkerBroker::new(&worker)?));
     }
+    // Where the time went, counted from the beginning.
+    tracing::info!(
+        catalog_ms,
+        state_ms,
+        ready_ms = started.elapsed().as_millis(),
+        "started"
+    );
     Ok(state)
-}
-
-fn attach_video_tools(state: &AppState, worker: &Path, scratch: &Path) -> AppResult<()> {
-    let Some(ffmpeg) = ffmpeg()? else {
-        return Ok(());
-    };
-    match crate::video_tools::VideoTools::new(worker, &ffmpeg, scratch) {
-        Ok(tools) => state
-            .media_coordinator
-            .attach_playback_engine(Arc::new(tools)),
-        Err(err) => tracing::warn!(error = %err, "video conversion is not available"),
-    }
-    Ok(())
 }

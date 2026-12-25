@@ -7,6 +7,7 @@ use super::{
 use crate::catalog::SqliteCatalog;
 use bindiggity_contracts::{ContractError, FileId};
 use rusqlite::{OptionalExtension, Row, params};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -382,6 +383,37 @@ impl<'a> FilesystemIntentManager<'a> {
         }
     }
 
+    /// The intents that still need something: those not in a final state, and those whose stage
+    /// is still there. Every other one is a file published long ago. There is one for each
+    /// download ever made, so looking for each stage by itself would make every start slower.
+    pub(super) fn unsettled(&self) -> Result<Vec<String>, ContractError> {
+        let mut found = BTreeSet::new();
+        for kind in ["downloads", "cache", "backups"] {
+            let folder = self.root.path().join(kind).join(".inflight");
+            match std::fs::read_dir(folder) {
+                Ok(entries) => {
+                    for entry in entries {
+                        found.extend(entry.map_err(persist)?.file_name().into_string().ok());
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(persist(err)),
+            }
+        }
+        let handle = self.catalog.lock()?;
+        // These two states have an index. The names above are checked one by one.
+        let mut open = handle
+            .conn
+            .prepare(
+                "SELECT op_id FROM filesystem_operations WHERE state IN ('staging','publishing')",
+            )
+            .map_err(persist)?;
+        for id in open.query_map([], |r| r.get(0)).map_err(persist)? {
+            found.insert(id.map_err(persist)?);
+        }
+        Ok(found.into_iter().collect())
+    }
+
     pub fn reconcile_intents(&self) -> Result<ReconcileCounts, ContractError> {
         let _serial = self
             .root
@@ -389,14 +421,13 @@ impl<'a> FilesystemIntentManager<'a> {
             .lock()
             .map_err(|_| persist("intent lock poisoned"))?;
         let mut counts = ReconcileCounts::default();
-        let mut after: Option<String> = None;
-        loop {
+        for id in self.unsettled()? {
             let op = self.catalog.lock()?.conn.query_row(
                 "SELECT op_id,file_id,dest_root_kind,dest_rel_path,staging_rel_path,expected_blake3_hex,expected_size,
-                 staged_dev_or_vol,staged_ino_or_file_id,state FROM filesystem_operations WHERE (?1 IS NULL OR op_id>?1) ORDER BY op_id LIMIT 1",
-                [&after], Intent::read).optional().map_err(persist)?;
+                 staged_dev_or_vol,staged_ino_or_file_id,state FROM filesystem_operations WHERE op_id=?1",
+                [&id], Intent::read).optional().map_err(persist)?;
             let Some(op) = op else {
-                break;
+                continue;
             };
             match self.recover(&op, &mut counts) {
                 Ok(()) => {}
@@ -410,7 +441,6 @@ impl<'a> FilesystemIntentManager<'a> {
                 }
                 Err(err) => return Err(err),
             }
-            after = Some(op.id);
         }
         counts.residuals_removed += self.sweep_orphans()?;
         Ok(counts)

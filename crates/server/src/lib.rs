@@ -213,6 +213,7 @@ async fn serve(
         address = %listener.local_addr()?,
         "BinDiggity listening"
     );
+    api::list_blocked_files(&state);
     let router = build_router_with_static_ui(state.clone(), static_dir);
     let stopping = Arc::new(AtomicBool::new(false));
     let runner = state.jobs_runner.spawn_until(stopping.clone());
