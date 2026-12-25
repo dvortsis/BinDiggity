@@ -10,7 +10,7 @@ use bindiggity_contracts::ContractError;
 const MAX_PATTERN_BYTES: usize = 1024;
 /// A pattern costs at most its length times the length of the text, for each run it looks for.
 const MAX_ANY_RUNS: usize = 16;
-/// All patterns of one query together.
+/// All patterns of one search together, or of one stored rule.
 pub(super) const MAX_PATTERNS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
