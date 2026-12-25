@@ -1,5 +1,9 @@
 //! Policy-enforced download orchestration: verified retrieval + atomic no-clobber publication.
 
+mod folders;
+
+pub use folders::subject_folders;
+
 use crate::catalog::{LocalCopyRow, SqliteCatalog};
 use crate::nntp::Pool;
 use crate::retrieval::{DownloadProgress, retrieve_to_stage};

@@ -585,7 +585,7 @@ async fn primary_fill_download_and_events_gate() {
         ),
         (
             json!({"manifest_id":manifest.json()["manifest_id"]}),
-            "downloads/fill.jpg",
+            "downloads/Collection/fill.jpg",
         ),
     ] {
         let job = client.post(downloads, request.clone()).await;
@@ -635,7 +635,7 @@ async fn primary_fill_download_and_events_gate() {
             assert!(n > 0);
             received.extend_from_slice(&buffer[..n]);
             let text = String::from_utf8_lossy(&received);
-            if text.contains("downloads/fill.jpg")
+            if text.contains("downloads/Collection/fill.jpg")
                 && text.matches("event: download_completed").count() == 2
             {
                 assert!(text.contains("event: catalog_updated"));
@@ -724,13 +724,9 @@ async fn cancelled_download_and_crawl_do_not_publish_or_finish() {
         assert_eq!(stopped["state"], "cancelled");
         assert_eq!(stopped["progress_done"], 0);
     }
-    assert!(
-        !f.root
-            .path()
-            .join("downloads/fill.jpg")
-            .try_exists()
-            .unwrap()
-    );
+    for path in ["downloads/fill.jpg", "downloads/Collection/fill.jpg"] {
+        assert!(!f.root.path().join(path).try_exists().unwrap(), "{path}");
+    }
     let listing = f.client.get(downloads).await.json();
     assert!(
         listing["local_copies"]

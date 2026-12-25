@@ -323,7 +323,7 @@ async fn download_with_preset(
                 repair: false,
             };
             // The same check that every other download destination passes.
-            request.destination(&s.catalog)?;
+            request.destination(&s.catalog, None)?;
             requests.push(request);
         }
         if !offline {

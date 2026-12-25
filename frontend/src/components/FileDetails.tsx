@@ -190,7 +190,10 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
         destinationInput.current?.focus();
         return;
       }
-      const result = await client.enqueueDownload(id, path || undefined);
+      // The server takes the whole path, so the name of the file goes after the folder.
+      const folder = path.split(/[\\/]/).filter(Boolean).join("/");
+      const safeName = (file.display_filename ?? `file_${id}.bin`).replace(/[\\/:*?"<>|]/g, "_");
+      const result = await client.enqueueDownload(id, folder ? `${folder}/${safeName}` : undefined);
       setQueuedJob(result.jobs[0]?.job_id ?? null);
       onStatus(downloadStatus(result, `Queued ${result.jobs.length} download job(s) for ${name}.`));
       // Nothing changed for a finished file, and a refresh would replace the status.
@@ -205,6 +208,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
         aria-describedby={invalidPath ? pathErrorId : undefined}
         onChange={e => { setDestination(e.target.value); setInvalidPath(false); }} /></label>
       {invalidPath && <p role="alert" id={pathErrorId}>Enter a folder inside your download folder, without a drive letter or “..”.</p>}
+      <p className="muted">If you leave this empty, files with the same subject go into a folder with that name.</p>
       {typeof client.previewPreset === "function" && <button type="button" onClick={() => setPresetOpen(true)}>Use a preset…</button>}
     </details>
     <div className="secondary-actions"><button type="button" className="quiet-btn" disabled={busy} onClick={() => run(async () => {

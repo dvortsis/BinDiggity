@@ -4,6 +4,7 @@
 #[path = "support/phase6_http.rs"]
 mod http;
 
+use bindiggity_contracts::FileId;
 use bindiggity_contracts::ProviderEndpointId;
 use bindiggity_engine::catalog::SqliteCatalog;
 use bindiggity_engine::nntp::{Endpoint, Pool};
@@ -466,6 +467,56 @@ async fn preset_downloads_use_the_previewed_paths_and_leave_facts_behind() {
 }
 
 #[tokio::test]
+async fn files_with_a_common_subject_are_saved_in_one_folder() {
+    let f = Fixture::start("subject_folder").await;
+    f.crawl().await;
+    let files = f.files().await;
+    let saved = |path: &str| std::fs::read(f.root.path().join("downloads").join(path));
+
+    // A copy at a place the user chose stays there, and is not fetched again.
+    let body = json!({"file_id":files[3],"dest_rel_path":"harbour-4.bmp"});
+    let queued = f.api("POST", "downloads", Some(body), 201).await;
+    f.finish(&queued["jobs"][0]).await;
+    let again = f
+        .api("POST", "downloads", Some(json!({"file_id":files[3]})), 201)
+        .await;
+    assert_eq!(again["jobs"], json!([]));
+    assert_eq!(
+        again["already_downloaded"][0]["managed_rel_path"],
+        "downloads/harbour-4.bmp"
+    );
+
+    // One file alone, then the others as a selection.
+    let queued = f
+        .api("POST", "downloads", Some(json!({"file_id":files[0]})), 201)
+        .await;
+    f.finish(&queued["jobs"][0]).await;
+    let ids: Vec<_> = files[..3]
+        .iter()
+        .map(|id| FileId(id.parse().unwrap()))
+        .collect();
+    let created = f.state.catalog.create_selection_manifest("download", &ids);
+    let manifest = created.unwrap().0.to_string();
+    let queued = f
+        .api(
+            "POST",
+            "downloads",
+            Some(json!({"manifest_id":manifest})),
+            201,
+        )
+        .await;
+    assert_eq!(queued["already_downloaded"].as_array().unwrap().len(), 1);
+    for job in queued["jobs"].as_array().unwrap() {
+        f.finish(job).await;
+    }
+    for n in 1..=3 {
+        let path = format!("Collection/harbour-{n}.bmp");
+        assert_eq!(saved(&path).unwrap(), bitmap(n), "{path}");
+    }
+    assert_eq!(saved("harbour-4.bmp").unwrap(), bitmap(4));
+}
+
+#[tokio::test]
 async fn blocking_deletes_the_local_copy_only_with_its_switch_on() {
     let f = Fixture::start("block").await;
     f.crawl().await;
@@ -477,7 +528,7 @@ async fn blocking_deletes_the_local_copy_only_with_its_switch_on() {
         f.finish(&queued["jobs"][0]).await;
     }
     let exists = |n: usize| {
-        let name = format!("downloads/harbour-{n}.bmp");
+        let name = format!("downloads/Collection/harbour-{n}.bmp");
         f.root.path().join(name).exists()
     };
     let block = |n: usize| format!("files/{}/block", files[n]);

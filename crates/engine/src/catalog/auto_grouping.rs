@@ -68,7 +68,7 @@ pub(crate) fn forget_files(tx: &Connection, ids: &str) -> Result<(), ContractErr
     Ok(())
 }
 
-fn read_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<(FileId, String, Evidence)> {
+fn read_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEvidence> {
     Ok((
         FileId(row.get(0)?),
         row.get(1)?,
@@ -79,6 +79,65 @@ fn read_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<(FileId, String, Evide
             sender: row.get(4)?,
         },
     ))
+}
+
+/// A file with its content type and what its post says about it.
+pub(crate) type FileEvidence = (FileId, String, Evidence);
+
+pub(crate) fn file_evidence(
+    db: &Connection,
+    file: FileId,
+) -> Result<Option<FileEvidence>, ContractError> {
+    db.prepare_cached(
+        "SELECT file_id,content_type,display_filename,normalized_subject,normalized_sender
+         FROM files WHERE file_id=?",
+    )
+    .and_then(|mut q| q.query_row([file.get()], read_file).optional())
+    .map_err(persistence)
+}
+
+/// Some files that were probably posted with this one: they support one of its grouping keys, or
+/// the same sender posted them and their IDs are near. The caller has to compare the subjects.
+pub(crate) fn likely_companions(
+    db: &Connection,
+    (file, _, evidence): &FileEvidence,
+) -> Result<Vec<FileEvidence>, ContractError> {
+    const PER_KEY: i64 = 20;
+    const NEARBY_IDS: i64 = 200;
+    let mut found = Vec::new();
+    let mut by_key = db
+        .prepare_cached(
+            "SELECT f.file_id,f.content_type,f.display_filename,f.normalized_subject,f.normalized_sender
+             FROM grouping_keys g CROSS JOIN files f ON f.file_id=g.file_id
+             WHERE g.key=? AND g.file_id<>? LIMIT ?",
+        )
+        .map_err(persistence)?;
+    for key in keys(evidence) {
+        // An archive and the pictures or text files beside it are in different sets.
+        for kind in ["photos", "videos", "archives", "unidentified"] {
+            let key = hash(&stored_key(kind, &key));
+            let rows = by_key
+                .query_map(params![key, file.get(), PER_KEY], read_file)
+                .map_err(persistence)?;
+            for row in rows {
+                found.push(row.map_err(persistence)?);
+            }
+        }
+    }
+    let mut nearby = db
+        .prepare_cached(
+            "SELECT file_id,content_type,display_filename,normalized_subject,normalized_sender
+             FROM files WHERE file_id BETWEEN ?1-?2 AND ?1+?2 AND file_id<>?1
+               AND normalized_sender IS ?3",
+        )
+        .map_err(persistence)?;
+    let rows = nearby
+        .query_map(params![file.get(), NEARBY_IDS, evidence.sender], read_file)
+        .map_err(persistence)?;
+    for row in rows {
+        found.push(row.map_err(persistence)?);
+    }
+    Ok(found)
 }
 
 /// Where a file is now.

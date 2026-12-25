@@ -46,6 +46,7 @@ mod tests;
 
 pub(crate) use auto_grouping::RULES_KEY as GROUPING_RULES_KEY;
 pub(crate) use auto_grouping::forget_files;
+pub(crate) use auto_grouping::{FileEvidence, file_evidence, likely_companions};
 pub use auto_grouping::{GroupingStep, MAX_SET_FILES};
 pub use browse::{AggregateWait, FileBrowsePage, FileBrowseRequest, PopulationSummary};
 pub use containment::{

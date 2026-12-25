@@ -357,7 +357,10 @@ fn with_its_set(conn: &Connection, file: FileId) -> Result<Vec<i64>, ContractErr
     Ok(files)
 }
 
-fn first_subject(conn: &Connection, file: FileId) -> Result<Option<String>, ContractError> {
+pub(crate) fn first_subject(
+    conn: &Connection,
+    file: FileId,
+) -> Result<Option<String>, ContractError> {
     conn.prepare_cached(
         "SELECT a.raw_subject FROM file_segments s JOIN articles a ON a.article_id=s.article_id
          WHERE s.file_id=?1 ORDER BY s.part_number,s.variant_id LIMIT 1",
@@ -541,7 +544,7 @@ fn text_file_name(subject: &str) -> Option<&str> {
 }
 
 /// The part of a name that the files of one release have in common.
-fn release_stem(name: &str) -> &str {
+pub(crate) fn release_stem(name: &str) -> &str {
     let mut stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     if let Some((base, last)) = stem.rsplit_once('.') {
         let last = last.to_ascii_lowercase();
