@@ -456,7 +456,7 @@ export class ApiClient {
     followed_only?: boolean;
     crawled_only?: boolean;
     min_articles?: number;
-    sort?: "estimated_articles_desc" | "name_asc" | "indexed_files_desc";
+    sort?: "estimated_articles_desc" | "name_asc" | "indexed_files_desc" | "best_match";
     limit?: number;
     offset?: number;
   }): Promise<DirectorySearchPageDto> {

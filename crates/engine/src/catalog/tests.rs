@@ -243,6 +243,55 @@ fn directory_search_follows_every_change_of_the_lists() {
     fx.cleanup();
 }
 
+#[test]
+fn directory_suggestions_put_the_closest_names_first() {
+    use crate::nntp::ActiveGroupEntry;
+    use bindiggity_contracts::ProviderEndpointId;
+    let fx = Fixture::new("directory_suggestions");
+    let cat = &fx.catalog;
+    let entries = [
+        ("trains", 1),
+        ("trains.steam", 5),
+        ("trains.diesel", 7),
+        ("alt.binaries.trains", 100),
+        ("alt.model-trains", 200),
+        ("alt.upstrains", 900),
+        ("alt.rails", 5000),
+        ("alt.boats", 9000),
+    ]
+    .map(|(name, count)| ActiveGroupEntry {
+        group_name: name.into(),
+        low: 1,
+        high: count,
+        estimated_articles: count,
+        status: "y".into(),
+    });
+    let about = HashMap::from([("alt.rails".to_owned(), "Trains and rails".to_owned())]);
+    cat.upsert_directory_entries(ProviderEndpointId(1), &entries, &about, true)
+        .unwrap();
+    let suggest = |q: &str| {
+        let query = DirectorySearchQuery {
+            q: Some(q.into()),
+            sort: DirectorySort::BestMatch,
+            ..Default::default()
+        };
+        let page = cat.search_group_directory(&query).unwrap();
+        let names: Vec<String> = page.items.into_iter().map(|g| g.group_name).collect();
+        names.join(" ")
+    };
+    assert_eq!(
+        suggest("Trains"),
+        "trains trains.diesel trains.steam alt.model-trains alt.binaries.trains alt.upstrains alt.rails"
+    );
+    assert_eq!(
+        suggest("alt trains"),
+        "alt.model-trains alt.binaries.trains alt.upstrains alt.rails",
+        "as close as the word that fits worst"
+    );
+    assert_eq!(suggest("alt.b"), "alt.boats alt.binaries.trains");
+    fx.cleanup();
+}
+
 /// The group list and the browse pages take their numbers from the same counters.
 #[test]
 fn group_file_numbers_match_the_stored_files() {

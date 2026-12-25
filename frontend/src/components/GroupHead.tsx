@@ -5,7 +5,7 @@ const fileTypes = [["photos", "photo"], ["videos", "video"], ["archives", "archi
 
 const compactHeaders = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
-function formatHeaderCount(count: number) {
+export function formatHeaderCount(count: number) {
   return count >= 1000 ? compactHeaders.format(count) : count.toLocaleString();
 }
 

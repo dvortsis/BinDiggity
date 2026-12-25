@@ -29,6 +29,8 @@ pub enum DirectorySort {
     EstimatedArticlesDesc,
     NameAsc,
     IndexedFilesDesc,
+    /// For suggestions while someone types a name: the closest names first, then the most headers.
+    BestMatch,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
