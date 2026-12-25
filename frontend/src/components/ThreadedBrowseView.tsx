@@ -1,7 +1,7 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
 import { DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type DecimalId, type FileRowDto, type MemberExpr,
-  type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesRequest, type ThreadNodesResponse,
+  type ThreadBranchNodeDto, type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesRequest, type ThreadNodesResponse,
   type ThreadPathSegment, type ThreadSortBy } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { bucketLabel, CategoryActions, groupedFilter } from "./CategoryFacetsPanel";
@@ -14,10 +14,11 @@ import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
 import { openMenu } from "./contextMenu";
 import { rowEntries } from "./rowEntries";
+import { joinMarks, knownMark, MarkBox, markOf, partlyLoaded, restOf, type KnownGroups, type Mark, type Rest } from "./groupSelection";
 import { useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { formatDay, plural, senderName, totalSize } from "./format";
-import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
+import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
@@ -93,7 +94,12 @@ function Pipeline({ levels, change }: { levels: ThreadLevelSpec[]; change: (leve
 
 interface ThreadProps {
   client: ApiClient; query: BrowseQuery; threadLevels?: ThreadLevelSpec[]; onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
-  selected: readonly DecimalId[]; onToggle: (id: DecimalId) => void; onPreview: (file: FileRowDto, sequence: FileRowDto[]) => void;
+  selected: ReadonlySet<DecimalId>; onToggle: (id: DecimalId) => void;
+  /** The files of branches that were selected or cleared as a whole, by path. */
+  known: KnownGroups;
+  /** `shown` holds the files of the branch when all of them are loaded. */
+  onSelectBranch: (path: ThreadPathSegment[], shown: DecimalId[] | null, on: boolean) => void;
+  onPreview: (file: FileRowDto, sequence: FileRowDto[]) => void;
   onInspect: (file: FileRowDto) => void; onInspectSet: (id: DecimalId) => void; onActiveItem?: (file: FileRowDto) => void;
   onUndoNotice?: (notice: UndoNotice) => void; onRefresh: () => void; onStatus?: (message: string) => void;
   busy?: boolean; snapshot?: string; catalogTick?: number; showFileTypeIcons?: boolean;
@@ -123,6 +129,7 @@ export function ThreadedBrowseView(props: ThreadProps) {
   </section>;
 }
 
+const segment = ({ key, value, set_id }: ThreadBranchNodeDto): ThreadPathSegment => ({ key, value, set_id });
 /** Longer lists are not read again by themselves. */
 const LIVE_ROWS = 5000;
 type TreePage = { data?: ThreadNodesResponse; error?: string; loading?: boolean };
@@ -217,6 +224,38 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     else { next.add(id); if (!pages[id]?.data) void load(path); }
     setExpanded(next);
   }
+  const fileIds = (data: ThreadNodesResponse) => data.files.map(file => file.file_id);
+  /** What each known branch leaves for the branches inside it that are not loaded. */
+  const rests = useMemo(() => new Map<string, Rest>(), [props.selected, pages]);
+  function restIn(key: string): Rest | undefined {
+    const files = props.known.get(key);
+    if (!files) return undefined;
+    let rest = rests.get(key);
+    if (!rest) {
+      const inside = (other: string) => other.startsWith(key.slice(0, -1) + ",");
+      rest = restOf(files, [...[...props.known].filter(([other]) => inside(other)).map(([, ids]) => ids),
+        ...Object.entries(pages).flatMap(([other, { data }]) => data?.files.length && (other === key || inside(other)) ? [fileIds(data)] : [])], props.selected);
+      rests.set(key, rest);
+    }
+    return rest;
+  }
+  /** How much of a branch is selected. `rest` is what the nearest known branch around it leaves. */
+  function markBranch(path: ThreadPathSegment[], file_count: number, rest?: Rest): Mark {
+    const key = JSON.stringify(path), data = pages[key]?.data, files = props.known.get(key);
+    if (data?.kind === "files") {
+      const mark = markOf(fileIds(data), props.selected);
+      if (!data.next_cursor) return mark;
+      return files ? knownMark(files, file_count, props.selected) : partlyLoaded([mark], data.files.length, file_count, rest);
+    }
+    if (files) return knownMark(files, file_count, props.selected);
+    if (!data) return partlyLoaded([], 0, file_count, rest);
+    const parts = data.branches.map(node => markBranch([...path, segment(node)], node.file_count, rest));
+    return data.next_cursor ? partlyLoaded(parts, data.branches.reduce((sum, node) => sum + node.file_count, 0), file_count, rest) : joinMarks(parts, true);
+  }
+  function selectBranch(path: ThreadPathSegment[], on: boolean) {
+    const data = pages[JSON.stringify(path)]?.data;
+    props.onSelectBranch(path, data?.kind === "files" && !data.next_cursor ? fileIds(data) : null, on);
+  }
   function navigate(event: KeyboardEvent<HTMLElement>, path: ThreadPathSegment[], file?: FileRowDto, sequence: FileRowDto[] = []) {
     const navigation = event.key.startsWith("Arrow") || event.key === "j" || event.key === "k";
     if (editableTarget(event.target) || ignoreKey(event.nativeEvent, navigation) || event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -240,7 +279,10 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         break;
       case "Enter": if (file) props.onPreview(file, sequence); else toggle(path); break;
       case "x": if (!singleChar) return;
-      case " ": if (file && !props.busy && !event.repeat) props.onToggle(file.file_id); break;
+      case " ":
+        if (props.busy || event.repeat) break;
+        if (file) props.onToggle(file.file_id); else selectBranch(path, item.getAttribute("aria-selected") !== "true");
+        break;
       default: return;
     }
     event.preventDefault(); event.stopPropagation();
@@ -252,31 +294,35 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     if (!data) return false;
     if (data.files.some(file => JSON.stringify([key, file.file_id]) === target)) return true;
     return data.branches.some(node => {
-      const next = [...path, { key: node.key, value: node.value, set_id: node.set_id }];
+      const next = [...path, segment(node)];
       const id = JSON.stringify(next);
       return id === target || (expanded.has(id) && treeContains(next, target));
     });
   }
   const activeFocus = treeContains([], focused) ? focused : null;
-  function renderPage(path: ThreadPathSegment[], ancestors: MemberExpr[]): ReactNode {
+  function renderPage(path: ThreadPathSegment[], ancestors: MemberExpr[], rest?: Rest): ReactNode {
     const key = JSON.stringify(path);
     const page = pages[key];
     const data = page?.data;
     return <>
       {data?.branches.map((node, index) => {
-        const next = [...path, { key: node.key, value: node.value, set_id: node.set_id }];
+        const next = [...path, segment(node)];
+        const mark = markBranch(next, node.file_count, rest);
         const id = JSON.stringify(next);
         const label = bucketLabel(node.key, node);
         const open = expanded.has(id);
         const predicates = node.predicate ? [...ancestors, node.predicate] : ancestors;
         const predicate: MemberExpr = predicates.length === 1 ? predicates[0] : { node: "and", value: predicates };
         const setId = next.find(segment => segment.set_id !== null)?.set_id;
-        return <div role="treeitem" aria-label={label} aria-level={next.length} aria-expanded={open}
+        return <div role="treeitem" aria-label={label} aria-level={next.length} aria-expanded={open} aria-selected={mark === "all"}
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !index) ? 0 : -1} key={id}
           onFocus={e => { if (e.target.closest('[role="treeitem"]') === e.currentTarget) setFocused(id); }}
           onKeyDown={e => navigate(e, next)} onContextMenu={e => openMenu(e, () => [
-            menus.filter && node.predicate && !setId && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) }, "separator", ...rowEntries(e.currentTarget)], label)}>
-          <div className="thread-line">
+            menus.filter && node.predicate && !setId && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
+            { label: mark === "all" ? `Clear ${plural(node.file_count, "file")} from the selection` : `Select ${plural(node.file_count, "file")}`,
+              icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(next, mark !== "all") }, "separator", ...rowEntries(e.currentTarget)], label)}>
+          <div className="thread-line" data-selected={mark === "all" || undefined}>
+            <MarkBox mark={mark} label={"Select group " + label} title={`Select ${plural(node.file_count, "file")}`} disabled={props.busy} onChange={on => selectBranch(next, on)} />
             <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
               {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{node.key === "sender" ? senderName(label) : label}</span></button>
             <span className="item-count">{plural(node.file_count, "file")}</span><span className="item-size">{totalSize(node)}</span>
@@ -288,18 +334,18 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
               contentType={request.content_type} predicates={[predicate]} label={label} />}
             {node.set_id && <button type="button" className="quiet-btn" onClick={() => props.onInspectSet(node.set_id!)}>Set details</button>}
           </div>
-          {open && <div role="group">{renderPage(next, predicates)}</div>}
+          {open && <div role="group">{renderPage(next, predicates, restIn(id) ?? rest)}</div>}
         </div>;
       })}
       {data?.files.map((file, fileIndex) => {
         const name = fileName(file);
         const id = JSON.stringify([key, file.file_id]);
         return <div role="treeitem" className="thread-line" aria-label={name} aria-level={path.length + 1}
-          aria-selected={props.selected.includes(file.file_id)}
+          aria-selected={props.selected.has(file.file_id)}
           tabIndex={activeFocus === id || (!activeFocus && !path.length && !data.branches.length && !fileIndex) ? 0 : -1} key={id}
           onFocus={() => { setFocused(id); props.onActiveItem?.(file); }} onKeyDown={e => navigate(e, path, file, data.files)}
-          onContextMenu={e => menus.file(e, file, { sequence: data.files, select: { selected: props.selected.includes(file.file_id), disabled: props.busy, toggle: () => props.onToggle(file.file_id) } })}>
-          <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={props.selected.includes(file.file_id)} onChange={() => props.onToggle(file.file_id)} />
+          onContextMenu={e => menus.file(e, file, { sequence: data.files, select: { selected: props.selected.has(file.file_id), disabled: props.busy, toggle: () => props.onToggle(file.file_id) } })}>
+          <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={props.selected.has(file.file_id)} onChange={() => props.onToggle(file.file_id)} />
           {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
           <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />
           <span className="item-size">{fileSize(file, statuses.get(file.file_id))}</span>

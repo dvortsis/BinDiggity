@@ -376,6 +376,8 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Icon menus | `IconMenu`, `MenuChoices` | The same controls in the bar at the very top, while the menu bar is collapsed. A new control is written once in `QueryControls` and placed in both. |
 | Adjustable size | `ResizeHandle`, `useStored` | A bar that is dragged or moved with the arrow keys. A double click restores the automatic size. The size is remembered in the browser. |
 | Heading of a group | `.group-heading` | A button that opens and closes the group, its name, the count of the whole group, and a menu. A group inside another one is indented. The count never means only the files on the page. |
+| Drop-down on a pill | `PillSelect` | A `<select>` that looks like a filter pill. The real `<select>` lies invisibly over the whole button, so each point of it opens the list. Never wrap a `<select>` in a `<label>` that also holds an icon or text: in some browser versions only the arrow then opens it. |
+| Selecting a group | `MarkBox`, `groupSelection.tsx` | A checkbox on the heading of a group and on each branch of the threaded view. It is full, partly full or empty, and it acts on every file of the group, also those not loaded yet. |
 | Preview | `PreviewFrame`, `FilePreview`, `FileStage`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 
 Rules that apply to every screen:
@@ -388,6 +390,7 @@ Rules that apply to every screen:
 - **Dialogs.** Every dialog is a `Modal`. A click beside it closes it, like Escape. When text was typed into it, it stays and puts the focus on that text; `keepTyped={false}` is for text that is worth nothing, such as a search.
 - **Long pages.** `JumpButtons` shows arrows to the top and bottom at the lower right. Keep that corner free. They move above the bar of selected files when it is wide. Results return to the same place after a visit to another page, and a new list starts at its top.
 - **Drop-downs.** Fields and filter pills share one arrow, height and corner. A menu closes with Escape and gives the focus back to its button.
+- **Views.** Each file type has its own view, held by `components/views.ts`: archives start as a list, the other types as a grid. A view chosen while browsing becomes the default of that type. A saved search opens in the view it was saved with and changes no default. Settings → Browsing shows all of them.
 - **Width.** Test at 320, 390, 768, 1440 and 2250 px. Tabs and filters scroll sideways on one line below 768 px, and the page itself never does. In a wider window beside a wide preview pane the filters wrap, and the menu bar first drops icons, words and counts. Test the pane at 480, 663 and 900 px in a 1500 px window.
 
 ### 3.12 Right-click menus and clicks

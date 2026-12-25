@@ -127,9 +127,10 @@ fn exact() -> bool {
     true
 }
 
-/// Only a set has an ID, and a known set always has one.
+/// Only a set has an ID, and a known set always has one. A list can be limited to the groups
+/// that the user chose and, for the files of a branch, to its up to six levels besides.
 pub(super) fn check_path(path: &[ThreadPathSegment]) -> Result<(), ContractError> {
-    if path.len() > 6
+    if path.len() > 12
         || path.iter().any(|p| {
             (p.key != ThreadGroupKey::ReleaseSet && p.set_id.is_some())
                 || (p.key == ThreadGroupKey::ReleaseSet && p.value.is_some() && p.set_id.is_none())

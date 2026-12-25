@@ -6,6 +6,10 @@ entries:
   - "frontend/src/components/SchedulePanel.test.tsx::adds, orders and removes sort keys and keeps the focus in the list (PRD-003)"
   - "frontend/src/components/GroupsAndSets.test.tsx::groups by two attributes on the server, with the counts of whole groups"
   - "frontend/src/components/GroupsAndSets.test.tsx::counts by subject, and shows exactly the files of one"
+  - "frontend/src/components/groupSelection.test.tsx::selects a group from its heading, and shows how much of it is selected"
+  - "frontend/src/components/groupSelection.test.tsx::selects a branch of the threaded view with everything below it"
+  - "frontend/src/components/views.test.tsx::remembers the view of each file type, from the menu bar and from Settings"
+  - crates/engine/src/catalog/grouped_list_tests.rs::the_files_of_a_branch_of_the_threaded_view_can_be_read_at_once
   - crates/server/tests/phase3_browsing_grouping_gate.rs::grouped_lists_counts_and_hand_made_sets_over_http
   gap: Results group by at most two attributes, and the threaded view by six. A saved search does not keep how the results were grouped.
 - id: PRD-004

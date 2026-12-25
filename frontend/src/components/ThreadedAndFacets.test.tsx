@@ -142,7 +142,7 @@ function branches(key: ThreadGroupKey, value: string): ThreadNodesResponse {
     total_distinct: 1, next_cursor: null };
 }
 const leaves: ThreadNodesResponse = { kind: "files", meta, branches: [], files: [{ ...file, group_names: [], set_id: null, set_title: null }], total_distinct: 1, next_cursor: null };
-const threadProps = () => ({ client, query, selected: [], onToggle: vi.fn(), onPreview: vi.fn(), onInspect: vi.fn(),
+const threadProps = () => ({ client, query, selected: new Set<string>(), known: new Map(), onSelectBranch: vi.fn(), onToggle: vi.fn(), onPreview: vi.fn(), onInspect: vi.fn(),
   onInspectSet: vi.fn(), onRefresh: vi.fn(), onThreadLevelsChange: vi.fn() });
 const items = () => Array.from(host.querySelectorAll<HTMLElement>('[role="treeitem"]'));
 

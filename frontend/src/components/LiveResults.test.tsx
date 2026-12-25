@@ -199,7 +199,7 @@ it("updates an open tree in place", async () => {
     ({ kind: "branches", meta, files: [], branches: [], total_distinct: 1, next_cursor: null, ...extra });
   const leaves = (...ids: number[]) => nodes({ kind: "files", files: ids.map(id => ({ ...file(id), set_id: null, set_title: null, group_names: [] })) });
   const read = vi.spyOn(client, "queryThreadNodes").mockResolvedValueOnce(nodes({ branches: [branch("alt.samples", 1)] })).mockResolvedValueOnce(leaves(5));
-  const tree = (tick: number) => <ThreadedBrowseView client={client} query={query(25)} selected={[]} onToggle={vi.fn()} onPreview={vi.fn()} onInspect={vi.fn()}
+  const tree = (tick: number) => <ThreadedBrowseView client={client} query={query(25)} selected={new Set()} known={new Map()} onSelectBranch={vi.fn()} onToggle={vi.fn()} onPreview={vi.fn()} onInspect={vi.fn()}
     onInspectSet={vi.fn()} onRefresh={vi.fn()} onThreadLevelsChange={vi.fn()} threadLevels={DEFAULT_THREAD_LEVELS.slice(0, 1)} catalogTick={tick} />;
   await act(async () => root.render(tree(1)));
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Expand alt.samples"]')!.click());

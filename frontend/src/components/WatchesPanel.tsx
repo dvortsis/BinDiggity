@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { DecimalId, MemberExpr, ReviewItemDto, WatchDto, WatchPayload } from "../contracts";
 import { groupExpr } from "./itemMenus";
+import { PillSelect } from "./PillSelect";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { ConfirmButton } from "./ConfirmButton";
-import { ChevronDownIcon } from "./Icons";
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatUtc } from "./format";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
@@ -92,8 +92,8 @@ export function WatchesPanel({ client, query, revision, onChanged, onOpenFile, o
         onConfirm={() => change(async () => { await client.deleteWatch(w.watch_id); if (watchId === w.watch_id) setWatchId(undefined); })} /></div>
     </li>)}</ul></section>
     <section className="panel" aria-label="Review inbox"><div className="panel-heading"><h2>Review inbox{total > 0 && <span className="tab-count">{total.toLocaleString()}</span>}</h2>
-      {(watches.data?.watches.length ?? 0) > 1 && <label className="pill pill-select"><span className="pill-label">Watch</span><select aria-label="Watch" value={watchId ?? ""} onChange={e => setWatchId(e.target.value ? Number(e.target.value) : undefined)}>
-        <option value="">All watches</option>{watches.data?.watches.map(w => <option key={w.watch_id} value={w.watch_id}>{w.name}</option>)}</select><ChevronDownIcon size={16} /></label>}
+      {(watches.data?.watches.length ?? 0) > 1 && <PillSelect label="Watch" text="Watch" value={watchId ?? ""} onChange={id => setWatchId(id ? Number(id) : undefined)}>
+        <option value="">All watches</option>{watches.data?.watches.map(w => <option key={w.watch_id} value={w.watch_id}>{w.name}</option>)}</PillSelect>}
       <label className="check-row"><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} /> Show reviewed</label>
       <button type="button" disabled={op.busy || !items.some(i => i.state === "new")} onClick={() => change(async () => {
         const result = await client.markReviewItems({ watch_id: watchId });

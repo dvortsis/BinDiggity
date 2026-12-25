@@ -337,8 +337,8 @@
 :root[data-skin="futuristic"] .state-pill::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-inline-end: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 6px currentColor; }
 :root[data-skin="futuristic"] .status-footer { border-block-start: 1px solid transparent; border-image: linear-gradient(90deg, transparent, #B2ADFF, #7FE0F0, transparent) 1; }
 :root[data-skin="futuristic"] :focus-visible { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 24%, transparent); }
-/* The frame around these fields shows the focus. */
-:root[data-skin="futuristic"] :is(.palette-input input, .pill-select select):focus-visible { box-shadow: none; }
+/* The frame around this field shows the focus. */
+:root[data-skin="futuristic"] .palette-input input:focus-visible { box-shadow: none; }
 
 /* ============ Minimalistic: editorial, one hairline at a time ============ */
 :root[data-skin="minimalistic"] {
