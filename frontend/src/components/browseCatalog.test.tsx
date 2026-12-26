@@ -40,8 +40,9 @@ it("shows a page before its counts and fills them in when the server has them", 
   await act(async () => root.render(<Probe />));
   expect(current).toMatchObject({ loading: false, result: { items: [file], pending: true } });
   expect(countLabel(current.result!)).toBe("up to " + (5_000_000).toLocaleString());
+  // It asks again after a moment.
+  await act(() => vi.waitFor(() => expect(summary).toHaveBeenCalledTimes(2)));
   await act(async () => finish());
-  expect(summary).toHaveBeenCalledTimes(2);
   expect(current.result).toMatchObject({ items: [file], total_distinct: 4_200_000, pending: false, hierarchy });
   expect(countLabel(current.result!)).toBe((4_200_000).toLocaleString());
 });

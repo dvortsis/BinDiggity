@@ -707,6 +707,9 @@ fn coverage(
     Ok(merged)
 }
 
+/// Connections that a request which the browser can drop leaves to others.
+const READERS_FOR_LOOKUPS: usize = 2;
+
 fn used_bytes(db: &Connection) -> Result<u64, ContractError> {
     db.query_row(
         "SELECT (page_count-freelist_count)*page_size
@@ -1121,8 +1124,13 @@ impl SqliteCatalog {
 
     pub fn checkout_reader(&self) -> Result<PooledReader<'_>, ContractError> {
         let asker = Asker::current();
+        // Lists that take long must not keep short lookups waiting.
+        let kept_free = match &asker {
+            Some(_) => READERS_FOR_LOOKUPS.min(self.config.read_pool_size - 1),
+            None => 0,
+        };
         let mut readers = self.readers();
-        while readers.held || readers.idle.is_empty() {
+        while readers.held || readers.idle.len() <= kept_free {
             Asker::check(asker.as_ref())?;
             readers = blocking::waiting(|| {
                 if asker.is_some() {

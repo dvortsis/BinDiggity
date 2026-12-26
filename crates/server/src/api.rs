@@ -848,8 +848,9 @@ fn browse_page(state: &AppState, req: FileBrowseRequest<'_>) -> Response {
     }
 }
 
-/// How long a request for pending counts waits for them.
-const SUMMARY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a request for pending counts waits for them. A browser has six connections at most,
+/// so a longer wait would hold up the rest of the page.
+const SUMMARY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The counts of a file query whose page was returned before they were ready.
 async fn query_summary(

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
 import type { ActionKind, CountState, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
 import { CURRENT_SEMANTIC_VERSION } from "../contracts";
+import { askAgain } from "../turns";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { appendHeadings, closeGroup, groupedOptions, isGrouped, NO_FOLDS, recount, toggleFold, type Folds } from "./grouping";
 import { useLiveRefresh } from "./liveRefresh";
@@ -211,7 +212,9 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
         let result = await firstPageRetries(() => request(cursor), cursor === null, () => active);
         // A selective filter over a huge newsgroup can examine many files before the first match.
-        while (active && isEmpty(result) && result.next_cursor) {
+        for (let turn = 0; active && isEmpty(result) && result.next_cursor; turn++) {
+          if (result.pending && grouped) await askAgain(turn);
+          if (!active) return;
           latest.current.onStatus(grouped ? "Still grouping the files…" : "Still searching…");
           result = await request(result.next_cursor);
         }
@@ -227,9 +230,10 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         latest.current.onStatus(recovery.current === identity ? "Catalog updated. Reloaded page 1." :
           showing(result));
         recovery.current = null;
-        const counted = await count(result);
+        // A grouped list comes with its counts, also when it is read again.
+        const counted = grouped ? result : await count(result);
         // The server gives the list as it was before, while it makes a new one. Nothing may report that later.
-        if (active && !counted.pending && (counted.total_is_exact === false || counted.sizes_pending)) refresh();
+        if (active && (grouped || !counted.pending) && (counted.pending || counted.total_is_exact === false || counted.sizes_pending)) refresh();
       } catch (err) {
         if (!active) return;
         if (cursor !== null && err instanceof ApiError && err.status === 409) {
@@ -245,8 +249,10 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     }
     async function count(result: QueryResponse): Promise<QueryResponse> {
       let current: QueryResponse = result;
-      while (active && current.pending) {
+      for (let turn = 0; active && current.pending; turn++) {
         try {
+          if (turn) await askAgain(turn);
+          if (!active) break;
           const { total_distinct, total_is_exact, pending, hierarchy } =
             await client.queryCatalogSummary({ ast, search_phrase: phrase, branch }, signal);
           const counted = { total_distinct, total_is_exact, pending, hierarchy };
@@ -274,10 +280,11 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       if (position.current !== started || !shown) return true;
       // Hide or block rules can remove any row, also those that are not read again here.
       if (fresh.meta.policy_generation !== shown.meta.policy_generation) { retry(); return true; }
-      if (isEmpty(fresh) && fresh.next_cursor) return false; // The server has not found the first match yet.
+      if (isEmpty(fresh) && fresh.next_cursor) return fresh.pending ? "soon" : false; // The server has not found the first match yet.
       const merged = mergeLive(shown, fresh, place.current?.() ?? "top", unlimited ? null : ast.page_size);
       setRead(prev => prev.result === shown ? { ...prev, result: merged.result } : prev);
       setWaiting(merged.waiting);
+      if (fresh.pending && fresh.headings) return "soon";
       return !fresh.pending && fresh.total_is_exact !== false && !fresh.sizes_pending;
     } catch (err) {
       if (cursor === null || !(err instanceof ApiError) || err.status !== 409) return false;
@@ -294,7 +301,10 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     try {
       let next = await readPage(client, query, from, folds, query.ast.page_size, signal);
       // The server makes the grouped list anew when it no longer has it.
-      while (isEmpty(next) && next.pending && position.current === started) next = await readPage(client, query, from, folds, query.ast.page_size, signal);
+      for (let turn = 0; isEmpty(next) && next.pending && position.current === started; turn++) {
+        await askAgain(turn);
+        next = await readPage(client, query, from, folds, query.ast.page_size, signal);
+      }
       if (position.current !== started) return;
       const grown = appendPage(list.current!.result, next);
       setRead(prev => prev.result?.next_cursor === from ? { ...prev, result: { ...prev.result, items: grown.items, headings: grown.headings, next_cursor: grown.next_cursor } } : prev);

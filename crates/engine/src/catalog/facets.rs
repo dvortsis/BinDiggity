@@ -1,13 +1,13 @@
 use super::{
     SqliteCatalog,
-    aggregate::Held,
-    browse::{PopulationSpec, ScopeSize},
+    aggregate::{Held, Rank},
+    browse::{Look, PopulationSpec, ScopeSize},
     grouped::{Bucket, BucketOrder, Grouping, sort_buckets},
     posted_size::{SizeProgress, Sizer},
     repository::{persistence, publication},
     threaded::{ThreadGroupKey, ThreadPathSegment, ThreadSortBy, check_path, narrowing},
 };
-use crate::query::{Drive, PopulationMode};
+use crate::query::PopulationMode;
 use bindiggity_contracts::*;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -93,7 +93,8 @@ pub struct FacetQueryResponse {
     pub meta: QueryPublicationMeta,
     pub total_matching: u64,
     pub facets: Vec<FacetGroup>,
-    /// The counts are still being computed. Ask again for them.
+    /// The counts are still being computed. Facets, if there are any, are those of the newest
+    /// files, or about right for the content types. Ask again for them.
     #[serde(default)]
     pub pending: bool,
     /// Sizes of some files are still being added up. Ask again for them.
@@ -264,24 +265,26 @@ impl FacetQueryRequest {
             .collect()
     }
 
+    /// Counts all files, or only the newest ones when `newest` is set.
     fn compute(
         &self,
         db: &Connection,
         spec: &PopulationSpec,
         mut sizer: Sizer<'_>,
+        newest: bool,
     ) -> Result<Counts, ContractError> {
         let mut total = 0;
         let mut found: Vec<Vec<Bucket>> = self.dimensions.iter().map(|_| Vec::new()).collect();
         for (position, (scan, dimensions)) in self.scans(spec).into_iter().enumerate() {
-            let drive = match ScopeSize::read(db, &scan.scope, scan.content_type)? {
-                Some(size) => size.drive(db, scan.search_phrase.as_deref())?,
-                None => Drive::Files,
-            };
             let keys: Vec<Grouping> = dimensions
                 .iter()
                 .map(|&i| self.dimensions[i].into())
                 .collect();
-            let (mut pop, source) = scan.build(drive)?;
+            let (mut pop, source) = if newest {
+                scan.among(&scan.newest(db)?.0)?
+            } else {
+                scan.cheapest(db)?
+            };
             let sized = (!self.without_sizes).then_some(&mut sizer);
             let (matching, results) = pop.tally(db, &source, &keys, sized)?;
             if position == 0 {
@@ -303,6 +306,44 @@ impl FacetQueryRequest {
             found,
             sizes: sizer.progress,
         })
+    }
+
+    /// About how many files of each content type there are. The catalog always knows the
+    /// numbers of its newsgroups, but not what a filter or a block rule leaves out. With
+    /// `exact`, there is no answer when a file could be left out or counted twice.
+    fn content_types(
+        &self,
+        db: &Connection,
+        spec: &PopulationSpec,
+        exact: bool,
+    ) -> Result<Option<FacetGroup>, ContractError> {
+        let all = PopulationSpec {
+            content_type: None,
+            ..spec.clone()
+        };
+        if self.dimensions != [FacetDimension::ContentType] || !all.whole_scope() {
+            return Ok(None);
+        }
+        let Some(size) = ScopeSize::of(db, &all)? else {
+            return Ok(None);
+        };
+        if exact && !(self.without_sizes && size.one_newsgroup() && all.unfiltered(db)?) {
+            return Ok(None);
+        }
+        use ContentType::*;
+        let types = [Photos, Videos, Archives, Unidentified];
+        let mut buckets: Vec<_> = (types.into_iter().zip(size.kinds(db)?))
+            .map(|(ty, files)| FacetBucket {
+                file_count: files,
+                ..zero_bucket(ty)
+            })
+            .collect();
+        buckets.sort_by_key(|b| std::cmp::Reverse(b.file_count));
+        Ok(Some(FacetGroup {
+            dimension: FacetDimension::ContentType,
+            total_values: buckets.len() as u64,
+            buckets,
+        }))
     }
 
     /// The part of the counts that this request asks for.
@@ -371,7 +412,7 @@ struct Counts {
 
 impl Held for Counts {
     fn held_bytes(&self) -> usize {
-        self.found.iter().map(Held::held_bytes).sum()
+        self.found.iter().map(Held::held_bytes).sum::<usize>() + self.sizes.held_bytes()
     }
 }
 
@@ -387,7 +428,7 @@ impl SqliteCatalog {
         let meta = publication(&tx).map_err(persistence)?;
         check_path(&req.within)?;
         let sizer = Sizer::patient(&tx, &self.posted_sizes)?;
-        let counts = req.compute(&tx, &req.spec(inline_predicate_rules), sizer)?;
+        let counts = req.compute(&tx, &req.spec(inline_predicate_rules), sizer, false)?;
         Ok(FacetQueryResponse {
             meta,
             total_matching: counts.total,
@@ -413,6 +454,21 @@ impl SqliteCatalog {
             ))
         })?;
         let spec = req.spec(&rules);
+        if let Some(types) = self.with_reader(|db| req.content_types(db, &spec, true))? {
+            return Ok(FacetQueryResponse {
+                meta,
+                total_matching: (types.buckets.iter())
+                    .filter(|b| match req.content_type {
+                        Some(ty) => b.value.as_deref() == Some(super::content_type_name(ty)),
+                        None => true,
+                    })
+                    .map(|b| b.file_count)
+                    .sum(),
+                facets: vec![types],
+                pending: false,
+                sizes_pending: false,
+            });
+        }
         // Pages and searches of one list share the counts.
         let detail = format!(
             "{:?}{:?}{}{}",
@@ -421,14 +477,19 @@ impl SqliteCatalog {
         let key = spec.key("facets", &detail, meta.policy_generation);
         let (owned, population) = (req.clone(), spec.clone());
         let sizes = Arc::clone(&self.posted_sizes);
-        let found = self.aggregates.get(key, meta.clone(), wait, move |db| {
-            owned.compute(db, &population, Sizer::hurried(db, &sizes)?)
-        })?;
+        let wait = self.aggregates.patience(&key, wait);
+        let rank = Rank::Beside;
+        let found = self
+            .aggregates
+            .get(key, rank, meta.clone(), wait, move |db| {
+                let sizer = Sizer::hurried(db, &sizes)?;
+                owned.compute(db, &population, sizer, false)
+            })?;
         Ok(match found {
             Some(found) => FacetQueryResponse {
                 sizes_pending: match req.scans(&spec).pop() {
                     Some((widest, _)) => {
-                        self.sizes_pending(&widest, &meta, &key, found.value.sizes)?
+                        self.sizes_pending(&widest, &meta, &key, &found.value.sizes)?
                     }
                     None => false,
                 },
@@ -440,7 +501,21 @@ impl SqliteCatalog {
             None => FacetQueryResponse {
                 meta,
                 total_matching: 0,
-                facets: Vec::new(),
+                facets: match self.with_reader(|db| req.content_types(db, &spec, false))? {
+                    Some(types) => vec![types],
+                    None => {
+                        let look = self.first_look(&key, |db| {
+                            let sizer = Sizer::brief(db, &self.posted_sizes);
+                            let list = req.compute(db, &spec, sizer, true)?;
+                            // Said to be incomplete, because each dimension can have its own files.
+                            Ok(Look {
+                                list,
+                                complete: false,
+                            })
+                        })?;
+                        req.groups(&look.list)
+                    }
+                },
                 pending: true,
                 sizes_pending: false,
             },

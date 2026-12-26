@@ -18,7 +18,8 @@ import { rowEntries } from "./rowEntries";
 import { joinMarks, knownMark, MarkBox, markOf, partlyLoaded, restOf, type KnownGroups, type Mark, type Rest } from "./groupSelection";
 import { patternFact, useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
-import { formatDay, plural, senderName, totalSize } from "./format";
+import { askAgain } from "../turns";
+import { filesInGroup, formatDay, NEWEST_ONLY, senderName, totalSize } from "./format";
 import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
@@ -193,9 +194,9 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     setPages(p => ({ ...p, [key]: { ...p[key], error: undefined, loading: true } }));
     try {
       let next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null }, signal);
-      // Counting a huge newsgroup takes longer than the request waits.
-      for (let delay = 250; next.pending && next.kind === "branches"; delay = Math.min(delay * 2, 4000)) {
-        await new Promise(done => setTimeout(done, delay));
+      // Counting a huge newsgroup takes long. Meanwhile the server names the branches of its newest files.
+      for (let turn = 0; next.pending && next.kind === "branches" && !next.branches.length; turn++) {
+        await askAgain(turn);
         if (active !== generation.current) return;
         next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null }, signal);
       }
@@ -209,7 +210,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         const data = prev ? { ...next, branches: [...prev.branches, ...next.branches], files: [...prev.files, ...next.files] } : next;
         return { ...p, [key]: { data } };
       });
-      if (next.sizes_pending) refresh();
+      if (next.sizes_pending || (next.pending && next.kind === "branches")) refresh();
       // Branches that were open before a filter changed are open again.
       for (const node of next.branches) {
         const inside = [...path, segment(node)];
@@ -243,7 +244,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     const active = generation.current;
     const open = visible.current();
     const fresh: Record<string, TreePage> = {};
-    let settled = true;
+    let settled = true, soon = false;
     for (const [key, page] of open) {
       const size = page.data ? Math.max(request.page_size ?? 0, page.data.branches.length + page.data.files.length) : 0;
       if (!page.data || size > LIVE_ROWS) continue;
@@ -251,13 +252,16 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       if (active !== generation.current) return true;
       if (snapshot.current && snapshot.current !== String(next.meta.policy_generation)) { props.reload(); return true; }
       if (next.pending || next.total_is_exact === false || next.sizes_pending) settled = false;
-      if (!next.pending) fresh[key] = { data: next };
+      const growing = !!next.pending && next.kind === "branches";
+      soon ||= growing;
+      // Branches of the newest files must not take the place of complete ones.
+      if (!next.pending || (growing && next.branches.length && page.data.pending)) fresh[key] = { data: next };
     }
     const keys = new Set(open.map(([key]) => key));
     // Leave alone what the reader changed meanwhile.
     setPages(now => Object.fromEntries(Object.entries(now).flatMap(([key, page]) =>
       page.loading || page.data !== pages[key]?.data ? [[key, page]] : !keys.has(key) ? [] : [[key, fresh[key] ?? page]])));
-    return settled;
+    return soon ? "soon" : settled;
   }, true);
   const tick = useRef(props.catalogTick);
   useEffect(() => {
@@ -354,12 +358,13 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     const key = JSON.stringify(path);
     const page = pages[key];
     const data = page?.data;
+    const growing = !!data?.pending && data.kind === "branches";
     return <>
       {data?.branches.map((node, index) => {
         const next = [...path, segment(node)];
         const mark = markBranch(next, node.file_count, rest);
         const id = JSON.stringify(next);
-        const label = bucketLabel(node.key, node);
+        const label = bucketLabel(node.key, node), files = filesInGroup(node.file_count, growing);
         const name = node.key === "sender" ? senderName(label) : label;
         const section = [...names, name];
         const open = expanded.has(id);
@@ -372,13 +377,13 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
           onFocus={e => { if (e.target.closest('[role="treeitem"]') === e.currentTarget) setFocused(id); }}
           onKeyDown={e => navigate(e, next)} onContextMenu={e => openMenu(e, () => [
             menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
-            { label: mark === "all" ? `Clear ${plural(node.file_count, "file")} from the selection` : `Select ${plural(node.file_count, "file")}`,
+            { label: mark === "all" ? `Clear ${files} from the selection` : `Select ${files}`,
               icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(next, mark !== "all") }, "separator", ...rowEntries(e.currentTarget)], label)}>
           <div className="thread-line" data-selected={mark === "all" || undefined}>
-            <MarkBox mark={mark} label={"Select group " + label} title={`Select ${plural(node.file_count, "file")}`} disabled={props.busy} onChange={on => selectBranch(next, on)} />
+            <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(next, on)} />
             <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
               {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{name}</span>
-              <span className="item-count">{plural(node.file_count, "file")}</span></button><span className="item-size">{totalSize(node)}</span>
+              <span className="item-count">{files}</span></button><span className="item-size">{!growing && totalSize(node)}</span>
             <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
             <CategoryActions {...props} scope={request.scope} contentType={request.content_type} predicates={predicate ? [predicate] : []} label={label}
               branch={{ path: next, count: node.file_count, section }} senders={node.key === "sender" && node.value ? [node.value] : undefined}
@@ -410,7 +415,9 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         : data && !data.branches.length && !data.files.length && <span>No matching files.</span>}
     </>;
   }
+  const growing = visible.current().some(([, { data }]) => data?.pending && data.branches.length > 0);
   return <div className="results-list" data-outgoing={outgoing || undefined}>
+    {growing && !outgoing && <p className="thread-note" role="status">{NEWEST_ONLY}</p>}
     {outgoing && <p className="reading-list" role="status">Grouping the files…</p>}
     <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>{renderPage([], [], [])}</div></div>;
 }

@@ -1,6 +1,7 @@
 //! The ordered walk must return exactly what sorting the whole population would.
 use super::{
     AggregateWait, BrowseSetItem, CrawlCandidate, FileBrowseRequest, IngestRecord, SqliteCatalog,
+    aggregate::Rank,
     generate_synthetic_corpus,
     repository::publication,
     test_support::count,
@@ -593,7 +594,7 @@ fn a_costly_result_is_made_anew_at_once_after_the_user_changes_a_set() {
             std::thread::sleep(Duration::from_millis(300));
             Ok(vec![answer])
         };
-        let found = (cat.aggregates).get([7; 32], meta, Duration::from_secs(10), slow);
+        let found = (cat.aggregates).get([7; 32], Rank::List, meta, Duration::from_secs(10), slow);
         found.unwrap().unwrap().value[0]
     };
     let crawl = || {
@@ -1173,5 +1174,68 @@ fn a_list_of_sets_goes_on_while_a_crawl_commits() {
         cat.browse_sets(request(&query, first.next_cursor.as_deref()), NOW),
         Err(ContractError::StaleRevision)
     ));
+    fx.cleanup();
+}
+
+#[test]
+fn the_files_of_a_sender_are_the_same_through_the_index_and_through_a_scan() {
+    let (fx, _, _) = catalog(3_000);
+    let cat = &fx.catalog;
+    let read = |request: &ThreadNodesRequest| cat.browse_thread_nodes(request, NOW).unwrap();
+    for (content_type, scope) in [
+        (Some(ContentType::Photos), QueryScope::FollowedGroups),
+        (None, QueryScope::FollowedGroups),
+        (None, QueryScope::Group(GroupId(1))),
+    ] {
+        let mut request = ThreadNodesRequest {
+            scope,
+            content_type,
+            member_selector: None,
+            search_phrase: None,
+            hide_known_incomplete: false,
+            evaluated_at_utc_secs: 0,
+            timezone_offset_secs: 0,
+            levels: vec![ThreadLevelSpec {
+                key: ThreadGroupKey::Sender,
+                sort_by: ThreadSortBy::Count,
+                direction: SortDirection::Desc,
+            }],
+            path: vec![],
+            within: vec![],
+            leaf_sort_keys: vec![],
+            cursor: None,
+            page_size: Some(5_000),
+        };
+        let senders = read(&request).branches;
+        assert!(!senders.is_empty());
+        for sender in senders.iter().take(3) {
+            request.path = vec![ThreadPathSegment {
+                key: sender.key,
+                value: sender.value.clone(),
+                set_id: None,
+            }];
+            let found = read(&request);
+            assert_eq!(found.files.len() as u64, sender.file_count);
+            assert!((found.files.iter()).all(|f| f.normalized_sender == sender.value));
+            // Walking the newsgroup finds the same files in the same order.
+            super::browse::FORCE_WALK.set(true);
+            let mut walked = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = read(&ThreadNodesRequest {
+                    cursor,
+                    ..request.clone()
+                });
+                walked.extend(page.files.iter().map(|f| f.file_id));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            super::browse::FORCE_WALK.set(false);
+            let files: Vec<_> = found.files.iter().map(|f| f.file_id).collect();
+            assert_eq!(files, walked);
+        }
+    }
     fx.cleanup();
 }

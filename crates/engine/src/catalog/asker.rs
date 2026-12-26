@@ -64,7 +64,9 @@ impl Asker {
 mod tests {
     use super::*;
     use crate::catalog::{
-        CatalogRuntimeConfig, SqliteCatalog, aggregate::Held, browse_tests::catalog,
+        CatalogRuntimeConfig, SqliteCatalog,
+        aggregate::{Held, Rank},
+        browse_tests::catalog,
         repository::publication,
     };
     use rusqlite::Connection;
@@ -139,7 +141,7 @@ mod tests {
 
     fn endless(cat: &SqliteCatalog, wait: Duration) -> Result<bool, ContractError> {
         let meta = cat.with_reader(|db| publication(db).map_err(persistence))?;
-        let found = cat.aggregates.get([7; 32], meta, wait, |db| {
+        let found = cat.aggregates.get([7; 32], Rank::List, meta, wait, |db| {
             count(db, ENDLESS).map(Number).map_err(persistence)
         })?;
         Ok(found.is_some())
@@ -150,11 +152,84 @@ mod tests {
         let (fx, _, _) = catalog(8);
         let cat = &fx.catalog;
         assert!(left_behind(|| endless(cat, LONG).is_err()));
-        // The one that was given up ends at once, and does not get into the way of the next.
+        // The one that was given up ends soon, and does not get into the way of the next.
+        std::thread::sleep(Duration::from_secs(1));
         let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
-        let next = (cat.aggregates).get([7; 32], meta, LONG, |_| Ok(Number(3)));
+        let next = (cat.aggregates).get([7; 32], Rank::List, meta, LONG, |_| Ok(Number(3)));
         assert_eq!(next.unwrap().unwrap().value.0, 3);
         assert_eq!(cat.aggregates.runs(), 2);
+    }
+
+    #[test]
+    fn a_shared_result_goes_on_when_its_asker_comes_right_back() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
+        let ask = |wait| {
+            (cat.aggregates).get([7; 32], Rank::List, meta.clone(), wait, |db| {
+                std::thread::sleep(Duration::from_secs(1));
+                count(db, &ENDLESS.replace("1000000000000", "100000"))
+                    .map(Number)
+                    .map_err(persistence)
+            })
+        };
+        assert!(left_behind(|| ask(LONG).is_err()));
+        assert_eq!(ask(LONG).unwrap().unwrap().value.0, 100_000);
+        assert_eq!(cat.aggregates.runs(), 1);
+    }
+
+    /// A job that ends when it is told to, and whether it was given up before that.
+    fn job(
+        cat: &SqliteCatalog,
+        key: u8,
+        rank: Rank,
+    ) -> (mpsc::Sender<()>, impl Fn() -> bool + use<'_>) {
+        let (go, wait) = mpsc::channel::<()>();
+        let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
+        let ask = move |wait: Duration, work: Option<mpsc::Receiver<()>>| {
+            let meta = meta.clone();
+            let found = (cat.aggregates).get([key; 32], rank, meta, wait, move |db| {
+                while work.as_ref().is_some_and(|w| {
+                    w.recv_timeout(Duration::from_millis(1)) == Err(mpsc::RecvTimeoutError::Timeout)
+                }) {
+                    // Fails when the job is given up.
+                    count(db, &ENDLESS.replace("1000000000000", "10000")).map_err(persistence)?;
+                }
+                Ok(Number(i64::from(key)))
+            });
+            found.unwrap().is_some()
+        };
+        assert!(!ask(Duration::ZERO, Some(wait)));
+        (go, move || ask(LONG, None))
+    }
+
+    #[test]
+    fn a_list_goes_on_while_other_work_waits_for_a_place() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        // Nobody waits for any of them at the moment, as between two requests of a page.
+        let (one, first) = job(cat, 1, Rank::List);
+        std::thread::sleep(Duration::from_millis(100));
+        let (two, second) = job(cat, 2, Rank::Beside);
+        let (three, third) = job(cat, 3, Rank::Beside);
+        let (four, fourth) = job(cat, 4, Rank::List);
+        std::thread::sleep(Duration::from_millis(700));
+        for go in [one, two, three, four] {
+            go.send(()).unwrap();
+        }
+        assert!(first() && second() && third() && fourth());
+        assert_eq!(cat.aggregates.runs(), 4, "none was begun twice");
+    }
+
+    #[test]
+    fn additions_make_way_for_what_is_asked_for() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        let (_extra, _) = job(cat, 1, Rank::Extra);
+        std::thread::sleep(Duration::from_millis(100));
+        let (go, counts) = job(cat, 2, Rank::Beside);
+        go.send(()).unwrap();
+        assert!(counts());
     }
 
     #[test]
@@ -165,7 +240,7 @@ mod tests {
         let (go, wait) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
             let stays = scope.spawn(|| {
-                (cat.aggregates).get([7; 32], meta.clone(), LONG, move |_| {
+                (cat.aggregates).get([7; 32], Rank::List, meta.clone(), LONG, move |_| {
                     let _ = wait.recv();
                     Ok(Number(5))
                 })

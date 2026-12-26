@@ -104,7 +104,8 @@ it("joins the parts of a grouped list without repeating the heading they share",
     .mockResolvedValueOnce(list([file(3), file(4)], [heading(["=a"], 0, 3, { continued: true }), heading(["=b"], 1, 1)]));
   await render(<Browse />);
   await click("Load more");
-  expect(grouped).toHaveBeenCalledTimes(3);
+  // It asks again after a moment.
+  await act(() => vi.waitFor(() => expect(grouped).toHaveBeenCalledTimes(3)));
   expect(shown()).toEqual(["a3 files", "1", "2", "3", "b1 file", "4"]);
 });
 

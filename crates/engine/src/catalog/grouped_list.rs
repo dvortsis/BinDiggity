@@ -8,17 +8,17 @@
 //! same tags, form one group.
 use super::{
     SqliteCatalog,
-    aggregate::Held,
-    browse::{FileBrowseRequest, PopulationSpec, ScopeSize, file_rows},
-    grouped::{BucketOrder, Grouping},
+    aggregate::{Held, Rank},
+    browse::{AggregateWait, FileBrowseRequest, Look, PopulationSpec, SMALL, file_rows},
+    grouped::{BucketOrder, Grouping, Population},
     interface::CatalogFileRow,
     posted_size::{SizeProgress, Sizer},
     repository::{persistence, publication},
     threaded::{ThreadGroupKey, ThreadLevelSpec, ThreadPathSegment, ThreadSortBy},
 };
-use crate::query::{Drive, PopulationMode, group_scalar};
+use crate::query::{PopulationMode, group_scalar};
 use bindiggity_contracts::*;
-use rusqlite::{Connection, params_from_iter, types::Value};
+use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -31,8 +31,17 @@ use std::{
 pub const MAX_LEVELS: usize = 2;
 /// Scanning and holding more files than this takes too long and too much memory.
 const MAX_FILES: usize = 10_000_000;
-/// A list that takes longer returns an empty page first, and the caller asks again.
-const LIST_WAIT: Duration = Duration::from_secs(10);
+/// A list that takes longer shows its newest files first, and the caller asks again.
+const LIST_WAIT: AggregateWait = AggregateWait {
+    small: Duration::from_secs(2),
+    large: Duration::from_millis(700),
+};
+#[cfg(test)]
+thread_local! {
+    /// Tests share the machine with others, so by default they wait until a list is there.
+    static TEST_WAIT: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::from_secs(30)) };
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GroupedOptions {
@@ -86,7 +95,8 @@ pub struct GroupedPage {
     /// Groups of the first level.
     pub groups: u64,
     pub total_is_exact: bool,
-    /// The list is still being made. Ask again for it.
+    /// The list is still being made, and this shows only its newest files, if any. Ask again
+    /// for it.
     pub pending: bool,
     /// Sizes of some files are still being added up. Ask again for them.
     pub sizes_pending: bool,
@@ -173,6 +183,7 @@ impl Held for GroupedList {
     fn held_bytes(&self) -> usize {
         let groups = self.outer.iter().chain(&self.inner);
         self.ids.held_bytes()
+            + self.sizes.held_bytes()
             + self.sections.capacity() * size_of::<Section>()
             + groups
                 .map(|g| size_of::<Group>() + g.value.as_ref().map_or(0, |v| v.len()))
@@ -354,16 +365,11 @@ fn number_order(sort: &[SortKey]) -> Option<(&'static str, bool, bool)> {
 
 fn build(
     db: &Connection,
-    spec: &PopulationSpec,
+    (mut pop, source): (Population, String),
     levels: &[ThreadLevelSpec],
     sort: &[SortKey],
-    sizer: &mut Sizer<'_>,
+    mut sizer: Sizer<'_>,
 ) -> Result<GroupedList, ContractError> {
-    let drive = match ScopeSize::read(db, &spec.scope, spec.content_type)? {
-        Some(size) => size.drive(db, spec.search_phrase.as_deref())?,
-        None => Drive::Files,
-    };
-    let (mut pop, source) = spec.build(drive)?;
     let mut keys = String::new();
     for level in levels {
         keys.push(',');
@@ -724,6 +730,10 @@ fn check(options: &GroupedOptions) -> Result<(), ContractError> {
 
 struct Found {
     list: Arc<GroupedList>,
+    /// Holds only the newest files.
+    partial: bool,
+    /// About how many files the query finds, while the list is partial.
+    files: u64,
     /// Whether it was made from the current revision.
     exact: bool,
     sizes_pending: bool,
@@ -735,10 +745,10 @@ impl SqliteCatalog {
         &self,
         req: &FileBrowseRequest<'_>,
         options: &GroupedOptions,
-        wait: Duration,
+        look: bool,
     ) -> Result<(PopulationSpec, QueryPublicationMeta, Option<Found>), ContractError> {
         check(options)?;
-        let (mut spec, _, meta) = {
+        let (mut spec, size, meta) = {
             let reader = self.checkout_reader()?;
             self.browse_spec(&reader, req)?
         };
@@ -765,16 +775,48 @@ impl SqliteCatalog {
             let _ = group_scalar(key.field);
         }
         let sizes = Arc::clone(&self.posted_sizes);
-        let found = self.aggregates.get(key, meta.clone(), wait, move |db| {
-            let mut sizer = Sizer::hurried(db, &sizes)?;
-            build(db, &owned, &levels, &sort, &mut sizer)
-        })?;
+        let wait = if size.files <= SMALL {
+            LIST_WAIT.small
+        } else {
+            LIST_WAIT.large
+        };
+        #[cfg(test)]
+        let wait = wait.max(TEST_WAIT.get());
+        let wait = self.aggregates.patience(&key, wait);
+        let rank = Rank::List;
+        let found = self
+            .aggregates
+            .get(key, rank, meta.clone(), wait, move |db| {
+                let sizer = Sizer::hurried(db, &sizes)?;
+                build(db, owned.cheapest(db)?, &levels, &sort, sizer)
+            })?;
         let found = match found {
             Some(found) => Some(Found {
-                sizes_pending: self.sizes_pending(&spec, &meta, &key, found.value.sizes)?,
+                sizes_pending: self.sizes_pending(&spec, &meta, &key, &found.value.sizes)?,
                 exact: found.meta.catalog_revision == meta.catalog_revision,
+                partial: false,
+                files: 0,
                 list: found.value,
             }),
+            None if look => {
+                let look = self.first_look(&key, |db| {
+                    let (files, complete) = spec.newest(db)?;
+                    let files = spec.among(&files)?;
+                    let sizer = Sizer::brief(db, &self.posted_sizes);
+                    let list = build(db, files, &options.levels, &req.ast.sort_keys, sizer)?;
+                    Ok(Look {
+                        list: Arc::new(list),
+                        complete,
+                    })
+                })?;
+                Some(Found {
+                    list: look.list.clone(),
+                    exact: false,
+                    partial: !look.complete,
+                    files: size.files,
+                    sizes_pending: look.complete && !look.list.sizes.is_complete(),
+                })
+            }
             None => None,
         };
         Ok((spec, meta, found))
@@ -792,7 +834,7 @@ impl SqliteCatalog {
             .filter(|c| !c.is_empty())
             .map(ListCursor::parse)
             .transpose()?;
-        let (spec, _, found) = self.grouped_list(&req, options, LIST_WAIT)?;
+        let (spec, _, found) = self.grouped_list(&req, options, true)?;
         let reader = self.checkout_reader()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
@@ -804,6 +846,8 @@ impl SqliteCatalog {
         let Some(Found {
             list,
             exact,
+            partial,
+            files,
             sizes_pending,
         }) = found
         else {
@@ -884,10 +928,14 @@ impl SqliteCatalog {
             meta,
             headings,
             next_cursor,
-            total: list.ids.len() as u64,
+            total: if partial {
+                files.max(list.ids.len() as u64)
+            } else {
+                list.ids.len() as u64
+            },
             groups: list.outer.len() as u64,
             total_is_exact: exact,
-            pending: false,
+            pending: partial,
             sizes_pending,
         })
     }
@@ -900,7 +948,7 @@ impl SqliteCatalog {
         options: &GroupedOptions,
         group: &[String],
     ) -> Result<Option<Vec<FileId>>, ContractError> {
-        let (spec, _, found) = self.grouped_list(&req, options, LIST_WAIT)?;
+        let (spec, _, found) = self.grouped_list(&req, options, false)?;
         let Some(Found { list, .. }) = found else {
             return Ok(None);
         };
@@ -967,8 +1015,7 @@ impl PopulationSpec {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let (mut pop, source) = self.build(Drive::Ids)?;
-        pop.args[0] = Value::Text(serde_json::to_string(ids).map_err(persistence)?);
+        let (pop, source) = self.among(ids)?;
         db.prepare(&format!("{} SELECT f.file_id FROM {source} f", pop.sql))
             .and_then(|mut q| {
                 q.query_map(params_from_iter(&pop.args), |r| r.get(0))?

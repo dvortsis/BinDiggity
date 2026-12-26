@@ -75,13 +75,19 @@ function Support({ page }: { page: string }) {
   </section>{open && <TipDialog page={page} onClose={() => setOpen(false)} />}</>;
 }
 
+/** What was read last. It only changes when BinDiggity is replaced, so the page need not wait for the server. */
+const kept = new WeakMap<ApiClient, AboutDto>();
+
+export async function readAbout(client: ApiClient): Promise<AboutDto> {
+  const about = await client.getAbout();
+  if (!about?.version || !about.links?.source) throw new Error("Version details unavailable.");
+  kept.set(client, about);
+  return about;
+}
+
 export function AboutView({ client }: { client: ApiClient }) {
-  const read = useResource(async () => {
-    const about = await client.getAbout();
-    if (!about?.version || !about.links?.source) throw new Error("Version details unavailable.");
-    return about;
-  });
-  const about = read.data;
+  const read = useResource(() => readAbout(client));
+  const about = read.data ?? kept.get(client) ?? null;
   return <div className="settings-stack">
     <section className="panel about-panel"><img src="/branding/logos/about-logo.webp" alt="" width="420" height="420" />
       <div><h2>BinDiggity</h2><p className="about-tagline">No diggity. Just binaries.</p>

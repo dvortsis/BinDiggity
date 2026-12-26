@@ -2,12 +2,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ApiClient, ApiError, arrayField, errorText } from "./api";
 import {
   buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type BookmarkDto, type CompactEndedDto, type ContentType,
-  type DecimalId, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec, type ThreadPathSegment, type WatchNoticeDto,
+  type DecimalId, type FacetQueryRequest, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec, type WatchNoticeDto,
 } from "./contracts";
 import { compactResult } from "./components/CompactPanel";
 import { type AppearancePreferences, applyAppearanceToDocument, loadAppearancePreferences, saveAppearancePreferences } from "./skins";
 import { AppShell, isBrowseSection, LIBRARY_SECTIONS, type WorkspaceSection } from "./components/AppShell";
-import { AboutView } from "./components/AboutView";
+import { AboutView, readAbout } from "./components/AboutView";
 import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
 import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "./components/BrowseView";
@@ -35,6 +35,7 @@ import { SettingsView, type SettingsTab } from "./components/SettingsView";
 import { isDownloadJob } from "./components/JobList";
 import { TransfersView } from "./components/TransfersView";
 import { useUndoNotice } from "./components/UndoToast";
+import { useLiveRefresh } from "./components/liveRefresh";
 import { useStored } from "./components/stored";
 import { useTransfers, type TransferTab } from "./components/useTransfers";
 import { inventoryResponse, useResource } from "./components/WorkspacePanels";
@@ -120,32 +121,43 @@ function withoutContentType(expr: MemberExpr | null): MemberExpr | null {
 function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: BrowseQuery, revision: number) {
   const [counts, setCounts] = useState<Partial<Record<ContentType, number>>>();
   const { scope, member_selector, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs } = query.ast;
-  const { phrase, branch } = query;
-  const within = JSON.stringify(segments(query.within));
-  useEffect(() => {
-    if (!autoLoad || typeof client.queryFacets !== "function") return;
-    let current = true;
-    const stop = new AbortController();
-    const selector = withoutContentType(member_selector);
-    const branchFilter = withoutContentType(branch);
-    void client.queryFacets({
-      scope, content_type: null, search_phrase: phrase || null,
-      member_selector: selector && branchFilter ? { node: "and", value: [selector, branchFilter] } : selector ?? branchFilter,
-      hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, dimensions: ["content_type"], without_sizes: true,
-      ...(within !== "[]" && { within: JSON.parse(within) as ThreadPathSegment[] }),
-    }, stop.signal).then(result => {
-      if (!current) return;
+  const selector = withoutContentType(member_selector), branchFilter = withoutContentType(query.branch);
+  const within = segments(query.within);
+  const request = JSON.stringify({
+    scope, content_type: null, search_phrase: query.phrase || null,
+    member_selector: selector && branchFilter ? { node: "and", value: [selector, branchFilter] } : selector ?? branchFilter,
+    hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, dimensions: ["content_type"], without_sizes: true,
+    ...(within.length && { within }),
+  } satisfies FacetQueryRequest);
+  const reading = useRef<AbortSignal>(undefined);
+  // During a crawl the catalog changes faster than a large newsgroup is counted, so a change must not begin that again.
+  const { request: refresh, now } = useLiveRefresh(async () => {
+    const signal = reading.current;
+    try {
+      const result = await client.queryFacets(JSON.parse(request) as FacetQueryRequest, signal);
+      if (signal?.aborted) return true;
       const facet = result.facets.find(group => group.dimension === "content_type");
-      if (!facet) { setCounts(undefined); return; }
-      const next = { photos: 0, videos: 0, archives: 0, unidentified: 0 };
-      for (const bucket of facet.buckets) {
-        const type = bucket.value;
-        if (type === "photos" || type === "videos" || type === "archives" || type === "unidentified") next[type] = bucket.file_count;
-      }
-      setCounts(next);
-    }).catch(() => { if (current) setCounts(undefined); });
-    return () => { current = false; stop.abort(); };
-  }, [client, autoLoad, scope, phrase, member_selector, branch, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, within, revision]);
+      if (facet) {
+        const next = { photos: 0, videos: 0, archives: 0, unidentified: 0 };
+        for (const bucket of facet.buckets) {
+          const type = bucket.value;
+          if (type === "photos" || type === "videos" || type === "archives" || type === "unidentified") next[type] = bucket.file_count;
+        }
+        setCounts(next);
+      } else if (!result.pending) setCounts(undefined);
+      return result.pending ? "soon" : true;
+    } catch {
+      if (!signal?.aborted) setCounts(undefined);
+      return true;
+    }
+  }, autoLoad && typeof client.queryFacets === "function");
+  useEffect(() => {
+    const stop = new AbortController();
+    reading.current = stop.signal;
+    now();
+    return () => stop.abort();
+  }, [client, request, now]);
+  useEffect(refresh, [revision, refresh]);
   return counts;
 }
 
@@ -336,6 +348,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const { pageSize, savePageSize } = usePageSizePreference(client, autoLoad, setPageSize, setStatus);
   const { clicks, saveClicks } = useClickActions(client, autoLoad, setStatus);
   const [facetRevision, setFacetRevision] = useState(0);
+  useEffect(() => {
+    if (!autoLoad || typeof client.getAbout !== "function") return;
+    // Read ahead, so that the page opens at once even while the server is busy.
+    const timer = window.setTimeout(() => void readAbout(client).catch(() => { /* The page reads it again. */ }), 2000);
+    return () => window.clearTimeout(timer);
+  }, [client, autoLoad]);
   const contentTypeCounts = useContentTypeCounts(client, autoLoad, query, facetRevision);
   // The threaded view has levels of its own, so its page needs no groups, which take long to make.
   const listed = presentation === "threaded" ? { ...query, levels: undefined } : query;

@@ -1,24 +1,3 @@
-/** Makes a queue that runs `parallel` loads at a time. Aborting gives the place, or the turn, to the next one. */
-export function takeTurns(parallel: number) {
-  const waiting: (() => void)[] = [];
-  let running = 0;
-  const startNext = () => { while (running < parallel && waiting.length) { running++; waiting.shift()!(); } };
-  return async <T>(load: () => Promise<T>, signal: AbortSignal): Promise<T> => {
-    await new Promise<void>((resolve, reject) => {
-      waiting.push(resolve);
-      signal.addEventListener("abort", () => {
-        const at = waiting.indexOf(resolve);
-        if (at >= 0) { waiting.splice(at, 1); reject(signal.reason); }
-      });
-      startNext();
-    });
-    try {
-      signal.throwIfAborted();
-      return await load();
-    } finally { running--; startNext(); }
-  };
-}
-
 /** The list scrolls inside the page, where only `scrollMargin` counts. Browsers without it load no further than the view. */
 function margins(ahead: number): IntersectionObserverInit & { scrollMargin: string } {
   const margin = `${ahead}px 0px`;

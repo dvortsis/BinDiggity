@@ -1,13 +1,13 @@
 use super::{
     AggregateWait, SqliteCatalog,
-    aggregate::Held,
-    browse::{Cursor, PopulationSpec, ScopeSize},
+    aggregate::{Held, Rank},
+    browse::{Cursor, Look, PopulationSpec, ScopeSize},
     grouped::{Bucket, BucketOrder, Grouping, Population, sort_buckets},
     posted_size::{SizeProgress, Sizer},
     read::content_type,
     repository::{persistence, publication},
 };
-use crate::query::{Drive, PopulationMode};
+use crate::query::PopulationMode;
 use bindiggity_contracts::*;
 use rusqlite::{Connection, functions::FunctionFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -118,7 +118,8 @@ pub struct ThreadNodesResponse {
     pub kind: String,
     pub branches: Vec<ThreadBranchNode>,
     pub files: Vec<ThreadFileItem>,
-    /// Counts are still being computed. Ask again for them.
+    /// The files are still being counted. Branches, if there are any, are those of the newest
+    /// files only. Ask again for them.
     #[serde(default)]
     pub pending: bool,
     /// Sizes of some files are still being added up. Ask again for them.
@@ -199,34 +200,61 @@ struct Branches {
 
 impl Held for Branches {
     fn held_bytes(&self) -> usize {
-        self.buckets.held_bytes()
+        self.buckets.held_bytes() + self.sizes.held_bytes()
     }
 }
 
 fn branches(
     db: &Connection,
-    spec: &PopulationSpec,
+    (mut pop, source): (Population, String),
     level: &ThreadLevelSpec,
     mut sizer: Sizer<'_>,
 ) -> Result<Branches, ContractError> {
-    let drive = match ScopeSize::read(db, &spec.scope, spec.content_type)? {
-        Some(size) => size.drive(db, spec.search_phrase.as_deref())?,
-        None => Drive::Files,
-    };
-    let (mut pop, source) = spec.build(drive)?;
     let (_, mut results) = pop.tally(db, &source, &[level.key.into()], Some(&mut sizer))?;
-    let mut buckets = results.pop().unwrap_or_default();
-    let order = match level.sort_by {
-        ThreadSortBy::Count => BucketOrder::Files,
-        ThreadSortBy::Label => BucketOrder::Label,
-        ThreadSortBy::LatestDate => BucketOrder::Latest,
-        ThreadSortBy::TotalBytes => BucketOrder::Bytes,
-    };
-    sort_buckets(&mut buckets, order, level.direction == SortDirection::Desc);
-    Ok(Branches {
-        buckets,
-        sizes: sizer.progress,
-    })
+    Ok(Branches::new(
+        results.pop().unwrap_or_default(),
+        level,
+        sizer.progress,
+    ))
+}
+
+impl Branches {
+    fn new(mut buckets: Vec<Bucket>, level: &ThreadLevelSpec, sizes: SizeProgress) -> Self {
+        let order = match level.sort_by {
+            ThreadSortBy::Count => BucketOrder::Files,
+            ThreadSortBy::Label => BucketOrder::Label,
+            ThreadSortBy::LatestDate => BucketOrder::Latest,
+            ThreadSortBy::TotalBytes => BucketOrder::Bytes,
+        };
+        sort_buckets(&mut buckets, order, level.direction == SortDirection::Desc);
+        Self { buckets, sizes }
+    }
+}
+
+/// The newsgroups of the scope with their number of files, which the catalog always knows.
+/// The rest of what is shown about them takes longer.
+fn newsgroups(db: &Connection, spec: &PopulationSpec) -> Result<Vec<Bucket>, ContractError> {
+    let size = ScopeSize::read(db, &spec.scope, spec.content_type)?;
+    let grouping = Grouping::from(ThreadGroupKey::GroupName);
+    let mut found: Vec<Bucket> = Vec::new();
+    for (name, files, latest) in size
+        .map(|s| s.newsgroups(db))
+        .transpose()?
+        .unwrap_or_default()
+    {
+        found.push(Bucket {
+            label: name.clone(),
+            predicate: grouping.predicate(Some(&name), latest, spec.now, spec.offset),
+            value: Some(name),
+            set_id: None,
+            files,
+            bytes: 0,
+            estimated: 0,
+            unknown_sizes: files,
+            latest,
+        });
+    }
+    Ok(found)
 }
 
 fn branch_nodes(
@@ -452,11 +480,12 @@ impl SqliteCatalog {
         let (kind, total_distinct, nodes, files) =
             if let Some(level) = req.levels.get(req.path.len()) {
                 let sizer = Sizer::patient(&tx, &self.posted_sizes)?;
-                let buckets = branches(&tx, &spec, level, sizer)?.buckets;
+                let source = spec.cheapest(&tx)?;
+                let buckets = branches(&tx, source, level, sizer)?.buckets;
                 let nodes = branch_nodes(level.key, &buckets, limit, offset);
                 ("branches", buckets.len() as u64, nodes, vec![])
             } else {
-                let (mut pop, source) = spec.build(Drive::Files)?;
+                let (mut pop, source) = spec.cheapest(&tx)?;
                 let total = pop.count(&tx, &source)?;
                 let files = leaves(&tx, &mut pop, &source, req, Some((limit, offset)))?;
                 ("files", total, vec![], files)
@@ -499,8 +528,8 @@ impl SqliteCatalog {
         let tx = reader.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
         let spec = req.spec(&crate::policies::inline_rules(&tx)?);
-        let size = ScopeSize::read(&tx, &spec.scope, spec.content_type)?
-            .ok_or_else(|| persistence("newsgroup scope has no size"))?;
+        let size =
+            ScopeSize::of(&tx, &spec)?.ok_or_else(|| persistence("newsgroup scope has no size"))?;
         let limit = req.limit();
         let Some(level) = req.levels.get(req.path.len()) else {
             let cursor = req
@@ -514,10 +543,7 @@ impl SqliteCatalog {
             let (after, shown) = cursor.map_or((None, 0), |c| (c.after, c.rows));
             let skip = if after.is_some() { 0 } else { shown };
             let page = spec.page(&tx, &size, &req.leaf_sort_keys, after, skip, limit as usize)?;
-            let (mut pop, source) = spec.build(Drive::Ids)?;
-            pop.args[0] = serde_json::to_string(&page.ids)
-                .map_err(persistence)?
-                .into();
+            let (mut pop, source) = spec.among(&page.ids)?;
             let mut files = leaves(&tx, &mut pop, &source, req, None)?;
             let rank: std::collections::HashMap<_, _> = page
                 .ids
@@ -574,27 +600,60 @@ impl SqliteCatalog {
                 };
                 let level = level.clone();
                 let (owned, sizes) = (spec.clone(), Arc::clone(&self.posted_sizes));
-                self.aggregates.get(key, meta.clone(), wait, move |db| {
-                    branches(db, &owned, &level, Sizer::hurried(db, &sizes)?)
-                })?
+                let wait = self.aggregates.patience(&key, wait);
+                let rank = Rank::List;
+                self.aggregates
+                    .get(key, rank, meta.clone(), wait, move |db| {
+                        let sizer = Sizer::hurried(db, &sizes)?;
+                        branches(db, owned.cheapest(db)?, &level, sizer)
+                    })?
             }
         };
-        let offset = cursor.map_or(0, |c| c.rows.min(i64::MAX as u64) as i64);
+        let offset = cursor
+            .as_ref()
+            .map_or(0, |c| c.rows.min(i64::MAX as u64) as i64);
         let Some(found) = found else {
+            let counted = level.key == ThreadGroupKey::GroupName && spec.whole_scope();
+            let look = if cursor.is_some() {
+                None
+            } else if counted {
+                let found = self.with_reader(|db| newsgroups(db, &spec))?;
+                Some(Arc::new(Look {
+                    complete: !found.is_empty(),
+                    list: Branches::new(found, level, SizeProgress::default()),
+                }))
+            } else {
+                Some(self.first_look(&key, |db| {
+                    let (files, complete) = spec.newest(db)?;
+                    let sizer = Sizer::brief(db, &self.posted_sizes);
+                    let list = branches(db, spec.among(&files)?, level, sizer)?;
+                    Ok(Look { list, complete })
+                })?)
+            };
+            let (complete, sized, branches) = match &look {
+                Some(look) => {
+                    let all = &look.list.buckets;
+                    // It has no next page, because the whole list is ready before long.
+                    let shown = branch_nodes(level.key, all, i64::from(MAX_PAGE), 0);
+                    let complete = look.complete && shown.len() == all.len();
+                    (complete, !counted && look.list.sizes.is_complete(), shown)
+                }
+                None => (false, false, Vec::new()),
+            };
             return Ok(ThreadNodesResponse {
                 meta,
-                total_distinct: 0,
+                total_distinct: branches.len() as u64,
                 next_cursor: None,
                 kind: "branches".into(),
-                branches: vec![],
+                branches,
                 files: vec![],
-                pending: true,
-                sizes_pending: false,
+                pending: !complete,
+                sizes_pending: complete && !sized,
                 total_is_exact: false,
             });
         };
         let total = found.value.buckets.len() as u64;
-        let sizes_pending = self.sizes_pending(&spec, &meta, &key, found.value.sizes)?;
+        let sizes_pending = self.sizes_pending(&spec, &meta, &key, &found.value.sizes)?;
         let end = offset.saturating_add(limit);
         Ok(ThreadNodesResponse {
             total_distinct: total,
