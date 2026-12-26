@@ -36,7 +36,7 @@ interface Request { x: number; y: number; label: string; entries: MenuEntry[]; c
 interface Host { open: (request: Request) => void; ask: (question: Question) => void }
 let host: Host | null = null;
 /** Entries for a click where nothing has a menu of its own, by the component that adds them. */
-const pageEntries = new Map<symbol, () => MenuEntries>();
+const pageEntries = new Map<symbol, { last: boolean; entries: (target: Element) => MenuEntries }>();
 
 /** Drops what does not apply, submenus without entries, and separators at an end or in a row. */
 export function tidy(entries: MenuEntries): MenuEntry[] {
@@ -87,15 +87,18 @@ export function openMenuBelow(event: ReactMouseEvent<HTMLElement>) {
 /** Asks before something that is hard to take back. */
 export function ask(question: Question) { host?.ask(question); }
 
-/** Adds entries to the menu of the page itself, for as long as the component is shown. */
-export function usePageMenu(entries: () => MenuEntries) {
+/**
+ * Adds entries to the menus of the page itself, for as long as the component is shown. `target` is what was clicked:
+ * return only what fits that place. The frame around the page puts its entries `last`.
+ */
+export function usePageMenu(entries: (target: Element) => MenuEntries, last = false) {
   const latest = useRef(entries);
   latest.current = entries;
   useEffect(() => {
     const key = Symbol();
-    pageEntries.set(key, () => latest.current());
+    pageEntries.set(key, { last, entries: target => latest.current(target) });
     return () => { pageEntries.delete(key); };
-  }, []);
+  }, [last]);
 }
 
 /** Draws the menus and replaces the browser's own menu everywhere. Mount it once for the whole window. */
@@ -117,9 +120,11 @@ export function ContextMenuHost() {
       if (target.closest("[data-context-menu]")) return;
       const field = textField(target);
       if (field) { show(event, textFieldEntries(field), "Text"); return; }
-      // A dialog covers the page, so entries for the page make no sense over it.
-      const page = layerOf(target) === document.body ? [...pageEntries.values()].flatMap(entries => ["separator" as const, ...entries()]) : [];
-      show(event, [...linkEntries(target), "separator", ...rowEntries(target), ...page], "Page");
+      const own = tidy([...linkEntries(target), "separator", ...rowEntries(target)]);
+      // A row has a menu of its own, and a dialog covers the page. Entries for the page would not fit either of them.
+      const page = own.length || layerOf(target) !== document.body ? [] : [...pageEntries.values()].sort((a, b) => Number(a.last) - Number(b.last))
+        .flatMap(({ entries }) => ["separator" as const, ...entries(target)]);
+      show(event, [...own, ...page], "Page");
     };
     document.addEventListener("contextmenu", suppress);
     return () => { document.removeEventListener("contextmenu", suppress); if (host === mine) host = null; };

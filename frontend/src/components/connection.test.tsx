@@ -102,9 +102,9 @@ describe("a lost connection", () => {
     expect(notice.querySelector("button")).toBeNull();
   });
 
-  it("refreshes the providers from the menu of the top bar", async () => {
+  it("refreshes the providers from the right-click menu of their status", async () => {
     const { host, asked } = await openApp({ "/api/v1/providers/refresh": { waiting: true } });
-    await act(async () => { host.querySelector(".top-bar")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })); });
+    await act(async () => { host.querySelector(".top-bar .status-widget")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })); });
     const entry = [...document.querySelectorAll<HTMLElement>('[data-context-menu] [role^="menuitem"]')].find(item => item.textContent === "Refresh providers")!;
     await act(async () => { entry.click(); await new Promise(done => setTimeout(done, 20)); });
     expect(asked).toContain("/api/v1/providers/refresh");

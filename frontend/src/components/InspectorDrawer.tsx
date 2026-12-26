@@ -4,6 +4,7 @@ import type { ContentType, DecimalId, FileRowDto, FileSetDto, SetMemberDto, SetR
 import { editableTarget, ignoreKey, openPopover } from "./interaction";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ConfirmButton } from "./ConfirmButton";
+import { openMenu } from "./contextMenu";
 import { useItemMenus } from "./itemMenus";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
@@ -64,7 +65,10 @@ function Drawer(props: InspectorDrawerProps) {
     };
   }, []);
   return <aside ref={root} tabIndex={-1} className="inspector-drawer" aria-label="Details and Set inspector" onContextMenu={e => {
-    if (item) "file_id" in item ? menus.file(e, item) : menus.set(e, item);
+    const own = { shown: true, extra: [{ label: "Close the preview pane", icon: CloseIcon, hint: "Esc", run: props.onClose }] };
+    if (!item) openMenu(e, own.extra, "Preview pane");
+    else if ("file_id" in item) menus.file(e, item, own);
+    else menus.set(e, item, own);
   }} onKeyDown={e => {
     if (e.key === "Escape" && !e.defaultPrevented && !e.currentTarget.contains(openPopover())) { e.preventDefault(); props.onClose(); }
   }}>

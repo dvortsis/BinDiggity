@@ -1,7 +1,8 @@
 import { useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, GalleryIcon, ThreadedIcon, FilterIcon, LayersIcon,
-  UserIcon, CountsIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon } from "./Icons";
+  UserIcon, CountsIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon, RefreshIcon } from "./Icons";
+import type { ViewRefresh } from "./viewRefresh";
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
   type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr, type ThreadGroupKey, type ThreadLevelSpec } from "../contracts";
 import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFieldsFor, VIDEO_CODECS } from "./mediaFields";
@@ -108,6 +109,8 @@ function MediaChoice<T extends number | string>({ field, values, value, onChange
 }
 
 export interface QueryControlsProps {
+  /** Reads the list again in place. */
+  refresh?: ViewRefresh;
   query: BrowseQuery;
   onQueryChange: (query: BrowseQuery) => void;
   groups: readonly NewsgroupDto[];
@@ -182,7 +185,7 @@ export function MenuChoices<T extends string>({ label, value, choices, onChange 
 export function QueryControls({ query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
   thumbnailSize, onThumbnailSize, listThumbnails = "none", onListThumbnails, inspectorOpen, onToggleInspector, onSaveSearch,
   categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot, onPageSize,
-  toolbar, showContentTabs = false, contentTypeCounts }: QueryControlsProps) {
+  toolbar, refresh, showContentTabs = false, contentTypeCounts }: QueryControlsProps) {
   const { ast, phrase, branch } = query;
   const [senderDraft, setSenderDraft] = useState("");
   const senderId = useId();
@@ -269,6 +272,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       <label htmlFor={viewId + "fold"}>Fold identical files shown</label>
       <small id={viewId + "fold-help"}>Folds the same post and files with the same content. Files that only have similar names stay apart.</small></div>}
   </>;
+  const refreshButton = refresh && <button type="button" className="icon-button" aria-label="Refresh" aria-keyshortcuts="r" title="Refresh (r)" aria-busy={refresh.busy} onClick={refresh.refresh}><RefreshIcon /></button>;
   const detailsButton = <button type="button" className="icon-button" aria-label="Details" aria-keyshortcuts="i" aria-expanded={inspectorOpen}
     title="Details panel (i)" onClick={onToggleInspector}><PanelRightIcon /></button>;
   const toolbarToggle = toolbar && <button type="button" className="icon-button" data-toolbar-toggle="" aria-keyshortcuts="t" aria-expanded={!toolbar.collapsed}
@@ -284,6 +288,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>
       <button type="button" key={id} aria-label={label} title={label} aria-pressed={presentation === id}
         onClick={() => onPresentationChange(id)}><Icon /></button>)}</div>
+    {refreshButton}
     {detailsButton}
     {toolbarToggle}
   </div>;
@@ -392,6 +397,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     {groupControl && <IconMenu label="Grouping" icon={<LayersIcon />} active={cards || levels.length > 0}>{groupControl}</IconMenu>}
     <IconMenu label={sortDescription(ast.sort_keys)} title={sortTitle} icon={<SortIcon />}>{sortEditor}</IconMenu>
     <button type="button" className="icon-button" aria-label="Save search" title="Save this search" onClick={onSaveSearch}><BookmarkIcon /></button>
+    {refreshButton}
     {detailsButton}
     {toolbarToggle}
   </div>, toolbar.top);

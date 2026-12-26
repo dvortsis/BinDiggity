@@ -16,7 +16,7 @@ import { editableTarget, ignoreKey } from "./interaction";
 import { openMenu } from "./contextMenu";
 import { rowEntries } from "./rowEntries";
 import { joinMarks, knownMark, MarkBox, markOf, partlyLoaded, restOf, type KnownGroups, type Mark, type Rest } from "./groupSelection";
-import { patternFact, useItemMenus } from "./itemMenus";
+import { groupCopies, patternFact, useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { askAgain } from "../turns";
 import { filesInGroup, formatDay, NEWEST_ONLY, senderName, totalSize } from "./format";
@@ -378,7 +378,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
           onKeyDown={e => navigate(e, next)} onContextMenu={e => openMenu(e, () => [
             menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
             { label: mark === "all" ? `Clear ${files} from the selection` : `Select ${files}`,
-              icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(next, mark !== "all") }, "separator", ...rowEntries(e.currentTarget)], label)}>
+              icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(next, mark !== "all") }, "separator", ...rowEntries(e.currentTarget, groupCopies(node.key, node.value, label))], label)}>
           <div className="thread-line" data-selected={mark === "all" || undefined}>
             <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(next, on)} />
             <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>

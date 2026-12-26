@@ -233,6 +233,7 @@ Set independent root preferences for skin, palette, scheme, density, font scale,
 | Anywhere | Menu key, `Shift+F10` | Open the right-click menu of the element that has the focus (§3.12). |
 | Browse | `i` | Toggle Details/Set Inspector. A visible **Details** button duplicates the command. Without an active item, show a selection instruction. |
 | Workspace | `[` | Collapse/expand the rail, or open/close its narrow-screen overlay. |
+| Workspace, except Settings and About | `r` | Refresh what the page shows, in place. |
 | Workspace | `?` | Open Shortcuts dialog. Settings → Shortcuts includes the same reference and a switch to disable single-character shortcuts. |
 | Horizontal tablist | `ArrowLeft`, `ArrowRight`, `Home`, `End` | Activate previous/next, first/last tab. Arrows wrap. One roving tab stop; Tab enters the panel. |
 | Media Viewer | `ArrowLeft`, `ArrowRight`, `Escape` | Previous, next, close. Manual stepping stops slideshow. Native media seeking retains arrows when it owns focus. |
@@ -413,21 +414,25 @@ Rules that apply to every screen:
 
 ### 3.12 Right-click menus and clicks
 
-The browser's own context menu never opens. `ContextMenuHost` in `components/contextMenu.tsx` listens on the document and picks the menu: the one of the element, else cut, copy and paste in a text field, else the actions of the row, else those of the page.
+The browser's own context menu never opens. `ContextMenuHost` in `components/contextMenu.tsx` listens on the document and picks the menu: the one of the element, else cut, copy and paste in a text field, else the actions of the row, else those of the place that was clicked.
 
 | To do this | Use |
 |---|---|
 | Give an element its own menu | `onContextMenu={event => openMenu(event, () => entries, label)}` |
 | Add an entry for a file or a set | `fileEntries` or `setEntries` in `components/itemMenus.tsx` |
 | Add an entry for several selected results | `selectionEntries` in `components/selectionMenu.ts` |
-| Add entries for a whole screen | `usePageMenu(() => entries)` |
+| Add entries for a whole screen | `usePageMenu(target => entries)`. Return only what fits `target`. |
+| Change the menus of the top bar, navigation, bottom bar or an empty page | `shellEntries` in `components/placeMenus.ts` |
 | Give a list row a menu | Nothing. `rowEntries` offers the row's own buttons. `data-menu-label` gives a button another name in the menu. |
 
+- **One place, one menu.** A menu holds only what fits the thing under the pointer. Refresh belongs to the page, “Refresh providers” to the provider status, and “Reload BinDiggity” to the logo. A row or a file never carries entries for the page.
+- **Copying a name.** Copy the name alone, never the number of files beside it.
 - **Order.** Open, download, filter, hide and block, organize, copy, delete. The entry that removes something comes last, in red.
 - **Never the only way.** Each entry is also reachable without a menu, or through the visible “More actions” button.
 - **Facts.** “Show only”, “Leave out”, “Hide” and “Block” name what they act on: sender, subject, file type, newsgroup or date.
 - **Confirmation.** Blocking and deleting ask first and carry “…”. Hiding does not ask. Hiding and blocking offer Undo.
 - **Keyboard.** Arrows, Home, End, the first letters of an entry, Enter and Escape work. Escape closes one level and gives the focus back.
+- **Refresh.** The button, the `r` key and the menu call every reader that is shown. `useLiveRefresh` and `useResource` take part by themselves, and anything else calls `useRefreshable` from `components/viewRefresh.ts`. The list keeps its place. Settings have no Refresh, because it could replace what is being typed.
 - **Clicks.** Settings → Browsing sets what a click and a double-click do on files and on sets. `components/clickActions.ts` holds the choices. Read them there, and do not fix an action to a click in a view.
 
 ## 4. Five-skin system and palette validation

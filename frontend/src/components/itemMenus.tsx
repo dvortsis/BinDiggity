@@ -1,5 +1,5 @@
 import { createContext, useContext, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import type { ContentType, DecimalId, DownloadLocationDto, FileRowDto, GroupHeadingDto, MemberExpr, SavedCopyDto, SetRowDto } from "../contracts";
+import type { ContentType, DecimalId, DownloadLocationDto, FileRowDto, GroupHeadingDto, MemberExpr, SavedCopyDto, SetRowDto, ThreadGroupKey } from "../contracts";
 import { titleCase, type BrowseQuery } from "./BrowseQueryControls";
 import type { FileClick, SetClick, ClickActions } from "./clickActions";
 import { ask, openMenu, type MenuAction, type MenuEntries } from "./contextMenu";
@@ -108,14 +108,16 @@ export interface FileMenuOptions {
   saved?: SavedCopyDto | null;
   /** In the viewer the file is open already. */
   opened?: boolean;
+  /** In the preview pane it is shown already. */
+  shown?: boolean;
   onUnavailable?: (id: DecimalId) => void;
 }
 
 interface ItemMenus {
   file: (event: MouseEvent, file: FileRowDto, options?: FileMenuOptions) => void;
-  set: (event: MouseEvent, set: SetTarget, options?: { lead?: FileRowDto; select?: Selecting; extra?: MenuEntries }) => void;
+  set: (event: MouseEvent, set: SetTarget, options?: { lead?: FileRowDto; select?: Selecting; extra?: MenuEntries; shown?: boolean }) => void;
   /** For a heading or a row that stands for one value, such as a sender. */
-  facts: (event: MouseEvent, facts: readonly (Fact | null)[], label: string, own: MenuEntries) => void;
+  facts: (event: MouseEvent, facts: readonly (Fact | null)[], label: string, own: MenuEntries, copy: MenuEntries) => void;
   /** Asks for a set to put files in. */
   collect?: (files: FilesForSet) => void;
   filter?: (expr: MemberExpr) => void;
@@ -137,9 +139,9 @@ export function ItemMenusProvider({ services, children }: { services: MenuServic
   const menus = useMemo<ItemMenus>(() => ({
     file: (event, file, options = {}) => openMenu(event, () => fileEntries(latest.current, file, options, { preset: () => setPresetFor(file), collect: setCollecting }), fileName(file)),
     set: (event, set, options = {}) => openMenu(event, () => setEntries(latest.current, set, options), set.title ?? "Set " + set.set_id),
-    facts: (event, facts, label, own) => openMenu(event, () => {
+    facts: (event, facts, label, own, copy) => openMenu(event, () => {
       const known = facts.filter(fact => fact !== null);
-      return [...own, "separator", ...filterEntries(latest.current, known).slice(1), ...ruleEntries(latest.current, known), "separator", copyEntries(known)];
+      return [...own, "separator", ...filterEntries(latest.current, known).slice(1), ...ruleEntries(latest.current, known), "separator", ...copy];
     }, label),
     collect: setCollecting,
     filter: filters ? expr => latest.current.onFilter?.(expr) : undefined,
@@ -191,8 +193,18 @@ function ruleEntries(services: MenuServices, facts: readonly Fact[], own?: { hid
 }
 
 function copyEntries(facts: readonly Fact[], names: MenuEntries = []): { label: string; icon: typeof FileIcon; entries: MenuEntries } {
-  return { label: "Copy", icon: FileIcon, entries: [...names, ...facts.map(fact => fact.copy !== undefined &&
-    { label: titleCase(fact.kind), run: () => copyText(fact.copy!) })] };
+  return { label: "Copy", icon: FileIcon, entries: [...names, ...facts.flatMap(fact => fact.copy === undefined ? [] : fact.kind === "sender" ? senderCopies(fact.copy) :
+    [{ label: titleCase(fact.kind), run: () => copyText(fact.copy!) }])] };
+}
+/** The name as the lists show it, and the whole sender where that says more. */
+function senderCopies(sender: string): MenuAction[] {
+  const name = senderName(sender);
+  return [{ label: "Sender’s name", run: () => copyText(name) }, ...(name === sender.trim() ? [] : [{ label: "Sender with address", run: () => copyText(sender) }])];
+}
+/** Copies what a heading or a branch is called, without its number of files. */
+export function groupCopies(key: ThreadGroupKey, value: string | null, label: string): MenuEntries {
+  if (key === "sender" && value) return senderCopies(value).map(entry => ({ ...entry, label: "Copy " + entry.label.charAt(0).toLowerCase() + entry.label.slice(1), icon: FileIcon }));
+  return [{ label: key === "subject_pattern" ? "Copy subject" : "Copy name", icon: FileIcon, run: () => copyText(value && key === "subject_pattern" ? value : label) }];
 }
 
 async function exportNzb({ client, onStatus }: MenuServices, ids: DecimalId[], name: string, allowIncomplete = false): Promise<void> {
@@ -233,7 +245,7 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
   const removed = () => { (options.onUnavailable ?? services.onUnavailable)(id); onRefresh(); };
   return [
     ...(onOpenFile ? [
-      open("pane", "Show in the preview pane", PanelRightIcon),
+      !options.shown && open("pane", "Show in the preview pane", PanelRightIcon),
       !options.opened && open("viewer", "Open in the viewer", PreviewIcon),
       !options.opened && { label: "Open in", icon: ExternalIcon, entries: [open("corner", "A small player in the corner", undefined), open("window", "A separate window", undefined)] },
     ] : []),
@@ -271,7 +283,7 @@ export async function downloadFile({ client, onStatus }: Pick<MenuServices, "cli
 }
 
 /** Everything that can be done with one set. `lead` is one of its files, as far as the list has read them. */
-export function setEntries(services: MenuServices, set: SetTarget, { lead, select, extra = [] }: { lead?: FileRowDto; select?: Selecting; extra?: MenuEntries }): MenuEntries {
+export function setEntries(services: MenuServices, set: SetTarget, { lead, select, extra = [], shown }: { lead?: FileRowDto; select?: Selecting; extra?: MenuEntries; shown?: boolean }): MenuEntries {
   const { client, clicks, onOpenSet, onStatus, onRefresh, onUndoNotice } = services;
   const id = set.set_id, name = set.title ?? "Set " + id;
   // The files of a set can have other types and days, so only what a post has in common is offered.
@@ -284,7 +296,7 @@ export function setEntries(services: MenuServices, set: SetTarget, { lead, selec
     onRefresh();
   };
   return [
-    ...(onOpenSet ? [open("pane", "Show in the preview pane", PanelRightIcon), open("files", "Show its files", FolderIcon), open("viewer", "Open its files in the viewer", PreviewIcon)] : []),
+    ...(onOpenSet ? [!shown && open("pane", "Show in the preview pane", PanelRightIcon), open("files", "Show its files", FolderIcon), open("viewer", "Open its files in the viewer", PreviewIcon)] : []),
     "separator", ...extra, "separator",
     { label: "Download the set", icon: DownloadIcon, run: async () => {
       const ids = await files();
