@@ -37,3 +37,15 @@ it("does not wait for a list that is left while it is being read", async () => {
   expect(status).toHaveBeenLastCalledWith("Refreshed.");
   act(() => root.unmount());
 });
+
+it("does not read a list that is left before its turn", async () => {
+  const read = vi.fn(async () => true);
+  let live!: ReturnType<typeof useLiveRefresh>;
+  function Page({ shown }: { shown: boolean }) { live = useLiveRefresh(read, shown); return null; }
+  const root = createRoot(document.createElement("div"));
+  await act(async () => root.render(<Page shown />));
+  act(() => { live.request(); root.render(<Page shown={false} />); });
+  await settle();
+  expect(read).not.toHaveBeenCalled();
+  act(() => root.unmount());
+});

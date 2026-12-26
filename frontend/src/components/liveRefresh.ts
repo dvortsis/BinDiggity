@@ -59,7 +59,7 @@ export function useLiveRefresh(read: () => Promise<boolean | "soon">, active: bo
   useRefreshable("list", now, active);
   /** Nobody waits for a read that may not come. */
   const release = useCallback(() => { for (const { resolve } of state.current.waiting.splice(0)) resolve(); }, []);
-  useEffect(() => { if (active) schedule(); else release(); }, [schedule, release, active]);
+  useEffect(() => { schedule(); if (!active) release(); }, [schedule, release, active]);
   useEffect(() => {
     const s = state.current;
     s.mounted = true;
