@@ -6,6 +6,7 @@ import { formatUtc } from "./format";
 import { GroupHead } from "./GroupHead";
 import { GroupNameInput } from "./GroupNameInput";
 import { PillSelect } from "./PillSelect";
+import { Skeleton } from "./Skeleton";
 
 type DirectoryOptions = Parameters<ApiClient["searchGroupDirectory"]>[0];
 const pageSize = 25;
@@ -103,7 +104,7 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
       </div></details>
     {op.error && <p role="alert">{op.error}</p>}
     {error ? <p role="alert">{error} <button onClick={() => setRevision(v => v + 1)}>Retry</button></p> :
-      !page ? <p role="status">Loading groups…</p> : <>
+      !page ? <Skeleton label="Loading groups…" rows={8} /> : <>
         {page.items.length ? <ul className="member-list" aria-busy={loading}>{page.items.map(g => <li className="group-row group-row-compact" key={g.group_name}>
           <GroupHead group={g} onBrowse={g.group_id ? () => onBrowse(g.group_id!) : undefined} />
           <div className="row-actions">

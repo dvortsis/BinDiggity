@@ -222,6 +222,18 @@ mod tests {
     }
 
     #[test]
+    fn a_small_list_does_not_wait_for_large_ones() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        let (_one, _) = job(cat, 1, Rank::List);
+        let (_two, _) = job(cat, 2, Rank::List);
+        std::thread::sleep(Duration::from_millis(100));
+        let (go, small) = job(cat, 3, Rank::Small);
+        go.send(()).unwrap();
+        assert!(small());
+    }
+
+    #[test]
     fn additions_make_way_for_what_is_asked_for() {
         let (fx, _, _) = catalog(8);
         let cat = &fx.catalog;

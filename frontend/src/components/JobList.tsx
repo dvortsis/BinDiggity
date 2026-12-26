@@ -16,6 +16,7 @@ import { RepairPanel } from "./RepairPanel";
 import { rowEntries } from "./rowEntries";
 import { SavedFileActions } from "./SavedFiles";
 import { activeJob } from "./useTransfers";
+import { Skeleton } from "./Skeleton";
 
 export type LocalCopy = Awaited<ReturnType<ApiClient["listDownloads"]>>["local_copies"][number];
 
@@ -247,7 +248,7 @@ export function JobList({ label, jobs, error, stale, busy, focusJob = null, copy
         onChange={value => { setNewestFirst(value === "newest"); setPage(0); }}><option value="newest">Newest first</option><option value="oldest">Oldest first</option></PillSelect>
       <button type="button" className="icon-button" title="Refresh" aria-label="Refresh" disabled={busy} onClick={row.refresh}><RefreshIcon size={16} /></button></div></div>
     {error && <p role="alert">{error}{stale && " The list below is the last one that loaded."}</p>}
-    {!jobs && !error && <p role="status">Loading…</p>}
+    {!jobs && !error && <Skeleton label="Loading…" />}
     {jobs && shown.length === 0 && (jobs.length > 0
       ? <div className="empty-note"><p>None of them is in this state.</p>
         <button type="button" onClick={() => selectState("all")}>Show all</button></div>

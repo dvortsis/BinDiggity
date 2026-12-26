@@ -30,6 +30,8 @@ type Value = Arc<dyn Any + Send + Sync>;
 pub(super) type Key = [u8; 32];
 
 const MAX_RUNNING: usize = 2;
+/// One place more, so that a small list never waits for large ones.
+const MAX_WITH_SMALL: usize = MAX_RUNNING + 1;
 /// Whoever wants a result that takes long asks for it again within this time.
 const ASKS_AGAIN: Duration = Duration::from_secs(8);
 /// A page that is read again drops its request just before it makes the same one. Work that
@@ -71,6 +73,8 @@ struct Entry {
 /// What a result is for. It decides which work begins first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Rank {
+    /// The list that the user looks at, when it has so few files that it is ready at once.
+    Small,
     /// The list that the user looks at.
     List,
     /// Numbers that stand beside a list.
@@ -154,17 +158,21 @@ impl State {
         let (mut all, mut beside) = (0, None);
         for (_, job) in connected {
             all += 1;
-            if job.rank != Rank::List {
+            if job.rank > Rank::List {
                 beside = Some(job);
             }
         }
         // Reading for a list and for the numbers beside it at once is enough for a slow drive.
-        let blocked = mine.rank != Rank::List && beside.is_some();
-        if all >= MAX_RUNNING || blocked {
+        let blocked = mine.rank > Rank::List && beside.is_some();
+        let most = match mine.rank {
+            Rank::Small => MAX_WITH_SMALL,
+            _ => MAX_RUNNING,
+        };
+        if all >= most || blocked {
             if let Some(job) = beside.filter(|job| job.rank == Rank::Extra && mine.rank < job.rank)
             {
                 job.cancel.stop();
-            } else if all >= MAX_RUNNING {
+            } else if all >= most {
                 // The user has moved on from the oldest one that nobody asks for any more.
                 let left = others()
                     .filter(|(_, r)| r.connected && r.waiters == 0)

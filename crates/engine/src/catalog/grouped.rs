@@ -2,7 +2,10 @@ use super::{aggregate::Held, posted_size::Sizer, repository::persistence};
 use crate::query::{self, QueryInputs};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, params_from_iter, types::Value};
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
 
 /// Distinct values held per grouping. Beyond this, values seen once are dropped:
 /// nobody pages through a million branches, and the frequent ones stay exact.
@@ -27,6 +30,98 @@ pub(super) struct Population {
     pub args: Vec<Value>,
     pub now: i64,
     pub offset: i32,
+    pub newsgroups: Newsgroups,
+}
+
+/// The newsgroups that a population is limited to. A file that was posted to several counts in
+/// these only, or a list of one newsgroup would name others.
+#[derive(Clone, Default)]
+pub(super) struct Newsgroups {
+    pub scope: Option<QueryScope>,
+    pub names: Vec<String>,
+}
+
+impl Newsgroups {
+    /// Those that the path and the filter ask for. All of them must hold.
+    pub fn of(
+        scope: &QueryScope,
+        selector: Option<&MemberExpr>,
+        path: &[(Grouping, Option<String>, Option<SetId>)],
+    ) -> Self {
+        let field = Grouping::Attribute(AttributeKey::GroupName);
+        let mut names: Vec<String> = (path.iter())
+            .filter(|(key, ..)| *key == field)
+            .filter_map(|(_, value, _)| value.clone())
+            .collect();
+        let mut exprs: Vec<_> = selector.into_iter().collect();
+        while let Some(expr) = exprs.pop() {
+            match expr {
+                MemberExpr::And(all) => exprs.extend(all),
+                MemberExpr::Leaf(FieldPredicate::Eq {
+                    field: AttributeKey::GroupName,
+                    value,
+                }) => names.push(value.clone()),
+                _ => {}
+            }
+        }
+        names.sort();
+        names.dedup();
+        Self {
+            scope: Some(scope.clone()),
+            names,
+        }
+    }
+
+    /// What tells whether a newsgroup of a file may be named.
+    pub fn read(&self, db: &Connection) -> Result<NamedNewsgroups, ContractError> {
+        let all = |sql: &str, ids: Vec<i64>| -> rusqlite::Result<HashSet<String>> {
+            db.prepare(sql)?
+                .query_map(params_from_iter(ids), |r| r.get(0))?
+                .collect()
+        };
+        let one = "SELECT group_name FROM newsgroups WHERE group_id=?1";
+        let in_scope = match &self.scope {
+            Some(QueryScope::FollowedGroups) => Some(all(
+                "SELECT group_name FROM newsgroups WHERE followed=1",
+                vec![],
+            )),
+            Some(QueryScope::Group(id)) => Some(all(one, vec![id.0])),
+            Some(QueryScope::VirtualGroups(ids)) => {
+                Some((ids.iter().map(|id| all(one, vec![id.0]))).try_fold(
+                    HashSet::new(),
+                    |mut found, next| {
+                        found.extend(next?);
+                        Ok(found)
+                    },
+                ))
+            }
+            Some(QueryScope::Set(_)) | None => None,
+        };
+        Ok(NamedNewsgroups {
+            in_scope: in_scope.transpose().map_err(persistence)?,
+            names: self.names.clone(),
+        })
+    }
+}
+
+pub(super) struct NamedNewsgroups {
+    in_scope: Option<HashSet<String>>,
+    names: Vec<String>,
+}
+
+impl NamedNewsgroups {
+    /// Leaves out the newsgroups that the list was not asked for. If that leaves none, for
+    /// example because a group is no longer followed, the file keeps all of them.
+    pub fn keep(&self, mut found: Vec<String>) -> Vec<String> {
+        let wanted = |name: &String| {
+            (self.names.is_empty() || self.names.contains(name))
+                && (self.in_scope.as_ref()).is_none_or(|groups| groups.contains(name))
+        };
+        if found.iter().any(wanted) {
+            found.retain(wanted);
+        }
+        found
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +396,7 @@ impl Population {
             args,
             now,
             offset,
+            newsgroups: Newsgroups::default(),
         })
     }
 
@@ -424,6 +520,10 @@ impl Population {
             .query(params_from_iter(&self.args))
             .map_err(persistence)?;
         let mut total = 0;
+        let group_name = Grouping::Attribute(AttributeKey::GroupName);
+        let newsgroups = (keys.contains(&group_name))
+            .then(|| self.newsgroups.read(db))
+            .transpose()?;
         // Release sets are keyed by ID; every other grouping by its text.
         type Identity = (Option<i64>, Option<Box<str>>);
         let mut tallies: Vec<HashMap<Identity, Tally>> =
@@ -460,8 +560,13 @@ impl Population {
                         }
                     }
                     Grouping::Attribute(AttributeKey::GroupName | AttributeKey::SetTag) => {
-                        let values: Vec<String> =
+                        let mut values: Vec<String> =
                             serde_json::from_str(value.unwrap_or("[]")).map_err(persistence)?;
+                        if let Some(newsgroups) = &newsgroups
+                            && *key == group_name
+                        {
+                            values = newsgroups.keep(values);
+                        }
                         if values.is_empty() {
                             add(tally.entry((None, None)).or_default());
                         }

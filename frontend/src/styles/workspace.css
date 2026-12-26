@@ -224,9 +224,6 @@
 /* The rows of the last list, until the first ones of the new list are here. A quick answer shows none of this. */
 .results-list[data-outgoing] { opacity: .4; transition: opacity 150ms 200ms; }
 @starting-style { .results-list[data-outgoing] { opacity: 1; } }
-.reading-list { position: sticky; inset-block-start: calc(var(--page-bar-height, 0px) + 44px); z-index: 2; display: flex; justify-content: center; height: 0; margin: 0; animation: reading-list 150ms 300ms both; }
-.reading-list > span { height: 36px; padding: 0 16px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); box-shadow: 0 4px 16px rgb(10 14 30 / 30%); font-size: .875rem; font-weight: 600; line-height: 34px; }
-@keyframes reading-list { from { opacity: 0; } }
 .size-slider { display: grid; gap: 6px; font-size: .875rem; font-weight: 600; }
 .list-thumbnail-choice { display: grid; justify-items: start; gap: 6px; font-size: .875rem; font-weight: 600; }
 .size-slider > span { display: flex; align-items: center; gap: 8px; color: var(--muted); }
@@ -431,8 +428,6 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 
 /* States */
 .results-skeleton { display: grid; gap: var(--space-4); grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
-.results-skeleton[data-rows] { grid-template-columns: minmax(0, 1fr); gap: 1px; }
-.results-skeleton[data-rows] > span { height: 40px; border-width: 0 0 1px; border-radius: 0; }
 .results-skeleton > span {
   height: 220px; border-radius: 16px;
   background: linear-gradient(100deg, var(--surface) 30%, var(--surface-alt) 50%, var(--surface) 70%) 0 0 / 300% 100%;

@@ -7,6 +7,8 @@ const BLOCK_ITEMS = 40;
 const MAX_SETTLING = 12;
 /** Screens kept drawn above and below the visible one. */
 const MARGIN = 1.5;
+/** Screens ahead of the visible one for which the rows are asked for. */
+const AHEAD = 4;
 
 export interface Block { start: number; end: number; rows: number }
 
@@ -58,7 +60,7 @@ const NONE = () => false;
  * a page of thousands of files stays as quick as a short one. `pinned` is always drawn, because it
  * holds the keyboard focus.
  */
-export function LongList<T>({ kind, table = false, items, itemKey, isWide = NONE, render, pinned, className, style }: {
+export function LongList<T>({ kind, table = false, items, itemKey, isWide = NONE, render, pinned, onNear, className, style }: {
   /** Lists of one kind have rows of about the same height. */
   kind: string;
   /** Draws a table body, and not a list that may be a grid. */
@@ -69,6 +71,8 @@ export function LongList<T>({ kind, table = false, items, itemKey, isWide = NONE
   isWide?: (item: T) => boolean;
   render: (item: T, index: number) => ReactNode;
   pinned: number;
+  /** Told after each change which items are on the screen or a few screens away from it, so that they can be read in time. */
+  onNear?: (first: number, last: number) => void;
   className?: string;
   style?: CSSProperties;
 }) {
@@ -87,7 +91,8 @@ export function LongList<T>({ kind, table = false, items, itemKey, isWide = NONE
 
   useViewportCheck(moved => {
     const element = root.current;
-    if (!element || whole) return;
+    if (!element) return;
+    if (whole) { if (items.length) onNear?.(0, items.length - 1); return; }
     const state = layout.current;
     if (moved) state.settling = 0;
     let changed = false;
@@ -132,14 +137,16 @@ export function LongList<T>({ kind, table = false, items, itemKey, isWide = NONE
     // Find the blocks near the screen.
     const screen = window.innerHeight;
     const start = -element.getBoundingClientRect().top;
-    let offset = 0, first = blocks.length - 1, last = 0;
+    let offset = 0, first = blocks.length - 1, last = 0, near = blocks.length - 1, far = 0;
     blocks.forEach((block, i) => {
       const end = offset + (state.heights.get(blockKey(block)) ?? block.rows * (state.row || rowHeight));
       if (end >= start - MARGIN * screen && offset <= start + (1 + MARGIN) * screen) { first = Math.min(first, i); last = Math.max(last, i); }
+      if (end >= start - AHEAD * screen && offset <= start + (1 + AHEAD) * screen) { near = Math.min(near, i); far = Math.max(far, i); }
       offset = end;
     });
     // Past the end, for example when the list became shorter, the last block stays.
     if (last < first) last = first;
+    onNear?.(blocks[near].start, blocks[Math.max(near, far)].end - 1);
     // Drawing a block can change its height and with it the blocks near the screen. Until the next
     // scroll the drawn part only grows, so that this comes to an end.
     if (!moved && first <= state.last && last >= state.first) { first = Math.min(first, state.first); last = Math.min(blocks.length - 1, Math.max(last, state.last)); }

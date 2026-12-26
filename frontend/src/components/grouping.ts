@@ -70,8 +70,15 @@ export function groupedOptions({ ast, levels = [], within }: BrowseQuery, folds:
   return { levels, within: segments(within), evaluated_at_utc_secs: ast.evaluated_at_utc_secs, timezone_offset_secs: ast.timezone_offset_secs, ...folds };
 }
 
-/** Every file of a group, also those that are not on the page. */
-export function filesOfGroup(client: ApiClient, query: BrowseQuery, path: string[]): Promise<DecimalId[]> {
+/** Groups by these can hold files with several values, or are no single value. */
+const NOT_ONE_VALUE: readonly ThreadGroupKey[] = ["group_name", "set_tag", "release_set"];
+/** Every file of a group, also those that are not on the page. `headings` are those of the list that names the group. */
+export function filesOfGroup(client: ApiClient, query: BrowseQuery, path: string[], headings: readonly GroupHeadingDto[] = []): Promise<DecimalId[]> {
+  const around = path.map((_, i) => headings.find(heading => samePath(heading.path, path.slice(0, i + 1))));
+  // The server finds the files with a value at once. For any other group it has to group the whole list first.
+  if (path.length && around.every(heading => heading && !heading.single && !NOT_ONE_VALUE.includes(heading.key)))
+    return client.queryGroupedFiles({ ast: query.ast, search_phrase: query.phrase, branch: query.branch }, { ...groupedOptions(query), levels: [],
+      within: [...segments(query.within), ...around.map(heading => ({ key: heading!.key, value: heading!.value, set_id: heading!.set_id }))] }, []);
   return client.queryGroupedFiles({ ast: query.ast, search_phrase: query.phrase, branch: query.branch }, groupedOptions(query), path);
 }
 

@@ -28,6 +28,7 @@ import { ThreadedBrowseView } from "./ThreadedBrowseView";
 import type { StartExport } from "./nzbExport";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
 import { editableTarget, ignoreKey, openPopover, MODAL_SELECTOR } from "./interaction";
+import { Skeleton, useBriefly } from "./Skeleton";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 
 export { useBrowsePage };
@@ -87,6 +88,8 @@ type Entry = Row | GroupHeadingDto;
 const isHeading = (entry: Entry): entry is GroupHeadingDto => "path" in entry;
 const entryKey = (entry: Entry) => isHeading(entry) ? "group:" + JSON.stringify(entry.path) : rowKey(entry);
 
+/** The server names the files of a group up to this number. */
+const MOST_FILES = 100_000;
 interface FrozenManifest extends SelectionResponse { kind: ActionKind; count: number }
 const NO_IDS: readonly DecimalId[] = [];
 /** The value, when all have the same. */
@@ -205,7 +208,8 @@ export function BrowseView(props: BrowseViewProps) {
       collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />
     <div {...panel}>
       <CategoryFacetsPanel {...props} open={categoriesOpen} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
-      <Results key={snapshot + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
+      {/* The tree reads itself again when rules change, without starting anew. */}
+      <Results key={(props.presentation === "threaded" ? "" : snapshot) + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice}
         onSelectionChange={(projection, ids) => { lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids); }} collapse={collapse} size={size} rows={hasPictures(query.ast.content_type) ? rows : "none"} manifest={manifest} onManifest={setManifest}
@@ -232,8 +236,9 @@ function Results(props: BrowseViewProps & {
   onMerged: (id: DecimalId, meta: SelectionResponse["meta"]) => void;
 }) {
   const { client, query, page, presentation, manifest } = props;
-  // While another list is read, the rows of the last one stay in view, faded and out of reach.
-  const outgoing = !page.result && !page.error && presentation !== "threaded" && page.outgoing?.items.length ? page.outgoing : null;
+  // While another list is read, the rows of the last one stay in view for a moment, faded and out of reach.
+  const brief = useBriefly(!page.result && !page.error && presentation !== "threaded" && !!page.outgoing?.items.length);
+  const outgoing = brief ? page.outgoing! : null;
   const result = outgoing ?? page.result;
   const fileIds = useMemo(() => (result?.items ?? []).flatMap(row => "file_id" in row ? [row.file_id] : []), [result]);
   const statuses = useFileStatuses(client, presentation === "threaded" ? NO_IDS : fileIds);
@@ -267,7 +272,12 @@ function Results(props: BrowseViewProps & {
     ? [props.allTypes, props.threadLevels?.map(level => level.key)] : query.levels?.map(level => level.key)]));
   const marks = useMemo(() => result?.headings?.length ? headingMarks(result, selectedIds, known) : null, [result, selectedIds, known]);
   const selectionProjection = presentation === "threaded" ? "files" : query.ast.projection;
-  const flatPagePending = presentation !== "threaded" && ((page.loading && !page.refreshing) || !!page.error || !page.result);
+  /** Groups whose files are being read for the selection, and whether they will be selected. */
+  const [selecting, setSelecting] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const [selectError, setSelectError] = useState<string | null>(null);
+  const latestTurn = useRef(new Map<string, number>());
+  /** The selection may still change without the user, so nothing may act on it. */
+  const unready = selecting.size > 0 || (presentation !== "threaded" && ((page.loading && !page.refreshing) || !!page.error || !page.result));
   const [active, setActive] = useState<string | null>(null);
   const [notice, setNotice] = useState<UndoNotice | null>(null);
   const bulkMenu = useId();
@@ -368,7 +378,7 @@ function Results(props: BrowseViewProps & {
   /** The selection when the row is part of a larger one, and otherwise the row alone. */
   function rowMenu(event: React.MouseEvent, item: Row, isSelected: boolean, lead?: FileRowDto) {
     if (isSelected && totalSelected > 1) {
-      openMenu(event, selectionEntries({ client, count: totalSelected, fileIds: selectionProjection === "files" ? selected : null, disabled: busy || flatPagePending,
+      openMenu(event, selectionEntries({ client, count: totalSelected, fileIds: selectionProjection === "files" ? selected : null, disabled: busy || unready,
         onDownload: () => run(() => freeze("download_matching")),
         onPreset: selectionProjection === "files" && typeof client.previewPreset === "function" ? () => setPresetFiles(selected) : undefined,
         onCollect: menus.collect && collectSelected,
@@ -394,7 +404,8 @@ function Results(props: BrowseViewProps & {
         setSelected(previous); setSingletons(previousFiles); setActive(previousActive ?? null); focus(previousActive);
       } });
     }
-    setSelected([]); setSingletons([]); props.onManifest(null);
+    latestTurn.current = new Map([...latestTurn.current].map(([key, turn]) => [key, turn + 1]));
+    setSelecting(new Map()); setSelected([]); setSingletons([]); props.onManifest(null);
   }
   /** Selects or clears every row of this page. */
   function selectPage(on: boolean) { selectRows(items, on); }
@@ -404,28 +415,34 @@ function Results(props: BrowseViewProps & {
     setSelected(old => merge(old, rows, on)); setSingletons(old => merge(old, files, on)); setNotice(null); props.onManifest(null);
   }
   /** Selects or clears a whole group. `shown` holds its files when all of them are in the list, and otherwise the server names them. */
-  function selectGroup(key: string, shown: readonly DecimalId[] | null, read: () => Promise<DecimalId[]>, on: boolean) {
+  function selectGroup(key: string, count: number, shown: readonly DecimalId[] | null, read: () => Promise<DecimalId[]>, on: boolean) {
+    if (!shown && count > MOST_FILES) {
+      props.onStatus(`This group has more than ${MOST_FILES.toLocaleString()} files, which is too many to select at once. Open it and select a part of it.`);
+      return;
+    }
+    setSelecting(old => { const next = new Map(old); next.delete(key); if (!shown) next.set(key, on); return next; });
+    const turn = latestTurn.current.get(key) ?? 0;
+    latestTurn.current.set(key, turn + 1);
     const apply = (ids: readonly DecimalId[]) => {
-      known.set(key, ids);
+      known.set(key, ids); setSelectError(null);
       setSelected(old => merge(old, ids, on)); setNotice(null); props.onManifest(null);
     };
     if (shown) { apply(shown); return; }
-    void run(async () => {
-      try {
-        const ids = await read();
-        if (mounted.current) apply(ids);
-      } catch (err) {
-        // The message above the list can be far away from the group.
-        if (mounted.current) props.onStatus(errorText(err, "Could not read the files of this group."));
-        throw err;
-      }
-    });
+    // The box shows the choice at once, and everything else stays usable. A later click on the same group replaces this one.
+    const current = () => mounted.current && latestTurn.current.get(key) === turn + 1;
+    read().then(ids => { if (current()) apply(ids); }, err => {
+      if (!current()) return;
+      const message = errorText(err, "Could not read the files of this group.");
+      setSelectError(message);
+      // The message above the list can be far away from the group.
+      props.onStatus(message);
+    }).finally(() => { if (current()) setSelecting(old => { const next = new Map(old); next.delete(key); return next; }); });
   }
   function selectHeading(heading: GroupHeadingDto, on: boolean) {
     const shown = shownFiles(result!, result!.headings!.indexOf(heading));
     // While the groups are still being counted, a group has more files than its heading says.
     const complete = !result!.pending && shown.length >= heading.file_count;
-    selectGroup(headingKey(heading), complete ? shown : null, () => filesOfGroup(client, query, heading.path), on);
+    selectGroup(headingKey(heading), heading.file_count, complete ? shown : null, () => filesOfGroup(client, query, heading.path, result!.headings), on);
   }
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
@@ -514,7 +531,7 @@ function Results(props: BrowseViewProps & {
     const label = headingLabel(heading), files = filesInGroup(heading.file_count, result?.pending);
     const inside = heading.closed ? undefined : result?.items[heading.at];
     const sample = inside && "file_id" in inside && inside.subject_pattern === heading.value ? inside : null;
-    const read = () => filesOfGroup(client, query, heading.path);
+    const read = () => filesOfGroup(client, query, heading.path, result?.headings);
     const all = marks?.get(headingKey(heading)) === "all";
     menus.facts(event, headingFacts(heading, sample), label, [
       heading.set_id !== null && { label: "Show the set in the preview pane", icon: InfoIcon, run: () => props.onInspectSet(heading.set_id!) },
@@ -528,7 +545,8 @@ function Results(props: BrowseViewProps & {
     ]);
   }
   function renderHeading(heading: GroupHeadingDto) {
-    const label = headingLabel(heading), key = entryKey(heading), mark = marks?.get(headingKey(heading)) ?? "none";
+    const label = headingLabel(heading), key = entryKey(heading), coming = selecting.get(headingKey(heading));
+    const mark = coming === undefined ? marks?.get(headingKey(heading)) ?? "none" : coming ? "all" : "none";
     const title = <div className="group-heading">
       <MarkBox mark={mark} label={`Select group ${label}`} title={`Select ${filesInGroup(heading.file_count, result?.pending)}`} disabled={busy} onChange={on => selectHeading(heading, on)} />
       <button type="button" className="group-toggle" aria-expanded={!heading.closed} aria-label={`${heading.closed ? "Open" : "Close"} group ${label}`}
@@ -638,15 +656,13 @@ function Results(props: BrowseViewProps & {
   const pageMark = !selectedOnPage ? "none" : selectedOnPage === items.length ? "all" : "some";
   const setTitle = (id: DecimalId) => items.map(row => rowId(row) === id && rowName(row)).find(Boolean) || "Set " + id;
   return <div className="browse-results" aria-busy={page.loading} ref={list}>
-    {outgoing && <p className="reading-list" role="status"><span>{isGrouped(query) ? "Grouping the files…" : "Reading the list…"}</span></p>}
     <div className="new-rows" data-rows={presentation === "details" || undefined} role="status">{waiting && presentation !== "threaded" && <button type="button" className="primary-btn" onClick={() => {
       list.current?.closest("main")?.scrollTo({ top: 0 }); waiting.show();
     }}><ChevronUpIcon size={16} />{waiting.count === null ? "Show new files" : waiting.count === Infinity ? "New " + noun[1] : plural(waiting.count, "new " + noun[0])}</button>}</div>
-    {error && <p role="alert">{error}</p>}
-    {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selected={selectedIds} onToggle={toggle} known={known}
-      onSelectBranch={(path, shown, on) => selectGroup(JSON.stringify(path), shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
-      snapshot={policyKey(result?.meta)} /> : page.loading && !page.refreshing && !outgoing ? <div className="results-skeleton" data-rows={presentation === "details" || undefined} role="status"><span className="visually-hidden">Loading catalog.</span>
-      {Array.from({ length: 8 }, (_, i) => <span key={i} aria-hidden="true" />)}</div> : page.error ? <div className="browse-state">
+    {(error || selectError) && <p role="alert">{error || selectError}</p>}
+    {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
+      onSelectBranch={(path, count, shown, on) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
+      snapshot={policyKey(result?.meta)} /> : page.loading && !page.refreshing && !outgoing ? <WaitingRows rows={presentation === "details"} label="Loading catalog." /> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="540" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
       result && !entries.length ? <div className="browse-state">
@@ -678,6 +694,7 @@ function Results(props: BrowseViewProps & {
         <LongList kind={[presentation, query.ast.projection].join("/")} items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned}
           className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties} />}
       </div>}
+    {presentation !== "threaded" && result && !page.moreError && (page.more || page.loadingMore) && <WaitingRows rows={presentation === "details"} />}
     {presentation !== "threaded" && result && page.more !== undefined && (page.more || page.moreError) && <div className="pagination" role="group" aria-label="More results">
       <span role="status">{page.moreError ?? `${items.length.toLocaleString()} of ${countLabel(result)} loaded`}{page.loadingMore && " · Loading more…"}</span>
       {page.more && <LoadMore auto={!page.moreError} onLoad={page.more}>{page.moreError ? "Try again" : "Load more"}</LoadMore>}</div>}
@@ -685,7 +702,7 @@ function Results(props: BrowseViewProps & {
       <button type="button" disabled={page.loading || !!page.error || !page.previous} onClick={() => page.previous?.()}><ChevronLeftIcon size={16} />Previous page</button>
       <span>Page {page.pageNumber ?? 1}</span>
       <button type="button" disabled={page.loading || !!page.error || !page.next} onClick={() => page.next?.()}>Next page<ChevronRightIcon size={16} /></button></nav>}
-    {(totalSelected > 0 || manifest) && <section aria-label="Bulk selection" className="bulk-bar">
+    {(totalSelected > 0 || selecting.size > 0 || manifest) && <section aria-label="Bulk selection" className="bulk-bar">
       {manifest ? <div className="bulk-question"><p role="status">{describeManifest(manifest)}</p>
         <button type="button" className={manifest.kind === "delete_local_copy" ? "danger-btn" : "primary-btn"} disabled={busy || manifest.count <= leftOut(manifest)}
           onClick={() => run(() => execute(manifest))}>{manifest.kind === "delete_local_copy" ? "Delete copies" : "Start download"}</button>
@@ -693,12 +710,13 @@ function Results(props: BrowseViewProps & {
       <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
         disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>
       <strong className="bulk-count">{totalSelected.toLocaleString()} selected</strong>
-      <button type="button" className="primary-btn" disabled={busy || flatPagePending} onClick={() => run(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
-      {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || flatPagePending}
+      {selecting.size > 0 && <span className="muted" role="status">Selecting…</span>}
+      <button type="button" className="primary-btn" disabled={busy || unready} onClick={() => run(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
+      {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || unready}
         aria-label="Download with preset…" title="Download with a preset" onClick={() => setPresetFiles(selected)}>With preset…</button>}
-      {menus.collect && <button type="button" disabled={busy || flatPagePending} title="Put the selected files together in a set" onClick={collectSelected}><LayersIcon size={16} />Put in a set…</button>}
-      <button type="button" disabled={busy || flatPagePending} onClick={exportSelected}>Export NZB</button>
-      <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || flatPagePending}><MoreIcon size={18} /></button>
+      {menus.collect && <button type="button" disabled={busy || unready} title="Put the selected files together in a set" onClick={collectSelected}><LayersIcon size={16} />Put in a set…</button>}
+      <button type="button" disabled={busy || unready} onClick={exportSelected}>Export NZB</button>
+      <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || unready}><MoreIcon size={18} /></button>
       <div popover="auto" id={bulkMenu} className="panel browse-popover menu-popover" aria-label="More actions">
         {selectionProjection === "sets" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
           onClick={() => run(() => freeze("download_entire_set"))}>Download whole sets, without the filters…</button>}
@@ -721,6 +739,13 @@ function Results(props: BrowseViewProps & {
     {presetFiles && <PresetDownloadDialog client={client} fileIds={presetFiles} onClose={() => setPresetFiles(null)}
       onManage={props.onManagePresets} onQueued={jobs => { props.onStatus(`Queued ${jobs.length} download jobs.`); props.onRefresh(); }} />}
   </div>;
+}
+
+/** Stands for rows or cards that are still being read. */
+function WaitingRows({ rows, label }: { rows: boolean; label?: string }) {
+  if (rows) return <Skeleton label={label ?? "Loading more."} rows={12} />;
+  return <div className="results-skeleton" role={label && "status"} aria-hidden={!label || undefined}>{label && <span className="visually-hidden">{label}</span>}
+    {Array.from({ length: 8 }, (_, i) => <span key={i} aria-hidden="true" />)}</div>;
 }
 
 function ColumnHead({ column, sort, grouped, onSort, children }: {

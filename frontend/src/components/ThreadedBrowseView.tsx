@@ -1,15 +1,15 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
 import { DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type DecimalId, type FileRowDto, type MemberExpr,
-  type ThreadBranchNodeDto, type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesRequest, type ThreadNodesResponse,
+  type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesRequest, type ThreadNodesResponse,
   type ThreadPathSegment, type ThreadSortBy } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
-import { bucketLabel, CategoryActions, groupedFilter } from "./CategoryFacetsPanel";
+import { bucketLabel, CategoryActions, groupedFilter, VALUES } from "./CategoryFacetsPanel";
 import { FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } from "./FileDetails";
 import { MEDIA_GROUP_LABELS } from "./mediaFields";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { GroupSort } from "./GroupSort";
-import { LoadMore } from "./LongList";
+import { LongList, useViewportCheck } from "./LongList";
 import { useLiveRefresh } from "./liveRefresh";
 import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
@@ -19,8 +19,10 @@ import { joinMarks, knownMark, MarkBox, markOf, partlyLoaded, restOf, type Known
 import { patternFact, useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { askAgain } from "../turns";
-import { filesInGroup, formatDay, NEWEST_ONLY, senderName, totalSize } from "./format";
+import { filesInGroup, formatDay, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
 import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
+import { useBriefly } from "./Skeleton";
+import { appendNodes, branchId, pathKey, segment, treeRows, updateNodes, type BranchRow, type FileRow, type TreePages, type TreeRow } from "./threadRows";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
@@ -100,11 +102,15 @@ interface ThreadProps {
   /** The files of branches that were selected or cleared as a whole, by path. */
   known: KnownGroups;
   /** `shown` holds the files of the branch when all of them are loaded. */
-  onSelectBranch: (path: ThreadPathSegment[], shown: DecimalId[] | null, on: boolean) => void;
+  onSelectBranch: (path: ThreadPathSegment[], file_count: number, shown: DecimalId[] | null, on: boolean) => void;
   onPreview: (file: FileRowDto, sequence: FileRowDto[]) => void;
   onInspect: (file: FileRowDto) => void; onInspectSet: (id: DecimalId) => void; onActiveItem?: (file: FileRowDto) => void;
   onUndoNotice?: (notice: UndoNotice) => void; onRefresh: () => void; onStatus?: (message: string) => void;
-  busy?: boolean; snapshot?: string; catalogTick?: number; showFileTypeIcons?: boolean;
+  /** Branches whose files are being read for the selection, by path, and whether they will be selected. */
+  selecting?: ReadonlyMap<string, boolean>;
+  /** Changes with the rules that hide and block files. */
+  snapshot?: string;
+  busy?: boolean; catalogTick?: number; showFileTypeIcons?: boolean;
   allTypes?: boolean; onAllTypesChange?: (allTypes: boolean) => void;
 }
 
@@ -113,35 +119,31 @@ export function ThreadedBrowseView(props: ThreadProps) {
   useEffect(() => { if (props.threadLevels) setLevels(props.threadLevels); }, [props.threadLevels]);
   const [localAllTypes, setLocalAllTypes] = useState(false);
   const allTypes = props.allTypes ?? localAllTypes;
-  const [epoch, reset] = useState(0);
   const undo = useUndoNotice();
   const levels = props.onThreadLevelsChange ? props.threadLevels ?? localLevels : localLevels;
   const { query } = props;
   const request = { ...groupedFilter(query, allTypes ? null : query.ast.content_type), levels,
     leaf_sort_keys: query.ast.sort_keys, page_size: query.ast.page_size };
-  /** After a change by the user, a tree from before it could show what is gone. */
-  const reload = () => { treesOf(props.client).trees.clear(); reset(n => n + 1); };
   return <section className="threaded-browser panel" aria-label="Threaded browse">
     <div className="panel-toolbar"><Pipeline levels={levels} change={next => { setLevels(next); props.onThreadLevelsChange?.(next); }} />
     <GroupSort levels={levels} labels={labels} onChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }} />
     <label className="check-label"><input type="checkbox" checked={allTypes} onChange={e => {
       setLocalAllTypes(e.target.checked); props.onAllTypesChange?.(e.target.checked);
     }} /> Include all file types</label></div>
-    <ThreadTree key={JSON.stringify([request, props.snapshot, epoch])} {...props} request={request} reload={reload}
-      onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} onRefresh={() => { reload(); props.onRefresh(); }} />
+    <ThreadTree key={JSON.stringify(request)} {...props} request={request} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
     {undo.toast}
   </section>;
 }
 
-const segment = ({ key, value, set_id }: ThreadBranchNodeDto): ThreadPathSegment => ({ key, value, set_id });
-/** Longer lists are not read again by themselves. */
-const LIVE_ROWS = 5000;
-type TreePage = { data?: ThreadNodesResponse; error?: string; loading?: boolean };
-interface Tree { pages: Record<string, TreePage>; expanded: Set<string>; stamp?: string }
+/** The most rows of a branch that are kept up to date. Those after them stay as they were read. */
+const LIVE_ROWS = 2000;
+/** The most rows that the server gives at once. */
+const MOST_ROWS = 5000;
+interface Tree { pages: TreePages; expanded: Set<string>; stamp?: string }
 /** Trees that are kept after the reader left them, such as the one from before a filter. */
 const KEPT_TREES = 6;
 /** The trees of each client by their requests, the latest one last, and what the latest one was grouped by. */
-const keptTrees = new WeakMap<ApiClient, { trees: Map<string, Tree>; latest?: { shape: string; tree: Tree } }>();
+const keptTrees = new WeakMap<ApiClient, { trees: Map<string, Tree>; latest?: { shape: string; scope: string; tree: Tree } }>();
 function treesOf(client: ApiClient) {
   let kept = keptTrees.get(client);
   if (!kept) keptTrees.set(client, kept = { trees: new Map() });
@@ -149,20 +151,30 @@ function treesOf(client: ApiClient) {
 }
 /** What stays open when only a filter changes. */
 const shapeOf = (request: Omit<ThreadNodesRequest, "path">) => JSON.stringify([request.content_type, request.levels.map(level => level.key)]);
-function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "path">; reload: () => void;
-  onUndoNotice: (notice: UndoNotice) => void }) {
+const rowsOf = (data: ThreadNodesResponse) => data.branches.length + data.files.length;
+const fileIds = (data: ThreadNodesResponse) => data.files.map(file => file.file_id);
+const canFocus = (row: TreeRow | undefined): row is BranchRow | FileRow => row?.kind === "branch" || row?.kind === "file";
+
+function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "path">; onUndoNotice: (notice: UndoNotice) => void }) {
   const { client, request } = props;
-  const identity = JSON.stringify(request), shape = shapeOf(request);
+  const identity = JSON.stringify(request), shape = shapeOf(request), scope = JSON.stringify(request.scope);
+  const endless = request.page_size === UNLIMITED;
   const [start] = useState(() => {
     const { trees, latest } = treesOf(client);
-    return { known: trees.get(identity), before: latest?.shape === shape ? latest.tree : undefined };
+    const before = latest?.shape === shape ? latest : undefined;
+    // The rows of one newsgroup must not stand in for those of another.
+    return { known: trees.get(identity), before: before?.tree, rows: before?.scope === scope ? before.tree.pages : undefined };
   });
-  const [ownPages, setPages] = useState<Record<string, TreePage>>(start.known?.pages ?? {});
-  // Until the first level of this tree is read, the tree from before stays on screen.
+  const [ownPages, setPages] = useState<TreePages>(start.known?.pages ?? {});
+  /** The same pages, up to date as soon as an answer has come in. */
+  const store = useRef(ownPages);
+  function put(change: (pages: TreePages) => TreePages) { store.current = change(store.current); setPages(store.current); }
+  // The tree from before stays on screen for a moment, because most answers come in that time.
   const top = ownPages["[]"];
-  const outgoing = !top?.data && !top?.error && !!start.before?.pages["[]"]?.data;
-  const pages = outgoing ? start.before!.pages : ownPages;
-  const statuses = useFileStatuses(client, Object.values(pages).flatMap(page => page.data?.files.filter(file => file.known_bytes === null).map(file => file.file_id) ?? []));
+  const outgoing = useBriefly(!top?.data && !top?.error && !!start.rows?.["[]"]?.data);
+  const pages = outgoing ? start.rows! : ownPages;
+  const unsized = useMemo(() => Object.values(pages).flatMap(page => page.data?.files.filter(file => file.known_bytes === null).map(file => file.file_id) ?? []), [pages]);
+  const statuses = useFileStatuses(client, unsized);
   const [expanded, setExpanded] = useState<Set<string>>(start.known?.expanded ?? start.before?.expanded ?? new Set());
   const [focused, setFocused] = useState<string>();
   const singleChar = useSingleCharacterShortcuts();
@@ -171,9 +183,13 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const snapshot = useRef<string | undefined>(start.known?.stamp);
   const generation = useRef(0);
   const inFlight = useRef(new Set<string>());
+  /** Everything is being read again, so the places to read on from are out of date. */
+  const renewing = useRef(false);
   const reading = useRef<AbortSignal>(undefined);
   const opened = useRef(expanded);
   opened.current = expanded;
+  /** The list has a new order, which it takes on when the reader is back at the top. */
+  const reordered = useRef(false);
   useEffect(() => {
     if (!top?.data) return;
     const { trees } = treesOf(client);
@@ -183,44 +199,103 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     trees.delete(identity);
     trees.set(identity, tree);
     for (const key of trees.keys()) if (trees.size > KEPT_TREES) trees.delete(key);
-    treesOf(client).latest = { shape, tree };
-  }, [client, identity, shape, ownPages, expanded]);
+    treesOf(client).latest = { shape, scope, tree };
+  }, [client, identity, shape, scope, ownPages, expanded]);
 
-  async function load(path: ThreadPathSegment[], cursor?: string | null) {
-    const key = JSON.stringify(path);
-    const active = generation.current, signal = reading.current;
+  const read = (path: ThreadPathSegment[], cursor: string | null, page_size = request.page_size) =>
+    client.queryThreadNodes({ ...request, page_size, path, cursor }, reading.current);
+  /** Hide and block rules can take away anything that is shown. */
+  const rulesChanged = (next: ThreadNodesResponse) => !!snapshot.current && snapshot.current !== String(next.meta.policy_generation);
+
+  async function load(path: ThreadPathSegment[], cursor: string | null = null) {
+    const key = pathKey(path), active = generation.current;
     if (inFlight.current.has(key)) return;
     inFlight.current.add(key);
-    setPages(p => ({ ...p, [key]: { ...p[key], error: undefined, loading: true } }));
+    put(pages => ({ ...pages, [key]: { data: pages[key]?.data, loading: true } }));
     try {
-      let next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null }, signal);
+      let next = await read(path, cursor);
       // Counting a huge newsgroup takes long. Meanwhile the server names the branches of its newest files.
       for (let turn = 0; next.pending && next.kind === "branches" && !next.branches.length; turn++) {
         await askAgain(turn);
         if (active !== generation.current) return;
-        next = await client.queryThreadNodes({ ...request, path, cursor: cursor ?? null }, signal);
+        next = await read(path, cursor);
       }
       if (active !== generation.current) return;
-      // Pages stay valid while a crawl adds files. A policy change can hide what is already shown.
-      const stamp = String(next.meta.policy_generation);
-      if (snapshot.current && snapshot.current !== stamp) { props.reload(); return; }
-      snapshot.current = stamp;
-      setPages(p => {
-        const prev = cursor && p[key]?.data;
-        const data = prev ? { ...next, branches: [...prev.branches, ...next.branches], files: [...prev.files, ...next.files] } : next;
-        return { ...p, [key]: { data } };
+      if (rulesChanged(next)) { void renew(); return; }
+      snapshot.current = String(next.meta.policy_generation);
+      put(pages => {
+        const shown = pages[key]?.data;
+        if (cursor && shown?.next_cursor !== cursor) return { ...pages, [key]: { data: shown } }; // Another part ends the list now.
+        return { ...pages, [key]: { data: cursor && shown ? appendNodes(shown, next) : next } };
       });
       if (next.sizes_pending || (next.pending && next.kind === "branches")) refresh();
       // Branches that were open before a filter changed are open again.
       for (const node of next.branches) {
-        const inside = [...path, segment(node)];
-        if (opened.current.has(JSON.stringify(inside))) void load(inside);
+        const inside = branchId(path, node);
+        if (opened.current.has(inside) && !store.current[inside]?.data) void load([...path, segment(node)]);
       }
     } catch (err) {
       if (active !== generation.current) return;
-      if (cursor && err instanceof ApiError && err.status === 409) { props.reload(); return; }
-      setPages(p => ({ ...p, [key]: { ...p[key], loading: false, error: errorText(err, "Could not load thread.") } }));
+      if (cursor && err instanceof ApiError && err.status === 409) { void renew(); return; }
+      put(pages => ({ ...pages, [key]: { data: pages[key]?.data, error: errorText(err, "Could not load thread.") } }));
     } finally { if (active === generation.current) inFlight.current.delete(key); }
+  }
+
+  function atTop() {
+    const main = root.current?.closest("main");
+    if (!root.current || !main) return true;
+    return root.current.getBoundingClientRect().top >= main.getBoundingClientRect().top + (parseFloat(getComputedStyle(main).scrollPaddingTop) || 0) - 1;
+  }
+  /**
+   * Reads a branch and what is open inside it again, in place. With `all` the answer replaces what is shown. Otherwise the
+   * rows stay where they are unless the reader is at the top. False when a newer reading has taken over.
+   */
+  async function readAgain(path: ThreadPathSegment[], all: boolean, found: { settled: boolean; soon: boolean }): Promise<boolean> {
+    const key = pathKey(path), active = generation.current, before = store.current[key]?.data;
+    if (!before) {
+      if (all) await load(path);
+      return active === generation.current;
+    }
+    const first = !all && endless && atTop();
+    // While the branches are still being counted, asking for more than there are makes the server look at more files.
+    const wanted = rowsOf(before) + (before.pending && !before.next_cursor ? request.page_size ?? 0 : 0);
+    const next = await read(path, null, first ? request.page_size : Math.min(all ? MOST_ROWS : LIVE_ROWS, Math.max(request.page_size ?? 0, wanted)));
+    if (active !== generation.current) return false;
+    if (rulesChanged(next)) { void renew(); return false; }
+    snapshot.current = String(next.meta.policy_generation);
+    const growing = !!next.pending && next.kind === "branches";
+    if (next.pending || next.total_is_exact === false || next.sizes_pending) found.settled = false;
+    found.soon ||= growing;
+    // Branches of the newest files must not take the place of complete ones.
+    if (all || !next.pending || (growing && next.branches.length && before.pending)) put(pages => {
+      const shown = pages[key]?.data, busy = inFlight.current.has(key);
+      if (all || !shown || (atTop() && !busy)) return { ...pages, [key]: { data: next } };
+      const { data, moved } = updateNodes(shown, next, busy);
+      reordered.current ||= moved;
+      return { ...pages, [key]: { ...pages[key], data } };
+    });
+    for (const node of store.current[key]?.data?.branches ?? [])
+      if (opened.current.has(branchId(path, node)) && !await readAgain([...path, segment(node)], all, found)) return false;
+    return true;
+  }
+  /** After a change of rules nothing may stay as it was read, but the rows do not blink. */
+  async function renew() {
+    const active = ++generation.current;
+    treesOf(client).trees.clear();
+    inFlight.current.clear();
+    snapshot.current = undefined;
+    renewing.current = true;
+    const found = { settled: true, soon: false };
+    try { await readAgain([], true, found); }
+    catch (err) {
+      if (active !== generation.current) return;
+      renewing.current = false;
+      put(pages => ({ ...pages, "[]": { data: pages["[]"]?.data, error: errorText(err, "Could not load thread.") } }));
+      return;
+    }
+    if (active !== generation.current) return;
+    renewing.current = false;
+    if (!found.settled) refresh();
   }
   useEffect(() => {
     const stop = new AbortController();
@@ -230,56 +305,45 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       for (const id of start.known.expanded) if (!start.known.pages[id]) void load(JSON.parse(id) as ThreadPathSegment[]);
     } else void load([]);
     return () => { stop.abort(); generation.current++; inFlight.current.clear(); };
-    // The parent keys the tree by the complete request and the policy generation.
+    // The parent keys the tree by the complete request.
   }, [client]);
 
-  const visible = useRef<() => [string, TreePage][]>(() => []);
-  visible.current = () => Object.entries(pages).filter(([key]) => {
-    const path = JSON.parse(key) as ThreadPathSegment[];
-    return path.every((_, i) => expanded.has(JSON.stringify(path.slice(0, i + 1))));
-  });
-  /** Reads what is open again, in place. Closed branches are read when they are opened. */
-  const { request: refresh } = useLiveRefresh(async () => {
-    if (inFlight.current.size) return false;
-    const active = generation.current;
-    const open = visible.current();
-    const fresh: Record<string, TreePage> = {};
-    let settled = true, soon = false;
-    for (const [key, page] of open) {
-      const size = page.data ? Math.max(request.page_size ?? 0, page.data.branches.length + page.data.files.length) : 0;
-      if (!page.data || size > LIVE_ROWS) continue;
-      const next = await client.queryThreadNodes({ ...request, page_size: size, path: JSON.parse(key) as ThreadPathSegment[], cursor: null }, reading.current);
-      if (active !== generation.current) return true;
-      if (snapshot.current && snapshot.current !== String(next.meta.policy_generation)) { props.reload(); return true; }
-      if (next.pending || next.total_is_exact === false || next.sizes_pending) settled = false;
-      const growing = !!next.pending && next.kind === "branches";
-      soon ||= growing;
-      // Branches of the newest files must not take the place of complete ones.
-      if (!next.pending || (growing && next.branches.length && page.data.pending)) fresh[key] = { data: next };
-    }
-    const keys = new Set(open.map(([key]) => key));
-    // Leave alone what the reader changed meanwhile.
-    setPages(now => Object.fromEntries(Object.entries(now).flatMap(([key, page]) =>
-      page.loading || page.data !== pages[key]?.data ? [[key, page]] : !keys.has(key) ? [] : [[key, fresh[key] ?? page]])));
-    return soon ? "soon" : settled;
+  const { request: refresh, now: refreshNow } = useLiveRefresh(async () => {
+    if (!store.current["[]"]?.data) return !inFlight.current.has("[]");
+    if (renewing.current) return false;
+    const found = { settled: true, soon: false };
+    reordered.current = false;
+    if (!await readAgain([], false, found)) return true;
+    return found.soon ? "soon" : found.settled;
   }, true);
-  const tick = useRef(props.catalogTick);
+  useViewportCheck(moved => { if (moved && reordered.current && atTop()) { reordered.current = false; refreshNow(); } });
+  const seen = useRef({ tick: props.catalogTick, rules: props.snapshot });
   useEffect(() => {
-    if (tick.current === props.catalogTick) return;
-    tick.current = props.catalogTick;
-    refresh();
-  }, [props.catalogTick, refresh]);
+    const { tick, rules } = seen.current;
+    seen.current = { tick: props.catalogTick, rules: props.snapshot ?? rules };
+    if (tick !== props.catalogTick || (rules && props.snapshot && rules !== props.snapshot)) refresh();
+  }, [props.catalogTick, props.snapshot, refresh]);
+  /** After a change by the user, a tree from before it could show what is gone. */
+  function changed() { void renew(); props.onRefresh(); }
 
-  function toggle(path: ThreadPathSegment[]) {
-    const id = JSON.stringify(path);
+  const rows = useMemo(() => treeRows(pages, expanded, endless), [pages, expanded, endless]);
+  const places = useMemo(() => new Map(rows.map((row, index) => [row.id, index])), [rows]);
+  function toggle(row: BranchRow) {
     const next = new Set(expanded);
-    if (next.has(id)) next.delete(id);
-    else { next.add(id); if (!pages[id]?.data) void load(path); }
+    if (!next.delete(row.id)) { next.add(row.id); if (!store.current[row.id]?.data) void load(row.path); }
     setExpanded(next);
   }
-  const fileIds = (data: ThreadNodesResponse) => data.files.map(file => file.file_id);
-  /** What each known branch leaves for the branches inside it that are not loaded. */
-  const rests = useMemo(() => new Map<string, Rest>(), [props.selected, pages]);
+  /** Reads what the reader is about to see. */
+  function near(first: number, last: number) {
+    if (outgoing || renewing.current) return;
+    for (let i = first; i <= last; i++) {
+      const row = rows[i];
+      if (row?.kind === "waiting" && row.cursor) void load(row.path, row.cursor);
+    }
+  }
+
+  /** What each known branch leaves for the branches inside it that are not loaded, and how much of each branch is selected. */
+  const { rests, marks } = useMemo(() => ({ rests: new Map<string, Rest>(), marks: new Map<string, Mark>() }), [props.selected, props.selecting, pages]);
   function restIn(key: string): Rest | undefined {
     const files = props.known.get(key);
     if (!files) return undefined;
@@ -293,8 +357,8 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     return rest;
   }
   /** How much of a branch is selected. `rest` is what the nearest known branch around it leaves. */
-  function markBranch(path: ThreadPathSegment[], file_count: number, rest?: Rest): Mark {
-    const key = JSON.stringify(path), data = pages[key]?.data, files = props.known.get(key);
+  function markBranch(path: ThreadPathSegment[], key: string, file_count: number, rest?: Rest): Mark {
+    const data = pages[key]?.data, files = props.known.get(key);
     if (data?.kind === "files") {
       const mark = markOf(fileIds(data), props.selected);
       if (!data.next_cursor) return mark;
@@ -302,122 +366,136 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     }
     if (files) return knownMark(files, file_count, props.selected);
     if (!data) return partlyLoaded([], 0, file_count, rest);
-    const parts = data.branches.map(node => markBranch([...path, segment(node)], node.file_count, rest));
+    const parts = data.branches.map(node => markBranch([...path, segment(node)], branchId(path, node), node.file_count, rest));
     return data.next_cursor ? partlyLoaded(parts, data.branches.reduce((sum, node) => sum + node.file_count, 0), file_count, rest) : joinMarks(parts, true);
   }
-  function selectBranch(path: ThreadPathSegment[], on: boolean) {
-    const data = pages[JSON.stringify(path)]?.data;
-    props.onSelectBranch(path, data?.kind === "files" && !data.next_cursor ? fileIds(data) : null, on);
+  function markOfRow(row: BranchRow): Mark {
+    let mark = marks.get(row.id);
+    if (mark) return mark;
+    let rest: Rest | undefined, coming: boolean | undefined;
+    for (let around: BranchRow | null = row; around; around = around.parent) {
+      if (around !== row) rest ??= restIn(around.id);
+      coming ??= props.selecting?.get(around.id);
+    }
+    // The box shows the choice at once, while the files are still being read.
+    mark = coming !== undefined ? coming ? "all" : "none" : markBranch(row.path, row.id, row.node.file_count, rest);
+    marks.set(row.id, mark);
+    return mark;
   }
-  function navigate(event: KeyboardEvent<HTMLElement>, path: ThreadPathSegment[], file?: FileRowDto, sequence: FileRowDto[] = []) {
+  function selectBranch(row: BranchRow, on: boolean) {
+    const data = pages[row.id]?.data;
+    props.onSelectBranch(row.path, row.node.file_count, data?.kind === "files" && !data.next_cursor ? fileIds(data) : null, on);
+  }
+
+  const active = focused !== undefined && canFocus(rows[places.get(focused) ?? -1]) ? focused : rows.find(canFocus)?.id;
+  const awaited = useRef<string | null>(null);
+  function focusRow(row: TreeRow | undefined) {
+    if (!row) return;
+    const element = [...root.current?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []].find(item => item.dataset.rowKey === row.id);
+    if (element) element.focus();
+    // A long tree draws only what is near the screen, and always the row that has the focus.
+    else if (row.id !== active) { awaited.current = row.id; setFocused(row.id); }
+  }
+  useLayoutEffect(() => {
+    if (awaited.current === null || awaited.current !== active) return;
+    awaited.current = null;
+    focusRow(rows[places.get(active)!]);
+  });
+  function navigate(event: KeyboardEvent<HTMLElement>, row: BranchRow | FileRow) {
     const navigation = event.key.startsWith("Arrow") || event.key === "j" || event.key === "k";
     if (editableTarget(event.target) || ignoreKey(event.nativeEvent, navigation) || event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const item = event.currentTarget;
-    const nodes = Array.from(root.current!.querySelectorAll<HTMLElement>('[role="treeitem"]'));
-    const index = nodes.indexOf(item);
-    const open = expanded.has(JSON.stringify(path));
+    const at = places.get(row.id)!;
+    const step = (from: number, by: number) => { let to = from; while (rows[to] && !canFocus(rows[to])) to += by; focusRow(rows[to]); };
     const key = singleChar && event.key === "j" ? "ArrowDown" : singleChar && event.key === "k" ? "ArrowUp" : event.key;
     switch (key) {
-      case "ArrowDown": nodes[index + 1]?.focus(); break;
-      case "ArrowUp": nodes[index - 1]?.focus(); break;
-      case "Home": nodes[0]?.focus(); break;
-      case "End": nodes.at(-1)?.focus(); break;
+      case "ArrowDown": step(at + 1, 1); break;
+      case "ArrowUp": step(at - 1, -1); break;
+      case "Home": step(0, 1); break;
+      case "End": step(rows.length - 1, -1); break;
       case "ArrowRight":
-        if (!file && !open) toggle(path);
-        else item.querySelector<HTMLElement>('[role="group"] [role="treeitem"]')?.focus();
+        if (row.kind === "file") break;
+        if (!row.open) toggle(row);
+        else if (canFocus(rows[at + 1]) && rows[at + 1].level > row.level) focusRow(rows[at + 1]);
         break;
       case "ArrowLeft":
-        if (!file && open) toggle(path);
-        else item.parentElement?.closest<HTMLElement>('[role="treeitem"]')?.focus();
+        if (row.kind === "branch" && row.open) toggle(row);
+        else focusRow(row.parent ?? undefined);
         break;
-      case "Enter": if (file) props.onPreview(file, sequence); else toggle(path); break;
+      case "Enter": if (row.kind === "file") props.onPreview(row.file, row.data.files); else toggle(row); break;
       case "x": if (!singleChar) return;
       case " ":
         if (props.busy || event.repeat) break;
-        if (file) props.onToggle(file.file_id); else selectBranch(path, item.getAttribute("aria-selected") !== "true");
+        if (row.kind === "file") props.onToggle(row.file.file_id); else selectBranch(row, markOfRow(row) !== "all");
         break;
       default: return;
     }
     event.preventDefault(); event.stopPropagation();
   }
-  function treeContains(path: ThreadPathSegment[], target?: string | null): boolean {
-    if (!target) return false;
-    const key = JSON.stringify(path);
-    const data = pages[key]?.data;
-    if (!data) return false;
-    if (data.files.some(file => JSON.stringify([key, file.file_id]) === target)) return true;
-    return data.branches.some(node => {
-      const next = [...path, segment(node)];
-      const id = JSON.stringify(next);
-      return id === target || (expanded.has(id) && treeContains(next, target));
-    });
+
+  const nameOf = (row: BranchRow) => { const label = bucketLabel(row.node.key, row.node); return row.node.key === "sender" ? senderName(label) : label; };
+  const sectionOf = (row: BranchRow): string[] => [...row.parent ? sectionOf(row.parent) : [], nameOf(row)];
+  /** What filters say about a branch and the levels above it, or null when no filter can name one of them. */
+  function filtersOf(row: BranchRow): MemberExpr[] | null {
+    const above = row.parent ? filtersOf(row.parent) : [];
+    const own = row.node.key === "subject_pattern" ? patternFact(row.node.value)?.expr : row.node.predicate;
+    return above && own ? [...above, own] : null;
   }
-  const activeFocus = treeContains([], focused) ? focused : null;
-  /** `ancestors` holds what filters say about the levels above, or null when no filter can name one of them. */
-  function renderPage(path: ThreadPathSegment[], ancestors: MemberExpr[] | null, names: string[], rest?: Rest): ReactNode {
-    const key = JSON.stringify(path);
-    const page = pages[key];
-    const data = page?.data;
-    const growing = !!data?.pending && data.kind === "branches";
-    return <>
-      {data?.branches.map((node, index) => {
-        const next = [...path, segment(node)];
-        const mark = markBranch(next, node.file_count, rest);
-        const id = JSON.stringify(next);
-        const label = bucketLabel(node.key, node), files = filesInGroup(node.file_count, growing);
-        const name = node.key === "sender" ? senderName(label) : label;
-        const section = [...names, name];
-        const open = expanded.has(id);
-        const own = node.key === "subject_pattern" ? patternFact(node.value)?.expr : node.predicate;
-        const predicates = ancestors && own ? [...ancestors, own] : null;
-        const predicate: MemberExpr | null = !predicates ? null : predicates.length === 1 ? predicates[0] : { node: "and", value: predicates };
-        const byText = predicates && next.some(part => part.key === "subject_pattern");
-        return <div role="treeitem" aria-label={label} aria-level={next.length} aria-expanded={open} aria-selected={mark === "all"}
-          tabIndex={activeFocus === id || (!activeFocus && !path.length && !index) ? 0 : -1} key={id}
-          onFocus={e => { if (e.target.closest('[role="treeitem"]') === e.currentTarget) setFocused(id); }}
-          onKeyDown={e => navigate(e, next)} onContextMenu={e => openMenu(e, () => [
-            menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
-            { label: mark === "all" ? `Clear ${files} from the selection` : `Select ${files}`,
-              icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(next, mark !== "all") }, "separator", ...rowEntries(e.currentTarget)], label)}>
-          <div className="thread-line" data-selected={mark === "all" || undefined}>
-            <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(next, on)} />
-            <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(next)}>
-              {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{name}</span>
-              <span className="item-count">{files}</span></button><span className="item-size">{!growing && totalSize(node)}</span>
-            <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
-            <CategoryActions {...props} scope={request.scope} contentType={request.content_type} predicates={predicate ? [predicate] : []} label={label}
-              branch={{ path: next, count: node.file_count, section }} senders={node.key === "sender" && node.value ? [node.value] : undefined}
-              policyScopeNote={byText ? "The rule goes by the text, so it covers every subject that contains it." : undefined} />
-            {node.set_id && <button type="button" className="quiet-btn" onClick={() => props.onInspectSet(node.set_id!)}>Set details</button>}
-          </div>
-          {open && <div role="group">{renderPage(next, predicates, section, restIn(id) ?? rest)}</div>}
-        </div>;
-      })}
-      {data?.files.map((file, fileIndex) => {
-        const name = fileName(file);
-        const id = JSON.stringify([key, file.file_id]);
-        return <div role="treeitem" className="thread-line" aria-label={name} aria-level={path.length + 1}
-          aria-selected={props.selected.has(file.file_id)}
-          tabIndex={activeFocus === id || (!activeFocus && !path.length && !data.branches.length && !fileIndex) ? 0 : -1} key={id}
-          onFocus={() => { setFocused(id); props.onActiveItem?.(file); }} onKeyDown={e => navigate(e, path, file, data.files)}
-          onContextMenu={e => menus.file(e, file, { sequence: data.files, select: { selected: props.selected.has(file.file_id), disabled: props.busy, toggle: () => props.onToggle(file.file_id) } })}>
-          <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={props.selected.has(file.file_id)} onChange={() => props.onToggle(file.file_id)} />
-          {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
-          <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />
-          <span className="item-size">{fileSize(file, statuses.get(file.file_id))}</span>
-          <span className="item-date">{file.post_date_utc !== null && relativeAge(file.post_date_utc)}</span>
-          <button type="button" className="icon-button" title="Details" aria-label={"Details for " + name} onClick={() => props.onInspect(file)}><InfoIcon size={16} /></button>
-        </div>;
-      })}
-      {page?.error ? <div role="alert">{page.error} <button onClick={() => load(path, data?.next_cursor)}>Retry</button></div>
-        : page?.loading ? <span role="status">Loading thread…</span>
-        : data?.next_cursor ? <LoadMore auto={request.page_size === UNLIMITED} onLoad={() => load(path, data.next_cursor)}>Load more…</LoadMore>
-        : data && !data.branches.length && !data.files.length && <span>No matching files.</span>}
-    </>;
+  const place = (row: TreeRow) => ({ "--level": row.level - 1 } as CSSProperties);
+  function itemProps(row: BranchRow | FileRow) {
+    return { role: "treeitem", className: "thread-line", "data-row-key": row.id, "aria-level": row.level, "aria-posinset": row.index + 1, "aria-setsize": row.size,
+      tabIndex: row.id === active ? 0 : -1, style: place(row), onKeyDown: (e: KeyboardEvent<HTMLElement>) => navigate(e, row) };
   }
-  const growing = visible.current().some(([, { data }]) => data?.pending && data.branches.length > 0);
+  function renderBranch(row: BranchRow) {
+    const { node, id, open, growing } = row;
+    const mark = markOfRow(row);
+    const label = bucketLabel(node.key, node), files = filesInGroup(node.file_count, growing);
+    const filters = filtersOf(row);
+    const predicate: MemberExpr | null = !filters ? null : filters.length === 1 ? filters[0] : { node: "and", value: filters };
+    const byText = filters && row.path.some(part => part.key === "subject_pattern");
+    return <div {...itemProps(row)} key={id} data-branch="" aria-label={label} aria-expanded={open} aria-selected={mark === "all"} data-selected={mark === "all" || undefined}
+      aria-busy={props.selecting?.has(id) || undefined}
+      onFocus={() => setFocused(id)} onContextMenu={e => openMenu(e, () => [
+        menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
+        { label: mark === "all" ? `Clear ${files} from the selection` : `Select ${files}`,
+          icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(row, mark !== "all") }, "separator", ...rowEntries(e.currentTarget)], label)}>
+      <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(row, on)} />
+      <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(row)}>
+        {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{nameOf(row)}</span>
+        <span className="item-count">{files}</span></button><span className="item-size">{!growing && totalSize(node)}</span>
+      <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
+      <CategoryActions {...props} onRefresh={changed} scope={request.scope} contentType={request.content_type} predicates={predicate ? [predicate] : []} label={label}
+        branch={{ path: row.path, count: node.file_count, section: sectionOf(row) }} senders={node.key === "sender" && node.value ? [node.value] : undefined}
+        policyScopeNote={byText ? "The rule goes by the text, so it covers every subject that contains it." : undefined} />
+      {node.set_id && <button type="button" className="quiet-btn" onClick={() => props.onInspectSet(node.set_id!)}>Set details</button>}
+    </div>;
+  }
+  function renderFile(row: FileRow) {
+    const { file, id, data } = row, name = fileName(file), selected = props.selected.has(file.file_id);
+    return <div {...itemProps(row)} key={id} aria-label={name} aria-selected={selected}
+      onFocus={() => { setFocused(id); props.onActiveItem?.(file); }}
+      onContextMenu={e => menus.file(e, file, { sequence: data.files, select: { selected, disabled: props.busy, toggle: () => props.onToggle(file.file_id) } })}>
+      <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={selected} onChange={() => props.onToggle(file.file_id)} />
+      {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
+      <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />
+      <span className="item-size">{fileSize(file, statuses.get(file.file_id))}</span>
+      <span className="item-date">{file.post_date_utc !== null && relativeAge(file.post_date_utc)}</span>
+      <button type="button" className="icon-button" title="Details" aria-label={"Details for " + name} onClick={() => props.onInspect(file)}><InfoIcon size={16} /></button>
+    </div>;
+  }
+  function renderRow(row: TreeRow) {
+    if (row.kind === "branch") return renderBranch(row);
+    if (row.kind === "file") return renderFile(row);
+    const shared = { className: "thread-line", style: place(row) };
+    if (row.kind === "waiting") return <div key={row.id} {...shared} className="thread-line skeleton-row" aria-hidden={!row.first || undefined}>
+      <i aria-hidden="true" /><i aria-hidden="true" />{row.first && <span className="visually-hidden" role="status">Loading thread…</span>}</div>;
+    if (row.kind === "error") return <div key={row.id} {...shared} role="alert">{row.text} <button type="button" onClick={() => load(row.path, row.cursor)}>Retry</button></div>;
+    if (row.kind === "more") return <div key={row.id} {...shared}><button type="button" disabled={row.loading} onClick={() => load(row.path, row.cursor)}>{row.loading ? "Loading more…" : "Load more…"}</button></div>;
+    return <div key={row.id} {...shared}>No matching files.</div>;
+  }
+  const data = pages["[]"]?.data, [one, many] = data?.kind === "files" ? ["file", "files"] : VALUES[request.levels[0]?.key as keyof typeof VALUES] ?? ["group", "groups"];
+  const growing = Object.entries(pages).some(([key, { data }]) => data?.pending && data.branches.length > 0 && (key === "[]" || places.has(key)));
   return <div className="results-list" data-outgoing={outgoing || undefined}>
-    {growing && !outgoing && <p className="thread-note" role="status">{NEWEST_ONLY}</p>}
-    {outgoing && <p className="reading-list" role="status">Grouping the files…</p>}
-    <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>{renderPage([], [], [])}</div></div>;
+    <p className="facet-total" role={growing ? "status" : undefined}>{growing ? NEWEST_ONLY : data && rowsOf(data) ? plural(Math.max(data.total_distinct, rowsOf(data)), one, many) : "\u00a0"}</p>
+    <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>
+      <LongList kind="threaded" items={rows} itemKey={row => row.id} render={renderRow} pinned={places.get(active ?? "") ?? -1} onNear={near} /></div></div>;
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { errorText } from "../api";
 import { ignoreKey } from "./interaction";
+import { Skeleton } from "./Skeleton";
 
 // Check collection envelopes before treating a successful transport response as inventory.
 export async function inventoryResponse<T>(request: Promise<T>, ...keys: (keyof T)[]): Promise<T> {
@@ -79,7 +80,7 @@ export function ReadStatus({ error, retry, loading, stale = false, pending }: {
   // supplies pending separately, including during retries with retained data.
   if (error) return <div role="alert">{error} {stale ? "Showing the last successful reading." : "No reading is available."}
     {" "}<button type="button" onClick={retry} disabled={pending ?? loading}>Retry</button></div>;
-  return loading ? <p role="status">Loading.</p> : null;
+  return loading ? <Skeleton label="Loading." /> : null;
 }
 
 export function SectionTabs<T extends string>({ label, tabs, value, change, children, labels, icons, vertical = false }: {

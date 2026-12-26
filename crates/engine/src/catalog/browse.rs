@@ -7,7 +7,7 @@
 use super::{
     HierarchyBucket, SqliteCatalog,
     aggregate::{Held, Key, Rank},
-    grouped::{Grouping, Population},
+    grouped::{Grouping, Newsgroups, Population},
     interface::CatalogFileRow,
     read::file_row,
     repository::{persistence, publication},
@@ -43,6 +43,10 @@ const SORT_BUDGET: Duration = Duration::from_secs(30);
 const LOOK_FILES: usize = if cfg!(test) { 100 } else { 10_000 };
 const LOOK_STEP: usize = if cfg!(test) { 50 } else { 500 };
 const LOOK_BUDGET: Duration = Duration::from_millis(600);
+/// Whoever reads to the end of a look gets a longer one, up to this many files, and not more
+/// often than this, because the whole list is being made on the same drive.
+const LOOK_MOST: usize = 4 * LOOK_FILES;
+const LOOK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 1_500 });
 const HIERARCHY_BUCKETS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +55,14 @@ pub struct AggregateWait {
     pub small: Duration,
     /// For everything else.
     pub large: Duration,
+}
+
+impl AggregateWait {
+    /// Takes what is there.
+    pub const NONE: Self = Self {
+        small: Duration::ZERO,
+        large: Duration::ZERO,
+    };
 }
 
 impl Default for AggregateWait {
@@ -750,14 +762,36 @@ impl PopulationSpec {
     /// The newest files of the population, as many as can be found in a moment, and whether
     /// these are all. They make a first look at a list that takes long.
     pub fn newest(&self, db: &Connection) -> Result<(Vec<i64>, bool), ContractError> {
-        if let Some(files) = self.few(db)?
+        let found = self.sample(db, None)?;
+        Ok((found.files, found.complete))
+    }
+
+    /// The newest files of the population, with those of an earlier sample and then as many
+    /// again as can be found in a moment.
+    pub fn sample(
+        &self,
+        db: &Connection,
+        before: Option<&Sample>,
+    ) -> Result<Sample, ContractError> {
+        let complete = |files| Sample {
+            files,
+            next: None,
+            complete: true,
+            made: Instant::now(),
+        };
+        if before.is_none()
+            && let Some(files) = self.few(db)?
             && files.len() <= LOOK_FILES
         {
-            return Ok((files, true));
+            return Ok(complete(files));
         }
-        let mut files = Vec::new();
+        let mut files = before.map_or_else(Vec::new, |b| b.files.clone());
+        let mut after = before.and_then(|b| b.next.clone());
         let Some(size) = ScopeSize::of(db, self)? else {
-            return Ok((files, false));
+            return Ok(Sample {
+                complete: false,
+                ..complete(files)
+            });
         };
         let walk = Walk {
             index: WalkIndex::GroupDate,
@@ -765,8 +799,8 @@ impl PopulationSpec {
             nulls_first: false,
         };
         let started = Instant::now();
-        let mut after = None;
-        while files.len() < LOOK_FILES {
+        let most = files.len() + LOOK_FILES;
+        while files.len() < most {
             let left = LOOK_BUDGET.saturating_sub(started.elapsed());
             if left.is_zero() {
                 break;
@@ -775,10 +809,14 @@ impl PopulationSpec {
             files.extend(page.ids);
             after = page.next;
             if after.is_none() {
-                return Ok((files, true));
+                return Ok(complete(files));
             }
         }
-        Ok((files, false))
+        Ok(Sample {
+            next: after,
+            complete: false,
+            ..complete(files)
+        })
     }
 
     /// The population and the name of its final relation.
@@ -799,6 +837,7 @@ impl PopulationSpec {
             (self.now, self.offset),
             self.mode,
         )?;
+        pop.newsgroups = Newsgroups::of(&self.scope, self.selector.as_ref(), &self.path);
         let mut source = String::from("matching");
         for (index, (key, value, set)) in self.path.iter().enumerate() {
             source = pop.narrow(&source, index, *key, value.clone(), *set);
@@ -1042,6 +1081,23 @@ pub(super) struct Look<T> {
     pub complete: bool,
 }
 
+/// The newest files of a population.
+pub(super) struct Sample {
+    pub files: Vec<i64>,
+    /// Where the walk to older files goes on.
+    next: Option<Position>,
+    /// These are all files of the population.
+    pub complete: bool,
+    made: Instant,
+}
+
+impl Sample {
+    /// Whether it is time to look at more files for somebody who has seen all of these.
+    pub fn may_grow(&self) -> bool {
+        self.next.is_some() && self.files.len() < LOOK_MOST && self.made.elapsed() >= LOOK_AGAIN
+    }
+}
+
 impl SqliteCatalog {
     /// What `make` finds in the newest files, to show while the whole list with this key is
     /// being made. It is made once.
@@ -1243,18 +1299,18 @@ impl SqliteCatalog {
                 hierarchy: empty(),
             });
         }
-        let wait = if size.files <= SMALL {
-            wait.small
+        let (rank, wait) = if size.files <= SMALL {
+            (Rank::Small, wait.small)
         } else {
-            wait.large
+            (Rank::Beside, wait.large)
         };
         let cache_key = spec.key("files", &format!("{keys:?}"), meta.policy_generation);
         let wanted = keys.to_vec();
-        let found =
-            self.aggregates
-                .get(cache_key, Rank::Beside, meta.clone(), wait, move |db| {
-                    spec.summarize(db, &wanted)
-                })?;
+        let found = self
+            .aggregates
+            .get(cache_key, rank, meta.clone(), wait, move |db| {
+                spec.summarize(db, &wanted)
+            })?;
         Ok(match found {
             Some(found) => PopulationSummary {
                 total: found.value.total,

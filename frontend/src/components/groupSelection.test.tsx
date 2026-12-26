@@ -65,7 +65,8 @@ it("asks the server for the files that the list does not show, also of a closed 
   const read = vi.spyOn(client, "queryGroupedFiles").mockResolvedValueOnce(["1", "2", "3", "4", "5"]).mockResolvedValueOnce(["6", "7", "8"]).mockRejectedValueOnce(new Error("a group of more than 100000 files is too large for this"));
   await render(<Browse />);
   await click("Select group a");
-  expect(read.mock.lastCall?.[2]).toEqual(["a"]);
+  // The files with one value need no list of all groups.
+  expect(read.mock.lastCall?.slice(1)).toEqual([expect.objectContaining({ levels: [], within: [{ key: "subject_pattern", value: "a", set_id: null }] }), []]);
   await click("Select group b");
   expect([count(), box("Select group a"), box("Select group b")]).toEqual(["8 selected", "all", "all"]);
   await click("Select file 2.jpg");
