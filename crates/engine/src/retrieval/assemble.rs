@@ -14,8 +14,8 @@ use crate::storage::{
 use bindiggity_contracts::{ContractError, FailureClass, FileId};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
@@ -63,10 +63,50 @@ enum Outcome {
 /// A part, what became of it, and whether another posting had to supply it.
 type Finished = (PartJob, Result<Outcome, SegmentError>, bool);
 
+/// What the downloads that run now still have to write, one entry for each.
+static OPEN: Mutex<Vec<Weak<AtomicU64>>> = Mutex::new(Vec::new());
+
+/// The space on the drive that one running download still needs. Others count it as taken.
+#[derive(Default)]
+struct Reservation(Arc<AtomicU64>);
+
+impl Reservation {
+    /// `size` is the whole file, of which `covered` is on the disk. `usable` is the free space
+    /// without what is kept free.
+    fn take(&self, size: u64, covered: u64, usable: u64) -> Result<(), SegmentError> {
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|left| left.strong_count() > 0);
+        let others = open
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|left| !Arc::ptr_eq(left, &self.0))
+            .fold(0u64, |sum, left| {
+                sum.saturating_add(left.load(Ordering::Relaxed))
+            });
+        let needed = size.saturating_sub(covered);
+        enough_space(needed, usable.saturating_sub(others))?;
+        self.0.store(needed, Ordering::Relaxed);
+        if !open
+            .iter()
+            .any(|left| left.as_ptr() == Arc::as_ptr(&self.0))
+        {
+            open.push(Arc::downgrade(&self.0));
+        }
+        Ok(())
+    }
+
+    fn written(&self, bytes: u64) {
+        let less = |left: u64| Some(left.saturating_sub(bytes));
+        let _ = (self.0).try_update(Ordering::Relaxed, Ordering::Relaxed, less);
+    }
+}
+
 /// Shared by all writers of one stage. Decides who may write which range.
 struct Sink {
     file: Arc<File>,
-    free_limit: u64,
+    /// What this download may take from the drive if it runs alone.
+    usable: u64,
+    reservation: Reservation,
     state: Mutex<SinkState>,
 }
 
@@ -107,7 +147,7 @@ impl Sink {
                 }
                 Some(_) => {}
                 None => {
-                    enough_space(part.file_size, self.free_limit)?;
+                    self.reservation.take(part.file_size, 0, self.usable)?;
                     state.size = Some(part.file_size);
                 }
             }
@@ -140,6 +180,7 @@ impl Sink {
                 format_args!("cannot write the download: {err}"),
             ));
         }
+        self.reservation.written(data.len() as u64);
         let stored = Stored {
             start,
             extent: Some(StagedExtent {
@@ -386,14 +427,16 @@ impl Assembly<'_> {
         if stage.is_complete() {
             return Ok(Encoding::Yenc);
         }
-        let free_limit = self.free_space()?.saturating_add(covered);
+        let usable = self.free_space()?;
+        let reservation = Reservation::default();
         // Other downloads may have filled the drive since this one began.
         if let Some(size) = stage.size() {
-            enough_space(size, free_limit).map_err(|e| e.error)?;
+            (reservation.take(size, covered, usable)).map_err(|e| e.error)?;
         }
         let sink = Arc::new(Sink {
             file: stage.file(),
-            free_limit,
+            usable,
+            reservation,
             state: Mutex::new(SinkState {
                 size: stage.size(),
                 claimed: stage.extents().iter().map(|(&s, e)| (s, e.end)).collect(),
@@ -789,4 +832,24 @@ async fn fetch_parts(pools: Vec<Pool>, sink: Arc<Sink>, batch: Vec<PartJob>) -> 
         out.push((job, result, alternate));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Other tests of this program may download at the same time, so the sizes are far apart.
+    #[test]
+    fn downloads_that_run_at_once_share_the_free_space() {
+        const TB: u64 = 1 << 40;
+        let (first, second) = (Reservation::default(), Reservation::default());
+        first.take(60 * TB, 0, 100 * TB).unwrap();
+        assert!(second.take(60 * TB, 0, 100 * TB).is_err());
+        // What the first one has written is gone from the free space, and counts only once.
+        first.written(50 * TB);
+        assert!(second.take(60 * TB, 0, 50 * TB).is_err());
+        second.take(60 * TB, 25 * TB, 50 * TB).unwrap();
+        drop(first);
+        second.take(45 * TB, 0, 50 * TB).unwrap();
+    }
 }

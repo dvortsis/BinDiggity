@@ -140,11 +140,16 @@ impl Scheduler {
         }
     }
 
+    /// Also after a pass that panicked. What it noted is only a memory of earlier passes.
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn tick(&self) -> Result<(), ContractError> {
         if self.state.catalog.is_compacting() {
             return Ok(());
         }
-        let elapsed = self.inner.lock().expect("scheduler lock").started.elapsed();
+        let elapsed = self.inner().started.elapsed();
         self.pass(elapsed, utc_now())
     }
 
@@ -152,7 +157,7 @@ impl Scheduler {
     /// scan intervals follow the first, so changing the clock does not cut them short; quiet
     /// hours follow the second.
     fn pass(&self, elapsed: Duration, wall_utc: i64) -> Result<(), ContractError> {
-        let mut inner = self.inner.lock().expect("scheduler lock");
+        let mut inner = self.inner();
         let now_utc = inner.started_utc + elapsed.as_secs() as i64;
         // Read at the time that `elapsed` stands for: the catalog can keep the rest of this pass
         // waiting for seconds while a crawl writes.

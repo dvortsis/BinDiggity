@@ -9,8 +9,8 @@ services:
       args:
         BINDIGGITY_BUILD:
     restart: unless-stopped
-    # Shutdown re-queues the running job and waits up to 8 s for it to stop.
-    stop_grace_period: 20s
+    # Shutdown re-queues the running jobs and waits up to about 45 s when a drive is slow.
+    stop_grace_period: 60s
     pids_limit: 256
     user: "10001:10001"
     read_only: true

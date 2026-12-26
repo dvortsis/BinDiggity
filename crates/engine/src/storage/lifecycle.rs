@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const BACKUPS_DIR: &str = "backups";
 const TIER_A_FORMAT_VERSION: u32 = 1;
-const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 20;
+const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 21;
 const BACKUP_PAGES_PER_STEP: i32 = 256;
 const MAX_BACKUP_BUSY_RETRIES: u32 = 2_000;
 pub(super) const MAX_TIER_A_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
@@ -768,6 +768,8 @@ struct ScopeEntry {
     last_reviewed_revision: i64,
     created_at_utc: i64,
     updated_at_utc: i64,
+    #[serde(default)]
+    search_phrase: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -981,7 +983,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
         exported_at_utc: unix_now(),
         saved_searches: select_json(
             conn,
-            "SELECT search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json
+            "SELECT search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json,search_phrase
              FROM saved_searches ORDER BY search_id",
             &[],
         )?,
@@ -993,7 +995,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
         )?,
         virtual_scopes: select_json(
             conn,
-            "SELECT name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc
+            "SELECT name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc,search_phrase
              FROM virtual_scopes ORDER BY scope_id",
             &[],
         )?,
@@ -1267,11 +1269,11 @@ pub fn restore_tier_a_bundle(
     for s in &bundle.saved_searches {
         result.restored_searches += tx
             .execute(
-                "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json)
-                 VALUES(?1,?2,?3,?4,?5,?6)
+                "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json,search_phrase)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
-                     presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc,thread_config_json=excluded.thread_config_json",
-                params![s.name, s.query_ast_json, s.presentation, s.created_at_utc, s.updated_at_utc,s.thread_config_json],
+                     presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc,thread_config_json=excluded.thread_config_json,search_phrase=excluded.search_phrase",
+                params![s.name, s.query_ast_json, s.presentation, s.created_at_utc, s.updated_at_utc, s.thread_config_json, s.search_phrase],
             )
             .map_err(persist)?;
     }
@@ -1291,16 +1293,17 @@ pub fn restore_tier_a_bundle(
     for v in &bundle.virtual_scopes {
         result.restored_scopes += tx
             .execute(
-                "INSERT INTO virtual_scopes(name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc)
-                 VALUES(?1,?2,?3,?4,?5)
+                "INSERT INTO virtual_scopes(name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc,search_phrase)
+                 VALUES(?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
-                     updated_at_utc=excluded.updated_at_utc",
+                     updated_at_utc=excluded.updated_at_utc,search_phrase=excluded.search_phrase",
                 params![
                     v.name,
                     v.query_ast_json,
                     v.last_reviewed_revision.clamp(0, current_revision),
                     v.created_at_utc,
-                    v.updated_at_utc
+                    v.updated_at_utc,
+                    v.search_phrase
                 ],
             )
             .map_err(persist)?;
@@ -1531,7 +1534,7 @@ mod tests {
         let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_b");
         assert_eq!(receipt.rel_path, rel_path);
-        assert_eq!(receipt.schema_version, 20);
+        assert_eq!(receipt.schema_version, 21);
         assert!(rel_path.starts_with("catalog-tier-b-") && rel_path.ends_with(".sqlite"));
 
         let backups = root.path().join("backups");
@@ -1784,6 +1787,7 @@ mod tests {
                 &ast_json(),
                 "grid",
                 Some(r#"{"field":"sender"}"#),
+                Some("alps"),
             )
             .unwrap();
         catalog
@@ -1793,7 +1797,7 @@ mod tests {
             .upsert_bookmark("file", 3, "gone later", None)
             .unwrap();
         catalog
-            .upsert_virtual_scope(None, "inbox", &ast_json())
+            .upsert_virtual_scope(None, "inbox", &ast_json(), Some("alps"))
             .unwrap();
         catalog
             .record_personal_block(FileId::new(1).unwrap())
@@ -1853,7 +1857,7 @@ mod tests {
 
         let value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
         assert_eq!(value["format_version"], 1);
-        assert_eq!(value["schema_version"], 20);
+        assert_eq!(value["schema_version"], 21);
         let endpoint = &value["provider_endpoints"][0];
         assert_eq!(endpoint["host"], "127.0.0.1");
         let mut keys: Vec<_> = endpoint.as_object().unwrap().keys().cloned().collect();
@@ -1919,7 +1923,11 @@ mod tests {
             Some(r#"{"field":"sender"}"#)
         );
         assert_eq!(other.list_bookmarks().unwrap()[0].target_id, 2);
-        assert_eq!(other.list_virtual_scopes().unwrap()[0].name, "inbox");
+        let scope = other.list_virtual_scopes().unwrap().remove(0);
+        assert_eq!(scope.name, "inbox");
+        assert_eq!(scope.search_phrase.as_deref(), Some("alps"));
+        let search = other.list_saved_searches().unwrap().remove(0);
+        assert_eq!(search.search_phrase.as_deref(), Some("alps"));
         assert_eq!(
             other.list_blocked_file_ids().unwrap(),
             vec![FileId::new(1).unwrap()]

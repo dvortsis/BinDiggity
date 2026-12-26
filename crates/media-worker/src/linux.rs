@@ -227,7 +227,6 @@ const TOOL: &[libc::c_long] = &[
     libc::SYS_set_tid_address,
     libc::SYS_set_robust_list,
     libc::SYS_rseq,
-    libc::SYS_prlimit64,
     libc::SYS_sched_getaffinity,
     libc::SYS_sched_yield,
     libc::SYS_getrusage,
@@ -306,6 +305,20 @@ fn seccomp(tool: bool) -> io::Result<()> {
         code.extend([eq(syscall as u32), stmt(0x06, ALLOW)]);
     }
     if tool {
+        // Limits of this process only: another one would be named by the first argument, which
+        // the kernel reads as 32 bits.
+        code.extend([
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 4,
+                k: libc::SYS_prlimit64 as u32,
+            },
+            stmt(0x20, 16), // low half of the first argument
+            eq(0),
+            stmt(0x06, ALLOW),
+            stmt(0x06, DENY | libc::EPERM as u32),
+        ]);
         // Threads of this process only. clone3 hides its flags behind a pointer, so it is
         // reported as missing and the C library falls back to clone.
         code.extend([

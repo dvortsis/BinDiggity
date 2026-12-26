@@ -698,10 +698,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       error={[groups.error, providers.error].filter(Boolean).join(" ")} refresh={() => { void groups.refresh(); void providers.refresh(); }}
       initialGroup={groupDraft} initialProvider={groupProvider} onStatus={setStatus} onUndoNotice={onUndoNotice} onJobChanged={transfers.refresh} onBrowse={id => browseScope({ scope: "group", value: id })} onProviders={beginProviderSetup}
       jobsError={transfers.jobsError} jobsStale={transfers.jobsStale} jobsBusy={transfers.busy} reconcileJob={transfers.reconcileJob} focusJob={focusJob} />}
-    {section === "saved" && <SavedViewsPanel {...threadPreferences} {...{client, query, presentation, contentTypeCounts}} onLoad={(ast, layout, threadConfig?: string | ThreadLevelSpec[] | null) => {
+    {section === "saved" && <SavedViewsPanel {...threadPreferences} {...{client, query, presentation, contentTypeCounts}} onLoad={(ast, layout, threadConfig?: string | ThreadLevelSpec[] | null, phrase = "") => {
       const levels = readThreadLevels(threadConfig);
       if (levels) threadPreferences.onThreadLevelsChange(levels);
-      changeQuery({ ast: { ...ast, page_size: savedViewPageSize(ast.page_size, pageSize) }, phrase: "", branch: null }); borrowPresentation(ast.content_type, layout); navigate("discover");
+      changeQuery({ ast: { ...ast, page_size: savedViewPageSize(ast.page_size, pageSize) }, phrase, branch: null }); borrowPresentation(ast.content_type, layout); navigate("discover");
     }} onJump={jump} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
       onOpenFile={id => void openFile(id)} />}
     {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}

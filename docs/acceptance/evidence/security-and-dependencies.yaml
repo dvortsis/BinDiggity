@@ -9,7 +9,7 @@ entries:
   - crates/server/src/auth.rs::docker_sessions_expire_when_idle
   - crates/server/src/auth.rs::docker_sessions_expire_at_max_age_even_when_used
   - crates/server/src/lib.rs::weak_parameters_are_refused_with_a_named_error
-  gap: The loopback bootstrap secret is handed over through a private file; the native WebView handover does not exist yet.
+  gap: The app window gets the bootstrap secret in memory, and a browser gets it through a private file. Isolation from other accounts on the same computer has no test.
 - id: SEC-002
   status: met
   tests:

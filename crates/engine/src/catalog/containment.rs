@@ -177,7 +177,9 @@ fn validate_path_against_allowed_dirs(raw: &str) -> Result<(), String> {
 #[repr(C)]
 struct ContainedFile {
     base: ffi::sqlite3_file,
-    inner_buf: Vec<u8>,
+    /// The file object of SQLite's own VFS. Words of 16 bytes, because it needs the alignment of
+    /// any C object, which bytes would not promise.
+    inner_buf: Vec<u128>,
     inner_methods: *const ffi::sqlite3_io_methods,
     wrapped_methods: Box<ffi::sqlite3_io_methods>,
     db_path: Option<PathBuf>,
@@ -415,7 +417,7 @@ unsafe extern "C" fn vfs_x_open(
 
     let cf = p_file.cast::<ContainedFile>();
     let inner_sz = unsafe { (*base).szOsFile as usize };
-    let mut inner_buf = vec![0u8; inner_sz];
+    let mut inner_buf = vec![0u128; inner_sz.div_ceil(size_of::<u128>())];
     let inner_ptr = inner_buf.as_mut_ptr().cast::<ffi::sqlite3_file>();
 
     let rc = unsafe { ((*base).xOpen.unwrap())(base, z_name, inner_ptr, flags, p_out_flags) };

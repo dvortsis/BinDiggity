@@ -688,7 +688,7 @@ fn trim_items(tx: &Connection, watch_id: i64) -> Result<(), ContractError> {
 }
 
 /// Interrupts `db` when `work` runs longer than `limit`.
-fn with_time_limit<T>(
+pub(crate) fn with_time_limit<T>(
     db: &Connection,
     limit: Duration,
     work: impl FnOnce() -> rusqlite::Result<T>,

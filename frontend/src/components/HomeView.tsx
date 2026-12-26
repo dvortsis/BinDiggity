@@ -38,7 +38,8 @@ export function HomeView(props: HomeViewProps) {
   const downloads = (state: DurableJobDto["state"]) => count(jobs, j => (j.kind === "file_download" || j.kind === "file_retrieve") && j.state === state);
   const failed = downloads("failed");
   const recent = jobs ? [...jobs].sort((a, b) => b.updated_at_utc - a.updated_at_utc).slice(0, 6) : null;
-  const newResults = scopes.data?.scopes.reduce((sum, s) => sum + (s.new_since_reviewed_count ?? 0), 0);
+  // Not the sum of their files: two collections can list the same one.
+  const withNew = scopes.data?.scopes.filter(s => s.new_since_reviewed_count).length;
   const next = providerList?.length === 0 ? { text: "Add your first Usenet provider to start indexing.", label: "Add provider", run: props.onProviders }
     : followed === 0 ? { text: "Follow a newsgroup and crawl its headers to fill your catalog.", label: "Follow a group", run: () => props.onNavigate("groups") }
     : null;
@@ -105,7 +106,7 @@ export function HomeView(props: HomeViewProps) {
           <div><dt><SavedViewsIcon size={18} />Saved searches</dt><dd>{show(searches.data?.searches.length)}</dd></div>
           <div><dt><BookmarkIcon size={18} />Bookmarks</dt><dd>{show(bookmarks.data?.bookmarks.length)}</dd></div>
           <div><dt><LayersIcon size={18} />Collections</dt><dd>{show(scopes.data?.scopes.length)}</dd></div>
-          <div><dt><ZapIcon size={18} />New in collections</dt><dd>{show(newResults)}</dd></div>
+          <div><dt><ZapIcon size={18} />Collections with new files</dt><dd>{show(withNew)}</dd></div>
         </dl>
       </section>
     </div>

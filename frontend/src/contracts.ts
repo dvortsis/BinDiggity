@@ -861,6 +861,7 @@ export interface SavedSearchDto {
   presentation: string;
   created_at_utc: number;
   updated_at_utc: number;
+  search_phrase?: string | null;
 }
 
 export interface BookmarkDto {
@@ -877,10 +878,15 @@ export interface VirtualScopeDto {
   name: string;
   query_ast_json: string;
   last_reviewed_revision: number;
-  new_since_reviewed_count: number;
+  /** Counting ends above MAX_NEW_COUNT. Null when the server could not count. */
+  new_since_reviewed_count: number | null;
+  /** What the count includes. */
+  counted_revision: number;
   created_at_utc: number;
   updated_at_utc: number;
+  search_phrase?: string | null;
 }
+export const MAX_NEW_COUNT = 10_000;
 
 export interface StorageDiagnosticsDto {
   root_path: string;

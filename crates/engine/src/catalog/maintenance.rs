@@ -1,15 +1,18 @@
 //! Phase 5 workflow CRUD (saved searches, bookmarks, virtual scopes), provider contribution
 //! statistics, reference-safe pruning (`SRL-024`, `SRL-025`) and routine SQLite maintenance.
 
+use super::super::policies::PolicyEngine;
+use super::super::query::{PopulationMode, QueryInputs, grouped_population};
+use super::super::watches::with_time_limit;
 use super::SqliteCatalog;
 use super::group_removal::remove_eligible_files;
-use super::read::content_type_name;
 use super::repository::{persistence, publication};
 use bindiggity_contracts::{
     ContractError, GroupId, ProviderEndpointId, QueryAst, QueryPublicationMeta,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSearchRow {
@@ -20,6 +23,7 @@ pub struct SavedSearchRow {
     pub thread_config_json: Option<String>,
     pub created_at_utc: i64,
     pub updated_at_utc: i64,
+    pub search_phrase: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,9 +42,13 @@ pub struct VirtualScopeRow {
     pub name: String,
     pub query_ast_json: String,
     pub last_reviewed_revision: i64,
-    pub new_since_reviewed_count: i64,
+    /// Matching files that arrived since, up to `MAX_NEW_COUNT`. None when they were not counted.
+    pub new_since_reviewed_count: Option<i64>,
+    /// What the count includes. Marking the collection as reviewed goes as far as this.
+    pub counted_revision: i64,
     pub created_at_utc: i64,
     pub updated_at_utc: i64,
+    pub search_phrase: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +92,12 @@ pub struct MaintenanceOutcome {
 
 const MAX_NAME_CHARS: usize = 200;
 const MAX_NOTE_CHARS: usize = 4000;
+const MAX_PHRASE_CHARS: usize = 500;
+
+/// Counting what is new in a collection ends here. The page shows "more than".
+pub const MAX_NEW_COUNT: i64 = 10_000;
+/// How long the counts of all collections together may take.
+const NEW_COUNT_TIME: Duration = Duration::from_secs(3);
 
 pub(crate) fn parse_query_ast(json: &str) -> Result<QueryAst, ContractError> {
     serde_json::from_str::<QueryAst>(json).map_err(|e| ContractError::InvalidQuery(e.to_string()))
@@ -107,7 +121,19 @@ fn saved_search_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedSearchR
         thread_config_json: r.get(6)?,
         created_at_utc: r.get(4)?,
         updated_at_utc: r.get(5)?,
+        search_phrase: r.get(7)?,
     })
+}
+
+/// The words of a search, or None without any.
+fn search_words(phrase: Option<&str>) -> Result<Option<&str>, ContractError> {
+    let phrase = phrase.map(str::trim).filter(|p| !p.is_empty());
+    match phrase {
+        Some(p) if p.chars().count() > MAX_PHRASE_CHARS => Err(ContractError::InvalidQuery(
+            "the search phrase is too long".into(),
+        )),
+        _ => Ok(phrase),
+    }
 }
 
 /// How many rows of an index an analysis looks at for one table, about.
@@ -184,8 +210,7 @@ fn adapt_statistics(conn: &mut Connection, table: &str) -> rusqlite::Result<()> 
     tx.commit()
 }
 
-const SAVED_SEARCH_COLUMNS: &str =
-    "search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json";
+const SAVED_SEARCH_COLUMNS: &str = "search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json,search_phrase";
 
 fn bookmark_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkRow> {
     Ok(BookmarkRow {
@@ -200,52 +225,88 @@ fn bookmark_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkRow> {
 
 const BOOKMARK_COLUMNS: &str = "bookmark_id,target_kind,target_id,label,note,created_at_utc";
 
-/// Distinct visible files of the scope's content type created after its last reviewed revision.
-fn scope_new_count(
-    conn: &Connection,
-    ast: &QueryAst,
-    last_reviewed_revision: i64,
-) -> rusqlite::Result<i64> {
-    conn.query_row(
-        "SELECT count(DISTINCT f.file_id) FROM files f
-         WHERE f.content_type=?1 AND f.created_revision>?2
-           AND NOT EXISTS (
-               SELECT 1 FROM policy_rules p
-               WHERE p.enabled=1 AND p.axis IN ('hide','block')
-                 AND p.target_kind='logical_file' AND p.target_id=f.file_id
-           )",
-        params![content_type_name(ast.content_type), last_reviewed_revision],
-        |r| r.get(0),
-    )
+/// The first file that is newer than this revision. Files and revisions are numbered in the same
+/// order, so a few steps find it in any catalog.
+fn first_file_after(db: &Connection, revision: i64) -> rusqlite::Result<i64> {
+    let mut low = 1;
+    let mut high: i64 = db.query_row("SELECT coalesce(max(file_id),0)+1 FROM files", [], |r| {
+        r.get(0)
+    })?;
+    let mut probe = db.prepare(
+        "SELECT file_id,created_revision FROM files WHERE file_id>=? ORDER BY file_id LIMIT 1",
+    )?;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let found: Option<(i64, i64)> = probe
+            .query_row([middle], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        match found {
+            Some((file, created)) if created <= revision => low = file + 1,
+            _ => high = middle,
+        }
+    }
+    Ok(low)
 }
 
-fn read_scope(conn: &Connection, scope_id: i64) -> Result<Option<VirtualScopeRow>, ContractError> {
-    let row = conn
-        .query_row(
-            "SELECT scope_id,name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc
-             FROM virtual_scopes WHERE scope_id=?1",
-            [scope_id],
-            |r| {
-                Ok(VirtualScopeRow {
-                    scope_id: r.get(0)?,
-                    name: r.get(1)?,
-                    query_ast_json: r.get(2)?,
-                    last_reviewed_revision: r.get(3)?,
-                    new_since_reviewed_count: 0,
-                    created_at_utc: r.get(4)?,
-                    updated_at_utc: r.get(5)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(persistence)?;
-    row.map(|mut row| -> Result<VirtualScopeRow, ContractError> {
-        let ast = parse_query_ast(&row.query_ast_json)?;
-        row.new_since_reviewed_count =
-            scope_new_count(conn, &ast, row.last_reviewed_revision).map_err(persistence)?;
-        Ok(row)
+/// How many files that the collection lists arrived after it was last reviewed.
+fn scope_new_count(
+    db: &Connection,
+    row: &VirtualScopeRow,
+    rules: &[(i64, String)],
+    limit: Duration,
+) -> Result<Option<i64>, ContractError> {
+    let ast = parse_query_ast(&row.query_ast_json)?;
+    // Such a filter chooses sets, so it says nothing about a single file.
+    if ast.set_gate.is_some() || limit.is_zero() {
+        return Ok(None);
+    }
+    let inputs = QueryInputs {
+        search_phrase: row.search_phrase.as_deref(),
+        inline_predicate_rules: Some(rules.to_vec()),
+        ..Default::default()
+    };
+    let (ctes, mut args) = grouped_population(
+        &ast.scope,
+        Some(ast.content_type),
+        ast.member_selector.as_ref(),
+        ast.hide_known_incomplete,
+        &inputs,
+        PopulationMode::GroupedBrowse,
+    )?;
+    let first = first_file_after(db, row.last_reviewed_revision).map_err(persistence)?;
+    args.extend([first.into(), row.last_reviewed_revision.into()]);
+    let sql = format!(
+        "{ctes} SELECT count(*) FROM (SELECT 1 FROM matching
+           WHERE file_id>=?{} AND created_revision>?{} LIMIT {})",
+        args.len() - 1,
+        args.len(),
+        MAX_NEW_COUNT + 1
+    );
+    let counted = with_time_limit(db, limit, || {
+        db.query_row(&sql, params_from_iter(args), |r| r.get(0))
+    });
+    match counted {
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            Ok(None)
+        }
+        counted => counted.map(Some).map_err(persistence),
+    }
+}
+
+fn scope_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VirtualScopeRow> {
+    Ok(VirtualScopeRow {
+        scope_id: r.get(0)?,
+        name: r.get(1)?,
+        query_ast_json: r.get(2)?,
+        last_reviewed_revision: r.get(3)?,
+        new_since_reviewed_count: None,
+        counted_revision: 0,
+        created_at_utc: r.get(4)?,
+        updated_at_utc: r.get(5)?,
+        search_phrase: r.get(6)?,
     })
-    .transpose()
 }
 
 /// Candidate files are restricted by age and group; `prune_eligible` then removes every file that is
@@ -432,6 +493,7 @@ impl SqliteCatalog {
             query_ast_json,
             presentation,
             None,
+            None,
         )
     }
 
@@ -442,7 +504,9 @@ impl SqliteCatalog {
         query_ast_json: &str,
         presentation: &str,
         thread_config_json: Option<&str>,
+        search_phrase: Option<&str>,
     ) -> Result<SavedSearchRow, ContractError> {
+        let search_phrase = search_words(search_phrase)?;
         if let Some(config) = thread_config_json {
             serde_json::from_str::<serde_json::Value>(config)
                 .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
@@ -459,9 +523,9 @@ impl SqliteCatalog {
             Some(id) => {
                 let changed = tx
                     .execute(
-                        "UPDATE saved_searches SET name=?2,query_ast_json=?3,presentation=?4,thread_config_json=?5,
+                        "UPDATE saved_searches SET name=?2,query_ast_json=?3,presentation=?4,thread_config_json=?5,search_phrase=?6,
                              updated_at_utc=unixepoch() WHERE search_id=?1",
-                        params![id, name, query_ast_json, presentation,thread_config_json],
+                        params![id, name, query_ast_json, presentation, thread_config_json, search_phrase],
                     )
                     .map_err(persistence)?;
                 if changed == 0 {
@@ -471,12 +535,12 @@ impl SqliteCatalog {
             }
             None => tx
                 .query_row(
-                    "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json)
-                     VALUES(?1,?2,?3,unixepoch(),unixepoch(),?4)
-                     ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
+                    "INSERT INTO saved_searches(name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json,search_phrase)
+                     VALUES(?1,?2,?3,unixepoch(),unixepoch(),?4,?5)
+                     ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,search_phrase=excluded.search_phrase,
                          thread_config_json=excluded.thread_config_json,presentation=excluded.presentation,updated_at_utc=excluded.updated_at_utc
                      RETURNING search_id",
-                    params![name, query_ast_json, presentation,thread_config_json],
+                    params![name, query_ast_json, presentation, thread_config_json, search_phrase],
                     |r| r.get(0),
                 )
                 .map_err(persistence)?,
@@ -584,18 +648,42 @@ impl SqliteCatalog {
     }
 
     pub fn list_virtual_scopes(&self) -> Result<Vec<VirtualScopeRow>, ContractError> {
+        self.read_scopes(None)
+    }
+
+    /// All collections, or one of them, with what is new in each.
+    fn read_scopes(&self, id: Option<i64>) -> Result<Vec<VirtualScopeRow>, ContractError> {
+        let (_, rules) = PolicyEngine(self).query_predicate_rules()?;
+        let until = Instant::now() + NEW_COUNT_TIME;
         let handle = self.checkout_reader()?;
-        let ids: Vec<i64> = handle
-            .prepare("SELECT scope_id FROM virtual_scopes ORDER BY name, scope_id")
-            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        let tx = handle.unchecked_transaction().map_err(persistence)?;
+        let revision: i64 = tx
+            .query_row(
+                "SELECT catalog_revision FROM catalog_meta WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
             .map_err(persistence)?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(row) = read_scope(&handle, id)? {
-                out.push(row);
-            }
+        let mut rows: Vec<VirtualScopeRow> = tx
+            .prepare(
+                "SELECT scope_id,name,query_ast_json,last_reviewed_revision,created_at_utc,
+                    updated_at_utc,search_phrase FROM virtual_scopes
+                 WHERE ?1 IS NULL OR scope_id=?1 ORDER BY name, scope_id",
+            )
+            .and_then(|mut stmt| stmt.query_map([id], scope_from_row)?.collect())
+            .map_err(persistence)?;
+        for row in &mut rows {
+            let left = until.saturating_duration_since(Instant::now());
+            row.counted_revision = revision;
+            row.new_since_reviewed_count = scope_new_count(&tx, row, &rules, left)?;
         }
-        Ok(out)
+        Ok(rows)
+    }
+
+    fn read_scope(&self, id: i64) -> Result<VirtualScopeRow, ContractError> {
+        self.read_scopes(Some(id))?
+            .pop()
+            .ok_or_else(|| persistence(format!("virtual scope {id} not found")))
     }
 
     /// Updates `scope_id` when given, otherwise inserts or replaces by unique `name`.
@@ -605,7 +693,9 @@ impl SqliteCatalog {
         scope_id: Option<i64>,
         name: &str,
         query_ast_json: &str,
+        search_phrase: Option<&str>,
     ) -> Result<VirtualScopeRow, ContractError> {
+        let search_phrase = search_words(search_phrase)?;
         validate_text("virtual scope name", name, MAX_NAME_CHARS)?;
         parse_query_ast(query_ast_json)?;
         let mut handle = self.lock()?;
@@ -617,9 +707,9 @@ impl SqliteCatalog {
             Some(id) => {
                 let changed = tx
                     .execute(
-                        "UPDATE virtual_scopes SET name=?2,query_ast_json=?3,updated_at_utc=unixepoch()
-                         WHERE scope_id=?1",
-                        params![id, name, query_ast_json],
+                        "UPDATE virtual_scopes SET name=?2,query_ast_json=?3,search_phrase=?4,
+                             updated_at_utc=unixepoch() WHERE scope_id=?1",
+                        params![id, name, query_ast_json, search_phrase],
                     )
                     .map_err(persistence)?;
                 if changed == 0 {
@@ -629,48 +719,44 @@ impl SqliteCatalog {
             }
             None => tx
                 .query_row(
-                    "INSERT INTO virtual_scopes(name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc)
-                     VALUES(?1,?2,0,unixepoch(),unixepoch())
+                    "INSERT INTO virtual_scopes(name,query_ast_json,last_reviewed_revision,created_at_utc,updated_at_utc,search_phrase)
+                     VALUES(?1,?2,0,unixepoch(),unixepoch(),?3)
                      ON CONFLICT(name) DO UPDATE SET query_ast_json=excluded.query_ast_json,
-                         updated_at_utc=excluded.updated_at_utc
+                         updated_at_utc=excluded.updated_at_utc,search_phrase=excluded.search_phrase
                      RETURNING scope_id",
-                    params![name, query_ast_json],
+                    params![name, query_ast_json, search_phrase],
                     |r| r.get(0),
                 )
                 .map_err(persistence)?,
         };
-        let row = read_scope(&tx, id)?
-            .ok_or_else(|| persistence(format!("virtual scope {id} vanished")))?;
         tx.commit().map_err(persistence)?;
-        Ok(row)
+        drop(handle);
+        self.read_scope(id)
     }
 
-    /// Advances the reviewed watermark to the current `catalog_revision`.
+    /// Everything up to `up_to` counts as seen: the revision that the list was counted at. What
+    /// arrived since stays new. Without it, everything that is there now.
     pub fn mark_virtual_scope_reviewed(
         &self,
         scope_id: i64,
+        up_to: Option<i64>,
     ) -> Result<VirtualScopeRow, ContractError> {
-        let mut handle = self.lock()?;
-        let tx = handle
+        let changed = self
+            .lock()?
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(persistence)?;
-        let changed = tx
             .execute(
-                "UPDATE virtual_scopes SET
-                     last_reviewed_revision=(SELECT catalog_revision FROM catalog_meta WHERE id=1),
+                "UPDATE virtual_scopes SET last_reviewed_revision=max(last_reviewed_revision,
+                     min(coalesce(?2,9223372036854775807),
+                         (SELECT catalog_revision FROM catalog_meta WHERE id=1))),
                      updated_at_utc=unixepoch()
                  WHERE scope_id=?1",
-                [scope_id],
+                params![scope_id, up_to],
             )
             .map_err(persistence)?;
         if changed == 0 {
             return Err(persistence(format!("virtual scope {scope_id} not found")));
         }
-        let row = read_scope(&tx, scope_id)?
-            .ok_or_else(|| persistence(format!("virtual scope {scope_id} vanished")))?;
-        tx.commit().map_err(persistence)?;
-        Ok(row)
+        self.read_scope(scope_id)
     }
 
     pub fn provider_contribution_stats(
@@ -1025,21 +1111,72 @@ mod tests {
     }
 
     #[test]
+    fn a_collection_counts_what_its_search_lists() {
+        let cat = catalog("maint_scope_query");
+        for id in 1..=40 {
+            seed_file(&cat, id, Some(10), id / 4 + 1);
+        }
+        exec(
+            &cat,
+            "UPDATE catalog_meta SET catalog_revision=11 WHERE id=1",
+        );
+        exec(
+            &cat,
+            "UPDATE files SET normalized_sender=iif(file_id%2=0,'ann','bob')",
+        );
+        let mut ast: QueryAst = serde_json::from_str(&ast_json(ContentType::Photos)).unwrap();
+        let ann = r#"{"node":"leaf","value":{"op":"eq","field":"sender","value":"ann"}}"#;
+        ast.member_selector = serde_json::from_str(ann).unwrap();
+        let ann = serde_json::to_string(&ast).unwrap();
+        let scope = cat.upsert_virtual_scope(None, "ann", &ann, None).unwrap();
+        assert_eq!(scope.new_since_reviewed_count, Some(20));
+        assert_eq!(scope.counted_revision, 11);
+        let none = cat
+            .upsert_virtual_scope(None, "words", &ann, Some("not in any subject"))
+            .unwrap();
+        assert_eq!(none.new_since_reviewed_count, Some(0));
+
+        // Files 24 and later have a revision above 6. What arrived after the count stays new.
+        let part = cat
+            .mark_virtual_scope_reviewed(scope.scope_id, Some(6))
+            .unwrap();
+        assert_eq!(part.new_since_reviewed_count, Some(9));
+        // An older page can't make files new again.
+        let again = cat
+            .mark_virtual_scope_reviewed(scope.scope_id, Some(2))
+            .unwrap();
+        assert_eq!(again.last_reviewed_revision, 6);
+
+        let hidden = serde_json::to_string(ast.member_selector.as_ref().unwrap()).unwrap();
+        exec(
+            &cat,
+            &format!(
+                "INSERT INTO policy_rules(axis,target_kind,predicate_json,enabled)
+                 VALUES('hide','predicate','{hidden}',1)"
+            ),
+        );
+        let scope = cat.list_virtual_scopes().unwrap().remove(0);
+        assert_eq!(scope.new_since_reviewed_count, Some(0), "hidden by a rule");
+    }
+
+    #[test]
     fn virtual_scope_new_count_increments_and_resets() {
         let cat = catalog("maint_scope");
         seed_file(&cat, 1, Some(10), 1);
         seed_file(&cat, 2, Some(10), 1);
         let scope = cat
-            .upsert_virtual_scope(None, "photos", &ast_json(ContentType::Photos))
+            .upsert_virtual_scope(None, "photos", &ast_json(ContentType::Photos), None)
             .unwrap();
-        assert_eq!(scope.new_since_reviewed_count, 2);
+        assert_eq!(scope.new_since_reviewed_count, Some(2));
         let videos = cat
-            .upsert_virtual_scope(None, "videos", &ast_json(ContentType::Videos))
+            .upsert_virtual_scope(None, "videos", &ast_json(ContentType::Videos), None)
             .unwrap();
-        assert_eq!(videos.new_since_reviewed_count, 0);
+        assert_eq!(videos.new_since_reviewed_count, Some(0));
 
-        let reviewed = cat.mark_virtual_scope_reviewed(scope.scope_id).unwrap();
-        assert_eq!(reviewed.new_since_reviewed_count, 0);
+        let reviewed = cat
+            .mark_virtual_scope_reviewed(scope.scope_id, None)
+            .unwrap();
+        assert_eq!(reviewed.new_since_reviewed_count, Some(0));
         assert_eq!(
             reviewed.last_reviewed_revision,
             count(&cat, "SELECT catalog_revision FROM catalog_meta")
@@ -1055,16 +1192,20 @@ mod tests {
         cat.record_personal_block(FileId::new(4).unwrap()).unwrap();
         let listed = cat.list_virtual_scopes().unwrap();
         let photos = listed.iter().find(|s| s.name == "photos").unwrap();
-        assert_eq!(photos.new_since_reviewed_count, 1, "blocked file excluded");
         assert_eq!(
-            cat.mark_virtual_scope_reviewed(scope.scope_id)
+            photos.new_since_reviewed_count,
+            Some(1),
+            "blocked file excluded"
+        );
+        assert_eq!(
+            cat.mark_virtual_scope_reviewed(scope.scope_id, None)
                 .unwrap()
                 .new_since_reviewed_count,
-            0
+            Some(0)
         );
-        assert!(cat.mark_virtual_scope_reviewed(999).is_err());
+        assert!(cat.mark_virtual_scope_reviewed(999, None).is_err());
         assert!(
-            cat.upsert_virtual_scope(None, "broken", "not json")
+            cat.upsert_virtual_scope(None, "broken", "not json", None)
                 .is_err()
         );
     }

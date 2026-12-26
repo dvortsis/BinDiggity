@@ -2417,7 +2417,9 @@ fn an_upgraded_catalog_goes_on_with_its_old_queue() {
         let old = crate::catalog::open_contained_catalog(&dir).unwrap();
         old.conn
             .execute_batch(
-                r#"ALTER TABLE durable_jobs DROP COLUMN queue_rank;
+                r#"ALTER TABLE saved_searches DROP COLUMN search_phrase;
+                 ALTER TABLE virtual_scopes DROP COLUMN search_phrase;
+                 ALTER TABLE durable_jobs DROP COLUMN queue_rank;
                  ALTER TABLE durable_jobs DROP COLUMN cleared;
                  DROP TRIGGER trg_watch_file_joined_set;
                  DROP TRIGGER trg_watch_file_changed_set;

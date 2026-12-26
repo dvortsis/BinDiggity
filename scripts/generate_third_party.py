@@ -100,6 +100,17 @@ def npm_packages():
         }
 
 
+# Licences approved for software from outside Cargo and npm. cargo-deny holds the crates to the
+# list in deny.toml. Add one here only after reading its terms.
+APPROVED_EXTRA = {
+    "BSD-3-Clause",
+    "GPL-3.0-or-later WITH GCC-exception-3.1",
+    "LGPL-2.1-or-later",
+    "MIT AND BSD-3-Clause",
+    "ZPL-2.1",
+}
+
+
 def extra_packages(path):
     """Software added to an image outside Cargo and npm, such as Debian builds.
 
@@ -109,6 +120,8 @@ def extra_packages(path):
     for entry in json.loads(path.read_text("utf-8")):
         if not entry["texts"]:
             sys.exit(f"{path}: {entry['name']} lists no licence text")
+        if entry["license"] not in APPROVED_EXTRA:
+            sys.exit(f"{path}: the licence of {entry['name']}, {entry['license']}, is not approved")
         texts = [(n, (path.parent / n).read_text("utf-8", "replace").strip()) for n in entry["texts"]]
         yield {**{k: entry[k] for k in ("name", "version", "license", "purl")}, "sha256": None, "texts": texts}
 
