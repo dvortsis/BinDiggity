@@ -1238,3 +1238,69 @@ fn every_local_delete_commits_its_intent_before_disk_unlink() {
         fx.cleanup();
     }
 }
+
+#[test]
+fn a_deletion_in_steps_checks_each_file_again_and_leaves_newer_ones() {
+    use crate::catalog::{StepLimit, UnfinishedDeletion};
+    let fx = fixture(6);
+    let db = &fx.catalog;
+    let mut req: CategoryDeleteRequest = serde_json::from_value(serde_json::json!({
+        "scope": {"scope": "followed_groups"}, "confirmed": true,
+        "predicates": [{"node": "leaf",
+            "value": {"op": "eq", "field": "extension", "value": "jpg"}}],
+    }))
+    .unwrap();
+    let files = db.category_files(&req, FileId(5)).unwrap().file_ids;
+    assert_eq!(files, [1, 2, 3, 4, 5].map(FileId));
+
+    let step = |files| StepLimit {
+        files,
+        articles: 1_000,
+    };
+    let batch = db.category_delete_batch(&files, false, step(2)).unwrap();
+    assert_eq!(batch.files, 2);
+    let small = StepLimit {
+        files: 100,
+        articles: 1,
+    };
+    // At least one file, however many articles it has.
+    let batch = db.category_delete_batch(&files, false, small).unwrap();
+    assert_eq!(batch.files, 1);
+
+    let delete = |req: &_, files: &_| {
+        db.delete_category_files(req, files, |copies| {
+            assert!(copies.is_empty());
+            Ok(Vec::new())
+        })
+    };
+    assert_eq!(delete(&req, &files[..2]).unwrap().deleted_files, 2);
+    // What changes between the steps counts: a bookmark, and a file that is gone already.
+    run_sql(
+        &fx,
+        "INSERT INTO bookmarks(target_kind,target_id,label,created_at_utc) VALUES('file',4,'mine',1)",
+    );
+    let rest = delete(&req, &files[1..]).unwrap();
+    assert_eq!(rest.deleted_file_ids, [3, 5].map(FileId));
+    assert_eq!(rest.skipped_protected_files, 1);
+    assert_eq!(count(db, "SELECT count(*) FROM files"), 2);
+
+    // The note outlives a restart, but settings from a backup do not bring it to another catalog.
+    req.include_protected = Some(true);
+    let note = UnfinishedDeletion {
+        request: req,
+        up_to: FileId(5),
+        label: Some("jpg".into()),
+    };
+    db.note_deletion("a", Some(&note)).unwrap();
+    db.note_deletion("b", Some(&note)).unwrap();
+    db.note_deletion("a", None).unwrap();
+    let noted = db.unfinished_deletions().unwrap();
+    assert_eq!(noted.keys().collect::<Vec<_>>(), ["b"]);
+    let noted = &noted["b"];
+    assert_eq!(
+        (noted.up_to, noted.label.as_deref()),
+        (FileId(5), Some("jpg"))
+    );
+    assert_eq!(noted.request.include_protected, Some(true));
+    fx.cleanup();
+}

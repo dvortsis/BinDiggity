@@ -2459,3 +2459,32 @@ fn an_upgraded_catalog_goes_on_with_its_old_queue() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn many_downloads_are_queued_in_one_write_without_missing_or_doubled_ones() {
+    let dir = unique_temp_dir("jobs_many");
+    let catalog = SqliteCatalog::open(&dir).unwrap();
+    crate::catalog::test_support::seed_epoch(&catalog);
+    catalog
+        .ingest_batch(&crate::catalog::generate_synthetic_corpus(0, 3))
+        .unwrap();
+    let store = JobStore(&catalog);
+    let download = |id| {
+        let payload = format!(r#"{{"file_id":"{id}","dest_rel_path":"{id}.jpg"}}"#);
+        (format!("dl:{id}"), payload)
+    };
+    let first = store.enqueue_downloads(&[download(2)], 0).unwrap();
+    // The third file was removed from the catalog in the meantime.
+    let wanted = [download(1), download(2), download(99), download(3)];
+    let jobs = store.enqueue_downloads(&wanted, 1).unwrap();
+    let keys: Vec<_> = jobs
+        .iter()
+        .filter_map(|j| j.dedupe_key.as_deref())
+        .collect();
+    assert_eq!(keys, ["dl:1", "dl:2", "dl:3"]);
+    assert_eq!(jobs[1].job_id, first[0].job_id);
+    assert!(jobs.iter().all(|job| job.state == JobState::Queued));
+    assert_eq!(store.enqueue_downloads(&[], 0).unwrap().len(), 0);
+    drop(catalog);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1161,6 +1161,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_prune_keeps_what_it_has_not_reached() {
+        let cat = catalog("maint_prune_stopped");
+        for id in 1..=PRUNE_STEP_FILES + 3 {
+            seed_file(&cat, id, Some(100), 1);
+        }
+        let mut told = Vec::new();
+        let outcome = cat
+            .execute_prune(Some(1_000), None, |files| {
+                told.push(files);
+                files == 0
+            })
+            .unwrap();
+        assert_eq!(told, [0, PRUNE_STEP_FILES as usize]);
+        assert_eq!(outcome.deleted_files as i64, PRUNE_STEP_FILES);
+        assert_eq!(count(&cat, "SELECT count(*) FROM files"), 3);
+        let rest = cat.execute_prune(Some(1_000), None, |_| true).unwrap();
+        assert_eq!(rest.deleted_files, 3);
+    }
+
+    #[test]
     fn a_prune_leaves_unfinished_ranges_open_and_nothing_of_its_files_behind() {
         let cat = catalog("maint_prune_rest");
         let files = PRUNE_STEP_FILES + 3;

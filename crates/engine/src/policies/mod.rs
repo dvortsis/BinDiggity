@@ -2577,6 +2577,39 @@ mod tests {
     }
 
     #[test]
+    fn copies_of_a_selection_go_step_by_step_while_the_catalog_changes() {
+        let (catalog, dir) = catalog_with_files("selection_steps", 60);
+        let engine = PolicyEngine(&catalog);
+        let root = PrivateRootManager::open(&dir.join("root")).unwrap();
+        for id in 1..=60 {
+            let rel = format!("downloads/{id}.jpg");
+            std::fs::write(root.path().join(&rel), b"x").unwrap();
+            add_local_copy(&catalog, id, &rel, b"x");
+        }
+        let files: Vec<_> = (1..=60).map(FileId).collect();
+        let (manifest, _, _) = catalog
+            .create_selection_manifest("delete_local_copy", &files)
+            .unwrap();
+        // A crawl goes on during the deletion. A stop leaves the copies it has not reached.
+        let crawl = "UPDATE catalog_meta SET catalog_revision=catalog_revision+1";
+        catalog.lock().unwrap().conn.execute(crawl, []).unwrap();
+        let first = engine
+            .delete_selection_local_copies(&root, manifest, |done, total| {
+                assert_eq!(total, 60);
+                done < 50
+            })
+            .unwrap();
+        assert_eq!(first.deleted_file_ids.len(), 50);
+        assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 10);
+        let rest = engine
+            .delete_selection_local_copies(&root, manifest, |_, _| true)
+            .unwrap();
+        assert_eq!(rest.deleted_file_ids.len(), 10);
+        drop(root);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn reference_safe_purge_file_metadata() {
         let (catalog, dir) = catalog_with_files("policy_purge", 4);
         let engine = PolicyEngine(&catalog);
