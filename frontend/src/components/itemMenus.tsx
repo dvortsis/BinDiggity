@@ -10,6 +10,7 @@ import { GROUP_LABELS, groupValueLabel, headingLabel, samePath, withinGroup, typ
 import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, ExternalIcon, EyeOffIcon, FileIcon, FilterIcon, FolderIcon, LayersIcon,
   PanelRightIcon, PreviewIcon, ShieldIcon, TrashIcon } from "./Icons";
 import { exportWarnings, saveNzb } from "./NzbExchange";
+import type { StartExport } from "./nzbExport";
 import { savedFileEntries, useDownloadLocation } from "./SavedFiles";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { normalizePredicateText } from "./queryValidation";
@@ -92,6 +93,8 @@ export interface MenuServices extends FileActionHandlers {
   /** Absent where there is no list to filter. */
   onFilter?: (expr: MemberExpr) => void;
   downloads?: DownloadLocationDto | null;
+  /** For exports that can be large. Absent in a window of its own, which has no room to show them. */
+  onExportNzb?: StartExport;
 }
 export type SetTarget = Pick<SetRowDto, "set_id" | "content_type"> & { title?: string | null };
 interface Selecting { selected: boolean; disabled?: boolean; toggle: () => void }
@@ -292,7 +295,7 @@ export function setEntries(services: MenuServices, set: SetTarget, { lead, selec
         onStatus(downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")} for ${name}.`)); onRefresh();
       } });
     } },
-    { label: "Export as NZB", run: async () => exportNzb(services, await files(), name) },
+    { label: "Export as NZB", run: async () => services.onExportNzb ? services.onExportNzb(files, name) : exportNzb(services, await files(), name) },
     "separator",
     ...filterEntries(services, facts),
     ...ruleEntries(services, facts, { hide: { label: "This set", run: rule("hide") }, block: { label: "This set", confirm: { title: `Block ${name}?`,

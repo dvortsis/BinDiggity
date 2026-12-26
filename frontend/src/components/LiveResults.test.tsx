@@ -77,7 +77,7 @@ function Browse({ size, live = true }: { size: number; live?: boolean }) {
   return <BrowseView client={client} query={query(size)} page={page} onQueryChange={nothing} presentation="details" onPresentationChange={nothing}
     groups={[]} providerCount={1} showFileTypeIcons inspectorOpen={false} onToggleInspector={nothing}
     onSaveSearch={nothing} onActiveItem={nothing} onInspect={nothing} onInspectSet={nothing} onPreview={nothing} onRefresh={page.retry}
-    onStatus={nothing} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} />;
+    onStatus={nothing} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} onExportNzb={nothing} />;
 }
 const shown = () => Array.from(host.querySelectorAll<HTMLElement>("[data-result]")).map(el => el.dataset.rowKey!.replace("file:", ""));
 const newRows = () => host.querySelector<HTMLButtonElement>(".new-rows button");

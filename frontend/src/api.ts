@@ -769,8 +769,9 @@ export class ApiClient {
     return this.sendNzb("/api/v1/nzb/import", nzb, { group_name: groupName || null }, fileName);
   }
 
-  exportNzb(fileIds: DecimalId[], allowIncomplete = false): Promise<NzbExportDto> {
-    return this.request("POST", "/api/v1/nzb/export", { file_ids: fileIds, ...(allowIncomplete && { allow_incomplete: true }) });
+  /** The server stops when `signal` aborts. */
+  exportNzb(fileIds: DecimalId[], allowIncomplete = false, signal?: AbortSignal): Promise<NzbExportDto> {
+    return this.request("POST", "/api/v1/nzb/export", { file_ids: fileIds, ...(allowIncomplete && { allow_incomplete: true }) }, signal);
   }
 
   previewSupplementalNzb(jobId: DecimalId, nzb: NzbDocument): Promise<SupplementalProposalDto> {

@@ -1063,73 +1063,6 @@ pub fn reconcile_supplemental_nzb(
     })
 }
 
-/// Checks a selection before it is exported.
-pub fn nzb_export_report(
-    catalog: &SqliteCatalog,
-    file_ids: &[FileId],
-) -> Result<NzbExportReport, ContractError> {
-    let ids: BTreeSet<FileId> = file_ids.iter().copied().collect();
-    let mut report = NzbExportReport {
-        file_count: ids.len(),
-        ..NzbExportReport::default()
-    };
-    let mut exported = Vec::with_capacity(ids.len());
-    for id in ids {
-        let reader = catalog.checkout_reader()?;
-        let (name, availability, segments, parts, highest, subject, grouped) = reader
-            .prepare_cached(
-                "SELECT f.display_filename,f.availability,count(s.segment_id),
-                        count(DISTINCT s.part_number),COALESCE(max(s.part_number),0),
-                        COALESCE(min(a.raw_subject),''),
-                        EXISTS(SELECT 1 FROM nzb_file_groups g WHERE g.file_id=f.file_id)
-                          OR EXISTS(SELECT 1 FROM file_segments fs
-                                    JOIN article_locations l ON l.article_id=fs.article_id
-                                    WHERE fs.file_id=f.file_id)
-                 FROM files f
-                 LEFT JOIN file_segments s ON s.file_id=f.file_id
-                 LEFT JOIN articles a ON a.article_id=s.article_id
-                 WHERE f.file_id=?1 GROUP BY f.file_id",
-            )
-            .and_then(|mut q| {
-                q.query_row([id.get()], |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, bool>(6)?,
-                    ))
-                })
-                .optional()
-            })
-            .map_err(persistence)?
-            .ok_or_else(|| ContractError::InvalidQuery(format!("unknown file_id {id}")))?;
-        drop(reader);
-        if segments == 0 {
-            report.empty_files.push(id);
-            continue;
-        }
-        report.total_segments += usize::try_from(parts).unwrap_or(0);
-        let missing = expected_parts(&subject, highest).saturating_sub(parts);
-        if missing > 0 {
-            report.missing_parts += missing.unsigned_abs();
-            report.incomplete_files.push(id);
-        }
-        report.unnamed_files += usize::from(name.is_none());
-        report.without_groups += usize::from(!grouped);
-        match availability.as_str() {
-            "unavailable" => report.unavailable_files += 1,
-            "available" => {}
-            _ => report.unconfirmed_availability += 1,
-        }
-        exported.push(id.get());
-    }
-    report.includes_password = passwords::shared(&catalog.lock()?.conn, &exported)?.is_some();
-    Ok(report)
-}
-
 fn push_attr(xml: &mut String, name: &str, value: &str) {
     xml.push(' ');
     xml.push_str(name);
@@ -1138,15 +1071,174 @@ fn push_attr(xml: &mut String, name: &str, value: &str) {
     xml.push('"');
 }
 
-/// Canonical, deterministic NZB 1.1 export (files ascending by ID, segments by part number).
-/// Groups come from crawled source observations and from imported NZBs.
-pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String, ContractError> {
-    let ids: BTreeSet<i64> = file_ids.iter().map(|id| id.get()).collect();
+struct ExportedSegment {
+    part: i64,
+    message_id: Option<String>,
+    declared_bytes: Option<i64>,
+    subject: String,
+    sender: Option<String>,
+    date: Option<i64>,
+}
+
+/// What the catalog knows about one file of an export.
+struct ExportedFile {
+    name: Option<String>,
+    subject: Option<String>,
+    sender: Option<String>,
+    date: Option<i64>,
+    availability: String,
+    /// By part number, the preferred article of a part first.
+    segments: Vec<ExportedSegment>,
+    groups: Vec<String>,
+}
+
+impl ExportedFile {
+    fn read(conn: &Connection, id: i64) -> rusqlite::Result<Option<Self>> {
+        let Some(mut file) = conn
+            .prepare_cached(
+                "SELECT display_filename,normalized_subject,normalized_sender,post_date_utc,availability
+                 FROM files WHERE file_id=?1",
+            )?
+            .query_row([id], |r| {
+                Ok(Self {
+                    name: r.get(0)?,
+                    subject: r.get(1)?,
+                    sender: r.get(2)?,
+                    date: r.get(3)?,
+                    availability: r.get(4)?,
+                    segments: Vec::new(),
+                    groups: Vec::new(),
+                })
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        file.segments = conn
+            .prepare_cached(
+                "SELECT s.part_number,a.message_id,a.declared_bytes,a.raw_subject,a.raw_sender,a.post_date_utc
+                 FROM file_segments s JOIN articles a ON a.article_id=s.article_id
+                 WHERE s.file_id=?1
+                 ORDER BY s.part_number,s.variant_id,s.segment_id",
+            )?
+            .query_map([id], |r| {
+                Ok(ExportedSegment {
+                    part: r.get(0)?,
+                    message_id: r.get(1)?,
+                    declared_bytes: r.get(2)?,
+                    subject: r.get(3)?,
+                    sender: r.get(4)?,
+                    date: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        // `file_groups` already holds the newsgroups of all articles. Looking up where each
+        // article is instead takes as long as reading the articles does.
+        file.groups = conn
+            .prepare_cached(
+                "SELECT ng.group_name FROM file_groups g JOIN newsgroups ng ON ng.group_id=g.group_id
+                 WHERE g.file_id=?1
+                 UNION SELECT group_name FROM nzb_file_groups WHERE file_id=?1
+                 ORDER BY 1",
+            )?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(file))
+    }
+
+    fn add_to(&self, id: FileId, report: &mut NzbExportReport) {
+        let Some(highest) = self.segments.last().map(|s| s.part) else {
+            report.empty_files.push(id);
+            return;
+        };
+        let parts = self.segments.chunk_by(|a, b| a.part == b.part).count();
+        report.total_segments += parts;
+        let subject = self.segments.iter().map(|s| s.subject.as_str()).min();
+        let parts = i64::try_from(parts).unwrap_or(i64::MAX);
+        let missing = expected_parts(subject.unwrap_or_default(), highest).saturating_sub(parts);
+        if missing > 0 {
+            report.missing_parts += missing.unsigned_abs();
+            report.incomplete_files.push(id);
+        }
+        report.unnamed_files += usize::from(self.name.is_none());
+        report.without_groups += usize::from(self.groups.is_empty());
+        match self.availability.as_str() {
+            "unavailable" => report.unavailable_files += 1,
+            "available" => {}
+            _ => report.unconfirmed_availability += 1,
+        }
+    }
+
+    /// Adds the file to the document, unless none of its articles has a Message-ID.
+    fn write(&self, xml: &mut String) {
+        let mut segments = self
+            .segments
+            .iter()
+            .filter_map(|s| s.message_id.as_deref().map(|id| (id, s)))
+            .peekable();
+        let Some(&(_, first)) = segments.peek() else {
+            return;
+        };
+        let subject = Some(first.subject.as_str())
+            .filter(|s| !s.is_empty())
+            .or(self.subject.as_deref())
+            .unwrap_or_default();
+        xml.push_str("  <file");
+        if let Some(poster) = first.sender.as_deref().or(self.sender.as_deref()) {
+            push_attr(xml, "poster", poster);
+        }
+        if let Some(date) = self.date.or(first.date) {
+            push_attr(xml, "date", &date.to_string());
+        }
+        push_attr(xml, "subject", subject);
+        xml.push_str(">\n    <groups>\n");
+        for group in &self.groups {
+            xml.push_str("      <group>");
+            xml.push_str(&quick_xml::escape::escape(group.as_str()));
+            xml.push_str("</group>\n");
+        }
+        xml.push_str("    </groups>\n    <segments>\n");
+        let mut last_part = None;
+        for (message_id, segment) in segments {
+            if last_part == Some(segment.part) {
+                continue;
+            }
+            last_part = Some(segment.part);
+            let bare = message_id
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or(message_id);
+            xml.push_str("      <segment");
+            if let Some(bytes) = segment.declared_bytes {
+                push_attr(xml, "bytes", &bytes.to_string());
+            }
+            push_attr(xml, "number", &segment.part.to_string());
+            xml.push('>');
+            xml.push_str(&quick_xml::escape::escape(bare));
+            xml.push_str("</segment>\n");
+        }
+        xml.push_str("    </segments>\n  </file>\n");
+    }
+}
+
+/// Checks a selection and makes a canonical, deterministic NZB 1.1 of it (files ascending by ID,
+/// segments by part number). Groups come from crawled source observations and from imported NZBs.
+/// When parts are missing and `allow_incomplete` is not set, there is only a report.
+pub fn export_nzb(
+    catalog: &SqliteCatalog,
+    file_ids: &[FileId],
+    allow_incomplete: bool,
+) -> Result<(NzbExportReport, Option<String>), ContractError> {
+    let ids: BTreeSet<FileId> = file_ids.iter().copied().collect();
     if ids.len() > MAX_NZB_FILES {
         return Err(ContractError::InvalidQuery(format!(
             "export exceeds {MAX_NZB_FILES} files"
         )));
     }
+    let mut report = NzbExportReport {
+        file_count: ids.len(),
+        ..NzbExportReport::default()
+    };
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\">\n\
@@ -1155,119 +1247,33 @@ pub fn export_nzb(catalog: &SqliteCatalog, file_ids: &[FileId]) -> Result<String
     let head = xml.len();
     let mut exported = Vec::with_capacity(ids.len());
     for id in ids {
-        let conn = catalog.checkout_reader()?;
-        let file: Option<(Option<String>, Option<String>, Option<i64>)> = conn
-            .query_row(
-                "SELECT normalized_subject,normalized_sender,post_date_utc FROM files WHERE file_id=?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(persistence)?;
-        let Some((norm_subject, norm_sender, file_date)) = file else {
-            return Err(ContractError::InvalidQuery(format!("unknown file_id {id}")));
-        };
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT s.part_number,a.message_id,a.declared_bytes,a.raw_subject,a.raw_sender,a.post_date_utc
-                 FROM file_segments s JOIN articles a ON a.article_id=s.article_id
-                 WHERE s.file_id=?1 AND a.message_id IS NOT NULL
-                 ORDER BY s.part_number,s.variant_id,s.segment_id",
-            )
-            .map_err(persistence)?;
-        type SegmentRow = (
-            i64,
-            String,
-            Option<i64>,
-            String,
-            Option<String>,
-            Option<i64>,
-        );
-        let rows = stmt
-            .query_map([id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })
-            .map_err(persistence)?
-            .collect::<rusqlite::Result<Vec<SegmentRow>>>()
-            .map_err(persistence)?;
-        let Some(first) = rows.first() else {
-            continue;
-        };
-        exported.push(id);
-        let subject = Some(first.3.clone())
-            .filter(|s| !s.is_empty())
-            .or(norm_subject)
-            .unwrap_or_default();
-        let poster = first.4.clone().or(norm_sender);
-        let date = file_date.or(first.5);
-        xml.push_str("  <file");
-        if let Some(poster) = &poster {
-            push_attr(&mut xml, "poster", poster);
+        // A reader for each file, so that a long export doesn't keep one from everyone else.
+        let file = catalog
+            .with_reader(|conn| ExportedFile::read(conn, id.get()).map_err(persistence))?
+            .ok_or_else(|| ContractError::InvalidQuery(format!("unknown file_id {id}")))?;
+        file.add_to(id, &mut report);
+        // The rest of the report is still needed, but not the document.
+        if allow_incomplete || !report.is_incomplete() {
+            file.write(&mut xml);
         }
-        if let Some(date) = date {
-            push_attr(&mut xml, "date", &date.to_string());
+        if !file.segments.is_empty() {
+            exported.push(id.get());
         }
-        push_attr(&mut xml, "subject", &subject);
-        xml.push_str(">\n    <groups>\n");
-        let mut groups = conn
-            .prepare_cached(
-                "SELECT DISTINCT ng.group_name FROM file_segments seg
-                 JOIN article_locations loc ON loc.article_id=seg.article_id
-                 JOIN numbering_epochs ep ON ep.epoch_id=loc.epoch_id
-                 JOIN newsgroups ng ON ng.group_id=ep.group_id
-                 WHERE seg.file_id=?1
-                 UNION SELECT group_name FROM nzb_file_groups WHERE file_id=?1
-                 ORDER BY 1",
-            )
-            .map_err(persistence)?;
-        for group in groups
-            .query_map([id], |r| r.get::<_, String>(0))
-            .map_err(persistence)?
-        {
-            xml.push_str("      <group>");
-            xml.push_str(&quick_xml::escape::escape(
-                group.map_err(persistence)?.as_str(),
-            ));
-            xml.push_str("</group>\n");
-        }
-        xml.push_str("    </groups>\n    <segments>\n");
-        let mut last_part = None;
-        for (part, message_id, declared, ..) in &rows {
-            if last_part == Some(*part) {
-                continue;
-            }
-            last_part = Some(*part);
-            let bare = message_id
-                .strip_prefix('<')
-                .and_then(|s| s.strip_suffix('>'))
-                .unwrap_or(message_id.as_str());
-            xml.push_str("      <segment");
-            if let Some(bytes) = declared {
-                push_attr(&mut xml, "bytes", &bytes.to_string());
-            }
-            push_attr(&mut xml, "number", &part.to_string());
-            xml.push('>');
-            xml.push_str(&quick_xml::escape::escape(bare));
-            xml.push_str("</segment>\n");
-        }
-        xml.push_str("    </segments>\n  </file>\n");
+    }
+    let password = catalog.with_reader(|conn| passwords::shared(conn, &exported))?;
+    report.includes_password = password.is_some();
+    if report.is_incomplete() && !allow_incomplete {
+        return Ok((report, None));
     }
     xml.push_str("</nzb>\n");
-    if let Some(password) = passwords::shared(&catalog.lock()?.conn, &exported)? {
+    if let Some(password) = password {
         let value = quick_xml::escape::escape(&password);
         xml.insert_str(
             head,
             &format!("  <head>\n    <meta type=\"password\">{value}</meta>\n  </head>\n"),
         );
     }
-    Ok(xml)
+    Ok((report, Some(xml)))
 }
 
 #[cfg(test)]
@@ -1561,8 +1567,14 @@ mod tests {
             1
         );
 
-        let exported = export_nzb(&catalog, &outcome.file_ids).unwrap();
-        assert_eq!(exported, export_nzb(&catalog, &outcome.file_ids).unwrap());
+        let export = || {
+            export_nzb(&catalog, &outcome.file_ids, true)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let exported = export();
+        assert_eq!(exported, export());
         assert!(!exported.contains('\\') && !exported.contains("<c1@"));
         let original = parse_nzb(doc.as_bytes()).unwrap();
         let round = parse_nzb(exported.as_bytes()).unwrap();
@@ -1625,8 +1637,9 @@ mod tests {
         let again = import_nzb_into_catalog(&catalog, doc.as_bytes(), None).unwrap();
         assert_eq!(again.stored_passwords, 0);
 
-        assert!(nzb_export_report(&catalog, &ids).unwrap().includes_password);
-        let exported = export_nzb(&catalog, &ids).unwrap();
+        let (report, exported) = export_nzb(&catalog, &ids, true).unwrap();
+        assert!(report.includes_password);
+        let exported = exported.unwrap();
         assert!(exported.contains("<meta type=\"password\">s&amp;&lt;3&gt;</meta>"));
         let round = parse_within(exported.as_bytes(), MAX_NZB_SEGMENTS).unwrap();
         assert_eq!(
@@ -1636,9 +1649,11 @@ mod tests {
 
         // A second password makes it unclear which one belongs in the NZB.
         import_nzb_into_catalog(&catalog, plain.as_bytes(), Some("a{{other}}.nzb")).unwrap();
-        assert!(!nzb_export_report(&catalog, &ids).unwrap().includes_password);
-        assert!(!export_nzb(&catalog, &ids).unwrap().contains("password"));
-        assert!(!nzb_export_report(&catalog, &[]).unwrap().includes_password);
+        let (report, exported) = export_nzb(&catalog, &ids, true).unwrap();
+        assert!(!report.includes_password);
+        assert!(!exported.unwrap().contains("password"));
+        let (report, _) = export_nzb(&catalog, &[], true).unwrap();
+        assert!(!report.includes_password);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1720,19 +1735,42 @@ mod tests {
         let ids = import_nzb_into_catalog(&catalog, doc.as_bytes(), None)
             .unwrap()
             .file_ids;
-        let report = nzb_export_report(&catalog, &ids).unwrap();
+        let (report, document) = export_nzb(&catalog, &ids, false).unwrap();
         assert!(report.is_incomplete());
+        assert_eq!(document, None);
         assert_eq!(report.incomplete_files, [ids[0]]);
         assert_eq!((report.missing_parts, report.total_segments), (2, 3));
         assert_eq!(
             (report.without_groups, report.unconfirmed_availability),
             (0, 2)
         );
-        assert!(
-            !nzb_export_report(&catalog, &ids[1..])
-                .unwrap()
-                .is_incomplete()
-        );
+        let (allowed, document) = export_nzb(&catalog, &ids, true).unwrap();
+        assert_eq!(allowed, report);
+        assert_eq!(parse_nzb(document.unwrap().as_bytes()).unwrap().len(), 2);
+        let (report, document) = export_nzb(&catalog, &ids[1..], false).unwrap();
+        assert!(!report.is_incomplete());
+        assert!(document.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_export_does_not_wait_for_a_crawl_that_writes() {
+        let (catalog, dir) = catalog("nzb_export_during_a_write");
+        let doc = nzb(&[("\"h.rar\" yEnc (1/1)", &[(1, "h1@test.invalid")])]);
+        let ids = import_nzb_into_catalog(&catalog, doc.as_bytes(), None)
+            .unwrap()
+            .file_ids;
+        std::thread::scope(|scope| {
+            let writer = catalog.lock().unwrap();
+            let (done, finished) = std::sync::mpsc::channel();
+            let (catalog, ids) = (&catalog, &ids);
+            scope.spawn(move || {
+                let _ = done.send(export_nzb(catalog, ids, false).unwrap());
+            });
+            let export = finished.recv_timeout(std::time::Duration::from_secs(20));
+            drop(writer);
+            assert!(export.expect("waited for the writer").1.is_some());
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { errorText, type ApiClient } from "../api";
-import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, GroupHeadingDto, NewsgroupDto, NzbExportDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
+import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
 import { countLabel, policyKey, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
@@ -25,7 +25,7 @@ import { suggestedName } from "./SetDialog";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { LoadMore, LongList, useViewportCheck } from "./LongList";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
-import { NzbExportResult } from "./NzbExchange";
+import type { StartExport } from "./nzbExport";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
 import { editableTarget, ignoreKey, openPopover, MODAL_SELECTOR } from "./interaction";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
@@ -68,6 +68,7 @@ export interface BrowseViewProps {
   onProviders: () => void;
   initialSelection?: readonly DecimalId[];
   onImportNzb: () => void;
+  onExportNzb: StartExport;
   onManagePresets?: () => void;
   /** Where the view controls go, beside the page title. */
   viewControlsSlot?: HTMLElement | null;
@@ -271,7 +272,6 @@ function Results(props: BrowseViewProps & {
   const [notice, setNotice] = useState<UndoNotice | null>(null);
   const bulkMenu = useId();
   const [presetFiles, setPresetFiles] = useState<DecimalId[] | null>(null);
-  const [exported, setExported] = useState<{ ids: DecimalId[]; result: NzbExportDto } | null>(null);
   const { run, busy: working, error } = useOperation();
   const busy = working || !!outgoing;
   const singleChar = useSingleCharacterShortcuts();
@@ -372,7 +372,7 @@ function Results(props: BrowseViewProps & {
         onDownload: () => run(() => freeze("download_matching")),
         onPreset: selectionProjection === "files" && typeof client.previewPreset === "function" ? () => setPresetFiles(selected) : undefined,
         onCollect: menus.collect && collectSelected,
-        onExportNzb: () => run(async () => exportNzb(await selectedFiles("export_nzb"))),
+        onExportNzb: exportSelected,
         onExportCsv: selectionProjection === "files" && typeof client.exportFilesCsv === "function" ? () => run(exportCsv) : undefined,
         onDeleteCopies: () => run(() => freeze("delete_local_copy")), onClear: clearSelection,
         onUndoNotice: props.onUndoNotice, onRefresh: props.onRefresh }), plural(totalSelected, "selected item"));
@@ -466,9 +466,9 @@ function Results(props: BrowseViewProps & {
     e.preventDefault();
   }
   /** The files behind the selection. Sets are read from the server. */
-  async function selectedFiles(kind: ActionKind): Promise<DecimalId[]> {
+  async function selectedFiles(kind: ActionKind, current = () => mounted.current): Promise<DecimalId[]> {
     const members = selectionProjection === "sets" && selected.length && result
-      ? await resolveSelectionFiles(client, query, result.meta, selected, kind, () => mounted.current) : selected;
+      ? await resolveSelectionFiles(client, query, result.meta, selected, kind, current) : selected;
     const ids = [...new Set([...members, ...singletons])];
     if (!ids.length) throw new Error("No files match the selection.");
     return ids;
@@ -500,10 +500,9 @@ function Results(props: BrowseViewProps & {
     const receipt = await client.enqueueDownload(file.file_id);
     props.onStatus(downloadStatus(receipt, `Queued ${fileName(file)}.`));
   }
-  async function exportNzb(ids: DecimalId[], allowIncomplete = false) {
-    const result = await client.exportNzb(ids, allowIncomplete);
-    setExported({ ids, result });
-    props.onStatus(result.xml === null ? "Some parts are missing. Review the warnings before exporting." : `Exported ${plural(result.file_count, "file")} to NZB.`);
+  /** Not with `run`: a large export takes a while, and the bar stays usable meanwhile. */
+  function exportSelected() {
+    props.onExportNzb(selectionProjection === "files" ? selected : signal => selectedFiles("export_nzb", () => !signal.aborted));
   }
   async function exportCsv() {
     const link = document.createElement("a");
@@ -644,10 +643,6 @@ function Results(props: BrowseViewProps & {
       list.current?.closest("main")?.scrollTo({ top: 0 }); waiting.show();
     }}><ChevronUpIcon size={16} />{waiting.count === null ? "Show new files" : waiting.count === Infinity ? "New " + noun[1] : plural(waiting.count, "new " + noun[0])}</button>}</div>
     {error && <p role="alert">{error}</p>}
-    {exported && <div className="panel export-panel">
-      <NzbExportResult result={exported.result} busy={busy} onDismiss={() => setExported(null)}
-        onAllow={() => run(() => exportNzb(exported.ids, true))} />
-    </div>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selected={selectedIds} onToggle={toggle} known={known}
       onSelectBranch={(path, shown, on) => selectGroup(JSON.stringify(path), shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
       snapshot={policyKey(result?.meta)} /> : page.loading && !page.refreshing && !outgoing ? <div className="results-skeleton" data-rows={presentation === "details" || undefined} role="status"><span className="visually-hidden">Loading catalog.</span>
@@ -702,7 +697,7 @@ function Results(props: BrowseViewProps & {
       {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || flatPagePending}
         aria-label="Download with preset…" title="Download with a preset" onClick={() => setPresetFiles(selected)}>With preset…</button>}
       {menus.collect && <button type="button" disabled={busy || flatPagePending} title="Put the selected files together in a set" onClick={collectSelected}><LayersIcon size={16} />Put in a set…</button>}
-      <button type="button" disabled={busy || flatPagePending} onClick={() => run(async () => exportNzb(await selectedFiles("export_nzb")))}>Export NZB</button>
+      <button type="button" disabled={busy || flatPagePending} onClick={exportSelected}>Export NZB</button>
       <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || flatPagePending}><MoreIcon size={18} /></button>
       <div popover="auto" id={bulkMenu} className="panel browse-popover menu-popover" aria-label="More actions">
         {selectionProjection === "sets" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
