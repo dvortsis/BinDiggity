@@ -24,7 +24,7 @@ import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, Clos
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
-  sender: "Sender", release_set: "Set", subject_pattern: "Subject pattern", date_day: "Date", date_month: "Month",
+  sender: "Sender", release_set: "Set", subject_pattern: "Subject pattern", file_pattern: "File pattern", date_day: "Date", date_month: "Month",
   age_bucket: "Age", size_bucket: "Size", completeness: "Completeness", availability: "Availability", set_tag: "Set tag",
   ...MEDIA_GROUP_LABELS };
 const sorts: Record<ThreadSortBy, { label: string; asc: string; desc: string }> = {

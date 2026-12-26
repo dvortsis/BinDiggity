@@ -21,7 +21,7 @@ export interface Fact { kind: "sender" | "subject" | "extension" | "day" | "grou
 
 /** Shorter words are part of too many subjects. */
 const SHORTEST_SUBJECT = 4;
-type Described = Pick<FileRowDto, "normalized_sender" | "normalized_subject" | "subject_pattern" | "extension" | "post_date_utc">;
+type Described = Pick<FileRowDto, "normalized_sender" | "normalized_subject" | "subject_title" | "extension" | "post_date_utc">;
 
 export function senderFact(sender: string | null | undefined): Fact | null {
   return sender ? { kind: "sender", label: `Sender “${short(senderName(sender))}”`, phrase: `from “${senderName(sender)}”`, copy: sender,
@@ -29,7 +29,7 @@ export function senderFact(sender: string | null | undefined): Fact | null {
 }
 /** The title that the files of one post share. It is only offered where it stands in the subject as it is, because that is what is looked for. */
 export function subjectFact(file: Described): Fact | null {
-  const title = file.subject_pattern?.trim();
+  const title = file.subject_title?.trim();
   return title && file.normalized_subject?.includes(title) ? patternFact(title) : null;
 }
 export function factsOf(file: Described): Fact[] {
@@ -54,7 +54,7 @@ export const groupExpr = ({ key, value }: WithinGroup): MemberExpr | null => key
 export function headingFacts(heading: GroupHeadingDto, file?: Described | null): (Fact | null)[] {
   if (heading.single || heading.value === null) return [];
   if (heading.key === "sender") return [senderFact(heading.value)];
-  if (heading.key === "subject_pattern") return [file ? subjectFact(file) : patternFact(heading.value)];
+  if (heading.key === "subject_pattern") return [file && !file.normalized_subject?.includes(heading.value) ? null : patternFact(heading.value)];
   const label = `${GROUP_LABELS[heading.key]} “${short(headingLabel(heading))}”`;
   return [heading.predicate && { kind: heading.key === "extension" ? "extension" : "group", label, phrase: `with ${label.charAt(0).toLowerCase() + label.slice(1)}`, expr: heading.predicate }];
 }
@@ -255,7 +255,7 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
     }),
     "separator",
     selectEntry(options.select),
-    { label: "Put in a set…", icon: LayersIcon, run: () => dialogs.collect({ files: async () => [id], count: 1, contentType: file.content_type, title: suggestedName(file.subject_pattern) }) },
+    { label: "Put in a set…", icon: LayersIcon, run: () => dialogs.collect({ files: async () => [id], count: 1, contentType: file.content_type, title: suggestedName(file.subject_title) }) },
     bookmark(services, "file", id, name),
     { label: "Protect…", icon: ShieldIcon, run: () => onProtect(file) },
     copyEntries(facts, [{ label: "File name", run: () => copyText(name) },

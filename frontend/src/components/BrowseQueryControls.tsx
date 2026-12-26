@@ -139,7 +139,7 @@ export interface QueryControlsProps {
 /** One card for each set, in place of its files. */
 const SETS = "sets", OWN_SETS = "own_sets";
 /** The attributes that say something about most files stand first in the menu. */
-const COMMON_GROUPS: readonly ThreadGroupKey[] = ["sender", "subject_pattern", "release_set", "date_day", "date_month", "group_name", "extension", "size_bucket"];
+const COMMON_GROUPS: readonly ThreadGroupKey[] = ["sender", "subject_pattern", "file_pattern", "release_set", "date_day", "date_month", "group_name", "extension", "size_bucket"];
 const PRESENTATIONS = [
   { id: "grid", label: "Grid view", icon: GridIcon }, { id: "gallery", label: "Gallery view", icon: GalleryIcon },
   { id: "details", label: "Details view", icon: ListIcon }, { id: "threaded", label: "Threaded view", icon: ThreadedIcon },
