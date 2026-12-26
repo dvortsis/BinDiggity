@@ -84,7 +84,7 @@ The 68 findings were read against `9e4d58f` on 2026-12-26. 33 matter to someone 
 | F-036 | The page says what a saved search leaves out. Saving it all is a new feature. |
 | F-037 | Documentation only. DATA_MODEL.md has migrations 0019 and 0020 now. |
 | F-038 | The app warns about exFAT and asks before it uses such a drive, which the owner accepted. |
-| F-039 | The install guide describes the key file. A default would lock people out who lose it. |
+| F-039 | docs/DEPLOYMENT.md and the Compose file describe the key file. A default would lock people out who lose it. |
 | F-040 | Only when the server is open to others. Sessions that exist go on. |
 | F-041 | The next start repeats what a stop cut off, and an upgrade that was cut off begins again. |
 | F-042 | Needs a program on the same computer that swaps the file within milliseconds. Such a program can do harm without the app. |
