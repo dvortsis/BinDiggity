@@ -26,7 +26,7 @@ import { appendNodes, branchId, openPages, pathKey, segment, treeRows, updateNod
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
-  sender: "Sender", release_set: "Set", subject_pattern: "Subject pattern", file_pattern: "File pattern", date_day: "Date", date_month: "Month",
+  sender: "Sender", release_set: "Set", subject_pattern: "Subject up to number", subject_start: "Subject, first two words", file_pattern: "File pattern", date_day: "Date", date_month: "Month",
   age_bucket: "Age", size_bucket: "Size", completeness: "Completeness", availability: "Availability", set_tag: "Set tag",
   ...MEDIA_GROUP_LABELS };
 const sorts: Record<ThreadSortBy, { label: string; asc: string; desc: string }> = {
@@ -36,6 +36,7 @@ const sorts: Record<ThreadSortBy, { label: string; asc: string; desc: string }> 
 const presets: [string, ThreadGroupKey[]][] = [
   ["Group › Sender › Set › Extension", DEFAULT_THREAD_LEVELS.map(l => l.key)],
   ["File type › Extension › Sender", ["content_type", "extension", "sender"]],
+  ["First two words › Subject", ["subject_start", "subject_pattern"]],
   ["Date › Group › Subject", ["date_day", "group_name", "subject_pattern"]],
 ];
 function levelFor(key: ThreadGroupKey): ThreadLevelSpec {

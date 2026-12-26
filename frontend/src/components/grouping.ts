@@ -10,7 +10,7 @@ export interface WithinGroup extends ThreadPathSegment { label: string }
 
 /** What files can be grouped by, in the order of the menu. */
 export const GROUP_LABELS: Record<ThreadGroupKey, string> = {
-  sender: "Sender", subject_pattern: "Subject pattern", file_pattern: "File pattern", release_set: "Sequence", date_day: "Date", date_month: "Month",
+  sender: "Sender", subject_pattern: "Subject up to number", subject_start: "Subject, first two words", file_pattern: "File pattern", release_set: "Sequence", date_day: "Date", date_month: "Month",
   group_name: "Newsgroup", extension: "Extension", size_bucket: "Size", age_bucket: "Age", completeness: "Completeness",
   availability: "Availability", set_tag: "Set tag", content_type: "File type", ...MEDIA_GROUP_LABELS,
 };
