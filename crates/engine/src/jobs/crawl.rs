@@ -1182,15 +1182,9 @@ impl<'a> Writer<'a> {
         }
         self.commits += 1;
         if self.commits.is_multiple_of(32) {
-            self.maintain()?;
+            self.db.coalesce_adjacent_crawl_ranges(self.epoch)?;
         }
         Ok((done, summary))
-    }
-
-    fn maintain(&self) -> Result<(), ContractError> {
-        self.db.passive_checkpoint_if_needed(4096)?;
-        self.db.coalesce_adjacent_crawl_ranges(self.epoch)?;
-        Ok(())
     }
 }
 
@@ -2093,7 +2087,7 @@ impl CrawlSession<'_> {
         summary.read_back = writer
             .call(move |w| {
                 if w.commits > 0 {
-                    w.maintain()?;
+                    w.db.coalesce_adjacent_crawl_ranges(w.epoch)?;
                     w.db.optimize_catalog()?;
                 }
                 if !options.then_older {
