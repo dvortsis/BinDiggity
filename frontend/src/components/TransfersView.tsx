@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto } from "../contracts";
 import type { BrowseGroup, NzbIntake } from "./NzbIntake";
@@ -10,7 +10,9 @@ import { ConfirmButton } from "./ConfirmButton";
 import { openMenu } from "./contextMenu";
 import { rowEntries } from "./rowEntries";
 import { formatBytes, formatUtc } from "./format";
-import { downloadTarget, isDownloadJob, JobList, jobStateLabel, RowToggle, useOpenFile, type LocalCopy } from "./JobList";
+import { DownloadQueue } from "./DownloadQueue";
+import { downloadTarget, isDownloadJob, jobStateLabel, RowToggle, useOpenFile, type LocalCopy } from "./JobList";
+import type { QueueFigures } from "./queueFigures";
 import { activeJob, type TransfersInventory, type TransferTab } from "./useTransfers";
 import { HistoryPanel } from "./FileEvidence";
 import { PresetsPanel } from "./PresetDownloads";
@@ -61,12 +63,13 @@ function Cache({ client, refresh }: { client: ApiClient; refresh: () => void }) 
       onConfirm={async () => { const res = await client.purgeCache(); stats.setData(res.stats); refresh(); }} /></div></section>;
 }
 
-export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake, selectedFileIds, onCatalogChanged, onStatus, onBrowseGroup, focusJob }: {
+export function TransfersView({ client, mode, tab, setTab, inventory, figures, nzbIntake, selectedFileIds, onCatalogChanged, onStatus, onBrowseGroup, focusJob }: {
   focusJob: DecimalId | null; mode: "queue" | "downloads";
-  client: ApiClient; tab: TransferTab; setTab: (v: TransferTab) => void; inventory: TransfersInventory; nzbIntake: NzbIntake; onBrowseGroup: BrowseGroup;
+  client: ApiClient; tab: TransferTab; setTab: (v: TransferTab) => void; inventory: TransfersInventory; figures?: QueueFigures; nzbIntake: NzbIntake; onBrowseGroup: BrowseGroup;
   selectedFileIds: DecimalId[]; onCatalogChanged: () => void; onStatus: (value: string) => void;
 }) {
   const { jobs, downloads, jobsError, downloadsError, jobsStale, downloadsStale, refresh, busy } = inventory;
+  const downloadJobs = useMemo(() => jobs && jobs.filter(isDownloadJob), [jobs]);
   /** The file that a finished download left on the disk. */
   function savedBy(job: DurableJobDto) {
     if (job.kind !== "file_download" || job.state !== "succeeded") return undefined;
@@ -76,8 +79,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
   const refreshButton = <button type="button" className="icon-button" title="Refresh" aria-label="Refresh" disabled={busy} onClick={refresh}><RefreshIcon size={16} /></button>;
 
   if (mode === "queue") return <div className="workspace-section queue-page">
-    <JobList label="Downloads in the queue" jobs={jobs && jobs.filter(isDownloadJob)} error={jobsError} stale={jobsStale} client={client} busy={busy} refresh={refresh}
-      reconcile={inventory.reconcileJob} status={onStatus} focusJob={focusJob} copyOf={savedBy} empty="No downloads yet. Files you download show up here with their progress." />
+    <DownloadQueue client={client} jobs={downloadJobs} error={jobsError} stale={jobsStale} figures={figures} focusJob={focusJob} copyOf={savedBy} refresh={refresh} status={onStatus} />
   </div>;
   return <SectionTabs label="Downloads" value={tab} tabs={["Local copies", "NZB", "Cache", "Presets", "History"] as const} change={setTab}>
     {tab === "Local copies" && <section className="panel"><div className="panel-heading"><h2>Local copies</h2>{refreshButton}</div>

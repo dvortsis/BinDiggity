@@ -54,7 +54,8 @@ struct Stored {
 }
 
 enum Outcome {
-    Stored(Stored),
+    /// On the disk, and listed in `SinkState::landed`.
+    Stored,
     /// Overlaps another part. Compared after everything else is on disk.
     Overlap,
 }
@@ -72,6 +73,9 @@ struct Sink {
 struct SinkState {
     size: Option<u64>,
     claimed: BTreeMap<u64, u64>,
+    /// Parts on the disk that the stage does not know yet. Parts are fetched in batches, and
+    /// this makes each one count at once, also when its batch is given up.
+    landed: Vec<Stored>,
 }
 
 fn enough_space(needed: u64, usable: u64) -> Result<(), SegmentError> {
@@ -108,11 +112,12 @@ impl Sink {
                 }
             }
             if start == end {
-                return Ok(Outcome::Stored(Stored {
+                state.landed.push(Stored {
                     start,
                     extent: None,
                     file_crc32: part.file_crc32,
-                }));
+                });
+                return Ok(Outcome::Stored);
             }
             let overlaps = state
                 .claimed
@@ -135,7 +140,7 @@ impl Sink {
                 format_args!("cannot write the download: {err}"),
             ));
         }
-        Ok(Outcome::Stored(Stored {
+        let stored = Stored {
             start,
             extent: Some(StagedExtent {
                 end,
@@ -143,7 +148,13 @@ impl Sink {
                 message_id: message_id.to_owned(),
             }),
             file_crc32: part.file_crc32,
-        }))
+        };
+        self.state
+            .lock()
+            .expect("download sink lock")
+            .landed
+            .push(stored);
+        Ok(Outcome::Stored)
     }
 }
 
@@ -250,6 +261,24 @@ impl Assembly<'_> {
             run.unsaved_bytes += len;
         }
         run.progress.bytes_total = Some(size);
+        Ok(())
+    }
+
+    /// Hands the parts that reached the disk to the stage.
+    fn accept_landed(
+        &self,
+        stage: &mut StagedFile,
+        run: &mut Run<'_>,
+        sink: &Sink,
+    ) -> Result<(), ContractError> {
+        let (size, landed) = {
+            let mut state = sink.state.lock().expect("download sink lock");
+            (state.size.unwrap_or(0), std::mem::take(&mut state.landed))
+        };
+        for stored in landed {
+            self.accept(stage, run, size, stored)?;
+            run.progress.parts_done += 1;
+        }
         Ok(())
     }
 
@@ -368,6 +397,7 @@ impl Assembly<'_> {
             state: Mutex::new(SinkState {
                 size: stage.size(),
                 claimed: stage.extents().iter().map(|(&s, e)| (s, e.end)).collect(),
+                landed: Vec::new(),
             }),
         });
 
@@ -400,14 +430,12 @@ impl Assembly<'_> {
                 Ok(Decoded::Yenc(part, data)) => {
                     let id = first.message_ids[0].clone();
                     let writer = sink.clone();
-                    let size = part.file_size;
                     match blocking(move || writer.store(&part, &data, &id))
                         .await
                         .and_then(|r| r)
                     {
-                        Ok(Outcome::Stored(stored)) => {
-                            self.accept(stage, &mut run, size, stored)?;
-                            run.progress.parts_done += 1;
+                        Ok(Outcome::Stored) => {
+                            self.accept_landed(stage, &mut run, &sink)?;
                             queue.pop_front();
                             (run.report)(run.progress);
                         }
@@ -421,6 +449,7 @@ impl Assembly<'_> {
             }
         }
 
+        let mut reported = run.progress.bytes_done;
         let mut overlaps = Vec::new();
         let mut transient_run = 0;
         let mut stop = None;
@@ -442,10 +471,15 @@ impl Assembly<'_> {
             let finished = tokio::select! {
                 finished = lanes_running.join_next() => finished,
                 _ = tick.tick() => {
+                    self.accept_landed(stage, &mut run, &sink)?;
                     if self.cancelled() {
                         lanes_running.abort_all();
                         self.checkpoint(stage, &mut run).await?;
                         return Err(ContractError::Persistence("cancelled by user".into()));
+                    }
+                    if run.progress.bytes_done > reported {
+                        reported = run.progress.bytes_done;
+                        (run.report)(run.progress);
                     }
                     if run.last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                         self.checkpoint(stage, &mut run).await?;
@@ -458,17 +492,9 @@ impl Assembly<'_> {
                 .map_err(|e| ContractError::Persistence(format!("download worker failed: {e}")))?;
             for (job, result, alternate) in finished {
                 match result {
-                    Ok(Outcome::Stored(stored)) => {
+                    Ok(Outcome::Stored) => {
                         transient_run = 0;
                         run.used_alternate |= alternate;
-                        let size = sink
-                            .state
-                            .lock()
-                            .expect("download sink lock")
-                            .size
-                            .unwrap_or(0);
-                        self.accept(stage, &mut run, size, stored)?;
-                        run.progress.parts_done += 1;
                     }
                     Ok(Outcome::Overlap) => overlaps.push(job),
                     Err(err) if err.is_local() => {
@@ -488,6 +514,8 @@ impl Assembly<'_> {
                     }
                 }
             }
+            self.accept_landed(stage, &mut run, &sink)?;
+            reported = run.progress.bytes_done;
             (run.report)(run.progress);
             if run.unsaved_bytes >= CHECKPOINT_BYTES {
                 self.checkpoint(stage, &mut run).await?;

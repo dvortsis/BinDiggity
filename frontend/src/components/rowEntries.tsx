@@ -32,7 +32,7 @@ export function rowEntries(target: Element, copy?: MenuEntries): MenuEntries {
   const row = target.closest(ROW);
   if (!row) return [];
   const controls = [...row.querySelectorAll<HTMLElement>("button, input[type='checkbox'], select")].filter(control =>
-    control.closest(ROW) === row && !control.closest("[popover], form, .confirm-box, .job-details") && !control.closest("details:not([open])") &&
+    control.closest(ROW) === row && !control.closest("[popover], form, .confirm-box, .job-details") && control.ariaHasPopup !== "menu" && !control.closest("details:not([open])") &&
     control.checkVisibility?.() !== false);
   const seen = new Set<string>();
   const entries = controls.flatMap((control): (MenuAction | Submenu)[] => {

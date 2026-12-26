@@ -1,0 +1,179 @@
+//! The controls of the download queue, on downloads that really run (CFW-015).
+
+#[path = "support/linked_news.rs"]
+mod linked_news;
+
+use linked_news::Fixture;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+const SOON: Duration = Duration::from_secs(20);
+
+async fn queue(f: &Fixture, action: &str, body: Value) -> Value {
+    let path = format!("/api/v1/downloads/queue/{action}");
+    let reply = f.client.post(&path, body).await;
+    let text = String::from_utf8_lossy(&reply.body).into_owned();
+    assert_eq!(reply.status, 200, "{action}: {text}");
+    reply.json()
+}
+
+async fn status(f: &Fixture) -> Value {
+    f.client.get("/api/v1/downloads/queue").await.json()
+}
+
+async fn states(f: &Fixture, ids: &[String]) -> Vec<String> {
+    let mut states = Vec::new();
+    for id in ids {
+        states.push(f.job(id).await["state"].as_str().unwrap().to_string());
+    }
+    states
+}
+
+async fn become_states(f: &Fixture, ids: &[String], wanted: &[&str]) {
+    let started = Instant::now();
+    loop {
+        let now = states(f, ids).await;
+        if now == wanted {
+            return;
+        }
+        assert!(started.elapsed() < SOON, "{now:?} instead of {wanted:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Slow enough that each file takes about two seconds, or without a limit.
+async fn limit_speed(f: &Fixture, bytes_per_sec: Option<u64>) {
+    let body = json!({"bytes_per_sec": bytes_per_sec});
+    let reply = f.client.put("/api/v1/bandwidth", body).await;
+    assert_eq!(reply.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_decides_what_downloads_and_when() {
+    let f = Fixture::start("queue", &[6]).await;
+    let crawl = f.start_crawl(0).await;
+    f.succeeds(&crawl, SOON).await;
+    limit_speed(&f, Some(128 * 1024)).await;
+
+    // Nothing starts while the queue is paused, and one download is also paused by hand.
+    assert_eq!(status(&f).await["hold"], Value::Null);
+    let paused = queue(&f, "pause", json!({"minutes": 30})).await;
+    assert_eq!(
+        (&paused["hold"], &paused["paused"]),
+        (&json!("paused"), &json!(true))
+    );
+    let left = paused["paused_until_utc"].as_i64().unwrap() - paused["now_utc"].as_i64().unwrap();
+    assert!((1_795..=1_800).contains(&left), "{paused}");
+    let mut ids = Vec::new();
+    for file in 1..=5 {
+        ids.push(f.start_download(&format!("photo-{file}.jpg")).await);
+    }
+    queue(
+        &f,
+        "change",
+        json!({"job_ids": [ids[1]], "action": "pause"}),
+    )
+    .await;
+    queue(&f, "at-once", json!({"downloads": 1})).await;
+    queue(&f, "move", json!({"job_ids": [ids[3]], "to": "first"})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    become_states(
+        &f,
+        &ids,
+        &["queued", "paused", "queued", "queued", "queued"],
+    )
+    .await;
+
+    // The one that was moved up comes first, and what is paused by hand stays paused.
+    assert_eq!(queue(&f, "resume", json!({})).await["hold"], Value::Null);
+    become_states(
+        &f,
+        &ids,
+        &["queued", "paused", "queued", "running", "queued"],
+    )
+    .await;
+    let started = Instant::now();
+    let figures = loop {
+        let now = status(&f).await;
+        if now["jobs"][&ids[3]]["parts_total"] == 6 {
+            break now;
+        }
+        assert!(started.elapsed() < SOON, "{now}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(figures["at_once"], 1);
+    assert_eq!(figures["speed_limit"], 128 * 1024);
+    assert_eq!(figures["connections"]["limit"], 4);
+
+    // "Download now" takes the place of the running one, which loses neither place nor attempt.
+    queue(&f, "start", json!({"job_id": ids[4]})).await;
+    become_states(
+        &f,
+        &ids,
+        &["queued", "paused", "queued", "queued", "running"],
+    )
+    .await;
+    assert_eq!(f.job(&ids[3]).await["attempts"], 0);
+
+    // A pause of the queue puts it back at once.
+    queue(&f, "pause", json!({})).await;
+    become_states(
+        &f,
+        &ids,
+        &["queued", "paused", "queued", "queued", "queued"],
+    )
+    .await;
+
+    limit_speed(&f, None).await;
+    queue(&f, "resume", json!({})).await;
+    for id in [&ids[0], &ids[2], &ids[3], &ids[4]] {
+        f.succeeds(id, SOON).await;
+        let job = f.job(id).await;
+        assert_eq!(
+            (&job["progress_done"], &job["progress_total"]),
+            (&json!(240_000), &json!(240_000))
+        );
+    }
+    assert_eq!(f.job(&ids[1]).await["state"], "paused");
+    let figures = status(&f).await;
+    assert_eq!(figures["jobs"], json!({}));
+    assert!(
+        figures["session_bytes"].as_u64().unwrap() >= 4 * 240_000,
+        "{figures}"
+    );
+
+    // Ended ones leave the list when the user says so, and the others stay.
+    let cleared = queue(&f, "clear", json!({"states": ["succeeded", "cancelled"]})).await;
+    assert_eq!(cleared["cleared"], 4);
+    let jobs = f.client.get("/api/v1/jobs").await.json();
+    let left: Vec<&Value> = jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| &job["job_id"])
+        .collect();
+    assert!(left.contains(&&json!(ids[1])) && left.contains(&&json!(crawl)));
+    assert_eq!(left.len(), 2);
+    queue(&f, "start", json!({"job_id": ids[1]})).await;
+    f.succeeds(&ids[1], SOON).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_that_make_no_sense_are_refused() {
+    let f = Fixture::start("queue_refusals", &[1]).await;
+    for (action, body) in [
+        ("pause", json!({"minutes": 0})),
+        ("at-once", json!({"downloads": 0})),
+        ("at-once", json!({"downloads": 17})),
+        ("start", json!({"job_id": "999"})),
+        ("clear", json!({"states": []})),
+    ] {
+        let path = format!("/api/v1/downloads/queue/{action}");
+        let reply = f.client.post(&path, body.clone()).await;
+        assert!(
+            (400..500).contains(&reply.status),
+            "{action} {body}: {}",
+            reply.status
+        );
+    }
+}

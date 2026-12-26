@@ -26,6 +26,8 @@ Authoritative data/storage design: [USENET_BROWSER_MASTER_PLAN_v21.md](specifica
 - `group_retirement_state(group_id, epoch_id, state, cursor_article_number, enumeration_complete)` makes `retiring` → `pruned` retirement resumable.
 - Restore adds a `hybrid_restore_gate` table at run time (not in a migration). While it exists, the coordinator opens with jobs paused.
 
+**[`0019_download_queue.sql`](../migrations/0019_download_queue.sql)** adds to `durable_jobs` the place of a download in the queue (`queue_rank`, null until it is moved) and the mark of an ended download that the user took off the list (`cleared`).
+
 ## Cold RocksDB Schema
 
 Ten data column families plus `default` ([`cf.rs`](../crates/cold-store/src/cf.rs), [`codec.rs`](../crates/cold-store/src/codec.rs)).

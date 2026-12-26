@@ -2225,3 +2225,234 @@ async fn renumbered_articles_withhold_only_their_chunk() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The downloads in the order in which they would start, with their priorities.
+fn download_order(store: &JobStore<'_>) -> Vec<(i64, i64)> {
+    let mut jobs = store.list().unwrap();
+    jobs.retain(|job| {
+        matches!(
+            job.state,
+            JobState::Queued | JobState::Running | JobState::Paused
+        )
+    });
+    jobs.sort_by_key(|job| (-job.priority, job.queue_rank));
+    jobs.iter()
+        .map(|job| (job.job_id.get(), job.priority))
+        .collect()
+}
+
+#[test]
+fn downloads_start_in_the_order_the_user_gave_them() {
+    use queue::QueuePlace::{Before, First, Last};
+    let dir = unique_temp_dir("queue_order");
+    let db = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&db);
+    crate::catalog::test_support::seed_epoch(&db);
+    db.ingest_batch(&crate::catalog::generate_synthetic_corpus(0, 1))
+        .unwrap();
+    let add = |priority| {
+        store
+            .enqueue_with_priority(
+                JobKind::FileDownload,
+                r#"{"file_id":"1"}"#,
+                None,
+                3,
+                priority,
+            )
+            .unwrap()
+    };
+    let ids = || -> Vec<i64> { download_order(&store).iter().map(|job| job.0).collect() };
+    let jobs: Vec<JobId> = (0..5).map(|_| add(0)).collect();
+    let [a, b, c, d, e] = jobs[..] else { panic!() };
+    assert_eq!(ids(), [1, 2, 3, 4, 5]);
+    assert!(store.move_downloads(&[d, b], First).unwrap());
+    assert_eq!(ids(), [2, 4, 1, 3, 5], "they keep their own order");
+    assert!(!store.move_downloads(&[b, d], First).unwrap());
+    store.move_downloads(&[b], Last).unwrap();
+    assert_eq!(ids(), [4, 1, 3, 5, 2]);
+    store.move_downloads(&[e], Before(a)).unwrap();
+    assert_eq!(ids(), [4, 5, 1, 3, 2]);
+    store.move_downloads(&[a, c], Before(c)).unwrap();
+    assert_eq!(ids(), [4, 5, 1, 3, 2]);
+
+    // A new one comes last, and an urgent one first. Moving across that border adapts it.
+    let (f, urgent) = (add(0), add(1));
+    assert_eq!(ids(), [7, 4, 5, 1, 3, 2, 6]);
+    store.move_downloads(&[f], First).unwrap();
+    store.move_downloads(&[urgent], Last).unwrap();
+    assert_eq!(
+        download_order(&store),
+        [(6, 1), (4, 0), (5, 0), (1, 0), (3, 0), (2, 0), (7, 0)]
+    );
+
+    // A pause keeps the place, and so does the end of the application.
+    let claim = || {
+        store
+            .claim_next_of_kind(JobKind::FileDownload)
+            .unwrap()
+            .unwrap()
+            .job_id
+    };
+    assert!(store.pause(f).unwrap());
+    assert_eq!((claim(), claim()), (d, e));
+    assert_eq!(store.running_downloads().unwrap(), [d, e]);
+    store.reconcile_interrupted_jobs().unwrap();
+    assert_eq!(ids(), [6, 4, 5, 1, 3, 2, 7]);
+    assert_eq!(store.get(f).unwrap().unwrap().state, JobState::Paused);
+    assert_eq!(claim(), d);
+
+    // One that ended meanwhile stood before all others.
+    assert!(store.complete(d).unwrap());
+    store.move_downloads(&[c], Before(d)).unwrap();
+    assert_eq!(ids(), [3, 6, 5, 1, 2, 7]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn many_downloads_change_in_one_step_and_ended_ones_leave_the_list() {
+    use queue::QueueAction;
+    let dir = unique_temp_dir("queue_changes");
+    let db = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&db);
+    crate::catalog::test_support::seed_epoch(&db);
+    db.ingest_batch(&crate::catalog::generate_synthetic_corpus(0, 1))
+        .unwrap();
+    db.lock()
+        .unwrap()
+        .conn
+        .execute("UPDATE files SET known_bytes=5000", [])
+        .unwrap();
+    let ids: Vec<JobId> = (0..4)
+        .map(|_| {
+            store
+                .enqueue(JobKind::FileDownload, r#"{"file_id":"1"}"#, None, 3)
+                .unwrap()
+        })
+        .collect();
+    let crawl = store.enqueue(JobKind::HeaderCrawl, "{}", None, 3).unwrap();
+    let state = |id| store.get(id).unwrap().unwrap().state;
+    // The size is known before the first part, and stays until there is a better one.
+    let size = |id| store.get(id).unwrap().unwrap().progress_total;
+    assert_eq!(size(ids[0]), Some(5000));
+    store.update_progress(ids[0], 0, None).unwrap();
+    assert_eq!(size(ids[0]), Some(5000));
+
+    let all = [&ids[..], &[crawl]].concat();
+    assert_eq!(store.change_all(&all, QueueAction::Pause).unwrap(), ids);
+    assert_eq!(state(crawl), JobState::Queued);
+    assert_eq!(
+        store.change_all(&ids[..2], QueueAction::Resume).unwrap(),
+        ids[..2]
+    );
+    assert_eq!(
+        store.change_all(&ids[1..3], QueueAction::Cancel).unwrap(),
+        ids[1..3]
+    );
+    assert_eq!(
+        ids.iter().map(|&id| state(id)).collect::<Vec<_>>(),
+        [
+            JobState::Queued,
+            JobState::Cancelled,
+            JobState::Cancelled,
+            JobState::Paused
+        ]
+    );
+
+    // A failed one goes on where it stopped.
+    store.claim_next_of_kind(JobKind::FileDownload).unwrap();
+    store.update_progress(ids[0], 2000, Some(4900)).unwrap();
+    store
+        .fail(ids[0], FailureClass::SourceAbsent, "gone")
+        .unwrap();
+    assert!(store.retry(ids[0]).unwrap());
+    let again = store.get(ids[0]).unwrap().unwrap();
+    assert_eq!(
+        (again.progress_done, again.progress_total),
+        (2000, Some(4900))
+    );
+
+    let ended = [JobState::Succeeded, JobState::Cancelled];
+    let listed = || -> Vec<JobId> { store.list().unwrap().iter().map(|job| job.job_id).collect() };
+    assert_eq!(store.clear_ended(Some(&ids[..2]), &ended).unwrap(), 1);
+    assert_eq!(listed(), [ids[0], ids[2], ids[3], crawl]);
+    // What is still open is never cleared, whatever is asked for.
+    let open = [JobState::Queued, JobState::Paused, JobState::Cancelled];
+    assert_eq!(store.clear_ended(None, &open).unwrap(), 1);
+    assert_eq!(listed(), [ids[0], ids[3], crawl]);
+
+    // The highest number is not given out again.
+    let last = store
+        .enqueue(JobKind::FileDownload, r#"{"file_id":"1"}"#, None, 3)
+        .unwrap();
+    store.change_all(&[last], QueueAction::Cancel).unwrap();
+    assert_eq!(store.clear_ended(None, &ended).unwrap(), 1);
+    assert!(!listed().contains(&last));
+    let next = store
+        .enqueue(JobKind::FileDownload, r#"{"file_id":"1"}"#, None, 3)
+        .unwrap();
+    assert!(next > last);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_timed_pause_of_the_queue_ends_by_itself() {
+    use queue::QueueSettings;
+    let mut queue = QueueSettings::default();
+    assert!(!queue.is_paused(100));
+    queue.paused = true;
+    assert!(queue.is_paused(i64::MAX));
+    queue.paused_until_utc = Some(200);
+    assert!(queue.is_paused(199) && !queue.is_paused(200));
+}
+
+/// A queue from before migration 0019, with work in every open state.
+#[test]
+fn an_upgraded_catalog_goes_on_with_its_old_queue() {
+    use queue::QueuePlace;
+    let dir = unique_temp_dir("queue_upgrade");
+    drop(SqliteCatalog::open(&dir).unwrap());
+    {
+        let old = crate::catalog::open_contained_catalog(&dir).unwrap();
+        old.conn
+            .execute_batch(
+                r#"ALTER TABLE durable_jobs DROP COLUMN queue_rank;
+                 ALTER TABLE durable_jobs DROP COLUMN cleared;
+                 DELETE FROM schema_migrations WHERE version=19;
+                 INSERT INTO durable_jobs(job_id,kind,state,payload_json,attempts,progress_done,
+                    created_at_utc,updated_at_utc,priority)
+                 VALUES(4,'file_download','queued','{"file_id":"1"}',0,0,1,1,0),
+                       (5,'file_download','paused','{"file_id":"2"}',0,700,1,1,0),
+                       (6,'file_download','running','{"file_id":"3"}',1,900,1,1,0),
+                       (7,'file_download','queued','{"file_id":"4"}',0,0,1,1,1),
+                       (8,'file_download','succeeded','{"file_id":"5"}',1,50,1,1,0);"#,
+            )
+            .unwrap();
+    }
+    let db = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&db);
+    store.reconcile_interrupted_jobs().unwrap();
+    assert_eq!(store.list().unwrap().len(), 5);
+    assert_eq!(download_order(&store), [(7, 1), (4, 0), (5, 0), (6, 0)]);
+    let paused = store.get(JobId(5)).unwrap().unwrap();
+    assert_eq!(
+        (paused.state, paused.progress_done),
+        (JobState::Paused, 700)
+    );
+    let interrupted = store.get(JobId(6)).unwrap().unwrap();
+    assert_eq!(
+        (interrupted.state, interrupted.progress_done),
+        (JobState::Queued, 900)
+    );
+    assert!(
+        store
+            .move_downloads(&[JobId(6)], QueuePlace::First)
+            .unwrap()
+    );
+    let next = store.claim_next_of_kind(JobKind::FileDownload).unwrap();
+    assert_eq!(next.unwrap().job_id, JobId(6));
+    assert!(!store.queue_settings().unwrap().paused);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -39,6 +39,7 @@ import { NzbExportTray, useNzbExport } from "./components/nzbExport";
 import { useUndoNotice } from "./components/UndoToast";
 import { useLiveRefresh } from "./components/liveRefresh";
 import { useStored } from "./components/stored";
+import { paceText, useDownloadQueue } from "./components/queueFigures";
 import { useTransfers, type TransferTab } from "./components/useTransfers";
 import { inventoryResponse, useResource } from "./components/WorkspacePanels";
 
@@ -392,6 +393,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   }
   const transfers = useTransfers(client, section === "queue" ? "Queue" : section === "downloads" ? transferTab : null,
     groupingFinished, autoLoad);
+  const downloadFigures = useDownloadQueue(client, !!transfers.summary?.some(job => isDownloadJob(job) && job.state === "running"), section === "queue");
+  const downloadPace = useMemo(() => paceText(transfers.summary?.filter(isDownloadJob) ?? [], downloadFigures.queue), [transfers.summary, downloadFigures.queue]);
   const providers = useResource(() => inventoryResponse(client.listProviders(), "providers"), autoLoad);
   const groups = useResource(() => inventoryResponse(client.listGroups(), "groups"), autoLoad);
   const switches = useResource(() => inventoryResponse(client.listAutomationSwitches(), "switches"), autoLoad);
@@ -627,7 +630,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (!browsing) navigate("discover");
   } };
   return <DownloadLocationProvider client={client} enabled={autoLoad}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
-    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
+    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
     onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections()} refreshNote={refreshNote} sessionMode={sessionMode}
@@ -675,7 +678,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     }} onJump={jump} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
       onOpenFile={id => void openFile(id)} />}
     {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}
-      setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} nzbIntake={nzbIntake} focusJob={focusJob}
+      setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} figures={downloadFigures} nzbIntake={nzbIntake} focusJob={focusJob}
       selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
     {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}

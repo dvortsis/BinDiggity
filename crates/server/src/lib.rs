@@ -8,6 +8,7 @@ pub mod automation;
 pub mod backups_api;
 pub mod compact_api;
 mod connections;
+mod download_queue;
 mod failure_text;
 mod group_removal;
 mod grouping;
