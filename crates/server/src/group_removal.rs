@@ -144,7 +144,11 @@ pub(crate) fn resume(s: &Arc<AppState>) {
             }
         };
         for (id, choice) in pending {
-            if s.catalog.group_epochs(id).is_err() {
+            let known = s.catalog.has_newsgroup(id);
+            if let Err(err) = known {
+                // The note stays, and the next start looks again.
+                tracing::warn!(group_id = %id, error = %err, "unable to go on with a removal");
+            } else if matches!(known, Ok(false)) {
                 // It ended just before the application did.
                 let _ = ScheduleStore(&s.catalog).note_removal(id, None);
             } else if let Some(removal) = s.jobs_runner.begin_removal(id) {

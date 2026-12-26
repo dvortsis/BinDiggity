@@ -883,6 +883,54 @@ fn message_ids_are_found_after_a_crash_a_restore_and_a_foreign_insert() {
 }
 
 #[test]
+fn a_message_index_damaged_on_disk_is_made_anew() {
+    let fx = Fixture::new("message_index_damage");
+    let dir = fx.base.join("catalog");
+    {
+        let mut writer = fx.catalog.lock().unwrap();
+        let tx = writer.conn.transaction().unwrap();
+        for id in 1..=20_000 {
+            tx.execute(
+                "INSERT INTO articles(article_id,message_id,raw_subject) VALUES(?1,'<'||?1||'@x>','s')",
+                [id],
+            )
+            .unwrap();
+        }
+        fx.catalog.messages.begin(&tx).unwrap();
+        tx.commit().unwrap();
+    }
+    let Fixture { base, catalog } = fx;
+    drop(catalog);
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(dir.join("message-index")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "sst") {
+            let mut bytes = std::fs::read(&path).unwrap();
+            // The blocks with the entries are at the start, the index and the filters at the end.
+            let entries = bytes.len() / 2;
+            bytes[..entries].iter_mut().for_each(|b| *b ^= 0x5a);
+            std::fs::write(&path, bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0);
+    let cat = SqliteCatalog::open(&dir).unwrap();
+    {
+        let writer = cat.lock().unwrap();
+        writer.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        cat.messages.begin(&writer.conn).unwrap();
+        for id in [1, 9_999, 20_000] {
+            let name = format!("<{id}@x>");
+            let found = cat.messages.find(&writer.conn, &[&name]).unwrap();
+            assert_eq!(found.get(name.as_str()), Some(&id));
+        }
+        writer.conn.execute_batch("ROLLBACK").unwrap();
+    }
+    drop(cat);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn removing_a_group_in_steps_ends_like_removing_it_at_once() {
     use crate::catalog::{interface::CatalogReadRepository, test_support::unique_temp_dir};
     let dump = |cat: &SqliteCatalog| -> Vec<String> {
@@ -1394,4 +1442,31 @@ fn a_list_of_one_newsgroup_names_no_other() {
     cat.aggregates.edited();
     assert!(!names(&all).contains(&Some("alt.test.three".into())));
     fx.cleanup();
+}
+
+#[test]
+fn lists_open_with_more_than_a_thousand_block_rules() {
+    let (fx, _, _) = catalog(60);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1500)
+           INSERT INTO policy_rules(axis,target_kind,predicate_json,enabled)
+           SELECT 'block','predicate','{"node":"leaf","value":{"op":"eq","field":"extension","value":"none'||i||'"}}',1 FROM n;"#,
+    );
+    let (_, rules) = PolicyEngine(cat).query_predicate_rules().unwrap();
+    assert_eq!(rules.len(), 1_500);
+    let inputs = crate::query::QueryInputs {
+        inline_predicate_rules: Some(rules),
+        ..Default::default()
+    };
+    let compiled =
+        crate::query::compile_browse(&ast(QueryScope::FollowedGroups, vec![], 10), &inputs)
+            .unwrap();
+    assert!(
+        !cat.execute_file_query_page(&compiled, 0)
+            .unwrap()
+            .items
+            .is_empty()
+    );
 }

@@ -2,6 +2,7 @@
 //! statistics, reference-safe pruning (`SRL-024`, `SRL-025`) and routine SQLite maintenance.
 
 use super::SqliteCatalog;
+use super::group_removal::remove_eligible_files;
 use super::read::content_type_name;
 use super::repository::{persistence, publication};
 use bindiggity_contracts::{
@@ -192,13 +193,16 @@ const PRUNE_SETUP_SQL: &str = "
 const PRUNE_CANDIDATES_SQL: &str = "
     INSERT INTO temp.prune_candidates(file_id)
     SELECT f.file_id FROM files f
-    WHERE (?1 IS NULL OR (f.post_date_utc IS NOT NULL AND f.post_date_utc < ?1))
+    WHERE f.file_id>?3 AND (?1 IS NULL OR (f.post_date_utc IS NOT NULL AND f.post_date_utc < ?1))
       AND (?2 IS NULL OR EXISTS (
           SELECT 1 FROM file_segments s
           JOIN article_locations l ON l.article_id=s.article_id
           JOIN numbering_epochs e ON e.epoch_id=l.epoch_id
           WHERE s.file_id=f.file_id AND e.group_id=?2
-      ))";
+      ))
+    ORDER BY f.file_id LIMIT ?4";
+/// Everything that is written waits for a step of a prune.
+const PRUNE_STEP_FILES: i64 = 5_000;
 
 pub(super) const PRUNE_ELIGIBLE_SQL: &str = "
     INSERT INTO temp.prune_eligible(file_id)
@@ -250,10 +254,11 @@ const PRUNE_ARTICLES_SQL: &str = "
             AND o.file_id NOT IN (SELECT file_id FROM temp.prune_eligible)
       )";
 
+/// A range that is not read to its end stays as it is, or its missing posts would never be read.
 const PRUNE_RANGES_SQL: &str = "
     INSERT INTO temp.prune_ranges(range_id)
     SELECT r.range_id FROM crawl_ranges r
-    WHERE r.state<>'pruned' AND EXISTS (
+    WHERE r.state='processed' AND EXISTS (
         SELECT 1 FROM article_locations l
         WHERE l.article_id IN (SELECT article_id FROM temp.prune_articles)
           AND l.epoch_id=r.epoch_id
@@ -277,11 +282,13 @@ fn build_prune_sets(
     conn: &Connection,
     older_than_utc: Option<i64>,
     group_id: Option<GroupId>,
+    after: i64,
+    most: i64,
 ) -> rusqlite::Result<PrunePlan> {
     conn.execute_batch(PRUNE_SETUP_SQL)?;
     conn.execute(
         PRUNE_CANDIDATES_SQL,
-        params![older_than_utc, group_id.map(GroupId::get)],
+        params![older_than_utc, group_id.map(GroupId::get), after, most],
     )?;
     conn.execute(PRUNE_ELIGIBLE_SQL, [])?;
     conn.execute(PRUNE_ARTICLES_SQL, [])?;
@@ -679,70 +686,61 @@ impl SqliteCatalog {
         older_than_utc: Option<i64>,
         group_id: Option<GroupId>,
     ) -> Result<PrunePlan, ContractError> {
-        let mut handle = self.lock()?;
-        let tx = handle
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
+        // Minutes in a huge catalog, so this must not hold up the writer. The connection stays
+        // read-only for the catalog; only TEMP tables are written.
+        let mut db = self.open_dedicated_read_connection()?;
+        db.pragma_update(None, "query_only", false)
             .map_err(persistence)?;
-        let plan = build_prune_sets(&tx, older_than_utc, group_id).map_err(persistence)?;
-        tx.rollback().map_err(persistence)?;
-        Ok(plan)
+        let tx = db.transaction().map_err(persistence)?;
+        build_prune_sets(&tx, older_than_utc, group_id, 0, -1).map_err(persistence)
     }
 
     /// Reference-safe prune (`SRL-024`): removes unprotected files, their segments, and articles no
     /// other file still uses; covering crawl ranges become `pruned` (`SRL-025`) so they are not
-    /// silently re-fetched. The FTS index is rebuilt so it never references deleted rows.
+    /// silently re-fetched. It goes in steps, so that other writes don't wait for all of it.
     pub fn execute_prune(
         &self,
         older_than_utc: Option<i64>,
         group_id: Option<GroupId>,
     ) -> Result<PruneOutcome, ContractError> {
-        let mut handle = self.lock()?;
-        let tx = handle
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(persistence)?;
-        let plan = build_prune_sets(&tx, older_than_utc, group_id).map_err(persistence)?;
-        let run = |sql: &str| tx.execute(sql, []).map_err(persistence);
-        let pruned_ranges = run(
-            "UPDATE crawl_ranges SET state='pruned',updated_at_utc=unixepoch()
-             WHERE range_id IN (SELECT range_id FROM temp.prune_ranges)",
-        )?;
-        super::forget_files(&tx, "SELECT file_id FROM temp.prune_eligible")?;
-        run("DELETE FROM set_members WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)")?;
-        run(
-            "DELETE FROM file_segments WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)",
-        )?;
-        // Drop structural rules owned by pruned files.
-        let dropped_rules = run("DELETE FROM policy_rules WHERE target_kind='logical_file'
-             AND target_id IN (SELECT file_id FROM temp.prune_eligible)")?;
-        super::preserve_file_id_floor(&tx)?;
-        let deleted_files =
-            run("DELETE FROM files WHERE file_id IN (SELECT file_id FROM temp.prune_eligible)")?;
-        if deleted_files > 0 {
-            run("INSERT INTO files_fts(files_fts) VALUES('rebuild')")?;
+        let (mut deleted_files, mut deleted_articles, mut pruned_ranges) = (0, 0, 0);
+        let mut after = 0;
+        loop {
+            let mut handle = self.lock_after_others()?;
+            let tx = handle
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(persistence)?;
+            build_prune_sets(&tx, older_than_utc, group_id, after, PRUNE_STEP_FILES)
+                .map_err(persistence)?;
+            let last: Option<i64> = tx
+                .query_row("SELECT max(file_id) FROM temp.prune_candidates", [], |r| {
+                    r.get(0)
+                })
+                .map_err(persistence)?;
+            let Some(last) = last else {
+                let meta = publication(&tx).map_err(persistence)?;
+                return Ok(PruneOutcome {
+                    deleted_files,
+                    deleted_articles,
+                    pruned_ranges,
+                    meta,
+                });
+            };
+            after = last;
+            pruned_ranges += tx
+                .execute(
+                    "UPDATE crawl_ranges SET state='pruned',updated_at_utc=unixepoch()
+                     WHERE range_id IN (SELECT range_id FROM temp.prune_ranges)",
+                    [],
+                )
+                .map_err(persistence)?;
+            let (files, articles) = remove_eligible_files(&tx)?;
+            deleted_files += files.len();
+            deleted_articles += articles;
+            tx.execute_batch(PRUNE_TEARDOWN_SQL).map_err(persistence)?;
+            tx.commit().map_err(persistence)?;
         }
-        run("DELETE FROM article_locations
-             WHERE article_id IN (SELECT article_id FROM temp.prune_articles)")?;
-        let deleted_articles = run(
-            "DELETE FROM articles WHERE article_id IN (SELECT article_id FROM temp.prune_articles)",
-        )?;
-        if deleted_files > 0 || deleted_articles > 0 || pruned_ranges > 0 {
-            run("UPDATE catalog_meta SET catalog_revision=catalog_revision+1 WHERE id=1")?;
-        }
-        if dropped_rules > 0 {
-            run("UPDATE catalog_meta SET policy_generation=policy_generation+1 WHERE id=1")?;
-        }
-        tx.execute_batch(PRUNE_TEARDOWN_SQL).map_err(persistence)?;
-        let meta = publication(&tx).map_err(persistence)?;
-        tx.commit().map_err(persistence)?;
-        debug_assert_eq!(deleted_files, plan.eligible_files);
-        Ok(PruneOutcome {
-            deleted_files,
-            deleted_articles,
-            pruned_ranges,
-            meta,
-        })
     }
 
     /// Renews the statistics for the query planner of tables that have grown or shrunk tenfold.
@@ -1145,6 +1143,41 @@ mod tests {
             "undated and new files when no cutoff"
         );
         assert_eq!(by_group.skipped_protected_files, 5);
+    }
+
+    #[test]
+    fn a_prune_leaves_unfinished_ranges_open_and_nothing_of_its_files_behind() {
+        let cat = catalog("maint_prune_rest");
+        let files = PRUNE_STEP_FILES + 3;
+        for id in 1..=files {
+            seed_file(&cat, id, Some(100), 1);
+        }
+        exec(
+            &cat,
+            "INSERT INTO crawl_ranges(range_id,epoch_id,range_start,range_end,state,updated_at_utc)
+                VALUES(1,1,1,5,'processed',1),(2,1,6,20,'partial',1);
+             INSERT INTO policy_rules(axis,target_kind,target_id,enabled) VALUES('block','source_observation',7,1);
+             INSERT INTO sets(set_id,content_type,created_revision) VALUES(1,'photos',1);
+             INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(1,8,1,'inferred');",
+        );
+        assert_eq!(
+            cat.plan_prune(Some(1_000), None).unwrap().eligible_files as i64,
+            files
+        );
+        let outcome = cat.execute_prune(Some(1_000), None).unwrap();
+        assert_eq!(outcome.deleted_files as i64, files);
+        assert_eq!(outcome.pruned_ranges, 1);
+        assert_eq!(
+            count(
+                &cat,
+                "SELECT count(*) FROM crawl_ranges WHERE range_id=2 AND state='partial'"
+            ),
+            1,
+            "posts that were never read can still be read"
+        );
+        for table in ["files", "articles", "sets", "policy_rules"] {
+            assert_eq!(count(&cat, &format!("SELECT count(*) FROM {table}")), 0);
+        }
     }
 
     #[test]

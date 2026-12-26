@@ -5,7 +5,7 @@
 //! The catalog is walked once, in short steps, so crawls and downloads can go on.
 
 use super::crawl_ingest::{Batch, is_misread};
-use super::group_removal::remove_joined_files;
+use super::group_removal::remove_eligible_files;
 use super::maintenance::PRUNE_ELIGIBLE_SQL;
 use super::repository::{WithoutTriggers, persistence, publication};
 use super::{CrawlCandidate, SqliteCatalog, file_id_floor, preserve_file_id_floor};
@@ -191,7 +191,7 @@ fn remove_singles(tx: &Connection, parts: &[Part]) -> Result<Vec<FileId>, Contra
             SELECT target_id FROM policy_rule_exceptions WHERE target_kind='logical_file');",
     )
     .map_err(persistence)?;
-    let removed = remove_joined_files(tx)?;
+    let (removed, _) = remove_eligible_files(tx)?;
     tx.execute_batch("DROP TABLE temp.prune_candidates; DROP TABLE temp.prune_eligible;")
         .map_err(persistence)?;
     Ok(removed)

@@ -28,6 +28,8 @@ Authoritative data/storage design: [USENET_BROWSER_MASTER_PLAN_v21.md](specifica
 
 **[`0019_download_queue.sql`](../migrations/0019_download_queue.sql)** adds to `durable_jobs` the place of a download in the queue (`queue_rank`, null until it is moved) and the mark of an ended download that the user took off the list (`cleared`).
 
+**[`0020_watches_follow_sets.sql`](../migrations/0020_watches_follow_sets.sql)** adds triggers that hand a file to the watches again when it joins or changes a set, or when the tag of its set changes. They do nothing unless a watch follows a set or a set tag.
+
 ## Cold RocksDB Schema
 
 Ten data column families plus `default` ([`cf.rs`](../crates/cold-store/src/cf.rs), [`codec.rs`](../crates/cold-store/src/codec.rs)).

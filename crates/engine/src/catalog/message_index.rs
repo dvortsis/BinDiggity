@@ -5,13 +5,16 @@
 //! knowing about it, and a crash or a restored catalog only costs reading rows
 //! again. Everything here runs under the catalog's writer lock.
 use super::repository::persistence;
-use bindiggity_cold_store::MessageIndex;
+use bindiggity_cold_store::{ColdStoreError, MessageIndex};
 use bindiggity_contracts::ContractError;
 use rusqlite::{Connection, OptionalExtension};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const DIR: &str = "message-index";
@@ -33,6 +36,8 @@ impl Open {
 pub(crate) struct Messages {
     dir: PathBuf,
     open: Mutex<Option<Open>>,
+    /// The files of the index are damaged, so it is made anew before it is used again.
+    damaged: AtomicBool,
 }
 
 impl Messages {
@@ -40,6 +45,7 @@ impl Messages {
         Self {
             dir: catalog_dir.join(DIR),
             open: Mutex::new(None),
+            damaged: AtomicBool::new(false),
         }
     }
 
@@ -49,6 +55,14 @@ impl Messages {
 
     fn lock(&self) -> MutexGuard<'_, Option<Open>> {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn failed(&self, err: ColdStoreError) -> ContractError {
+        if err.is_corruption() {
+            tracing::warn!(error = %err, "the message index is damaged and will be made anew");
+            self.damaged.store(true, Ordering::Release);
+        }
+        persistence(err)
     }
 
     /// Open the index if needed and add what was committed since the last call.
@@ -65,7 +79,9 @@ impl Messages {
             .map_err(persistence)?
             .unwrap_or(0);
         // Fewer articles than indexed means that an older catalog was restored.
-        if guard.as_ref().is_none_or(|open| open.through > last) {
+        if self.damaged.load(Ordering::Acquire)
+            || guard.as_ref().is_none_or(|open| open.through > last)
+        {
             *guard = None;
             *guard = Some(self.open(tx, last)?);
         }
@@ -96,7 +112,7 @@ impl Messages {
                         .filter_map(|(id, message)| Some((message.as_deref()?, *id))),
                     Some(&Open::state(&open.token, through)),
                 )
-                .map_err(persistence)?;
+                .map_err(|err| self.failed(err))?;
             open.through = through;
         }
         Ok(())
@@ -108,8 +124,12 @@ impl Messages {
             .map_err(persistence)?;
         // The index can always be rebuilt, so one that does not open or belongs to
         // another state of the catalog is replaced. One that is in use is not.
-        if let Ok(index) = MessageIndex::open(&self.dir) {
-            let state = index.state().map_err(persistence)?;
+        let usable = !self.damaged.load(Ordering::Acquire);
+        if usable && let Ok(index) = MessageIndex::open(&self.dir) {
+            let state = match index.state() {
+                Err(err) if err.is_corruption() => Some(Vec::new()),
+                state => state.map_err(persistence)?,
+            };
             let through = match state.as_deref().map(std::str::from_utf8) {
                 None => Some(0),
                 Some(Ok(state)) => state
@@ -131,8 +151,10 @@ impl Messages {
             bindiggity_cold_store::verify_no_reparse_tree(&self.dir).map_err(persistence)?;
             MessageIndex::destroy(&self.dir).map_err(persistence)?;
         }
+        let index = MessageIndex::open(&self.dir).map_err(persistence)?;
+        self.damaged.store(false, Ordering::Release);
         Ok(Open {
-            index: MessageIndex::open(&self.dir).map_err(persistence)?,
+            index,
             token,
             through: 0,
         })
@@ -144,11 +166,20 @@ impl Messages {
         tx: &Connection,
         message_ids: &[&'a str],
     ) -> Result<HashMap<&'a str, i64>, ContractError> {
-        let guard = self.lock();
-        let open = guard
-            .as_ref()
-            .ok_or_else(|| persistence("message index is not open"))?;
-        let candidates = open.index.candidates(message_ids).map_err(persistence)?;
+        let candidates = || match self.lock().as_ref() {
+            Some(open) => open
+                .index
+                .candidates(message_ids)
+                .map_err(|err| self.failed(err)),
+            None => Err(persistence("message index is not open")),
+        };
+        let candidates = match candidates() {
+            Err(_) if self.damaged.load(Ordering::Acquire) => {
+                self.begin(tx)?;
+                candidates()?
+            }
+            found => found?,
+        };
         let mut verify = tx
             .prepare_cached("SELECT 1 FROM articles WHERE article_id=? AND message_id=?")
             .map_err(persistence)?;
@@ -172,7 +203,7 @@ impl Messages {
             Some(open) => open
                 .index
                 .add([(message_id, article)], None)
-                .map_err(persistence),
+                .map_err(|err| self.failed(err)),
             None => Err(persistence("message index is not open")),
         }
     }

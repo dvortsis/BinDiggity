@@ -882,7 +882,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 17] = [
+        let migrations: [(i64, &str, &str); 18] = [
             (
                 1,
                 "0001_init",
@@ -968,8 +968,13 @@ impl SqliteCatalog {
                 "0019_download_queue",
                 include_str!("../../../../migrations/0019_download_queue.sql"),
             ),
+            (
+                20,
+                "0020_watches_follow_sets",
+                include_str!("../../../../migrations/0020_watches_follow_sets.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 19;
+        const MAX_SCHEMA_VERSION: i64 = 20;
         /// The last migration that rewrites large tables. Later ones need almost no space or time.
         const LAST_LARGE_MIGRATION: i64 = 14;
         if current_version > MAX_SCHEMA_VERSION {
@@ -2186,9 +2191,11 @@ impl SqliteCatalog {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
+        // The owner itself may still be about to commit another range, however late.
         tx.execute(
-            "DELETE FROM crawl_range_leases WHERE epoch_id=? AND expires_at_utc<=unixepoch()",
-            [epoch_id.get()],
+            "DELETE FROM crawl_range_leases WHERE epoch_id=?1 AND expires_at_utc<=unixepoch()
+               AND (owner_token<>?2 OR (range_end>=?3 AND range_start<=?4))",
+            params![epoch_id.get(), owner, start as i64, end as i64],
         )
         .map_err(persistence)?;
         let claimed = tx.execute("INSERT INTO crawl_range_leases(epoch_id,range_start,range_end,owner_token,expires_at_utc)

@@ -640,7 +640,7 @@ fn schema_five_upgrades_existing_searches_in_place() {
     );
     assert_eq!(
         count(&catalog, "SELECT max(version) FROM schema_migrations"),
-        19
+        20
     );
     drop(catalog);
     std::fs::remove_dir_all(base).unwrap();
@@ -703,7 +703,7 @@ fn an_upgrade_that_cannot_finish_changes_nothing() {
     let catalog = SqliteCatalog::open(&path).unwrap();
     assert!(count(&catalog, "PRAGMA foreign_keys") == 1);
     let new = state(&catalog.lock().unwrap().conn);
-    assert_eq!((new.0, &new.2), (19, &old.2));
+    assert_eq!((new.0, &new.2), (20, &old.2));
     drop(catalog);
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -876,7 +876,7 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     // Ordered migrations are applied exactly once and the initial publication is revision 1.
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM schema_migrations"),
-        17
+        18
     );
     for table in [
         "newsgroup_directory",
@@ -949,7 +949,7 @@ fn sqlite_catalog_reopen_preserves_schema_and_revision() {
     let reopened = SqliteCatalog::open(&base.join("catalog")).unwrap();
     assert_eq!(
         count(&reopened, "SELECT count(*) FROM schema_migrations"),
-        17
+        18
     );
     assert_eq!(
         reopened
@@ -1852,6 +1852,21 @@ fn crawl_plans_fill_crash_gaps_and_respect_owned_leases() {
         [(50, 51), (37, 39), (36, 36)]
     );
     assert!(cat.plan_missing_forward_ranges(epoch, 1, 10, 0, 1).is_err());
+    fx.cleanup();
+}
+
+#[test]
+fn a_late_crawl_keeps_its_other_ranges_when_it_claims_the_next() {
+    let fx = Fixture::new("late_leases");
+    let cat = &fx.catalog;
+    let epoch = EpochId(1);
+    assert!(cat.claim_crawl_lease(epoch, 30, 39, "crawl", 60).unwrap());
+    assert!(cat.claim_crawl_lease(epoch, 60, 69, "gone", 60).unwrap());
+    let expire = "UPDATE crawl_range_leases SET expires_at_utc=unixepoch()";
+    cat.lock().unwrap().conn.execute(expire, []).unwrap();
+    assert!(cat.claim_crawl_lease(epoch, 20, 29, "crawl", 60).unwrap());
+    assert!(cat.release_crawl_lease(epoch, 30, 39, "crawl").unwrap());
+    assert!(!cat.release_crawl_lease(epoch, 60, 69, "gone").unwrap());
     fx.cleanup();
 }
 

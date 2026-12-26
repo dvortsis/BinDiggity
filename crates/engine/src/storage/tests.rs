@@ -501,3 +501,140 @@ fn a_start_opens_no_folder_for_finished_files_but_clears_their_leftovers() {
     drop(mgr);
     let _ = fs::remove_dir_all(parent);
 }
+
+/// The catalog could not be written after the file had got its name, or the application stopped.
+#[test]
+fn a_new_try_finishes_an_interrupted_publication() {
+    let parent = unique_temp_dir("intents_interrupted");
+    let root_path = parent.join("UsenetData");
+    let mgr = PrivateRootManager::open(&root_path).unwrap();
+    let catalog = SqliteCatalog::open(&root_path.join("catalog")).unwrap();
+    seed_file_row(&catalog, 100);
+    let intents = FilesystemIntentManager::new(&mgr, &catalog);
+    let file = FileId::new(100).unwrap();
+    let payload = b"complete";
+    let op = intents
+        .publish(
+            file,
+            DestinationRoot::Downloads,
+            "a.bin",
+            Cursor::new(payload),
+        )
+        .unwrap();
+    let published = root_path.join("downloads/a.bin");
+    let staged = root_path.join("downloads/.inflight").join(&op);
+    // As it was just before the end: the file has both names and isn't in the list of copies.
+    fs::hard_link(&published, &staged).unwrap();
+    catalog
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "DELETE FROM local_copies; UPDATE filesystem_operations SET state='publishing';",
+        )
+        .unwrap();
+    let finish = |name| intents.finish_interrupted(file, DestinationRoot::Downloads, name);
+    assert!(!finish("b.bin").unwrap());
+    assert!(finish("a.bin").unwrap());
+    assert!(!finish("a.bin").unwrap());
+    assert!(!staged.exists());
+    assert_eq!(fs::read(&published).unwrap(), payload);
+    let copies: i64 = catalog
+        .lock()
+        .unwrap()
+        .conn
+        .query_row("SELECT count(*) FROM local_copies", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(copies, 1);
+    drop(catalog);
+    drop(mgr);
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn one_publication_that_cannot_be_recovered_does_not_hold_up_the_others() {
+    let parent = unique_temp_dir("intents_one_fails");
+    let root_path = parent.join("UsenetData");
+    let mgr = PrivateRootManager::open(&root_path).unwrap();
+    let catalog = SqliteCatalog::open(&root_path.join("catalog")).unwrap();
+    seed_file_row(&catalog, 100);
+    let intents = FilesystemIntentManager::new(&mgr, &catalog);
+    let file = FileId::new(100).unwrap();
+    let mut ops = Vec::new();
+    for name in ["a.bin", "b.bin"] {
+        let kind = DestinationRoot::Downloads;
+        ops.push(
+            intents
+                .publish(file, kind, name, Cursor::new(name))
+                .unwrap(),
+        );
+    }
+    let inflight = root_path.join("downloads/.inflight");
+    // A folder where the staged file should be makes the first one fail.
+    fs::create_dir(inflight.join(&ops[0])).unwrap();
+    fs::hard_link(root_path.join("downloads/b.bin"), inflight.join(&ops[1])).unwrap();
+    let handle = catalog.lock().unwrap();
+    for sql in [
+        "DELETE FROM local_copies",
+        "UPDATE filesystem_operations SET state='publishing',updated_at_utc=1",
+    ] {
+        handle.conn.execute(sql, []).unwrap();
+    }
+    drop(handle);
+    let counts = intents.reconcile_intents().unwrap();
+    assert_eq!(counts.finalized, 1);
+    drop(catalog);
+    drop(mgr);
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn a_finished_download_keeps_its_parts_when_its_folder_cannot_be_used() {
+    use super::intents::{StagedExtent, digest_stage};
+    let parent = unique_temp_dir("intents_no_folder");
+    let root_path = parent.join("UsenetData");
+    let mgr = PrivateRootManager::open(&root_path).unwrap();
+    let catalog = SqliteCatalog::open(&root_path.join("catalog")).unwrap();
+    seed_file_row(&catalog, 100);
+    let intents = FilesystemIntentManager::new(&mgr, &catalog);
+    let file = FileId::new(100).unwrap();
+    let payload = b"complete";
+    let kind = DestinationRoot::Downloads;
+    let folder = root_path.join("downloads/show");
+    fs::create_dir(&folder).unwrap();
+    let publish = |folder_goes: bool| {
+        let mut stage = intents.open_stage(file, kind, "show/a.bin").unwrap();
+        if stage.covered() == 0 {
+            use std::io::Write;
+            stage.file().as_ref().write_all(payload).unwrap();
+            stage.declare(payload.len() as u64, None);
+            let extent = StagedExtent {
+                end: payload.len() as u64,
+                crc32: crc32fast::hash(payload),
+                message_id: "a@example.invalid".into(),
+            };
+            stage.record(0, extent).unwrap();
+            intents.checkpoint_stage(&mut stage).unwrap();
+        }
+        let digest = digest_stage(
+            &stage.file(),
+            payload.len() as u64,
+            stage.extents(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        if folder_goes {
+            fs::remove_dir(&folder).unwrap();
+        }
+        intents.publish_stage(stage, &digest)
+    };
+    publish(true).unwrap_err();
+    let kept = intents.partial_download(file).unwrap();
+    assert!(kept.is_some(), "the parts are there for the next try");
+    fs::create_dir(&folder).unwrap();
+    publish(false).unwrap();
+    assert_eq!(fs::read(folder.join("a.bin")).unwrap(), payload);
+    drop(catalog);
+    drop(mgr);
+    let _ = fs::remove_dir_all(&parent);
+}

@@ -239,6 +239,12 @@ fn delete_removal_rows(tx: &Connection) -> Result<(usize, usize, usize, usize), 
             [],
         )
         .map_err(persistence)?;
+    // The trigger that does this is off here.
+    tx.execute(
+        "DELETE FROM archive_passwords WHERE password_id NOT IN (SELECT password_id FROM file_passwords)",
+        [],
+    )
+    .map_err(persistence)?;
     if rebuild_search && deleted_files > 0 {
         tx.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')", [])
             .map_err(persistence)?;
@@ -389,32 +395,24 @@ fn remove_staged_files(tx: &Connection) -> Result<(Vec<FileId>, AppliedRemoval),
 /// Remove the files in `temp.prune_eligible`, and mark their crawl ranges `pruned` so that
 /// they are not presented as fully searchable. Returns the files and the number of articles.
 pub(super) fn remove_expired_files(tx: &Connection) -> Result<(Vec<FileId>, usize), ContractError> {
-    create_step_tables(tx)?;
     tx.execute_batch(
-        "INSERT INTO removal_files(file_id,shared) SELECT file_id,0 FROM temp.prune_eligible;
-         INSERT INTO removal_sets SELECT DISTINCT set_id FROM removal_files CROSS JOIN set_members USING(file_id);
-         UPDATE crawl_ranges SET state='pruned',updated_at_utc=unixepoch()
+        "UPDATE crawl_ranges SET state='pruned',updated_at_utc=unixepoch()
          WHERE state='processed' AND range_id IN (
             SELECT (SELECT CASE WHEN r.range_start<=l.article_number THEN r.range_id END FROM crawl_ranges r
                     WHERE r.epoch_id=l.epoch_id AND r.range_end>=l.article_number
                     ORDER BY r.range_end LIMIT 1)
-            FROM removal_files CROSS JOIN file_segments seg USING(file_id)
+            FROM temp.prune_eligible CROSS JOIN file_segments seg USING(file_id)
             CROSS JOIN article_locations l USING(article_id));",
     )
     .map_err(persistence)?;
-    let (ids, applied) = remove_staged_files(tx)?;
-    if !ids.is_empty() {
-        bump_catalog_revision(tx)?;
-    }
-    if applied.policies > 0 {
-        bump_policy_generation(tx)?;
-    }
-    reset_removal_tables(tx)?;
-    Ok((ids, applied.articles))
+    remove_eligible_files(tx)
 }
 
-/// Remove the files in `temp.prune_eligible`, whose articles other files have taken over.
-pub(super) fn remove_joined_files(tx: &Connection) -> Result<Vec<FileId>, ContractError> {
+/// Remove the files in `temp.prune_eligible` and everything that only they needed. Returns the
+/// files and the number of articles.
+pub(super) fn remove_eligible_files(
+    tx: &Connection,
+) -> Result<(Vec<FileId>, usize), ContractError> {
     create_step_tables(tx)?;
     tx.execute_batch(
         "INSERT INTO removal_files(file_id,shared) SELECT file_id,0 FROM temp.prune_eligible;
@@ -429,7 +427,7 @@ pub(super) fn remove_joined_files(tx: &Connection) -> Result<Vec<FileId>, Contra
         bump_policy_generation(tx)?;
     }
     reset_removal_tables(tx)?;
-    Ok(ids)
+    Ok((ids, applied.articles))
 }
 
 struct RemovalBatch {
@@ -570,6 +568,17 @@ impl SqliteCatalog {
                 [id.get()],
             )?;
             Ok((name(db, id)?, epochs.into_iter().map(EpochId).collect()))
+        })
+    }
+
+    pub fn has_newsgroup(&self, id: GroupId) -> Result<bool, ContractError> {
+        self.with_reader(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM newsgroups WHERE group_id=?)",
+                [id.get()],
+                |r| r.get(0),
+            )
+            .map_err(persistence)
         })
     }
 

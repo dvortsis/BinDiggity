@@ -414,10 +414,17 @@ impl Aggregates {
         if stale.is_some() {
             return Ok(stale);
         }
-        if let Some(job) = state.running.get_mut(&key) {
-            job.waiters += 1;
-        }
+        // Another run can take the place of this one before this caller wakes up again.
+        let mut joined = None;
         loop {
+            if let Some(job) = state.running.get_mut(&key)
+                && !joined
+                    .as_ref()
+                    .is_some_and(|run| Arc::ptr_eq(run, &job.cancel))
+            {
+                job.waiters += 1;
+                joined = Some(job.cancel.clone());
+            }
             if !state.running.contains_key(&key) {
                 if let Some(message) = state.failed.get(&key) {
                     return Err(persistence(message));
