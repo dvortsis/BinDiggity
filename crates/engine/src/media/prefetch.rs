@@ -138,6 +138,10 @@ impl Prefetcher {
         }
     }
 
+    pub(super) fn files(&self) -> Vec<FileId> {
+        self.lock().ready.keys().copied().collect()
+    }
+
     pub(super) fn forget(&self, matches: impl Fn(FileId) -> bool) {
         self.lock().ready.retain(|id, _| !matches(*id));
     }

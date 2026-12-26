@@ -198,7 +198,7 @@ struct Fixture {
     catalog: Arc<SqliteCatalog>,
     providers: Vec<Provider>,
     server: tokio::task::JoinHandle<()>,
-    _temp: TempDir,
+    temp: TempDir,
 }
 
 impl Drop for Fixture {
@@ -259,8 +259,12 @@ impl Fixture {
             catalog,
             providers,
             server,
-            _temp: temp,
+            temp,
         }
+    }
+
+    fn catalog_file(&self) -> std::path::PathBuf {
+        self.temp.0.join("root/catalog/catalog.db")
     }
 
     async fn post(&self, path: &str, body: Value) -> Value {
@@ -386,6 +390,57 @@ async fn connections_that_keep_breaking_never_end_a_job() {
     let reply = f.client.post("/api/v1/providers/refresh", json!({})).await;
     assert_eq!(reply.status, 200);
     f.succeeds(&download, SOON).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_answers_while_the_catalog_is_busy() {
+    let f = Fixture::start("busy_catalog", &[2]).await;
+    // Whoever has all connections keeps the crawl waiting.
+    let mut hanging = Vec::new();
+    for _ in 0..4 {
+        let connection = f.providers[0].pool.for_viewer().acquire().await.unwrap();
+        hanging.push(connection);
+    }
+    let crawl = f.start_crawl(0).await;
+    while f.job(&crawl).await["state"] != "running" {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut other = rusqlite::Connection::open(f.catalog_file()).unwrap();
+    let held = other
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let asked = Instant::now();
+    // An impatient second click must not wait either.
+    for _ in 0..2 {
+        let reply = f.client.post("/api/v1/providers/refresh", json!({})).await;
+        assert_eq!(reply.status, 202);
+        assert_eq!(reply.json(), json!({"waiting": true}));
+    }
+    assert!(asked.elapsed() < Duration::from_secs(4));
+    let jobs = f.client.get("/api/v1/jobs").await.json();
+    assert!(jobs["writing_secs"].as_u64().unwrap() >= 1, "{jobs}");
+    drop(held);
+    f.succeeds(&crawl, SOON).await;
+    let reply = f.client.post("/api/v1/providers/refresh", json!({})).await;
+    assert_eq!(reply.status, 200);
+}
+
+/// One rule that nobody can read must not end the crawls, whose work is stored by then. Before,
+/// each crawl ended with a list of all blocked files, for which it read the whole catalog.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_crawl_does_not_depend_on_the_block_rules() {
+    let f = Fixture::start("block_rules", &[2]).await;
+    rusqlite::Connection::open(f.catalog_file())
+        .unwrap()
+        .execute(
+            "INSERT INTO policy_rules(axis,target_kind,predicate_json)
+             VALUES('block','predicate','{}')",
+            [],
+        )
+        .unwrap();
+    let crawl = f.start_crawl(0).await;
+    f.succeeds(&crawl, SOON).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

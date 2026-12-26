@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(500);
+/// One write to the catalog that takes longer than this is worth a line in the log.
+const LONG_WRITE: Duration = Duration::from_secs(60);
 
 /// Pause after `failures` transient failures in a row: 1 s, 2 s, 4 s ... capped at 60 s.
 fn transient_backoff(failures: u32) -> Duration {
@@ -152,6 +154,7 @@ impl JobRunner {
         let mut attempts = tokio::task::JoinSet::new();
         let mut trying = HashSet::new();
         let mut check: Option<tokio::task::JoinHandle<()>> = None;
+        let mut long_write = None;
         self.trust_known_accounts().await;
         while !stopping.load(Ordering::Acquire) {
             tokio::time::sleep(TICK).await;
@@ -165,6 +168,12 @@ impl JobRunner {
                         tracing::warn!(error = %err, "unable to restart a job that stands still");
                     }
                 }));
+            }
+            // Said while it lasts, because the application may be closed before it ends.
+            let write = (self.catalog.current_write()).filter(|w| w.since.elapsed() > LONG_WRITE);
+            if let Some(write) = write.filter(|_| write != long_write) {
+                tracing::warn!(place = %write.place, "one write keeps all others waiting");
+                long_write = Some(write);
             }
             let pools = self.media_coordinator.pools();
             let lost: HashSet<_> = pools

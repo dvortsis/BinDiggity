@@ -1,9 +1,8 @@
-//! What may happen while the list of blocked files is being made.
+//! Which files the rules refuse, from the start on and after each change.
 use super::*;
 use crate::DeploymentMode;
 use bindiggity_engine::catalog::generate_synthetic_corpus;
 use bindiggity_engine::storage::DestinationRoot;
-use std::time::Duration;
 
 struct Started {
     state: Arc<AppState>,
@@ -52,9 +51,6 @@ impl Started {
     fn blocked(&self) -> [bool; 3] {
         [1, 2, 3].map(|id| self.state.auth.is_file_blocked(FileId(id)))
     }
-    fn listed(&self) -> Result<PolicySyncDelta, ContractError> {
-        PolicyEngine(&self.state.catalog).sync_blocked_file_ids(None)
-    }
     fn sql(&self, sql: &str) {
         let file = self.root.path().join("catalog/catalog.db");
         let db = rusqlite::Connection::open(file).unwrap();
@@ -63,7 +59,7 @@ impl Started {
 }
 
 #[test]
-fn a_change_made_while_the_list_is_read_is_not_undone_by_it() {
+fn a_change_of_the_rules_counts_at_once() {
     type Change = fn(&PolicyEngine);
     let changes: [(Change, [bool; 3]); 5] = [
         (
@@ -100,36 +96,18 @@ fn a_change_made_while_the_list_is_read_is_not_undone_by_it() {
         ),
     ];
     for (n, (change, after)) in changes.into_iter().enumerate() {
-        // The request that changes the rules ends before the list is used, or after it.
-        for (request_first, listing) in [(true, true), (true, false), (false, true)] {
-            let s = started();
-            s.state.policy_sync.lock().unwrap().listing = listing;
-            let old = s.listed();
-            assert_eq!(s.blocked(), [true, false, false]);
-            change(&PolicyEngine(&s.state.catalog));
-            if request_first {
-                sync_policy(&s.state).unwrap();
-                assert_eq!(s.blocked(), after, "change {n}, at once");
-                // It did not read the catalog while the list was being made.
-                let read = s.state.policy_sync.lock().unwrap().policy_cursor.is_some();
-                assert_eq!(read, !listing);
-            }
-            use_blocked_list(&s.state, old).unwrap();
-            assert!(!s.state.policy_sync.lock().unwrap().listing);
-            assert_eq!(s.blocked(), after, "change {n}, {request_first}");
-            sync_policy(&s.state).unwrap();
-            assert_eq!(s.blocked(), after, "change {n}, {request_first}");
+        let s = started();
+        for id in 1..=3 {
+            s.state.media.insert_bytes(FileId(id), vec![42]);
         }
+        // Asked before, so that an answer that is kept too long shows.
+        assert_eq!(s.blocked(), [true, false, false]);
+        change(&PolicyEngine(&s.state.catalog));
+        sync_policy(&s.state).unwrap();
+        assert_eq!(s.blocked(), after, "change {n}");
+        let kept = [1, 2, 3].map(|id| s.state.media.get(FileId(id)).is_some());
+        assert_eq!(kept, after.map(|blocked| !blocked), "change {n}");
     }
-}
-
-#[test]
-fn the_list_takes_over_without_a_change() {
-    let s = started();
-    use_blocked_list(&s.state, s.listed()).unwrap();
-    // The rules can't be read any more, so these answers come from the list.
-    s.sql("ALTER TABLE policy_rules RENAME TO away");
-    assert_eq!(s.blocked(), [true, false, false]);
 }
 
 #[test]
@@ -150,10 +128,7 @@ fn everything_is_refused_until_the_rules_can_be_read_again() {
     s.sql("ALTER TABLE policy_rules RENAME TO away");
     assert_eq!(s.blocked(), [true; 3]);
 
-    let weak = Arc::downgrade(&s.state);
-    let listing = std::thread::spawn(move || keep_listing(&weak, Duration::from_millis(20)));
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(!listing.is_finished());
+    assert!(sync_policy(&s.state).is_err());
     assert_eq!(s.blocked(), [true; 3]);
     assert!(require_retrieval(&s.state, FileId(2)).is_err());
     // Refused is not the same as blocked by the user, so no copy goes.
@@ -163,7 +138,7 @@ fn everything_is_refused_until_the_rules_can_be_read_again() {
     );
 
     s.sql("ALTER TABLE away RENAME TO policy_rules");
-    listing.join().unwrap();
+    sync_policy(&s.state).unwrap();
     assert_eq!(s.blocked(), [true, false, false]);
     assert_eq!(
         crate::automation::delete_blocked_copies(&s.state, copies()),

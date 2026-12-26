@@ -57,6 +57,8 @@ export interface AppShellProps {
   jobs: readonly DurableJobDto[] | null;
   /** The server's time when it listed the jobs. */
   jobsAtUtc?: number | null;
+  /** How long one write to the catalog has kept all others waiting. */
+  writingSecs?: number;
   hiddenCount: number | null;
   /** Unreviewed files found by watches. */
   reviewCount?: number | null;
@@ -75,6 +77,8 @@ export interface AppShellProps {
   onReconnect?: () => void;
   /** Gives up all connections and starts the network jobs again. */
   onRefreshProviders?: () => void;
+  /** How that goes, for as long as it is news. */
+  refreshNote?: string;
   onSwitch: (key: "offline_mode" | "pause_all", enabled: boolean) => void;
   onSearch: (literal: string) => void;
   searchPhrase: string;
@@ -181,8 +185,10 @@ function useScrollPlace(main: React.RefObject<HTMLElement | null>, key: string, 
   }, [main, key, results]);
 }
 
-/** A crawl without news for this long gets a notice. The server restarts it after 10 minutes. */
+/** A crawl without news for this long gets a notice. */
 const STUCK_MINUTES = 3;
+/** The server starts it again after this long. */
+const RESTART_MINUTES = 10;
 
 export function AppShell(props: AppShellProps) {
   const { section, onSectionChange, appearance, onAppearanceChange, onInspectorChange } = props;
@@ -223,6 +229,7 @@ export function AppShell(props: AppShellProps) {
   const queueJobs = useMemo(() => props.jobs?.filter(isDownloadJob), [props.jobs]);
   const activeJobs = queueJobs?.filter(job => job.state === "running" || job.state === "queued").length;
   const crawl = useMemo(() => summarizeCrawls(props.jobs, props.jobsAtUtc), [props.jobs, props.jobsAtUtc]);
+  const writingMinutes = Math.floor((props.writingSecs ?? 0) / 60);
   const speed = useCrawlSpeed(props.jobs);
   const enabledProviders = props.providers?.filter(p => p.role !== "disabled").length ?? 0;
   // Nothing is tried in offline mode or while all work is paused.
@@ -345,6 +352,7 @@ export function AppShell(props: AppShellProps) {
     "separator",
     !!props.onClickSettings && { label: "Choose what a click does…", icon: SettingsIcon, run: props.onClickSettings },
     { label: "Keyboard shortcuts", hint: singleChar ? "?" : undefined, run: () => setDialog("shortcuts") },
+    !!props.onRefreshProviders && enabledProviders > 0 && { label: "Refresh providers", icon: RefreshIcon, run: props.onRefreshProviders },
     { label: "Reload BinDiggity", icon: RefreshIcon, run: () => window.location.reload() },
   ]);
   function railButton(s: SectionDefinition) {
@@ -443,9 +451,12 @@ export function AppShell(props: AppShellProps) {
       {lost.length > 0 && <div className="connection-notice" role="status"><AlertIcon />
         <p><strong>{outageText(lost)}</strong> Crawls and downloads wait, and go on by themselves when it is back.</p>
         {props.onReconnect && <button type="button" onClick={props.onReconnect}>Try now</button>}</div>}
+      {props.refreshNote && <div className="connection-notice" data-tone="calm"><RefreshIcon /><p>{props.refreshNote}</p></div>}
       {!lost.length && !props.jobsError && crawl.quietMinutes >= STUCK_MINUTES && <div className="connection-notice" role="status"><AlertIcon />
-        <p><strong>The crawl has had no news for {crawl.quietMinutes} minutes.</strong> If it is stuck, it starts again by itself soon. What it read is kept.</p>
-        {props.onRefreshProviders && <button type="button" onClick={props.onRefreshProviders}>Refresh providers</button>}</div>}
+        <p><strong>The crawl has had no news for {crawl.quietMinutes} minutes.</strong> {writingMinutes > 0
+          ? `The catalog is busy with one long write, for ${writingMinutes} ${writingMinutes === 1 ? "minute" : "minutes"} so far. The crawl goes on after that.`
+          : `${crawl.quietMinutes < RESTART_MINUTES ? `It is started again by itself after ${RESTART_MINUTES} minutes without news.` : "It is started again by itself soon."} What it read is kept.`}</p>
+        {props.onRefreshProviders && !writingMinutes && <button type="button" onClick={props.onRefreshProviders}>Refresh providers</button>}</div>}
       {props.children}
     </main>
     {!covered && <JumpButtons scroller={main} watch={section} />}
