@@ -101,6 +101,24 @@ it("reads the tree again in place when rules change while it reads on", async ()
   watch.disconnect();
 });
 
+it.each([["rules change", 5], ["the catalog grows", 4]])("reads a closed branch anew after %s", async (_, policy_generation) => {
+  let now = meta, inside = ["x", "hidden"];
+  answer = ({ path }) => path.length ? nodes(inside, { meta: now }) : nodes(["a", "b"], { meta: now });
+  const toggle = (name: string) => act(async () => host.querySelector<HTMLElement>(`[role="treeitem"][aria-label="${name}"] .thread-toggle`)!.click());
+  await show(query());
+  await toggle("a"); await toggle("x");
+  expect(shown()).toEqual(["a", "x", "x", "hidden", "hidden", "b"]);
+  // The branch inside stays open, but nobody sees it.
+  await toggle("a");
+  now = { ...meta, policy_generation }; inside = ["y"];
+  await show(query(), 2); await wait(3000);
+  expect(shown()).toEqual(["a", "b"]);
+  const before = read.mock.calls.length;
+  await toggle("a");
+  expect(read.mock.calls.length).toBe(before + 1);
+  expect(shown()).toEqual(["a", "y", "b"]);
+});
+
 it("goes on from a new place when the server refuses the old one, and does not ask again and again", async () => {
   let refuse = true;
   answer = ({ cursor, page_size }) => {

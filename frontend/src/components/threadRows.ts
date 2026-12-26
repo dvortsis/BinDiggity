@@ -63,6 +63,20 @@ export function treeRows(pages: TreePages, expanded: ReadonlySet<string>, endles
   return rows;
 }
 
+/** The keys of the branches whose inside is on screen: they are open, and so is every branch around them. */
+export function openPages(pages: TreePages, expanded: ReadonlySet<string>): Set<string> {
+  const open = new Set<string>();
+  function add(path: ThreadPathSegment[], key: string) {
+    open.add(key);
+    for (const node of pages[key]?.data?.branches ?? []) {
+      const id = branchId(path, node);
+      if (expanded.has(id)) add([...path, segment(node)], id);
+    }
+  }
+  add([], "[]");
+  return open;
+}
+
 const branchKey = (node: ThreadBranchNodeDto) => JSON.stringify([node.value, node.set_id]);
 
 /** Adds the next part. The catalog can have grown since the first one, so a row can come twice. */

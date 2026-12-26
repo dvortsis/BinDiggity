@@ -22,7 +22,7 @@ import { askAgain } from "../turns";
 import { filesInGroup, formatDay, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
 import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
 import { useBriefly } from "./Skeleton";
-import { appendNodes, branchId, pathKey, segment, treeRows, updateNodes, type BranchRow, type FileRow, type TreePages, type TreeRow } from "./threadRows";
+import { appendNodes, branchId, openPages, pathKey, segment, treeRows, updateNodes, type BranchRow, type FileRow, type TreePages, type TreeRow } from "./threadRows";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
@@ -254,6 +254,12 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     if (!root.current || !main) return true;
     return root.current.getBoundingClientRect().top >= main.getBoundingClientRect().top + (parseFloat(getComputedStyle(main).scrollPaddingTop) || 0) - 1;
   }
+  /** What was read inside closed branches is not read again with the rest, so it goes. Opening one reads it anew. */
+  function dropClosed() {
+    const open = openPages(store.current, opened.current);
+    const kept = Object.entries(store.current).filter(([key]) => open.has(key) || inFlight.current.has(key));
+    if (kept.length < Object.keys(store.current).length) put(() => Object.fromEntries(kept));
+  }
   /**
    * Reads a branch and what is open inside it again, in place. With `all` the answer replaces what is shown. Otherwise the
    * rows stay where they are unless the reader is at the top. False when a newer reading has taken over.
@@ -284,8 +290,12 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       if (most === MOST_ROWS) data.next_cursor = next.next_cursor;
       return { ...pages, [key]: { ...pages[key], data } };
     });
-    for (const node of store.current[key]?.data?.branches ?? [])
-      if (opened.current.has(branchId(path, node)) && !await readAgain([...path, segment(node)], all, found, most)) return false;
+    dropClosed();
+    for (const node of store.current[key]?.data?.branches ?? []) {
+      const inside = branchId(path, node);
+      if (opened.current.has(inside)) { if (!await readAgain([...path, segment(node)], all, found, most)) return false; }
+      else if (store.current[inside]) dropClosed(); // It was closed a moment ago.
+    }
     return true;
   }
   /** After a change of rules nothing may stay as it was read, but the rows do not blink. */
