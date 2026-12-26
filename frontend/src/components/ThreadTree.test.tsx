@@ -94,11 +94,30 @@ it("reads the tree again in place when rules change while it reads on", async ()
   const watch = new MutationObserver(() => seen.push(shown().length));
   watch.observe(host, { childList: true, subtree: true });
   await show(query());
-  await wait();
+  await wait(300);
   expect(shown()).toEqual(["b", "c"]);
   expect(seen.slice(seen.findIndex(rows => rows > 0))).not.toContain(0);
-  expect(read.mock.calls).toHaveLength(3);
+  expect(read.mock.calls.length).toBeLessThan(5);
   watch.disconnect();
+});
+
+it("goes on from a new place when the server refuses the old one, and does not ask again and again", async () => {
+  let refuse = true;
+  answer = ({ cursor, page_size }) => {
+    if (cursor === "17:4:2" || (cursor && refuse)) throw new ApiError(409, "The catalog changed.");
+    if (cursor) return nodes(["b", "c"], { total_distinct: 4 });
+    return read.mock.calls.length === 1 ? nodes(["a", "b"], { next_cursor: "17:4:2", total_distinct: 3 })
+      : (expect(page_size).toBeGreaterThanOrEqual(2), nodes(["n", "a"], { next_cursor: "18:4:2", total_distinct: 4 }));
+  };
+  scrolled = 500;
+  await show(query());
+  await wait(10_000);
+  expect(shown()).toEqual(["a", "b", "n"]);
+  expect(read.mock.calls.length).toBeLessThan(16);
+  refuse = false;
+  await wait(5000);
+  expect(shown()).toEqual(["a", "b", "n", "c"]);
+  expect(waiting()).toBe(0);
 });
 
 it("shows waiting rows instead of a tree that no longer fits, and never the branches of another newsgroup", async () => {

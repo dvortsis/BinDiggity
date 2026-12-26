@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
 import { DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type DecimalId, type FileRowDto, type MemberExpr,
   type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesRequest, type ThreadNodesResponse,
@@ -185,6 +185,9 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const inFlight = useRef(new Set<string>());
   /** Everything is being read again, so the places to read on from are out of date. */
   const renewing = useRef(false);
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  /** How often in a row the server refused to read on. */
+  const refused = useRef(0);
   const reading = useRef<AbortSignal>(undefined);
   const opened = useRef(expanded);
   opened.current = expanded;
@@ -223,6 +226,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       if (active !== generation.current) return;
       if (rulesChanged(next)) { void renew(); return; }
       snapshot.current = String(next.meta.policy_generation);
+      if (cursor) refused.current = 0;
       put(pages => {
         const shown = pages[key]?.data;
         if (cursor && shown?.next_cursor !== cursor) return { ...pages, [key]: { data: shown } }; // Another part ends the list now.
@@ -236,7 +240,11 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       }
     } catch (err) {
       if (active !== generation.current) return;
-      if (cursor && err instanceof ApiError && err.status === 409) { void renew(); return; }
+      if (cursor && err instanceof ApiError && err.status === 409) {
+        put(pages => ({ ...pages, [key]: { data: pages[key]?.data } }));
+        void catchUp();
+        return;
+      }
       put(pages => ({ ...pages, [key]: { data: pages[key]?.data, error: errorText(err, "Could not load thread.") } }));
     } finally { if (active === generation.current) inFlight.current.delete(key); }
   }
@@ -250,7 +258,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
    * Reads a branch and what is open inside it again, in place. With `all` the answer replaces what is shown. Otherwise the
    * rows stay where they are unless the reader is at the top. False when a newer reading has taken over.
    */
-  async function readAgain(path: ThreadPathSegment[], all: boolean, found: { settled: boolean; soon: boolean }): Promise<boolean> {
+  async function readAgain(path: ThreadPathSegment[], all: boolean, found: { settled: boolean; soon: boolean }, most = all ? MOST_ROWS : LIVE_ROWS): Promise<boolean> {
     const key = pathKey(path), active = generation.current, before = store.current[key]?.data;
     if (!before) {
       if (all) await load(path);
@@ -259,7 +267,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     const first = !all && endless && atTop();
     // While the branches are still being counted, asking for more than there are makes the server look at more files.
     const wanted = rowsOf(before) + (before.pending && !before.next_cursor ? request.page_size ?? 0 : 0);
-    const next = await read(path, null, first ? request.page_size : Math.min(all ? MOST_ROWS : LIVE_ROWS, Math.max(request.page_size ?? 0, wanted)));
+    const next = await read(path, null, first ? request.page_size : Math.min(most, Math.max(request.page_size ?? 0, wanted)));
     if (active !== generation.current) return false;
     if (rulesChanged(next)) { void renew(); return false; }
     snapshot.current = String(next.meta.policy_generation);
@@ -272,10 +280,12 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       if (all || !shown || (atTop() && !busy)) return { ...pages, [key]: { data: next } };
       const { data, moved } = updateNodes(shown, next, busy);
       reordered.current ||= moved;
+      // The old place to read on from is refused, so what comes from an earlier one is read and dropped.
+      if (most === MOST_ROWS) data.next_cursor = next.next_cursor;
       return { ...pages, [key]: { ...pages[key], data } };
     });
     for (const node of store.current[key]?.data?.branches ?? [])
-      if (opened.current.has(branchId(path, node)) && !await readAgain([...path, segment(node)], all, found)) return false;
+      if (opened.current.has(branchId(path, node)) && !await readAgain([...path, segment(node)], all, found, most)) return false;
     return true;
   }
   /** After a change of rules nothing may stay as it was read, but the rows do not blink. */
@@ -295,7 +305,20 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     }
     if (active !== generation.current) return;
     renewing.current = false;
+    redraw(); // What is near the screen may be read now.
     if (!found.settled) refresh();
+  }
+  /** The list has changed so much that the server cannot go on from the old place. The rows stay, and get a new one. */
+  async function catchUp() {
+    if (renewing.current) return;
+    renewing.current = true;
+    const active = generation.current;
+    await askAgain(refused.current++);
+    if (active !== generation.current) return;
+    const done = await readAgain([], false, { settled: true, soon: false }, MOST_ROWS).catch(() => true);
+    if (!done || active !== generation.current) return;
+    renewing.current = false;
+    redraw();
   }
   useEffect(() => {
     const stop = new AbortController();

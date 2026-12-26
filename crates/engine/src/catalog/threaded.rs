@@ -612,18 +612,17 @@ impl SqliteCatalog {
             .as_deref()
             .map(|c| Cursor::parse(c, 0))
             .transpose()?;
+        // Files that were added since do not matter, but every other change does.
+        let only_grown = |c: &Cursor| {
+            c.revision == meta.catalog_revision
+                || self.thread_revisions_allow(c.revision, meta.catalog_revision)
+        };
         let found = match &cursor {
-            // Files that were added since do not matter, but every other change does.
-            Some(c)
-                if c.policy != meta.policy_generation
-                    || c.revision > meta.catalog_revision
-                    || (c.revision < meta.catalog_revision
-                        && !self.thread_revisions_allow(c.revision, meta.catalog_revision)) =>
-            {
+            Some(c) if c.policy != meta.policy_generation || c.revision > meta.catalog_revision => {
                 return Err(ContractError::StaleRevision);
             }
-            Some(c) => self.aggregates.snapshot::<Branches>(&key, c.revision),
-            None => None,
+            Some(c) if only_grown(c) => self.aggregates.snapshot::<Branches>(&key, c.revision),
+            _ => None,
         };
         let found = match found {
             Some(list) => Some(list),
@@ -645,6 +644,14 @@ impl SqliteCatalog {
                     })?
             }
         };
+        // Whoever begins to read gets a list from before the change for a while. As long as that
+        // is so, its next pages belong to it.
+        if let Some(c) = &cursor
+            && !only_grown(c)
+            && found.as_ref().map(|f| f.meta.catalog_revision) != Some(c.revision)
+        {
+            return Err(ContractError::StaleRevision);
+        }
         let offset = cursor
             .as_ref()
             .map_or(0, |c| c.rows.min(i64::MAX as u64) as i64);
