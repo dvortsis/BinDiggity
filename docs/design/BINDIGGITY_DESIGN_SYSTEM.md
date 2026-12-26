@@ -19,7 +19,7 @@ The rail groups its entries as shown below. Entries with a key keep `Alt+1`…`A
 | `Alt+3` | **Groups** | Groups | Your groups: one row per newsgroup with its state, progress, problems and files by type, plus Start or Stop and Settings; filters by state, search, sort, crawl order and how many groups are crawled at once. A row opens to Settings, Crawls and Crawl more. All crawls: every crawl and set rebuild with progress, pause/resume/cancel, retry and errors. Find groups: Add a group by name, and the list of the providers. |
 | — | **Photos**, **Videos**, **Archives** | Photos / Videos / Archives | The Discover surface preset to one content type, without the content tabs. |
 | `Alt+4` | **Saved views** | Saved views | Saved searches, Bookmarks and Virtual scopes. |
-| `Alt+5` | **Queue** | Queue | Downloads only; crawls are on Groups. Running/queued/paused/failed/completed counts, measured progress, pause/resume/cancel, retry, errors and Job Details with supplemental NZB. |
+| `Alt+5` | **Queue** | Queue | Downloads only; crawls are on Groups. Speed, time left, what is left, and the controls of the whole queue. Below it Downloading, Up next in its order, Paused, Failed and Finished, with controls for one or many and Job Details with supplemental NZB. |
 | `Alt+6` | **Downloads** | Downloads | Local copies, NZB import/export and archive lookup, Cache. |
 | `Alt+7` | **Rules** | Rules & review | Rules and Rule Preview, per-rule exceptions, Hidden files and Decision history. |
 | `Alt+8` | **Settings** | Settings | Appearance (skins, palettes, density, scale), Providers, Automation, Storage, Shortcuts and About. |
@@ -113,6 +113,9 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `pauseJob` | `POST /jobs/{jobId}/pause` | Pause queued/running job; reconcile `changed` and returned `job`. |
 | `resumeJob` | `POST /jobs/{jobId}/resume` | Resume paused job. |
 | `cancelJob` | `POST /jobs/{jobId}/cancel` | Confirm Cancel Job for a queued/running/paused job. |
+| `getDownloadQueue` | `GET /downloads/queue` | Speed, history, connections and settings of the queue. Read every second on Queue while something downloads, and every 2.5 seconds elsewhere for the bottom bar. |
+| `pauseDownloadQueue`, `resumeDownloadQueue`, `setDownloadsAtOnce` | `POST /downloads/queue/pause`, `/resume`, `/at-once` | The answer is the new state of the queue. |
+| `moveDownloads`, `startDownloadNow`, `changeDownloads`, `clearDownloads` | `POST /downloads/queue/move`, `/start`, `/change`, `/clear` | For one row, the selection or a whole section. Cancel asks first when something was already fetched. |
 | `listDownloads` | `GET /downloads` | Read `local_copies` for Local copies and `jobs` for Queue. Deduplicate by `job_id` in combined summaries. |
 | `enqueueDownload` | `POST /downloads` | Download a file from Browse, member preview or Viewer. Optional advanced `dest_rel_path`. A file with an unchanged finished copy at its destination gets no job; the receipt lists it in `already_downloaded` and the status says so. |
 | `enqueueManifestDownload` | `POST /downloads` | Queue Manifest Downloads using the frozen `manifest_id`. Show returned jobs. |
@@ -380,7 +383,8 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | List | `.member-list`, `.inventory-row` | Rows divided by one line, not a card for each item. |
 | Settings, one per line | `.setting-rows`, `.setting-row` | The name and what it does on the left, its control on the right. Below 14rem of room the control moves under the text. |
 | Your groups | `.group-main`, `GroupRow` | Name, state, files by type and buttons in columns that line up from row to row. A narrow window puts them below each other. An open row and its panel share one frame. |
-| Jobs | `JobList`, `.job-row` | The same rows for downloads in Queue and crawls in Groups. |
+| Jobs | `JobList`, `.job-row` | Crawls and set rebuilds in Groups. |
+| Download queue | `DownloadQueue`, `.download-row` | The figures and controls of the queue, and its rows in the order in which they are downloaded. |
 | Values | `.fact-table`, `.stat-grid` | Label and value in aligned columns with tabular numerals. |
 | Menu bar | `.page-bar`, `.query-controls` | Title, tabs and filters of a results page stay while `main` scrolls. `--page-bar-height` on `main` is their height, for anything that sticks below them. |
 | Icon menus | `IconMenu`, `MenuChoices` | The same controls in the bar at the very top, while the menu bar is collapsed. A new control is written once in `QueryControls` and placed in both. |
@@ -590,7 +594,7 @@ While the document is visible and authenticated, poll `listJobs()` **every 5 sec
 
 | Sub-view | Interaction | Edge-case validation |
 |---|---|---|
-| Queue, and Groups → All crawls | Queue shows `file_retrieve` and `file_download`. All crawls shows `header_crawl` and `grouping_refresh`, with the provider and what each crawl reads. Both use `JobList`: job ID, state, attempts, times, progress and errors. Queued/running allow Pause or Cancel; paused allows Resume or Cancel. | Succeeded/failed/cancelled are terminal in these controls. Respect `changed:false`. Preserve focus in a refreshed row. A background poll must not overwrite a newer mutation response. |
+| Queue, and Groups → All crawls | Queue shows `file_retrieve` and `file_download`. All crawls shows `header_crawl` and `grouping_refresh`, with the provider and what each crawl reads. Queue uses `DownloadQueue` and All crawls `JobList`: job ID, state, attempts, times, progress and errors. Queued/running allow Pause or Cancel; paused allows Resume or Cancel. | Succeeded/failed/cancelled are terminal in these controls. Respect `changed:false`. Preserve focus in a refreshed row. A background poll must not overwrite a newer mutation response. |
 | Local copies | Managed path, file and copy IDs, bytes, verified time, hash and state. Copy deletion and metadata purge use different identities and named confirmations. | Distinguish multiple copies of one file. Server refusal remains visible. Refresh before claiming removal on ambiguous outcomes. |
 | NZB intake | Choose several `.nzb` files, drop them anywhere in the window, or paste text. A drop shows an overlay on the canvas and opens this view. Each file is a row with its file count and size, and a Contents disclosure with segments, unknown sizes, overlaps and per-file facts. **Import** and **Import all** are explicit. An imported row links to the newsgroup that lists its files and says when it is not followed. A newsgroup is added to the catalog, unfollowed, when no named one is listed. | At most 20 files at once. Other file types and files already listed are named and skipped. Each file has its own request, so a bad one never blocks the rest. The list survives a visit to another section. Never infer missing byte sizes. Drops are refused while a dialog is open. |
 | NZB export | Enable for explicit file IDs, return XML in labeled read-only field, show returned file count and offer **Save .nzb file** with `bindiggity-export.nzb`. From the bar of the selected files or the menu of a set, the export runs in a row between the page and the footer (`NzbExportTray`) with **Cancel**, on every page. It saves the file when it is ready, and asks first when parts are missing. The bar stays usable. | Set projections require resolved files. Exported XML is data. One export at a time: a new one replaces the last. |

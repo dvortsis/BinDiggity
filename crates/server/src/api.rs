@@ -292,6 +292,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(
             crate::accounts_api::routes()
                 .merge(crate::library_api::routes())
+                .merge(crate::download_queue::routes())
                 .route_layer(axum::middleware::from_fn_with_state(
                     state.clone(),
                     authenticate_request,
@@ -2078,6 +2079,7 @@ async fn job_transition(
             "job_updated",
             json!({ "job_id": job.job_id, "state": job.state }),
         );
+        state.jobs_runner.notify();
     }
     json_ok(json!({ "changed": changed, "job": job }))
 }
@@ -3483,7 +3485,8 @@ async fn update_profile(
     for pool in s.media_coordinator.pools() {
         pool.set_connection_limit(limits.max_connections_per_provider as usize);
     }
-    s.jobs_runner.notify();
+    // The last choice counts, wherever it was made.
+    s.jobs_runner.forget_downloads_at_once()?;
     profile_dto(name, limits)
 }
 

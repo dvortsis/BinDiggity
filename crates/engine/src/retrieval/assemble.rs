@@ -14,7 +14,7 @@ use crate::storage::{
 use bindiggity_contracts::{ContractError, FailureClass, FileId};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -66,6 +66,9 @@ type Finished = (PartJob, Result<Outcome, SegmentError>, bool);
 struct Sink {
     file: Arc<File>,
     free_limit: u64,
+    /// Bytes written so far. Known a little sooner than the parts are recorded, so that the
+    /// progress moves on with every article.
+    written: AtomicU64,
     state: Mutex<SinkState>,
 }
 
@@ -131,6 +134,7 @@ impl Sink {
                 format_args!("cannot write the download: {err}"),
             ));
         }
+        self.written.fetch_add(end - start, Ordering::Release);
         Ok(Outcome::Stored(Stored {
             start,
             extent: Some(StagedExtent {
@@ -357,6 +361,7 @@ impl Assembly<'_> {
         let sink = Arc::new(Sink {
             file: stage.file(),
             free_limit: free.saturating_sub(FREE_RESERVE).saturating_add(covered),
+            written: AtomicU64::new(covered),
             state: Mutex::new(SinkState {
                 size: stage.size(),
                 claimed: stage.extents().iter().map(|(&s, e)| (s, e.end)).collect(),
@@ -413,6 +418,14 @@ impl Assembly<'_> {
             }
         }
 
+        // What is on the disk, recorded or not.
+        let so_far = |progress: DownloadProgress| DownloadProgress {
+            bytes_done: progress
+                .bytes_done
+                .max(sink.written.load(Ordering::Acquire)),
+            ..progress
+        };
+        let mut reported = run.progress.bytes_done;
         let mut overlaps = Vec::new();
         let mut transient_run = 0;
         let mut stop = None;
@@ -438,6 +451,11 @@ impl Assembly<'_> {
                         lanes_running.abort_all();
                         self.checkpoint(stage, &mut run).await?;
                         return Err(ContractError::Persistence("cancelled by user".into()));
+                    }
+                    let progress = so_far(run.progress);
+                    if progress.bytes_done > reported {
+                        reported = progress.bytes_done;
+                        (run.report)(progress);
                     }
                     if run.last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                         self.checkpoint(stage, &mut run).await?;
@@ -480,7 +498,9 @@ impl Assembly<'_> {
                     }
                 }
             }
-            (run.report)(run.progress);
+            let progress = so_far(run.progress);
+            reported = progress.bytes_done;
+            (run.report)(progress);
             if run.unsaved_bytes >= CHECKPOINT_BYTES {
                 self.checkpoint(stage, &mut run).await?;
             }

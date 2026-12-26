@@ -2,6 +2,7 @@
 
 use crate::api::{AppState, files_changed, sync_policy};
 use crate::connections::NetworkWaits;
+use crate::download_queue::TransferMeter;
 use crate::failure_text;
 use crate::sse::EventBus;
 use crate::stuck_jobs::Pulses;
@@ -336,6 +337,8 @@ pub struct JobRunner {
     waits: Mutex<NetworkWaits>,
     /// Which running network jobs move on.
     pulses: Mutex<Pulses>,
+    /// What downloads bring in.
+    meter: Mutex<TransferMeter>,
     /// Jobs whose task has not ended yet, whatever their durable state says.
     active: Mutex<HashMap<JobId, JobKind>>,
     /// No job is claimed while the catalog cannot be written.
@@ -389,6 +392,9 @@ fn download_mark(progress: DownloadProgress) -> crate::stuck_jobs::Mark {
     [progress.bytes_done, done, missing]
 }
 
+/// Longer than it takes until finished parts are recorded.
+const LASTING_RUN_SECS: f64 = 15.0;
+
 fn is_repair(job: &DurableJob) -> bool {
     serde_json::from_str::<DownloadRequest>(&job.payload_json).is_ok_and(|req| req.repair)
 }
@@ -419,6 +425,7 @@ impl JobRunner {
             cancels: Mutex::new(HashMap::new()),
             waits: Mutex::default(),
             pulses: Mutex::default(),
+            meter: Mutex::default(),
             active: Mutex::default(),
             held: AtomicBool::new(false),
             removals: Mutex::default(),
@@ -440,6 +447,15 @@ impl JobRunner {
 
     pub(crate) fn pulses(&self) -> std::sync::MutexGuard<'_, Pulses> {
         self.pulses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn meter(&self) -> std::sync::MutexGuard<'_, TransferMeter> {
+        self.meter.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether no job may start, because the catalog cannot be written.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
     }
 
     pub(crate) fn cancels(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, Arc<CancelSignal>>> {
@@ -723,7 +739,7 @@ impl JobRunner {
         Ok(held)
     }
 
-    fn requeue_running(&self, kinds: &[JobKind]) -> Result<usize, ContractError> {
+    pub(crate) fn requeue_running(&self, kinds: &[JobKind]) -> Result<usize, ContractError> {
         let _guard = self.transition();
         let mut requeued = 0;
         for job in JobStore(&self.catalog).list()? {
@@ -863,8 +879,13 @@ impl JobRunner {
                     let waiting = JobStore(&catalog).crawls_without_a_place(places, &busy)?;
                     busy.extend(waiting);
                 }
-                let slots = coordinator.get_profile()?.1.max_concurrent_downloads as usize;
-                if can_download && running(JobKind::FileDownload) < slots {
+                let queue = JobStore(&catalog).queue_settings()?;
+                let profile = coordinator.get_profile()?.1;
+                let slots = queue.at_once.unwrap_or(profile.max_concurrent_downloads) as usize;
+                if can_download
+                    && !queue.is_paused(crate::automation::now())
+                    && running(JobKind::FileDownload) < slots
+                {
                     runnable_kinds.push(JobKind::FileDownload);
                 }
             }
@@ -890,6 +911,7 @@ impl JobRunner {
         }
         let ended = task.await;
         self.end_pulse(id);
+        self.meter().ended(id);
         let result = match ended {
             Ok(result) => result,
             Err(err) => {
@@ -970,6 +992,7 @@ impl JobRunner {
         let job_id = job.job_id;
         let mut last_emit: Option<Instant> = None;
         let mut latest = DownloadProgress::default();
+        let mut lasting = false;
         // The download watches the flag itself, so that a pause or shutdown still
         // records the parts that are already on disk.
         let result = download_and_publish_cancellable(
@@ -983,7 +1006,15 @@ impl JobRunner {
                 cancel: signal,
                 report: &mut |progress| {
                     latest = progress;
-                    self.download_moved(job_id, progress);
+                    let ran = self.download_moved(job_id, progress);
+                    // It got further than any run that ended with the application itself, so
+                    // only ends that follow each other quickly count against the job.
+                    if !lasting && ran.is_some_and(|secs| secs > LASTING_RUN_SECS) {
+                        lasting = true;
+                        if let Err(err) = JobStore(&self.catalog).restart_attempts(job_id) {
+                            tracing::warn!(job_id = %job_id, error = %err, "unable to restart the attempts");
+                        }
+                    }
                     if last_emit.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
                         return;
                     }
@@ -1037,6 +1068,7 @@ impl JobRunner {
             signal,
             &mut |progress| {
                 self.beat(job_id, download_mark(progress), true);
+                self.meter().moved(job_id, progress);
                 if last_emit.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                     last_emit = Some(Instant::now());
                     self.report_download(job_id, progress);
@@ -1048,7 +1080,7 @@ impl JobRunner {
     }
 
     /// Reclaims the staged parts of a download that is not going to continue.
-    fn discard_partial(&self, job: &DurableJob) {
+    pub(crate) fn discard_partial(&self, job: &DurableJob) {
         let Ok(req) = serde_json::from_str::<DownloadRequest>(&job.payload_json) else {
             return;
         };
@@ -1064,10 +1096,12 @@ impl JobRunner {
         }
     }
 
-    fn download_moved(&self, job_id: JobId, progress: DownloadProgress) {
+    /// Returns for how many seconds the download has run, once this run got something new.
+    fn download_moved(&self, job_id: JobId, progress: DownloadProgress) -> Option<f64> {
         let ended = progress.parts_done + progress.parts_missing;
         let finishing = progress.parts_total > 0 && ended >= progress.parts_total;
         self.beat(job_id, download_mark(progress), finishing);
+        self.meter().moved(job_id, progress)
     }
 
     fn report_download(&self, job_id: JobId, progress: DownloadProgress) {
@@ -1361,8 +1395,12 @@ impl JobRunner {
                     files_changed(&state);
                 }
                 let completed = !flag.load(Ordering::Acquire) && store.complete(id)?;
+                // Known for sure only now, also for a file that was there already.
+                let size = payload["byte_size"].as_i64().filter(|&size| size > 0);
                 if completed {
-                    if let Some(current) = store.get(id)?
+                    if let Some(size) = size {
+                        store.update_progress(id, size, Some(size))?;
+                    } else if let Some(current) = store.get(id)?
                         && let Some(total) = current.progress_total.filter(|&t| t > 0)
                     {
                         if current.progress_done < total {

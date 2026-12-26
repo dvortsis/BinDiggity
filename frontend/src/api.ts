@@ -48,6 +48,10 @@ import type {
   GroupRemovalPlanDto,
   JobKind,
   LocalCopyDto,
+  DownloadQueueDto,
+  JobState,
+  QueueAction,
+  QueuePlace,
   AboutDto,
   DownloadLocationDto,
   MemberExpr,
@@ -580,6 +584,45 @@ export class ApiClient {
 
   enqueueDownload(fileId: DecimalId, destRelPath?: string): Promise<DownloadReceiptDto> {
     return this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath });
+  }
+
+  // ---- The download queue ----
+
+  getDownloadQueue(): Promise<DownloadQueueDto> {
+    return this.request("GET", "/api/v1/downloads/queue");
+  }
+
+  /** Without a number of minutes, the queue stays paused until it is resumed. */
+  pauseDownloadQueue(minutes?: number): Promise<DownloadQueueDto> {
+    return this.request("POST", "/api/v1/downloads/queue/pause", { minutes });
+  }
+
+  resumeDownloadQueue(): Promise<DownloadQueueDto> {
+    return this.request("POST", "/api/v1/downloads/queue/resume", {});
+  }
+
+  setDownloadsAtOnce(downloads: number): Promise<DownloadQueueDto> {
+    return this.request("POST", "/api/v1/downloads/queue/at-once", { downloads });
+  }
+
+  /** Moves downloads that are open. They keep the order they have among each other. */
+  moveDownloads(jobIds: readonly DecimalId[], to: QueuePlace): Promise<{ changed: boolean }> {
+    return this.request("POST", "/api/v1/downloads/queue/move", { job_ids: jobIds, to });
+  }
+
+  /** Puts a download first, and makes room for it if all places are taken. */
+  startDownloadNow(jobId: DecimalId): Promise<{ changed: boolean }> {
+    return this.request("POST", "/api/v1/downloads/queue/start", { job_id: jobId });
+  }
+
+  /** Returns how many downloads it changed. The others were in a state that the action does not fit. */
+  changeDownloads(jobIds: readonly DecimalId[], action: QueueAction): Promise<{ changed: number }> {
+    return this.request("POST", "/api/v1/downloads/queue/change", { job_ids: jobIds, action });
+  }
+
+  /** Takes ended downloads off the list, all of them or only those named. Files on the disk stay. */
+  clearDownloads(states: readonly JobState[], jobIds?: readonly DecimalId[]): Promise<{ cleared: number }> {
+    return this.request("POST", "/api/v1/downloads/queue/clear", { states, job_ids: jobIds });
   }
 
   /** Checks whether PAR2 data can complete a file. Fetches a small recovery file if none is cached. */

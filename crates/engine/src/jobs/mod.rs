@@ -7,14 +7,15 @@ pub(crate) mod date_search;
 pub mod group_crawl;
 mod header_text;
 pub mod numbering;
+pub mod queue;
 pub mod schedule;
 pub use crawl::{parse_binary_subject, parse_rfc5322_date_utc as parse_rfc5322_date};
 #[cfg(test)]
 mod tests;
 
-use crate::catalog::SqliteCatalog;
-use bindiggity_contracts::{ContractError, FailureClass, JobId};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use crate::catalog::{SqliteCatalog, posted_bytes};
+use bindiggity_contracts::{ContractError, FailureClass, FileId, JobId};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 fn persistence(err: impl std::fmt::Display) -> ContractError {
@@ -131,6 +132,8 @@ pub struct DurableJob {
     pub updated_at_utc: i64,
     /// Jobs with a higher priority start first. New jobs have 0.
     pub priority: i64,
+    /// Downloads of the same priority start in this order, the lowest first.
+    pub queue_rank: i64,
 }
 
 fn read_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DurableJob> {
@@ -173,10 +176,11 @@ fn read_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DurableJob> {
         created_at_utc: r.get(11)?,
         updated_at_utc: r.get(12)?,
         priority: r.get(13)?,
+        queue_rank: r.get(14)?,
     })
 }
 
-const JOB_SELECT_COLS: &str = "job_id,kind,state,payload_json,dedupe_key,attempts,max_attempts,failure_class,last_error,progress_done,progress_total,created_at_utc,updated_at_utc,priority";
+const JOB_SELECT_COLS: &str = "job_id,kind,state,payload_json,dedupe_key,attempts,max_attempts,failure_class,last_error,progress_done,progress_total,created_at_utc,updated_at_utc,priority,coalesce(queue_rank,job_id)";
 
 pub struct JobStore<'a>(pub &'a SqliteCatalog);
 
@@ -212,6 +216,27 @@ fn validate_job_target(
         return Err(ContractError::InvalidQuery(format!("unknown {key} {id}")));
     }
     Ok(())
+}
+
+/// About how much a download will fetch, so that the queue can tell how much waits. The first
+/// part of the file has the exact size.
+fn size_to_expect(db: &Connection, payload_json: &str) -> Result<Option<i64>, ContractError> {
+    let found: Option<(i64, Option<i64>)> = db
+        .query_row(
+            "SELECT file_id,known_bytes FROM files WHERE file_id=CAST(?1->>'file_id' AS INTEGER)",
+            [payload_json],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(persistence)?;
+    let Some((id, known)) = found else {
+        return Ok(None);
+    };
+    let size = match (known, FileId::new(id)) {
+        (None, Some(id)) => posted_bytes(db, id)?,
+        _ => known,
+    };
+    Ok(size.filter(|&bytes| bytes > 0))
 }
 
 impl<'a> JobStore<'a> {
@@ -255,15 +280,21 @@ impl<'a> JobStore<'a> {
         {
             return JobId::new(existing).ok_or_else(|| persistence("invalid job_id"));
         }
+        let total = if kind == JobKind::FileDownload {
+            size_to_expect(&tx, payload_json)?
+        } else {
+            None
+        };
         tx.execute(
-            "INSERT INTO durable_jobs(kind,state,payload_json,dedupe_key,attempts,max_attempts,progress_done,created_at_utc,updated_at_utc,priority)
-             VALUES(?1,'queued',?2,?3,0,?4,0,unixepoch(),unixepoch(),?5)",
+            "INSERT INTO durable_jobs(kind,state,payload_json,dedupe_key,attempts,max_attempts,progress_done,created_at_utc,updated_at_utc,priority,progress_total)
+             VALUES(?1,'queued',?2,?3,0,?4,0,unixepoch(),unixepoch(),?5,?6)",
             params![
                 kind.as_str(),
                 payload_json,
                 dedupe_key,
                 max_attempts,
-                priority
+                priority,
+                total
             ],
         )
         .map_err(persistence)?;
@@ -296,7 +327,7 @@ impl<'a> JobStore<'a> {
             .execute(
                 "UPDATE durable_jobs
                  SET state='failed', failure_class='internal_persistence',
-                     last_error='interrupted after max attempts', updated_at_utc=unixepoch()
+                     last_error='BinDiggity ended unexpectedly several times while this was running. Retry it to go on.', updated_at_utc=unixepoch()
                  WHERE state='running' AND attempts >= max_attempts",
                 [],
             )
@@ -364,7 +395,7 @@ impl<'a> JobStore<'a> {
             let ids: Vec<_> = busy.iter().map(|id| id.get().to_string()).collect();
             sql.push_str(&format!(" AND job_id NOT IN ({})", ids.join(",")));
         }
-        sql.push_str(" ORDER BY priority DESC, job_id LIMIT 1");
+        sql.push_str(&format!(" ORDER BY {} LIMIT 1", queue::QUEUE_ORDER));
         let next: Option<(i64, String, i64)> = tx
             .query_row(&sql, rusqlite::params_from_iter(names), |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -396,6 +427,7 @@ impl<'a> JobStore<'a> {
         Ok(Some(job))
     }
 
+    /// Without a `total`, the one from before stays.
     pub fn update_progress(
         &self,
         job_id: JobId,
@@ -409,7 +441,7 @@ impl<'a> JobStore<'a> {
             .lock()?
             .conn
             .execute(
-                "UPDATE durable_jobs SET progress_done=?2, progress_total=?3, updated_at_utc=unixepoch() WHERE job_id=?1",
+                "UPDATE durable_jobs SET progress_done=?2, progress_total=coalesce(?3,progress_total), updated_at_utc=unixepoch() WHERE job_id=?1",
                 params![job_id.get(), done, total],
             )
             .map_err(persistence)?;
@@ -510,8 +542,9 @@ impl<'a> JobStore<'a> {
         } else {
             validate_job_target(&tx, kind, &payload)?;
         }
+        // A failed download goes on from its finished parts. A cancelled one gave them up.
         let changed=tx.execute("UPDATE durable_jobs SET state='queued', attempts=0, failure_class=NULL,
-            last_error=NULL, progress_done=0, updated_at_utc=unixepoch()
+            last_error=NULL, progress_done=iif(kind='file_download' AND state='failed',progress_done,0), updated_at_utc=unixepoch()
             WHERE job_id=? AND NOT EXISTS (
                 SELECT 1 FROM durable_jobs active WHERE active.dedupe_key=durable_jobs.dedupe_key AND active.state IN ('queued','running','paused'))",
             [job_id.get()]).map_err(persistence)?;
@@ -676,11 +709,12 @@ impl<'a> JobStore<'a> {
             .map_err(persistence)
     }
 
+    /// All jobs except those that the user took off the list.
     pub fn list(&self) -> Result<Vec<DurableJob>, ContractError> {
         let handle = self.0.checkout_reader()?;
         let mut stmt = handle
             .prepare(&format!(
-                "SELECT {JOB_SELECT_COLS} FROM durable_jobs ORDER BY job_id"
+                "SELECT {JOB_SELECT_COLS} FROM durable_jobs WHERE cleared=0 ORDER BY job_id"
             ))
             .map_err(persistence)?;
         let rows = stmt.query_map([], read_job_row).map_err(persistence)?;

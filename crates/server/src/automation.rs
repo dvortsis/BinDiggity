@@ -125,6 +125,11 @@ fn evaluate_watches(state: &AppState) -> Result<(), ContractError> {
     Ok(())
 }
 
+/// Tells open pages to read the jobs again, after a change of many at once.
+pub(crate) fn jobs_changed(state: &AppState) {
+    state.events.publish("job_updated", json!({}));
+}
+
 pub(crate) fn jobs_running(state: &AppState) -> Result<bool, ContractError> {
     state.catalog.with_reader(|db| {
         db.query_row(

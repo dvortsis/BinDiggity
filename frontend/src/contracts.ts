@@ -649,9 +649,47 @@ export interface DurableJobDto {
   progress_total: number | null;
   /** -1 low, 0 normal, 1 high. */
   priority?: number;
+  /** The place of a download among those of the same priority. The lowest one comes first. */
+  queue_rank?: number;
   created_at_utc: number;
   updated_at_utc: number;
 }
+
+/** Why no download starts at the moment. */
+export type QueueHold = "offline" | "pause_all" | "paused" | "quiet_hours" | "catalog" | "no_provider" | "unreachable";
+
+/** What the running downloads bring in, and the settings of the queue. */
+export interface DownloadQueueDto {
+  now_utc: number;
+  paused: boolean;
+  /** When the pause ends by itself. */
+  paused_until_utc: number | null;
+  /** How many downloads run side by side. */
+  at_once: number;
+  hold: QueueHold | null;
+  connections: { active: number; limit: number };
+  /** The limit for all network work together, in bytes a second. */
+  speed_limit: number | null;
+  /** Null while nothing runs, and until it is measured. */
+  bytes_per_sec: number | null;
+  /** The speeds up to now, oldest first. */
+  history: number[];
+  history_step_secs: number;
+  /** What came in since the application started. */
+  session_bytes: number;
+  /** The running downloads, by job. */
+  jobs: Record<DecimalId, DownloadFiguresDto>;
+}
+export interface DownloadFiguresDto {
+  bytes_per_sec: number | null;
+  bytes_done: number;
+  bytes_total: number | null;
+  parts_done: number;
+  parts_total: number;
+  parts_missing: number;
+}
+export type QueuePlace = "first" | "last" | { before: DecimalId };
+export type QueueAction = "pause" | "resume" | "cancel" | "retry";
 
 // ---- Phase 5: policies, NZB/archives, workflow, storage/backups, settings ----
 
