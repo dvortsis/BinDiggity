@@ -112,6 +112,77 @@ fn saved_search_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedSearchR
 
 /// How many rows of an index an analysis looks at for one table, about.
 const ANALYZED_ROWS: u32 = 400;
+/// Larger tables are not analyzed, because SQLite counts every entry of their indexes for that.
+const MOST_COUNTED: i64 = if cfg!(test) { 1_500 } else { 200_000 };
+/// An index with fewer different values than this gets more rows for each when its table grows,
+/// such as one for newsgroups. Others get more values.
+const FEW_VALUES: i64 = 1_000;
+
+/// The number of rows, or `most` if there are more.
+fn count_up_to(conn: &Connection, table: &str, most: i64) -> rusqlite::Result<i64> {
+    let rows = format!("SELECT count(*) FROM (SELECT 1 FROM \"{table}\" LIMIT ?1)");
+    conn.query_row(&rows, [most], |row| row.get(0))
+}
+
+/// Statistics of a large table for its present size. Reads a handful of pages.
+fn adapt_statistics(conn: &mut Connection, table: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let known: Vec<(i64, String)> = tx
+        .prepare("SELECT rowid,stat FROM sqlite_stat1 WHERE tbl=?1")?
+        .query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let has_rowids: bool = tx.query_row(
+        "SELECT NOT wr FROM pragma_table_list WHERE schema='main' AND name=?1",
+        [table],
+        |row| row.get(0),
+    )?;
+    // Close enough, although some rows were removed.
+    let last_row: Option<i64> = has_rowids
+        .then(|| {
+            let last_row = format!("SELECT max(rowid) FROM \"{table}\"");
+            tx.query_row(&last_row, [], |row| row.get(0))
+        })
+        .transpose()?;
+    for (id, stat) in known {
+        let mut words = stat.split(' ');
+        let Some(before) = words.next().and_then(|n| n.parse::<i64>().ok()) else {
+            continue;
+        };
+        let before = before.max(1);
+        let now = match last_row {
+            Some(last) => last,
+            // Its size has changed at least tenfold, or it would not be here.
+            None => match count_up_to(&tx, table, before / 10 + 1)? {
+                all if all <= before / 10 => all,
+                _ => before.saturating_mul(10),
+            },
+        };
+        let mut adapted = now.to_string();
+        for word in words {
+            // The numbers of rows with the same value are followed by words for special cases.
+            let word = match word.parse::<i64>() {
+                Ok(same) if same > 1 && before / same < FEW_VALUES => {
+                    let same = i128::from(same) * i128::from(now) / i128::from(before);
+                    same.max(1).to_string()
+                }
+                _ => word.to_owned(),
+            };
+            adapted.push(' ');
+            adapted.push_str(&word);
+        }
+        tx.execute(
+            "UPDATE sqlite_stat1 SET stat=?2 WHERE rowid=?1",
+            params![id, adapted],
+        )?;
+    }
+    let samples = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat4')";
+    if tx.query_row(samples, [], |row| row.get(0))? {
+        tx.execute("DELETE FROM sqlite_stat4 WHERE tbl=?1", [table])?;
+    }
+    // Only loads the statistics again.
+    tx.execute_batch("ANALYZE sqlite_schema")?;
+    tx.commit()
+}
 
 const SAVED_SEARCH_COLUMNS: &str =
     "search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json";
@@ -761,9 +832,10 @@ impl SqliteCatalog {
     /// Renews the statistics for the query planner of tables that have grown or shrunk tenfold.
     /// Nothing can be written meanwhile, so each table is a short step of its own.
     ///
-    /// `PRAGMA optimize` alone reads such a table and its indexes from end to end. For a table
-    /// without an index it does so whatever the limit, only to count the rows, and that kept
-    /// everything else waiting for a quarter of an hour. Those tables are left out.
+    /// SQLite counts all entries of a table's indexes for this, whatever the analysis limit, and
+    /// of a table without an index all rows. That kept everything else waiting for minutes, and a
+    /// crawl that had read its last post did not end. So from a certain size on, what is known
+    /// from when the table was smaller is only adapted to its new size.
     pub fn optimize_catalog(&self) -> Result<(), ContractError> {
         let due = {
             let handle = self.lock()?;
@@ -778,13 +850,23 @@ impl SqliteCatalog {
         };
         for statement in due {
             let table = statement.rsplit('"').nth(1).unwrap_or_default();
-            let handle = self.lock_after_others()?;
-            let indexed: bool = handle
+            let mut handle = self.lock_after_others()?;
+            let shadow: bool = handle
                 .conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1))")
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_list
+                     WHERE schema='main' AND name=?1 AND type='shadow')",
+                )
                 .and_then(|mut stmt| stmt.query_row([table], |row| row.get(0)))
                 .map_err(persistence)?;
-            if indexed {
+            if shadow {
+                // The search index asks its tables in a fixed way.
+                continue;
+            }
+            let rows = count_up_to(&handle.conn, table, MOST_COUNTED + 1).map_err(persistence)?;
+            if rows > MOST_COUNTED {
+                adapt_statistics(&mut handle.conn, table).map_err(persistence)?;
+            } else {
                 handle
                     .conn
                     .execute_batch(&format!(
@@ -1245,7 +1327,28 @@ mod tests {
             .unwrap();
         cat.optimize_catalog().unwrap();
         assert!(statistics("file_segments").iter().all(|s| s != "5 1"));
-        assert_eq!(statistics("articles"), ["5"], "it has no index");
+        assert_eq!(statistics("articles"), ["500"]);
+
+        // Now they are large.
+        let posts = crate::catalog::generate_synthetic_corpus(1000, 3000);
+        cat.ingest_batch(&posts).unwrap();
+        cat.lock()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "UPDATE sqlite_stat1 SET stat='200 100 1' WHERE tbl='article_locations'
+                     AND idx LIKE 'sqlite_autoindex%';
+                 UPDATE sqlite_stat1 SET stat='200' WHERE tbl='articles';
+                 ANALYZE sqlite_schema;",
+            )
+            .unwrap();
+        cat.optimize_catalog().unwrap();
+        let articles: i64 = statistics("articles")[0].parse().unwrap();
+        assert!(articles >= 3000);
+        // An index with few newsgroups has more posts for each, but every number only once.
+        let locations = statistics("article_locations");
+        let expected = format!("{articles} {} 1", articles / 2);
+        assert!(locations.contains(&expected), "{locations:?}");
     }
 
     #[test]

@@ -701,6 +701,13 @@ pub(super) fn open_configured_catalog(
         config.checkpoint_bytes / config.page_size,
     )
     .map_err(super::repository::persistence)?;
+    // A log that grew during a long read gives its space back when it begins anew.
+    conn.pragma_update(
+        None,
+        "journal_size_limit",
+        8 * i64::from(config.checkpoint_bytes),
+    )
+    .map_err(super::repository::persistence)?;
     let runtime = verify_sqlite_runtime(&conn)?;
     super::grouped::register_functions(&conn).map_err(super::repository::persistence)?;
 

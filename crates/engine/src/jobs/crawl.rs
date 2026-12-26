@@ -1184,6 +1184,10 @@ impl<'a> Writer<'a> {
         if self.commits.is_multiple_of(32) {
             self.db.coalesce_adjacent_crawl_ranges(self.epoch)?;
         }
+        // While a table is small. Its statistics cannot be made later, see `optimize_catalog`.
+        if self.commits.is_power_of_two() {
+            self.db.optimize_catalog()?;
+        }
         Ok((done, summary))
     }
 }
@@ -2088,7 +2092,6 @@ impl CrawlSession<'_> {
             .call(move |w| {
                 if w.commits > 0 {
                     w.db.coalesce_adjacent_crawl_ranges(w.epoch)?;
-                    w.db.optimize_catalog()?;
                 }
                 if !options.then_older {
                     return Ok(None);

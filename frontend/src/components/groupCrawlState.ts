@@ -118,7 +118,9 @@ export function groupCrawlState(group: NewsgroupDto, jobs: readonly DurableJobDt
   const quiet = (text: string) => problem ? say("Problem", "failed", text) : say("", undefined, text);
   const wait = (reason = "") => say(reason ? "Waiting" : TURN, "queued", reason);
 
-  if (running.length) return say("Crawling", "running", queued.length ? `${plural(queued.length, "crawl")} waiting` : "");
+  // The last posts are being stored, or another write to the catalog has to end first.
+  const allRead = !!progress?.total && progress.done >= progress.total;
+  if (running.length) return say(allRead ? "Finishing" : "Crawling", "running", queued.length ? `${plural(queued.length, "crawl")} waiting` : "");
   if (queued.length) return wait(hold && HOLDS_ALL.includes(hold) ? SCAN_HOLDS[hold]
     : queued.every(job => job.failure_class === "transient_remote") ? jobFailureText(queued[0]) : "");
   if (stop) return say("Stopped", "paused", stop.until_utc === null ? "" : `Until ${formatUtc(stop.until_utc)}`);
