@@ -80,6 +80,10 @@ impl Notes {
     }
 
     /// For files that are gone or blocked.
+    pub fn files(&self) -> Vec<FileId> {
+        self.state().waiting.keys().copied().collect()
+    }
+
     pub fn forget(&self, matches: impl Fn(FileId) -> bool) {
         self.state().waiting.retain(|&id, _| !matches(id));
     }

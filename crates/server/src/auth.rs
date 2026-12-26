@@ -65,7 +65,7 @@ struct AuthInner {
     recent_login_failures: Vec<Instant>,
     blocked_files: HashSet<FileId>,
     policy_sync_failed: bool,
-    /// Present until all blocked files are known.
+    /// Present unless all blocked files are known.
     rules: Option<Arc<RuleCheck>>,
 }
 
@@ -241,10 +241,9 @@ impl AuthManager {
         })
     }
 
-    /// Finding every blocked file can mean reading the whole catalog, which takes minutes on a
-    /// slow drive. Until [`Self::replace_blocked_files`] brings them, `is_blocked` decides about
-    /// each file that is asked for, from the same rules. A file counts as blocked when it
-    /// answers `None`.
+    /// Finding every blocked file means reading the whole catalog, which takes minutes for a
+    /// large one. So `is_blocked` decides about each file that is asked for. A file counts as
+    /// blocked when it answers `None`. [`Self::replace_blocked_files`] ends this.
     pub fn check_each_file(
         &self,
         is_blocked: impl Fn(FileId) -> Option<bool> + Send + Sync + 'static,

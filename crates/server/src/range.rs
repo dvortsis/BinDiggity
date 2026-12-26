@@ -9,7 +9,7 @@ use bindiggity_contracts::FileId;
 use bindiggity_engine::retrieval::reader::MediaReader;
 use bytes::Bytes;
 use futures_core::Stream;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
@@ -82,6 +82,11 @@ impl MediaRegistry {
             .write()
             .expect("media registry lock")
             .insert(file_id, MediaEntry::Unavailable);
+    }
+
+    pub fn files(&self) -> BTreeSet<FileId> {
+        let entries = self.entries.read().expect("media registry lock");
+        entries.keys().copied().collect()
     }
 
     pub fn evict(&self, file_id: FileId) {

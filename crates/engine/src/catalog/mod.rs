@@ -71,7 +71,7 @@ pub use rejoin::{RejoinLimit, RejoinStep};
 pub use repository::{
     CATALOG_BUSY, CheckpointMetrics, CrawlCandidate, DedicatedReader, FileSegmentRef, LocalCopyRow,
     NewsgroupRow, PooledReader, ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow,
-    SelectionStats, SqliteCatalog,
+    SelectionStats, SqliteCatalog, Write,
 };
 pub(crate) use repository::{
     allocate_file_id, current_manifest_action, file_id_floor, list_nzb_newsgroup,

@@ -231,7 +231,8 @@ async fn policy_sync_from_concurrent_requests_and_completed_refresh() {
     let id = FileId(10);
     s.catalog.record_personal_block(id).unwrap();
     s.media.insert_bytes(id, vec![42]);
-    assert!(!s.auth.is_file_blocked(id));
+    // The saved rule counts at once, and the job lets go of what is in memory.
+    assert!(s.auth.is_file_blocked(id) && s.media.get(id).is_some());
     let store = JobStore(&s.catalog);
     let job = store
         .enqueue(JobKind::GroupingRefresh, "{}", None, 1)

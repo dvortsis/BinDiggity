@@ -73,6 +73,11 @@ impl ArticleCache {
         slots.drain(..excess);
     }
 
+    pub fn files(&self) -> Vec<FileId> {
+        let slots = self.slots.lock().expect("article cache lock");
+        slots.iter().map(|((id, _), _)| *id).collect()
+    }
+
     pub fn purge(&self, matches: impl Fn(FileId) -> bool) {
         self.slots
             .lock()

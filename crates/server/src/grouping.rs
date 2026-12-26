@@ -1,6 +1,6 @@
 //! Groups files into sets in the background, soon after they arrive.
 
-use crate::api::{AppState, sync_policy};
+use crate::api::{AppState, files_changed};
 use crate::failure_text::is_catalog_busy;
 use bindiggity_contracts::ContractError;
 use bindiggity_engine::catalog::CatalogReadRepository;
@@ -80,7 +80,7 @@ fn run(state: &AppState, stopping: &AtomicBool) -> Result<(), ContractError> {
 
 fn report(state: &AppState) -> Result<(), ContractError> {
     // Hide and block rules can name a set.
-    sync_policy(state)?;
+    files_changed(state);
     state.events.publish(
         "catalog_updated",
         json!(state.catalog.current_publication_meta()?),

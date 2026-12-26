@@ -1,6 +1,6 @@
 //! Background durable-job execution runner for grouping, header crawls, and downloads.
 
-use crate::api::{AppState, sync_policy};
+use crate::api::{AppState, files_changed, sync_policy};
 use crate::connections::NetworkWaits;
 use crate::failure_text;
 use crate::sse::EventBus;
@@ -346,6 +346,8 @@ pub struct JobRunner {
     removal_errors: Mutex<BTreeMap<GroupId, String>>,
     /// The application is about to end.
     closing: AtomicBool,
+    /// Someone asked to start the network jobs afresh, and that is not done yet.
+    pub(crate) refreshing: AtomicBool,
 }
 
 /// Keeps every job in the queue for as long as it lives.
@@ -422,6 +424,7 @@ impl JobRunner {
             removals: Mutex::default(),
             removal_errors: Mutex::default(),
             closing: AtomicBool::new(false),
+            refreshing: AtomicBool::new(false),
         })
     }
 
@@ -1288,7 +1291,7 @@ impl JobRunner {
                     progress.scanned_articles as u64,
                     progress.total,
                 ];
-                self.beat(job_id, mark, progress.done >= progress.total);
+                self.beat(job_id, mark, false);
                 report.send_replace(progress);
             },
         )
@@ -1355,7 +1358,7 @@ impl JobRunner {
                 if job.kind == JobKind::HeaderCrawl
                     && let Some(state) = self.state.upgrade()
                 {
-                    sync_policy(&state)?;
+                    files_changed(&state);
                 }
                 let completed = !flag.load(Ordering::Acquire) && store.complete(id)?;
                 if completed {
