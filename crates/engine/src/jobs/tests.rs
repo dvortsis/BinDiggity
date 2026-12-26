@@ -2419,7 +2419,10 @@ fn an_upgraded_catalog_goes_on_with_its_old_queue() {
             .execute_batch(
                 r#"ALTER TABLE durable_jobs DROP COLUMN queue_rank;
                  ALTER TABLE durable_jobs DROP COLUMN cleared;
-                 DELETE FROM schema_migrations WHERE version=19;
+                 DROP TRIGGER trg_watch_file_joined_set;
+                 DROP TRIGGER trg_watch_file_changed_set;
+                 DROP TRIGGER trg_watch_set_tag_changed;
+                 DELETE FROM schema_migrations WHERE version>=19;
                  INSERT INTO durable_jobs(job_id,kind,state,payload_json,attempts,progress_done,
                     created_at_utc,updated_at_utc,priority)
                  VALUES(4,'file_download','queued','{"file_id":"1"}',0,0,1,1,0),

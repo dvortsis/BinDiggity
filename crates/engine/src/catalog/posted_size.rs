@@ -135,6 +135,8 @@ impl PostedSizes {
     /// a fast crawl brings millions of them a minute.
     pub fn grew(&self, before: i64, last: i64, files: impl IntoIterator<Item = i64>) {
         let mut state = self.lock();
+        // Deleting the last parts frees their IDs, and these parts may have taken them.
+        state.mark = state.mark.min(before);
         // Nobody has asked for a size yet, or parts are missing that only a look will find.
         if !state.blocks.is_empty() && state.mark >= before && state.mark < last {
             state.changed(last, files);

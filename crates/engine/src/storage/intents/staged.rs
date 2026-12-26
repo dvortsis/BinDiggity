@@ -584,6 +584,7 @@ impl FilesystemIntentManager<'_> {
         } = stage;
         op.size = i64::try_from(digest.size).map_err(persist)?;
         op.digest = digest.blake3_hex.clone();
+        let mut publishing = false;
         let result = (|| {
             let (root, staging) = self.root_dirs(&op)?;
             let (parent, name) = destination(&root, &op.dest)?;
@@ -595,6 +596,7 @@ impl FilesystemIntentManager<'_> {
             drop(file);
             staging.sync()?;
             self.mark_publishing(&op)?;
+            publishing = true;
             op.publish_name(&staging, &parent, name)?;
             // The digest was just computed from this same file object.
             self.finish(&op, &root, &staging, &parent, Content::JustHashed)?;
@@ -605,11 +607,16 @@ impl FilesystemIntentManager<'_> {
             }
             Ok(())
         })();
-        if let Err(err) = &result {
-            let _ = self.record_error(&op, err);
+        if let Err(err) = result {
+            // Before that, for example when the folder is gone, the parts are kept for a retry.
+            if publishing {
+                let _ = self.record_error(&op, &err);
+                let _ = self.forget_partial(&op.id);
+            }
+            return Err(err);
         }
         self.forget_partial(&op.id)?;
-        result.map(|()| op.id)
+        Ok(op.id)
     }
 
     fn forget_partial(&self, id: &str) -> Result<(), ContractError> {

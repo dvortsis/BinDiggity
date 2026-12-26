@@ -155,6 +155,19 @@ fn predicate_candidates() -> String {
     )
 }
 
+/// One condition that holds when any of these does. SQLite allows a depth of 1,000, which a
+/// plain chain of a few hundred rules exceeds, so the tree is balanced.
+fn any_of(tests: &[String]) -> String {
+    match tests {
+        [] => "FALSE".into(),
+        [test] => test.clone(),
+        _ => {
+            let (left, right) = tests.split_at(tests.len() / 2);
+            format!("({} OR {})", any_of(left), any_of(right))
+        }
+    }
+}
+
 /// `predicate_candidates` for the one file named by an enclosing `raw` row.
 /// Its columns are only computed when a rule reads them.
 fn correlated_candidate() -> String {
@@ -415,7 +428,7 @@ fn scoped_ctes(
             denial.push_str(&format!(
                 " AND NOT EXISTS(SELECT 1 FROM ({}) f WHERE {})",
                 correlated_candidate(),
-                tests.join(" OR ")
+                any_of(&tests)
             ));
         }
         denial

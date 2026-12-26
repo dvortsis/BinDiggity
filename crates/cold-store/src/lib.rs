@@ -24,6 +24,13 @@ pub enum ColdStoreError {
     ReadOnly,
 }
 
+impl ColdStoreError {
+    /// What is on the disk is damaged, so asking again doesn't help.
+    pub fn is_corruption(&self) -> bool {
+        matches!(self, Self::RocksDb(error) if error.kind() == rocksdb::ErrorKind::Corruption)
+    }
+}
+
 impl From<rocksdb::Error> for ColdStoreError {
     fn from(error: rocksdb::Error) -> Self {
         if let Some((_, path)) = error.as_ref().split_once("BD_UNSAFE_PATH ") {

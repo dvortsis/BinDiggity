@@ -371,7 +371,9 @@ fn inspect_rar5(b: &[u8]) -> (Vec<InspectedArchiveEntry>, bool, bool) {
             5 => break,
             _ => {}
         }
-        let Some(next) = usize::try_from(data).ok().and_then(|d| end.checked_add(d)) else {
+        // Everything after the data lies outside of what was fetched, or the size is made up.
+        let next = usize::try_from(data).ok().and_then(|d| end.checked_add(d));
+        let Some(next) = next.filter(|&next| next < b.len()) else {
             break;
         };
         pos = next;
@@ -719,6 +721,20 @@ mod tests {
         out.extend(v(body.len() as u64));
         out.extend_from_slice(body);
         out
+    }
+
+    #[test]
+    fn a_rar5_block_with_an_absurd_size_ends_the_listing() {
+        // The data size makes the next position run past what an integer holds.
+        for size in [u64::MAX, u64::MAX - 40, 1 << 62] {
+            let mut bytes = RAR5_SIGNATURE.to_vec();
+            let mut body = vec![2, 0x02];
+            body.extend(v(size));
+            body.extend([0, 0, 0, 0, 0, 1, b'a']);
+            bytes.extend(rar5_block(&body));
+            bytes.extend(rar5_block(&[5, 0, 0]));
+            let _ = inspect_archive_bytes(&bytes);
+        }
     }
 
     fn rar5(members: &[(&str, &[u8], bool)]) -> Vec<u8> {

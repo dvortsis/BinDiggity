@@ -361,6 +361,10 @@ fn repaired_name(dest: &str) -> String {
     dir.map_or(name.clone(), |dir| format!("{dir}/{name}"))
 }
 
+/// Memory grows with the square of this and time with its cube. This many take a few hundred
+/// megabytes, and a post seldom has recovery data for more than a tenth of its blocks.
+const MAX_MISSING_BLOCKS: usize = 8_192;
+
 struct Output {
     index: usize,
     file_id: FileId,
@@ -554,6 +558,11 @@ async fn rebuild_missing(
     needed: usize,
     task: &mut Task<'_>,
 ) -> Result<(), ContractError> {
+    if needed > MAX_MISSING_BLOCKS {
+        return Err(persistence(format!(
+            "SourceAbsent: {needed} blocks are missing, and at most {MAX_MISSING_BLOCKS} can be rebuilt"
+        )));
+    }
     let recovery_bytes = needed as u64 * set.block_size;
     let copied: u64 = outputs
         .iter()

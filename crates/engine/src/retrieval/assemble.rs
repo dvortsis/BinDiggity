@@ -474,6 +474,8 @@ impl Assembly<'_> {
                     self.accept_landed(stage, &mut run, &sink)?;
                     if self.cancelled() {
                         lanes_running.abort_all();
+                        // What came last counts too, or the next run finds more than was told.
+                        (run.report)(run.progress);
                         self.checkpoint(stage, &mut run).await?;
                         return Err(ContractError::Persistence("cancelled by user".into()));
                     }

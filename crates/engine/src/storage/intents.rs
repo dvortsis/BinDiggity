@@ -439,11 +439,52 @@ impl<'a> FilesystemIntentManager<'a> {
                     self.record_error(&op, &err)?;
                     counts.conflicts += 1;
                 }
-                Err(err) => return Err(err),
+                // It is tried again at the next start, and the others don't wait for it.
+                Err(err) => {
+                    tracing::warn!(op_id = %op.id, error = %err, "unable to recover a publication");
+                }
             }
         }
         counts.residuals_removed += self.sweep_orphans()?;
         Ok(counts)
+    }
+
+    /// Finishes a publication of `file` at `dest` that failed after the file was complete, for
+    /// example because the catalog could not be written. Returns whether the file is there now.
+    pub fn finish_interrupted(
+        &self,
+        file: FileId,
+        kind: DestinationRoot,
+        dest: &str,
+    ) -> Result<bool, ContractError> {
+        // Every publication holds this until its end, so what is found below has stopped.
+        let _serial = self
+            .root
+            .intents
+            .lock()
+            .map_err(|_| persist("intent lock poisoned"))?;
+        let ops: Vec<Intent> = self
+            .catalog
+            .lock()?
+            .conn
+            .prepare(
+                "SELECT op_id,file_id,dest_root_kind,dest_rel_path,staging_rel_path,expected_blake3_hex,expected_size,
+                 staged_dev_or_vol,staged_ino_or_file_id,state FROM filesystem_operations
+                 WHERE state='publishing' AND file_id=?1 AND dest_root_kind=?2 AND dest_rel_path=?3",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![file.get(), kind.name(), dest], Intent::read)?
+                    .collect()
+            })
+            .map_err(persist)?;
+        let mut counts = ReconcileCounts::default();
+        for op in ops {
+            if let Err(err) = self.recover(&op, &mut counts) {
+                self.record_error(&op, &err)?;
+                return Err(err);
+            }
+        }
+        Ok(counts.finalized > 0)
     }
 
     fn recover(&self, op: &Intent, counts: &mut ReconcileCounts) -> Result<(), ContractError> {

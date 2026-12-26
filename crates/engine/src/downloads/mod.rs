@@ -190,12 +190,22 @@ pub async fn download_and_publish_cancellable(
         return Err(ContractError::Persistence("cancelled by user".into()));
     }
     let expected_rel_path = format!("{}/{dest_rel_path}", dest_root.name());
+    let intents = FilesystemIntentManager::new(root, catalog);
+    // Reads the whole file when there is one.
+    match crate::blocking::waiting(|| intents.finish_interrupted(file_id, dest_root, dest_rel_path))
+    {
+        Ok(true) => tracing::info!(file_id = %file_id, "finished an interrupted publication"),
+        Ok(false) => {}
+        // What is wrong with the destination comes up again below.
+        Err(err) => {
+            tracing::warn!(file_id = %file_id, error = %err, "unable to finish a publication");
+        }
+    }
     if let Some(copy) =
         check_destination(root, catalog, file_id, &expected_rel_path, dest_rel_path).await?
     {
         return Ok(copy);
     }
-    let intents = FilesystemIntentManager::new(root, catalog);
     let mut stage = intents.open_stage(file_id, dest_root, dest_rel_path)?;
     // On failure the stage is only dropped, not discarded: verified parts stay on
     // disk and the next attempt continues from them.

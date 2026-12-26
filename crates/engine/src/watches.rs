@@ -153,6 +153,9 @@ fn matching_sql(
     let inputs = QueryInputs {
         search_phrase: phrase,
         candidates,
+        // The rules themselves have no say here. With them, files that are known only from an
+        // NZB count as part of its newsgroups, as in the lists.
+        inline_predicate_rules: Some(Vec::new()),
         ..Default::default()
     };
     let (ctes, args) = grouped_population(
@@ -383,7 +386,10 @@ impl Watches<'_> {
     pub fn evaluate(&self, budget: Duration) -> Result<Vec<WatchNotice>, ContractError> {
         let started = Instant::now();
         let mut notices = Vec::new();
-        for watch in self.list()? {
+        let mut watches = self.list()?;
+        // During a long crawl the first one can use up the budget every time.
+        watches.sort_by_key(|watch| watch.evaluated_at_utc);
+        for watch in watches {
             if !watch.enabled || (watch.backlog == 0 && watch.seed_state != SeedState::Pending) {
                 continue;
             }
@@ -845,6 +851,46 @@ mod tests {
             .unwrap();
         assert_eq!(watches.evaluate(BUDGET).unwrap()[0].new_items, 1);
         assert_eq!(reasons(&watches), [(1, "new_evidence".to_owned())]);
+    }
+
+    #[test]
+    fn a_file_that_joins_a_watched_set_later_is_reported() {
+        let c = catalog("watch_sets");
+        let watches = Watches(&c);
+        let run = |sql: &str| c.lock().unwrap().conn.execute_batch(sql).unwrap();
+        run(
+            "INSERT INTO sets(set_id,content_type,created_revision) VALUES(1,'photos',1),(2,'photos',1)",
+        );
+        let mut input = sample("One set");
+        input.query_ast.scope = QueryScope::Set(SetId::new(1).unwrap());
+        watches.save(None, &input).unwrap();
+        for id in 1..=3 {
+            add_file(&c, id, "photos", &format!("sunset-{id}.jpg"));
+        }
+        assert!(watches.evaluate(BUDGET).unwrap().is_empty());
+
+        run(
+            "INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(1,1,1,'inferred'),(2,2,1,'inferred')",
+        );
+        assert_eq!(watches.evaluate(BUDGET).unwrap()[0].new_items, 1);
+        run("UPDATE set_members SET set_id=1,ordinal=2 WHERE file_id=2");
+        assert_eq!(watches.evaluate(BUDGET).unwrap()[0].new_items, 1);
+        let found: Vec<_> = reasons(&watches).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(found, [1, 2]);
+    }
+
+    #[test]
+    fn a_file_known_only_from_an_nzb_reaches_a_watch_on_its_newsgroup() {
+        let c = catalog("watch_nzb");
+        let watches = Watches(&c);
+        watches.save(None, &sample("Sunsets")).unwrap();
+        let nzb = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+            <file poster="p@example.invalid" date="1700000000" subject="&quot;sunset.jpg&quot; yEnc (1/1)">
+            <groups><group>alt.binaries.test</group></groups>
+            <segments><segment bytes="100" number="1">sunset@example.invalid</segment></segments>
+            </file></nzb>"#;
+        crate::nzb::import_nzb_into_catalog(&c, nzb.as_bytes(), None).unwrap();
+        assert_eq!(watches.evaluate(BUDGET).unwrap()[0].new_items, 1);
     }
 
     #[test]

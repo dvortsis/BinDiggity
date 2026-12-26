@@ -193,10 +193,10 @@ fn unescape_xml(raw: &str) -> Result<String, ContractError> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp + 1..];
-        let name = tail.find(';').map(|semi| &tail[..semi]).filter(|name| {
-            !name.is_empty()
-                && name.len() <= 10
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
+        // No further than the longest name, because a document can have millions of ampersands.
+        let end = tail.bytes().take(11).position(|b| b == b';');
+        let name = end.map(|semi| &tail[..semi]).filter(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
         });
         if let Some(name) = name {
             out.push(resolve_entity(name)?);
@@ -1308,6 +1308,14 @@ mod tests {
     }
 
     /// F-027: an escaped character inside a Message-ID or group name.
+    #[test]
+    fn millions_of_ampersands_are_read_at_once() {
+        let text = "&".repeat(2_000_000) + ";";
+        let began = std::time::Instant::now();
+        assert_eq!(unescape_xml(&text).unwrap(), text);
+        assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    }
+
     #[test]
     fn escaped_text_is_decoded_and_unknown_entities_are_refused() {
         let xml = nzb(&[("a.jpg", &[(1, "&lt;x&amp;y&#38;z$1@test&gt;")])]);
