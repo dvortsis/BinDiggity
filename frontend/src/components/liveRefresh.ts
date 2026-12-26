@@ -26,8 +26,7 @@ export function useLiveRefresh(read: () => Promise<boolean | "soon">, active: bo
       s.wanted = s.hurry = false;
       s.busy = true;
       const started = performance.now();
-      const waiting = s.waiting;
-      s.waiting = [];
+      const waiting = s.waiting.splice(0);
       const settled = await latest.current.read().then(result => { for (const { resolve } of waiting) resolve(); return result; },
         (reason: unknown) => { for (const { reject } of waiting) reject(reason); return false; });
       const cost = performance.now() - started;
@@ -58,12 +57,14 @@ export function useLiveRefresh(read: () => Promise<boolean | "soon">, active: bo
     return done;
   }, [request]);
   useRefreshable("list", now, active);
-  useEffect(schedule, [schedule, active]);
+  /** Nobody waits for a read that may not come. */
+  const release = useCallback(() => { for (const { resolve } of state.current.waiting.splice(0)) resolve(); }, []);
+  useEffect(() => { if (active) schedule(); else release(); }, [schedule, release, active]);
   useEffect(() => {
     const s = state.current;
     s.mounted = true;
     document.addEventListener("visibilitychange", schedule);
-    return () => { s.mounted = false; window.clearTimeout(s.timer); for (const { resolve } of s.waiting) resolve(); s.waiting = []; document.removeEventListener("visibilitychange", schedule); };
-  }, [schedule]);
+    return () => { s.mounted = false; window.clearTimeout(s.timer); release(); document.removeEventListener("visibilitychange", schedule); };
+  }, [schedule, release]);
   return { request, now };
 }
