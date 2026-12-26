@@ -700,9 +700,11 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
         large: Duration::from_millis(20),
     };
     let counts = |headings: &[GroupHeading]| -> BTreeMap<String, u64> {
-        (headings.iter().map(|h| (h.label.clone(), h.file_count))).collect()
+        let named = headings.iter().filter(|h| !h.single);
+        named.map(|h| (h.label.clone(), h.file_count)).collect()
     };
     let expected: BTreeMap<_, _> = (whole.iter())
+        .filter(|(h, _)| !h.single)
         .map(|(h, _)| (h.label.clone(), h.file_count))
         .collect();
 
@@ -714,7 +716,7 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
     assert!((found.iter()).all(|(sender, files)| *files <= expected[sender]));
     assert!(first.items.len() >= 100 && first.total > first.items.len() as u64);
     // One sender has so few files that they are all found at once.
-    let rare = (expected.iter().filter(|(_, files)| **files <= 100)).next_back();
+    let rare = expected.iter().rfind(|(_, files)| **files <= 100);
     let one = GroupedOptions {
         within: vec![ThreadPathSegment {
             key: ThreadGroupKey::Sender,

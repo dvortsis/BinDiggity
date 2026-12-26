@@ -392,6 +392,7 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Pictures in the list | `listThumbnails.tsx`, `.row-picture` | View options offers None, Small, Medium and Large for photos and videos. None is the default, and the browser remembers the choice. The picture sets the height of the row, so a long name wraps beside it. |
 | Text filter | `TextFilters.tsx`, `.chip-pair` | A text box that grows with its text, with the syntax in a tip beside it. A mistake is explained under the box and nothing is sent. The words of a chip open the filter for a change, its cross removes it. |
 | Speed | `SpeedLine`, `useCrawlSpeed` | A small line of the last two minutes beside the speed in words. It starts at zero, and its color is `--crawl-color`. The speed is the average of ten seconds, because headers are stored in large pieces. |
+| Counts that take long | `NEWEST_ONLY`, `filesInGroup` | A grouped list, the threaded view and Counts show the newest files at once while the rest is counted. Such a count has a plus, as in “1,204+ files”, and one muted line above the list says why. A complete count is never replaced by one with a plus. |
 | Counts with icons | `CrawlFinds` | An icon, the number, its words in a tooltip and for screen readers. The icons are those of the file types. |
 | Preview | `PreviewFrame`, `FilePreview`, `FileStage`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 

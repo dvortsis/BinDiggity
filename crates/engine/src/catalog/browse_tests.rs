@@ -1179,13 +1179,13 @@ fn a_list_of_sets_goes_on_while_a_crawl_commits() {
 
 #[test]
 fn the_files_of_a_sender_are_the_same_through_the_index_and_through_a_scan() {
-    let (fx, _, _) = catalog(3_000);
+    let (fx, groups, _) = catalog(3_000);
     let cat = &fx.catalog;
     let read = |request: &ThreadNodesRequest| cat.browse_thread_nodes(request, NOW).unwrap();
     for (content_type, scope) in [
         (Some(ContentType::Photos), QueryScope::FollowedGroups),
         (None, QueryScope::FollowedGroups),
-        (None, QueryScope::Group(GroupId(1))),
+        (None, QueryScope::Group(groups[0])),
     ] {
         let mut request = ThreadNodesRequest {
             scope,
@@ -1207,7 +1207,7 @@ fn the_files_of_a_sender_are_the_same_through_the_index_and_through_a_scan() {
             page_size: Some(5_000),
         };
         let senders = read(&request).branches;
-        assert!(!senders.is_empty());
+        assert!(senders.len() > 1);
         for sender in senders.iter().take(3) {
             request.path = vec![ThreadPathSegment {
                 key: sender.key,
