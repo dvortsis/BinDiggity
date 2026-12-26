@@ -311,6 +311,7 @@ mod tests {
     use bindiggity_engine::nntp::{Endpoint, Pool};
     use bindiggity_nntp_sim::{SimArticle, SimConfig, SimGroup, SimHandle, SimServer};
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
 
     const GROUP: &str = "alt.binaries.example";
 
@@ -442,14 +443,18 @@ mod tests {
         assert_eq!(f.state(newest), JobState::Queued);
 
         let hanging = f.pool.for_viewer().acquire().await.unwrap();
-        let runner = f.runner.spawn();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let runner = f.runner.spawn_until(stopping.clone());
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(f.state(newest), JobState::Running);
         assert_eq!(f.runner.start_afresh().unwrap(), (1, 0));
         f.runner.notify();
         f.succeeds(newest).await;
         drop(hanging);
-        runner.abort();
+        // Ending the task would leave a claim that is under way, and it could take the next job.
+        stopping.store(true, Ordering::Release);
+        f.runner.notify();
+        runner.await.unwrap();
 
         let other = given_up(FailureClass::SourceAbsent);
         assert_eq!(f.runner.start_afresh().unwrap(), (0, 0));
