@@ -110,7 +110,7 @@ export function DeleteCategoryDialog({ client, label, target, senders = [], note
           const outcome = await client.executeCategoryDelete({ ...request, confirmed: true, label,
             ...(block && { block_predicates: senders.map((value): MemberExpr => ({ node: "leaf", value: { op: "eq", field: "sender", value } })) }) });
           // The row above the footer says how it goes on.
-          if (isHandedOver(outcome)) onStatus?.(`Deleting files from “${label}” in the background.`);
+          if (isHandedOver(outcome)) onStatus?.("Deleting the files in the background.");
           else {
             const failures = outcome.failed_local_paths?.length;
             onStatus?.(`Deleted ${plural(outcome.deleted_files, "file")}${block ? ` and blocked ${who}` : ""}.` + (failures ? ` ${plural(failures, "downloaded copy", "downloaded copies")} could not be deleted.` : ""));

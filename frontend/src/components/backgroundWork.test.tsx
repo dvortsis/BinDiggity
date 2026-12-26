@@ -109,7 +109,7 @@ it("puts a count aside, so that the page can be used, and opens it again with it
   await press("Delete files"); await press("Confirm Delete files");
   expect(execute.mock.lastCall![0]).toMatchObject({ confirmed: true, label: "alice" });
   expect(host.querySelector("dialog")).toBeNull();
-  expect(status).toHaveBeenLastCalledWith("Deleting files from “alice” in the background.");
+  expect(status).toHaveBeenLastCalledWith("Deleting the files in the background.");
 });
 
 it("ends a count that is cancelled", async () => {
