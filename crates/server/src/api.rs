@@ -2819,18 +2819,22 @@ async fn category_policy(
     State(s): State<Arc<AppState>>,
     Json(req): Json<bindiggity_engine::policies::CategoryPolicyRequest>,
 ) -> ApiResult {
-    let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
+    let chosen = req.delete_local_copies.filter(|_| req.action == "block");
+    let cleanup = match chosen {
+        None => Some(crate::automation::BlockCleanup::prepare(&s)?),
+        Some(_) => None,
+    };
     let engine = PolicyEngine(&s.catalog);
     let mut result = engine.apply_category_policy(&req)?;
     sync_policy(&s)?;
-    if req.delete_local_copies && req.action == "block" {
+    if chosen == Some(true) {
         // These are all the copies that the automatic cleanup would delete, and older ones.
         let copies = engine.category_copies(&req)?;
         (result.deleted_copies, result.kept_copies) = crate::automation::delete_blocked_copies(
             &s,
             copies.iter().map(|copy| (copy.local_copy_id, copy.file_id)),
         );
-    } else {
+    } else if let Some(cleanup) = cleanup {
         cleanup.finish(&s);
     }
     s.events.publish("policy_updated", json!(&result.meta));

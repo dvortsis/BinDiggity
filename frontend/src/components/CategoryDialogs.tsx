@@ -105,7 +105,15 @@ export function DeleteCategoryDialog({ client, label, target, senders = [], note
 export function BlockCategoryDialog({ client, label, target, note, shown, onDismiss, onRefresh, onUndoNotice }: DialogProps & {
   target: RuleTarget; onUndoNotice: (notice: UndoNotice) => void;
 }) {
-  const [disk, setDisk] = useState(false);
+  const [chosen, setChosen] = useState<boolean>();
+  const [automatic, setAutomatic] = useState(false);
+  // The box begins as the setting for blocked files says. What it shows is what happens.
+  useEffect(() => {
+    let current = true;
+    void client.listAutomationSwitches().then(({ switches }) => { if (current) setAutomatic(switches.some(s => s.switch_key === "auto_delete_on_block" && s.enabled)); }, () => {});
+    return () => { current = false; };
+  }, [client]);
+  const disk = chosen ?? automatic;
   const { run, busy, error: failure } = useOperation();
   const lasting = "predicates" in target;
   // The files are listed once, for the counts and for the block itself.
@@ -113,13 +121,13 @@ export function BlockCategoryDialog({ client, label, target, note, shown, onDism
   const payload = () => (listed.current ??= rulePayload(target).catch(err => { listed.current = null; throw err; }));
   const { plan, error, retry } = usePlan<CategoryPolicyPlanDto>("block", async () => client.planCategoryPolicy({ action: "block", ...await payload() }), "Could not count the files.");
   async function block() {
-    const outcome = await client.applyCategoryPolicy({ action: "block", ...await payload(), mode: "per_category", ...(disk && { delete_local_copies: true }) });
+    const outcome = await client.applyCategoryPolicy({ action: "block", ...await payload(), mode: "per_category", delete_local_copies: disk });
     const { deleted_copies: deleted = 0, kept_copies: kept = 0 } = outcome;
     onUndoNotice(undoRules(client, outcome.rule_ids, "Blocked " + label + (disk ? `. ${deleted ? `Deleted the downloads of ${plural(deleted, "file")}` : "Nothing was deleted from disk"}${kept ? `, and kept those of ${kept.toLocaleString()}` : ""}` : ""), onRefresh));
     onDismiss(); onRefresh();
   }
   return <CategoryDialog verb="Block" label={label} disabled={busy} onDismiss={onDismiss}
-    options={<label className="check-label"><input type="checkbox" checked={disk} onChange={e => setDisk(e.target.checked)} /> Also delete downloaded files on disk</label>}
+    options={<label className="check-label"><input type="checkbox" checked={disk} onChange={e => setChosen(e.target.checked)} /> Also delete downloaded files on disk</label>}
     counts={<><Counts error={error} retry={retry} waiting="Counting the files… You can block them without waiting for this." rows={plan && [
       ["Files to block", plan.affected_files], ["Downloaded copies", copies(plan.local_copies_count, plan.local_copies_bytes) || (disk ? "None" : 0)],
       ["Protected copies kept", disk ? plan.protected_copies : 0]]} />{failure && <p role="alert">{failure}</p>}</>}

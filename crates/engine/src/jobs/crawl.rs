@@ -276,7 +276,7 @@ fn find_part_marker(subject: &str, after: usize) -> Option<(std::ops::Range<usiz
     let Some(yenc) = find_yenc(subject).map(|y| y.end) else {
         let start = subject.rfind('[')?;
         let name = subject[..start].trim_end().trim_end_matches(['"', '\'']);
-        let name = &name[name.rfind(char::is_whitespace).map_or(0, |i| i + 1)..];
+        let name = name.rsplit(char::is_whitespace).next().unwrap_or(name);
         return counter_at(start, '[', ']').filter(|(range, _)| {
             subject[range.end..].trim().is_empty() && is_known_binary_ext(name)
         });
@@ -2198,6 +2198,20 @@ where
 mod lease_tests {
     use super::*;
     use crate::catalog::test_support::{count, seed_epoch, unique_temp_dir};
+
+    /// Rust ends a program that cuts a text within a character, and one such header would
+    /// stop its crawl at the same place each time.
+    #[test]
+    fn a_wide_space_before_a_part_marker_is_read() {
+        for space in ["\u{a0}", "\u{2003}", "\u{3000}", "\u{85}", " "] {
+            let parsed = parse_binary_subject(&format!("holiday{space}photo.jpg [1/2]"));
+            assert_eq!(
+                (parsed.part_number, parsed.total_parts),
+                (1, 2),
+                "{space:?}"
+            );
+        }
+    }
 
     #[test]
     fn reclaimed_chunk_prevents_batch_commit_and_preserves_new_owner() {
