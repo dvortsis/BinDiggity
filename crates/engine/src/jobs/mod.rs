@@ -711,10 +711,19 @@ impl<'a> JobStore<'a> {
 
     /// All jobs except those that the user took off the list.
     pub fn list(&self) -> Result<Vec<DurableJob>, ContractError> {
+        self.list_where("cleared=0")
+    }
+
+    /// Jobs that wait, run or are paused.
+    pub fn list_unfinished(&self) -> Result<Vec<DurableJob>, ContractError> {
+        self.list_where("cleared=0 AND state IN ('queued','running','paused')")
+    }
+
+    fn list_where(&self, condition: &str) -> Result<Vec<DurableJob>, ContractError> {
         let handle = self.0.checkout_reader()?;
         let mut stmt = handle
             .prepare(&format!(
-                "SELECT {JOB_SELECT_COLS} FROM durable_jobs WHERE cleared=0 ORDER BY job_id"
+                "SELECT {JOB_SELECT_COLS} FROM durable_jobs WHERE {condition} ORDER BY job_id"
             ))
             .map_err(persistence)?;
         let rows = stmt.query_map([], read_job_row).map_err(persistence)?;

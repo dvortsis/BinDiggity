@@ -46,6 +46,8 @@ struct LogFiles {
     limit: u64,
     file: File,
     written: u64,
+    /// Another program holds a file, so the current one goes on up to this size.
+    retry_at: u64,
 }
 
 fn path(folder: &Path, age: usize) -> PathBuf {
@@ -70,20 +72,29 @@ impl LogFiles {
             folder: folder.to_owned(),
             limit,
             written: file.metadata()?.len(),
+            retry_at: limit,
             file,
         })
     }
 
     /// If another program holds one of the files, logging goes on in the current file.
     fn rotate(&mut self) -> io::Result<()> {
-        self.written = 0;
         for age in (0..FILES - 1).rev() {
             match fs::rename(path(&self.folder, age), path(&self.folder, age + 1)) {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => return Ok(()),
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    self.retry_at = self.written + self.limit / 10;
+                    let kind = err.kind();
+                    writeln!(
+                        self.file,
+                        "WARN a log file is in use, so this one goes on: {kind}"
+                    )?;
+                    return Ok(());
+                }
                 _ => {}
             }
         }
         self.file = append(&self.folder)?;
+        (self.written, self.retry_at) = (0, self.limit);
         Ok(())
     }
 }
@@ -91,7 +102,7 @@ impl LogFiles {
 impl Write for LogFiles {
     /// Called once for each log line.
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
-        if self.written > 0 && self.written + line.len() as u64 > self.limit {
+        if self.written > 0 && self.written + line.len() as u64 > self.retry_at {
             self.rotate()?;
         }
         self.file.write_all(line)?;
@@ -128,6 +139,28 @@ mod tests {
         logs.write_all(&[b'x'; 50]).unwrap();
         logs.write_all(b"after\n").unwrap();
         assert_eq!((read(1).len(), read(0).as_str()), (50, "after\n"));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_the_way_does_not_stop_the_log_or_its_count() {
+        let folder = env::temp_dir().join(format!("bindiggity-logs-{}", uuid::Uuid::new_v4()));
+        let mut logs = LogFiles::open(&folder, 100).unwrap();
+        for age in 1..FILES {
+            fs::create_dir_all(path(&folder, age).join("in the way")).unwrap();
+        }
+        for _ in 0..12 {
+            logs.write_all(b"123456789\n").unwrap();
+        }
+        let long = fs::read_to_string(path(&folder, 0)).unwrap();
+        assert!(long.contains("a log file is in use"), "{long}");
+        assert!(logs.written >= 120, "{}", logs.written);
+        for age in 1..FILES {
+            fs::remove_dir_all(path(&folder, age)).unwrap();
+        }
+        logs.write_all(b"123456789\n").unwrap();
+        logs.write_all(b"123456789\n").unwrap();
+        assert!(fs::metadata(path(&folder, 0)).unwrap().len() <= 20);
         fs::remove_dir_all(folder).unwrap();
     }
 }

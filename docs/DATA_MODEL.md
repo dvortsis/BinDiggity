@@ -30,6 +30,8 @@ Authoritative data/storage design: [USENET_BROWSER_MASTER_PLAN_v21.md](specifica
 
 **[`0020_watches_follow_sets.sql`](../migrations/0020_watches_follow_sets.sql)** adds triggers that hand a file to the watches again when it joins or changes a set, or when the tag of its set changes. They do nothing unless a watch follows a set or a set tag.
 
+**[`0021_saved_search_words.sql`](../migrations/0021_saved_search_words.sql)** adds the search words (`search_phrase`) to `saved_searches` and `virtual_scopes`. The chosen category and group of a search are kept as filters in `query_ast_json`.
+
 ## Cold RocksDB Schema
 
 Ten data column families plus `default` ([`cf.rs`](../crates/cold-store/src/cf.rs), [`codec.rs`](../crates/cold-store/src/codec.rs)).

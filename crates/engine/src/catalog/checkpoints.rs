@@ -84,14 +84,28 @@ impl Shared {
                 self.0.changed.notify_all();
             }
         }
-        // Declared before the connection, so that it is dropped after it.
-        let _ended = Ended(self);
-        let db = open_contained_checkpoint_connection(&self.dir, &self.config);
-        let result = db.and_then(|db| self.copy(&db));
-        if let Err(err) = result
-            && !self.lock().closed
-        {
-            tracing::warn!(%err, "unable to copy the catalog's log");
+        // Dropped last, so nobody takes the thread for ended while it has the catalog open.
+        let ended = Ended(self);
+        loop {
+            let db = open_contained_checkpoint_connection(&self.dir, &self.config);
+            let result = db.and_then(|db| self.copy(&db));
+            let mut state = self.lock();
+            if let Err(err) = result {
+                if !state.closed {
+                    tracing::warn!(%err, "unable to copy the catalog's log");
+                }
+                drop(state);
+                return;
+            }
+            // A commit since then has seen this thread as running and started no other one.
+            if !self.is_due(&state) {
+                (state.running, state.copying) = (false, false);
+                state.interrupt = None;
+                self.changed.notify_all();
+                // From here on another thread may run.
+                std::mem::forget(ended);
+                return;
+            }
         }
     }
 
@@ -100,8 +114,7 @@ impl Shared {
         loop {
             let mut state = self.lock();
             if !self.is_due(&state) {
-                // Said under the same lock, so that the next commit starts a new thread.
-                (state.running, state.copying) = (false, false);
+                state.copying = false;
                 return Ok(());
             }
             state.copying = true;

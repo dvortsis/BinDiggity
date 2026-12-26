@@ -743,6 +743,7 @@ async function setupPhase5Workspace() {
       query_ast_json: JSON.stringify(buildDefaultQueryAst("photos")),
       last_reviewed_revision: 3,
       new_since_reviewed_count: 3,
+      counted_revision: 8,
       created_at_utc: 1700000000,
       updated_at_utc: 1700000000,
     },
@@ -1225,7 +1226,7 @@ describe("Phase 5 complete-product workspace", () => {
     // Virtual scope review badge.
     expect(view.textContent).toContain("3 new since you last looked");
     await clickAndFlush(button(view, "Mark reviewed"));
-    expect(lastCall(calls, "POST", "/api/v1/virtual-scopes/5/mark-reviewed").csrf).toBe("csrf-p5");
+    expect(lastCall(calls, "POST", "/api/v1/virtual-scopes/5/mark-reviewed")).toMatchObject({ csrf: "csrf-p5", body: { up_to_revision: 8 } });
     expect(view.textContent).not.toContain("3 new since you last looked");
     setFieldValue(byLabel<HTMLInputElement>(view, "Name"), "Fresh photos");
     setFieldValue(byLabel<HTMLSelectElement>(view, "Save as"), "collection");

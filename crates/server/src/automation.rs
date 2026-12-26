@@ -56,7 +56,21 @@ pub(crate) fn spawn(
     state: Arc<AppState>,
     stopping: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    // The first search of a watch can take minutes, and must not hold up the rest.
+    let watches = {
+        let (state, stopping) = (state.clone(), stopping.clone());
+        async move {
+            while !stopping.load(Ordering::Acquire) {
+                let worker = state.clone();
+                let _ = tokio::task::spawn_blocking(move || tick_watches(&worker)).await;
+                let next = Instant::now() + TICK;
+                while !stopping.load(Ordering::Acquire) && Instant::now() < next {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    };
+    let upkeep = async move {
         let mut last_maintenance = None;
         let mut next = Instant::now();
         while !stopping.load(Ordering::Acquire) {
@@ -66,7 +80,7 @@ pub(crate) fn spawn(
             }
             let worker = state.clone();
             let ticked = tokio::task::spawn_blocking(move || {
-                tick(&worker, now(), &mut last_maintenance);
+                upkeep(&worker, now(), &mut last_maintenance);
                 last_maintenance
             });
             if let Ok(time) = ticked.await {
@@ -74,23 +88,38 @@ pub(crate) fn spawn(
             }
             next = Instant::now() + TICK;
         }
+    };
+    tokio::spawn(async move {
+        tokio::join!(watches, upkeep);
     })
 }
 
-/// Runs every due task. One failure is logged and does not stop the others.
+fn report(task: &str, result: Result<(), ContractError>) {
+    if let Err(err) = result {
+        tracing::warn!(task, error = %err, "background task failed");
+    }
+}
+
+/// Runs every due task once.
 pub fn tick(state: &AppState, now: i64, last_maintenance: &mut Option<i64>) {
+    tick_watches(state);
+    upkeep(state, now, last_maintenance);
+}
+
+fn tick_watches(state: &AppState) {
+    if !state.catalog.is_compacting() {
+        report("evaluate watches", evaluate_watches(state));
+    }
+}
+
+/// One failure is logged and does not stop the others.
+fn upkeep(state: &AppState, now: i64, last_maintenance: &mut Option<i64>) {
     if state.catalog.is_compacting() {
         return;
     }
-    let report = |task: &str, result: Result<(), ContractError>| {
-        if let Err(err) = result {
-            tracing::warn!(task, error = %err, "background task failed");
-        }
-    };
     report("save provider usage", state.accounts().save());
     report("apply usage resets", apply_resets(state, now));
     report("apply bandwidth cap", apply_bandwidth(state));
-    report("evaluate watches", evaluate_watches(state));
     report(
         "settings backup",
         crate::backups_api::back_up_settings(state, now),

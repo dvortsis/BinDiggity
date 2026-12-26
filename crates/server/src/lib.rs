@@ -138,10 +138,47 @@ impl StopHandle {
     }
 }
 
+/// Runs the server. When it has ended, work that still hangs, such as a write to a drive that
+/// does not answer, does not keep the process for longer than this.
+fn run(
+    server: impl Future<Output = Result<(), Box<dyn std::error::Error>>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(server);
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    result
+}
+
+/// Starts background work again when it panics, until the application ends. Dropping this
+/// ends the work.
+pub(crate) async fn keep_running<F>(
+    name: &'static str,
+    stopping: &std::sync::atomic::AtomicBool,
+    work: impl Fn() -> F,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    loop {
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(work());
+        let ended = task.join_next().await;
+        let panicked = matches!(&ended, Some(Err(err)) if err.is_panic());
+        if !panicked || stopping.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        tracing::error!(
+            name,
+            "background work ended unexpectedly; starting it again"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
 /// Serves until the process is asked to end. Binds first, so that ephemeral ports are
 /// included in the same-origin authority.
-#[tokio::main]
-pub async fn serve_application(
+pub fn serve_application(
     bind: std::net::SocketAddr,
     static_dir: Option<std::path::PathBuf>,
     initialize: impl FnOnce(
@@ -150,13 +187,14 @@ pub async fn serve_application(
     + Send
     + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    serve(listener, static_dir, initialize, stop_signal()).await
+    run(async move {
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        serve(listener, static_dir, initialize, stop_signal()).await
+    })
 }
 
 /// Serves on a port that the caller has bound, until `stop` is used.
-#[tokio::main]
-pub async fn serve_until_stopped(
+pub fn serve_until_stopped(
     listener: std::net::TcpListener,
     static_dir: Option<std::path::PathBuf>,
     initialize: impl FnOnce(
@@ -167,12 +205,14 @@ pub async fn serve_until_stopped(
     stop: StopHandle,
 ) -> Result<(), Box<dyn std::error::Error>> {
     listener.set_nonblocking(true)?;
-    let listener = tokio::net::TcpListener::from_std(listener)?;
-    serve(listener, static_dir, initialize, async move {
-        stop.0.notified().await;
-        Ok(())
+    run(async move {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        serve(listener, static_dir, initialize, async move {
+            stop.0.notified().await;
+            Ok(())
+        })
+        .await
     })
-    .await
 }
 
 async fn stop_signal() -> std::io::Result<()> {
@@ -226,8 +266,13 @@ async fn serve(
         let (state, stopping) = (state.clone(), stopping.clone());
         async move {
             tokio::join!(
-                scheduler::Scheduler::new(state.clone()).run(stopping.clone()),
-                state.media_coordinator.run_prefetch(&stopping),
+                keep_running("scheduler", &stopping, || {
+                    scheduler::Scheduler::new(state.clone()).run(stopping.clone())
+                }),
+                keep_running("prefetch", &stopping, || {
+                    let (state, stopping) = (state.clone(), stopping.clone());
+                    async move { state.media_coordinator.run_prefetch(&stopping).await }
+                }),
             );
         }
     });
@@ -257,8 +302,16 @@ async fn serve(
     state.compact.stop();
     // Hand running jobs back to the queue and cancel them, so the
     // process exits promptly and the interruption does not spend an attempt.
-    if let Err(err) = state.jobs_runner.requeue_for_shutdown() {
-        tracing::warn!(error = %err, "unable to re-queue running jobs at shutdown");
+    let runner_state = state.clone();
+    let requeued =
+        tokio::task::spawn_blocking(move || runner_state.jobs_runner.requeue_for_shutdown());
+    match tokio::time::timeout(std::time::Duration::from_secs(8), requeued).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => {
+            tracing::warn!(error = %err, "unable to re-queue running jobs at shutdown");
+        }
+        // The next start queues the jobs that were left running.
+        _ => tracing::warn!("running jobs were not re-queued within 8 s; exiting anyway"),
     }
     state.jobs_runner.notify();
     state.media_coordinator.clear_prefetch();
@@ -311,5 +364,24 @@ mod dual_root_tests {
         assert_eq!(resolve_dual_roots(&hot, Some("".into())).unwrap(), default);
         assert!(default.cold_is_default && default.cold_root == hot.join("cold"));
         assert!(resolve_dual_roots(&hot, Some(hot.clone().into_os_string())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn background_work_that_panics_starts_again() {
+        let (runs, stopping) = (Arc::new(AtomicUsize::new(0)), AtomicBool::new(false));
+        super::keep_running("test", &stopping, || {
+            let run = runs.fetch_add(1, Ordering::Relaxed);
+            async move { assert!(run == 2, "ends well the third time only") }
+        })
+        .await;
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
     }
 }

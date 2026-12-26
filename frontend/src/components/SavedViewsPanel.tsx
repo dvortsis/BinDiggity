@@ -1,13 +1,13 @@
 import { useState } from "react";
 import type { ApiClient } from "../api";
-import type { BookmarkDto, ContentType, DecimalId, Presentation, QueryAst, ThreadLevelSpec } from "../contracts";
+import { MAX_NEW_COUNT, type BookmarkDto, type ContentType, type DecimalId, type Presentation, type QueryAst, type ThreadLevelSpec, type VirtualScopeDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { readSavedQuery } from "./queryValidation";
 import { groupExpr } from "./itemMenus";
 import { describeSearch, type BrowseQuery } from "./BrowseQueryControls";
-import { watchInput, WatchesPanel } from "./WatchesPanel";
+import { filteredAst, watchInput, WatchesPanel } from "./WatchesPanel";
 import { humanizeKey } from "./ThemesSettings";
 import { VIEW_LABELS } from "./views";
 
@@ -17,6 +17,12 @@ const SAVE_KINDS: Record<SaveKind, string> = {
   collection: "Opens this search again and counts what is new since you last looked.",
   watch: "Lists new files that match in the review inbox. It downloads nothing.",
 };
+
+function newText({ new_since_reviewed_count: count }: VirtualScopeDto): string {
+  if (count === null) return "New files could not be counted";
+  return count > MAX_NEW_COUNT ? `More than ${MAX_NEW_COUNT.toLocaleString()} new since you last looked`
+    : count ? count.toLocaleString() + " new since you last looked" : "Nothing new";
+}
 
 export function SavedViewsPanel({ client, query, presentation, threadLevels, onLoad, onJump, watchRevision = 0, onWatchesChanged = () => {}, onOpenFile, onStatus = () => {} }: {
   watchRevision?: number;
@@ -28,7 +34,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
   /** A collection keeps no view of its own. */
-  onLoad: (ast: QueryAst, presentation: Presentation | undefined, threadConfig?: string | ThreadLevelSpec[] | null) => void;
+  onLoad: (ast: QueryAst, presentation: Presentation | undefined, threadConfig?: string | ThreadLevelSpec[] | null, phrase?: string) => void;
   onJump: (bookmark: BookmarkDto) => void;
 }) {
   const searches = useResource(() => inventoryResponse(client.listSavedSearches(), "searches"));
@@ -46,19 +52,19 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   const existingSearch = kind === "search" ? searches.data?.searches.find(s => s.name === title) : undefined;
   const existingScope = kind === "collection" ? scopes.data?.scopes.find(s => s.name === title) : undefined;
   const existingId = existingSearch?.search_id ?? existingScope?.scope_id;
+  const unnamed = query.within?.some(group => !groupExpr(group));
   const blocked = kind === "watch" && query.ast.set_gate ? "Remove the set filter from the search first. A watch checks single files."
-    : kind === "watch" && query.within?.some(group => !groupExpr(group)) ? "Remove the chosen group from the search first. A watch cannot look for it." : "";
+    : kind !== "search" && unnamed ? `Remove the chosen group from the search first. A ${kind} cannot look for it.` : "";
   const saveDisabled = op.busy || !title || !!blocked || (kind === "search" ? !searches.data : kind === "collection" && !scopes.data);
-  const omitted = kind !== "watch" && [query.phrase && "the search words", query.branch && "the chosen category", query.within?.length && "the chosen group"].filter(Boolean).join(" and ");
 
-  function load(json: string, layout?: string, threadConfig?: string | null) {
-    void op.run(async () => onLoad(readSavedQuery(json), layout === undefined || Object.hasOwn(VIEW_LABELS, layout) ? layout as Presentation | undefined : "grid", threadConfig ?? null));
+  function load(json: string, phrase?: string | null, layout?: string, threadConfig?: string | null) {
+    void op.run(async () => onLoad(readSavedQuery(json), layout === undefined || Object.hasOwn(VIEW_LABELS, layout) ? layout as Presentation | undefined : "grid", threadConfig ?? null, phrase ?? ""));
   }
   function save() {
     return op.run(async () => {
       if (kind === "watch") await client.createWatch(watchInput(query, title, existing));
-      else if (kind === "collection") await client.createVirtualScope(title, query.ast);
-      else await client.createSavedSearch(title, query.ast, presentation, threadLevels?.length ? JSON.stringify(threadLevels) : null);
+      else if (kind === "collection") await client.createVirtualScope(title, filteredAst(query), query.phrase);
+      else await client.createSavedSearch(title, filteredAst(query), presentation, threadLevels?.length ? JSON.stringify(threadLevels) : null, query.phrase);
       setName("");
       setStatus(`Saved ${title}.`);
       if (kind === "watch") onWatchesChanged();
@@ -76,7 +82,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
           {existingId !== undefined ? <ConfirmButton variant="default" label="Replace" target={kind + existingId} disabled={saveDisabled}
             description={`Replace “${title}” with the current search?`} onConfirm={save} />
             : <button type="submit" className="primary-btn" disabled={saveDisabled}>Save</button>}
-          <small>{blocked || SAVE_KINDS[kind]}{omitted && ` This leaves out ${omitted}.`}</small>
+          <small>{blocked || SAVE_KINDS[kind]}{kind === "search" && unnamed && " This leaves out the chosen group."}</small>
         </div>
         {kind === "watch" && <label className="check-row"><input type="checkbox" checked={existing} onChange={e => setExisting(e.target.checked)} />Also list files that match now</label>}
       </form>
@@ -88,7 +94,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
       {searches.data?.searches.length === 0 && <p className="empty-note">No saved searches yet.</p>}
       <ul className="member-list">{searches.data?.searches.map(s => <li key={s.search_id} className="inventory-row">
         <div className="grow"><strong>{s.name}</strong><small>{humanizeKey(s.presentation)} view</small></div>
-        <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open saved search ${s.name}`} onClick={() => load(s.query_ast_json, s.presentation, s.thread_config_json)}>Open</button>
+        <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open saved search ${s.name}`} onClick={() => load(s.query_ast_json, s.search_phrase, s.presentation, s.thread_config_json)}>Open</button>
         <ConfirmButton variant="quiet" ariaLabel={`Delete saved search ${s.name}`} label="Delete" target={String(s.search_id)}
           disabled={op.busy} description={`Delete the saved search “${s.name}”?`}
           onConfirm={() => op.run(async () => { await client.deleteSavedSearch(s.search_id); await searches.refresh(); })} /></div>
@@ -97,10 +103,10 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
       <ReadStatus {...scopes} retry={scopes.refresh} loading={!scopes.data && !scopes.error} />
       {scopes.data?.scopes.length === 0 && <p className="empty-note">No collections yet. A collection counts what is new since you last looked.</p>}
       <ul className="member-list">{scopes.data?.scopes.map(s => <li key={s.scope_id} className="inventory-row">
-        <div className="grow"><strong>{s.name}</strong><small>{s.new_since_reviewed_count ? s.new_since_reviewed_count.toLocaleString() + " new since you last looked" : "Nothing new"}</small></div>
-        <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open collection ${s.name}`} onClick={() => load(s.query_ast_json)}>Open</button>
-        {s.new_since_reviewed_count > 0 && <button type="button" className="quiet-btn" aria-label={`Mark ${s.name} reviewed`} disabled={op.busy} onClick={() => op.run(async () => {
-          await client.markVirtualScopeReviewed(s.scope_id); await scopes.refresh();
+        <div className="grow"><strong>{s.name}</strong><small>{newText(s)}</small></div>
+        <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open collection ${s.name}`} onClick={() => load(s.query_ast_json, s.search_phrase)}>Open</button>
+        {!!s.new_since_reviewed_count && <button type="button" className="quiet-btn" aria-label={`Mark ${s.name} reviewed`} disabled={op.busy} onClick={() => op.run(async () => {
+          await client.markVirtualScopeReviewed(s.scope_id, s.counted_revision); await scopes.refresh();
         })}>Mark reviewed</button>}
         {typeof client.deleteVirtualScope === "function" && <ConfirmButton variant="quiet" ariaLabel={`Delete collection ${s.name}`} label="Delete"
           target={String(s.scope_id)} description={`Delete the collection “${s.name}”? Files are not affected.`}
