@@ -1366,6 +1366,29 @@ fn catalog_read_repository_pages_files_sets_and_eligible_members() {
         })
         .collect();
     assert_eq!(got, [(11, 1, 0), (10, 3, 2)]);
+    // Rules that go by the sender or name count too, and so do exceptions to any rule.
+    let shown = || -> Vec<i64> {
+        let rows = fx
+            .catalog
+            .list_eligible_members(SetId(1), ContentType::Photos);
+        rows.unwrap().iter().map(|(_, f)| f.file_id.get()).collect()
+    };
+    let rules = crate::policies::PolicyEngine(&fx.catalog);
+    let name = corpus[2].filename.as_deref().unwrap();
+    let body =
+        serde_json::json!({"node":"leaf","value":{"op":"eq","field":"filename","value":name}});
+    let (rule, _) = rules
+        .create_rule("block", "predicate", None, Some(&body.to_string()))
+        .unwrap();
+    assert_eq!(shown(), [1]);
+    let first = fx
+        .catalog
+        .eligible_members(SetId(1), ContentType::Photos, 1, Some(5));
+    assert!(first.unwrap().is_empty());
+    rules.add_exception(rule, "logical_file", 3).unwrap();
+    assert_eq!(shown(), [1, 3]);
+    rules.add_exception(1, "logical_file", 2).unwrap();
+    assert_eq!(shown(), [1, 2, 3]);
     let video_members = fx
         .catalog
         .list_eligible_members(SetId(1), ContentType::Videos)

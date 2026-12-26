@@ -59,6 +59,19 @@ case $data in
     *) data=$PWD/$data ;;
 esac
 
+# An update replaces the program folder, so nothing else may be in it.
+root=${data:-$HOME/.local/share/bindiggity/UsenetData}
+if [ -f "$config" ]; then
+    # shellcheck source=/dev/null
+    set_root=$(BINDIGGITY_DATA_ROOT='' && . "$config" && printf '%s' "$BINDIGGITY_DATA_ROOT")
+    root=${set_root:-$root}
+fi
+case $(readlink -m "$root")/ in
+    "$(readlink -m "$program")"/* | "$(readlink -m "$program.new")"/* | "$(readlink -m "$program.old")"/*)
+        fail "The data folder $root is inside the program folder $program, which an update replaces. Choose or move it to another folder first."
+        ;;
+esac
+
 if [ ! -f "$config" ]; then
     mkdir -p "$(dirname "$config")"
     quoted=$(printf '%s' "${data:-$HOME/.local/share/bindiggity/UsenetData}" | sed "s/'/'\\\\''/g")

@@ -10,7 +10,7 @@ use bindiggity_engine::downloads::{
 };
 use bindiggity_engine::media::MediaCoordinator;
 use bindiggity_engine::nntp::NetworkGovernor;
-use bindiggity_engine::retrieval::retrieve_verified_file;
+use bindiggity_engine::retrieval::{retrieve_to_stage, retrieve_verified_file};
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -729,6 +729,45 @@ async fn pipelined_parts_obey_the_bandwidth_cap() {
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(1200), "{took:?}");
     file.assert_file(&fx.dir.join("downloads/a.bin"));
+}
+
+/// Other downloads can fill the drive while one is interrupted.
+#[tokio::test]
+async fn a_resumed_download_needs_room_for_what_is_left() {
+    let fx = Fixture::new("resume_space");
+    let posted = Posted::new("a.bin", vec![7; 2_500], 1000);
+    let id = posted.register(&fx.dir, 1);
+    let asked = Arc::new(AtomicBool::new(false));
+    let seen = asked.clone();
+    let server = Server::start(
+        Duration::ZERO,
+        Arc::new(move |_| {
+            seen.store(true, Ordering::Release);
+            None
+        }),
+    )
+    .await;
+    let pool = server.pool(1, 2);
+    let intents = FilesystemIntentManager::new(&fx.root, &fx.catalog);
+    let mut stage = intents
+        .open_stage(id, DestinationRoot::Downloads, "a.bin")
+        .unwrap();
+    stage.declare(1 << 60, None);
+    let cancel = AtomicBool::new(false);
+    let err = retrieve_to_stage(
+        &fx.root,
+        &fx.catalog,
+        &[&pool],
+        id,
+        &mut stage,
+        &cancel,
+        &mut |_| {},
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("not enough free disk space"), "{err}");
+    assert!(!asked.load(Ordering::Acquire), "nothing is fetched first");
 }
 
 /// Real posts name the checksum of the whole file in the last part only, and some posting

@@ -279,6 +279,12 @@ async fn deleting_copies_of_blocked_files_follows_all_rules() {
     assert_eq!(c.post("/api/v1/files/1/block", json!({})).await.status, 200);
     assert!(!has_copy(&f, 1) && has_copy(&f, 2) && has_copy(&f, 3));
 
+    // Whoever answers no keeps the copies, although the switch is on. Without an answer it decides.
+    let request = json!({"action":"block","file_ids":["2"],"delete_local_copies":false});
+    let kept = c.post("/api/v1/categories/policy", request).await;
+    assert_eq!(kept.status, 200);
+    assert!(has_copy(&f, 2) && has_copy(&f, 3));
+
     let f = fixture_after(block_third).await;
     let request = json!({"action":"block","file_ids":["1"],"delete_local_copies":true});
     let result = f

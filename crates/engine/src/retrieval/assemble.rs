@@ -14,7 +14,7 @@ use crate::storage::{
 use bindiggity_contracts::{ContractError, FailureClass, FileId};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -54,7 +54,8 @@ struct Stored {
 }
 
 enum Outcome {
-    Stored(Stored),
+    /// On the disk, and listed in `SinkState::landed`.
+    Stored,
     /// Overlaps another part. Compared after everything else is on disk.
     Overlap,
 }
@@ -66,15 +67,27 @@ type Finished = (PartJob, Result<Outcome, SegmentError>, bool);
 struct Sink {
     file: Arc<File>,
     free_limit: u64,
-    /// Bytes written so far. Known a little sooner than the parts are recorded, so that the
-    /// progress moves on with every article.
-    written: AtomicU64,
     state: Mutex<SinkState>,
 }
 
 struct SinkState {
     size: Option<u64>,
     claimed: BTreeMap<u64, u64>,
+    /// Parts on the disk that the stage does not know yet. Parts are fetched in batches, and
+    /// this makes each one count at once, also when its batch is given up.
+    landed: Vec<Stored>,
+}
+
+fn enough_space(needed: u64, usable: u64) -> Result<(), SegmentError> {
+    if needed <= usable {
+        return Ok(());
+    }
+    Err(SegmentError::new(
+        FailureClass::ResourcePressure,
+        format_args!(
+            "not enough free disk space: the file needs {needed} bytes and {usable} can be used"
+        ),
+    ))
 }
 
 impl Sink {
@@ -94,24 +107,17 @@ impl Sink {
                 }
                 Some(_) => {}
                 None => {
-                    if part.file_size > self.free_limit {
-                        return Err(SegmentError::new(
-                            FailureClass::ResourcePressure,
-                            format_args!(
-                                "not enough free disk space: the file needs {} bytes and {} can be used",
-                                part.file_size, self.free_limit
-                            ),
-                        ));
-                    }
+                    enough_space(part.file_size, self.free_limit)?;
                     state.size = Some(part.file_size);
                 }
             }
             if start == end {
-                return Ok(Outcome::Stored(Stored {
+                state.landed.push(Stored {
                     start,
                     extent: None,
                     file_crc32: part.file_crc32,
-                }));
+                });
+                return Ok(Outcome::Stored);
             }
             let overlaps = state
                 .claimed
@@ -134,8 +140,7 @@ impl Sink {
                 format_args!("cannot write the download: {err}"),
             ));
         }
-        self.written.fetch_add(end - start, Ordering::Release);
-        Ok(Outcome::Stored(Stored {
+        let stored = Stored {
             start,
             extent: Some(StagedExtent {
                 end,
@@ -143,7 +148,13 @@ impl Sink {
                 message_id: message_id.to_owned(),
             }),
             file_crc32: part.file_crc32,
-        }))
+        };
+        self.state
+            .lock()
+            .expect("download sink lock")
+            .landed
+            .push(stored);
+        Ok(Outcome::Stored)
     }
 }
 
@@ -253,6 +264,24 @@ impl Assembly<'_> {
         Ok(())
     }
 
+    /// Hands the parts that reached the disk to the stage.
+    fn accept_landed(
+        &self,
+        stage: &mut StagedFile,
+        run: &mut Run<'_>,
+        sink: &Sink,
+    ) -> Result<(), ContractError> {
+        let (size, landed) = {
+            let mut state = sink.state.lock().expect("download sink lock");
+            (state.size.unwrap_or(0), std::mem::take(&mut state.landed))
+        };
+        for stored in landed {
+            self.accept(stage, run, size, stored)?;
+            run.progress.parts_done += 1;
+        }
+        Ok(())
+    }
+
     /// Brings `stage` to completion and returns the digest of the bytes on disk.
     pub async fn run(
         &self,
@@ -357,14 +386,18 @@ impl Assembly<'_> {
         if stage.is_complete() {
             return Ok(Encoding::Yenc);
         }
-        let (_, free) = crate::storage::lifecycle::volume_space(self.root.path())?;
+        let free_limit = self.free_space()?.saturating_add(covered);
+        // Other downloads may have filled the drive since this one began.
+        if let Some(size) = stage.size() {
+            enough_space(size, free_limit).map_err(|e| e.error)?;
+        }
         let sink = Arc::new(Sink {
             file: stage.file(),
-            free_limit: free.saturating_sub(FREE_RESERVE).saturating_add(covered),
-            written: AtomicU64::new(covered),
+            free_limit,
             state: Mutex::new(SinkState {
                 size: stage.size(),
                 claimed: stage.extents().iter().map(|(&s, e)| (s, e.end)).collect(),
+                landed: Vec::new(),
             }),
         });
 
@@ -397,14 +430,12 @@ impl Assembly<'_> {
                 Ok(Decoded::Yenc(part, data)) => {
                     let id = first.message_ids[0].clone();
                     let writer = sink.clone();
-                    let size = part.file_size;
                     match blocking(move || writer.store(&part, &data, &id))
                         .await
                         .and_then(|r| r)
                     {
-                        Ok(Outcome::Stored(stored)) => {
-                            self.accept(stage, &mut run, size, stored)?;
-                            run.progress.parts_done += 1;
+                        Ok(Outcome::Stored) => {
+                            self.accept_landed(stage, &mut run, &sink)?;
                             queue.pop_front();
                             (run.report)(run.progress);
                         }
@@ -418,13 +449,6 @@ impl Assembly<'_> {
             }
         }
 
-        // What is on the disk, recorded or not.
-        let so_far = |progress: DownloadProgress| DownloadProgress {
-            bytes_done: progress
-                .bytes_done
-                .max(sink.written.load(Ordering::Acquire)),
-            ..progress
-        };
         let mut reported = run.progress.bytes_done;
         let mut overlaps = Vec::new();
         let mut transient_run = 0;
@@ -447,15 +471,15 @@ impl Assembly<'_> {
             let finished = tokio::select! {
                 finished = lanes_running.join_next() => finished,
                 _ = tick.tick() => {
+                    self.accept_landed(stage, &mut run, &sink)?;
                     if self.cancelled() {
                         lanes_running.abort_all();
                         self.checkpoint(stage, &mut run).await?;
                         return Err(ContractError::Persistence("cancelled by user".into()));
                     }
-                    let progress = so_far(run.progress);
-                    if progress.bytes_done > reported {
-                        reported = progress.bytes_done;
-                        (run.report)(progress);
+                    if run.progress.bytes_done > reported {
+                        reported = run.progress.bytes_done;
+                        (run.report)(run.progress);
                     }
                     if run.last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                         self.checkpoint(stage, &mut run).await?;
@@ -468,17 +492,9 @@ impl Assembly<'_> {
                 .map_err(|e| ContractError::Persistence(format!("download worker failed: {e}")))?;
             for (job, result, alternate) in finished {
                 match result {
-                    Ok(Outcome::Stored(stored)) => {
+                    Ok(Outcome::Stored) => {
                         transient_run = 0;
                         run.used_alternate |= alternate;
-                        let size = sink
-                            .state
-                            .lock()
-                            .expect("download sink lock")
-                            .size
-                            .unwrap_or(0);
-                        self.accept(stage, &mut run, size, stored)?;
-                        run.progress.parts_done += 1;
                     }
                     Ok(Outcome::Overlap) => overlaps.push(job),
                     Err(err) if err.is_local() => {
@@ -498,9 +514,9 @@ impl Assembly<'_> {
                     }
                 }
             }
-            let progress = so_far(run.progress);
-            reported = progress.bytes_done;
-            (run.report)(progress);
+            self.accept_landed(stage, &mut run, &sink)?;
+            reported = run.progress.bytes_done;
+            (run.report)(run.progress);
             if run.unsaved_bytes >= CHECKPOINT_BYTES {
                 self.checkpoint(stage, &mut run).await?;
             }
@@ -634,6 +650,12 @@ impl Assembly<'_> {
         Ok(())
     }
 
+    /// What downloads may still take from the drive.
+    fn free_space(&self) -> Result<u64, ContractError> {
+        let (_, free) = crate::storage::lifecycle::volume_space(self.root.path())?;
+        Ok(free.saturating_sub(FREE_RESERVE))
+    }
+
     async fn append(
         &self,
         stage: &mut StagedFile,
@@ -644,6 +666,8 @@ impl Assembly<'_> {
     ) -> Result<u64, ContractError> {
         let end = start + data.len() as u64;
         if !data.is_empty() {
+            // These posts do not say how large the file becomes.
+            enough_space(data.len() as u64, self.free_space()?).map_err(|e| e.error)?;
             let file = stage.file();
             let crc32 = crc32fast::hash(&data);
             blocking(move || pio::write_all_at(&file, &data, start))

@@ -112,7 +112,7 @@ it("shows what a block covers, and deletes downloads only when that is ticked an
   expect(host.querySelector<HTMLInputElement>("dialog input")?.checked).toBe(false);
   await click("Cancel");
   await click("Block zip, par2"); await click("Block");
-  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category" });
+  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: false });
   expect(onRefresh).toHaveBeenCalledOnce();
 
   await check("Select zip"); await check("Select par2");
@@ -123,6 +123,18 @@ it("shows what a block covers, and deletes downloads only when that is ticked an
   await click("Confirm Block and delete downloads");
   expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: true });
   expect(host.textContent).toContain("Deleted the downloads of 1 file, and kept those of 1");
+});
+
+it("begins with the setting for blocked files, and keeps downloads when that is unticked", async () => {
+  await facets();
+  vi.spyOn(client, "listAutomationSwitches").mockResolvedValue({ switches: [{ switch_key: "auto_delete_on_block", enabled: true, updated_at_utc: 1 }] });
+  vi.spyOn(client, "planCategoryPolicy").mockResolvedValue({ affected_files: 3, local_copies_count: 2, local_copies_bytes: 2000, protected_copies: 0 });
+  const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["4"], affected_files: 3, meta });
+  await click("Block zip, par2");
+  expect(host.querySelector<HTMLInputElement>("dialog input")?.checked).toBe(true);
+  expect(host.textContent).toContain("Block and delete downloads");
+  await check("Also delete downloaded files on disk"); await click("Block");
+  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: false });
 });
 
 it("replans category deletion when options change and executes only the reviewed plan", async () => {

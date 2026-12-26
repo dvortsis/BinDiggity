@@ -801,6 +801,18 @@ fn crawl_batches_group_parts_and_cross_posts_and_keep_derived_rows() {
     named.filename = Some("words.nfo".into());
     assert_eq!(store(epochs[1], &[named]), (1, 0));
     assert_eq!(shape(), expected);
+    // A part with a date of its own joins a file under the date of the file, also when the
+    // article was stored before from the other newsgroup.
+    assert_eq!(store(epochs[0], &[part(9, "c.jpg", 1, "<c1>")]).0, 1);
+    assert_eq!(store(epochs[1], &[part(500, "d.jpg", 2, "<c2>")]).0, 1);
+    sql(
+        cat,
+        "DELETE FROM file_segments WHERE file_id=(SELECT max(file_id) FROM files)",
+    );
+    assert_eq!(store(epochs[0], &[part(900, "c.jpg", 2, "<c2>")]).0, 1);
+    let parts = "SELECT count(*) FROM file_segments s JOIN files f USING(file_id)
+        JOIN file_groups g USING(file_id) WHERE f.display_filename='c.jpg'";
+    assert_eq!(count(cat, parts), 4, "two parts in two newsgroups");
     fx.cleanup();
 }
 

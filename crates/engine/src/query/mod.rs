@@ -230,6 +230,26 @@ pub(crate) fn predicate_matching_file_ids(
     Ok(out)
 }
 
+/// Those of `files` that match. One query for all of them.
+pub(crate) fn predicate_matches_among(
+    db: &Connection,
+    expr: &MemberExpr,
+    files: &str,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut c = Compiler::default();
+    let selector = c.member(expr);
+    let files = c.text(files);
+    let sql = format!(
+        "WITH candidates AS ({} WHERE raw.file_id IN (SELECT value FROM json_each({files})))
+         SELECT f.file_id FROM candidates f WHERE ({selector}) IS TRUE",
+        predicate_candidates()
+    );
+    c.checked_sql()?;
+    db.prepare(&sql)?
+        .query_map(params_from_iter(sql_values(&c.params)), |r| r.get(0))?
+        .collect()
+}
+
 fn ordering(sort_keys: &[SortKey], sets: bool, tie_breaker: &str) -> String {
     let mut keys = Vec::new();
     for key in sort_keys {
