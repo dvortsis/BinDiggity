@@ -179,6 +179,9 @@ async function responseError(resp: Response): Promise<ApiError> {
 
 export interface VideoStillData { url: string; durationMs: number | null }
 
+/** `waiting` means that the connections are new, and that the jobs start again once the catalog is free. */
+export type RefreshReply = { restarted_jobs: number; resumed_jobs: number; waiting?: undefined } | { waiting: true };
+
 export class ApiClient {
   private csrfToken: string;
 
@@ -425,7 +428,7 @@ export class ApiClient {
   }
 
   /** Gives up all connections and starts the network jobs again, for when they seem stuck. */
-  refreshProviders(): Promise<{ restarted_jobs: number; resumed_jobs: number }> {
+  refreshProviders(): Promise<RefreshReply> {
     return this.request("POST", "/api/v1/providers/refresh");
   }
 
@@ -604,8 +607,9 @@ export class ApiClient {
     return this.request("POST", "/api/v1/cache/purge", {});
   }
 
-  /** `now_utc` is the server's time, to compare with that of the jobs. */
-  listJobs(): Promise<{ jobs: DurableJobDto[]; now_utc?: number }> {
+  /** `now_utc` is the server's time, to compare with that of the jobs. `writing_secs` is how long one write has
+   *  kept all others waiting. */
+  listJobs(): Promise<{ jobs: DurableJobDto[]; now_utc?: number; writing_secs?: number }> {
     return this.request("GET", "/api/v1/jobs");
   }
 

@@ -3,7 +3,7 @@
 //! after the next start.
 
 use crate::api::{
-    ApiResult, AppState, evict_files, invalid, json_ok, json_with_status, root, sync_policy,
+    ApiResult, AppState, evict_files, files_changed, invalid, json_ok, json_with_status, root,
 };
 use crate::worker::Removal;
 use axum::Json;
@@ -127,7 +127,7 @@ fn remove(
     outcome.deleted_files += files;
     outcome.deleted_articles += articles;
     outcome.deleted_sets += sets;
-    sync_policy(s)?;
+    files_changed(s);
     s.events.publish("catalog_updated", json!(&outcome.meta));
     Ok(outcome)
 }

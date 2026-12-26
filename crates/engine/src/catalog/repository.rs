@@ -10,6 +10,7 @@ use bindiggity_contracts::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
@@ -72,6 +73,7 @@ pub struct SqliteCatalog {
     waiting_writers: AtomicUsize,
     /// Held by the long write that is next, see `lock_after_others`.
     next_long_write: Mutex<()>,
+    write: Mutex<Option<Write>>,
     runtime: SqliteRuntimeInfo,
     thread_revisions: Mutex<Option<ThreadRevisionState>>,
     catalog_dir: PathBuf,
@@ -91,6 +93,8 @@ pub struct SqliteCatalog {
     pub(crate) messages: super::message_index::Messages,
 }
 
+/// A write that keeps the others waiting for this long is worth a line in the log.
+const LONG_WRITE: Duration = Duration::from_secs(5);
 const WRITABLE: u8 = 0;
 const COMPACTING: u8 = 1;
 /// The catalog could not be opened again after its file was replaced.
@@ -198,6 +202,14 @@ pub(crate) struct CatalogWriter<'a> {
     handle: MutexGuard<'a, ContainedCatalogHandle>,
     thread_revisions: &'a Mutex<Option<ThreadRevisionState>>,
     initial_changes: Option<u64>,
+    write: &'a Mutex<Option<Write>>,
+}
+
+/// A write that is going on now, and the place in the code that began it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Write {
+    pub since: Instant,
+    pub place: &'static Location<'static>,
 }
 
 impl std::ops::Deref for CatalogWriter<'_> {
@@ -216,6 +228,13 @@ impl std::ops::DerefMut for CatalogWriter<'_> {
 
 impl Drop for CatalogWriter<'_> {
     fn drop(&mut self) {
+        let write = self.write.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(Write { since, place }) = write
+            && since.elapsed() >= LONG_WRITE
+        {
+            let ms = since.elapsed().as_millis();
+            tracing::warn!(ms, %place, "a write kept all others waiting");
+        }
         // Publish only committed trigger state, while this guard still excludes other writers.
         let db = &self.handle.conn;
         if db.is_autocommit() && self.initial_changes != Some(db.total_changes()) {
@@ -754,6 +773,7 @@ impl SqliteCatalog {
             next_writer: Mutex::new(()),
             waiting_writers: AtomicUsize::new(0),
             next_long_write: Mutex::new(()),
+            write: Mutex::default(),
             messages: super::message_index::Messages::new(catalog_dir),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
@@ -1181,6 +1201,12 @@ impl SqliteCatalog {
             .is_some_and(|state| state.revision == revision && state.floor <= cursor_revision)
     }
 
+    /// The write that all others wait for at this moment.
+    pub fn current_write(&self) -> Option<Write> {
+        *self.write.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[track_caller]
     pub(crate) fn lock(&self) -> Result<CatalogWriter<'_>, ContractError> {
         self.check_writable()?;
         let writer = self.writer()?;
@@ -1203,6 +1229,7 @@ impl SqliteCatalog {
     }
 
     /// The writer, also while writes are refused.
+    #[track_caller]
     pub(super) fn writer(&self) -> Result<CatalogWriter<'_>, ContractError> {
         let waiting = Waiting::new(&self.waiting_writers);
         let turn = blocking::lock(&self.next_writer);
@@ -1214,6 +1241,7 @@ impl SqliteCatalog {
     /// Like `lock`, for long writes of which many follow each other, such as the batches of the
     /// crawls. Everyone else who waits for the writer goes first. Someone who clicks a button then
     /// waits for one of them at most, however many are queued.
+    #[track_caller]
     pub(super) fn lock_after_others(&self) -> Result<CatalogWriter<'_>, ContractError> {
         const PATIENCE: Duration = Duration::from_secs(5);
         let _turn = blocking::lock(&self.next_long_write);
@@ -1243,10 +1271,15 @@ impl SqliteCatalog {
         }
     }
 
+    #[track_caller]
     fn writer_of<'a>(
         &'a self,
         handle: MutexGuard<'a, ContainedCatalogHandle>,
     ) -> CatalogWriter<'a> {
+        *self.write.lock().unwrap_or_else(|e| e.into_inner()) = Some(Write {
+            since: Instant::now(),
+            place: Location::caller(),
+        });
         let initial_changes = handle
             .conn
             .is_autocommit()
@@ -1255,6 +1288,7 @@ impl SqliteCatalog {
             handle,
             thread_revisions: &self.thread_revisions,
             initial_changes,
+            write: &self.write,
         }
     }
 

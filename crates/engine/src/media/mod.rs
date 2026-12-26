@@ -13,7 +13,7 @@ use crate::storage::PrivateRootManager;
 use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use probe::MediaFacts;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::{
     Arc, Mutex,
@@ -97,6 +97,13 @@ impl<K: Copy + Eq + Hash> Cache<K> {
         }
         self.entries.push_back((key, bytes));
         self.bytes += len;
+    }
+
+    fn keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.entries
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(self.flights.keys().copied())
     }
 
     fn purge(&mut self, matches: impl Fn(K) -> bool) {
@@ -248,6 +255,10 @@ impl FailedThumbnails {
 
     fn purge(&self, matches: impl Fn(FileId) -> bool) {
         self.0.lock().unwrap().retain(|id, _| !matches(*id));
+    }
+
+    fn files(&self) -> Vec<FileId> {
+        self.0.lock().unwrap().keys().copied().collect()
     }
 }
 
@@ -409,6 +420,24 @@ impl MediaCoordinator {
             .iter()
             .find(|p| p.endpoint_id() == endpoint_id)
             .cloned()
+    }
+
+    /// Every file of which something is in memory, for `purge_files`.
+    pub fn files_in_memory(&self) -> BTreeSet<FileId> {
+        let mut files = BTreeSet::from_iter(self.failed_thumbnails.files());
+        files.extend(self.prefetch.files());
+        files.extend(self.notes.files());
+        files.extend(self.payloads.lock().unwrap().keys());
+        files.extend(self.articles.files());
+        files.extend(self.thumbnails.lock().unwrap().keys().map(|(id, _)| id));
+        files
+    }
+
+    /// Every file with a small picture on disk. The first call reads their folder.
+    pub fn files_with_stored_thumbnails(&self) -> BTreeSet<FileId> {
+        self.thumb_store()
+            .map(|store| store.files())
+            .unwrap_or_default()
     }
 
     pub fn purge_files(&self, file_ids: &[FileId]) {

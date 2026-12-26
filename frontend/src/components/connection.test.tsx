@@ -47,6 +47,8 @@ async function openApp(more: Record<string, unknown> = {}) {
   return { host, providers, asked };
 }
 
+HTMLElement.prototype.showPopover ??= function (this: HTMLElement) { this.removeAttribute("popover"); };
+
 describe("a lost connection", () => {
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
@@ -81,9 +83,32 @@ describe("a lost connection", () => {
     expect(host.querySelector(".crawl-widget")!.getAttribute("aria-label")).toContain("No news for 5 min");
     const notice = host.querySelector(".connection-notice")!;
     expect(notice.textContent).toContain("no news for 5 minutes");
+    expect(notice.textContent).toContain("after 10 minutes");
     await act(async () => { notice.querySelector("button")!.click(); await new Promise(done => setTimeout(done, 20)); });
     expect(asked).toContain("/api/v1/providers/refresh");
     expect(host.querySelector(".footer-status")!.textContent).toBe("Refreshed the providers. Restarted 1 job. Queued 2 jobs again that had failed.");
+    // Beside the button too, because the footer is far away from it.
+    expect(host.querySelector('.connection-notice[data-tone="calm"]')!.textContent).toContain("Restarted 1 job.");
+  });
+
+  it("says what a crawl waits for when one write holds up everything", async () => {
+    const { host } = await openApp({
+      "/api/v1/jobs": { now_utc: 1000, writing_secs: 290, jobs: [{ job_id: "1", kind: "header_crawl", state: "running", progress_done: 5, progress_total: 10, updated_at_utc: 700,
+        payload_json: JSON.stringify({ group_name: "alt.binaries.example" }) }] },
+    });
+    const notice = host.querySelector(".connection-notice")!;
+    expect(notice.textContent).toContain("one long write, for 4 minutes so far");
+    // It would not help.
+    expect(notice.querySelector("button")).toBeNull();
+  });
+
+  it("refreshes the providers from the menu of the top bar", async () => {
+    const { host, asked } = await openApp({ "/api/v1/providers/refresh": { waiting: true } });
+    await act(async () => { host.querySelector(".top-bar")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })); });
+    const entry = [...document.querySelectorAll<HTMLElement>('[data-context-menu] [role^="menuitem"]')].find(item => item.textContent === "Refresh providers")!;
+    await act(async () => { entry.click(); await new Promise(done => setTimeout(done, 20)); });
+    expect(asked).toContain("/api/v1/providers/refresh");
+    expect(host.querySelector(".connection-notice")!.textContent).toContain("as soon as the catalog is free");
   });
 
   it("does not end live updates when the browser gives up on them", async () => {

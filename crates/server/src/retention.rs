@@ -1,6 +1,6 @@
 //! Removes old posts once a day from the newsgroups that the user set a limit for.
 
-use crate::api::{ApiResult, AppState, invalid, json_ok, sync_policy};
+use crate::api::{ApiResult, AppState, files_changed, invalid, json_ok};
 use crate::automation::now;
 use crate::failure_text::is_catalog_busy;
 use axum::extract::State;
@@ -226,7 +226,7 @@ fn clean(
         }
     }
     if removed > 0 {
-        sync_policy(state)?;
+        files_changed(state);
         publish()?;
         tracing::info!(group = %group.group_name, removed, kept, "removed old posts");
     }

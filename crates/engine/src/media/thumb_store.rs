@@ -7,7 +7,7 @@
 use crate::storage::lifecycle::disk_is_low;
 use crate::storage::{Directory, OpenMode, PrivateRootManager};
 use bindiggity_contracts::{ContractError, FileId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::{
@@ -208,6 +208,16 @@ impl ThumbStore {
             let keys: Vec<_> = file_ids.flat_map(|id| index.of_file(id)).collect();
             self.delete(index, &keys);
         });
+    }
+
+    pub fn files(&self) -> BTreeSet<FileId> {
+        self.with_index(|index| {
+            index
+                .entries
+                .keys()
+                .map(|key| FileId(key.file_id))
+                .collect()
+        })
     }
 
     pub fn clear(&self) {

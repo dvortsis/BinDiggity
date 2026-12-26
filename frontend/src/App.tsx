@@ -46,6 +46,8 @@ export interface AppProps { client?: ApiClient; autoLoad?: boolean }
 
 /** Wait before live updates are asked for again when the browser gave up on them. */
 const STREAM_RESTART_MS = 5000;
+/** How long the answer to "Refresh providers" stays at the top. */
+const REFRESH_NOTE_MS = 10_000;
 
 const threadStorageKey = "bindiggity.threadLevels";
 
@@ -338,6 +340,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
   const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
   const [status, setStatus] = useState("");
+  const [refreshNote, setRefreshNote] = useState("");
+  useEffect(() => {
+    if (!refreshNote) return;
+    const timer = window.setTimeout(() => setRefreshNote(""), REFRESH_NOTE_MS);
+    return () => window.clearTimeout(timer);
+  }, [refreshNote]);
   const { views, saveViews, presentation, choose: choosePresentation, borrow: borrowPresentation } = useViews(client, autoLoad, query.ast.content_type, setStatus);
   const [resultStatus, setResultStatus] = useState("");
   const [viewControlsSlot, setViewControlsSlot] = useState<HTMLElement | null>(null);
@@ -597,8 +605,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     }
   }
   async function refreshConnections() {
-    setStatus("Refreshing the providers…");
-    setStatus(refreshedText(await client.refreshProviders()));
+    const say = (text: string) => { setStatus(text); setRefreshNote(text); };
+    say("Refreshing the providers…");
+    try { say(refreshedText(await client.refreshProviders())); }
+    catch (err) { say(errorText(err, "Could not refresh the providers.")); }
     void transfers.refresh();
   }
   const offline = switches.data?.switches.find(s => s.switch_key === "offline_mode");
@@ -614,10 +624,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (!browsing) navigate("discover");
   } };
   return <DownloadLocationProvider client={client} enabled={autoLoad}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
-    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
+    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
-    onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections().catch(err => setStatus(errorText(err, "Could not refresh the providers.")))} sessionMode={sessionMode}
+    onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections()} refreshNote={refreshNote} sessionMode={sessionMode}
     transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
     signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}

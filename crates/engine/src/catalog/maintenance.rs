@@ -109,6 +109,9 @@ fn saved_search_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedSearchR
     })
 }
 
+/// How many rows of an index an analysis looks at for one table, about.
+const ANALYZED_ROWS: u32 = 400;
+
 const SAVED_SEARCH_COLUMNS: &str =
     "search_id,name,query_ast_json,presentation,created_at_utc,updated_at_utc,thread_config_json";
 
@@ -742,11 +745,42 @@ impl SqliteCatalog {
         })
     }
 
+    /// Renews the statistics for the query planner of tables that have grown or shrunk tenfold.
+    /// Nothing can be written meanwhile, so each table is a short step of its own.
+    ///
+    /// `PRAGMA optimize` alone reads such a table and its indexes from end to end. For a table
+    /// without an index it does so whatever the limit, only to count the rows, and that kept
+    /// everything else waiting for a quarter of an hour. Those tables are left out.
     pub fn optimize_catalog(&self) -> Result<(), ContractError> {
-        self.lock()?
-            .conn
-            .execute_batch("PRAGMA optimize=0x10002;")
-            .map_err(persistence)
+        let due = {
+            let handle = self.lock()?;
+            // With 1 in the mask it only lists the statements that it would run.
+            let mut list = handle
+                .conn
+                .prepare("PRAGMA optimize(0x10003)")
+                .map_err(persistence)?;
+            list.query_map([], |row| row.get::<_, String>(0))
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(persistence)?
+        };
+        for statement in due {
+            let table = statement.rsplit('"').nth(1).unwrap_or_default();
+            let handle = self.lock_after_others()?;
+            let indexed: bool = handle
+                .conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1))")
+                .and_then(|mut stmt| stmt.query_row([table], |row| row.get(0)))
+                .map_err(persistence)?;
+            if indexed {
+                handle
+                    .conn
+                    .execute_batch(&format!(
+                        "PRAGMA analysis_limit={ANALYZED_ROWS}; {statement}"
+                    ))
+                    .map_err(persistence)?;
+            }
+        }
+        Ok(())
     }
 
     /// Passive WAL checkpoint followed by `PRAGMA optimize`.
@@ -1111,6 +1145,39 @@ mod tests {
             "undated and new files when no cutoff"
         );
         assert_eq!(by_group.skipped_protected_files, 5);
+    }
+
+    #[test]
+    fn statistics_are_renewed_without_counting_a_whole_table() {
+        let cat = catalog("maint_statistics");
+        let posts = crate::catalog::generate_synthetic_corpus(1000, 500);
+        cat.ingest_batch(&posts).unwrap();
+        let statistics = |table: &str| -> Vec<String> {
+            let handle = cat.lock().unwrap();
+            let mut stmt = handle
+                .conn
+                .prepare("SELECT stat FROM sqlite_stat1 WHERE tbl=?1")
+                .unwrap();
+            let rows = stmt.query_map([table], |row| row.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        cat.optimize_catalog().unwrap();
+        assert!(!statistics("file_segments").is_empty());
+
+        // Both tables were a hundred times smaller when they were last analyzed.
+        cat.lock()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "UPDATE sqlite_stat1 SET stat='5 1' WHERE tbl='file_segments';
+                 DELETE FROM sqlite_stat1 WHERE tbl='articles';
+                 INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES('articles',NULL,'5');
+                 ANALYZE sqlite_schema;",
+            )
+            .unwrap();
+        cat.optimize_catalog().unwrap();
+        assert!(statistics("file_segments").iter().all(|s| s != "5 1"));
+        assert_eq!(statistics("articles"), ["5"], "it has no index");
     }
 
     #[test]

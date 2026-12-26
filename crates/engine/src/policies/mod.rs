@@ -1011,6 +1011,16 @@ impl PolicyEngine<'_> {
         Ok(!Self::effective_blocked_ids(&tx, Some(&BTreeSet::from([file_id])))?.is_empty())
     }
 
+    /// Those of the files that a rule blocks now.
+    pub fn blocked_among(
+        &self,
+        files: &BTreeSet<FileId>,
+    ) -> Result<BTreeSet<FileId>, ContractError> {
+        let handle = self.0.checkout_reader()?;
+        let tx = handle.unchecked_transaction().map_err(persistence)?;
+        Self::effective_blocked_ids(&tx, Some(files))
+    }
+
     /// Synchronize without assuming anything about mutations to existing files.
     pub fn sync_blocked_file_ids(
         &self,

@@ -26,7 +26,6 @@ use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, Resourc
 use bindiggity_engine::jobs::{JobKind, JobStore};
 use bindiggity_engine::media::{MediaCoordinator, ThumbnailDecoder};
 use bindiggity_engine::nntp::Pool;
-use bindiggity_engine::policies::{PolicySyncCursor, PolicySyncDelta};
 use bindiggity_engine::query::QueryInputs;
 use bindiggity_engine::storage::{
     DraftCredentials, DraftEndpoint, FilesystemIntentManager, PrivateRootManager,
@@ -50,16 +49,6 @@ struct ProviderRuntimeState {
     endpoints_with_credentials: HashSet<ProviderEndpointId>,
 }
 
-#[derive(Default)]
-struct PolicySyncState {
-    policy_cursor: Option<PolicySyncCursor>,
-    blocked: HashSet<FileId>,
-    /// `list_blocked_files` is at work. Each file is checked against the rules until it is done,
-    /// so a change of the rules counts without a list, and reading the catalog a second time at
-    /// the same moment would only slow both down.
-    listing: bool,
-}
-
 pub struct AppState {
     pub catalog: Arc<SqliteCatalog>,
     pub auth: Arc<AuthManager>,
@@ -67,7 +56,6 @@ pub struct AppState {
     pub media: Arc<MediaRegistry>,
     pub media_coordinator: Arc<MediaCoordinator>,
     pub jobs_runner: Arc<JobRunner>,
-    policy_sync: std::sync::Mutex<PolicySyncState>,
     providers: RwLock<ProviderRuntimeState>,
     /// Held while the stored pause schedule is read, changed and written back.
     pub(crate) schedule_changes: std::sync::Mutex<()>,
@@ -101,7 +89,7 @@ impl AppState {
     ) -> Result<Arc<Self>, ContractError> {
         // Reconcile any interrupted `running` jobs from an unclean shutdown fail-closed at startup.
         JobStore(&catalog).reconcile_interrupted_jobs()?;
-        // Personal blocks hold from the first request on. `list_blocked_files` lists them all.
+        // Personal blocks hold from the first request on.
         auth.check_each_file({
             let catalog = catalog.clone();
             move |id| {
@@ -127,7 +115,6 @@ impl AppState {
             events,
             media,
             media_coordinator,
-            policy_sync: Default::default(),
             providers: Default::default(),
             schedule_changes: Default::default(),
             playback: Default::default(),
@@ -691,39 +678,20 @@ async fn block_file_handler(
         Ok(cleanup) => cleanup,
         Err(err) => return contract_err_response(err),
     };
-    let mut guard = match lock_policy_sync(&state) {
-        Ok(guard) => guard,
-        Err(err) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "block_failed",
-                err.to_string(),
-            );
-        }
-    };
     // Stop running streams first: saving the block waits for the disk, and a
     // slow one would let the file play on past the revocation limit.
-    let already_blocked = state.auth.is_file_blocked(file_id);
     state.auth.block_file(file_id);
     let meta = match state.catalog.record_personal_block(file_id) {
         Ok(m) => m,
         Err(err) => {
-            if !already_blocked {
-                state.auth.apply_blocked_file_delta(&[], &[file_id]);
-            }
+            state.auth.apply_blocked_file_delta(&[], &[file_id]);
             return json_error(StatusCode::BAD_REQUEST, "block_failed", err.to_string());
         }
     };
-    state.media.evict(file_id);
-    state.media_coordinator.purge_file(file_id);
-    if let Err(err) = sync_policy_locked(&state, &mut guard) {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "block_failed",
-            err.to_string(),
-        );
-    }
-    drop(guard);
+    evict_files(&state, &[file_id]);
+    // From here on the saved rule refuses the file, until the user takes that back.
+    state.auth.rules_changed();
+    state.auth.apply_blocked_file_delta(&[], &[file_id]);
     cleanup.finish(&state);
     let event_id = state.events.publish(
         "file_blocked",
@@ -2020,7 +1988,12 @@ async fn jobs_list_handler(State(state): State<Arc<AppState>>, headers: HeaderMa
         );
     };
     // The page tells from it how long ago a running crawl last got something.
-    json_ok(json!({ "jobs": jobs, "now_utc": crate::automation::now() }))
+    json_ok(json!({
+        "jobs": jobs,
+        "now_utc": crate::automation::now(),
+        // Work that seems to stand still may only be waiting for this.
+        "writing_secs": state.catalog.current_write().map_or(0, |write| write.since.elapsed().as_secs()),
+    }))
 }
 
 async fn job_get_handler(
@@ -2711,151 +2684,43 @@ pub(crate) fn root(state: &AppState) -> Result<Arc<PrivateRootManager>, ApiError
         .ok_or(ApiError::Unavailable("private storage is not attached"))
 }
 
+/// Call this once a change of the rules is saved. Each file is checked against them when it is
+/// asked for, so this only lets go of what is still kept of files that are blocked now. Nothing
+/// here may read the whole catalog, because that takes minutes for a large one.
 pub(crate) fn sync_policy(state: &AppState) -> Result<(), ContractError> {
-    let mut guard = lock_policy_sync(state)?;
-    sync_policy_locked(state, &mut guard)
-}
-
-fn invalidate_policy(state: &AppState, cache: &mut PolicySyncState) {
-    state.auth.mark_policy_sync_failed();
-    cache.listing = false;
-    cache.policy_cursor = None;
-    cache.blocked.clear();
-}
-
-fn lock_policy_sync(
-    state: &AppState,
-) -> Result<std::sync::MutexGuard<'_, PolicySyncState>, ContractError> {
-    state.policy_sync.lock().map_err(|err| {
-        let mut cache = err.into_inner();
-        invalidate_policy(state, &mut cache);
-        state.policy_sync.clear_poison();
-        ContractError::Persistence("policy sync lock poisoned".into())
-    })
-}
-
-/// Lists the blocked files after the start, so that they need not be checked one by one.
-/// On a thread of its own, which the application does not wait for when it stops.
-pub(crate) fn list_blocked_files(state: &Arc<AppState>) {
-    match lock_policy_sync(state) {
-        Ok(mut cache) => cache.listing = true,
-        Err(err) => tracing::warn!(error = %err, "unable to prepare the list of blocked files"),
-    }
-    let state = Arc::downgrade(state);
-    std::thread::spawn(move || keep_listing(&state, std::time::Duration::from_secs(5)));
-}
-
-/// Tries until it works, with longer and longer waits.
-fn keep_listing(state: &std::sync::Weak<AppState>, mut wait: std::time::Duration) {
-    let started = std::time::Instant::now();
-    while let Some(state) = state.upgrade() {
-        // Reading a large catalog takes long, and a request to block a file must not wait for
-        // the lock meanwhile.
-        let listed = PolicyEngine(&state.catalog).sync_blocked_file_ids(None);
-        match use_blocked_list(&state, listed) {
-            Ok(()) => {
-                let ms = started.elapsed().as_millis();
-                tracing::info!(ms, "listed the blocked files");
-                return;
-            }
-            // Every file counts as blocked until this, or a change of the rules, works.
-            Err(err) => {
-                tracing::warn!(error = %err, "unable to list the blocked files; trying again");
-            }
-        }
-        drop(state);
-        std::thread::sleep(wait);
-        wait = (wait * 2).min(std::time::Duration::from_secs(120));
-    }
-}
-
-/// Puts the list to use unless the rules or the catalog changed since it was read.
-fn use_blocked_list(
-    state: &AppState,
-    listed: Result<PolicySyncDelta, ContractError>,
-) -> Result<(), ContractError> {
-    let mut cache = lock_policy_sync(state)?;
-    if cache.policy_cursor.is_some() {
-        return Ok(());
-    }
-    if let Ok(PolicySyncDelta::FullRebuild {
-        cursor,
-        blocked_file_ids,
-    }) = listed
-    {
-        // Nothing can change the rules between the comparison and the moment the list counts.
-        let current = PolicyEngine(&state.catalog).if_current(cursor, || {
-            state
-                .auth
-                .replace_blocked_files(blocked_file_ids.iter().copied());
-        })?;
-        if current {
-            cache.listing = false;
-            apply_policy(
-                state,
-                &mut cache,
-                PolicySyncDelta::FullRebuild {
-                    cursor,
-                    blocked_file_ids,
-                },
-            );
-            return Ok(());
-        }
-    }
-    // Something changed. What was just read makes the second time fast.
-    cache.listing = false;
-    sync_policy_locked(state, &mut cache)
-}
-
-fn sync_policy_locked(state: &AppState, cache: &mut PolicySyncState) -> Result<(), ContractError> {
-    if cache.listing {
-        state.auth.rules_changed();
-        return Ok(());
-    }
-    let delta = PolicyEngine(&state.catalog)
-        .sync_blocked_file_ids(cache.policy_cursor.take())
-        .inspect_err(|_| invalidate_policy(state, cache))?;
-    apply_policy(state, cache, delta);
+    state.auth.rules_changed();
+    let mut kept = state.media.files();
+    kept.append(&mut state.media_coordinator.files_in_memory());
+    let blocked = PolicyEngine(&state.catalog).blocked_among(&kept)?;
+    evict_files(state, &Vec::from_iter(blocked));
+    remove_stored_thumbnails(state);
     Ok(())
 }
 
-fn apply_policy(state: &AppState, cache: &mut PolicySyncState, delta: PolicySyncDelta) {
-    let cursor = match delta {
-        PolicySyncDelta::Unchanged { cursor } => cursor,
-        PolicySyncDelta::Incremental {
-            cursor,
-            newly_blocked_file_ids,
-            unblocked_file_ids,
-        } => {
-            state
-                .auth
-                .apply_blocked_file_delta(&newly_blocked_file_ids, &unblocked_file_ids);
-            for &id in &newly_blocked_file_ids {
-                state.media.evict(id);
+/// Call this once files or their sets have changed, because rules can depend on both.
+pub(crate) fn files_changed(state: &AppState) {
+    state.auth.rules_changed();
+}
+
+/// Removes the stored small pictures of blocked files. There can be very many, so nobody waits
+/// for it. They are not shown meanwhile.
+pub(crate) fn remove_stored_thumbnails(state: &AppState) {
+    const AT_ONCE: usize = 500;
+    let (catalog, media) = (state.catalog.clone(), state.media_coordinator.clone());
+    std::thread::spawn(move || {
+        let files = Vec::from_iter(media.files_with_stored_thumbnails());
+        for some in files.chunks(AT_ONCE) {
+            let some = some.iter().copied().collect();
+            match PolicyEngine(&catalog).blocked_among(&some) {
+                Ok(blocked) if blocked.is_empty() => {}
+                Ok(blocked) => media.purge_files(&Vec::from_iter(blocked)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "unable to remove the small pictures of blocked files");
+                    return;
+                }
             }
-            state.media_coordinator.purge_files(&newly_blocked_file_ids);
-            cache.blocked.extend(newly_blocked_file_ids);
-            for id in unblocked_file_ids {
-                cache.blocked.remove(&id);
-            }
-            cursor
         }
-        PolicySyncDelta::FullRebuild {
-            cursor,
-            blocked_file_ids,
-        } => {
-            state
-                .auth
-                .replace_blocked_files(blocked_file_ids.iter().copied());
-            for &id in &blocked_file_ids {
-                state.media.evict(id);
-            }
-            state.media_coordinator.purge_files(&blocked_file_ids);
-            cache.blocked = blocked_file_ids.into_iter().collect();
-            cursor
-        }
-    };
-    cache.policy_cursor = Some(cursor);
+    });
 }
 
 async fn query_facets(

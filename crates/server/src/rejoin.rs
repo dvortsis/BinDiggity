@@ -1,6 +1,6 @@
 //! Joins files that earlier versions split into one per part. Runs once per catalog.
 
-use crate::api::{AppState, sync_policy};
+use crate::api::{AppState, files_changed};
 use crate::failure_text::is_catalog_busy;
 use bindiggity_contracts::ContractError;
 use bindiggity_engine::catalog::{CatalogReadRepository, RejoinLimit};
@@ -65,7 +65,7 @@ fn run(state: &AppState, stopping: &AtomicBool) -> Result<bool, ContractError> {
         std::thread::sleep(step_time);
     };
     if parts > 0 || removed > 0 {
-        sync_policy(state)?;
+        files_changed(state);
         state.events.publish(
             "catalog_updated",
             json!(state.catalog.current_publication_meta()?),

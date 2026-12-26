@@ -1,8 +1,9 @@
 //! Restarts crawls and downloads that stopped moving, by themselves or when someone asks.
 
-use crate::api::{ApiError, AppState, json_ok};
+use crate::api::{ApiError, AppState, json_ok, json_with_status};
 use crate::worker::JobRunner;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::Response;
 use bindiggity_contracts::{ContractError, JobId, ProviderEndpointId};
 use bindiggity_engine::jobs::JobStore;
@@ -21,6 +22,9 @@ const FINISHING: u32 = 4;
 const MOST_DOUBLINGS: u32 = 4;
 /// How long a job that was told to stop may go on before its task is ended.
 const GRACE: Duration = Duration::from_secs(30);
+
+/// While one write to the catalog takes longer than this, no job can store anything.
+const LONG_WRITE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
 
 /// What a job has done so far, the amount first. Any change shows that it is alive.
 pub(crate) type Mark = [u64; 3];
@@ -145,6 +149,14 @@ impl JobRunner {
     /// and ends the tasks of those that did not stop. This may wait for the catalog.
     pub(crate) fn restart_stuck_jobs(&self) -> Result<(), ContractError> {
         self.end_deaf_tasks();
+        // Jobs that wait for the catalog are not stuck, and a restart would only wait as well.
+        let write = self.catalog.current_write();
+        if write.is_some_and(|write| write.since.elapsed() > LONG_WRITE) {
+            for pulse in self.pulses().running.values_mut() {
+                pulse.moved = Some(Instant::now());
+            }
+            return Ok(());
+        }
         if self.pulses().stuck().is_empty() {
             return Ok(());
         }
@@ -204,14 +216,19 @@ impl JobRunner {
         }
     }
 
-    /// Starts all network work afresh. Returns how many jobs were restarted, and how many go
-    /// on that had been given up because of their provider.
-    fn start_afresh(&self) -> Result<(usize, usize), ContractError> {
-        // First of all, because the rest may have to wait for a job that hangs.
+    /// Gives up all connections and what waits for a pause to end.
+    fn renew_connections(&self) {
         for pool in self.media_coordinator.pools() {
             pool.renew();
         }
         self.waits().clear();
+    }
+
+    /// Starts all network work afresh. Returns how many jobs were restarted, and how many go
+    /// on that had been given up because of their provider.
+    fn start_afresh(&self) -> Result<(usize, usize), ContractError> {
+        // First of all, because the rest may have to wait for a job that hangs.
+        self.renew_connections();
         let _claims = self.lock_claims();
         let restarted = self.requeue_network_jobs()?;
         let again = JobStore(&self.catalog).retry_unreachable()?;
@@ -223,22 +240,65 @@ impl JobRunner {
     }
 }
 
-/// For someone who thinks that the providers are stuck.
+/// How long a request to start afresh waits for the jobs.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
+
+/// For someone who thinks that the providers are stuck. The connections are given up at once.
+/// The jobs follow when the catalog can be written, which may take a while, so the answer says
+/// when that is still to come.
 pub(crate) async fn refresh_providers(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, ApiError> {
+    state.jobs_runner.renew_connections();
+    let runner = state.jobs_runner.clone();
+    // Whoever asks again while one waits gets the same answer, and nothing piles up.
+    if runner.refreshing.swap(true, Ordering::AcqRel) {
+        return Ok(refresh_goes_on());
+    }
+    let refreshing = Refreshing(runner);
+    let task = tokio::task::spawn_blocking(move || {
+        let done = restart_all(&state);
+        drop(refreshing);
+        if let Err(err) = &done {
+            tracing::warn!(error = %err, "unable to start the network jobs afresh");
+        }
+        done
+    });
+    let Ok(done) = tokio::time::timeout(ANSWER_WITHIN, task).await else {
+        return Ok(refresh_goes_on());
+    };
+    let (restarted, resumed) =
+        done.map_err(|err| ContractError::Persistence(format!("refresh task: {err}")))??;
+    Ok(json_ok(
+        json!({"restarted_jobs": restarted, "resumed_jobs": resumed}),
+    ))
+}
+
+struct Refreshing(Arc<JobRunner>);
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        self.0.refreshing.store(false, Ordering::Release);
+    }
+}
+
+fn refresh_goes_on() -> Response {
+    json_with_status(StatusCode::ACCEPTED, json!({"waiting": true}))
+}
+
+fn restart_all(state: &AppState) -> Result<(usize, usize), ContractError> {
     if !state.media_coordinator.has_pools() {
         state.reload_provider_pools()?;
     }
-    let (restarted, resumed) = state.jobs_runner.start_afresh()?;
+    let done = state.jobs_runner.start_afresh()?;
+    let (restarted, resumed) = done;
+    tracing::info!(restarted, resumed, "started the network jobs afresh");
     state.scan_now.store(true, Ordering::Release);
     state.jobs_runner.notify();
     state
         .events
         .publish("connection_updated", json!({"regained": true}));
-    Ok(json_ok(
-        json!({"restarted_jobs": restarted, "resumed_jobs": resumed}),
-    ))
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -407,6 +467,42 @@ mod tests {
         assert!(panicked.join().is_err());
         let crawl = f.enqueue();
         let runner = f.runner.spawn();
+        f.succeeds(crawl).await;
+        runner.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_that_waits_for_the_catalog_is_not_restarted() {
+        let f = Fixture::new().await;
+        let hanging = f.pool.for_viewer().acquire().await.unwrap();
+        let crawl = f.enqueue();
+        let runner = f.runner.spawn();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(f.state(crawl), JobState::Running);
+
+        // Another program holds up a write, and with it all that come later.
+        let mut other = rusqlite::Connection::open(f.dir.join("catalog.db")).unwrap();
+        let held = other
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let (catalog, payload) = (f.catalog.clone(), f.payload.clone());
+        let write = std::thread::spawn(move || {
+            JobStore(&catalog).enqueue(JobKind::GroupingRefresh, &payload, None, 1)
+        });
+        tokio::time::sleep(LONG_WRITE * 2).await;
+        f.runner.set_patience(Duration::from_millis(500));
+        for _ in 0..10 {
+            let asked = Instant::now();
+            f.runner.restart_stuck_jobs().unwrap();
+            assert!(asked.elapsed() < LONG_WRITE, "it waits for the write too");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        f.runner.set_patience(PATIENCE);
+        drop(held);
+        write.join().unwrap().unwrap();
+        assert_eq!(f.state(crawl), JobState::Running);
+        assert!(f.runner.pulses().restarts.is_empty());
+        drop(hanging);
         f.succeeds(crawl).await;
         runner.abort();
     }

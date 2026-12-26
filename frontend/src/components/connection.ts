@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import type { RefreshReply } from "../api";
 import type { ProviderDto } from "../contracts";
 import { formatUtc } from "./format";
 
@@ -19,7 +20,9 @@ export function useReconnected(retry: () => void) {
 }
 
 /** What a refresh of the providers did, in words. */
-export function refreshedText({ restarted_jobs: restarted, resumed_jobs: resumed }: { restarted_jobs: number; resumed_jobs: number }): string {
+export function refreshedText(reply: RefreshReply): string {
+  if (reply.waiting) return "Refreshed the connections. The jobs start again as soon as the catalog is free.";
+  const { restarted_jobs: restarted, resumed_jobs: resumed } = reply;
   const jobs = (count: number) => `${count.toLocaleString()} ${count === 1 ? "job" : "jobs"}`;
   return ["Refreshed the providers.", restarted > 0 && `Restarted ${jobs(restarted)}.`, resumed > 0 && `Queued ${jobs(resumed)} again that had failed.`]
     .filter(Boolean).join(" ");
