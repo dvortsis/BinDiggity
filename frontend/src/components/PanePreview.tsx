@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import type { ApiClient } from "../api";
 import type { DecimalId, FileRowDto } from "../contracts";
 import { MediaPlayer } from "../viewer/MediaPlayer";
-import type { PlaybackPosition } from "../viewer/handoff";
+import { holdPane, type PlaybackPosition } from "../viewer/handoff";
 import { FileTypeIcon, PhotoThumbnail, fileName, stopWhenGone } from "./FileDetails";
 import { PlayIcon } from "./Icons";
 import { ResizeHandle } from "./ResizeHandle";
@@ -84,8 +84,10 @@ export function FileStage({ client, file, showIcons, onOpen, onSessionCheck, siz
   const position = useRef<(() => PlaybackPosition | undefined) | null>(null);
   const name = fileName(file);
   const video = file.content_type === "videos";
+  const plays = video && playing === file.file_id;
+  useEffect(() => plays ? holdPane({ fileId: file.file_id, position: () => position.current?.(), stop: () => setPlaying(null) }) : undefined, [plays, file.file_id]);
   const icon = <span className="inspector-tile">{!showIcons ? name : video ? <PlayIcon /> : <FileTypeIcon file={file} showIcons />}</span>;
-  return video && playing === file.file_id
+  return plays
     ? <MediaPlayer client={client} file={file} autoPlay details={false} position={position} onSessionCheck={() => onSessionCheck?.()} />
     : <button type="button" className="inspector-photo" data-preview="" data-medium={file.content_type} aria-label={(video ? "Play " : "Preview ") + name}
       title={video ? "Play here" : "Open in the viewer"} onClick={() => video ? setPlaying(file.file_id) : onOpen()}>

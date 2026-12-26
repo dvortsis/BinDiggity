@@ -100,6 +100,33 @@ describe("generated streams (MRC-020, MRC-022)", () => {
     await act(async () => answer({ requested_ms: 10_000, actual_ms: 10_000 }));
     expect(streamStart()).toBe("40000");
   });
+  it("ignores the answer to a far seek after moving back to what is loaded", async () => {
+    const { seek } = await play();
+    let answer!: (value: { requested_ms: number; actual_ms: number }) => void;
+    seek.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    drag(41); await wait(300);
+    Object.defineProperty(video(), "buffered", { value: { length: 1, start: () => 0, end: () => 15 }, configurable: true });
+    drag(10);
+    await act(async () => answer({ requested_ms: 41_000, actual_ms: 40_000 }));
+    expect(streamStart()).toBe("0");
+    expect(video().currentTime).toBe(10);
+  });
+  it("plays on after a cut-off, though the browser pauses at the end first", async () => {
+    await play();
+    const started = vi.mocked(HTMLMediaElement.prototype.play);
+    Object.defineProperty(video(), "currentTime", { value: 20, configurable: true });
+    await fire("loadeddata"); await fire("playing"); await fire("timeupdate");
+    Object.defineProperty(video(), "ended", { value: true, configurable: true });
+    await fire("pause"); await fire("ended");
+    started.mockClear();
+    await fire("loadedmetadata");
+    expect(started).toHaveBeenCalled();
+    await fire("playing"); await fire("pause");
+    drag(41); await wait(300);
+    started.mockClear();
+    await fire("loadedmetadata");
+    expect(started).not.toHaveBeenCalled();
+  });
   it("switches seeking off when the length is unknown", async () => {
     await play({ duration_ms: null });
     expect(host.querySelector<HTMLInputElement>('[aria-label="Seek"]')!.disabled).toBe(true);

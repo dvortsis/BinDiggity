@@ -450,13 +450,50 @@ pub struct CategoryPolicyOutcome {
     pub meta: QueryPublicationMeta,
 }
 
+/// A download whose content was found to be what the catalog says.
 struct ManagedDownloadRemoval {
     parent: Arc<Directory>,
     leaf: String,
+    /// Windows denies others to write or delete the file for the lifetime of this handle.
+    #[cfg(windows)]
     opened: Option<std::fs::File>,
+    /// Elsewhere it is opened again for the removal and must not have changed.
+    #[cfg(unix)]
+    checked: Option<FileState>,
     #[cfg(unix)]
     expected: (u64, String),
 }
+
+/// Every change of the content changes this, except one in the instant after the last change.
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct FileState {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl FileState {
+    fn of(file: &std::fs::File) -> Result<Self, ContractError> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().map_err(persistence)?;
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            size: m.size(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+/// Small enough to read again under the locks. For a longer file, reading it took longer than
+/// the clock of the file system needs to go on.
+#[cfg(unix)]
+const READ_AGAIN: u64 = 32 << 20;
 
 fn verify_copy(file: &std::fs::File, size: u64, digest: &str) -> Result<(), ContractError> {
     if file.metadata().map_err(persistence)?.len() == size {
@@ -480,24 +517,38 @@ impl ManagedDownloadRemoval {
     ) -> Result<Self, ContractError> {
         let (parent, leaf) = managed_download_leaf(root, path)?;
         let opened = parent.leaf(leaf, OpenMode::Remove)?;
+        #[cfg(unix)]
+        let checked = opened.as_ref().map(FileState::of).transpose()?;
         if let Some(file) = &opened {
             verify_copy(file, size, digest)?;
         }
         Ok(Self {
             parent,
             leaf: leaf.to_owned(),
+            #[cfg(windows)]
             opened,
+            #[cfg(unix)]
+            checked,
             #[cfg(unix)]
             expected: (size, digest.to_owned()),
         })
     }
 
     fn remove(self) -> Result<bool, ContractError> {
+        #[cfg(windows)]
         if let Some(file) = self.opened {
-            // Windows denies write/delete sharing for the lifetime of this handle.
-            #[cfg(unix)]
-            {
-                std::io::Seek::rewind(&mut &file).map_err(persistence)?;
+            self.parent.remove_opened(&self.leaf, file)?;
+            return Ok(true);
+        }
+        #[cfg(unix)]
+        if let Some(checked) = self.checked {
+            let changed =
+                || ContractError::ExternalFileConflict("managed download has changed".into());
+            let file = (self.parent.leaf(&self.leaf, OpenMode::Remove)?).ok_or_else(changed)?;
+            if FileState::of(&file)? != checked {
+                return Err(changed());
+            }
+            if self.expected.0 <= READ_AGAIN {
                 verify_copy(&file, self.expected.0, &self.expected.1)?;
             }
             self.parent.remove_opened(&self.leaf, file)?;
@@ -534,30 +585,59 @@ pub(crate) fn check_before_unlink(tx: &Connection) -> Result<(), ContractError> 
     Ok(())
 }
 
-/// Prepare every handle before unlinking. Both verification and unlink errors
-/// leave that individual copy available for inspection and retry.
-pub fn unlink_verified_copies(root: &PrivateRootManager, copies: &[LocalCopyRow]) -> Vec<i64> {
-    let pending: Vec<_> = copies
-        .iter()
-        .map(|copy| {
-            ManagedDownloadRemoval::prepare(
+/// Downloads whose content was checked. That reads each of them to its end, so it is done
+/// before the locks are taken that everything else waits for.
+#[derive(Default)]
+pub struct CheckedCopies(
+    BTreeMap<i64, (LocalCopyRow, Result<ManagedDownloadRemoval, ContractError>)>,
+);
+
+impl CheckedCopies {
+    /// Ends early, with the rest unchecked, as soon as `stop` says so.
+    pub fn check(
+        root: &PrivateRootManager,
+        copies: Vec<LocalCopyRow>,
+        stop: impl Fn() -> bool,
+    ) -> Self {
+        let mut checked = Self::default();
+        for copy in copies {
+            if stop() {
+                break;
+            }
+            let removal = ManagedDownloadRemoval::prepare(
                 root,
                 &copy.managed_rel_path,
                 copy.byte_size,
                 &copy.blake3_hex,
-            )
-        })
-        .collect();
-    copies
-        .iter()
-        .zip(pending)
-        .filter_map(|(copy, removal)| {
-            removal
-                .and_then(ManagedDownloadRemoval::remove)
-                .err()
-                .map(|_| copy.local_copy_id)
-        })
-        .collect()
+            );
+            checked.0.insert(copy.local_copy_id, (copy, removal));
+        }
+        checked
+    }
+
+    /// Deletes `copies` and returns those that are still there. A copy that came or changed
+    /// after the check is checked here. An error leaves that one copy for another try.
+    pub fn unlink(mut self, root: &PrivateRootManager, copies: &[LocalCopyRow]) -> Vec<i64> {
+        let late = copies
+            .iter()
+            .filter(|copy| (self.0.get(&copy.local_copy_id)).is_none_or(|(row, _)| row != *copy))
+            .cloned()
+            .collect();
+        self.0.extend(Self::check(root, late, || false).0);
+        copies
+            .iter()
+            .filter(|copy| {
+                let removal = self.0.remove(&copy.local_copy_id);
+                !removal.is_some_and(|(_, r)| r.and_then(ManagedDownloadRemoval::remove).is_ok())
+            })
+            .map(|copy| copy.local_copy_id)
+            .collect()
+    }
+}
+
+/// Checks and deletes at once, for callers that hold no lock or have few copies.
+pub fn unlink_verified_copies(root: &PrivateRootManager, copies: &[LocalCopyRow]) -> Vec<i64> {
+    CheckedCopies::default().unlink(root, copies)
 }
 
 fn authorize_copy_deletion(tx: &Connection, file_id: FileId) -> Result<(), ContractError> {
@@ -915,15 +995,27 @@ impl PolicyEngine<'_> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let known: bool = tx
+        let (axis, kind, target): (String, String, Option<i64>) = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM policy_rules WHERE rule_id=?1)",
+                "SELECT axis,target_kind,target_id FROM policy_rules WHERE rule_id=?1",
                 [rule_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .map_err(persistence)?;
-        if !known {
-            return Err(invalid(format!("unknown policy rule {rule_id}")));
+            .optional()
+            .map_err(persistence)?
+            .ok_or_else(|| invalid(format!("unknown policy rule {rule_id}")))?;
+        // The lists know no other pairs, so the rule would go on as if nothing was excepted.
+        let same = (kind.as_str(), target) == (target_kind, Some(target_id));
+        let works = match kind.as_str() {
+            "predicate" => target_kind == "logical_file",
+            _ if matches!(axis.as_str(), "hide" | "block") => same,
+            "real_set" => same || matches!(target_kind, "logical_file" | "membership"),
+            _ => same || target_kind == "logical_file",
+        };
+        if !works {
+            return Err(invalid(
+                "this rule cannot have such an exception; delete it or switch it off instead",
+            ));
         }
         tx.execute(
             "INSERT INTO policy_rule_exceptions(rule_id,target_kind,target_id,created_at_utc)
@@ -1253,28 +1345,39 @@ impl PolicyEngine<'_> {
         root: &PrivateRootManager,
         local_copy_id: i64,
     ) -> Result<DeleteLocalCopyOutcome, ContractError> {
-        let mut handle = self.0.lock()?;
-        let tx = handle
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(persistence)?;
-        let row = tx
-            .query_row(
-                "SELECT * FROM local_copies WHERE local_copy_id=?",
-                [local_copy_id],
-                LocalCopyRow::from_row,
-            )
-            .optional()
-            .map_err(persistence)?
-            .ok_or_else(|| invalid(format!("unknown local copy {local_copy_id}")))?;
-        let file_id = row.file_id;
-        authorize_copy_deletion(&tx, file_id)?;
+        let find = |db: &Connection| {
+            let row = db
+                .query_row(
+                    "SELECT * FROM local_copies WHERE local_copy_id=?",
+                    [local_copy_id],
+                    LocalCopyRow::from_row,
+                )
+                .optional()
+                .map_err(persistence)?
+                .ok_or_else(|| invalid(format!("unknown local copy {local_copy_id}")))?;
+            authorize_copy_deletion(db, row.file_id)?;
+            Ok::<_, ContractError>(row)
+        };
+        let row = {
+            let reader = self.0.checkout_reader()?;
+            find(&reader)?
+        };
+        // This reads the whole file, so nothing may wait for it.
         let removal = ManagedDownloadRemoval::prepare(
             root,
             &row.managed_rel_path,
             row.byte_size,
             &row.blake3_hex,
         )?;
+        let mut handle = self.0.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        if find(&tx)? != row {
+            return Err(ContractError::StaleRevision);
+        }
+        let file_id = row.file_id;
         // Check deferred references before making deletion recoverable.
         tx.execute_batch("SAVEPOINT copy_preflight")
             .map_err(persistence)?;
@@ -1319,19 +1422,34 @@ impl PolicyEngine<'_> {
         root: &PrivateRootManager,
         manifest_id: i64,
     ) -> Result<SelectionCopyDeletion, ContractError> {
+        let find = |db: &Connection| {
+            if crate::catalog::current_manifest_action(db, manifest_id)? != "delete_local_copy" {
+                return Err(invalid("not a local copy selection"));
+            }
+            let copies = db
+                .prepare("SELECT c.* FROM local_copies c JOIN selection_manifest_items USING(file_id) WHERE manifest_id=? ORDER BY local_copy_id")
+                .and_then(|mut s| {
+                    s.query_map([manifest_id], LocalCopyRow::from_row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map_err(persistence)?;
+            for copy in &copies {
+                authorize_copy_deletion(db, copy.file_id)?;
+            }
+            Ok(copies)
+        };
+        let checked = {
+            let reader = self.0.checkout_reader()?;
+            let copies = find(&reader)?;
+            drop(reader);
+            CheckedCopies::check(root, copies, || false)
+        };
         let mut h = self.0.lock()?;
         let tx = h
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        if crate::catalog::current_manifest_action(&tx, manifest_id)? != "delete_local_copy" {
-            return Err(invalid("not a local copy selection"));
-        }
-        let copies=tx.prepare("SELECT c.* FROM local_copies c JOIN selection_manifest_items USING(file_id) WHERE manifest_id=? ORDER BY local_copy_id")
-            .and_then(|mut s|s.query_map([manifest_id],LocalCopyRow::from_row)?.collect::<rusqlite::Result<Vec<_>>>()).map_err(persistence)?;
-        for copy in &copies {
-            authorize_copy_deletion(&tx, copy.file_id)?;
-        }
+        let copies = find(&tx)?;
         // Preflight all row deletions, including deferred constraints, before touching disk.
         tx.execute_batch("SAVEPOINT copy_preflight")
             .map_err(persistence)?;
@@ -1345,7 +1463,7 @@ impl PolicyEngine<'_> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let failures: BTreeSet<_> = unlink_verified_copies(root, &copies).into_iter().collect();
+        let failures: BTreeSet<_> = checked.unlink(root, &copies).into_iter().collect();
         let mut deleted_file_ids = Vec::new();
         let mut failed_local_paths = Vec::new();
         for row in copies {
@@ -1974,6 +2092,73 @@ mod tests {
         assert_eq!(visible_photo_ids(&catalog, Some(vec![])), vec![1, 2, 3]);
         assert_eq!(engine.list_exceptions().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exceptions_that_would_do_nothing_are_refused() {
+        let (catalog, _dir) = catalog_with_files("exception_pairs", 3);
+        let engine = PolicyEngine(&catalog);
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "INSERT INTO sets(set_id,content_type,created_revision) VALUES(1,'photos',1);
+                 INSERT INTO set_members(membership_id,set_id,file_id,ordinal,origin) VALUES(5,1,1,1,'inferred');",
+            )
+            .unwrap();
+        let rule = |axis, kind, id| engine.create_rule(axis, kind, Some(id), None).unwrap().0;
+        let named = filename_eq("a.jpg");
+        let by_name = (engine.create_rule("block", "predicate", None, Some(&named)))
+            .unwrap()
+            .0;
+        let (block_set, delete_set) = (
+            rule("block", "real_set", 1),
+            rule("auto_delete", "real_set", 1),
+        );
+        for (rule, kind, id, works) in [
+            (by_name, "logical_file", 1, true),
+            (by_name, "real_set", 1, false),
+            (block_set, "logical_file", 1, false),
+            (block_set, "membership", 5, false),
+            (block_set, "real_set", 1, true),
+            (delete_set, "logical_file", 1, true),
+            (delete_set, "membership", 5, true),
+            (delete_set, "source_observation", 1, false),
+        ] {
+            let added = engine.add_exception(rule, kind, id);
+            assert_eq!(added.is_ok(), works, "{kind} {id} on {rule}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_download_that_changed_since_is_kept() {
+        let dir = unique_temp_dir("managed_changed");
+        let root = PrivateRootManager::open(&dir.join("root")).unwrap();
+        let copy = |id: i64| LocalCopyRow {
+            local_copy_id: id,
+            file_id: FileId(id),
+            managed_rel_path: format!("downloads/{id}"),
+            blake3_hex: blake3::hash(b"original").to_hex().to_string(),
+            byte_size: 8,
+            state: "finalized".into(),
+            verified_at_utc: 0,
+        };
+        let copies: Vec<_> = (1..=4).map(copy).collect();
+        let path = |id: i64| root.path().join(format!("downloads/{id}"));
+        for id in 1..=4 {
+            std::fs::write(path(id), b"original").unwrap();
+        }
+        // 1 stays, 2 is written over, 3 goes, and 4 comes after the check.
+        let checked = CheckedCopies::check(&root, copies[..3].to_vec(), || false);
+        std::fs::write(path(2), b"replaced").unwrap();
+        std::fs::remove_file(path(3)).unwrap();
+        assert_eq!(checked.unlink(&root, &copies), [2, 3]);
+        assert!(!path(1).exists() && !path(4).exists());
+        assert_eq!(std::fs::read(path(2)).unwrap(), b"replaced");
+        drop(root);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

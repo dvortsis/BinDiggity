@@ -306,43 +306,41 @@ impl SqliteCatalog {
 
     /// The sets that a file belongs to, those that the user made first.
     pub fn sets_of_file(&self, file_id: FileId) -> Result<Vec<FileSet>, ContractError> {
-        let shown = |m: &str, f: &str| {
-            format!(
-                "f.content_type=s.content_type AND NOT EXISTS (
-                    SELECT 1 FROM policy_rules p WHERE p.enabled AND p.axis IN ('hide','block') AND (
-                        (p.target_kind='logical_file' AND p.target_id={f}) OR
-                        (p.target_kind='membership' AND p.target_id={m}) OR
-                        (p.target_kind='real_set' AND p.target_id=s.set_id)))"
-            )
+        let found: Vec<(i64, Option<String>, ContentType, Option<String>)> = {
+            let reader = self.checkout_reader()?;
+            let mut stmt = reader
+                .prepare(
+                    "SELECT DISTINCT s.set_id,s.title,s.content_type,k.group_key
+                     FROM set_members m JOIN sets s USING(set_id)
+                     LEFT JOIN set_group_keys k USING(set_id) WHERE m.file_id=?",
+                )
+                .map_err(persistence)?;
+            stmt.query_map([file_id.get()], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    super::read::content_type(r)?,
+                    r.get(3)?,
+                ))
+            })
+            .and_then(Iterator::collect)
+            .map_err(persistence)?
         };
-        let sql = format!(
-            "SELECT s.set_id,s.title,s.content_type,k.group_key,count(*),
-                sum((o.ordinal,o.membership_id)<=(m.ordinal,m.membership_id)),
-                total(o.membership_id=m.membership_id)
-             FROM set_members m JOIN sets s ON s.set_id=m.set_id
-             LEFT JOIN set_group_keys k ON k.set_id=s.set_id
-             JOIN set_members o ON o.set_id=m.set_id JOIN files f ON f.file_id=o.file_id
-             WHERE m.file_id=? AND {}
-             GROUP BY s.set_id",
-            shown("o.membership_id", "o.file_id")
-        );
-        let reader = self.checkout_reader()?;
         let mut sets: Vec<FileSet> = Vec::new();
-        let mut stmt = reader.prepare(&sql).map_err(persistence)?;
-        let mut rows = stmt.query([file_id.get()]).map_err(persistence)?;
-        while let Some(row) = rows.next().map_err(persistence)? {
+        for (id, title, content_type, key) in found {
+            let set_id = SetId(id);
+            let members = self.eligible_members(set_id, content_type, 0, None)?;
             // A hidden file has no place among the others.
-            if row.get::<_, f64>(6).map_err(persistence)? == 0.0 {
+            let Some(at) = members.iter().position(|(m, _)| m.file_id == file_id) else {
                 continue;
-            }
-            let key: Option<String> = row.get(3).map_err(persistence)?;
+            };
             sets.push(FileSet {
-                set_id: SetId(row.get(0).map_err(persistence)?),
-                title: row.get(1).map_err(persistence)?,
-                content_type: super::read::content_type(row).map_err(persistence)?,
+                set_id,
+                title,
+                content_type,
                 hand_made: hand_made(key.as_deref()),
-                files: row.get::<_, i64>(4).map_err(persistence)? as u64,
-                position: row.get::<_, i64>(5).map_err(persistence)? as u64,
+                files: members.len() as u64,
+                position: at as u64 + 1,
             });
         }
         sets.sort_by_key(|s| (!s.hand_made, s.set_id.get()));

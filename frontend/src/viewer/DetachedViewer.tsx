@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { DecimalId, FileRowDto } from "../contracts";
 import { MediaViewerDialog } from "../components/MediaViewerDialog";
-import { announceReconnected } from "../components/connection";
+import { announceReconnected, STREAM_RESTART_MS } from "../components/connection";
 import { ItemMenusProvider } from "../components/itemMenus";
 import { useUndoNotice } from "../components/UndoToast";
 import { fileName } from "../components/FileDetails";
@@ -16,6 +16,7 @@ export function DetachedViewer({ id, client, onExpired }: { id: string; client: 
   const [missing, setMissing] = useState(false);
   const [status, setStatus] = useState("");
   const [title, setTitle] = useState("");
+  const [restarts, setRestarts] = useState(0);
   const channel = useRef<ReturnType<typeof openChannel> | null>(null);
   const { toast, onUndoNotice } = useUndoNotice();
   useEffect(() => {
@@ -37,12 +38,20 @@ export function DetachedViewer({ id, client, onExpired }: { id: string; client: 
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
     const events = new EventSource("/api/v1/events", { withCredentials: true });
+    let restart: number | undefined;
+    events.addEventListener("open", () => { if (restarts > 0) announceReconnected(); });
     events.addEventListener("revoked", onExpired);
+    events.addEventListener("error", () => {
+      if (events.readyState !== EventSource.CLOSED) return;
+      // A session that ended while the stream was down gives no event.
+      const again = () => { restart ??= window.setTimeout(() => setRestarts(n => n + 1), STREAM_RESTART_MS); };
+      void client.getAuthStatus().then(status => { if (!status.authenticated) onExpired(); else again(); }).catch(again);
+    });
     events.addEventListener("connection_updated", event => {
       if ((JSON.parse((event as MessageEvent<string>).data) as { regained?: boolean }).regained) announceReconnected();
     });
-    return () => events.close();
-  }, [onExpired]);
+    return () => { window.clearTimeout(restart); events.close(); };
+  }, [client, onExpired, restarts]);
   useEffect(() => { if (title) document.title = title + " · BinDiggity"; }, [title]);
 
   if (!state) return <main className="auth-gate panel"><h1>BinDiggity</h1>
