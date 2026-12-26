@@ -23,6 +23,7 @@ pub(super) enum Grouping {
     SetStatus,
     ReleaseSet,
     SubjectPattern,
+    FilePattern,
 }
 
 pub(super) struct Population {
@@ -361,7 +362,7 @@ fn month_bounds(timestamp: i64, offset: i32) -> (i64, i64) {
 
 pub(super) fn register_functions(db: &Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
-    super::threaded::register_subject_pattern(db)?;
+    super::threaded::register_name_patterns(db)?;
     db.create_scalar_function(
         "local_calendar_key",
         3,
@@ -452,6 +453,7 @@ impl Population {
             }
             Age | Size | Resolution | Duration => self.range_expression(key),
             SubjectPattern => "subject_pattern(f.normalized_subject,f.display_filename)".into(),
+            FilePattern => "file_pattern(f.normalized_subject,f.display_filename)".into(),
         }
     }
 

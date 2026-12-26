@@ -16,7 +16,7 @@ import { editableTarget, ignoreKey } from "./interaction";
 import { openMenu } from "./contextMenu";
 import { rowEntries } from "./rowEntries";
 import { joinMarks, knownMark, MarkBox, markOf, partlyLoaded, restOf, type KnownGroups, type Mark, type Rest } from "./groupSelection";
-import { patternFact, useItemMenus } from "./itemMenus";
+import { groupCopies, patternFact, useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { askAgain } from "../turns";
 import { filesInGroup, formatDay, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
@@ -26,7 +26,7 @@ import { appendNodes, branchId, openPages, pathKey, segment, treeRows, updateNod
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
-  sender: "Sender", release_set: "Set", subject_pattern: "Subject pattern", date_day: "Date", date_month: "Month",
+  sender: "Sender", release_set: "Set", subject_pattern: "Subject pattern", file_pattern: "File pattern", date_day: "Date", date_month: "Month",
   age_bucket: "Age", size_bucket: "Size", completeness: "Completeness", availability: "Availability", set_tag: "Set tag",
   ...MEDIA_GROUP_LABELS };
 const sorts: Record<ThreadSortBy, { label: string; asc: string; desc: string }> = {
@@ -490,7 +490,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       onFocus={() => setFocused(id)} onContextMenu={e => openMenu(e, () => [
         menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
         { label: mark === "all" ? `Clear ${files} from the selection` : `Select ${files}`,
-          icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(row, mark !== "all") }, "separator", ...rowEntries(e.currentTarget)], label)}>
+          icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(row, mark !== "all") }, "separator", ...rowEntries(e.currentTarget, groupCopies(node.key, node.value, label))], label)}>
       <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(row, on)} />
       <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(row)}>
         {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{nameOf(row)}</span>

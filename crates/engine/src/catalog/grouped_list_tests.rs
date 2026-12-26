@@ -372,6 +372,49 @@ fn subjects_are_counted_paged_searched_and_opened_as_a_filter() {
 }
 
 #[test]
+fn files_are_grouped_by_their_names_and_camera_names_by_their_subject() {
+    let (fx, _, _) = catalog(300);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET normalized_subject='Harbour Walk 2019 - '||file_id,
+            display_filename=CASE file_id%3 WHEN 0 THEN 'Beach_'||file_id||'.jpg'
+            WHEN 1 THEN 'IMG_'||(1000+file_id)||'.JPG' ELSE 'DSC'||(1000+file_id)||'.jpg' END;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let ast = ast(QueryScope::FollowedGroups, vec![], 50);
+    let named = |value: &str| ThreadPathSegment {
+        key: ThreadGroupKey::FilePattern,
+        value: Some(value.into()),
+        set_id: None,
+    };
+    let found = walk(cat, &ast, &by(&[ThreadGroupKey::FilePattern]));
+    let mut groups: Vec<_> = (found.iter())
+        .map(|(h, files)| (h.label.as_str(), h.file_count, files.len() as u64))
+        .collect();
+    groups.sort();
+    assert_eq!(groups.len(), 2);
+    assert_eq!([groups[0].0, groups[1].0], ["Harbour Walk", "beach"]);
+    assert!(groups.iter().all(|g| g.1 == g.2));
+    // The list below one group has exactly its files, and a subject takes in all of them.
+    let count = |key, value: &str| {
+        let options = GroupedOptions {
+            within: vec![ThreadPathSegment {
+                key,
+                ..named(value)
+            }],
+            ..Default::default()
+        };
+        cat.browse_grouped(request(&ast), &options).unwrap().total
+    };
+    assert_eq!(count(ThreadGroupKey::FilePattern, "beach"), groups[1].1);
+    assert_eq!(
+        count(ThreadGroupKey::SubjectPattern, "Harbour Walk"),
+        groups[0].1 + groups[1].1
+    );
+}
+
+#[test]
 fn the_files_of_a_branch_of_the_threaded_view_can_be_read_at_once() {
     let (fx, _, _) = catalog(400);
     let cat = &fx.catalog;
@@ -794,7 +837,13 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
 
     drop(others);
     TEST_WAIT.set(Duration::from_secs(30));
-    let last = cat.browse_grouped(request(&list), &options).unwrap();
+    // A list with a first look waits only briefly, so ask again as the page does.
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let mut last = cat.browse_grouped(request(&list), &options).unwrap();
+    while last.pending && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+        last = cat.browse_grouped(request(&list), &options).unwrap();
+    }
     assert!(!last.pending && last.total_is_exact);
     assert_eq!(counts(&last.headings), expected);
     let names = cat

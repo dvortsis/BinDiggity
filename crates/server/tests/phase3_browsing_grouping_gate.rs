@@ -926,6 +926,8 @@ async fn grouped_lists_counts_and_hand_made_sets_over_http() {
         ]
     );
     assert_eq!(files["file_ids"], json!(["1", "2"]));
+    assert_eq!(page["items"][0]["subject_pattern"], "garden party");
+    assert_eq!(page["items"][0]["subject_title"], "garden party");
     assert_eq!(counts["facets"][0]["total_values"], 2);
     assert_eq!(counts["facets"][0]["buckets"].as_array().unwrap().len(), 1);
     assert_eq!(counts["facets"][0]["buckets"][0]["file_count"], 3);

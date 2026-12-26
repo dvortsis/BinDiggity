@@ -18,7 +18,7 @@ import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { Skeleton } from "./Skeleton";
 
 const dimensions: Record<FacetDimension, string> = {
-  sender: "Sender", subject_pattern: "Subject pattern", group_name: "Newsgroup", date_day: "Date", date_month: "Month",
+  sender: "Sender", subject_pattern: "Subject pattern", file_pattern: "File pattern", group_name: "Newsgroup", date_day: "Date", date_month: "Month",
   extension: "Extension", content_type: "File type", size_bucket: "Size", age_bucket: "Age", completeness: "Completeness",
   availability: "Availability", set_tag: "Set tag", set_status: "Set status", ...MEDIA_GROUP_LABELS,
 };
@@ -31,7 +31,7 @@ export function bucketLabel(key: string, bucket: { value: string | null; label: 
 }
 
 /** What the values of each attribute are called, for the line that counts them. */
-export const VALUES: Partial<Record<FacetDimension, [string, string]>> = { sender: ["sender", "senders"], subject_pattern: ["subject", "subjects"], group_name: ["newsgroup", "newsgroups"],
+export const VALUES: Partial<Record<FacetDimension, [string, string]>> = { sender: ["sender", "senders"], subject_pattern: ["subject", "subjects"], file_pattern: ["file name", "file names"], group_name: ["newsgroup", "newsgroups"],
   date_day: ["day", "days"], date_month: ["month", "months"], extension: ["extension", "extensions"], set_tag: ["tag", "tags"] };
 const ORDERS = [
   { id: "most", label: "Most files", sort_by: "count", ascending: false }, { id: "largest", label: "Largest", sort_by: "total_bytes", ascending: false },
@@ -226,9 +226,10 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
       branch: (!multiple || limitToFilters) && query.branch ? { node: "and", value: [query.branch, branch] } : branch });
   }
   const subjects = dimension === "subject_pattern";
-  /** A subject pattern is no filter, but the list can be limited to exactly its files. */
+  /** A pattern is no filter, but the list can be limited to exactly its files. */
+  const pattern = subjects || dimension === "file_pattern" ? dimension : null;
   function showOnly(bucket: FacetBucketDto) {
-    if (subjects) onQueryChange(withinGroup(query, { key: "subject_pattern", value: bucket.value, set_id: null, label: bucket.label })); else filter([bucket]);
+    if (pattern) onQueryChange(withinGroup(query, { key: pattern, value: bucket.value, set_id: null, label: bucket.label })); else filter([bucket]);
   }
   const sendersOf = (rows: FacetBucketDto[]) => dimension === "sender" ? rows.flatMap(row => row.value ?? []) : [];
   const most = Math.max(1, ...(buckets ?? []).map(bucket => bucket.file_count));
@@ -249,12 +250,12 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
     <ul className="facet-list">{buckets?.map(bucket => <li key={JSON.stringify(bucket.value)} style={{ "--share": bucket.file_count / most } as CSSProperties}>
       {bucket.predicate && <input type="checkbox" aria-label={"Select " + bucket.label} checked={checked.includes(bucket)}
         onChange={e => setChecked(e.target.checked ? [...checked, bucket] : checked.filter(b => b !== bucket))} />}
-      {bucket.predicate || (subjects && bucket.value) ? <button type="button" className="link-button" data-menu-label="Show only these" title={bucket.label} aria-label={bucket.label} onClick={() => showOnly(bucket)}>
+      {bucket.predicate || (pattern && bucket.value) ? <button type="button" className="link-button" data-menu-label="Show only these" title={bucket.label} aria-label={bucket.label} onClick={() => showOnly(bucket)}>
         {dimension === "sender" ? senderName(bucket.label) : bucket.label}</button> : <span>{bucket.label}</span>}
       <span className="item-count">{filesInGroup(bucket.file_count, pending)}</span>
       <span className="item-size">{!pending && totalSize(bucket)}</span>
-      {bucket.predicate && <CategoryActions {...props} {...note} predicates={[bucket.predicate]} senders={sendersOf([bucket])} label={bucket.label}
-        branch={subjects ? { path: [{ key: "subject_pattern", value: bucket.value, set_id: null }], count: bucket.file_count } : undefined} />}
+      {(bucket.predicate || (pattern && bucket.value)) && <CategoryActions {...props} {...(bucket.predicate ? note : {})} predicates={bucket.predicate ? [bucket.predicate] : []} senders={sendersOf([bucket])} label={bucket.label}
+        branch={pattern ? { path: [{ key: pattern, value: bucket.value, set_id: null }], count: bucket.file_count } : undefined} />}
     </li>)}</ul>
     {!!buckets && buckets.length < total && <button type="button" className="quiet-btn" onClick={() => setLimit(buckets.length + PAGE)}>Show more ({(total - buckets.length).toLocaleString()} left)</button>}
   </>;

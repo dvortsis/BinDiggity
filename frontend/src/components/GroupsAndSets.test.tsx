@@ -161,6 +161,16 @@ it("counts by subject, and shows exactly the files of one", async () => {
   expect(read.mock.lastCall?.[0]).toMatchObject({ dimensions: ["subject_pattern"], sort_by: "label", ascending: true, limit: 100 });
   await click("subject 3");
   expect(onQueryChange.mock.lastCall![0]).toMatchObject({ branch: null, within: [{ key: "subject_pattern", value: "subject 3" }] });
+  // No filter can look for the start of a filename, so Hide goes by the exact files.
+  await fill(labelled("Category dimension"), "file_pattern");
+  expect(host.querySelector(".facet-total")?.textContent).toBe("101 file names");
+  await click("subject 3");
+  expect(onQueryChange.mock.lastCall![0]).toMatchObject({ branch: null, within: [{ key: "file_pattern", value: "subject 3" }] });
+  const files = vi.spyOn(client, "queryGroupedFiles").mockResolvedValue(["8", "9"]);
+  const hide = vi.spyOn(client, "applyCategoryPolicy").mockRejectedValue(new Error("enough"));
+  await click("Hide subject 3");
+  expect(files.mock.lastCall![1]).toMatchObject({ within: [{ key: "file_pattern", value: "subject 3" }] });
+  expect(JSON.stringify(hide.mock.lastCall![0])).toContain('"8"');
 });
 
 const member = (id: number, content_type: "photos" | "archives" = "photos"): SetMemberDto => ({ ...file(id), content_type, membership_id: "m" + id, set_id: "7", ordinal: id });

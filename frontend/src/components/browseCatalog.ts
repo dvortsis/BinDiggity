@@ -288,7 +288,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       if (fresh.pending && fresh.headings) return "soon";
       return !fresh.pending && fresh.total_is_exact !== false && !fresh.sizes_pending;
     } catch (err) {
-      if (cursor === null || !(err instanceof ApiError) || err.status !== 409) return false;
+      if (cursor === null || !(err instanceof ApiError) || err.status !== 409) throw err;
       // This kind of query can only be read from its start after a change.
       if (position.current === started) setWaiting(null);
       return true;

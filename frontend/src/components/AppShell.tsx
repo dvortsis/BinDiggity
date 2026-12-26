@@ -7,6 +7,8 @@ import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, Rules
   ChevronDownIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
+import { shellEntries } from "./placeMenus";
+import type { ViewRefresh } from "./viewRefresh";
 import { JumpButtons } from "./JumpButtons";
 import { isDownloadJob } from "./JobList";
 import { summarizeCrawls } from "./crawlProgress";
@@ -70,6 +72,8 @@ export interface AppShellProps {
   /** Percent of the catalog that is compacted, while that is going on. */
   compacting?: number | null;
   sessionMode?: "loopback" | "docker" | null;
+  /** Reads what the page shows again. */
+  refresh?: ViewRefresh;
   onAppearance: () => void;
   onClickSettings?: () => void;
   onProviders: () => void;
@@ -314,6 +318,7 @@ export function AppShell(props: AppShellProps) {
         else if (e.key === "/" && !e.shiftKey) setDialog("search");
         else if (e.key === "?") setDialog("shortcuts");
         else if (browsing && e.key === "i" && !e.shiftKey) onInspectorChange(!inspector);
+        else if (e.key === "r" && !e.shiftKey && refresh) refresh.refresh();
         else if (props.toolbar && e.key === "t" && !e.shiftKey) toggleToolbar();
         else return;
       } else return;
@@ -338,25 +343,28 @@ export function AppShell(props: AppShellProps) {
     ...(["skin-light", "skin-dark"] as const).map(palette => ({ label: palette === "skin-light" ? "Light colors" : "Dark colors", kind: "Colors", icon: PaletteIcon, keywords: palette + " theme mode", run: () => onAppearanceChange({ palette }) })),
     { label: props.offlineMode ? "Turn off offline mode" : "Turn on offline mode", kind: "Action", icon: SettingsIcon, disabled: props.offlineMode === undefined || props.switchPending, run: () => props.onSwitch("offline_mode", !props.offlineMode) },
     { label: props.pauseAll ? "Resume all work" : "Pause all work", kind: "Action", icon: SettingsIcon, disabled: props.pauseAll === undefined || props.switchPending, run: () => props.onSwitch("pause_all", !props.pauseAll) },
+    ...(props.refresh && section !== "settings" && section !== "about" ? [{ label: "Refresh this page", kind: "Action", icon: RefreshIcon, shortcut: "r", keywords: "reload list update", run: props.refresh.refresh }] : []),
+    { label: "Reload BinDiggity", kind: "Action", icon: RefreshIcon, keywords: "restart window", run: () => window.location.reload() },
     ...(props.onRefreshProviders ? [{ label: "Refresh providers", kind: "Action", icon: RefreshIcon, keywords: "reconnect stuck connections usenet crawl", run: props.onRefreshProviders }] : []),
     { label: "Show or hide the navigation", kind: "Action", icon: PanelLeftIcon, shortcut: "[", run: toggleRail },
     { label: "Show or hide the details panel", kind: "Action", icon: PanelLeftIcon, shortcut: "i", keywords: "inspector", run: () => { if (!browsing) navigate("discover"); onInspectorChange(!inspector); } },
     ...(props.toolbar ? [{ label: collapsedBar ? "Show the full menu bar" : "Collapse the menu bar", kind: "Action", icon: collapsedBar ? ChevronDownIcon : ChevronUpIcon, shortcut: "t", keywords: "toolbar filters icons", run: toggleToolbar }] : []),
     { label: "Keyboard shortcuts", kind: "Help", icon: KeyboardIcon, shortcut: "?", run: () => setDialog("shortcuts") },
   ];
-  usePageMenu(() => [
-    { label: "Search files", icon: SearchIcon, hint: singleChar ? "/" : undefined, run: () => setDialog("search") },
-    { label: "Run a command", icon: KeyboardIcon, hint: "Ctrl+K", run: () => setDialog("commands") },
-    "separator",
-    browsing && { label: "Preview pane", checked: inspector, hint: singleChar ? "I" : undefined, run: () => onInspectorChange(!inspector) },
-    !narrow && { label: "Wide navigation", checked: !collapsed, hint: singleChar ? "[" : undefined, run: toggleRail },
-    !!props.toolbar && { label: "Full menu bar", checked: !collapsedBar, hint: singleChar ? "T" : undefined, run: toggleToolbar },
-    "separator",
-    !!props.onClickSettings && { label: "Choose what a click does…", icon: SettingsIcon, run: props.onClickSettings },
-    { label: "Keyboard shortcuts", hint: singleChar ? "?" : undefined, run: () => setDialog("shortcuts") },
-    !!props.onRefreshProviders && enabledProviders > 0 && { label: "Refresh providers", icon: RefreshIcon, run: props.onRefreshProviders },
-    { label: "Reload BinDiggity", icon: RefreshIcon, run: () => window.location.reload() },
-  ]);
+  // Settings hold values that are being typed, and About never changes.
+  const refresh = section === "settings" || section === "about" ? undefined : props.refresh;
+  usePageMenu(target => shellEntries(target, {
+    section, browsing, singleChar, refresh, wideRail: narrow ? null : !collapsed, onToggleRail: toggleRail,
+    fullBar: props.toolbar ? !collapsedBar : null, onToggleBar: toggleToolbar,
+    offlineMode: props.offlineMode, pauseAll: props.pauseAll, switchPending: props.switchPending, onSwitch: props.onSwitch,
+    pageOf: button => {
+      const page = WORKSPACE_SECTIONS.find(s => s.label === button.getAttribute("aria-label"));
+      return page ? { label: page.label, current: page.id === section, open: () => navigate(page.id) } : null;
+    },
+    onSearch: () => setDialog("search"), onCommands: () => setDialog("commands"), onShortcuts: () => setDialog("shortcuts"),
+    onAppearance: props.onAppearance, onProviders: props.onProviders, onRefreshProviders: enabledProviders > 0 ? props.onRefreshProviders : undefined,
+    onNavigate: navigate, onClickSettings: props.onClickSettings,
+  }), true);
   function railButton(s: SectionDefinition) {
     const library = LIBRARY_SECTIONS[s.id];
     const count = library ? props.contentTypeCounts?.[library] :
@@ -447,6 +455,8 @@ export function AppShell(props: AppShellProps) {
         <header className="page-header">
           <div className="page-heading"><h1 ref={heading} tabIndex={-1}>{current.title}</h1><p>{current.subtitle}</p></div>
           {props.pageAside}
+          {!props.toolbar && refresh && ["home", "groups", "saved", "rules"].includes(section) && <button type="button" className="icon-button" aria-label="Refresh this page" aria-keyshortcuts="r"
+            title="Refresh (r)" aria-busy={refresh.busy} onClick={refresh.refresh}><RefreshIcon /></button>}
         </header>
         {props.toolbar}
       </div>
