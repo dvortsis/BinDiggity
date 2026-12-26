@@ -27,7 +27,6 @@ const targets = { sender: "Files from a sender", subject: "Files with words in t
   predicate: "Custom conditions (JSON)" };
 const choices = { content_type: { photos: "Photos", videos: "Videos", archives: "Archives", unidentified: "Unidentified" },
   completeness: { structurally_complete: "Complete", known_incomplete: "Incomplete", unknown: "Unknown" } };
-const exceptions = { logical_file: "One file", real_set: "One set, by ID", membership: "One file in one set, by ID", source_observation: "One post, by ID" } as const;
 type Target = keyof typeof targets;
 const FIELD_NAMES: Record<string, string> = { group_name: "newsgroup", content_type: "type", size_bytes: "size", post_date_utc: "date", filename: "file name", set_tag: "set tag" };
 const INVALID_ID = "Enter an ID, which is a whole number.";
@@ -201,15 +200,12 @@ function RuleCard({ client, rule, entries, changed, name }: {
   /** The name of the one file it is about, when that is known already. */
   name?: string; client: ApiClient; rule: PolicyRuleDto; entries: PolicyExceptionDto[]; changed: Reconcile;
 }) {
-  const [kind, setKind] = useState<keyof typeof exceptions>("logical_file");
-  const [id, setId] = useState("");
   const [file, setFile] = useState<FileRowDto | null>(null);
   const op = useOperation();
-  const errorId = useId();
-  const targetId = kind === "logical_file" ? file?.file_id ?? "" : id.trim();
-  const invalidId = kind !== "logical_file" && id !== "" && !validTargetId(id);
   const axis = actionOf(rule.axis);
   const editable = !!axis && Number.isSafeInteger(rule.rule_id) && (rule.target_id === null || Number.isSafeInteger(rule.target_id));
+  // A rule that hides or blocks one thing has nothing to except: it is deleted or turned off.
+  const takesExceptions = editable && (rule.target_kind === "predicate" || (axis !== "hide" && axis !== "block"));
   let conditions: string | null = null;
   if (rule.predicate_json) {
     conditions = rule.predicate_json;
@@ -229,13 +225,10 @@ function RuleCard({ client, rule, entries, changed, name }: {
       }} /></div>}</div>
     <details><summary>Exceptions and details</summary>
       {entries.length ? <ul>{entries.map((e, index) => <li key={index}>Except <TargetName client={client} kind={e.target_kind} id={e.target_id} /></li>)}</ul> : <p className="muted">No exceptions.</p>}
-      {editable && <div className="exception-form"><label>Add an exception for<select value={kind} disabled={op.busy} onChange={e => { setKind(e.target.value as typeof kind); setId(""); }}>
-        {Object.entries(exceptions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
-        {kind === "logical_file" ? <FilePicker client={client} file={file} onPick={setFile} /> :
-          <label>ID<input inputMode="numeric" aria-invalid={invalidId} aria-describedby={invalidId ? errorId : undefined} value={id} disabled={op.busy} onChange={e => setId(e.target.value)} /></label>}
-        {invalidId && <small id={errorId} role="alert">{INVALID_ID}</small>}
-        <button type="button" aria-label={`Add exception to rule ${rule.rule_id}`} disabled={op.busy || !validTargetId(targetId)} onClick={() => op.run(async () => {
-          await changed(await client.addPolicyException(rule.rule_id, kind, targetId)); setId(""); setFile(null);
+      {takesExceptions && <div className="exception-form"><span>Add an exception for one file</span>
+        <FilePicker client={client} file={file} onPick={setFile} />
+        <button type="button" aria-label={`Add exception to rule ${rule.rule_id}`} disabled={op.busy || !file} onClick={() => op.run(async () => {
+          await changed(await client.addPolicyException(rule.rule_id, "logical_file", file!.file_id)); setFile(null);
         })}>Add exception</button></div>}
       <dl className="rule-facts"><div><dt>Rule ID</dt><dd>{numericId(rule.rule_id)}</dd></div>{rule.rule_revision > 1 && <div><dt>Changed</dt><dd>{plural(rule.rule_revision - 1, "time")}</dd></div>}
         {rule.predicate_json && <div><dt>Conditions as JSON</dt><dd><code>{rule.predicate_json}</code></dd></div>}</dl>

@@ -101,7 +101,7 @@ fn reset_removal_tables(db: &Connection) -> Result<(), ContractError> {
 fn mark_protected(db: &Connection) -> Result<(), ContractError> {
     db.execute_batch("UPDATE removal_files AS c SET bookmarked=EXISTS(SELECT 1 FROM bookmarks b WHERE (b.target_kind='file' AND b.target_id=c.file_id)
             OR (b.target_kind='set' AND b.target_id IN (SELECT set_id FROM set_members WHERE file_id=c.file_id))) WHERE NOT shared;
-        UPDATE removal_files AS c SET protected=bookmarked OR EXISTS(SELECT 1 FROM local_copies WHERE file_id=c.file_id)
+        UPDATE removal_files AS c SET downloaded=EXISTS(SELECT 1 FROM local_copies WHERE file_id=c.file_id), protected=bookmarked
             OR c.file_id IN (SELECT file_id FROM selection_manifest_items WHERE file_id IS NOT NULL)
             OR c.file_id IN (SELECT file_id FROM filesystem_operations WHERE file_id IS NOT NULL AND (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials))))
             OR EXISTS(SELECT 1 FROM set_members m JOIN sets s USING(set_id) WHERE m.file_id=c.file_id AND
@@ -129,7 +129,7 @@ fn mark_protected(db: &Connection) -> Result<(), ContractError> {
 fn candidates(db: &Connection, id: GroupId) -> Result<GroupRemovalPlan, ContractError> {
     reset_removal_tables(db)?;
     let group_name = name(db, id)?;
-    db.execute_batch("CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0);
+    db.execute_batch("CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0, downloaded INTEGER DEFAULT 0);
         CREATE TEMP TABLE removal_locations(location_id INTEGER PRIMARY KEY, article_id INTEGER);
         CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
         CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);").map_err(persistence)?;
@@ -152,7 +152,10 @@ fn candidates(db: &Connection, id: GroupId) -> Result<GroupRemovalPlan, Contract
             db,
             "SELECT count(*) FROM removal_sets s WHERE NOT EXISTS(SELECT 1 FROM set_members m WHERE m.set_id=s.set_id AND file_id NOT IN(SELECT file_id FROM removal_files WHERE NOT shared))",
         )?,
-        protected_files: count(db, "SELECT count(*) FROM removal_files WHERE protected")?,
+        protected_files: count(
+            db,
+            "SELECT count(*) FROM removal_files WHERE protected OR downloaded",
+        )?,
         bookmarked_files: count(db, "SELECT count(*) FROM removal_files WHERE bookmarked")?,
         local_copies_count,
         local_copies_bytes,
@@ -364,7 +367,7 @@ fn apply_removal(
 pub(super) fn create_step_tables(tx: &Connection) -> Result<(), ContractError> {
     reset_removal_tables(tx)?;
     tx.execute_batch(
-        "CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0);
+        "CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY, shared INTEGER, bookmarked INTEGER DEFAULT 0, protected INTEGER DEFAULT 0, downloaded INTEGER DEFAULT 0);
          CREATE TEMP TABLE removal_locations(location_id INTEGER PRIMARY KEY, article_id INTEGER);
          CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);
          CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);",
@@ -430,6 +433,12 @@ pub(super) fn remove_eligible_files(
     Ok((ids, applied.articles))
 }
 
+fn staged_copies(db: &Connection) -> Result<Vec<LocalCopyRow>, ContractError> {
+    db.prepare("SELECT c.* FROM removal_files CROSS JOIN local_copies c USING(file_id) ORDER BY local_copy_id")
+        .and_then(|mut s| s.query_map([], LocalCopyRow::from_row)?.collect())
+        .map_err(persistence)
+}
+
 struct RemovalBatch {
     applied: AppliedRemoval,
     successful_paths: Vec<String>,
@@ -447,8 +456,7 @@ fn remove_batch<'a>(
     unlink_copies: bool,
     remove_paths: impl FnOnce(&[LocalCopyRow]) -> Result<Vec<i64>, ContractError>,
 ) -> Result<(Transaction<'a>, RemovalBatch), ContractError> {
-    let copies = tx.prepare("SELECT c.* FROM removal_files CROSS JOIN local_copies c USING(file_id) ORDER BY local_copy_id")
-        .and_then(|mut s| s.query_map([],LocalCopyRow::from_row)?.collect::<rusqlite::Result<Vec<_>>>()).map_err(persistence)?;
+    let copies = staged_copies(&tx)?;
     if !copies.is_empty() && !release_copies {
         return Err(ContractError::ExternalFileConflict(
             "deleting these files requires deleting their local copy records".into(),
@@ -702,8 +710,11 @@ impl SqliteCatalog {
         )
         .map_err(persistence)?;
         mark_protected(&tx)?;
-        tx.execute("DELETE FROM removal_files WHERE shared OR protected", [])
-            .map_err(persistence)?;
+        tx.execute(
+            "DELETE FROM removal_files WHERE shared OR protected OR downloaded",
+            [],
+        )
+        .map_err(persistence)?;
         let (deleted_file_ids, applied) = remove_staged_files(&tx)?;
         bump_catalog_revision(&tx)?;
         if applied.policies > 0 {
@@ -763,8 +774,10 @@ impl SqliteCatalog {
             .map_err(persistence)?;
         let plan = candidates(&tx, id)?;
         tx.execute(
-            "DELETE FROM removal_files WHERE shared OR (protected AND NOT ?)",
-            [override_protections],
+            // A download is no other protection: who has it deleted wants its file gone too.
+            "DELETE FROM removal_files WHERE shared OR (protected AND NOT ?1)
+                OR (downloaded AND NOT ?1 AND NOT ?2)",
+            [override_protections, delete_local_copies_rows],
         )
         .map_err(persistence)?;
         // Snapshot the affected crawls while the group's epochs still exist.
@@ -980,6 +993,36 @@ impl SqliteCatalog {
             false => err,
         })
     }
+
+    /// The downloads that [`Self::execute_category_delete`] would delete as things are now.
+    pub fn category_delete_copies(
+        &self,
+        req: &CategoryDeleteRequest,
+    ) -> Result<Vec<LocalCopyRow>, ContractError> {
+        if req.delete_local_copies != Some(true) {
+            return Ok(Vec::new());
+        }
+        let mut db = self.open_dedicated_read_connection()?;
+        db.pragma_update(None, "query_only", false)
+            .map_err(persistence)?;
+        let tx = db.transaction().map_err(persistence)?;
+        stage_categories(&tx, req)?;
+        staged_copies(&tx)
+    }
+
+    /// The downloads of files that no other newsgroup has.
+    pub fn group_copies(&self, id: GroupId) -> Result<Vec<LocalCopyRow>, ContractError> {
+        self.with_reader(|db| {
+            db.prepare(&format!(
+                "SELECT c.* FROM local_copies c WHERE NOT {OTHER_GROUP} AND EXISTS (
+                    SELECT 1 FROM file_segments seg JOIN article_locations l USING(article_id)
+                    JOIN numbering_epochs e USING(epoch_id) WHERE seg.file_id=c.file_id AND e.group_id=?1)"
+            ))
+            .and_then(|mut s| s.query_map([id.get()], LocalCopyRow::from_row)?.collect())
+            .map_err(persistence)
+        })
+    }
+
     pub fn execute_category_delete(
         &self,
         req: &CategoryDeleteRequest,

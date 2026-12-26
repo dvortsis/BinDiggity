@@ -13,6 +13,7 @@ use bindiggity_contracts::{ContractError, GroupId};
 use bindiggity_engine::catalog::GroupRemovalDbOutcome;
 use bindiggity_engine::jobs::group_crawl::GroupRemovalChoice;
 use bindiggity_engine::jobs::schedule::ScheduleStore;
+use bindiggity_engine::policies::CheckedCopies;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -114,13 +115,25 @@ fn remove(
             root.ok_or_else(|| ContractError::Persistence("no folder for downloads".into()))
         })
         .transpose()?;
+    // Reading many large files takes minutes, and everything would wait for it below.
+    let storage = match &storage {
+        Some(root) => {
+            let copies = s.catalog.group_copies(id)?;
+            let checked = CheckedCopies::check(root, copies, || s.jobs_runner.is_closing());
+            if s.jobs_runner.is_closing() {
+                return Err(ContractError::Persistence("the application ends".into()));
+            }
+            Some((root.as_ref(), checked))
+        }
+        None => None,
+    };
     let mut outcome = {
         let _claims = s.jobs_runner.lock_claims();
         s.jobs_runner.remove_group(
             id,
             choice.override_protections,
             choice.override_protections || choice.delete_local_copies,
-            storage.as_deref(),
+            storage,
         )?
     };
     evict(&outcome.deleted_file_ids);
