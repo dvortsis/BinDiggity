@@ -322,7 +322,7 @@ it("keeps singleton and set identities distinct and confirms a frozen local-copy
     presentation: "grid", onPresentationChange: vi.fn(), onQueryChange: vi.fn(),
     groups: [], providerCount: 1, showFileTypeIcons: true, inspectorOpen: false, onToggleInspector: vi.fn(), onSaveSearch: vi.fn(),
     onActiveItem: vi.fn(), onInspect: vi.fn(), onInspectSet: vi.fn(), onPreview: vi.fn(), onStatus: vi.fn(),
-    onFollowGroup: vi.fn(), onProviders: vi.fn(), onImportNzb: vi.fn() };
+    onFollowGroup: vi.fn(), onProviders: vi.fn(), onImportNzb: vi.fn(), onExportNzb: vi.fn() };
   await render(<BrowseView {...props} />);
   const [singleton, realSet] = host.querySelectorAll<HTMLElement>("[data-result]");
   act(() => singleton.focus()); await key(singleton, "ArrowRight"); expect(document.activeElement).toBe(realSet);

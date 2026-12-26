@@ -36,7 +36,7 @@ function Browse({ view = "details" }: { view?: Presentation }) {
   const nothing = vi.fn();
   return <BrowseView client={client} query={now} page={page} onQueryChange={setQuery} presentation={view} onPresentationChange={nothing} groups={[]} providerCount={1}
     showFileTypeIcons inspectorOpen={false} onToggleInspector={nothing} onSaveSearch={nothing} onActiveItem={nothing} onInspect={nothing} onInspectSet={nothing} onPreview={nothing}
-    onRefresh={page.retry} onStatus={status} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} threadLevels={levels} />;
+    onRefresh={page.retry} onStatus={status} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} onExportNzb={nothing} threadLevels={levels} />;
 }
 const levels = (["sender", "extension"] as ThreadGroupKey[]).map(key => ({ key, sort_by: "count" as const, direction: "desc" as const }));
 
