@@ -11,6 +11,12 @@ use std::collections::BTreeMap;
 /// Lowest and highest article number that a provider listed at the last crawl. Not in a backup.
 pub(crate) const BOUNDS_KEY: &str = "crawl_group_bounds";
 
+/// `CROSS JOIN` keeps the order of the tables. SQLite's statistics are far from the truth in a
+/// catalog that grows all the time, and with some it would read every post instead of five.
+const OLDEST_POSTS: &str = "
+    SELECT a.post_date_utc FROM article_locations l CROSS JOIN articles a USING (article_id)
+    WHERE l.epoch_id=?1 ORDER BY l.article_number LIMIT 5";
+
 type Range = (u64, u64);
 
 /// How a crawl stands, kept in its job: where a recrawl goes on after a pause, and its finds.
@@ -63,17 +69,15 @@ impl SqliteCatalog {
         epochs: impl IntoIterator<Item = EpochId>,
     ) -> Result<BTreeMap<EpochId, i64>, ContractError> {
         self.with_reader(|db| {
-            let mut stmt = db
-                .prepare(
-                    "SELECT a.post_date_utc FROM article_locations l JOIN articles a USING (article_id)
-                     WHERE l.epoch_id=?1 ORDER BY l.article_number LIMIT 5",
-                )
-                .map_err(persistence)?;
+            let mut stmt = db.prepare(OLDEST_POSTS).map_err(persistence)?;
             let mut oldest = BTreeMap::new();
             for epoch in epochs {
                 let mut dates = stmt
                     .query_map([epoch.get()], |r| r.get::<_, Option<i64>>(0))
-                    .and_then(|rows| rows.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>())
+                    .and_then(|rows| {
+                        rows.filter_map(Result::transpose)
+                            .collect::<Result<Vec<_>, _>>()
+                    })
                     .map_err(persistence)?;
                 dates.sort_unstable();
                 oldest.extend(dates.get(dates.len() / 2).map(|&date| (epoch, date)));
@@ -263,5 +267,43 @@ impl SqliteCatalog {
             }
             Ok(all)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::browse_tests::{catalog, sql};
+
+    #[test]
+    fn the_oldest_post_is_found_without_reading_every_post() {
+        let (fx, _, epochs) = catalog(400);
+        let cat = &fx.catalog;
+        let expected = cat.oldest_posts(epochs.clone()).unwrap();
+        assert_eq!(expected.len(), epochs.len());
+        // Statistics as they were in a catalog of 170 million posts, taken when it had a tenth.
+        sql(
+            cat,
+            "ANALYZE;
+             DELETE FROM sqlite_stat4 WHERE tbl IN ('articles','article_locations');
+             DELETE FROM sqlite_stat1 WHERE tbl IN ('articles','article_locations');
+             INSERT INTO sqlite_stat1 VALUES
+                ('articles',NULL,'12547786'),
+                ('article_locations','sqlite_autoindex_article_locations_1','110807518 22161504 1'),
+                ('article_locations','idx_article_locations_article','110807518 1');",
+        );
+        let db = cat.open_dedicated_read_connection().unwrap();
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {OLDEST_POSTS}"))
+            .unwrap()
+            .query_map([epochs[0].get()], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plan[0].starts_with("SEARCH l "), "{plan:?}");
+        assert!(plan.iter().all(|step| !step.contains("SCAN")), "{plan:?}");
+        assert_eq!(cat.oldest_posts(epochs).unwrap(), expected);
+        drop(db);
+        fx.cleanup();
     }
 }

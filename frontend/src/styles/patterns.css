@@ -339,3 +339,17 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .row-form { flex: 1 1 100%; padding: var(--space-3); border-radius: 8px; background: var(--surface-alt); }
 .inventory-row .link-button { color: var(--text); font-weight: 600; text-align: start; overflow-wrap: anywhere; }
 .app-dialog .check-row { display: flex; align-items: center; gap: var(--space-2); margin-block-end: var(--space-3); }
+
+/* ---- Skeletons: rows that are still being read. They come after a moment, so that quick answers do not blink. ---- */
+.skeleton { display: grid; }
+.skeleton-row { display: flex; align-items: center; gap: var(--space-4); min-height: 40px; border-block-end: 1px solid var(--border-soft); }
+.skeleton > .skeleton-row:last-child { border-block-end: 0; }
+.skeleton-row > i {
+  height: 12px; border-radius: 6px; width: 5rem; margin-inline-start: auto;
+  background: linear-gradient(100deg, var(--surface-alt) 30%, var(--border-soft) 50%, var(--surface-alt) 70%) 0 0 / 300% 100%;
+  animation: skeleton-in 200ms 150ms backwards, shimmer 1.4s ease-in-out infinite;
+}
+.skeleton-row > i:first-of-type { width: min(22rem, 45%); margin-inline-start: 0; }
+.skeleton-row:nth-of-type(3n + 2) > i:first-of-type { width: min(15rem, 32%); }
+.skeleton-row:nth-of-type(3n) > i:first-of-type { width: min(28rem, 55%); }
+@keyframes skeleton-in { from { opacity: 0; } }

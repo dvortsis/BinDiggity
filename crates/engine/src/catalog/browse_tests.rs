@@ -3,11 +3,13 @@ use super::{
     AggregateWait, BrowseSetItem, CrawlCandidate, FileBrowseRequest, IngestRecord, SqliteCatalog,
     aggregate::Rank,
     generate_synthetic_corpus,
+    grouped_list::GroupedOptions,
     repository::publication,
     test_support::count,
     tests::Fixture,
     threaded::{
-        ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadPathSegment, ThreadSortBy,
+        ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadNodesResponse,
+        ThreadPathSegment, ThreadSortBy,
     },
 };
 use crate::policies::PolicyEngine;
@@ -1237,5 +1239,147 @@ fn the_files_of_a_sender_are_the_same_through_the_index_and_through_a_scan() {
             assert_eq!(files, walked);
         }
     }
+    fx.cleanup();
+}
+
+fn tree(scope: QueryScope, keys: &[ThreadGroupKey]) -> ThreadNodesRequest {
+    ThreadNodesRequest {
+        scope,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: (keys.iter())
+            .map(|&key| ThreadLevelSpec {
+                key,
+                sort_by: ThreadSortBy::LatestDate,
+                direction: SortDirection::Desc,
+            })
+            .collect(),
+        path: vec![],
+        within: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(10),
+    }
+}
+
+#[test]
+fn branches_page_on_while_a_crawl_replaces_the_list() {
+    let (fx, _, epochs) = catalog(600);
+    let cat = &fx.catalog;
+    let first = tree(QueryScope::FollowedGroups, &[ThreadGroupKey::Sender]);
+    let whole = ThreadNodesRequest {
+        page_size: Some(5_000),
+        ..first.clone()
+    };
+    let names = |page: &ThreadNodesResponse| -> Vec<Option<String>> {
+        page.branches.iter().map(|b| b.value.clone()).collect()
+    };
+    let before = names(&cat.browse_thread_nodes(&whole, NOW).unwrap());
+    assert!(before.len() > 30);
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    let mut crawled = 600;
+    loop {
+        let request = ThreadNodesRequest {
+            cursor,
+            ..first.clone()
+        };
+        let page = cat.browse_thread_nodes(&request, NOW).unwrap();
+        assert!(!page.branches.is_empty());
+        seen.extend(names(&page));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+        ingest(cat, &epochs, crawled, crawled + 5);
+        crawled += 5;
+        // The page reads its open branches again, and the list of the last page is gone.
+        cat.aggregates.edited();
+        cat.browse_thread_nodes(&first, NOW).unwrap();
+    }
+    assert!(crawled > 600 + 2 * 5, "fewer than three pages");
+    // What got new files meanwhile has moved to the front, where the page reads it again.
+    let front = ThreadNodesRequest {
+        page_size: Some(seen.len() as u32),
+        ..first.clone()
+    };
+    seen.extend(names(&cat.browse_thread_nodes(&front, NOW).unwrap()));
+    let seen: BTreeSet<_> = seen.into_iter().collect();
+    let missing: Vec<_> = before.iter().filter(|name| !seen.contains(*name)).collect();
+    assert!(missing.is_empty(), "{missing:?} are missing");
+
+    let page = cat.browse_thread_nodes(&first, NOW).unwrap();
+    sql(
+        cat,
+        "UPDATE catalog_meta SET policy_generation=policy_generation+1;",
+    );
+    let next = ThreadNodesRequest {
+        cursor: page.next_cursor,
+        ..first
+    };
+    assert!(matches!(
+        cat.browse_thread_nodes(&next, NOW),
+        Err(ContractError::StaleRevision)
+    ));
+    fx.cleanup();
+}
+
+#[test]
+fn a_list_of_one_newsgroup_names_no_other() {
+    // Every fifth file was also posted to the third newsgroup.
+    let (fx, groups, _) = catalog(60);
+    let cat = &fx.catalog;
+    let names = |request: &ThreadNodesRequest| -> Vec<Option<String>> {
+        let page = cat.browse_thread_nodes(request, NOW).unwrap();
+        page.branches.into_iter().map(|b| b.value).collect()
+    };
+    let only = vec![Some("alt.test.one".to_owned())];
+    let one = tree(QueryScope::Group(groups[0]), &[ThreadGroupKey::GroupName]);
+    let all = tree(QueryScope::FollowedGroups, &[ThreadGroupKey::GroupName]);
+    let chosen = MemberExpr::Leaf(FieldPredicate::Eq {
+        field: AttributeKey::GroupName,
+        value: "alt.test.one".into(),
+    });
+    let filtered = ThreadNodesRequest {
+        member_selector: Some(chosen.clone()),
+        ..all.clone()
+    };
+    let within = ThreadNodesRequest {
+        within: vec![ThreadPathSegment {
+            key: ThreadGroupKey::GroupName,
+            value: only[0].clone(),
+            set_id: None,
+        }],
+        ..all.clone()
+    };
+    let virtual_group = tree(
+        QueryScope::VirtualGroups(vec![groups[0]]),
+        &[ThreadGroupKey::GroupName],
+    );
+    for request in [&one, &filtered, &within, &virtual_group] {
+        assert_eq!(names(request), only);
+    }
+    let both = names(&all);
+    assert!(both.contains(&only[0]) && both.contains(&Some("alt.test.three".into())));
+    let grouped = GroupedOptions {
+        levels: one.levels.clone(),
+        ..Default::default()
+    };
+    let ast = ast(QueryScope::Group(groups[0]), vec![], 100);
+    let list = cat.browse_grouped(request(&ast, None), &grouped).unwrap();
+    let labels: Vec<_> = list.headings.iter().map(|h| h.label.as_str()).collect();
+    assert_eq!(labels, ["alt.test.one"]);
+    // A newsgroup that is not followed is not named among the followed ones.
+    sql(
+        cat,
+        "UPDATE newsgroups SET followed=0 WHERE group_name='alt.test.three';
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    cat.aggregates.edited();
+    assert!(!names(&all).contains(&Some("alt.test.three".into())));
     fx.cleanup();
 }

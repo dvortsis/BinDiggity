@@ -10,7 +10,7 @@ use super::{
     SqliteCatalog,
     aggregate::{Held, Rank},
     browse::{AggregateWait, FileBrowseRequest, Look, PopulationSpec, SMALL, file_rows},
-    grouped::{BucketOrder, Grouping, Population},
+    grouped::{BucketOrder, Grouping, NamedNewsgroups, Population},
     interface::CatalogFileRow,
     posted_size::{SizeProgress, Sizer},
     repository::{persistence, publication},
@@ -328,8 +328,14 @@ impl Level {
 }
 
 /// `["b","a"]` as `a, b`.
-fn joined(list: &str) -> Result<Option<String>, ContractError> {
+fn joined(
+    list: &str,
+    newsgroups: Option<&NamedNewsgroups>,
+) -> Result<Option<String>, ContractError> {
     let mut values: Vec<String> = serde_json::from_str(list).map_err(persistence)?;
+    if let Some(newsgroups) = newsgroups {
+        values = newsgroups.keep(values);
+    }
     values.sort();
     values.dedup();
     Ok((!values.is_empty()).then(|| values.join(", ")))
@@ -398,6 +404,9 @@ fn build(
         "{} SELECT f.file_id,f.known_bytes,f.post_date_utc,{order_column}{keys} FROM {source} f {order_by}",
         pop.sql
     );
+    let newsgroups = (levels.iter().any(|l| l.key == ThreadGroupKey::GroupName))
+        .then(|| pop.newsgroups.read(db))
+        .transpose()?;
     let mut found: Vec<Level> = levels.iter().map(|l| Level::new(l.key)).collect();
     let mut files: Vec<Row> = Vec::new();
     let mut stmt = db.prepare(&sql).map_err(persistence)?;
@@ -452,7 +461,8 @@ fn build(
                     )
                 }
                 key if is_list(key) => {
-                    let value = value.map(joined).transpose()?.flatten();
+                    let only = (newsgroups.as_ref()).filter(|_| key == ThreadGroupKey::GroupName);
+                    let value = value.map(|list| joined(list, only)).transpose()?.flatten();
                     level.put(parent, value.as_deref(), None, (size, posted))
                 }
                 _ => level.put(parent, value, None, (size, posted)),
@@ -755,17 +765,7 @@ impl SqliteCatalog {
             let reader = self.checkout_reader()?;
             self.browse_spec(&reader, req)?
         };
-        spec.mode = PopulationMode::GroupedBrowse;
-        spec.offset = options.timezone_offset_secs;
-        let keys = options.levels.iter().map(|l| l.key);
-        if keys
-            .chain(options.within.iter().map(|s| s.key))
-            .any(|key| key == ThreadGroupKey::AgeBucket)
-        {
-            // Only ages depend on the time, and the list is kept for each time asked for.
-            spec.now = options.evaluated_at_utc_secs;
-        }
-        spec.path = super::threaded::narrowing(&options.within);
+        limit(&mut spec, options);
         let detail = format!("{:?}|{:?}", options.levels, req.ast.sort_keys);
         let key = spec.key("grouped-list", &detail, meta.policy_generation);
         let (owned, levels, sort) = (
@@ -778,15 +778,14 @@ impl SqliteCatalog {
             let _ = group_scalar(key.field);
         }
         let sizes = Arc::clone(&self.posted_sizes);
-        let wait = if size.files <= SMALL {
-            LIST_WAIT.small
+        let (rank, wait) = if size.files <= SMALL {
+            (Rank::Small, LIST_WAIT.small)
         } else {
-            LIST_WAIT.large
+            (Rank::List, LIST_WAIT.large)
         };
         #[cfg(test)]
         let wait = wait.max(TEST_WAIT.get());
         let wait = self.aggregates.patience(&key, wait);
-        let rank = Rank::List;
         let found = self
             .aggregates
             .get(key, rank, meta.clone(), wait, move |db| {
@@ -943,6 +942,36 @@ impl SqliteCatalog {
         })
     }
 
+    /// The files of the groups in `within`, read at once and without counting anything.
+    fn files_within(
+        &self,
+        req: &FileBrowseRequest<'_>,
+        options: &GroupedOptions,
+    ) -> Result<Vec<FileId>, ContractError> {
+        check(options)?;
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let (mut spec, ..) = self.browse_spec(&tx, req)?;
+        limit(&mut spec, options);
+        let (pop, source) = spec.cheapest(&tx)?;
+        let sql = format!(
+            "{} SELECT f.file_id FROM {source} f ORDER BY {} LIMIT {}",
+            pop.sql,
+            crate::query::file_order(&req.ast.sort_keys, "f.file_id"),
+            super::MAX_SET_FILES + 1
+        );
+        let ids: Vec<i64> = tx
+            .prepare(&sql)
+            .and_then(|mut found| {
+                found
+                    .query_map(params_from_iter(&pop.args), |r| r.get(0))?
+                    .collect()
+            })
+            .map_err(persistence)?;
+        check_size(&ids)?;
+        Ok(ids.into_iter().map(FileId).collect())
+    }
+
     /// The files of one group in display order, for actions on the whole group. `None` while
     /// the list is still being made.
     pub fn grouped_files(
@@ -951,6 +980,9 @@ impl SqliteCatalog {
         options: &GroupedOptions,
         group: &[String],
     ) -> Result<Option<Vec<FileId>>, ContractError> {
+        if options.levels.is_empty() {
+            return self.files_within(&req, options).map(Some);
+        }
         let (spec, _, found) = self.grouped_list(&req, options, false)?;
         let Some(Found { list, .. }) = found else {
             return Ok(None);
@@ -960,18 +992,39 @@ impl SqliteCatalog {
             if group.is_empty() || list.path(section, group.len() - 1) == group {
                 ids.extend_from_slice(&list.ids[section.start..section.end]);
             }
-            if ids.len() > super::MAX_SET_FILES {
-                return Err(ContractError::InvalidQuery(format!(
-                    "a group of more than {} files is too large for this",
-                    super::MAX_SET_FILES
-                )));
-            }
+            check_size(&ids)?;
         }
         let reader = self.checkout_reader()?;
         let kept = spec.keep(&reader, &ids)?;
         ids.retain(|id| kept.contains(id));
         Ok(Some(ids.into_iter().map(FileId).collect()))
     }
+}
+
+/// Limits a list to the groups that the user chose.
+fn limit(spec: &mut PopulationSpec, options: &GroupedOptions) {
+    spec.mode = PopulationMode::GroupedBrowse;
+    spec.offset = options.timezone_offset_secs;
+    let keys = options.levels.iter().map(|l| l.key);
+    if keys
+        .chain(options.within.iter().map(|s| s.key))
+        .any(|key| key == ThreadGroupKey::AgeBucket)
+    {
+        // Only ages depend on the time, and the list is kept for each time asked for.
+        spec.now = options.evaluated_at_utc_secs;
+    }
+    spec.path = super::threaded::narrowing(&options.within);
+}
+
+/// Actions on a whole group send the numbers of its files, so there is a limit.
+fn check_size(ids: &[i64]) -> Result<(), ContractError> {
+    if ids.len() > super::MAX_SET_FILES {
+        return Err(ContractError::InvalidQuery(format!(
+            "a group of more than {} files is too large for this",
+            super::MAX_SET_FILES
+        )));
+    }
+    Ok(())
 }
 
 fn heading(

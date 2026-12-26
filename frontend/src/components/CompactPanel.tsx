@@ -4,6 +4,7 @@ import type { CompactEndedDto, CompactPlanDto, CompactProgressDto } from "../con
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes } from "./format";
 import { useResource } from "./WorkspacePanels";
+import { Skeleton } from "./Skeleton";
 
 const POLL_MS = 1500;
 const PHASES: Record<CompactProgressDto["phase"], string> = {
@@ -105,6 +106,6 @@ export function CompactPanel({ client, freeSpace, onFinished }: {
     <p className="compact-result" role="status">{data?.last && !running ? compactResult(data.last) : ""}</p>
     {error && <p role="alert">{error}</p>}
     {compact.error && !running && <p role="alert">{compact.error}</p>}
-    {!data && !compact.error && <p role="status">Loading…</p>}
+    {!data && !compact.error && <Skeleton label="Loading…" rows={2} />}
   </section>;
 }

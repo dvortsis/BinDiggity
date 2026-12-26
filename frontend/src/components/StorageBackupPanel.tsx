@@ -16,6 +16,7 @@ import type {
 } from "../contracts";
 
 import { useResource } from "./WorkspacePanels";
+import { Skeleton } from "./Skeleton";
 
 function isDiagnostics(value: unknown): value is StorageDiagnosticsDto {
   const v = value as Partial<StorageDiagnosticsDto> | null;
@@ -119,7 +120,7 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
             <details className="panel-footer"><summary>Technical details</summary><FactTable label="Technical details" rows={rows} /></details>
           </>
         )}
-        {!diag && !diagnostics.error && <p role="status">Reading sizes.</p>}
+        {!diag && !diagnostics.error && <Skeleton label="Reading sizes." rows={3} />}
       </section>
 
       <div className="section-columns"><div className="panel-column">

@@ -23,16 +23,41 @@ thread_local! {
 
 /// Whoever waits for an answer from the catalog.
 #[derive(Clone, Debug, Default)]
-pub struct Asker(Arc<AtomicBool>);
+pub struct Asker {
+    left: Arc<AtomicBool>,
+    wants: Wants,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Wants {
+    /// A list, a count or an export, which can take long.
+    #[default]
+    List,
+    /// Anything else that only reads.
+    Lookup,
+    /// Something that may change the catalog. It always finishes.
+    Change,
+}
 
 impl Asker {
+    pub fn new(wants: Wants) -> Self {
+        Self {
+            wants,
+            ..Self::default()
+        }
+    }
+
+    pub fn wants(&self) -> Wants {
+        self.wants
+    }
+
     /// Nobody waits any more. What is read for this asker stops with an error.
     pub fn leave(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.left.store(true, Ordering::Relaxed);
     }
 
     pub fn has_left(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.wants != Wants::Change && self.left.load(Ordering::Relaxed)
     }
 
     /// The asker that this thread works for. Work passed to another thread has to take it along.
@@ -40,7 +65,7 @@ impl Asker {
         CURRENT.with_borrow(Clone::clone)
     }
 
-    /// Runs `work` for `asker`. Only for work that reads: it can end after any query.
+    /// Runs `work` for `asker`. It can end after any query, unless they want a change.
     pub fn during<T>(asker: Option<Self>, work: impl FnOnce() -> T) -> T {
         struct Restore(Option<Asker>);
         impl Drop for Restore {
@@ -67,7 +92,7 @@ mod tests {
         CatalogRuntimeConfig, SqliteCatalog,
         aggregate::{Held, Rank},
         browse_tests::catalog,
-        repository::publication,
+        repository::{PooledReader, publication},
     };
     use rusqlite::Connection;
     use std::{
@@ -222,6 +247,18 @@ mod tests {
     }
 
     #[test]
+    fn a_small_list_does_not_wait_for_large_ones() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        let (_one, _) = job(cat, 1, Rank::List);
+        let (_two, _) = job(cat, 2, Rank::List);
+        std::thread::sleep(Duration::from_millis(100));
+        let (go, small) = job(cat, 3, Rank::Small);
+        go.send(()).unwrap();
+        assert!(small());
+    }
+
+    #[test]
     fn additions_make_way_for_what_is_asked_for() {
         let (fx, _, _) = catalog(8);
         let cat = &fx.catalog;
@@ -254,5 +291,72 @@ mod tests {
             assert_eq!(found.value.0, 5);
         });
         assert_eq!(cat.aggregates.runs(), 1);
+    }
+
+    /// Every connection that a request can get, in use by requests of this kind.
+    fn all_taken(cat: &SqliteCatalog, wants: Wants, kept_free: usize) -> Vec<PooledReader<'_>> {
+        let pool = CatalogRuntimeConfig::default().read_pool_size;
+        let take = |_| Asker::during(Some(Asker::new(wants)), || cat.checkout_reader().unwrap());
+        (0..pool - kept_free).map(take).collect()
+    }
+
+    #[test]
+    fn requests_always_leave_a_connection_for_work_in_the_background() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        for (wants, kept_free) in [(Wants::List, 2), (Wants::Lookup, 1), (Wants::Change, 1)] {
+            let slow = all_taken(cat, wants, kept_free);
+            std::thread::scope(|scope| {
+                let next = scope.spawn(move || {
+                    Asker::during(Some(Asker::new(wants)), || drop(cat.checkout_reader()));
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!next.is_finished(), "{wants:?}");
+                // A crawl, for example, has no asker.
+                count(&cat.checkout_reader().unwrap(), "SELECT 1").unwrap();
+                drop(slow);
+            });
+        }
+    }
+
+    #[test]
+    fn long_reads_for_requests_are_ended_when_pages_have_to_wait() {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        let minutes = ENDLESS.replace("1000000000000", "1000000000");
+        let (ended, end) = mpsc::channel();
+        let read = |asker: Option<Asker>| {
+            let (ended, minutes) = (ended.clone(), minutes.clone());
+            move || {
+                let result = Asker::during(asker, || {
+                    count(&cat.checkout_reader().unwrap(), &minutes).unwrap_err()
+                });
+                ended.send(result.sqlite_error_code()).unwrap();
+            }
+        };
+        let moment = Duration::from_millis(200);
+        std::thread::scope(|scope| {
+            // One for work in the background, which nobody ends.
+            let background = cat.checkout_reader().unwrap();
+            for _ in 0..2 {
+                scope.spawn(read(Some(Asker::new(Wants::Change))));
+            }
+            std::thread::sleep(moment);
+            cat.end_long_reads(Duration::ZERO);
+            end.recv_timeout(moment).expect_err("nobody has to wait");
+            scope.spawn(read(Some(Asker::new(Wants::Lookup))));
+            std::thread::sleep(moment);
+            cat.end_long_reads(LONG);
+            end.recv_timeout(moment).expect_err("none took long");
+            cat.end_long_reads(Duration::ZERO);
+            for _ in 0..3 {
+                let code = end.recv_timeout(LONG).unwrap();
+                assert_eq!(code, Some(rusqlite::ErrorCode::OperationInterrupted));
+            }
+            assert_eq!(count(&background, "SELECT 1").unwrap(), 1);
+        });
+        let pool = 0..CatalogRuntimeConfig::default().read_pool_size;
+        let all: Vec<_> = pool.map(|_| cat.checkout_reader().unwrap()).collect();
+        assert!(all.iter().all(|db| count(db, "SELECT 1").is_ok()));
     }
 }

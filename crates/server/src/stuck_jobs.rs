@@ -26,6 +26,9 @@ const GRACE: Duration = Duration::from_secs(30);
 /// While one write to the catalog takes longer than this, no job can store anything.
 const LONG_WRITE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
 
+/// Someone who starts everything afresh does not wait for a page that reads for longer.
+const SLOW_READ: Duration = Duration::from_secs(10);
+
 /// What a job has done so far, the amount first. Any change shows that it is alive.
 pub(crate) type Mark = [u64; 3];
 
@@ -250,6 +253,8 @@ pub(crate) async fn refresh_providers(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, ApiError> {
     state.jobs_runner.renew_connections();
+    // Whoever asks for this has waited long enough for what the pages read.
+    state.catalog.end_long_reads(SLOW_READ);
     let runner = state.jobs_runner.clone();
     // Whoever asks again while one waits gets the same answer, and nothing piles up.
     if runner.refreshing.swap(true, Ordering::AcqRel) {

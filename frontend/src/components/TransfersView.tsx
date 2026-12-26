@@ -15,6 +15,7 @@ import { activeJob, type TransfersInventory, type TransferTab } from "./useTrans
 import { HistoryPanel } from "./FileEvidence";
 import { PresetsPanel } from "./PresetDownloads";
 import { DownloadIcon, FolderIcon, PlayIcon, RefreshIcon } from "./Icons";
+import { Skeleton } from "./Skeleton";
 
 function CopyRow({ copy, client, refresh, onStatus, onCatalogChanged }: {
   copy: LocalCopy; client: ApiClient; refresh: () => void; onStatus: (text: string) => void; onCatalogChanged: () => void;
@@ -81,7 +82,7 @@ export function TransfersView({ client, mode, tab, setTab, inventory, nzbIntake,
   return <SectionTabs label="Downloads" value={tab} tabs={["Local copies", "NZB", "Cache", "Presets", "History"] as const} change={setTab}>
     {tab === "Local copies" && <section className="panel"><div className="panel-heading"><h2>Local copies</h2>{refreshButton}</div>
       <DownloadsFolder client={client} />
-      {!downloads && !downloadsError && <p role="status">Loading local copies…</p>}
+      {!downloads && !downloadsError && <Skeleton label="Loading local copies…" />}
       {downloadsError && <p role="alert">{downloadsError} {downloadsStale ? "The list below is the last one that loaded." : ""}</p>}
       {downloads?.local_copies.length === 0 && <p className="empty-note">Nothing downloaded yet. Files you download are listed here.</p>}
       {Boolean(downloads?.partials?.length) && <section aria-label="Interrupted downloads"><h3>Interrupted downloads</h3>

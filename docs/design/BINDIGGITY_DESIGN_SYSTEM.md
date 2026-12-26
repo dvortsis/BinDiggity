@@ -395,6 +395,8 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Speed | `SpeedLine`, `useCrawlSpeed` | A small line of the last two minutes beside the speed in words. It starts at zero, and its color is `--crawl-color`. The speed is the average of ten seconds, because headers are stored in large pieces. |
 | Counts that take long | `NEWEST_ONLY`, `filesInGroup` | A grouped list, the threaded view and Counts show the newest files at once while the rest is counted. Such a count has a plus, as in “1,204+ files”, and one muted line above the list says why. A complete count is never replaced by one with a plus. |
 | Counts with icons | `CrawlFinds` | An icon, the number, its words in a tooltip and for screen readers. The icons are those of the file types. |
+| Lists of any length | `LongList`, `threadRows.ts` | Only the rows near the screen are drawn, and empty space stands for the others. The threaded view is one flat list of rows that name their level, not elements inside each other. With an unlimited page the rows that are not read yet already have their place, and they are read when they come within four screens. A smaller page has a “Load more” button. |
+| Something is being read | `Skeleton`, `.skeleton-row` | Grey lines in the place of the rows, never a line of text such as “Loading…”. They appear after 150 ms, so that quick answers do not blink. Their label is for screen readers. |
 | Preview | `PreviewFrame`, `FilePreview`, `FileStage`, `PanePhoto` | The picture at the top of the preview pane, shown whole. Its height is shared by files and sets. |
 
 Rules that apply to every screen:
@@ -403,7 +405,9 @@ Rules that apply to every screen:
 - **Status.** Show a status only when it is news: incomplete, queued, downloaded, failed. Do not mark each normal file as complete.
 - **Counts.** A colored badge means that something needs attention. A plain number is only a count.
 - **Sizes.** A size that is worked out from the posts starts with “~” until the file's own size is known.
-- **Waiting for a new list.** After a change of filter the old list stays in its place, faded and out of reach, until the new one is there. A list that was read before comes back at once.
+- **Waiting for a new list.** After a change of filter the old list stays in its place, faded and out of reach, for at most 300 ms. Then skeleton rows take over. The list of one newsgroup never stands in for that of another. A list that was read before comes back at once.
+- **A list that changes while it is read.** During a crawl nothing moves under the reader. Counts change in place, new groups wait at the end, and the list takes on its new order when the reader is at the top. Never build a list anew because the catalog has grown or a rule has changed: read it again in place.
+- **Slow choices.** A checkbox shows the choice at once, also while the server still names the files of the group. Only what acts on the selection waits.
 - **Leaving a list.** A newer action stops the older one. Each request for a list, a count or a branch passes an `AbortSignal`, which is aborted when another one replaces it or its part of the page goes. The server then stops the query, too (`catalog/asker.rs`). An `<img>` that can take long gets `ref={stopWhenGone}`, because a browser goes on loading a picture that was taken off the page.
 - **Buttons.** One filled button for each area. Refresh is an icon button. An action that deletes is quiet until its confirmation opens.
 - **Dialogs.** Every dialog is a `Modal`. A click beside it closes it, like Escape. When text was typed into it, it stays and puts the focus on that text; `keepTyped={false}` is for text that is worth nothing, such as a search.

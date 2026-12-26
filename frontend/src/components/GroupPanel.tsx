@@ -11,6 +11,7 @@ import { PillSelect } from "./PillSelect";
 import { RecrawlPanel } from "./RecrawlPanel";
 import { activeJob } from "./useTransfers";
 import { SectionTabs } from "./WorkspacePanels";
+import { Skeleton } from "./Skeleton";
 
 export type GroupTab = "Settings" | "Crawls" | "Crawl more";
 
@@ -61,7 +62,7 @@ export function GroupPanel({ client, group, providers, schedule, scheduleError, 
           {plan.sources.length > 0 && <section aria-labelledby={id + "read"}><h3 id={id + "read"}>Accounts</h3>
             <Accounts {...{ client, plan, onSchedule, onJobChanged }} nameOf={endpoint => providers.find(p => p.endpoint_id === endpoint)?.name ?? `Provider ${endpoint}`} /></section>}
         </div> : schedule ? <p className="muted">Follow this newsgroup to refresh it by itself.</p>
-          : scheduleError ? <p className="muted">Its settings could not be read. Use Retry above the list.</p> : <p role="status" className="muted">Loading its settings…</p>}
+          : scheduleError ? <p className="muted">Its settings could not be read. Use Retry above the list.</p> : <Skeleton label="Loading its settings…" />}
         <div className="group-panel-footer">
           {plan && !schedule?.schedule.groups[group.group_id] && <PillSelect label={`Stop ${group.group_name} for a while`} text="Stop for a while" disabled={op.busy} value="" onChange={value => {
             void op.run(async () => { onSchedule(await client.pauseWork({ scope: "group", id: group.group_id }, Number(value))); onJobChanged(); });

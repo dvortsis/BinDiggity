@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::threaded::ThreadNodesRequest;
+use crate::catalog::threaded::{ThreadNodesRequest, ThreadNodesResponse};
 use crate::catalog::{
     browse_tests::{NOW, ast, catalog, sql},
     facets::{FacetDimension, FacetQueryRequest},
@@ -698,14 +698,15 @@ fn busy(cat: &SqliteCatalog) -> Vec<std::sync::mpsc::Sender<()>> {
     let job = |n| {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let meta = cat.with_reader(|db| Ok(publication(db).unwrap())).unwrap();
-        let none = (cat.aggregates).get([n; 32], Rank::List, meta, Duration::ZERO, move |_| {
+        let none = (cat.aggregates).get([n; 32], Rank::Small, meta, Duration::ZERO, move |_| {
             let _ = wait.recv();
             Ok(Vec::<i64>::new())
         });
         assert!(none.unwrap().is_none());
         go
     };
-    (0..2).map(job).collect()
+    // As many as may run, with the place that is kept for small lists.
+    (0..3).map(job).collect()
 }
 
 #[test]
@@ -776,10 +777,27 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
     let files = cat.grouped_files(request(&list), &options, group).unwrap();
     assert!(files.is_none());
 
-    let senders = cat
-        .browse_thread_nodes(&nodes(&[ThreadGroupKey::Sender]), short)
-        .unwrap();
+    // The branches of the newest files can be read on, one page after the other.
+    let read = |cursor: Option<String>, page: u32| {
+        let request = ThreadNodesRequest {
+            page_size: Some(page),
+            cursor,
+            ..nodes(&[ThreadGroupKey::Sender])
+        };
+        cat.browse_thread_nodes(&request, short).unwrap()
+    };
+    let one = read(None, 1);
+    let two = read(one.next_cursor.clone(), 1);
+    assert!(one.pending && two.pending);
+    assert!(one.branches.len() == 1 && two.branches.len() == 1);
+    assert_ne!(one.branches[0].value, two.branches[0].value);
+    // Whoever has seen all of them gets those of more files.
+    let files =
+        |page: &ThreadNodesResponse| -> u64 { page.branches.iter().map(|b| b.file_count).sum() };
+    let senders = read(None, 5_000);
     assert!(senders.pending && senders.branches.len() > 1 && senders.next_cursor.is_none());
+    let more = read(None, 5_000);
+    assert!(files(&more) > files(&senders), "the look did not grow");
     // The catalog knows how many files each newsgroup has.
     let names = cat
         .browse_thread_nodes(&nodes(&[ThreadGroupKey::GroupName]), short)

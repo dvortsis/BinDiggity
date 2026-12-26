@@ -18,7 +18,7 @@ use bindiggity_contracts::{
 use bindiggity_engine::catalog::{
     AggregateWait, Asker, BrowseSetItem, CatalogFileRow, CatalogReadRepository,
     CategoryDeleteRequest, DirectorySearchQuery, FileBrowseRequest, PopulationSummary,
-    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
+    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, Wants,
     facets::FacetQueryRequest, grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
 };
 use bindiggity_engine::grouping::{subject_pattern, subject_title};
@@ -313,13 +313,27 @@ impl Drop for Waiting {
     }
 }
 
-/// Requests for lists, counts and exports. They change nothing, so they can end half way when
-/// the user has gone on to another list or cancels the export.
-fn only_reads(path: &str) -> bool {
-    path == "/api/v1/query"
+/// Lists, counts and exports change nothing, and neither do lookups. So they can end half way
+/// when the user has gone on to another list, cancels the export or leaves the page.
+fn wants(method: &Method, path: &str) -> Wants {
+    /// These store what they fetch, or note that it could not be had.
+    const FETCH: [&str; 4] = [
+        "/api/v1/media/",
+        "/api/v1/playback/",
+        "/api/v1/downloads/",
+        "/api/v1/files/",
+    ];
+    if path == "/api/v1/query"
         || path.starts_with("/api/v1/query/")
         || path == "/api/v1/files/status"
         || path == "/api/v1/nzb/export"
+    {
+        Wants::List
+    } else if method == Method::GET && !FETCH.iter().any(|fetch| path.starts_with(fetch)) {
+        Wants::Lookup
+    } else {
+        Wants::Change
+    }
 }
 
 /// Handlers read and write the catalog directly, and a write waits for the crawl
@@ -330,10 +344,10 @@ async fn off_runtime(request: axum::extract::Request, next: axum::middleware::Ne
     let runtime = tokio::runtime::Handle::current();
     // Both are dropped with this future when the client disconnects.
     let (_connected, disconnected) = tokio::sync::oneshot::channel::<()>();
-    let waiting = Waiting(Asker::default());
-    let asker = only_reads(request.uri().path()).then(|| waiting.0.clone());
+    let asker = Asker::new(wants(request.method(), request.uri().path()));
+    let _waiting = Waiting(asker.clone());
     let handled = tokio::task::spawn_blocking(move || {
-        Asker::during(asker, || {
+        Asker::during(Some(asker), || {
             runtime.block_on(async move {
                 tokio::select! {
                     response = next.run(request) => Some(response),
@@ -3648,16 +3662,21 @@ mod tests {
         assert!(handled.await.unwrap().ends_with("done"));
     }
 
-    /// The asker of a list leaves with the connection. A request that can change something
-    /// has none, so its queries always finish.
+    /// The asker of a list or a lookup leaves with the connection. One that can change something
+    /// stays, so its queries always finish.
     #[tokio::test]
     async fn a_list_is_given_up_when_its_browser_goes_away() {
-        for (path, stops) in [("/api/v1/query", true), ("/api/v1/jobs", false)] {
+        for (method, path, stops) in [
+            ("POST", "/api/v1/query", true),
+            ("GET", "/api/v1/automation/schedule", true),
+            ("POST", "/api/v1/jobs", false),
+            ("GET", "/api/v1/media/1/thumbnail", false),
+        ] {
             let (started, mut start) = tokio::sync::mpsc::unbounded_channel();
             let app = Router::<()>::new()
                 .route(
                     path,
-                    get(move || async move {
+                    axum::routing::any(move || async move {
                         started.send(Asker::current()).unwrap();
                         std::future::pending::<&str>().await
                     }),
@@ -3668,12 +3687,14 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await });
             let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
             stream
-                .write_all(format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n").as_bytes())
+                .write_all(
+                    format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\n\r\n").as_bytes(),
+                )
                 .await
                 .unwrap();
-            let asker = start.recv().await.unwrap();
-            assert_eq!(asker.is_some(), stops);
-            if let Some(asker) = asker {
+            let asker = start.recv().await.unwrap().unwrap();
+            assert_eq!(asker.wants() != Wants::Change, stops, "{method} {path}");
+            if stops {
                 assert!(!asker.has_left());
                 drop(stream);
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {

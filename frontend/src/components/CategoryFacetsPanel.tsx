@@ -15,6 +15,7 @@ import { groupValueLabel, segments, withinGroup } from "./grouping";
 import { patternFact } from "./itemMenus";
 import { useLiveRefresh } from "./liveRefresh";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
+import { Skeleton } from "./Skeleton";
 
 const dimensions: Record<FacetDimension, string> = {
   sender: "Sender", subject_pattern: "Subject pattern", file_pattern: "File pattern", group_name: "Newsgroup", date_day: "Date", date_month: "Month",
@@ -30,7 +31,7 @@ export function bucketLabel(key: string, bucket: { value: string | null; label: 
 }
 
 /** What the values of each attribute are called, for the line that counts them. */
-const VALUES: Partial<Record<FacetDimension, [string, string]>> = { sender: ["sender", "senders"], subject_pattern: ["subject", "subjects"], file_pattern: ["file name", "file names"], group_name: ["newsgroup", "newsgroups"],
+export const VALUES: Partial<Record<FacetDimension, [string, string]>> = { sender: ["sender", "senders"], subject_pattern: ["subject", "subjects"], file_pattern: ["file name", "file names"], group_name: ["newsgroup", "newsgroups"],
   date_day: ["day", "days"], date_month: ["month", "months"], extension: ["extension", "extensions"], set_tag: ["tag", "tags"] };
 const ORDERS = [
   { id: "most", label: "Most files", sort_by: "count", ascending: false }, { id: "largest", label: "Largest", sort_by: "total_bytes", ascending: false },
@@ -236,7 +237,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   const note = subjects ? { policyScopeNote: "The rule goes by the text, so it covers every subject that contains it." } : {};
   return <>
     {error ? <p role="alert">{error} <button onClick={() => retry(n => n + 1)}>Retry</button></p>
-      : !buckets ? <p role="status">Counting…</p> : !buckets.length && <p>Nothing to count here.</p>}
+      : !buckets ? <Skeleton label="Counting…" rows={6} /> : !buckets.length && <p>Nothing to count here.</p>}
     {!!checked.length && <div className="category-bar" role="group" aria-label="Selected categories">
       <strong>{checked.length} selected</strong>{(dimension !== "content_type" || checked.length === 1) &&
         <button title={limitToFilters ? "Narrow the current branch" : "Replace the current branch with the selected categories"} onClick={() => filter(checked, true)}>Filter selected</button>}

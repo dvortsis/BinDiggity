@@ -37,10 +37,18 @@
 :is(.facet-list .item-count, .facet-list .item-size, .thread-line .item-size) { min-width: 4.5rem; text-align: end; }
 .thread-line .item-date { min-width: 6.5rem; text-align: end; }
 
-.thread-note { margin: var(--space-2) 0; color: var(--muted); font-size: .875rem; }
-.thread-line { display: flex; align-items: center; gap: var(--space-3); min-height: 40px; padding-inline: 4px; border-block-end: 1px solid var(--border-soft); font-size: .9rem; }
-.thread-line:hover { background: var(--surface-alt); }
-.thread-line:is([aria-selected="true"], [data-selected]) { background: var(--accent-soft); }
+/* Every row of the tree is a row of one list, so that only those near the screen have to be drawn. The upright lines
+   show how deep a row is. */
+.thread-line {
+  --step: 23px;
+  display: flex; align-items: center; gap: var(--space-3); min-height: 40px; padding-inline: calc(4px + var(--level, 0) * var(--step)) 4px;
+  background: repeating-linear-gradient(90deg, transparent 0 11px, var(--border-soft) 11px 12px, transparent 12px var(--step)) 0 0 / calc(var(--level, 0) * var(--step)) 100% no-repeat;
+  border-block-end: 1px solid var(--border-soft); font-size: .9rem;
+}
+.thread-line:hover { background-color: var(--surface-alt); }
+.thread-line:is([aria-selected="true"], [data-selected]) { background-color: var(--accent-soft); }
+.thread-line.skeleton-row:hover { background-color: transparent; }
+.threaded-browser .facet-total + [role="tree"] { margin-block-start: var(--space-1); }
 .thread-toggle {
   flex: 1 1 12rem; min-width: 0; min-height: 36px; padding: 0 4px; gap: var(--space-2); justify-content: flex-start;
   border-color: transparent; background: transparent; color: var(--text); text-align: start; font-weight: 550;
@@ -54,13 +62,12 @@
 .thread-toggle:not(:disabled):hover > span:not(.item-count) { text-decoration: underline; }
 .thread-line .icon-button { width: 32px; height: 32px; min-height: 32px; border-color: transparent; background: transparent; color: var(--muted); }
 .thread-line .category-actions { flex-wrap: nowrap; }
-.threaded-browser [role="group"] { margin-inline-start: 11px; padding-inline-start: 11px; border-inline-start: 1px solid var(--border-soft); }
 .thread-line .media-tile { flex: none; inline-size: 2.5rem; block-size: 2rem; border-radius: 4px; }
 .threaded-browser .pill-text { max-width: min(32rem, 50vw); }
 @container canvas (width < 760px) {
   .thread-line { flex-wrap: wrap; gap: 0 var(--space-2); padding-block: 4px; }
   .thread-line .thread-toggle { flex-basis: calc(100% - 7rem); }
-  .thread-line:not([role="treeitem"]) .thread-toggle { flex-basis: calc(100% - 3rem); }
+  .thread-line[data-branch] .thread-toggle { flex-basis: calc(100% - 3rem); }
   :is(.facet-list, .thread-line) :is(.item-count, .item-size, .item-date) { min-width: 0; }
   :is(.facet-list, .thread-line) .category-actions { margin-inline-start: auto; }
 }

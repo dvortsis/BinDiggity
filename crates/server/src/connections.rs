@@ -27,6 +27,8 @@ fn transient_backoff(failures: u32) -> Duration {
 
 /// Longest pause between attempts of a job that fails while its provider works for others.
 const LONGEST_JOB_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// While pages have to wait for a connection to the catalog, no other page reads for longer.
+const LONGEST_READ: Duration = Duration::from_secs(5 * 60);
 /// An attempt to reach a lost provider takes less, unless hanging connections hold every place.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -169,6 +171,7 @@ impl JobRunner {
                     }
                 }));
             }
+            self.catalog.end_long_reads(LONGEST_READ);
             // Said while it lasts, because the application may be closed before it ends.
             let write = (self.catalog.current_write()).filter(|w| w.since.elapsed() > LONG_WRITE);
             if let Some(write) = write.filter(|_| write != long_write) {

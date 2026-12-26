@@ -121,7 +121,8 @@ type ReadState = { identity: string; cursor: string | null; result: QueryRespons
 const KEPT_LISTS = 6;
 const KEPT_ROWS = 200_000;
 /** What decides whether the rows of one list can stand in for another while that one is read. */
-const sameShape = (a: BrowseQuery, b: BrowseQuery) => a.ast.content_type === b.ast.content_type && a.ast.projection === b.ast.projection;
+const sameShape = (a: BrowseQuery, b: BrowseQuery) => a.ast.content_type === b.ast.content_type && a.ast.projection === b.ast.projection &&
+  JSON.stringify(a.ast.scope) === JSON.stringify(b.ast.scope);
 
 // Keep one owner of the catalog page so the shell, inspector and viewer see the same publication.
 export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (message: string) => void, autoLoad = true, live = true): BrowsePage {

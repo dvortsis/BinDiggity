@@ -14,6 +14,7 @@ import { FilePreview, FileStage, PreviewFrame } from "./PanePreview";
 import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, PreviewIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
+import { Skeleton } from "./Skeleton";
 
 /** The least width of a picture in the filmstrip, in CSS pixels. A wider pane shows more of them. */
 const FILMSTRIP_PHOTO = 72;
@@ -371,7 +372,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
     </>}
     {tab === "Notes" && <SetNotes client={client} id={id} title={name}/>}
     {fetchError ? <><p role="alert">{fetchError}</p><button onClick={() => setVersion(n => n + 1)}>Try again</button></> :
-      members === null ? <p role="status">Loading files…</p> : !members.length ? <p>This set has no files to show.</p> :
+      members === null ? <Skeleton label="Loading files…" /> : !members.length ? <p>This set has no files to show.</p> :
       <>{(tab === "Files" || tab === "Sequence") && <ol className="member-list">{ordered.map(m => <li key={m.membership_id} onContextMenu={e => fileMenu(e, m)}>
           {tab === "Sequence" && <>{m.ordinal} · </>}<button type="button" aria-label={"View " + fileName(m)}
             onClick={() => onViewer(m, ordered, id)}>{fileName(m)}</button> · {[fileSize(m) ?? "Size unknown", m.availability === "available" ? null : m.availability.replaceAll("_", " ")].filter(Boolean).join(" · ")}

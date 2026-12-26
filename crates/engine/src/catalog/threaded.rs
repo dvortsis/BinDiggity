@@ -1,7 +1,7 @@
 use super::{
     AggregateWait, SqliteCatalog,
-    aggregate::{Held, Rank},
-    browse::{Cursor, Look, PopulationSpec, ScopeSize},
+    aggregate::{Held, Key, Rank},
+    browse::{Cursor, PopulationSpec, Sample, ScopeSize},
     grouped::{Bucket, BucketOrder, Grouping, Population, sort_buckets},
     posted_size::{SizeProgress, Sizer},
     read::content_type,
@@ -217,6 +217,36 @@ fn branches(
         level,
         sizer.progress,
     ))
+}
+
+/// The branches of the newest files, and which files these are.
+type BranchLook = (Branches, Option<Sample>);
+
+impl SqliteCatalog {
+    /// A first look at the branches. It grows for a reader who wants more than it has.
+    fn look_at_branches(
+        &self,
+        key: &Key,
+        spec: &PopulationSpec,
+        level: &ThreadLevelSpec,
+        wanted: usize,
+    ) -> Result<Arc<BranchLook>, ContractError> {
+        let before = self.aggregates.look::<BranchLook>(key);
+        if let Some(look) = &before
+            && !(wanted > look.0.buckets.len() && look.1.as_ref().is_some_and(Sample::may_grow))
+        {
+            return Ok(look.clone());
+        }
+        let look = self.with_reader(|db| {
+            let db = &db.unchecked_transaction().map_err(persistence)?;
+            let sample = spec.sample(db, before.as_ref().and_then(|b| b.1.as_ref()))?;
+            let sizer = Sizer::brief(db, &self.posted_sizes);
+            let list = branches(db, spec.among(&sample.files)?, level, sizer)?;
+            Ok(Arc::new((list, Some(sample))))
+        })?;
+        self.aggregates.keep_look(*key, look.clone());
+        Ok(look)
+    }
 }
 
 impl Branches {
@@ -552,6 +582,7 @@ impl SqliteCatalog {
             if let Some(c) = &cursor {
                 c.check(&meta)?;
             }
+            let after_first = cursor.is_some();
             let (after, shown) = cursor.map_or((None, 0), |c| (c.after, c.rows));
             let skip = if after.is_some() { 0 } else { shown };
             let page = spec.page(&tx, &size, &req.leaf_sort_keys, after, skip, limit as usize)?;
@@ -565,6 +596,12 @@ impl SqliteCatalog {
                 .collect();
             files.sort_by_key(|f| rank.get(&f.file_id.get()).copied());
             let rows = shown + files.len() as u64;
+            // Whoever reads on knows the total.
+            let wait = if after_first {
+                AggregateWait::NONE
+            } else {
+                wait
+            };
             let summary = self.summary(&tx, spec, &size, &meta, &[], wait)?;
             return Ok(ThreadNodesResponse {
                 next_cursor: page.next.map(|p| Cursor::format(&meta, &p, rows)),
@@ -587,33 +624,31 @@ impl SqliteCatalog {
             .as_deref()
             .map(|c| Cursor::parse(c, 0))
             .transpose()?;
+        // Files that were added since do not matter, but every other change does.
+        let only_grown = |c: &Cursor| {
+            c.revision == meta.catalog_revision
+                || self.thread_revisions_allow(c.revision, meta.catalog_revision)
+        };
         let found = match &cursor {
-            Some(c) if c.revision != meta.catalog_revision => {
-                // Only a crawl may have happened since, and its list must still be held.
-                if c.policy != meta.policy_generation
-                    || !self.thread_revisions_allow(c.revision, meta.catalog_revision)
-                {
-                    return Err(ContractError::StaleRevision);
-                }
-                Some(
-                    self.aggregates
-                        .snapshot::<Branches>(&key, c.revision)
-                        .ok_or(ContractError::StaleRevision)?,
-                )
+            Some(c) if c.policy != meta.policy_generation || c.revision > meta.catalog_revision => {
+                return Err(ContractError::StaleRevision);
             }
-            _ => {
-                if let Some(c) = &cursor {
-                    c.check(&meta)?;
-                }
-                let wait = if size.files <= super::browse::SMALL {
-                    wait.small
+            Some(c) if only_grown(c) => self.aggregates.snapshot::<Branches>(&key, c.revision),
+            _ => None,
+        };
+        let found = match found {
+            Some(list) => Some(list),
+            // The list that the last page came from is gone, because the catalog has grown. The
+            // next page then comes from the new one. A branch that moved up can come twice.
+            None => {
+                let (rank, wait) = if size.files <= super::browse::SMALL {
+                    (Rank::Small, wait.small)
                 } else {
-                    wait.large
+                    (Rank::List, wait.large)
                 };
                 let level = level.clone();
                 let (owned, sizes) = (spec.clone(), Arc::clone(&self.posted_sizes));
                 let wait = self.aggregates.patience(&key, wait);
-                let rank = Rank::List;
                 self.aggregates
                     .get(key, rank, meta.clone(), wait, move |db| {
                         let sizer = Sizer::hurried(db, &sizes)?;
@@ -621,43 +656,39 @@ impl SqliteCatalog {
                     })?
             }
         };
+        // Whoever begins to read gets a list from before the change for a while. As long as that
+        // is so, its next pages belong to it.
+        if let Some(c) = &cursor
+            && !only_grown(c)
+            && found.as_ref().map(|f| f.meta.catalog_revision) != Some(c.revision)
+        {
+            return Err(ContractError::StaleRevision);
+        }
         let offset = cursor
             .as_ref()
             .map_or(0, |c| c.rows.min(i64::MAX as u64) as i64);
         let Some(found) = found else {
             let counted = level.key == ThreadGroupKey::GroupName && spec.whole_scope();
-            let look = if cursor.is_some() {
-                None
-            } else if counted {
+            let end = offset.saturating_add(limit);
+            let (look, complete) = if counted {
                 let found = self.with_reader(|db| newsgroups(db, &spec))?;
-                Some(Arc::new(Look {
-                    complete: !found.is_empty(),
-                    list: Branches::new(found, level, SizeProgress::default()),
-                }))
+                let complete = !found.is_empty();
+                let list = Branches::new(found, level, SizeProgress::default());
+                (Arc::new((list, None)), complete)
             } else {
-                Some(self.first_look(&key, |db| {
-                    let (files, complete) = spec.newest(db)?;
-                    let sizer = Sizer::brief(db, &self.posted_sizes);
-                    let list = branches(db, spec.among(&files)?, level, sizer)?;
-                    Ok(Look { list, complete })
-                })?)
+                let look = self.look_at_branches(&key, &spec, level, end as usize)?;
+                let complete = (look.1.as_ref()).is_some_and(|sample| sample.complete);
+                (look, complete)
             };
-            let (complete, sized, branches) = match &look {
-                Some(look) => {
-                    let all = &look.list.buckets;
-                    // It has no next page, because the whole list is ready before long.
-                    let shown = branch_nodes(level.key, all, i64::from(MAX_PAGE), 0);
-                    let complete = look.complete && shown.len() == all.len();
-                    (complete, !counted && look.list.sizes.is_complete(), shown)
-                }
-                None => (false, false, Vec::new()),
-            };
+            let all = &look.0.buckets;
+            let sized = !counted && look.0.sizes.is_complete();
             return Ok(ThreadNodesResponse {
+                total_distinct: all.len() as u64,
+                next_cursor: ((end as usize) < all.len())
+                    .then(|| format!("{}:{}:{end}", meta.catalog_revision, meta.policy_generation)),
                 meta,
-                total_distinct: branches.len() as u64,
-                next_cursor: None,
                 kind: "branches".into(),
-                branches,
+                branches: branch_nodes(level.key, all, limit, offset),
                 files: vec![],
                 pending: !complete,
                 sizes_pending: complete && !sized,

@@ -6,6 +6,7 @@ import { isDownloadJob, jobFailureText, jobLabel, jobStateLabel, jobTitle } from
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { BookmarkIcon, CheckCircleIcon, ChevronRightIcon, CompassIcon, DownloadIcon, GroupsIcon,
   LayersIcon, SavedViewsIcon, UploadIcon, ZapIcon } from "./Icons";
+import { Skeleton } from "./Skeleton";
 
 type Resource<T> = { data: T | null; error: string; refresh: () => Promise<void> };
 export interface HomeViewProps {
@@ -86,7 +87,7 @@ export function HomeView(props: HomeViewProps) {
       <section className="panel">
         <div className="panel-heading"><h2>Recent activity</h2>
           <button type="button" className="link-button" onClick={() => props.onNavigate("queue")}>Open Queue <ChevronRightIcon size={16} /></button></div>
-        {!recent && !props.jobsError && <p role="status">Loading jobs…</p>}
+        {!recent && !props.jobsError && <Skeleton label="Loading jobs…" rows={6} />}
         {props.jobsError && <p role="alert">{props.jobsError}</p>}
         {recent?.length === 0 && <p className="empty-note">No jobs yet. Crawl a group or queue a download to see activity here.</p>}
         <ul className="activity-list">{recent?.map(job => <li key={job.job_id}>

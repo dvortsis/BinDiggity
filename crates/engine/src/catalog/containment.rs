@@ -607,9 +607,6 @@ fn ensure_contained_vfs_registered() -> Result<(), ContractError> {
     res.clone().map_err(ContractError::Persistence)
 }
 
-/// Log size at which a commit copies the log back into the database.
-const WAL_CHECKPOINT_BYTES: u32 = 64 * 1024 * 1024;
-
 #[derive(Clone, Debug)]
 pub struct CatalogRuntimeConfig {
     pub page_size: u32,
@@ -617,6 +614,8 @@ pub struct CatalogRuntimeConfig {
     pub writer_cache_kib: u32,
     pub read_pool_size: usize,
     pub min_free_bytes: u64,
+    /// Log size at which the log is copied back into the database.
+    pub checkpoint_bytes: u32,
     /// Compacting is refused when it would give back less than this.
     pub compact_min_bytes: u64,
 }
@@ -631,6 +630,7 @@ impl Default for CatalogRuntimeConfig {
             writer_cache_kib: 65536,
             read_pool_size: 6,
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            checkpoint_bytes: 64 << 20,
             compact_min_bytes: 1 << 30,
         }
     }
@@ -698,7 +698,7 @@ pub(super) fn open_configured_catalog(
     conn.pragma_update(
         None,
         "wal_autocheckpoint",
-        WAL_CHECKPOINT_BYTES / config.page_size,
+        config.checkpoint_bytes / config.page_size,
     )
     .map_err(super::repository::persistence)?;
     let runtime = verify_sqlite_runtime(&conn)?;
@@ -790,6 +790,20 @@ fn verify_settings(conn: &Connection, settings: &[(&str, i64)]) -> Result<(), Co
     }
 
     Ok(())
+}
+
+/// For copying the log back into the database, see `checkpoints`. Syncs like the writer does.
+pub(super) fn open_contained_checkpoint_connection(
+    catalog_dir: &Path,
+    config: &CatalogRuntimeConfig,
+) -> Result<Connection, ContractError> {
+    config.validate()?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let (conn, _) = open_connection(catalog_dir, flags)?;
+    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")
+        .map_err(super::repository::persistence)?;
+    verify_settings(&conn, &[("synchronous", 2), ("trusted_schema", 0)])?;
+    Ok(conn)
 }
 
 pub fn open_contained_read_connection(

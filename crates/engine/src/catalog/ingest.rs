@@ -203,7 +203,7 @@ impl BatchCache {
         let stored = match self.locations.get(&location) {
             Some((id, message)) => Some((*id, message.clone())),
             None => tx.prepare_cached(
-                "SELECT a.article_id,a.message_id FROM article_locations l JOIN articles a USING(article_id)
+                "SELECT a.article_id,a.message_id FROM article_locations l CROSS JOIN articles a USING(article_id)
                  WHERE epoch_id=?1 AND article_number=?2"
             ).and_then(|mut q| q.query_row(params![location.0,location.1], |row| Ok((row.get(0)?,row.get(1)?))).optional()).map_err(persistence)?,
         };

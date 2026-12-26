@@ -1554,12 +1554,8 @@ fn runtime_page_size_cache_and_disk_admission() {
             cat.ingest_batch(&[]),
             Err(ContractError::Persistence(_))
         ));
-        assert!(
-            cat.passive_checkpoint_if_needed(i64::MAX)
-                .unwrap()
-                .is_none()
-        );
-        assert!(cat.passive_checkpoint_if_needed(0).unwrap().is_some());
+        let copied = cat.checkpoint_passive().unwrap();
+        assert!(!copied.busy && copied.checkpointed_frames == copied.wal_frames);
         drop(cat);
         let reopened = SqliteCatalog::open_with_config(
             &dir,
