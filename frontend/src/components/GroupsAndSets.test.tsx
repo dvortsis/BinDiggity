@@ -55,7 +55,7 @@ function Browse({ start = query }: { start?: BrowseQuery }) {
   return <BrowseView client={client} query={query} page={page} onQueryChange={setQuery} presentation="details" onPresentationChange={nothing}
     groups={[]} providerCount={1} showFileTypeIcons inspectorOpen={false} onToggleInspector={nothing}
     onSaveSearch={nothing} onActiveItem={nothing} onInspect={nothing} onInspectSet={nothing} onPreview={nothing} onRefresh={page.retry}
-    onStatus={nothing} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} />;
+    onStatus={nothing} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} onExportNzb={nothing} />;
 }
 /** The table as it reads: headings by name, and files by ID. */
 const shown = () => [...host.querySelectorAll(".results-table tbody tr")].map(row => row.getAttribute("data-result") ?? row.querySelector(".group-heading")!.textContent);

@@ -67,7 +67,7 @@ function Browse({ query }: { query: BrowseQuery }) {
   return <BrowseView client={client} query={query} page={page} onQueryChange={nothing} presentation="details" onPresentationChange={nothing}
     groups={[]} providerCount={1} showFileTypeIcons inspectorOpen={false} onToggleInspector={nothing}
     onSaveSearch={nothing} onActiveItem={nothing} onInspect={nothing} onInspectSet={nothing} onPreview={nothing} onRefresh={page.retry}
-    onStatus={nothing} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} />;
+    onStatus={nothing} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} onExportNzb={nothing} />;
 }
 const unlimited: BrowseQuery = { ast: { ...buildDefaultQueryAst("archives"), page_size: UNLIMITED }, phrase: "", branch: null };
 const button = (name: string) => Array.from(host.querySelectorAll("button")).find(b => b.textContent === name);

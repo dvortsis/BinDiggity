@@ -447,7 +447,6 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .browse-state h2, .browse-state p { margin: 0; }
 .browse-state p { color: var(--muted); max-width: 36rem; }
 .pagination { display: flex; align-items: center; justify-content: center; gap: var(--space-4); margin-block: var(--space-6) var(--space-2); color: var(--muted); font-size: .9rem; }
-.export-panel { display: grid; gap: var(--space-2); margin-block-end: var(--space-4); }
 
 .bulk-bar {
   position: sticky; bottom: 12px; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2);

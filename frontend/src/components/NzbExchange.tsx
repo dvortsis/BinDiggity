@@ -57,9 +57,7 @@ export function exportWarnings(report: NzbExportReportDto | undefined): string[]
 }
 
 /** The result of an export: its warnings, and the NZB or the choice to export it incomplete. */
-export function NzbExportResult({ result, busy, onAllow, onDismiss }: {
-  result: NzbExportDto; busy: boolean; onAllow: () => void; onDismiss?: () => void;
-}) {
+export function NzbExportResult({ result, busy, onAllow }: { result: NzbExportDto; busy: boolean; onAllow: () => void }) {
   const warnings = exportWarnings(result.report);
   const { xml } = result;
   return <div className="nzb-export">
@@ -71,7 +69,6 @@ export function NzbExportResult({ result, busy, onAllow, onDismiss }: {
     <div className="row-inline">
       {xml === null ? <button type="button" disabled={busy} onClick={onAllow}>Export anyway</button>
         : <button type="button" className="primary-btn" onClick={() => saveNzb(xml)}>Save .nzb file</button>}
-      {onDismiss && <button type="button" onClick={onDismiss}>Dismiss</button>}
     </div>
   </div>;
 }

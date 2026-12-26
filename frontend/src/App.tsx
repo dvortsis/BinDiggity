@@ -34,6 +34,7 @@ import { SavedViewsPanel } from "./components/SavedViewsPanel";
 import { SettingsView, type SettingsTab } from "./components/SettingsView";
 import { isDownloadJob } from "./components/JobList";
 import { TransfersView } from "./components/TransfersView";
+import { NzbExportTray, useNzbExport } from "./components/nzbExport";
 import { useUndoNotice } from "./components/UndoToast";
 import { useStored } from "./components/stored";
 import { useTransfers, type TransferTab } from "./components/useTransfers";
@@ -364,6 +365,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [protect, setProtect] = useState<FileRowDto | null>(null);
   const jumpRequest = useRef(0);
   const { toast, onUndoNotice } = useUndoNotice();
+  const { start: exportNzb, ...nzbExport } = useNzbExport(client, setStatus);
   const liveUpdates = autoLoad && typeof EventSource !== "undefined";
   function groupingFinished() {
     if (liveUpdates) markCatalogUpdated();
@@ -598,7 +600,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     page.result?.items.find(r => "set_id" in r && r.set_id === item.set_id) ?? item : item;
   const browsing = isBrowseSection(section);
   const jobsError = "jobsError" in transfers && typeof transfers.jobsError === "string" ? transfers.jobsError : transfers.errors;
-  const menuServices = { ...actions, clicks, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
+  const menuServices = { ...actions, clicks, onExportNzb: exportNzb, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
     uncover();
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
@@ -613,6 +615,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
     scrollKey={browsing ? selectionQueryKey(query) + JSON.stringify(query.levels ?? []) + "/" + (page.pageNumber ?? 1) : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
+    tray={<NzbExportTray {...nzbExport} />}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
@@ -638,7 +641,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         navigate("groups");
         const scope = query.ast.scope;
         if (scope.scope === "group") setGroupDraft(groups.data?.groups.find(g => g.group_id === scope.value)?.group_name ?? "");
-      }} onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} onManagePresets={() => showTransfers("Presets")}
+      }} onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} onExportNzb={exportNzb} onManagePresets={() => showTransfers("Presets")}
       initialSelection={selected} onSelectionChange={(_, ids) => setSelection({ snapshot, ids })} />}
     {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null} jobs={transfers.summary} onSettings={settings}
       error={[groups.error, providers.error].filter(Boolean).join(" ")} refresh={() => { void groups.refresh(); void providers.refresh(); }}
