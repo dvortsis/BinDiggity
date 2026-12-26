@@ -13,8 +13,9 @@ const branch = (value: string, file_count = 3): ThreadBranchNodeDto => ({ key: "
   total_known_bytes: 0, unknown_size_count: 0, latest_post_date_utc: null, predicate: null });
 const nodes = (names: string[], extra: Partial<ThreadNodesResponse> = {}): ThreadNodesResponse =>
   ({ kind: "branches", meta, files: [], branches: names.map(name => branch(name)), total_distinct: names.length, next_cursor: null, ...extra });
+// One moment for every query of a test: a query with another second in it is another tree, which starts from nothing.
 const query = (page_size = UNLIMITED, group?: string): BrowseQuery => ({ phrase: "", branch: null,
-  ast: { ...buildDefaultQueryAst("archives"), page_size, ...(group && { scope: { scope: "group", value: group } }) } });
+  ast: { ...buildDefaultQueryAst("archives"), evaluated_at_utc_secs: 1_800_000_000, page_size, ...(group && { scope: { scope: "group", value: group } }) } });
 const names = (response: ThreadNodesResponse) => response.branches.map(node => node.value);
 
 let client: ApiClient, host: HTMLElement, root: Root;
