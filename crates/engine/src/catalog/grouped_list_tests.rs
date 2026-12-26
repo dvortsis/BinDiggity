@@ -776,7 +776,13 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
 
     drop(others);
     TEST_WAIT.set(Duration::from_secs(30));
-    let last = cat.browse_grouped(request(&list), &options).unwrap();
+    // A list with a first look waits only briefly, so ask again as the page does.
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let mut last = cat.browse_grouped(request(&list), &options).unwrap();
+    while last.pending && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+        last = cat.browse_grouped(request(&list), &options).unwrap();
+    }
     assert!(!last.pending && last.total_is_exact);
     assert_eq!(counts(&last.headings), expected);
     let names = cat
