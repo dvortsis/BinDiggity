@@ -713,6 +713,6 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "settings" && <SettingsView onGroups={() => navigate("groups")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} views={views} onViewsChange={next => { borrowPresentation(query.ast.content_type); saveViews(next); }} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
-      catalogRevision={page.result?.meta.catalog_revision} onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
+      onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
   </AppShell></ItemMenusProvider></CategoryQuestionProvider></BackgroundWorkProvider></DownloadLocationProvider>;
 }

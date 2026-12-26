@@ -211,7 +211,7 @@ interface SettingsProps extends AppearanceProps {
   usageRevision?: number;
   client: ApiClient; tab: SettingsTab; setTab: (tab: SettingsTab) => void; providers: Providers; switches: Switches;
   pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
-  groups: NewsgroupDto[]; catalogRevision?: number; onCatalogChanged: () => void;
+  groups: NewsgroupDto[]; onCatalogChanged: () => void;
 }
 export function SettingsView(props: SettingsProps) {
   const { tab, setTab } = props;
