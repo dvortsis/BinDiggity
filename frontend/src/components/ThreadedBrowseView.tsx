@@ -418,7 +418,9 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   }
   function selectBranch(row: BranchRow, on: boolean) {
     const data = pages[row.id]?.data;
-    props.onSelectBranch(row.path, row.node.file_count, data?.kind === "files" && !data.next_cursor ? fileIds(data) : null, on);
+    // While the reader is further down, new files are counted before they are listed.
+    const whole = data?.kind === "files" && !data.next_cursor && data.files.length >= row.node.file_count;
+    props.onSelectBranch(row.path, row.node.file_count, whole ? fileIds(data) : null, on);
   }
 
   const active = focused !== undefined && canFocus(rows[places.get(focused) ?? -1]) ? focused : rows.find(canFocus)?.id;

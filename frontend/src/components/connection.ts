@@ -3,6 +3,8 @@ import type { RefreshReply } from "../api";
 import type { ProviderDto } from "../contracts";
 import { formatUtc } from "./format";
 
+/** The browser does not try again after some answers, so the page does, after this long. */
+export const STREAM_RESTART_MS = 5000;
 const RECONNECTED = "bindiggity:reconnected";
 
 /** Tells everything on the page that a provider, or the server itself, answers again. */

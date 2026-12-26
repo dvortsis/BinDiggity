@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ApiClient } from "../api";
 import type { FileRowDto } from "../contracts";
+import { takeOverPane } from "../viewer/handoff";
 import { FilePreview } from "./PanePreview";
 import { ResizeHandle } from "./ResizeHandle";
 import { parseSize, useStored } from "./stored";
@@ -120,5 +121,12 @@ describe("the preview of a file", () => {
     expect(host.querySelector(".media-stage")).toBeTruthy();
     expect(host.querySelector(".inspector-photo")).toBeNull();
     expect(onOpen).not.toHaveBeenCalled();
+    // The viewer opens and goes on with it.
+    let at: ReturnType<typeof takeOverPane>;
+    Object.defineProperty(host.querySelector("video")!, "currentTime", { value: 42 });
+    act(() => { at = takeOverPane(photo.file_id); });
+    expect(at!.time).toBe(42);
+    expect(host.querySelector("video")).toBeNull();
+    expect(takeOverPane(photo.file_id)).toBeUndefined();
   });
 });

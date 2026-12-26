@@ -34,7 +34,7 @@ export function MediaViewerDialog(props: MediaViewerDialogProps) {
 }
 
 const endKey = "bindiggity.viewer.end";
-function savedEnd(): EndBehavior {
+export function savedEnd(): EndBehavior {
   try {
     const saved = localStorage.getItem(endKey);
     return saved === "next_set" || saved === "loop" ? saved : "stop";
