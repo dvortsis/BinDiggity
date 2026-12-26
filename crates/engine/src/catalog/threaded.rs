@@ -25,6 +25,7 @@ pub enum ThreadGroupKey {
     Sender,
     ReleaseSet,
     SubjectPattern,
+    SubjectStart,
     FilePattern,
     DateDay,
     DateMonth,
@@ -323,6 +324,7 @@ impl From<ThreadGroupKey> for Grouping {
             Sender => Self::Attribute(AttributeKey::Sender),
             ReleaseSet => Self::ReleaseSet,
             SubjectPattern => Self::SubjectPattern,
+            SubjectStart => Self::SubjectStart,
             FilePattern => Self::FilePattern,
             DateDay => Self::Day,
             DateMonth => Self::Month,
@@ -345,10 +347,11 @@ impl From<ThreadGroupKey> for Grouping {
 
 type NamePattern = fn(Option<&str>, Option<&str>) -> Option<String>;
 
-/// Both take the subject and the filename.
+/// They take the subject and the filename.
 pub(super) fn register_name_patterns(db: &Connection) -> rusqlite::Result<()> {
-    let functions: [(&str, NamePattern); 2] = [
+    let functions: [(&str, NamePattern); 3] = [
         ("subject_pattern", crate::grouping::subject_pattern),
+        ("subject_start", crate::grouping::subject_start),
         ("file_pattern", crate::grouping::file_pattern),
     ];
     for (name, pattern) in functions {

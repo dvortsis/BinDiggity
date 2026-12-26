@@ -132,7 +132,7 @@ it("limits every request to a chosen subject, and says so in a chip", async () =
   vi.spyOn(client, "queryCatalog").mockResolvedValue(list([file(1)], []));
   await render(<Browse start={limited} />);
   expect(grouped.mock.lastCall?.[1]).toMatchObject({ levels: [], within: [{ key: "subject_pattern", value: "garden party", set_id: null }] });
-  await click("Remove Subject pattern is garden party");
+  await click("Remove Subject up to number is garden party");
   expect(client.queryCatalog).toHaveBeenCalledOnce();
   // A watch outlives the group, so it looks for the text.
   expect(watchInput(limited, "w", false).query_ast.member_selector).toEqual({ node: "leaf", value: { op: "contains", field: "subject", value: "garden party" } });
