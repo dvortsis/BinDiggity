@@ -679,6 +679,13 @@ fn stage_snapshot(
     let mode: String = conn
         .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
         .map_err(persist)?;
+    // The index of Message-IDs beside the live catalog may hold articles that this catalog
+    // numbers differently. Under a new name it no longer belongs to it and is made anew.
+    conn.execute(
+        "UPDATE message_index_owner SET token=lower(hex(randomblob(16)))",
+        [],
+    )
+    .map_err(persist)?;
     conn.close().map_err(|(_, e)| persist(e))?;
     if !mode.eq_ignore_ascii_case("delete") {
         return Err(persist(format!(
@@ -686,6 +693,19 @@ fn stage_snapshot(
         )));
     }
     Ok((blake3_hex, byte_size, revision))
+}
+
+/// Writes what is only in the write-ahead log into the catalog file, so that the file alone is
+/// the whole catalog. Without that, an interruption between removing the log and putting the
+/// restored file in place would lose the latest changes of the catalog that is still there.
+fn fold_log(catalog_dir: &Path) -> rusqlite::Result<()> {
+    let conn = Connection::open_with_flags(
+        catalog_dir.join(CATALOG_FILES[0]),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(()))?;
+    conn.close().map_err(|(_, e)| e)
 }
 
 /// Keeps the current catalog under `backups/`, then renames the staged one over it.
@@ -697,6 +717,11 @@ fn swap_catalog(
     let live = catalog_dir.join(CATALOG_FILES[0]);
     let mut previous = None;
     if live.try_exists().map_err(persist)? {
+        // A damaged catalog is a reason to restore, so it must not stop this. Its files are
+        // kept as they are.
+        if let Err(err) = fold_log(catalog_dir) {
+            tracing::warn!(error = %err, "the replaced catalog keeps its write-ahead log");
+        }
         let leaf = format!("replaced-catalog-{}-{}", unix_now(), random_uuid()?);
         let backups = backups_directory(root)?;
         let keep_handle = backups.child(&leaf, true)?;
@@ -1564,6 +1589,11 @@ mod tests {
         let revision = catalog.current_publication_meta().unwrap().catalog_revision;
         let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
         let snapshot = root.path().join("backups").join(&rel_path);
+        let token = |c: &Connection| -> String {
+            c.query_row("SELECT token FROM message_index_owner", [], |r| r.get(0))
+                .unwrap()
+        };
+        let owner = catalog.with_reader(|c| Ok(token(c))).unwrap();
         // Lose data after the backup, leaving the change in the WAL.
         catalog
             .lock()
@@ -1583,6 +1613,8 @@ mod tests {
         // The running application's own open path sees the backed-up state.
         let restored = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
         assert_eq!(restored.with_reader(|c| Ok(files(c))).unwrap(), 40);
+        // The Message-ID index beside the catalog belongs to the replaced one.
+        assert_ne!(restored.with_reader(|c| Ok(token(c))).unwrap(), owner);
         restored
             .with_reader(|c| {
                 let check: String = c
@@ -1604,6 +1636,34 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("restore-"))
             .collect();
         assert!(stray.is_empty(), "no staging directory remains");
+    }
+
+    #[test]
+    fn a_replaced_catalog_is_whole_without_its_log_before_the_swap() {
+        let (root, catalog) = open_root("lifecycle_tierb_fold");
+        seed_files(&catalog, 40);
+        // As after a crash: the files are copied while the catalog is open.
+        let live = root.path().join("catalog");
+        let crashed = root.path().join("scratch").join("crashed");
+        std::fs::create_dir_all(&crashed).unwrap();
+        for name in &CATALOG_FILES[..2] {
+            std::fs::copy(live.join(name), crashed.join(name)).unwrap();
+        }
+        assert!(crashed.join(CATALOG_FILES[1]).metadata().unwrap().len() > 0);
+        fold_log(&crashed).unwrap();
+        assert!(!crashed.join(CATALOG_FILES[1]).exists());
+        let files: i64 = Connection::open(crashed.join(CATALOG_FILES[0]))
+            .unwrap()
+            .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 40);
+        // A catalog that cannot be read is replaced all the same.
+        let (_, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
+        drop(catalog);
+        std::fs::write(live.join(CATALOG_FILES[0]), b"damaged").unwrap();
+        let snapshot = root.path().join("backups").join(rel_path);
+        restore_tier_b_backup(&root, &snapshot, None).unwrap();
+        SqliteCatalog::open(&live).unwrap();
     }
 
     #[test]

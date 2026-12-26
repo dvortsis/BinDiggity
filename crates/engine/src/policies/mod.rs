@@ -377,9 +377,10 @@ pub struct CategoryPolicyRequest {
     /// Exactly these files in place of predicates, for a group that no predicate can name.
     #[serde(default)]
     pub file_ids: Vec<FileId>,
-    /// With `block`: also deletes the downloaded copies of files that are blocked then.
+    /// With `block`: whether to delete the downloaded copies of files that are blocked then.
+    /// Without an answer the automation switch `auto_delete_on_block` decides.
     #[serde(default)]
-    pub delete_local_copies: bool,
+    pub delete_local_copies: Option<bool>,
 }
 
 /// What a category rule would cover.
