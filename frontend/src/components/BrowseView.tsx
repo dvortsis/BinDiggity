@@ -482,7 +482,7 @@ function Results(props: BrowseViewProps & {
   }
   function collectSelected() {
     menus.collect?.({ files: () => selectedFiles("download_entire_set"), count: selectionProjection === "files" ? selected.length : null,
-      title: suggestedName(shared(items.filter((row): row is FileRowDto => "file_id" in row && selected.includes(row.file_id)).map(row => row.subject_pattern))) });
+      title: suggestedName(shared(items.filter((row): row is FileRowDto => "file_id" in row && selected.includes(row.file_id)).map(row => row.subject_title))) });
   }
   /** Fixes the exact files on the server. The question that follows names their number and size. */
   async function freeze(kind: ActionKind) {

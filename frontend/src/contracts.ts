@@ -161,8 +161,10 @@ export interface FileRowDto {
   extension: string | null;
   normalized_sender: string | null;
   normalized_subject: string | null;
-  /** What the files of one post share in their subjects. */
+  /** What the files of one post share in their subjects, up to its first number. Browsing groups by it. */
   subject_pattern?: string | null;
+  /** The same with the numbers of the title. */
+  subject_title?: string | null;
   post_date_utc: number | null;
   known_bytes: number | null;
   /** About how large it is by its posts, while `known_bytes` is null. Not in lists, which ask for the statuses of their files. */
@@ -326,7 +328,7 @@ export interface GroupRemovalOutcomeDto {
   meta: QueryPublicationMeta;
 }
 
-export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "subject_pattern" | "date_day" | "date_month" |
+export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "subject_pattern" | "file_pattern" | "date_day" | "date_month" |
   "age_bucket" | "size_bucket" | "completeness" | "availability" | "set_status" | "set_tag" | MediaGroupKey;
 
 /** The size of many files. */
@@ -429,7 +431,7 @@ export const MEDIA_GROUP_KEYS = ["resolution_bucket", "duration_bucket", "aspect
 export type MediaGroupKey = typeof MEDIA_GROUP_KEYS[number];
 
 export const THREAD_GROUP_KEYS = ["group_name", "content_type", "extension", "sender", "release_set",
-  "subject_pattern", "date_day", "date_month", "age_bucket", "size_bucket", "completeness", "availability", "set_tag", ...MEDIA_GROUP_KEYS] as const;
+  "subject_pattern", "file_pattern", "date_day", "date_month", "age_bucket", "size_bucket", "completeness", "availability", "set_tag", ...MEDIA_GROUP_KEYS] as const;
 export type ThreadGroupKey = typeof THREAD_GROUP_KEYS[number];
 export type ThreadSortBy = "count" | "label" | "latest_date" | "total_bytes";
 

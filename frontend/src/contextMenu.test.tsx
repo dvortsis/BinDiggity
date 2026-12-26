@@ -6,7 +6,7 @@ import { ApiClient } from "./api";
 import type { FileRowDto, MemberExpr, QueryAst } from "./contracts";
 import { ContextMenuHost, openMenu, tidy } from "./components/contextMenu";
 import { copyText } from "./components/editMenu";
-import { factsOf, groupCopies, subjectFact, withFilter } from "./components/itemMenus";
+import { factsOf, groupCopies, headingFacts, subjectFact, withFilter } from "./components/itemMenus";
 import { readClickActions, DEFAULT_CLICKS } from "./components/clickActions";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -14,7 +14,7 @@ import { readClickActions, DEFAULT_CLICKS } from "./components/clickActions";
 HTMLElement.prototype.showPopover ??= function (this: HTMLElement) { this.removeAttribute("popover"); };
 const meta = { semantic_version: 1, catalog_revision: 1, policy_generation: 1 };
 const file = (id: string, extra: Partial<FileRowDto> = {}): FileRowDto => ({ file_id: id, content_type: "photos", display_filename: `walk-${id}.jpg`, extension: "JPG",
-  normalized_sender: "anna <anna@example.invalid>", normalized_subject: `harbour walk [${id}/3] - "walk-${id}.jpg"`, subject_pattern: "harbour walk",
+  normalized_sender: "anna <anna@example.invalid>", normalized_subject: `harbour walk [${id}/3] - "walk-${id}.jpg"`, subject_pattern: "harbour walk", subject_title: "harbour walk",
   post_date_utc: 1_700_000_000, known_bytes: 10, completeness: "structurally_complete", availability: "available", ...extra });
 
 let root: Root | null = null, host: HTMLElement;
@@ -157,9 +157,18 @@ describe("menus", () => {
 describe("what a file has in common with others", () => {
   it("offers a subject only where its words stand in the subject", () => {
     expect(subjectFact(file("1"))?.expr).toEqual({ node: "leaf", value: { op: "contains", field: "subject", value: "harbour walk" } });
-    expect(subjectFact(file("1", { subject_pattern: "trip - rome", normalized_subject: "trip 3 of 5 - rome - a.jpg" }))).toBeNull();
-    expect(subjectFact(file("1", { subject_pattern: "abc", normalized_subject: "abc a.jpg" }))).toBeNull();
+    expect(subjectFact(file("1", { subject_title: "trip - rome", normalized_subject: "trip 3 of 5 - rome - a.jpg" }))).toBeNull();
+    expect(subjectFact(file("1", { subject_title: "abc", normalized_subject: "abc a.jpg" }))).toBeNull();
     expect(factsOf(file("1", { extension: ".JPG" })).find(fact => fact.kind === "extension")?.expr).toEqual({ node: "leaf", value: { op: "eq", field: "extension", value: "jpg" } });
+  });
+  it("takes the subject of a group from its heading, and offers no filter for a file pattern", () => {
+    const heading = (key: "subject_pattern" | "file_pattern", value: string) => ({ path: ["=" + value], at: 0, file_count: 3, key, value, set_id: null, label: value,
+      single: false, total_known_bytes: 0, estimated_bytes: 0, unknown_size_count: 0, latest_post_date_utc: null, predicate: null, closed: false, continued: false });
+    const one = file("1", { subject_title: "harbour walk 2019", normalized_subject: "harbour walk 2019 - walk-1.jpg" });
+    expect(headingFacts(heading("subject_pattern", "harbour walk"), one)[0]?.expr).toEqual({ node: "leaf", value: { op: "contains", field: "subject", value: "harbour walk" } });
+    expect(subjectFact(one)?.expr).toEqual({ node: "leaf", value: { op: "contains", field: "subject", value: "harbour walk 2019" } });
+    expect(headingFacts(heading("subject_pattern", "walk"), file("1", { normalized_subject: null }))).toEqual([null]);
+    expect(headingFacts(heading("file_pattern", "walk"), one)).toEqual([null]);
   });
   it("replaces a filter that cannot hold together with the new one", () => {
     const sender = (value: string): MemberExpr => ({ node: "leaf", value: { op: "eq", field: "sender", value } });

@@ -6,7 +6,7 @@ use super::SqliteCatalog;
 use super::auto_grouping::{MAX_SET_FILES, leave_automatic_sets, regroup_files};
 use super::grouping_ops::{alloc_monotonic_ids, delete_set, parse_stored_key};
 use super::repository::{persistence, publication};
-use crate::grouping::{Evidence, GroupKey, sort_members, subject_pattern};
+use crate::grouping::{Evidence, GroupKey, sort_members, subject_title};
 use bindiggity_contracts::{ContentType, ContractError, FileId, QueryPublicationMeta, SetId};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
@@ -77,7 +77,7 @@ fn read_files(
 fn shared_title(files: &BTreeMap<FileId, Evidence>) -> Option<String> {
     let mut titles = files
         .values()
-        .map(|e| subject_pattern(e.subject.as_deref(), e.filename.as_deref()));
+        .map(|e| subject_title(e.subject.as_deref(), e.filename.as_deref()));
     let first = titles.next()??;
     titles
         .all(|title| title.as_ref() == Some(&first))

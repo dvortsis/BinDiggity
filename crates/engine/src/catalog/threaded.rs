@@ -25,6 +25,7 @@ pub enum ThreadGroupKey {
     Sender,
     ReleaseSet,
     SubjectPattern,
+    FilePattern,
     DateDay,
     DateMonth,
     AgeBucket,
@@ -292,6 +293,7 @@ impl From<ThreadGroupKey> for Grouping {
             Sender => Self::Attribute(AttributeKey::Sender),
             ReleaseSet => Self::ReleaseSet,
             SubjectPattern => Self::SubjectPattern,
+            FilePattern => Self::FilePattern,
             DateDay => Self::Day,
             DateMonth => Self::Month,
             AgeBucket => Self::Age,
@@ -311,20 +313,30 @@ impl From<ThreadGroupKey> for Grouping {
     }
 }
 
-pub(super) fn register_subject_pattern(db: &Connection) -> rusqlite::Result<()> {
-    db.create_scalar_function(
-        "subject_pattern",
-        2,
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_DIRECTONLY,
-        |ctx| {
-            Ok(crate::grouping::subject_pattern(
-                ctx.get_raw(0).as_str_or_null()?,
-                ctx.get_raw(1).as_str_or_null()?,
-            ))
-        },
-    )
+type NamePattern = fn(Option<&str>, Option<&str>) -> Option<String>;
+
+/// Both take the subject and the filename.
+pub(super) fn register_name_patterns(db: &Connection) -> rusqlite::Result<()> {
+    let functions: [(&str, NamePattern); 2] = [
+        ("subject_pattern", crate::grouping::subject_pattern),
+        ("file_pattern", crate::grouping::file_pattern),
+    ];
+    for (name, pattern) in functions {
+        db.create_scalar_function(
+            name,
+            2,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            move |ctx| {
+                Ok(pattern(
+                    ctx.get_raw(0).as_str_or_null()?,
+                    ctx.get_raw(1).as_str_or_null()?,
+                ))
+            },
+        )?;
+    }
+    Ok(())
 }
 
 // Both ingest writers publish after appending an article location or a file
