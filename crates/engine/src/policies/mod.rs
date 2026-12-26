@@ -2605,7 +2605,7 @@ mod tests {
             .delete_selection_local_copies(&root, manifest, |_, _| true)
             .unwrap();
         assert_eq!(rest.deleted_file_ids.len(), 10);
-        drop(root);
+        drop((root, catalog));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

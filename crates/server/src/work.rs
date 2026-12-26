@@ -389,9 +389,14 @@ pub(crate) async fn finish_soon(
     let (work, mut end) = start(s, kind, label, job);
     let mut unanswered = Unanswered(work.clone(), s.clone(), false);
     let patience = Duration::from_millis(s.works.answer_within_ms.load(Ordering::Relaxed));
-    let soon = tokio::time::timeout(patience, &mut end).await;
+    // Without patience the answer is always the early one, however fast the work is.
+    let soon = if patience.is_zero() {
+        None
+    } else {
+        tokio::time::timeout(patience, &mut end).await.ok()
+    };
     unanswered.2 = true;
-    if let Ok(done) = soon {
+    if let Some(done) = soon {
         s.works.forget(work.id);
         let gone = || Err(ApiError::Unavailable("It stopped unexpectedly."));
         return Soon::Done(done.unwrap_or_else(|_| gone()));

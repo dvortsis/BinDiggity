@@ -627,6 +627,29 @@ impl<'a> JobStore<'a> {
         Ok(changed > 0)
     }
 
+    /// Completes the running job together with its final figures, so that nobody sees an ended
+    /// job with the figures of its start. `size` is the real one, if it is known.
+    pub fn complete_in_full(
+        &self,
+        job_id: JobId,
+        size: Option<i64>,
+    ) -> Result<bool, ContractError> {
+        self.0
+            .lock()?
+            .conn
+            .execute(
+                "UPDATE durable_jobs SET state='succeeded', updated_at_utc=unixepoch(),
+                     progress_done=CASE WHEN ?2>0 THEN ?2
+                         WHEN progress_total>0 THEN max(progress_done,progress_total) ELSE 1 END,
+                     progress_total=CASE WHEN ?2>0 THEN ?2
+                         WHEN progress_total>0 THEN progress_total ELSE 1 END
+                 WHERE job_id=?1 AND state='running'",
+                params![job_id.get(), size],
+            )
+            .map(|n| n > 0)
+            .map_err(persistence)
+    }
+
     /// The running job made durable progress, so earlier failures no longer count
     /// against it. A crawl of days may survive any number of separate outages.
     pub fn restart_attempts(&self, job_id: JobId) -> Result<(), ContractError> {

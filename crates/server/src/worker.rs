@@ -1419,22 +1419,10 @@ impl JobRunner {
                 {
                     files_changed(&state);
                 }
-                let completed = !flag.load(Ordering::Acquire) && store.complete(id)?;
                 // Known for sure only now, also for a file that was there already.
-                let size = payload["byte_size"].as_i64().filter(|&size| size > 0);
-                if completed {
-                    if let Some(size) = size {
-                        store.update_progress(id, size, Some(size))?;
-                    } else if let Some(current) = store.get(id)?
-                        && let Some(total) = current.progress_total.filter(|&t| t > 0)
-                    {
-                        if current.progress_done < total {
-                            store.update_progress(id, total, Some(total))?;
-                        }
-                    } else {
-                        store.update_progress(id, 1, Some(1))?;
-                    }
-                }
+                let size = payload["byte_size"].as_i64();
+                let completed =
+                    !flag.load(Ordering::Acquire) && store.complete_in_full(id, size)?;
                 if completed || job.kind == JobKind::HeaderCrawl {
                     self.events.publish(event, payload);
                 }

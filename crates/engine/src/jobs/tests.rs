@@ -2488,3 +2488,34 @@ fn many_downloads_are_queued_in_one_write_without_missing_or_doubled_ones() {
     drop(catalog);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_job_ends_together_with_its_final_figures() {
+    let dir = unique_temp_dir("job-end-figures");
+    let catalog = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&catalog);
+    crate::catalog::test_support::seed_epoch(&catalog);
+    let payload = r#"{"group_name":"alt.binaries.test","group_id":"1","epoch_id":"1"}"#;
+    for (before, size, after) in [
+        (Some((0, 252)), Some(240), 240),
+        (Some((10, 252)), None, 252),
+        (Some((300, 252)), None, 300),
+        (Some((0, 252)), Some(0), 252),
+        (None, None, 1),
+    ] {
+        let id = store
+            .enqueue(JobKind::HeaderCrawl, payload, None, 3)
+            .unwrap();
+        assert!(!store.complete_in_full(id, size).unwrap());
+        assert_eq!(store.claim_next().unwrap().unwrap().job_id, id);
+        if let Some((done, total)) = before {
+            store.update_progress(id, done, Some(total)).unwrap();
+        }
+        assert!(store.complete_in_full(id, size).unwrap());
+        let job = store.get(id).unwrap().unwrap();
+        assert_eq!(job.state, JobState::Succeeded);
+        assert_eq!(job.progress_done, after);
+        assert_eq!(job.progress_total, Some(after.min(252)));
+        assert!(!store.complete_in_full(id, size).unwrap());
+    }
+}
