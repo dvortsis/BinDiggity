@@ -379,7 +379,7 @@ pub fn test_samples(
                 file.get(),
             )?,
             (None, Some((_, _, epoch))) => ids(
-                "SELECT a.message_id FROM article_locations l JOIN articles a USING(article_id)
+                "SELECT a.message_id FROM article_locations l CROSS JOIN articles a USING(article_id)
                  WHERE l.epoch_id=?1 AND a.message_id IS NOT NULL
                  ORDER BY l.article_number DESC LIMIT ?2",
                 epoch.get(),

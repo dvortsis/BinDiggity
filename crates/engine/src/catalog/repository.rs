@@ -1,6 +1,8 @@
+use super::checkpoints::Checkpoints;
 use super::ingest::IngestCounts;
 use super::{
-    Asker, CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, aggregate, asker,
+    Asker, CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, aggregate,
+    asker::{self, Wants},
     containment, content_type_name, open_contained_read_connection,
 };
 use crate::blocking;
@@ -12,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -65,6 +67,8 @@ fn integrity_conflict(file_id: FileId, stored: &str, found: &str) -> ContractErr
 }
 
 pub struct SqliteCatalog {
+    /// Dropped before the writer, whose close copies the log and removes it.
+    pub(super) checkpoints: Checkpoints,
     handle: Mutex<ContainedCatalogHandle>,
     /// Held by whoever gets the writer next. A crawl asks for the writer again right after giving
     /// it back, and without this it would often win against someone who has waited longer.
@@ -95,6 +99,11 @@ pub struct SqliteCatalog {
 
 /// A write that keeps the others waiting for this long is worth a line in the log.
 const LONG_WRITE: Duration = Duration::from_secs(5);
+/// A read that keeps a connection of the pool for this long is worth a line in the log.
+const LONG_READ: Duration = Duration::from_secs(30);
+/// Requests leave this many connections of the pool to crawls, downloads and whatever else goes
+/// on in the background. Otherwise slow pages could stop all of it, and nothing would end that.
+const READERS_FOR_BACKGROUND: usize = 1;
 const WRITABLE: u8 = 0;
 const COMPACTING: u8 = 1;
 /// The catalog could not be opened again after its file was replaced.
@@ -106,10 +115,22 @@ pub const CATALOG_BUSY: &str = "CatalogBusy";
 struct Readers {
     /// One entry for each connection of the pool that nobody uses. `None` is opened on demand.
     idle: Vec<Option<Connection>>,
+    /// The connections of the pool that someone uses.
+    used: Vec<Arc<Use>>,
     /// Read connections outside the pool.
     dedicated: usize,
     /// New readers wait, because the catalog file is being replaced.
     held: bool,
+}
+
+/// What a connection of the pool is used for.
+struct Use {
+    since: Instant,
+    place: &'static Location<'static>,
+    interrupt: rusqlite::InterruptHandle,
+    /// Someone waits for the answer, and can ask again.
+    asked: bool,
+    ended: AtomicBool,
 }
 
 /// No connection reads the catalog while this exists. Requests for one wait.
@@ -277,6 +298,7 @@ pub struct PooledReader<'a> {
     conn: Option<Connection>,
     /// Its queries stop when their asker leaves.
     watched: bool,
+    used: Option<Arc<Use>>,
 }
 
 impl std::ops::Deref for PooledReader<'_> {
@@ -301,9 +323,20 @@ impl Drop for PooledReader<'_> {
             let unwatched = !self.watched || conn.progress_handler(0, None::<fn() -> bool>).is_ok();
             unwatched.then_some(conn)
         });
-        self.catalog.readers().idle.push(reusable);
+        let mut readers = self.catalog.readers();
+        // Under the same lock, so that whoever uses the connection next is not interrupted.
+        let used = self.used.take();
+        if let Some(used) = &used {
+            readers.used.retain(|other| !Arc::ptr_eq(other, used));
+        }
+        readers.idle.push(reusable);
+        drop(readers);
         // Not only one, because the wait for idle readers uses the same signal.
         self.catalog.readers_changed.notify_all();
+        if let Some(used) = used.filter(|used| used.since.elapsed() >= LONG_READ) {
+            let (ms, place) = (used.since.elapsed().as_millis(), used.place);
+            tracing::warn!(ms, %place, "a read kept one of the few connections to the catalog");
+        }
     }
 }
 
@@ -624,7 +657,7 @@ pub(super) fn ensure_group_epoch(
     Ok((group, epoch))
 }
 
-fn checkpoint_passive(conn: &Connection) -> Result<CheckpointMetrics, ContractError> {
+pub(super) fn checkpoint_passive(conn: &Connection) -> Result<CheckpointMetrics, ContractError> {
     conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
         Ok(CheckpointMetrics {
             busy: r.get(0)?,
@@ -726,7 +759,7 @@ fn coverage(
     Ok(merged)
 }
 
-/// Connections that a request which the browser can drop leaves to others.
+/// Connections that lists leave to others.
 const READERS_FOR_LOOKUPS: usize = 2;
 
 fn used_bytes(db: &Connection) -> Result<u64, ContractError> {
@@ -766,8 +799,10 @@ impl SqliteCatalog {
         config: CatalogRuntimeConfig,
     ) -> Result<Self, ContractError> {
         super::compact::finish_interrupted(catalog_dir)?;
-        let (handle, thread_revisions) = Self::open_writer(catalog_dir, &config)?;
+        let checkpoints = Checkpoints::new(catalog_dir.to_owned(), config.clone());
+        let (handle, thread_revisions) = Self::open_writer(catalog_dir, &config, &checkpoints)?;
         Ok(Self {
+            checkpoints,
             runtime: handle.runtime.clone(),
             handle: Mutex::new(handle),
             next_writer: Mutex::new(()),
@@ -779,6 +814,7 @@ impl SqliteCatalog {
             catalog_dir: catalog_dir.to_owned(),
             readers: Mutex::new(Readers {
                 idle: (0..config.read_pool_size).map(|_| None).collect(),
+                used: Vec::new(),
                 dedicated: 0,
                 held: false,
             }),
@@ -796,11 +832,13 @@ impl SqliteCatalog {
     fn open_writer(
         catalog_dir: &Path,
         config: &CatalogRuntimeConfig,
+        checkpoints: &Checkpoints,
     ) -> Result<(ContainedCatalogHandle, ThreadRevisionState), ContractError> {
         let mut handle = containment::open_configured_catalog(catalog_dir, config)?;
         let thread_revisions = Self::upgrade(&mut handle.conn, || {
             Ok(crate::storage::lifecycle::volume_space(catalog_dir)?.1)
         })?;
+        checkpoints.take_over(&mut handle.conn)?;
         Ok((handle, thread_revisions))
     }
 
@@ -1019,6 +1057,13 @@ impl SqliteCatalog {
     }
 
     pub fn open_dedicated_read_connection(&self) -> Result<DedicatedReader<'_>, ContractError> {
+        self.open_dedicated(|| open_contained_read_connection(&self.catalog_dir, &self.config))
+    }
+
+    fn open_dedicated(
+        &self,
+        open: impl FnOnce() -> Result<Connection, ContractError>,
+    ) -> Result<DedicatedReader<'_>, ContractError> {
         let mut readers = self
             .readers_changed
             .wait_while(self.readers(), |r| r.held)
@@ -1029,10 +1074,7 @@ impl SqliteCatalog {
             catalog: self,
             conn: None,
         };
-        reader.conn = Some(open_contained_read_connection(
-            &self.catalog_dir,
-            &self.config,
-        )?);
+        reader.conn = Some(open()?);
         Ok(reader)
     }
 
@@ -1101,6 +1143,7 @@ impl SqliteCatalog {
         replace: impl FnOnce() -> Result<(), ContractError>,
         undo: impl FnOnce() -> Result<(), ContractError>,
     ) -> Result<(), ContractError> {
+        let _checkpoints = self.checkpoints.close();
         let mut handle = self.handle()?;
         let unused = Connection::open_in_memory().map_err(persistence)?;
         if let Err((conn, err)) = std::mem::replace(&mut handle.conn, unused).close() {
@@ -1108,7 +1151,8 @@ impl SqliteCatalog {
             return Err(persistence(err));
         }
         let mut reopen = || {
-            let (opened, revisions) = Self::open_writer(&self.catalog_dir, &self.config)?;
+            let (opened, revisions) =
+                Self::open_writer(&self.catalog_dir, &self.config, &self.checkpoints)?;
             *handle = opened;
             *self
                 .thread_revisions
@@ -1142,13 +1186,18 @@ impl SqliteCatalog {
         }
     }
 
+    #[track_caller]
     pub fn checkout_reader(&self) -> Result<PooledReader<'_>, ContractError> {
+        let place = Location::caller();
         let asker = Asker::current();
-        // Lists that take long must not keep short lookups waiting.
+        // Lists that take long must not keep short lookups waiting, and neither may hold up
+        // what goes on in the background.
         let kept_free = match &asker {
-            Some(_) => READERS_FOR_LOOKUPS.min(self.config.read_pool_size - 1),
+            Some(asker) if asker.wants() == Wants::List => READERS_FOR_LOOKUPS,
+            Some(_) => READERS_FOR_BACKGROUND,
             None => 0,
         };
+        let kept_free = kept_free.min(self.config.read_pool_size - 1);
         let mut readers = self.readers();
         while readers.held || readers.idle.len() <= kept_free {
             Asker::check(asker.as_ref())?;
@@ -1170,6 +1219,7 @@ impl SqliteCatalog {
             catalog: self,
             conn,
             watched: false,
+            used: None,
         };
         if reader.conn.is_none() {
             reader.conn = Some(open_contained_read_connection(
@@ -1177,7 +1227,19 @@ impl SqliteCatalog {
                 &self.config,
             )?);
         }
-        if let (Some(asker), Some(conn)) = (asker, &mut reader.conn) {
+        let used = Arc::new(Use {
+            since: Instant::now(),
+            place,
+            interrupt: reader.interrupt_handle(),
+            asked: asker.is_some(),
+            ended: AtomicBool::new(false),
+        });
+        self.readers().used.push(Arc::clone(&used));
+        reader.used = Some(used);
+        if let (Some(asker), Some(conn)) = (
+            asker.filter(|a| a.wants() != Wants::Change),
+            &mut reader.conn,
+        ) {
             conn.progress_handler(aggregate::CANCEL_CHECK_OPS, Some(move || asker.has_left()))
                 .map_err(persistence)?;
             reader.watched = true;
@@ -1185,6 +1247,25 @@ impl SqliteCatalog {
         Ok(reader)
     }
 
+    /// When so many connections are in use that pages have to wait: ends reads for requests
+    /// that have gone on for longer than this. They fail, and the page can ask again.
+    pub fn end_long_reads(&self, older_than: Duration) {
+        let readers = self.readers();
+        if readers.idle.len() > READERS_FOR_LOOKUPS {
+            return;
+        }
+        for used in &readers.used {
+            if used.asked && used.since.elapsed() > older_than {
+                if !used.ended.swap(true, Ordering::Relaxed) {
+                    let (ms, place) = (used.since.elapsed().as_millis(), used.place);
+                    tracing::warn!(ms, %place, "ending a read that keeps others waiting");
+                }
+                used.interrupt.interrupt();
+            }
+        }
+    }
+
+    #[track_caller]
     pub fn with_reader<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, ContractError>,
@@ -1292,30 +1373,19 @@ impl SqliteCatalog {
         }
     }
 
-    /// One passive attempt. Readers may leave frames outstanding for the next maintenance cycle.
+    /// Copies the log back into the database, as far as open reads allow. No write waits for it.
     pub fn checkpoint_passive(&self) -> Result<CheckpointMetrics, ContractError> {
-        checkpoint_passive(&self.lock()?.conn)
+        self.check_writable()?;
+        let conn = self.open_dedicated(|| {
+            containment::open_contained_checkpoint_connection(&self.catalog_dir, &self.config)
+        })?;
+        checkpoint_passive(&conn)
     }
 
-    /// Check outstanding WAL frames without performing any checkpoint work below the threshold.
-    pub fn passive_checkpoint_if_needed(
-        &self,
-        wal_frame_threshold: i64,
-    ) -> Result<Option<CheckpointMetrics>, ContractError> {
-        if wal_frame_threshold < 0 {
-            return Err(persistence("negative WAL checkpoint threshold"));
-        }
-        let handle = self.lock()?;
-        let outstanding: i64 = handle
-            .conn
-            .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |r| {
-                Ok(r.get::<_, i64>(1)? - r.get::<_, i64>(2)?)
-            })
-            .map_err(persistence)?;
-        if outstanding < wal_frame_threshold {
-            return Ok(None);
-        }
-        checkpoint_passive(&handle.conn).map(Some)
+    /// Before a batch of a crawl: gives the copying of a large log a chance to catch up.
+    pub(super) fn let_checkpoint_catch_up(&self) {
+        const PATIENCE: Duration = Duration::from_secs(15);
+        blocking::waiting(|| self.checkpoints.catch_up(PATIENCE));
     }
 
     pub fn check_ingest_disk_reserve(
