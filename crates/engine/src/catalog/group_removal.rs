@@ -1,12 +1,11 @@
 use super::{
-    LocalCopyRow, SqliteCatalog,
+    LocalCopyRow, SqliteCatalog, StepLimit,
     repository::{persistence, publication},
 };
 use crate::policies::{bump_catalog_revision, bump_policy_generation, evaluate_permissions};
 use bindiggity_contracts::{ContractError, EpochId, FileId, GroupId, QueryPublicationMeta};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
-use std::sync::atomic::Ordering;
 
 #[derive(Debug, Serialize)]
 pub struct GroupRemovalPlan {
@@ -602,11 +601,8 @@ impl SqliteCatalog {
     }
 
     pub fn plan_group_removal(&self, id: GroupId) -> Result<GroupRemovalPlan, ContractError> {
-        // Minutes in a huge newsgroup, so this must not hold up the writer. The
-        // connection stays read-only for the catalog; only TEMP tables are written.
-        let mut db = self.open_dedicated_read_connection()?;
-        db.pragma_update(None, "query_only", false)
-            .map_err(persistence)?;
+        // Minutes in a huge newsgroup, so this must not hold up the writer.
+        let mut db = self.open_counting_connection()?;
         let tx = db.transaction().map_err(persistence)?;
         candidates(&tx, id)
     }
@@ -861,8 +857,25 @@ pub struct CategoryDeletePlan {
     pub local_copies_count: u64,
     pub local_copies_bytes: u64,
     pub affected_sets: u64,
-    pub orphan_articles: u64,
 }
+
+/// The files that a deletion is about, as they were when it began. Files that arrive later are
+/// not among them.
+#[derive(Debug)]
+pub struct CategoryFiles {
+    pub file_ids: Vec<FileId>,
+    pub skipped_protected_files: u64,
+}
+
+/// What one step of a deletion takes.
+#[derive(Debug)]
+pub struct CategoryDeleteBatch {
+    /// How many of the files that were given, from the first on.
+    pub files: usize,
+    /// Their downloads, whose content has to be checked before the step.
+    pub copies: Vec<LocalCopyRow>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CategoryDeleteOutcome {
     pub deleted_files: usize,
@@ -876,19 +889,38 @@ pub struct CategoryDeleteOutcome {
     pub deleted_file_ids: Vec<FileId>,
     #[serde(skip)]
     pub cancelled_jobs: Vec<bindiggity_contracts::JobId>,
+    /// How long it kept everyone else from writing.
+    #[serde(skip)]
+    pub took: std::time::Duration,
 }
 
-fn stage_categories(
+/// A deletion that has begun, so that it can go on after the application was closed.
+#[derive(Debug, serde::Deserialize, Serialize)]
+pub struct UnfinishedDeletion {
+    pub request: CategoryDeleteRequest,
+    /// The newest file there was when it began. Later ones stay.
+    pub up_to: FileId,
+    /// What the page calls it.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Belongs to the files of this catalog, so settings backups leave it out.
+pub(crate) const DELETIONS_KEY: &str = "unfinished_deletions";
+type Deletions = std::collections::BTreeMap<String, UnfinishedDeletion>;
+
+/// Stages the files of a request, up to a file ID.
+fn stage_category(
     tx: &Connection,
     req: &CategoryDeleteRequest,
-) -> Result<CategoryDeletePlan, ContractError> {
-    reset_removal_tables(tx)?;
+    up_to: FileId,
+) -> Result<(), ContractError> {
     super::threaded::check_path(&req.within)?;
     let selector = match req.predicates[..] {
         [] if !req.within.is_empty() => None,
         _ => Some(crate::policies::category_union(&req.predicates)?),
     };
-    let (population, source) = super::browse::PopulationSpec {
+    let (mut population, source) = super::browse::PopulationSpec {
         scope: req.scope.clone(),
         content_type: req.content_type,
         selector,
@@ -900,114 +932,302 @@ fn stage_categories(
         mode: crate::query::PopulationMode::CategoryDelete,
         path: super::threaded::narrowing(&req.within),
     }
-    .build(crate::query::Drive::Files)?;
-    tx.execute_batch(
-        "CREATE TEMP TABLE removal_files(file_id INTEGER PRIMARY KEY);
-        CREATE TEMP TABLE removal_sets(set_id INTEGER PRIMARY KEY);
-        CREATE TEMP TABLE removal_articles(article_id INTEGER PRIMARY KEY);",
-    )
-    .map_err(persistence)?;
+    .cheapest(tx)?;
+    create_step_tables(tx)?;
+    population
+        .args
+        .push(rusqlite::types::Value::Integer(up_to.get()));
     tx.execute(
         &format!(
-            "{} INSERT INTO removal_files SELECT file_id FROM {source}",
-            population.sql
+            "{} INSERT INTO removal_files(file_id,shared) SELECT file_id,0 FROM {source} WHERE file_id<=?{}",
+            population.sql,
+            population.args.len()
         ),
         rusqlite::params_from_iter(&population.args),
     )
-    .map_err(persistence)?;
-    let matching_files = count(tx, "SELECT count(*) FROM removal_files")?;
-    let (copies,bytes):(i64,i64)=tx.query_row("SELECT count(*),coalesce(sum(byte_size),0) FROM local_copies JOIN removal_files USING(file_id)",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(persistence)?;
+    .map(drop)
+    .map_err(persistence)
+}
+
+/// Takes the staged files that stay off the list. It looks up each file, so that a step with
+/// few files is quick in a catalog of any size.
+fn drop_kept(tx: &Connection, req: &CategoryDeleteRequest) -> Result<(), ContractError> {
     if req.delete_local_copies != Some(true) {
         tx.execute(
-            "DELETE FROM removal_files WHERE file_id IN (SELECT file_id FROM local_copies)",
+            "DELETE FROM removal_files WHERE EXISTS (SELECT 1 FROM local_copies c WHERE c.file_id=removal_files.file_id)",
             [],
         )
         .map_err(persistence)?;
     }
-    if req.include_protected != Some(true) {
-        tx.execute_batch("DELETE FROM removal_files WHERE file_id IN (
-            SELECT target_id FROM bookmarks WHERE target_kind='file'
-            UNION ALL SELECT m.file_id FROM set_members m JOIN sets s USING(set_id)
-                WHERE m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked
-                OR EXISTS(SELECT 1 FROM bookmarks b WHERE b.target_kind='set' AND b.target_id=s.set_id)
-            UNION ALL SELECT file_id FROM filesystem_operations WHERE (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials)))
-            UNION ALL SELECT i.file_id FROM selection_manifest_items i JOIN selection_manifests m USING(manifest_id)
-                JOIN catalog_meta c ON c.id=1 AND c.catalog_revision=m.catalog_revision AND c.policy_generation=m.policy_generation
-        )").map_err(persistence)?;
-        if count(
-            tx,
-            "SELECT EXISTS(SELECT 1 FROM policy_rules WHERE enabled AND axis='protect')",
-        )? > 0
-        {
-            for id in values::<i64>(tx, "SELECT file_id FROM removal_files", [])? {
-                if evaluate_permissions(tx, FileId(id))?.protected {
-                    tx.execute("DELETE FROM removal_files WHERE file_id=?", [id])
-                        .map_err(persistence)?;
-                }
-            }
+    if req.include_protected == Some(true) {
+        return Ok(());
+    }
+    tx.execute_batch("DELETE FROM removal_files WHERE
+            EXISTS(SELECT 1 FROM bookmarks b WHERE b.target_kind='file' AND b.target_id=removal_files.file_id)
+            OR EXISTS(SELECT 1 FROM set_members m CROSS JOIN sets s USING(set_id) WHERE m.file_id=removal_files.file_id
+                AND (m.origin='user_confirmed' OR s.user_confirmed OR s.membership_locked OR s.sequence_locked
+                OR EXISTS(SELECT 1 FROM bookmarks b WHERE b.target_kind='set' AND b.target_id=s.set_id)))
+            OR file_id IN (SELECT file_id FROM filesystem_operations WHERE file_id IS NOT NULL
+                AND (state='publishing' OR (state='staging' AND op_id NOT IN (SELECT op_id FROM download_partials))))
+            OR file_id IN (SELECT i.file_id FROM catalog_meta c CROSS JOIN selection_manifests m
+                ON c.id=1 AND c.catalog_revision=m.catalog_revision AND c.policy_generation=m.policy_generation
+                CROSS JOIN selection_manifest_items i USING(manifest_id) WHERE i.file_id IS NOT NULL)").map_err(persistence)?;
+    if count(
+        tx,
+        "SELECT EXISTS(SELECT 1 FROM policy_rules WHERE enabled AND axis='protect')",
+    )? == 0
+    {
+        return Ok(());
+    }
+    let asker = super::Asker::current();
+    for id in values::<i64>(tx, "SELECT file_id FROM removal_files", [])? {
+        super::Asker::check(asker.as_ref())?;
+        if evaluate_permissions(tx, FileId(id))?.protected {
+            tx.prepare_cached("DELETE FROM removal_files WHERE file_id=?")
+                .and_then(|mut stmt| stmt.execute([id]))
+                .map_err(persistence)?;
         }
     }
-    tx.execute_batch("INSERT INTO removal_sets SELECT DISTINCT set_id FROM set_members JOIN removal_files USING(file_id);
-        INSERT INTO removal_articles SELECT DISTINCT article_id FROM file_segments JOIN removal_files USING(file_id);
-        DELETE FROM removal_articles WHERE EXISTS(SELECT 1 FROM article_locations l WHERE l.article_id=removal_articles.article_id)
-            OR EXISTS(SELECT 1 FROM file_segments seg WHERE seg.article_id=removal_articles.article_id AND seg.file_id NOT IN removal_files);").map_err(persistence)?;
-    let eligible_files = count(tx, "SELECT count(*) FROM removal_files")?;
-    Ok(CategoryDeletePlan {
-        matching_files,
-        eligible_files,
-        skipped_protected_files: matching_files - eligible_files,
-        local_copies_count: copies as u64,
-        local_copies_bytes: bytes as u64,
-        affected_sets: count(tx, "SELECT count(*) FROM removal_sets")?,
-        orphan_articles: count(tx, "SELECT count(*) FROM removal_articles")?,
-    })
+    Ok(())
 }
 
 impl SqliteCatalog {
-    /// Counts what a deletion would remove. It gives up with `StaleRevision` as soon as
-    /// another plan or a deletion is asked for, so nobody waits for counts they don't need.
+    /// Counts what a deletion would remove. It writes nothing and keeps nobody waiting, and ends
+    /// early when its asker leaves.
     pub fn plan_category_delete(
         &self,
         req: &CategoryDeleteRequest,
     ) -> Result<CategoryDeletePlan, ContractError> {
-        struct Interruptible<'a>(&'a mut Connection);
-        impl Drop for Interruptible<'_> {
-            fn drop(&mut self) {
-                let _ = self.0.progress_handler(0, None::<fn() -> bool>);
-            }
-        }
-        let requests = std::sync::Arc::clone(&self.category_requests);
-        let mine = requests.fetch_add(1, Ordering::Relaxed) + 1;
-        let superseded = move || requests.load(Ordering::Relaxed) != mine;
-        let mut h = self.lock()?;
-        if superseded() {
-            return Err(ContractError::StaleRevision);
-        }
-        let db = Interruptible(&mut h.conn);
-        db.0.progress_handler(10_000, Some(superseded.clone()))
+        let mut db = self.open_counting_connection()?;
+        let tx = db.transaction().map_err(persistence)?;
+        stage_category(&tx, req, FileId(i64::MAX))?;
+        let matching_files = count(&tx, "SELECT count(*) FROM removal_files")?;
+        let (copies, bytes): (i64, i64) = tx
+            .query_row(
+                "SELECT count(*),coalesce(sum(byte_size),0) FROM local_copies CROSS JOIN removal_files USING(file_id)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .map_err(persistence)?;
-        let tx = db.0.transaction().map_err(persistence)?;
-        let planned = stage_categories(&tx, req);
-        planned.map_err(|err| match superseded() {
-            true => ContractError::StaleRevision,
-            false => err,
+        drop_kept(&tx, req)?;
+        let eligible_files = count(&tx, "SELECT count(*) FROM removal_files")?;
+        Ok(CategoryDeletePlan {
+            matching_files,
+            eligible_files,
+            skipped_protected_files: matching_files - eligible_files,
+            local_copies_count: copies as u64,
+            local_copies_bytes: bytes as u64,
+            affected_sets: count(
+                &tx,
+                "SELECT count(DISTINCT set_id) FROM removal_files CROSS JOIN set_members USING(file_id)",
+            )?,
         })
     }
 
-    /// The downloads that [`Self::execute_category_delete`] would delete as things are now.
-    pub fn category_delete_copies(
+    /// Finds the files that a deletion is about. It ends early when its asker leaves.
+    pub fn category_files(
         &self,
         req: &CategoryDeleteRequest,
-    ) -> Result<Vec<LocalCopyRow>, ContractError> {
-        if req.delete_local_copies != Some(true) {
+        up_to: FileId,
+    ) -> Result<CategoryFiles, ContractError> {
+        if req.confirmed != Some(true) {
+            return Err(ContractError::InvalidQuery("confirmation required".into()));
+        }
+        let mut db = self.open_counting_connection()?;
+        let tx = db.transaction().map_err(persistence)?;
+        stage_category(&tx, req, up_to)?;
+        let matching = count(&tx, "SELECT count(*) FROM removal_files")?;
+        drop_kept(&tx, req)?;
+        let file_ids: Vec<_> = values::<i64>(
+            &tx,
+            "SELECT file_id FROM removal_files ORDER BY file_id",
+            [],
+        )?
+        .into_iter()
+        .map(FileId)
+        .collect();
+        Ok(CategoryFiles {
+            skipped_protected_files: matching - file_ids.len() as u64,
+            file_ids,
+        })
+    }
+
+    /// How many of the files the next step can take without making others wait for long. This
+    /// also reads what the step needs from the disk while everyone else can still write.
+    pub fn category_delete_batch(
+        &self,
+        files: &[FileId],
+        delete_local_copies: bool,
+        limit: StepLimit,
+    ) -> Result<CategoryDeleteBatch, ContractError> {
+        const MOST_COPIES: usize = 50;
+        const MOST_COPY_BYTES: u64 = 1 << 30;
+        self.with_reader(|db| {
+            let mut segments = db
+                .prepare_cached(
+                    "SELECT count(*), count(l.location_id) FROM file_segments s
+                     LEFT JOIN article_locations l ON l.article_id=s.article_id WHERE s.file_id=?",
+                )
+                .map_err(persistence)?;
+            let mut downloads = db
+                .prepare_cached("SELECT * FROM local_copies WHERE file_id=? ORDER BY local_copy_id")
+                .map_err(persistence)?;
+            let (mut batch, mut articles, mut bytes) = (
+                CategoryDeleteBatch {
+                    files: 0,
+                    copies: Vec::new(),
+                },
+                0,
+                0,
+            );
+            for file in files.iter().take(limit.files.max(1)) {
+                articles += segments
+                    .query_row([file.get()], |r| r.get::<_, i64>(0))
+                    .map_err(persistence)?;
+                if delete_local_copies {
+                    let copies = downloads
+                        .query_map([file.get()], LocalCopyRow::from_row)
+                        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                        .map_err(persistence)?;
+                    bytes += copies.iter().map(|copy| copy.byte_size).sum::<u64>();
+                    batch.copies.extend(copies);
+                }
+                batch.files += 1;
+                if articles >= limit.articles
+                    || batch.copies.len() >= MOST_COPIES
+                    || bytes >= MOST_COPY_BYTES
+                {
+                    break;
+                }
+            }
+            Ok(batch)
+        })
+    }
+
+    /// Adds the block rules of a deletion, before its files go.
+    pub fn block_with_deletion(
+        &self,
+        req: &CategoryDeleteRequest,
+    ) -> Result<Vec<bindiggity_contracts::PolicyRuleId>, ContractError> {
+        if req.block_predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let mut db = self.open_dedicated_read_connection()?;
-        db.pragma_update(None, "query_only", false)
+        let mut h = self.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let tx = db.transaction().map_err(persistence)?;
-        stage_categories(&tx, req)?;
-        staged_copies(&tx)
+        let rules = crate::policies::add_block_rules(&tx, &req.block_predicates)?;
+        if !rules.is_empty() {
+            bump_policy_generation(&tx)?;
+        }
+        tx.commit().map_err(persistence)?;
+        Ok(rules)
+    }
+
+    /// Deletes one batch of files in a transaction of its own. Each file is checked again: one
+    /// that was protected or downloaded since the start stays. Stopping between batches leaves a
+    /// valid catalog.
+    pub fn delete_category_files(
+        &self,
+        req: &CategoryDeleteRequest,
+        files: &[FileId],
+        remove_paths: impl FnOnce(&[LocalCopyRow]) -> Result<Vec<i64>, ContractError>,
+    ) -> Result<CategoryDeleteOutcome, ContractError> {
+        let h = self.lock_after_others()?;
+        let started = std::time::Instant::now();
+        let tx = Transaction::new_unchecked(&h.conn, TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        create_step_tables(&tx)?;
+        {
+            let mut stage = tx
+                .prepare_cached(
+                    "INSERT INTO removal_files(file_id,shared) SELECT file_id,0 FROM files WHERE file_id=?",
+                )
+                .map_err(persistence)?;
+            for file in files {
+                stage.execute([file.get()]).map_err(persistence)?;
+            }
+        }
+        let found = count(&tx, "SELECT count(*) FROM removal_files")?;
+        drop_kept(&tx, req)?;
+        let skipped_protected_files = found - count(&tx, "SELECT count(*) FROM removal_files")?;
+        tx.execute_batch(
+            "INSERT INTO removal_sets SELECT DISTINCT set_id FROM removal_files CROSS JOIN set_members USING(file_id);
+             INSERT INTO removal_articles SELECT DISTINCT seg.article_id FROM removal_files CROSS JOIN file_segments seg USING(file_id)
+             WHERE NOT EXISTS(SELECT 1 FROM article_locations l WHERE l.article_id=seg.article_id);",
+        )
+        .map_err(persistence)?;
+        let (tx, batch) = remove_batch(
+            &h.conn,
+            tx,
+            None,
+            req.delete_local_copies == Some(true),
+            true,
+            remove_paths,
+        )?;
+        if batch.applied.files > 0 || !batch.successful_paths.is_empty() {
+            bump_catalog_revision(&tx)?;
+        }
+        if batch.applied.policies > 0 {
+            bump_policy_generation(&tx)?;
+        }
+        let meta = publication(&tx).map_err(persistence)?;
+        let cancelled_jobs = cancel_removal_jobs(&tx, &[])?;
+        reset_removal_tables(&tx)?;
+        tx.commit().map_err(persistence)?;
+        Ok(CategoryDeleteOutcome {
+            meta,
+            took: started.elapsed(),
+            deleted_files: batch.applied.files,
+            deleted_articles: batch.applied.articles,
+            deleted_sets: batch.applied.sets,
+            deleted_file_ids: batch.deleted_file_ids,
+            block_rule_ids: Vec::new(),
+            failed_local_paths: batch.failed_paths,
+            cancelled_jobs,
+            skipped_protected_files,
+        })
+    }
+
+    /// The ID of the newest file, for a deletion that begins now.
+    pub fn newest_file(&self) -> Result<FileId, ContractError> {
+        self.with_reader(|db| {
+            db.query_row("SELECT coalesce(max(file_id),0) FROM files", [], |r| {
+                r.get(0)
+            })
+            .map(FileId)
+            .map_err(persistence)
+        })
+    }
+
+    pub fn unfinished_deletions(&self) -> Result<Deletions, ContractError> {
+        let all = self.with_reader(read_deletions)?;
+        serde_json::from_value(all.into()).map_err(persistence)
+    }
+
+    /// Notes that a deletion began, or with `None` that it is over.
+    pub fn note_deletion(
+        &self,
+        key: &str,
+        deletion: Option<&UnfinishedDeletion>,
+    ) -> Result<(), ContractError> {
+        let mut h = self.lock()?;
+        let tx = h
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let mut all = read_deletions(&tx)?;
+        match deletion {
+            Some(deletion) => all.insert(
+                key.to_owned(),
+                serde_json::to_value(deletion).map_err(persistence)?,
+            ),
+            None => all.remove(key),
+        };
+        let json = serde_json::to_string(&all).map_err(persistence)?;
+        crate::settings::write(&tx, DELETIONS_KEY, &json)?;
+        tx.commit().map_err(persistence)
     }
 
     /// The downloads of files that no other newsgroup has.
@@ -1022,60 +1242,37 @@ impl SqliteCatalog {
             .map_err(persistence)
         })
     }
+}
 
-    pub fn execute_category_delete(
+fn read_deletions(
+    db: &Connection,
+) -> Result<serde_json::Map<String, serde_json::Value>, ContractError> {
+    db.query_row(
+        "SELECT effective_value_json FROM settings WHERE key=?1",
+        [DELETIONS_KEY],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(persistence)?
+    .map_or_else(
+        || Ok(Default::default()),
+        |json| serde_json::from_str(&json).map_err(persistence),
+    )
+}
+
+#[cfg(test)]
+impl SqliteCatalog {
+    /// A whole deletion in one step.
+    pub(crate) fn execute_category_delete(
         &self,
         req: &CategoryDeleteRequest,
         remove_paths: impl FnOnce(&[LocalCopyRow]) -> Result<Vec<i64>, ContractError>,
     ) -> Result<CategoryDeleteOutcome, ContractError> {
-        if req.confirmed != Some(true) {
-            return Err(ContractError::InvalidQuery("confirmation required".into()));
-        }
-        self.category_requests.fetch_add(1, Ordering::Relaxed);
-        let h = self.lock()?;
-        let tx = Transaction::new_unchecked(&h.conn, TransactionBehavior::Immediate)
-            .map_err(persistence)?;
-        let plan = stage_categories(&tx, req)?;
-        let (tx, batch) = remove_batch(
-            &h.conn,
-            tx,
-            None,
-            req.delete_local_copies == Some(true),
-            true,
-            remove_paths,
-        )?;
-        let AppliedRemoval {
-            files: deleted_files,
-            sets: deleted_sets,
-            articles: deleted_articles,
-            policies,
-        } = batch.applied;
-        tx.execute_batch(
-            "DROP TABLE removal_targets; DROP TABLE removal_sets; DROP TABLE removal_articles;",
-        )
-        .map_err(persistence)?;
-        if deleted_files > 0 || !batch.successful_paths.is_empty() {
-            bump_catalog_revision(&tx)?;
-        }
-        let block_rule_ids = crate::policies::add_block_rules(&tx, &req.block_predicates)?;
-        if policies > 0 || !block_rule_ids.is_empty() {
-            bump_policy_generation(&tx)?;
-        }
-        let meta = publication(&tx).map_err(persistence)?;
-        let cancelled_jobs = cancel_removal_jobs(&tx, &[])?;
-        tx.execute("DROP TABLE removal_files", [])
-            .map_err(persistence)?;
-        tx.commit().map_err(persistence)?;
-        Ok(CategoryDeleteOutcome {
-            deleted_files,
-            deleted_articles,
-            deleted_sets,
-            deleted_file_ids: batch.deleted_file_ids,
-            block_rule_ids,
-            failed_local_paths: batch.failed_paths,
-            cancelled_jobs,
-            skipped_protected_files: plan.skipped_protected_files,
-            meta,
-        })
+        let files = self.category_files(req, self.newest_file()?)?;
+        let block_rule_ids = self.block_with_deletion(req)?;
+        let mut outcome = self.delete_category_files(req, &files.file_ids, remove_paths)?;
+        outcome.block_rule_ids = block_rule_ids;
+        outcome.skipped_protected_files += files.skipped_protected_files;
+        Ok(outcome)
     }
 }

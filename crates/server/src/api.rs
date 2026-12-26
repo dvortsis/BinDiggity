@@ -4,6 +4,7 @@
 use crate::auth::{AuthError, AuthManager};
 use crate::range::{MediaRegistry, serve_media, serve_reader_with_range};
 use crate::sse::{EventBus, stream_events, unauthorized_sse_response};
+use crate::work::{self, Kind, Work};
 use crate::worker::{DownloadRequest, JobRunner, automatic_destinations};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -17,9 +18,9 @@ use bindiggity_contracts::{
 };
 use bindiggity_engine::catalog::{
     AggregateWait, Asker, BrowseSetItem, CatalogFileRow, CatalogReadRepository,
-    CategoryDeleteRequest, DirectorySearchQuery, FileBrowseRequest, PopulationSummary,
-    ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, Wants,
-    facets::FacetQueryRequest, grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
+    DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
+    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, Wants, facets::FacetQueryRequest,
+    grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
 };
 use bindiggity_engine::grouping::{subject_pattern, subject_title};
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
@@ -32,11 +33,7 @@ use bindiggity_engine::storage::{
     ProviderPoolBuildResult, build_draft_pool, build_provider_pools, remove_endpoint_credentials,
     set_endpoint_credentials,
 };
-use bindiggity_engine::{
-    archives, downloads, nzb,
-    policies::{CheckedCopies, PolicyEngine},
-    storage::lifecycle,
-};
+use bindiggity_engine::{archives, downloads, nzb, policies::PolicyEngine, storage::lifecycle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -70,6 +67,8 @@ pub struct AppState {
     pub(crate) scan_now: std::sync::atomic::AtomicBool,
     pub(crate) backups: crate::backups_api::BackupRuns,
     pub(crate) compact: crate::compact_api::CompactState,
+    /// What goes on in the background because it can take long.
+    pub works: crate::work::Works,
     /// Present where the browser runs on the computer that has the files.
     pub(crate) file_opener: std::sync::OnceLock<Arc<dyn crate::saved_files_api::FileOpener>>,
     /// Unknown for a program built without its Git history.
@@ -126,6 +125,7 @@ impl AppState {
             scan_now: Default::default(),
             backups: Default::default(),
             compact: Default::default(),
+            works: Default::default(),
             file_opener: Default::default(),
             build: Default::default(),
         }))
@@ -297,6 +297,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             crate::accounts_api::routes()
                 .merge(crate::library_api::routes())
                 .merge(crate::download_queue::routes())
+                .merge(crate::work::routes())
                 .route_layer(axum::middleware::from_fn_with_state(
                     state.clone(),
                     authenticate_request,
@@ -401,13 +402,25 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/sets/{id}/add-members", post(add_set_members))
         .route("/api/v1/sets/{id}/dissolve", post(dissolve_set))
         .route("/api/v1/files/{id}/sets", get(sets_of_file))
-        .route("/api/v1/categories/policy", post(category_policy))
-        .route("/api/v1/categories/policy/plan", post(category_policy_plan))
-        .route("/api/v1/categories/policy/undo", post(category_policy_undo))
-        .route("/api/v1/categories/delete/plan", post(category_delete_plan))
+        .route(
+            "/api/v1/categories/policy",
+            post(crate::category_api::apply_policy),
+        )
+        .route(
+            "/api/v1/categories/policy/plan",
+            post(crate::category_api::plan_policy),
+        )
+        .route(
+            "/api/v1/categories/policy/undo",
+            post(crate::category_api::undo_policy),
+        )
+        .route(
+            "/api/v1/categories/delete/plan",
+            post(crate::category_api::plan_delete),
+        )
         .route(
             "/api/v1/categories/delete/execute",
-            post(category_delete_execute),
+            post(crate::category_api::delete),
         )
         .route(
             "/api/v1/settings/ui-preferences",
@@ -711,7 +724,7 @@ async fn block_file_handler(
     // From here on the saved rule refuses the file, until the user takes that back.
     state.auth.rules_changed();
     state.auth.apply_blocked_file_delta(&[], &[file_id]);
-    cleanup.finish(&state);
+    cleanup.finish(&state).await;
     let event_id = state.events.publish(
         "file_blocked",
         json!({
@@ -1094,18 +1107,12 @@ async fn execute_selection(
         .catalog
         .selection_action(id.get())?
         .ok_or(ApiError::Missing("unknown selection"))?;
-    let mut failed_local_paths = Vec::new();
     let changed = match action.as_str() {
         "delete_local_copy" => {
-            let result = PolicyEngine(&s.catalog)
-                .delete_selection_local_copies(root(&s)?.as_ref(), id.get())?;
-            let ids = result.deleted_file_ids;
-            failed_local_paths = result.failed_local_paths;
-            for id in &ids {
-                s.media.evict(*id);
-            }
-            s.media_coordinator.purge_files(&ids);
-            ids.len()
+            let root = root(&s)?;
+            let job =
+                move |s: &Arc<AppState>, work: &Work| delete_selected_copies(s, work, &root, id);
+            return work::run(&s, StatusCode::OK, Kind::DeleteCopies, None, job).await;
         }
         "delete_set_relationship" | "remove_from_set" => {
             let count = s
@@ -1119,8 +1126,34 @@ async fn execute_selection(
     let meta = s.catalog.current_publication_meta()?;
     s.events.publish("catalog_updated", json!(&meta));
     Ok(json_ok(
-        json!({"manifest_id":id,"changed":changed,"failed_local_paths":failed_local_paths,"meta":meta}),
+        json!({"manifest_id":id,"changed":changed,"failed_local_paths":[],"meta":meta}),
     ))
+}
+
+fn delete_selected_copies(
+    s: &AppState,
+    work: &Work,
+    root: &PrivateRootManager,
+    id: ManifestId,
+) -> Result<Value, ApiError> {
+    let (mut done, mut all) = (0, 0);
+    let result = PolicyEngine(&s.catalog).delete_selection_local_copies(
+        root,
+        id.get(),
+        |so_far, total| {
+            (done, all) = (so_far, total);
+            work.report(s, so_far as u64, Some(total as u64));
+            !work.is_stopped()
+        },
+    )?;
+    evict_files(s, &result.deleted_file_ids);
+    let meta = s.catalog.current_publication_meta()?;
+    s.events.publish("catalog_updated", json!(&meta));
+    Ok(json!({
+        "manifest_id": id, "changed": result.deleted_file_ids.len(),
+        "failed_local_paths": result.failed_local_paths, "meta": meta,
+        "total_copies": all, "stopped": done < all,
+    }))
 }
 
 async fn events_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1375,124 +1408,140 @@ async fn downloads_enqueue_handler(
             "download storage and providers are required",
         );
     }
-    let payloads = {
-        let _claims = state.jobs_runner.lock_claims();
-        let requests = match req {
-            DownloadsRequest::File(r) => vec![r],
-            DownloadsRequest::Manifest { manifest_id } => match state
+    let requests = match req {
+        DownloadsRequest::File(request) => vec![request],
+        DownloadsRequest::Manifest { manifest_id } => {
+            let files = match state
                 .catalog
                 .list_selection_manifest_items(manifest_id.get())
             {
-                Ok(ids) if ids.is_empty() => {
-                    return json_error(
-                        StatusCode::NOT_FOUND,
-                        "manifest_not_found",
-                        "empty or unknown manifest",
-                    );
-                }
-                Ok(ids) => ids
-                    .into_iter()
-                    .map(|file_id| DownloadRequest {
-                        file_id,
-                        dest_rel_path: None,
-                        repair: false,
-                    })
-                    .collect(),
-                Err(e) => return contract_err_response(e),
-            },
-        };
-        let mut payloads = requests;
-        let mut automatic = Vec::new();
-        for req in &payloads {
-            if let Err(err) = require_retrieval(&state, req.file_id) {
-                return contract_err_response(err);
+                Ok(files) => files,
+                Err(err) => return contract_err_response(err),
+            };
+            if files.is_empty() {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "manifest_not_found",
+                    "empty or unknown manifest",
+                );
             }
-            if req.dest_rel_path.is_none() {
-                automatic.push(req.file_id);
-            } else if let Err(e) = req.destination(&state.catalog, None) {
-                return contract_err_response(e);
-            }
+            let requests = files.into_iter().map(|file_id| DownloadRequest {
+                file_id,
+                dest_rel_path: None,
+                repair: false,
+            });
+            requests.collect()
         }
-        // Worked out for all files at once, because files with a common subject share a folder.
-        let storage = state.media_coordinator.storage_root();
-        match automatic_destinations(&state.catalog, storage.as_deref(), &automatic) {
-            Ok(paths) => payloads
-                .iter_mut()
-                .filter(|req| req.dest_rel_path.is_none())
-                .zip(paths)
-                .for_each(|(req, path)| req.dest_rel_path = Some(path)),
-            Err(e) => return contract_err_response(e),
-        }
-        if !offline {
-            return enqueue_downloads(&state, payloads, 0);
-        }
-        if payloads.iter().any(|p| p.repair) {
-            return contract_err_response(invalid("repair is not available in offline mode"));
-        }
-        payloads
     };
-    match publish_offline_downloads(&state, payloads).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
+    let result = if offline {
+        // Without a network they come from the cache, right away.
+        match with_destinations(&state, requests, || true) {
+            Ok(requests) if requests.iter().any(|request| request.repair) => {
+                Err(invalid("repair is not available in offline mode").into())
+            }
+            Ok(requests) => publish_offline_downloads(&state, requests).await,
+            Err(err) => Err(err),
+        }
+    } else {
+        let queue = move |s: &Arc<AppState>, work: &Work| {
+            let total = requests.len() as u64;
+            work.report(s, 0, Some(total));
+            let requests = with_destinations(s, requests, || !work.is_stopped())?;
+            enqueue_downloads(s, requests, 0, work)
+        };
+        work::run(
+            &state,
+            StatusCode::CREATED,
+            Kind::QueueDownloads,
+            None,
+            queue,
+        )
+        .await
+    };
+    result.unwrap_or_else(IntoResponse::into_response)
 }
 
+/// Checks that the files may be downloaded, and works out where those go that have no place yet.
+/// `go_on` ends it with `false`.
+fn with_destinations(
+    state: &AppState,
+    mut requests: Vec<DownloadRequest>,
+    go_on: impl Fn() -> bool,
+) -> Result<Vec<DownloadRequest>, ApiError> {
+    let mut automatic = Vec::new();
+    for request in &requests {
+        if !go_on() {
+            return Ok(requests);
+        }
+        require_retrieval(state, request.file_id)?;
+        if request.dest_rel_path.is_none() {
+            automatic.push(request.file_id);
+        } else {
+            request.destination(&state.catalog, None)?;
+        }
+    }
+    // Worked out for all files at once, because files with a common subject share a folder.
+    let storage = state.media_coordinator.storage_root();
+    let paths = automatic_destinations(&state.catalog, storage.as_deref(), &automatic)?;
+    let open = (requests.iter_mut()).filter(|request| request.dest_rel_path.is_none());
+    for (request, path) in open.zip(paths) {
+        request.dest_rel_path = Some(path);
+    }
+    Ok(requests)
+}
+
+/// Puts files with a chosen place in the download queue. What is queued before a stop stays.
 pub(crate) fn enqueue_downloads(
     state: &AppState,
-    payloads: Vec<DownloadRequest>,
+    requests: Vec<DownloadRequest>,
     priority: i64,
-) -> Response {
+    work: &Work,
+) -> Result<Value, ApiError> {
+    /// Each step is one write, which waits for that of a crawl.
+    const STEP: usize = 200;
     let store = JobStore(&state.catalog);
     let storage = state.media_coordinator.storage_root();
     let mut jobs = Vec::new();
     let mut already_downloaded = Vec::new();
-    for payload in payloads {
-        if !payload.repair
-            && let (Some(root), Some(path)) = (&storage, &payload.dest_rel_path)
-        {
-            let path = format!("downloads/{path}");
-            match downloads::already_downloaded(root, &state.catalog, payload.file_id, &path) {
-                Ok(true) => {
+    let (mut done, mut missing) = (0, 0);
+    for step in requests.chunks(STEP) {
+        work.report(state, done as u64, Some(requests.len() as u64));
+        if work.is_stopped() {
+            break;
+        }
+        let mut new = Vec::with_capacity(step.len());
+        for request in step {
+            if !request.repair
+                && let (Some(root), Some(path)) = (&storage, &request.dest_rel_path)
+            {
+                let path = format!("downloads/{path}");
+                if downloads::already_downloaded(root, &state.catalog, request.file_id, &path)? {
                     already_downloaded
-                        .push(json!({"file_id": payload.file_id, "managed_rel_path": path}));
+                        .push(json!({"file_id": request.file_id, "managed_rel_path": path}));
                     continue;
                 }
-                Ok(false) => {}
-                Err(e) => return contract_err_response(e),
             }
+            new.push((
+                format!("dl:{}", request.file_id),
+                json!(request).to_string(),
+            ));
         }
-        let key = format!("dl:{}", payload.file_id);
-        let job = match store
-            .enqueue_with_priority(
-                JobKind::FileDownload,
-                &json!(payload).to_string(),
-                Some(&key),
-                3,
-                priority,
-            )
-            .and_then(|id| store.get(id))
-        {
-            Ok(Some(job)) => job,
-            Ok(None) => {
-                return json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "jobs_error",
-                    "missing job",
-                );
-            }
-            Err(e) => return contract_err_response(e),
-        };
-        state.events.publish(
-            "job_updated",
-            json!({"job_id":job.job_id,"state":job.state}),
-        );
-        jobs.push(job);
+        let queued = store.enqueue_downloads(&new, priority)?;
+        missing += new.len() - queued.len();
+        done += step.len();
+        state.jobs_runner.notify();
+        for job in queued {
+            state.events.publish(
+                "job_updated",
+                json!({"job_id":job.job_id,"state":job.state}),
+            );
+            jobs.push(job);
+        }
     }
-    state.jobs_runner.notify();
-    json_with_status(
-        StatusCode::CREATED,
-        json!({"jobs":jobs, "already_downloaded":already_downloaded}),
-    )
+    Ok(json!({
+        "jobs": jobs, "already_downloaded": already_downloaded, "missing_files": missing,
+        "total_files": requests.len(), "stopped": done < requests.len(),
+    }))
 }
 
 pub(crate) fn json_ok(value: Value) -> Response {
@@ -1935,17 +1984,16 @@ async fn update_group(
     Ok(json_ok(result))
 }
 async fn plan_group(State(s): State<Arc<AppState>>, Path(id): Path<GroupId>) -> ApiResult {
-    tokio::task::spawn_blocking(move || -> ApiResult {
+    let count = move |s: &Arc<AppState>, work: &Work| {
         let (name, epochs) = s.catalog.group_epochs(id)?;
-        let mut plan = json!(s.catalog.plan_group_removal(id)?);
-        plan["active_jobs"] = json!(
-            s.jobs_runner
-                .count_active_jobs_for_group(id, &name, &epochs)?
-        );
-        Ok(json_ok(plan))
-    })
-    .await
-    .map_err(|err| ContractError::Persistence(format!("group removal plan task failed: {err}")))?
+        let mut plan = json!(work.reading(|| s.catalog.plan_group_removal(id))?);
+        let jobs = s
+            .jobs_runner
+            .count_active_jobs_for_group(id, &name, &epochs)?;
+        plan["active_jobs"] = json!(jobs);
+        Ok(plan)
+    };
+    work::run(&s, StatusCode::OK, Kind::CountGroup, None, count).await
 }
 /// Files that are gone must not be served from memory either.
 pub(crate) fn evict_files(s: &AppState, ids: &[FileId]) {
@@ -2672,6 +2720,16 @@ impl From<ContractError> for ApiError {
     }
 }
 
+impl ApiError {
+    /// What the page says when there is no response to put it in.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Contract(err) => crate::failure_text::response(err),
+            Self::Unavailable(message) | Self::Missing(message) => (*message).to_owned(),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
@@ -2821,94 +2879,6 @@ async fn thread_nodes(
     )))
 }
 
-async fn category_policy(
-    State(s): State<Arc<AppState>>,
-    Json(req): Json<bindiggity_engine::policies::CategoryPolicyRequest>,
-) -> ApiResult {
-    let chosen = req.delete_local_copies.filter(|_| req.action == "block");
-    let cleanup = match chosen {
-        None => Some(crate::automation::BlockCleanup::prepare(&s)?),
-        Some(_) => None,
-    };
-    let engine = PolicyEngine(&s.catalog);
-    let mut result = engine.apply_category_policy(&req)?;
-    sync_policy(&s)?;
-    if chosen == Some(true) {
-        // These are all the copies that the automatic cleanup would delete, and older ones.
-        let copies = engine.category_copies(&req)?;
-        (result.deleted_copies, result.kept_copies) = crate::automation::delete_blocked_copies(
-            &s,
-            copies.iter().map(|copy| (copy.local_copy_id, copy.file_id)),
-        );
-    } else if let Some(cleanup) = cleanup {
-        cleanup.finish(&s);
-    }
-    s.events.publish("policy_updated", json!(&result.meta));
-    Ok(json_ok(json!(result)))
-}
-
-async fn category_policy_plan(
-    State(s): State<Arc<AppState>>,
-    Json(req): Json<bindiggity_engine::policies::CategoryPolicyRequest>,
-) -> ApiResult {
-    Ok(json_ok(json!(
-        PolicyEngine(&s.catalog).plan_category_policy(&req)?
-    )))
-}
-
-#[derive(Deserialize)]
-struct RuleIds {
-    rule_ids: Vec<bindiggity_contracts::PolicyRuleId>,
-}
-
-/// Takes back the rules that one action made.
-async fn category_policy_undo(
-    State(s): State<Arc<AppState>>,
-    Json(req): Json<RuleIds>,
-) -> ApiResult {
-    let (deleted, meta) = PolicyEngine(&s.catalog).delete_rules(&req.rule_ids)?;
-    sync_policy(&s)?;
-    s.events.publish("policy_updated", json!(&meta));
-    Ok(json_ok(json!({"deleted": deleted, "meta": meta})))
-}
-
-async fn category_delete_plan(
-    State(s): State<Arc<AppState>>,
-    Json(req): Json<CategoryDeleteRequest>,
-) -> ApiResult {
-    Ok(json_ok(json!(s.catalog.plan_category_delete(&req)?)))
-}
-
-async fn category_delete_execute(
-    State(s): State<Arc<AppState>>,
-    Json(req): Json<CategoryDeleteRequest>,
-) -> ApiResult {
-    let storage = s.media_coordinator.storage_root();
-    // Reading many large files takes minutes, and everything would wait for it below.
-    let checked = match storage.as_deref() {
-        Some(root) if req.confirmed == Some(true) => {
-            CheckedCopies::check(root, s.catalog.category_delete_copies(&req)?, || false)
-        }
-        _ => CheckedCopies::default(),
-    };
-    let _claims = s.jobs_runner.lock_claims();
-    let outcome = s.jobs_runner.cancel_jobs_for_files(&req, |copies| {
-        if copies.is_empty() {
-            return Ok(Vec::new());
-        }
-        let root = storage
-            .as_deref()
-            .ok_or_else(|| invalid("private storage is not attached"))?;
-        Ok(checked.unlink(root, copies))
-    })?;
-    for &id in &outcome.deleted_file_ids {
-        s.media.evict(id);
-    }
-    s.media_coordinator.purge_files(&outcome.deleted_file_ids);
-    sync_policy(&s)?;
-    s.events.publish("catalog_updated", json!(&outcome.meta));
-    Ok(json_ok(json!(outcome)))
-}
 async fn ui_preferences(State(s): State<Arc<AppState>>) -> ApiResult {
     Ok(json_ok(s.catalog.ui_preferences()?))
 }
@@ -2959,7 +2929,7 @@ async fn create_policy(State(s): State<Arc<AppState>>, Json(req): Json<RuleReque
         meta = engine.toggle_rule(id, false)?.1;
     }
     let response = rule_response(&s, id, meta)?;
-    cleanup.finish(&s);
+    cleanup.finish(&s).await;
     Ok(response)
 }
 
@@ -2978,7 +2948,7 @@ async fn toggle_policy(
     let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
     let (_, meta) = PolicyEngine(&s.catalog).toggle_rule(id, req.enabled)?;
     let response = rule_response(&s, id, meta)?;
-    cleanup.finish(&s);
+    cleanup.finish(&s).await;
     Ok(response)
 }
 
@@ -3422,23 +3392,36 @@ struct PruneRequest {
 }
 
 async fn plan_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequest>) -> ApiResult {
-    Ok(json_ok(json!(
-        s.catalog.plan_prune(req.older_than_utc, req.group_id)?
-    )))
+    let count = move |s: &Arc<AppState>, work: &Work| {
+        let plan = || s.catalog.plan_prune(req.older_than_utc, req.group_id);
+        Ok(json!(work.reading(plan)?))
+    };
+    work::run(&s, StatusCode::OK, Kind::CountPrune, None, count).await
 }
 
 async fn execute_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequest>) -> ApiResult {
     if !req.confirmed {
         return Err(invalid("prune requires confirmation").into());
     }
-    let out = s.catalog.execute_prune(req.older_than_utc, req.group_id)?;
-    s.media_coordinator.purge_all();
-    Ok(json_ok(json!(out)))
+    let prune = move |s: &Arc<AppState>, work: &Work| {
+        let out = (s.catalog).execute_prune(req.older_than_utc, req.group_id, |files| {
+            work.report(s, files as u64, None);
+            !work.is_stopped()
+        });
+        s.media_coordinator.purge_all();
+        files_changed(s);
+        let out = out?;
+        s.events.publish("catalog_updated", json!(&out.meta));
+        let mut answer = json!(out);
+        answer["stopped"] = json!(work.is_stopped());
+        Ok(answer)
+    };
+    work::run(&s, StatusCode::OK, Kind::Prune, None, prune).await
 }
 
 async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
-    tokio::task::spawn_blocking(move || -> ApiResult {
-        let root = root(&s)?;
+    let check = |s: &Arc<AppState>, work: &Work| {
+        let root = root(s)?;
         let catalog = &s.catalog;
         let disk_bytes = || -> Result<u64, ContractError> {
             let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
@@ -3446,13 +3429,10 @@ async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
         };
         let before = disk_bytes()?;
         catalog.run_maintenance()?;
-        catalog.quick_check()?;
-        Ok(json_ok(
-            json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}),
-        ))
-    })
-    .await
-    .map_err(|err| ContractError::Persistence(format!("maintenance task failed: {err}")))?
+        work.reading(|| catalog.quick_check())?;
+        Ok(json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}))
+    };
+    work::run(&s, StatusCode::OK, Kind::CheckCatalog, None, check).await
 }
 
 fn profile_dto(name: String, limits: EffectiveLimits) -> ApiResult {

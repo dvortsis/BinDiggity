@@ -116,6 +116,12 @@ async fn start(State(s): State<Arc<AppState>>) -> ApiResult {
         )
         .into());
     }
+    if s.works.are_changing() {
+        return Err(invalid(
+            "Files are still being deleted or checked in the background. Compact the catalog when that is finished.",
+        )
+        .into());
+    }
     s.catalog.compact_plan()?.check()?;
     let current = {
         let mut runs = s.compact.runs();

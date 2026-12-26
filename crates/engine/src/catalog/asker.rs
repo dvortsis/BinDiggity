@@ -77,7 +77,7 @@ impl Asker {
         work()
     }
 
-    pub(super) fn check(asker: Option<&Self>) -> Result<(), ContractError> {
+    pub(crate) fn check(asker: Option<&Self>) -> Result<(), ContractError> {
         if asker.is_some_and(Self::has_left) {
             return Err(persistence("nobody waits for this any more"));
         }

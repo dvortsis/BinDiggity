@@ -1,10 +1,11 @@
 import { createContext, useContext, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { isHandedOver } from "../api";
 import type { ContentType, DecimalId, DownloadLocationDto, FileRowDto, GroupHeadingDto, MemberExpr, SavedCopyDto, SetRowDto, ThreadGroupKey } from "../contracts";
 import { titleCase, type BrowseQuery } from "./BrowseQueryControls";
 import type { FileClick, SetClick, ClickActions } from "./clickActions";
 import { ask, openMenu, type MenuAction, type MenuEntries } from "./contextMenu";
 import { copyText } from "./editMenu";
-import { downloadStatus, fileName, type FileActionHandlers } from "./FileDetails";
+import { downloadStatus, fileName, QUEUING, type FileActionHandlers } from "./FileDetails";
 import { formatDay, plural, senderName } from "./format";
 import { GROUP_LABELS, groupValueLabel, headingLabel, samePath, withinGroup, type WithinGroup } from "./grouping";
 import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, ExternalIcon, EyeOffIcon, FileIcon, FilterIcon, FolderIcon, LayersIcon,
@@ -154,7 +155,7 @@ export function ItemMenusProvider({ services, children }: { services: MenuServic
       services.onOpenSet?.("pane", { set_id: id, content_type: collecting.contentType ?? services.contentType ?? "photos" });
     }} />}
     {presetFor && <PresetDownloadDialog client={services.client} fileIds={[presetFor.file_id]} onClose={() => setPresetFor(null)} onQueued={jobs => {
-      services.onStatus(`Queued ${plural(jobs.length, "download")} for ${fileName(presetFor)}.`); services.onRefresh();
+      services.onStatus(jobs ? `Queued ${plural(jobs.length, "download")} for ${fileName(presetFor)}.` : QUEUING); services.onRefresh();
     }} />}
   </Menus.Provider>;
 }
@@ -170,7 +171,7 @@ function filterEntries({ onFilter }: MenuServices, facts: readonly Fact[]): Menu
 /** Hides or blocks everything that a fact describes, now and in the future. */
 async function applyRule({ client, onStatus, onUndoNotice, onRefresh }: MenuServices, action: "hide" | "block", fact: Fact) {
   const { rule_ids, affected_files } = await client.applyCategoryPolicy({ action, predicates: [fact.expr], mode: "per_category" });
-  const done = `${action === "hide" ? "Hidden" : "Blocked"}: ${plural(affected_files, "file")} ${fact.phrase}`;
+  const done = `${action === "hide" ? "Hidden" : "Blocked"}: ${affected_files === null ? "all files" : plural(affected_files, "file")} ${fact.phrase}`;
   onUndoNotice({ message: done, onUndo: async () => {
     // The HTTP client URL-encodes its argument. Preserve decimal IDs beyond JS integer precision.
     for (const id of rule_ids) await client.deletePolicy(id as unknown as number);
@@ -304,7 +305,7 @@ export function setEntries(services: MenuServices, set: SetTarget, { lead, selec
       ask({ title: `Download ${plural(ids.length, "file")} from ${name}?`, text: "All files of the set are added to the queue.", action: "Download", run: async () => {
         const { manifest_id } = await client.createSelection("download_entire_set", ids);
         const receipt = await client.enqueueManifestDownload(manifest_id);
-        onStatus(downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")} for ${name}.`)); onRefresh();
+        onStatus(isHandedOver(receipt) ? QUEUING : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")} for ${name}.`)); onRefresh();
       } });
     } },
     { label: "Export as NZB", run: async () => services.onExportNzb ? services.onExportNzb(files, name) : exportNzb(services, await files(), name) },

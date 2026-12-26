@@ -527,6 +527,10 @@ async fn phase1_vertical_slice_end_to_end_gate() {
     media.insert_unavailable(file3);
 
     let state = AppState::new(catalog.clone(), auth, events.clone(), media).unwrap();
+    // A slow machine must not turn the answers into work that goes on.
+    state
+        .works
+        .answer_within(std::time::Duration::from_secs(60));
     let app = build_router(state);
     let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
     let server_task = tokio::spawn(async move {

@@ -56,6 +56,10 @@ pub async fn fixture_after(before: impl FnOnce(&SqliteCatalog, &PrivateRootManag
         MediaRegistry::new(),
     )
     .unwrap();
+    // A slow machine must not turn the answers into work that goes on.
+    state
+        .works
+        .answer_within(std::time::Duration::from_secs(60));
     let router = build_router(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let boot = send_http(

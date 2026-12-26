@@ -1,13 +1,13 @@
 use super::Fixture;
 use crate::catalog::{
-    CategoryDeleteRequest, facets::*, generate_synthetic_corpus, test_support::count, threaded::*,
+    Asker, CategoryDeleteRequest, Wants, facets::*, generate_synthetic_corpus, test_support::count,
+    threaded::*,
 };
 use crate::policies::{
     CategoryPolicyMode, CategoryPolicyRequest, PolicyEngine, parse_predicate_rule,
 };
 use bindiggity_contracts::*;
 use serde_json::json;
-use std::sync::atomic::Ordering;
 
 fn fixture(n: usize) -> Fixture {
     let fx = Fixture::new("grouped_categories");
@@ -598,20 +598,15 @@ fn a_group_is_deleted_hidden_or_blocked_exactly_as_it_is_shown() {
     assert_eq!(db.plan_category_delete(&req).unwrap().eligible_files, 0);
     req.search_phrase = None;
 
-    // A deletion does not wait for a plan that is still being made.
+    // Counting does not wait for a write, and none waits for it.
     let hold = db.lock().unwrap();
-    std::thread::scope(|scope| {
-        let plan = scope.spawn(|| db.plan_category_delete(&req));
-        while db.category_requests.load(Ordering::Relaxed) < 3 {
-            std::thread::yield_now();
-        }
-        db.category_requests.fetch_add(1, Ordering::Relaxed);
-        drop(hold);
-        assert!(matches!(
-            plan.join().unwrap(),
-            Err(ContractError::StaleRevision)
-        ));
-    });
+    assert_eq!(db.plan_category_delete(&req).unwrap().eligible_files, 2);
+    drop(hold);
+    // It ends when nobody waits for the count any more.
+    let asker = Asker::new(Wants::List);
+    asker.leave();
+    let left = Asker::during(Some(asker), || db.plan_category_delete(&req));
+    assert!(left.is_err());
 
     let done = db
         .execute_category_delete(&req, |_| Ok(Vec::new()))
@@ -670,7 +665,7 @@ fn category_policy_validates_and_counts_overlaps_once() {
     let r = policy.apply_category_policy(&req).unwrap();
     assert_eq!(
         (r.rule_ids.len(), r.affected_files, r.meta.policy_generation),
-        (2, 3, before.policy_generation + 1)
+        (2, Some(3), before.policy_generation + 1)
     );
     for id in r.rule_ids {
         policy.delete_rule(id.get()).unwrap();
@@ -678,7 +673,7 @@ fn category_policy_validates_and_counts_overlaps_once() {
     req.mode = CategoryPolicyMode::Combined;
     req.action = "block".into();
     let r = policy.apply_category_policy(&req).unwrap();
-    assert_eq!((r.rule_ids.len(), r.affected_files), (1, 3));
+    assert_eq!((r.rule_ids.len(), r.affected_files), (1, Some(3)));
     assert!(
         !policy
             .evaluate_file_permissions(FileId(1))
@@ -742,10 +737,9 @@ fn category_delete_respects_protections_commits_jobs_and_cleans_only_orphans() {
             plan.matching_files,
             plan.eligible_files,
             plan.skipped_protected_files,
-            plan.affected_sets,
-            plan.orphan_articles
+            plan.affected_sets
         ),
-        (7, 2, 5, 1, 1)
+        (7, 2, 5, 1)
     );
     assert_eq!((plan.local_copies_count, plan.local_copies_bytes), (1, 99));
     assert!(
@@ -1186,7 +1180,7 @@ fn every_local_delete_commits_its_intent_before_disk_unlink() {
                     .create_selection_manifest("delete_local_copy", &[FileId(1)])
                     .unwrap();
                 policy
-                    .delete_selection_local_copies(&root, manifest)
+                    .delete_selection_local_copies(&root, manifest, |_, _| true)
                     .map(|_| ())
             }
             "group" => db

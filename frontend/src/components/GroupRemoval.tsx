@@ -20,10 +20,10 @@ export function GroupRemoval({ client, group, close, onRemove }: { client: ApiCl
   const title = useId();
   useEffect(() => {
     if (!counting) return;
-    let current = true;
-    client.planGroupRemoval(group.group_id).then(result => { if (current) setPlan(result); })
-      .catch(reason => { if (current) { setError(errorText(reason, "Could not count what would be removed.")); setCounting(false); } });
-    return () => { current = false; };
+    const stop = new AbortController();
+    client.planGroupRemoval(group.group_id, stop.signal).then(result => { if (!stop.signal.aborted) setPlan(result); })
+      .catch(reason => { if (!stop.signal.aborted) { setError(errorText(reason, "Could not count what would be removed.")); setCounting(false); } });
+    return () => stop.abort();
   }, [client, group.group_id, counting]);
   return <Modal className="app-dialog" aria-labelledby={title} onDismiss={close}>
     <h2 id={title}>Remove {group.group_name}?</h2>

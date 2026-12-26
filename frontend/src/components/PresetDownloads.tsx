@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ApiError, type ApiClient } from "../api";
+import { ApiError, isHandedOver, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, PlannedDownloadDto, PresetDto, PresetPayload } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
@@ -14,7 +14,8 @@ const PLAN_STATES = { ready: ["Ready", "success"], renamed: ["Renamed", "neutral
 /** Shows every destination before anything is queued. */
 export function PresetDownloadDialog({ client, fileIds, onClose, onQueued, onManage }: {
   client: ApiClient; fileIds: readonly DecimalId[]; onClose: () => void;
-  onQueued: (jobs: DurableJobDto[]) => void; onManage?: () => void;
+  /** Without jobs when the server still adds them to the queue. */
+  onQueued: (jobs: DurableJobDto[] | null) => void; onManage?: () => void;
 }) {
   const presets = useResource(() => inventoryResponse(client.listPresets(), "presets"));
   const [choice, setChoice] = useState<number>();
@@ -56,7 +57,7 @@ export function PresetDownloadDialog({ client, fileIds, onClose, onQueued, onMan
       onClick={() => op.run(async () => {
         try {
           const receipt = await client.downloadWithPreset(plan!.preset, ready.map(({ file_id, dest_rel_path }) => ({ file_id, dest_rel_path })));
-          onQueued(receipt.jobs ?? []);
+          onQueued(isHandedOver(receipt) ? null : receipt.jobs ?? []);
           onClose();
         } catch (err) {
           if (!(err instanceof ApiError) || err.code !== "preset_plan_changed") throw err;

@@ -26,6 +26,8 @@ import type {
   BackupTier,
   BookmarkDto,
   CacheStatsDto,
+  HandedOver,
+  WorkDto,
   CategoryDeleteOutcomeDto,
   CategoryDeletePlanDto,
   CategoryPolicyPlanDto,
@@ -153,6 +155,8 @@ export class ApiError extends Error {
   }
 }
 
+export const isHandedOver = <T extends object>(answer: T | HandedOver): answer is HandedOver => "work" in answer;
+
 /** Reads `value[key]` as an array, tolerating missing or malformed responses. */
 export function arrayField<T>(value: unknown, key: string): T[] {
   const field = (value as Record<string, unknown> | null | undefined)?.[key];
@@ -219,6 +223,47 @@ export class ApiClient {
     const text = await resp.text();
     if (resp.headers?.get("Content-Type")?.startsWith("text/csv")) return text as T;
     return (text ? JSON.parse(text) : {}) as T;
+  }
+
+  /** For what only has to be found out, however long that takes. The server ends it when `signal` does or the page is gone. */
+  private async untilDone<T extends object>(ask: () => Promise<T | HandedOver>, signal?: AbortSignal): Promise<T> {
+    const answer = await ask();
+    if (!isHandedOver(answer)) return answer;
+    const { id } = answer.work;
+    try {
+      for (let turn = 0, failed = 0; ; turn++) {
+        await askAgain(Math.min(turn, 3));
+        signal?.throwIfAborted();
+        let work: WorkDto;
+        try { ({ work } = await this.getWork(id)); failed = 0; }
+        catch (err) {
+          // The connection can be gone for a moment. An answer of the server counts.
+          if (err instanceof ApiError || ++failed > 5) throw err;
+          continue;
+        }
+        if (work.state === "done") return work.result as T;
+        if (work.state !== "running") throw new Error(work.error ?? "This was stopped.");
+      }
+    } finally {
+      void this.dismissWork(id).catch(() => { /* Somebody dismissed it before, or it is a change that goes on. */ });
+    }
+  }
+
+  listWork(): Promise<{ work: WorkDto[] }> {
+    return this.request("GET", "/api/v1/work");
+  }
+
+  getWork(id: DecimalId): Promise<{ work: WorkDto }> {
+    return this.request("GET", `/api/v1/work/${encodeURIComponent(id)}`);
+  }
+
+  /** What it did until then stays done. */
+  stopWork(id: DecimalId): Promise<{ work: WorkDto }> {
+    return this.request("POST", `/api/v1/work/${encodeURIComponent(id)}/stop`, {});
+  }
+
+  dismissWork(id: DecimalId): Promise<{ removed: boolean }> {
+    return this.request("DELETE", `/api/v1/work/${encodeURIComponent(id)}`);
   }
 
   /** For what can take long in a large newsgroup, see `loadList`. */
@@ -305,7 +350,7 @@ export class ApiClient {
   }
 
   executeSelectionManifest(manifestId: DecimalId, options: { confirmed: boolean; set_id?: DecimalId }):
-    Promise<{ manifest_id: DecimalId; changed: number; failed_local_paths?: string[]; meta: QueryPublicationMeta }> {
+    Promise<{ manifest_id: DecimalId; changed: number; failed_local_paths?: string[]; meta: QueryPublicationMeta } | HandedOver> {
     return this.request("POST", `/api/v1/selections/${encodeURIComponent(manifestId)}/execute`, options);
   }
 
@@ -492,8 +537,8 @@ export class ApiClient {
     return this.request("PATCH", `/api/v1/groups/${encodeURIComponent(groupId)}`, { followed });
   }
 
-  planGroupRemoval(groupId: DecimalId): Promise<GroupRemovalPlanDto> {
-    return this.request("POST", `/api/v1/groups/${encodeURIComponent(groupId)}/remove/plan`);
+  planGroupRemoval(groupId: DecimalId, signal?: AbortSignal): Promise<GroupRemovalPlanDto> {
+    return this.untilDone(() => this.request("POST", `/api/v1/groups/${encodeURIComponent(groupId)}/remove/plan`, undefined, signal), signal);
   }
 
   removeGroup(groupId: DecimalId, options: { confirmed: boolean; delete_local_copies: boolean; override_protections?: boolean }):
@@ -583,7 +628,7 @@ export class ApiClient {
   }
 
   enqueueDownload(fileId: DecimalId, destRelPath?: string): Promise<DownloadReceiptDto> {
-    return this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath });
+    return this.untilDone(() => this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath }));
   }
 
   // ---- The download queue ----
@@ -631,14 +676,14 @@ export class ApiClient {
   }
 
   enqueueRepair(fileId: DecimalId): Promise<{ jobs: DurableJobDto[] }> {
-    return this.request("POST", "/api/v1/downloads", { file_id: fileId, repair: true });
+    return this.untilDone(() => this.request("POST", "/api/v1/downloads", { file_id: fileId, repair: true }));
   }
 
   discardPartialDownload(fileId: DecimalId): Promise<{ file_id: DecimalId; discarded: boolean }> {
     return this.request("DELETE", `/api/v1/downloads/partials/${encodeURIComponent(fileId)}`);
   }
 
-  enqueueManifestDownload(manifestId: DecimalId): Promise<DownloadReceiptDto> {
+  enqueueManifestDownload(manifestId: DecimalId): Promise<DownloadReceiptDto | HandedOver> {
     return this.request("POST", "/api/v1/downloads", { manifest_id: manifestId });
   }
 
@@ -708,23 +753,24 @@ export class ApiClient {
     return this.request("DELETE", `/api/v1/policies/${encodeURIComponent(ruleId)}`);
   }
 
-  applyCategoryPolicy(req: CategoryPolicyRequest): Promise<CategoryPolicyResponse> {
+  /** `label` is what the page calls the category. The list of running work shows it. */
+  applyCategoryPolicy(req: CategoryPolicyRequest & { label?: string }): Promise<CategoryPolicyResponse> {
     return this.request("POST", "/api/v1/categories/policy", req);
   }
 
-  planCategoryPolicy(req: CategoryPolicyRequest): Promise<CategoryPolicyPlanDto> {
-    return this.request("POST", "/api/v1/categories/policy/plan", req);
+  planCategoryPolicy(req: CategoryPolicyRequest, signal?: AbortSignal): Promise<CategoryPolicyPlanDto> {
+    return this.untilDone(() => this.request("POST", "/api/v1/categories/policy/plan", req, signal), signal);
   }
 
   undoCategoryPolicy(rule_ids: DecimalId[]): Promise<{ deleted: number; meta: QueryPublicationMeta }> {
     return this.request("POST", "/api/v1/categories/policy/undo", { rule_ids });
   }
 
-  planCategoryDelete(req: CategoryDeleteRequest): Promise<CategoryDeletePlanDto> {
-    return this.request("POST", "/api/v1/categories/delete/plan", req);
+  planCategoryDelete(req: CategoryDeleteRequest, signal?: AbortSignal): Promise<CategoryDeletePlanDto> {
+    return this.untilDone(() => this.request("POST", "/api/v1/categories/delete/plan", req, signal), signal);
   }
 
-  executeCategoryDelete(req: CategoryDeleteRequest & { confirmed: boolean }): Promise<CategoryDeleteOutcomeDto> {
+  executeCategoryDelete(req: CategoryDeleteRequest & { confirmed: boolean; label?: string }): Promise<CategoryDeleteOutcomeDto | HandedOver> {
     return this.request("POST", "/api/v1/categories/delete/execute", req);
   }
 
@@ -917,11 +963,11 @@ export class ApiClient {
     return this.request("GET", "/api/v1/storage/diagnostics");
   }
 
-  planPrune(criteria: PruneCriteria): Promise<PrunePlanDto> {
-    return this.request("POST", "/api/v1/storage/prune/plan", criteria);
+  planPrune(criteria: PruneCriteria, signal?: AbortSignal): Promise<PrunePlanDto> {
+    return this.untilDone(() => this.request("POST", "/api/v1/storage/prune/plan", criteria, signal), signal);
   }
 
-  executePrune(criteria: PruneCriteria): Promise<PruneOutcomeDto> {
+  executePrune(criteria: PruneCriteria): Promise<PruneOutcomeDto | HandedOver> {
     return this.request("POST", "/api/v1/storage/prune/execute", { ...criteria, confirmed: true });
   }
 
@@ -938,7 +984,7 @@ export class ApiClient {
     return this.request("PUT", "/api/v1/storage/retention", { group_id: groupId, keep_days: keepDays, confirmed: true });
   }
 
-  runMaintenance(): Promise<{ freed_bytes: number; integrity_ok: boolean }> {
+  runMaintenance(): Promise<{ freed_bytes: number; integrity_ok: boolean } | HandedOver> {
     return this.request("POST", "/api/v1/storage/maintenance", {});
   }
 
@@ -1183,7 +1229,7 @@ export class ApiClient {
     return this.request("POST", "/api/v1/destination-presets/preview", { preset_id: presetId, file_ids: ids });
   }
 
-  downloadWithPreset(presetId: number, items: { file_id: DecimalId; dest_rel_path: string }[]): Promise<{ jobs: DurableJobDto[] }> {
+  downloadWithPreset(presetId: number, items: { file_id: DecimalId; dest_rel_path: string }[]): Promise<DownloadReceiptDto | HandedOver> {
     return this.request("POST", "/api/v1/downloads/preset", { preset_id: presetId, items });
   }
 

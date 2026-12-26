@@ -96,7 +96,7 @@ it("filters a union in Sets and undoes every created hide rule", async () => {
   await click("Filter selected");
   expect(onQueryChange).toHaveBeenCalledWith({ ...q, branch: { node: "or", value: predicates } });
   await click("Hide zip, par2");
-  expect(apply).toHaveBeenCalledWith({ action: "hide", predicates, mode: "per_category" });
+  expect(apply).toHaveBeenCalledWith({ action: "hide", predicates, mode: "per_category", label: "zip, par2" });
   await click("Undo");
   expect(remove).toHaveBeenCalledExactlyOnceWith(["8", "9223372036854775806"]);
   expect(onRefresh).toHaveBeenCalledTimes(2);
@@ -107,12 +107,12 @@ it("shows what a block covers, and deletes downloads only when that is ticked an
   const plan = vi.spyOn(client, "planCategoryPolicy").mockResolvedValue({ affected_files: 3, local_copies_count: 2, local_copies_bytes: 2000, protected_copies: 1 });
   const apply = vi.spyOn(client, "applyCategoryPolicy").mockResolvedValue({ rule_ids: ["4", "5"], affected_files: 3, deleted_copies: 1, kept_copies: 1, meta });
   await click("Block zip, par2");
-  expect(plan).toHaveBeenCalledExactlyOnceWith({ action: "block", predicates });
+  expect(plan).toHaveBeenCalledExactlyOnceWith({ action: "block", predicates }, expect.any(AbortSignal));
   expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["3", "2 (2 KB)"]);
   expect(host.querySelector<HTMLInputElement>("dialog input")?.checked).toBe(false);
   await click("Cancel");
   await click("Block zip, par2"); await click("Block");
-  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: false });
+  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: false, label: "zip, par2" });
   expect(onRefresh).toHaveBeenCalledOnce();
 
   await check("Select zip"); await check("Select par2");
@@ -121,7 +121,7 @@ it("shows what a block covers, and deletes downloads only when that is ticked an
   expect(host.textContent).toContain("Delete 2 downloaded copies (2 KB) from disk? They cannot be brought back.");
   expect(apply).toHaveBeenCalledOnce();
   await click("Confirm Block and delete downloads");
-  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: true });
+  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: true, label: "zip, par2" });
   expect(host.textContent).toContain("Deleted the downloads of 1 file, and kept those of 1");
 });
 
@@ -134,26 +134,26 @@ it("begins with the setting for blocked files, and keeps downloads when that is 
   expect(host.querySelector<HTMLInputElement>("dialog input")?.checked).toBe(true);
   expect(host.textContent).toContain("Block and delete downloads");
   await check("Also delete downloaded files on disk"); await click("Block");
-  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: false });
+  expect(apply).toHaveBeenLastCalledWith({ action: "block", predicates, mode: "per_category", delete_local_copies: false, label: "zip, par2" });
 });
 
 it("replans category deletion when options change and executes only the reviewed plan", async () => {
   const { onRefresh, queryFacets, q } = await facets();
   const plan = vi.spyOn(client, "planCategoryDelete").mockImplementation(async req => ({
     matching_files: 5, eligible_files: req.include_protected ? 5 : 4, skipped_protected_files: req.include_protected ? 0 : 1,
-    local_copies_count: 2, local_copies_bytes: 2000, affected_sets: 3, orphan_articles: 9,
+    local_copies_count: 2, local_copies_bytes: 2000, affected_sets: 3,
   }));
   const execute = vi.spyOn(client, "executeCategoryDelete").mockResolvedValue({ deleted_files: 5, deleted_articles: 9, deleted_sets: 1, skipped_protected_files: 0, meta });
   await click("Delete zip, par2");
-  expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["4", "5", "1", "2 (2 KB)", "3", "9"]);
+  expect(Array.from(host.querySelectorAll("dialog dd"), d => d.textContent)).toEqual(["4", "5", "1", "2 (2 KB)", "3"]);
   await click("Delete files");
   await check("Include protected files"); await check("Also delete downloaded files on disk");
   const expected = { content_type: "archives", scope: q.ast.scope, predicates, include_protected: true, delete_local_copies: true };
-  expect(plan).toHaveBeenLastCalledWith(expected);
+  expect(plan).toHaveBeenLastCalledWith(expected, expect.any(AbortSignal));
   await click("Delete files");
   expect(execute).not.toHaveBeenCalled();
   await click("Confirm Delete files");
-  expect(execute).toHaveBeenCalledWith({ ...expected, confirmed: true });
+  expect(execute).toHaveBeenCalledWith({ ...expected, confirmed: true, label: "zip, par2" });
   expect(host.querySelector("dialog")).toBeNull();
   expect(onRefresh).toHaveBeenCalledOnce();
   expect(queryFacets).toHaveBeenCalledTimes(3);
@@ -191,7 +191,7 @@ it("hides, blocks and deletes any level of the tree", async () => {
   const list = vi.spyOn(client, "queryGroupedFiles").mockResolvedValue(["5", "6"]);
   await click("Hide Unknown", items()[2]);
   expect(list).toHaveBeenCalledWith(expect.objectContaining({ search_phrase: "sample" }), expect.objectContaining({ within: path }), []);
-  expect(apply).toHaveBeenLastCalledWith({ action: "hide", predicates: [], file_ids: ["5", "6"], mode: "per_category" });
+  expect(apply).toHaveBeenLastCalledWith({ action: "hide", predicates: [], file_ids: ["5", "6"], mode: "per_category", label: "Unknown" });
 
   // The deletion covers what the list shows, and does not wait until that is counted.
   vi.spyOn(client, "planCategoryDelete").mockReturnValue(new Promise(() => {}));

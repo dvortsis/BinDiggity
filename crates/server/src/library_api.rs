@@ -6,6 +6,7 @@ use crate::api::{
     json_with_status, media_error, publish_offline_downloads, require_retrieval, root,
 };
 use crate::automation::now;
+use crate::work::{self, Kind, Soon, Work};
 use crate::worker::DownloadRequest;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -20,7 +21,7 @@ use bindiggity_engine::media::facts::media_facts;
 use bindiggity_engine::presets::{PlanState, PlannedDownload, PresetInput, Presets};
 use bindiggity_engine::watches::{WatchInput, Watches};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -296,42 +297,64 @@ async fn download_with_preset(
         return Err(ApiError::Unavailable("no provider is ready"));
     }
     let preset = preset(&s, req.preset_id)?;
-    let ids: Vec<_> = req.items.iter().map(|i| i.file_id).collect();
-    let requests = {
+    let changed = |plan: Value| Ok(json_with_status(StatusCode::CONFLICT, plan));
+    if offline {
+        let confirmed = {
+            let _claims = s.jobs_runner.lock_claims();
+            confirmed_downloads(&s, &preset, &req.items)?
+        };
+        return match confirmed {
+            Ok(requests) => publish_offline_downloads(&s, requests).await,
+            Err(plan) => changed(plan),
+        };
+    }
+    let queue = move |s: &Arc<AppState>, work: &Work| {
+        // Nothing else may be queued between the check of the paths and the end.
         let _claims = s.jobs_runner.lock_claims();
-        let planned = plan(&s, &preset, &ids)?;
-        let unchanged = planned.len() == req.items.len()
-            && planned.iter().zip(&req.items).all(|(p, item)| {
-                matches!(p.state, PlanState::Ready | PlanState::Renamed)
-                    && p.dest_rel_path == item.dest_rel_path
-            });
-        if !unchanged {
-            return Ok(json_with_status(
-                StatusCode::CONFLICT,
-                json!({
-                    "error": "preset_plan_changed",
-                    "message": "The destinations changed since the preview. Check them again.",
-                    "items": planned,
-                }),
-            ));
+        match confirmed_downloads(s, &preset, &req.items)? {
+            Ok(requests) => enqueue_downloads(s, requests, preset.priority, work),
+            Err(plan) => Ok(plan),
         }
-        let mut requests = Vec::with_capacity(planned.len());
-        for item in planned {
-            let request = DownloadRequest {
-                file_id: item.file_id,
-                dest_rel_path: Some(item.dest_rel_path),
-                repair: false,
-            };
-            // The same check that every other download destination passes.
-            request.destination(&s.catalog, None)?;
-            requests.push(request);
-        }
-        if !offline {
-            return Ok(enqueue_downloads(&s, requests, preset.priority));
-        }
-        requests
     };
-    publish_offline_downloads(&s, requests).await
+    match work::finish_soon(&s, Kind::QueueDownloads, None, queue).await {
+        Soon::Done(Ok(plan)) if plan["error"].is_string() => changed(plan),
+        Soon::Done(result) => Ok(json_with_status(StatusCode::CREATED, result?)),
+        Soon::Later(work) => Ok(work::accepted(work)),
+    }
+}
+
+/// The downloads as they were previewed, or else what the page gets when a path has changed.
+fn confirmed_downloads(
+    s: &AppState,
+    preset: &PresetInput,
+    items: &[ConfirmedItem],
+) -> Result<Result<Vec<DownloadRequest>, Value>, ApiError> {
+    let ids: Vec<_> = items.iter().map(|i| i.file_id).collect();
+    let planned = plan(s, preset, &ids)?;
+    let unchanged = planned.len() == items.len()
+        && planned.iter().zip(items).all(|(p, item)| {
+            matches!(p.state, PlanState::Ready | PlanState::Renamed)
+                && p.dest_rel_path == item.dest_rel_path
+        });
+    if !unchanged {
+        return Ok(Err(json!({
+            "error": "preset_plan_changed",
+            "message": "The destinations changed since the preview. Check them again.",
+            "items": planned,
+        })));
+    }
+    let mut requests = Vec::with_capacity(planned.len());
+    for item in planned {
+        let request = DownloadRequest {
+            file_id: item.file_id,
+            dest_rel_path: Some(item.dest_rel_path),
+            repair: false,
+        };
+        // The same check that every other download destination passes.
+        request.destination(&s.catalog, None)?;
+        requests.push(request);
+    }
+    Ok(Ok(requests))
 }
 
 #[derive(Deserialize)]

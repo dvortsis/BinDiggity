@@ -389,12 +389,36 @@ export interface FacetQueryResponse {
   sizes_pending?: boolean;
 }
 
+export type WorkKind = "count_delete" | "count_block" | "count_prune" | "count_group" | "delete_files" | "delete_copies" |
+  "delete_blocked_copies" | "queue_downloads" | "prune" | "check_catalog";
+/** Something long that the server does by itself, while the page goes on. */
+export interface WorkDto {
+  id: DecimalId;
+  kind: WorkKind;
+  /** What the page called the thing that it is about, or nothing. */
+  label: string;
+  started_at_utc: number;
+  state: "running" | "done" | "stopped" | "failed";
+  /** It was told to stop, and ends after its current step. */
+  stopping: boolean;
+  done: number;
+  total: number | null;
+  /** What the request would have been answered with. Long lists in it are given by their length. */
+  result: Record<string, unknown> | null;
+  error: string | null;
+}
+/** The answer to a request that takes long. The row above the footer shows how it goes on. */
+export interface HandedOver { work: WorkDto }
+
 export interface CategoryPolicyResponse {
   rule_ids: DecimalId[];
-  affected_files: number;
+  /** `null` when counting them would have taken too long. */
+  affected_files: number | null;
   /** Files whose downloads were deleted, and those of which some stay. */
   deleted_copies?: number;
   kept_copies?: number;
+  /** The rule holds already. The downloads are still being deleted. */
+  work?: WorkDto;
   meta: QueryPublicationMeta;
 }
 
@@ -412,7 +436,6 @@ export interface CategoryDeletePlanDto {
   local_copies_count: number;
   local_copies_bytes: number;
   affected_sets: number;
-  orphan_articles: number;
 }
 
 export interface CategoryDeleteOutcomeDto {

@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -51,7 +51,7 @@ impl LocalCopyRow {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SelectionStats {
     pub known_bytes: u64,
     pub unknown_size_count: usize,
@@ -85,8 +85,6 @@ pub struct SqliteCatalog {
     readers: Mutex<Readers>,
     readers_changed: Condvar,
     pub(super) aggregates: super::aggregate::Aggregates,
-    /// Counts the requests to delete a category or to plan that.
-    pub(super) category_requests: Arc<AtomicU64>,
     pub(super) posted_sizes: Arc<super::posted_size::PostedSizes>,
     pub(super) directory: super::directory_list::DirectoryCache,
     /// Held while something writes a second copy of the whole catalog.
@@ -423,6 +421,59 @@ pub(crate) fn publication(conn: &Connection) -> rusqlite::Result<QueryPublicatio
             })
         },
     )
+}
+
+fn all_exist(db: &Connection, ids: &[i64]) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare_cached("SELECT 1 FROM files WHERE file_id=?")?;
+    for id in ids {
+        if !stmt.exists([id])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Those of the files that still exist and that rules leave to the user, with their sizes.
+fn eligible_files(
+    db: &Connection,
+    ids: &[i64],
+) -> Result<(Vec<i64>, SelectionStats), ContractError> {
+    let mut stats = SelectionStats::default();
+    let mut eligible = Vec::new();
+    for id in ids.iter().copied() {
+        let size: Option<Option<i64>> = db
+            .prepare_cached("SELECT known_bytes FROM files WHERE file_id=?")
+            .and_then(|mut stmt| stmt.query_row([id], |r| r.get(0)).optional())
+            .map_err(persistence)?;
+        // The page can still show files that were deleted a moment ago.
+        let Some(size) = size else {
+            continue;
+        };
+        let permissions = crate::policies::evaluate_permissions(db, FileId(id))?;
+        if !permissions.retrievable {
+            stats.excluded_blocked_count += 1;
+            continue;
+        }
+        if !permissions.visible {
+            stats.excluded_hidden_count += 1;
+            continue;
+        }
+        if let Some(size) = size {
+            stats.known_bytes = stats
+                .known_bytes
+                .checked_add(size as u64)
+                .ok_or_else(|| persistence("selection size overflow"))?;
+        } else {
+            stats.unknown_size_count += 1;
+        }
+        eligible.push(id);
+    }
+    if eligible.is_empty() && !ids.is_empty() && stats == SelectionStats::default() {
+        return Err(ContractError::InvalidQuery(
+            "These files are no longer in the catalog.".into(),
+        ));
+    }
+    Ok((eligible, stats))
 }
 
 pub(crate) fn current_manifest_action(db: &Connection, id: i64) -> Result<String, ContractError> {
@@ -822,7 +873,6 @@ impl SqliteCatalog {
             copying: Mutex::new(()),
             writing: AtomicU8::new(WRITABLE),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
-            category_requests: Default::default(),
             posted_sizes: Default::default(),
             directory: Default::default(),
             config,
@@ -1068,6 +1118,23 @@ impl SqliteCatalog {
 
     pub fn open_dedicated_read_connection(&self) -> Result<DedicatedReader<'_>, ContractError> {
         self.open_dedicated(|| open_contained_read_connection(&self.catalog_dir, &self.config))
+    }
+
+    /// A connection of its own for work that counts or looks for something at length. It keeps
+    /// neither writes nor the pages waiting, and stops once nobody waits for the result any
+    /// more. It can write TEMP tables, but nothing in the catalog.
+    pub(crate) fn open_counting_connection(&self) -> Result<DedicatedReader<'_>, ContractError> {
+        let asker = Asker::current();
+        Asker::check(asker.as_ref())?;
+        let mut conn = self.open_dedicated_read_connection()?;
+        // The file itself is open for reading only.
+        conn.pragma_update(None, "query_only", false)
+            .map_err(persistence)?;
+        if let Some(asker) = asker.filter(|asker| asker.wants() != Wants::Change) {
+            conn.progress_handler(aggregate::CANCEL_CHECK_OPS, Some(move || asker.has_left()))
+                .map_err(persistence)?;
+        }
+        Ok(conn)
     }
 
     fn open_dedicated(
@@ -1335,7 +1402,7 @@ impl SqliteCatalog {
     /// crawls. Everyone else who waits for the writer goes first. Someone who clicks a button then
     /// waits for one of them at most, however many are queued.
     #[track_caller]
-    pub(super) fn lock_after_others(&self) -> Result<CatalogWriter<'_>, ContractError> {
+    pub(crate) fn lock_after_others(&self) -> Result<CatalogWriter<'_>, ContractError> {
         const PATIENCE: Duration = Duration::from_secs(5);
         let _turn = blocking::lock(&self.next_long_write);
         let free = blocking::waiting(|| {
@@ -1611,38 +1678,23 @@ impl SqliteCatalog {
         sorted.sort_unstable();
         sorted.dedup();
 
+        // Every file is checked against the rules, which takes a while for a large selection.
+        // Nobody has to wait for that, unless the rules change meanwhile.
+        let (mut eligible, mut stats, policy) = {
+            let reader = self.checkout_reader()?;
+            let tx = reader.unchecked_transaction().map_err(persistence)?;
+            let meta = publication(&tx).map_err(persistence)?;
+            let (eligible, stats) = eligible_files(&tx, &sorted)?;
+            (eligible, stats, meta.policy_generation)
+        };
         let mut handle = self.lock()?;
         let tx = handle
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-
-        let mut stats = SelectionStats::default();
-        let mut eligible = Vec::new();
-        for id in sorted {
-            let permissions = crate::policies::evaluate_permissions(&tx, FileId(id))?;
-            if !permissions.retrievable {
-                stats.excluded_blocked_count += 1;
-                continue;
-            }
-            if !permissions.visible {
-                stats.excluded_hidden_count += 1;
-                continue;
-            }
-            let size: Option<i64> = tx
-                .query_row("SELECT known_bytes FROM files WHERE file_id=?", [id], |r| {
-                    r.get(0)
-                })
-                .map_err(persistence)?;
-            if let Some(size) = size {
-                stats.known_bytes = stats
-                    .known_bytes
-                    .checked_add(size as u64)
-                    .ok_or_else(|| persistence("selection size overflow"))?;
-            } else {
-                stats.unknown_size_count += 1;
-            }
-            eligible.push(id);
+        let meta = publication(&tx).map_err(persistence)?;
+        if meta.policy_generation != policy || !all_exist(&tx, &eligible).map_err(persistence)? {
+            (eligible, stats) = eligible_files(&tx, &sorted)?;
         }
         let sorted = eligible;
         let mut hasher = blake3::Hasher::new();
@@ -1653,7 +1705,6 @@ impl SqliteCatalog {
         }
         let digest_hex = hasher.finalize().to_hex().to_string();
 
-        let meta = publication(&tx).map_err(persistence)?;
         tx.execute(
             "INSERT INTO selection_manifests(digest_hex,action_kind,catalog_revision,policy_generation,created_at_utc)
              VALUES(?1,?2,?3,?4,unixepoch())",

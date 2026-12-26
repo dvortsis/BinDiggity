@@ -328,6 +328,10 @@ async fn fixture_with(texts: &[(u64, &str, &str)]) -> Fixture {
         MediaRegistry::new(),
     )
     .unwrap();
+    // A slow machine must not turn the answers into work that goes on.
+    state
+        .works
+        .answer_within(std::time::Duration::from_secs(60));
     let router = build_router(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let boot = send_http(
@@ -822,6 +826,10 @@ async fn authenticates_before_extracting_phase_five_requests() {
         ("POST", "categories/policy/undo"),
         ("POST", "categories/delete/plan"),
         ("POST", "categories/delete/execute"),
+        ("GET", "work"),
+        ("GET", "work/invalid"),
+        ("DELETE", "work/invalid"),
+        ("POST", "work/invalid/stop"),
         ("GET", "settings/ui-preferences"),
         ("POST", "settings/ui-preferences"),
         ("GET", "saved-searches"),

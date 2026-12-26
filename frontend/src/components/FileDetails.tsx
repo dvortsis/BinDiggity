@@ -17,6 +17,8 @@ export function fileName(file: FileRowDto) {
   return file.display_filename ?? file.normalized_subject ?? file.file_id;
 }
 
+/** For many downloads, which the server queues by itself. The row above the footer says how it goes on. */
+export const QUEUING = "The downloads are being added to the queue.";
 /** What to report after asking for downloads. `queued` is the text for the jobs that were made. */
 export function downloadStatus({ jobs, already_downloaded: already = [] }: DownloadReceiptDto, queued: string): string {
   if (!already.length) return queued;
@@ -239,7 +241,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
       onConfirm={() => run(async () => { await client.purgeFileMetadata(id); onStatus("Removed from the catalog: " + name); removed(); })} /></div>
     {error && <p role="alert">{error}</p>}
     {presetOpen && <PresetDownloadDialog client={client} fileIds={[id]} onClose={() => setPresetOpen(false)} onQueued={jobs => {
-      setQueuedJob(jobs[0]?.job_id ?? null); onStatus(`Queued ${jobs.length} download job(s) for ${name}.`); onRefresh();
+      setQueuedJob(jobs?.[0]?.job_id ?? null); onStatus(jobs ? `Queued ${jobs.length} download job(s) for ${name}.` : QUEUING); onRefresh();
     }} />}
   </div>;
 }

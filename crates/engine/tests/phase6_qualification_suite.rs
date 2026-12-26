@@ -368,7 +368,7 @@ fn prune_reference_graph_and_backup() {
         ids(&db.conn, "SELECT file_id FROM files"),
         (1..=9).collect()
     );
-    let out = cat.execute_prune(None, None).unwrap();
+    let out = cat.execute_prune(None, None, |_| true).unwrap();
     assert_eq!(
         (out.deleted_files, out.deleted_articles, out.pruned_ranges),
         (eligible.len(), deleted_articles.len(), touched.len())

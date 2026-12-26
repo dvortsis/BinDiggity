@@ -1358,6 +1358,7 @@ pub fn restore_tier_a_bundle(
                 | "legacy_file_job_retry_floor"
                 | super::backup_upkeep::STATUS_KEY
                 | crate::catalog::RETENTION_KEY
+                | crate::catalog::DELETIONS_KEY
                 | crate::jobs::schedule::READ_BACK_KEY
                 | crate::jobs::queue::QUEUE_KEY
                 | crate::jobs::group_crawl::GROUP_CRAWL_KEY

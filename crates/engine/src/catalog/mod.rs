@@ -20,8 +20,9 @@ pub mod threaded;
 pub use directory::*;
 mod group_removal;
 pub use group_removal::{
-    CategoryDeleteOutcome, CategoryDeletePlan, CategoryDeleteRequest, GroupRemovalCursor,
-    GroupRemovalDbOutcome, GroupRemovalPlan, GroupRemovalStep,
+    CategoryDeleteBatch, CategoryDeleteOutcome, CategoryDeletePlan, CategoryDeleteRequest,
+    CategoryFiles, GroupRemovalCursor, GroupRemovalDbOutcome, GroupRemovalPlan, GroupRemovalStep,
+    UnfinishedDeletion,
 };
 mod grouping_ops;
 mod hand_made_sets;
@@ -60,6 +61,7 @@ pub use containment::{
     open_contained_catalog, open_contained_read_connection, verify_sqlite_runtime,
 };
 pub use crawl_coverage::{CrawlOutcome, LastRecrawl, ProviderCoverage};
+pub(crate) use group_removal::DELETIONS_KEY;
 pub use grouping_ops::GroupingRefreshSummary;
 pub use hand_made_sets::FileSet;
 pub use ingest::*;
@@ -75,8 +77,7 @@ pub use repository::{
     SelectionStats, SqliteCatalog, Write,
 };
 pub(crate) use repository::{
-    allocate_file_id, current_manifest_action, file_id_floor, list_nzb_newsgroup,
-    preserve_file_id_floor,
+    allocate_file_id, file_id_floor, list_nzb_newsgroup, preserve_file_id_floor,
 };
 pub(crate) use retention::RETENTION_KEY;
 pub use retention::{

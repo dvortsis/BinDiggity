@@ -5,7 +5,7 @@ import { MEDIA_GROUP_KEYS } from "../contracts";
 import type { ContentType, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope, ThreadPathSegment, ThreadSortBy } from "../contracts";
 import { PillSelect } from "./PillSelect";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
-import { BlockCategoryDialog, DeleteCategoryDialog, rulePayload, undoRules, type RuleTarget } from "./CategoryDialogs";
+import { CategoryQuestionDialog, rulePayload, undoRules, useCategoryQuestions, type CategoryQuestion, type RuleTarget } from "./CategoryDialogs";
 import { useOperation } from "./FileDetails";
 import { filesOfBranch } from "./groupSelection";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
@@ -71,7 +71,8 @@ interface CategoryTarget extends CategoryContext {
 
 export function CategoryActions(props: CategoryTarget & { multiple?: boolean; limitToFilters?: boolean }) {
   const { client, predicates, multiple, label, onRefresh, onUndoNotice, onStatus, branch, scope, contentType } = props;
-  const [dialog, setDialog] = useState<"block" | "delete" | null>(null);
+  const [question, setQuestion] = useState<CategoryQuestion | null>(null);
+  const ask = useCategoryQuestions() ?? setQuestion;
   const op = useOperation();
   const suffix = multiple ? " selected" : "";
   const { query } = props;
@@ -103,18 +104,17 @@ export function CategoryActions(props: CategoryTarget & { multiple?: boolean; li
     ...(!wholeCategories && { within: [...segments(query.within), ...(branch?.path ?? [])], search_phrase: query.phrase.trim() || null,
       evaluated_at_utc_secs: query.ast.evaluated_at_utc_secs, timezone_offset_secs: query.ast.timezone_offset_secs }) };
   async function hide() {
-    const receipt = await client.applyCategoryPolicy({ action: "hide", ...await rulePayload(target), mode: "per_category" });
+    const receipt = await client.applyCategoryPolicy({ action: "hide", ...await rulePayload(target), mode: "per_category", label });
     onUndoNotice(undoRules(client, receipt.rule_ids, "Hidden " + label, onRefresh));
     onRefresh();
   }
-  const shared = { client, label, shown: branch?.count, onDismiss: () => setDialog(null), onRefresh, onStatus };
+  const shared = { client, label, shown: branch?.count, onRefresh, onStatus };
   return <div className="category-actions">
-    <button type="button" className="quiet-btn" aria-label={"Hide " + label} disabled={op.busy} onClick={() => op.run(hide)}>Hide{suffix}</button>
-    <button type="button" className="quiet-btn" aria-label={"Block " + label} disabled={op.busy} onClick={() => setDialog("block")}>Block{suffix}…</button>
-    <button type="button" className="quiet-btn" data-danger aria-label={"Delete " + label} disabled={op.busy} onClick={() => setDialog("delete")}>Delete{suffix}…</button>
+    <button type="button" className="quiet-btn" aria-label={(op.busy ? "Hiding " : "Hide ") + label} disabled={op.busy} onClick={() => op.run(hide)}>{op.busy ? "Hiding…" : <>Hide{suffix}</>}</button>
+    <button type="button" className="quiet-btn" aria-label={"Block " + label} disabled={op.busy} onClick={() => ask({ kind: "block", ...shared, target, note: limits, onUndoNotice })}>Block{suffix}…</button>
+    <button type="button" className="quiet-btn" data-danger aria-label={"Delete " + label} disabled={op.busy} onClick={() => ask({ kind: "delete", ...shared, target: deletion, senders: props.senders, note: ignores([...(wholeCategories ? narrowed : []), ...whole, ...always]) })}>Delete{suffix}…</button>
     {multiple ? limits && <small>{limits}</small> : <small className="visually-hidden">{exact ? "Hide and Block apply to exactly these files." : "Hide and Block apply across the catalog wherever the rule matches."} {limits}</small>}
-    {dialog === "delete" && <DeleteCategoryDialog {...shared} target={deletion} senders={props.senders} note={ignores([...(wholeCategories ? narrowed : []), ...whole, ...always])} />}
-    {dialog === "block" && <BlockCategoryDialog {...shared} target={target} note={limits} onUndoNotice={onUndoNotice} />}
+    {question && <CategoryQuestionDialog question={question} onDismiss={() => setQuestion(null)} />}
     {op.error && <span role="alert">{op.error}</span>}
   </div>;
 }
