@@ -15,7 +15,7 @@ BinDiggity is a private, single-user Usenet binaries browser (Rust workspace, Ax
 
 Foundations improved substantially since December 22: ADR-003 keeps SQLite authoritative with a derived RocksDB `message-index`; streamed resumable downloads, PAR2 repair, background WAL checkpointing, reader pooling, Argon2id parameter floors, login throttling, session expiry, optional Linux ChaCha20-Poly1305 vault encryption, SHA-pinned CI actions, digest-pinned Docker bases, and SBOM/notice generation are implemented. No `P0` catastrophic defect was confirmed on available evidence.
 
-This full 58-area audit recorded **49 unique reconciled findings**: **0 P0, 17 P1, 28 P2, and 4 P3** (**45 mandatory** release-path findings and **4 planned** non-blocking optimizations/enhancements).
+This full 58-area audit — extended with four targeted Claude Code Opus 5.6 blind-spot deep-dives and peer Disproof Gate cross-checks — recorded **85 unique reconciled findings**: **0 P0, 17 P1, 36 P2, 26 P3, and 6 P4** (**64 mandatory** release-path findings and **21 planned** non-blocking optimizations/enhancements). The initial Codex Wave 1–5 baseline recorded 49 findings (`F-001`–`F-049`); the deep-dive addendum added 36 unique findings (`F-050`–`F-085`, merging `A-F-021` + `B-F-025` into `F-058`).
 
 ### Top risks by pillar
 
@@ -35,7 +35,7 @@ This full 58-area audit recorded **49 unique reconciled findings**: **0 P0, 17 P
 - **Scope:** Full 58-area audit (`01`–`58`), read-only inspection with **zero application, configuration, dependency, test, or doc edits**.
 - **Output destination:** New directory `audit-report-2026-12-26/` (prior `audit-report/` preserved untouched as historical reference).
 - **Environment:** Windows 11 x86-64, Rust `1.99.1`, Node `v26.15.1`, Python `3.15.3`.
-- **Orchestration & model accounts:** Lead auditor Parent (Gemini Neon High) orchestrated four headless read-only Codex specialists (`A`, `B`, `C`, `D`, `--mode readonly --effort high`) across five phases (`Wave 1`, `Phase 3` Areas `42`/`43`, `Phase 4` cross-checks + Area `44`, `Phase 5` Area `58`). Primary account was `dvortsis`; when `dvortsis` hit its primary usage window, one authorized switch to a single authorized secondary Codex profile completed Phase 3 and Phase 4 before switching back to `dvortsis` (after waiting for `dvortsis`'s reset window) to complete Area `58`. Zero nested delegation occurred.
+- **Orchestration & model accounts:** Lead auditor Parent (Gemini Neon High) orchestrated four headless read-only Codex specialists (`A`, `B`, `C`, `D`, `--mode readonly --effort high`) across Waves 1–5 (`dvortsis` primary profile, one authorized switch to a single authorized secondary Codex profile for Phase 3–4, restored to `dvortsis` for Phase 5 Area `58`). After `dvortsis` exhausted its window again during the follow-up deep-dive phase, per explicit user direction ("Finish remaining work with Claude Code"), four targeted blind-spot deep-dives and four peer Disproof Gate cross-checks were completed via headless read-only Claude Code (`claude-opus-5-6`, `--effort high`). Zero nested delegation occurred.
 - **Exclusions & unavailable checks:** No live NNTP provider access, no Linux `cfg(unix)` / Landlock / seccomp execution, no physical exFAT volume or power-loss fault injection, no local `cargo-deny`, no live browser/Playwright/axe-core/screen-reader session, no live Unraid server, no remote GitHub branch-protection or PR approval history, no GHCR registry ownership/digest check, no Authenticode signing keys, no final packaged binary legal review, no production utilization telemetry, and no live competitive market research (`E-050`, `E-051`, `E-052`).
 
 ## Current-state assessment
@@ -71,7 +71,7 @@ All **58 of 58** catalog areas (`01`–`58`) are assigned, applicable, and recon
 
 ## Consolidated findings
 
-Full structured records, requirement links, evidence IDs, and acceptance criteria live in [FINDINGS.csv](FINDINGS.csv). Totals: **0 P0, 17 P1, 28 P2, 4 P3** (**49 unique findings**; **45 mandatory**, **4 planned**).
+Full structured records, requirement links, evidence IDs, and acceptance criteria live in [FINDINGS.csv](FINDINGS.csv). Totals: **0 P0, 17 P1, 36 P2, 26 P3, 6 P4** (**85 unique findings**; **64 mandatory**, **21 planned**).
 
 ### P1 — High (17 findings)
 
@@ -111,6 +111,60 @@ Full structured records, requirement links, evidence IDs, and acceptance criteri
 - `F-048` (`before_release`): React duplicate-key warnings (`301`, `302`) in `App.test.tsx` (plausible `RulesReviewView` + reused fixture attribution `E4`).
 - `F-049` (`before_release`): Live browser/WebView2 WCAG 2.2 AA accessibility and centralized deterministic `localStorage` test setup unverified.
 
+### P4 — Informational / low-likelihood hardening (6 findings, deep-dive addendum)
+
+- `F-069` (`planned`): Aggregate waiter can decrement replacement run's `waiters` counter and wrap in release (panic in debug).
+- `F-073` (`planned`): Crash-leftover plaintext `runtime/.providers-*.tmp` vault temp files survive enabling encryption.
+- `F-075` (`planned`): Confined Windows workers share one persistent writable AppContainer profile folder (`BinDiggity.MediaWorker`, live ACL verified `E1`).
+- `F-076` (`planned`): `BinDiggity.exe` second start fails silently after 5s to stderr; `--quit` can return 0 early when process handle cannot be opened.
+- `F-079` (`planned`): Idle detached viewer does not notice a permanently closed event stream after HTTP 401/outage (adjusted P3→P4, `resync_required` dropped per `D→A`).
+- `F-085` (`planned`): Prefetch scope outlives its viewer and ignores its `generation` field.
+
+### Deep-dive blind-spot findings (`F-050`–`F-085`, Claude Code Opus 5.6 addendum)
+
+Four targeted read-only deep-dives (`A`–`D`) plus four peer Disproof Gate cross-checks (`A→B`, `B→C`, `C→D`, `D→A`) added **36 unique findings** (0 P0, 0 P1, 8 P2, 22 P3, 6 P4; 19 mandatory, 17 planned; `A-F-021` + `B-F-025` merged into `F-058`). Full specialist narratives are in [specialists/deep-dive-A.md](specialists/deep-dive-A.md), [specialists/deep-dive-B.md](specialists/deep-dive-B.md), [specialists/deep-dive-C.md](specialists/deep-dive-C.md), and [specialists/deep-dive-D.md](specialists/deep-dive-D.md).
+
+| ID | Sev. | Disposition | Source | Summary |
+|---|---|---|---|---|
+| `F-050` | P2 | fix_now | `B-F-017` | Crafted RAR5 header chain causes infinite loop in `inspect_rar5` (~60–197 B; pins blocking-pool thread; adjusted P1→P2 per `A→B`). |
+| `F-051` | P2 | before_release | `B-F-018` | ~488+ enabled predicate rules exceed SQLite's 1,000 expression depth (`tests.join(" OR ")`), breaking all file lists. |
+| `F-052` | P3 | before_release | `B-F-019` | Archive passwords outlive files under `WithoutTriggers` removal/retention; rejoin drops password link (P2→P3 per `A→B`). |
+| `F-053` | P2 | before_release | `B-F-020` | Manual prune (`PRUNE_RANGES_SQL`) marks `partial`/`unresolved` ranges as `pruned`, suppressing retry/recrawl. |
+| `F-054` | P2 | before_release | `B-F-021` | Runtime RocksDB `message-index` corruption (`state()`/`find()`/`add()`) blocks ingestion instead of triggering rebuild. |
+| `F-055` | P2 | before_release | `B-F-022` | Manual prune holds writer lock for preview and runs full FTS rebuild after any deletion `> 0` (narrowed per `A→B`). |
+| `F-056` | P3 | planned | `B-F-023` | `message-index` catch-up runs 50k batches inside caller's `IMMEDIATE` write tx without yield/progress/cancel. |
+| `F-057` | P3 | before_release | `B-F-024` | Newsgroup-scoped watches leave `honor=false`, missing NZB-only files. |
+| `F-058` | P3 | before_release | `B-F-025`+`A-F-021` | Manual prune leaves `source_observation`/`membership` rules & exceptions while `location_id` lacks a monotonic floor. |
+| `F-059` | P3 | planned | `B-F-026` | Posted-size cache can retain a stale size when `segment_id` is reused before next list request. |
+| `F-060` | P3 | planned | `B-F-027` | `scope_new_count` (no `created_revision` index) and `provider_contribution_stats` scan whole tables. |
+| `F-061` | P2 | before_release | `C-F-016` | Deleting copies BLAKE3-hashes all copies while holding global locks (twice on Unix; stalls running downloads). |
+| `F-062` | P3 | before_release | `C-F-017` | Job whose end-state write fails twice stays `running`, blocking maintenance/backups until cleared (P2→P3 per `B→C`). |
+| `F-063` | P3 | before_release | `C-F-018` | Catalog `finish` failure turns finished file into false `ExternalFileConflict` on same-session retry (P2→P3 per `B→C`). |
+| `F-064` | P3 | planned | `C-F-019` | Crawl can delete its own expired leases (>600s without renewal + claim before commit) and fail permanently. |
+| `F-065` | P3 | planned | `C-F-020` | `publish_stage` discards `partial` resume record on transient `staging` failures (`?` can mask original error). |
+| `F-066` | P3 | planned | `C-F-021` | Long-lived background loops (`scheduler`, `prefetch`, `watch_connections`, full backup) are unsupervised. |
+| `F-067` | P3 | planned | `C-F-022` | Console/Docker shutdown has unbounded waits before (`requeue_for_shutdown`) and after runtime-drop timeouts. |
+| `F-068` | P3 | planned | `C-F-023` | Compaction `hold` can miss an in-progress claim or just-claimed grouping job. |
+| `F-069` | P4 | planned | `C-F-024` | Aggregate waiter can decrement replacement run's counter and wrap in release (panic in debug). |
+| `F-070` | P2 | before_release | `D-F-015` | Slow unauthenticated bodies on 13 older JSON routes exhaust 128 `HANDLERS` permits (no body timeout; Caddy/Unraid exposed). |
+| `F-071` | P3 | fix_now | `D-F-016` | `GET /files/{id}/sets` omits predicate/source rules and exceptions (sibling of `F-013`; title/count/position only). |
+| `F-072` | P3 | before_release | `D-F-017` | Linux FFmpeg `TOOL` seccomp allows `SYS_prlimit64` without `arg0==0` (same-UID DoS; not a sandbox escape). |
+| `F-073` | P4 | planned | `D-F-018` | Crash-leftover plaintext `runtime/.providers-*.tmp` vault temp files survive enabling encryption. |
+| `F-074` | P3 | planned | `D-F-019` | Loopback `bindiggity_session` shared across `127.0.0.1` ports in browser mode (incl. native Linux; excl. WebView2). |
+| `F-075` | P4 | planned | `D-F-020` | Windows workers share one persistent writable AppContainer profile folder (live ACL verified `E1`). |
+| `F-076` | P4 | planned | `D-F-021` | `BinDiggity.exe` second start fails silently after 5s to stderr; `--quit` can return 0 early. |
+| `F-077` | P3 | before_release | `A-F-013` | Automatic downloads discard name+extension to `file_{id}.bin` instead of calling `safe_name` (P2→P3 per `D→A`). |
+| `F-078` | P2 | before_release | `A-F-014` | `add_exception` accepts ineffective rule/exception pairs and unverified targets (`auto_delete_on_block` risk). |
+| `F-079` | P4 | planned | `A-F-015` | Idle detached viewer ignores permanently closed SSE stream (P3→P4, `resync_required` dropped per `D→A`). |
+| `F-080` | P3 | before_release | `A-F-016` | Abandoned seek still takes over playback (`MediaPlayer.tsx` buffered branch skips `seekGeneration`). |
+| `F-081` | P3 | before_release | `A-F-017` | Recovery from cut-off stream leaves video paused (`pause` fires before `ended`; 0-byte read treated as EOF). |
+| `F-082` | P3 | before_release | `A-F-018` | Inline preview drawer keeps playing under viewer; converted streams evict each other. |
+| `F-083` | P3 | planned | `A-F-019` | Watches on a set or set tag miss files that join later (no `watch_dirty_files` trigger for `set_members`/`sets`). |
+| `F-084` | P3 | planned | `A-F-020` | Watch evaluation starves later watches (name order) and 120s `seed` blocks sequential upkeep/shutdown. |
+| `F-085` | P4 | planned | `A-F-022` | Prefetch scope outlives viewer and ignores `generation` field. |
+
+**Areas examined and confirmed clean during deep-dives:** Exhaustive `/api/v1` HTTP route audit found zero routes missing session or CSRF checks (`E-090`). Confirmed clean: SQL injection (`IN` binding via JSON), FTS5 sync on insert/rename/delete, `wire.rs`/`xzver.rs`/`yenc.rs`/`extent.rs`/`legacy.rs`, ZIP/TAR/RAR4/7z parsers, `message-index` collision verification and crash ordering, `unsafe` code outside `F-024`/`E-073` (`vfs_x_open`), `block_in_place` / lock-order / no std Mutex across `.await`, `worker_broker` pipe kill-before-join, `video_tools_windows` scratch slots, `ntfs_hardlink`/`pio`/`windows_acl`, Linux/Windows sandbox launchers, vault ChaCha20-Poly1305 crypto, typed FFmpeg args, image decompression caps, and frontend XSS/same-origin `BroadcastChannel` handling.
+
 ## Detailed audit conclusions by area
 
 Each area's exact owner, maturity, disposition, evidence IDs, finding links, and limitations are tabulated in [AUDIT_COVERAGE.csv](AUDIT_COVERAGE.csv). Highlights across the eight tiers:
@@ -126,34 +180,36 @@ Each area's exact owner, maturity, disposition, evidence IDs, finding links, and
 
 ## Cross-domain synthesis
 
-Five structural root causes explain most of the 49 findings:
+Six structural root causes explain most of the 85 findings:
 
 1. **Duplicated policy evaluation:** Browse queries, `eligible_members` (`F-013`), `export_nzb` (`F-014`), `block_file_handler`/`BlockCleanup` (`F-012`, `F-015`), and Range/playback/thumbnails (`F-029`) each enforce slightly different subsets of predicate, exception, session, and timing rules. Consolidating onto one canonical policy/authorization boundary removes multiple P1s together.
 2. **Duplicated projection maintenance:** `file_groups` is updated both by migration 0014 SQLite triggers and manually by trigger-bypass `crawl_ingest.rs`/`rejoin.rs` (`F-003`), creating silent metadata drift.
 3. **Inconsistent database replacement guarantees:** Manual compaction (`compact.rs`) tracks interrupted state files and rolls back cleanly; Tier B restore (`lifecycle.rs`) removes live WAL/SHM before rename without state (`F-001`) and omits `message_index_owner` rotation (`F-002`).
 4. **Count-based instead of resource-weighted admission:** Multiple subsystems cap request counts or buffer floors without capping pre-admission threads (`F-005`), aggregate NZB bytes (`F-008`), PAR2 dense matrices (`F-009`), resumed/concurrent download reserves (`F-010`), or blocking decode permit lifetimes (`F-028`).
 5. **Divergent completion, retry, and documentation ledgers:** `PLAN_AMENDMENTS_v21.1.md`, `DATA_MODEL.md`, `SECURITY_MODEL.md`, `DEPLOYMENT.md`, `README.md`, `test_matrix.yaml` (`par2_repair_shipped: false`), and frontend pending loops (`F-034`, `F-037`, `F-017`) evolved independently from runtime code.
+6. **Duplicate cleanup, filter, and lifecycle paths without shared contracts:** Manual prune vs automatic `group_removal` (`F-052`, `F-053`, `F-055`, `F-058`), `eligible_members` vs `sets_of_file` (`F-013`, `F-071`), `automatic_destinations` vs `presets::safe_name` (`F-077`), `App.tsx` vs `DetachedViewer.tsx` (`F-079`), and in-handler vs middleware authentication (`F-070`) repeatedly diverge on edge cases.
 
 **Protections worth retaining:** SQLite `WAL` + `synchronous=FULL` + `foreign_keys=ON` + `trusted_schema=OFF` (verified on normal connections), OS-sandboxed `media-worker` and FFmpeg confinement (`E-040`), `Host`/`Origin`/CSRF + Argon2id floor + `__Host-` cookies (`E-034`), TLS 1.2/1.3 cert/hostname validation, checked yEnc decoding, decoupled crawl pipeline, independent query oracle & NNTP simulator, and ADR-003 (reopen only on measured latency, disk, or catalog-throughput triggers).
 
 ## Prioritized remediation and development roadmap
 
-Complete work packages, exact prerequisites, external gates, effort ratings, and acceptance criteria are in [REMEDIATION_ROADMAP.md](REMEDIATION_ROADMAP.md). All **45 mandatory findings** are assigned uniquely once across `WP-001`–`WP-012` (with `WP-005` being the early fail-closed `release.yml` gate; code fixes in `WP-002`/`WP-003` may begin in parallel with `WP-001`, while *verified closure* depends on `WP-001`):
+Complete work packages, exact prerequisites, external gates, effort ratings, and acceptance criteria are in [REMEDIATION_ROADMAP.md](REMEDIATION_ROADMAP.md). All **64 mandatory findings** are assigned uniquely once across `WP-001`–`WP-013` (with `WP-013` inserted ahead of final release-authorization package `WP-012`) (with `WP-005` being the early fail-closed `release.yml` gate; code fixes in `WP-002`/`WP-003` may begin in parallel with `WP-001`, while *verified closure* depends on `WP-001`):
 
 1. **WP-001 (Immediate, L):** Restore runnable Windows/Linux tests, Node/localStorage frontend setup, and `cargo-deny` (`F-011`).
-2. **WP-002 (Immediate, L):** Parser panic, destructive block consent, `eligible_members` parity, NZB export auth/password disclosure, block/publish race (`F-004, F-012, F-013, F-014, F-015`).
+2. **WP-002 (Immediate, L):** Parser panic, crafted RAR5 loop, destructive block consent, `eligible_members`/`sets_of_file` parity, NZB export auth/password disclosure, block/publish race (`F-004, F-012, F-013, F-014, F-015, F-050, F-071`).
 3. **WP-003 (Immediate, XL):** Tier B restore atomicity, download 256 MiB reserve, installer overlap guards (`F-001, F-010, F-016`).
-4. **WP-004 (Foundation, M):** `message-index` owner token rotation, `GROUPS_OF_SEGMENT` metadata, `query.rs` approval/compat (`F-002, F-003, F-046`).
+4. **WP-004 (Foundation, M):** `message-index` owner token rotation and corruption rebuild, `GROUPS_OF_SEGMENT` metadata, `query.rs` approval/compat (`F-002, F-003, F-046, F-054`).
 5. **WP-005 (Early Gate, M):** Fail-closed `release.yml` requiring exact-commit CI + `--release` incl. enabled conditionals (`F-017`).
 6. **WP-006 (Ledger, M):** Reconcile amendments, docs, rollback binary instructions, and `par2_repair_shipped` (`F-037`).
 7. **WP-007 (Admission, L):** Pre-admission aggregate worker pool/queue/memory cap (`F-005`).
 8. **WP-008 (Scale & Interchange, XL):** 1M-key tally completeness, branch snapshot generations, NZB streaming/admission/cap parity, bare-`&` scan, PAR2 matrix admission (`F-006, F-007, F-008, F-009, F-018, F-019`).
-9. **WP-009 (Reliability & Concurrency, XL):** Tier A typed validation, checkpoint generation retirement, VFS alignment, `group_removal` error persistence, `reconcile_intents` isolation, still/prefetch bounds, permit lifetime, 250 ms Range/playback/thumbnail auth, bounded `JobStore` queries (`F-022`–`F-030`).
-10. **WP-010 (UX & A11y, L):** Group-removal protection reasons, threaded off-top selection, pending loops + `file_blocked` SSE, duplicate `SameSource`, saved-search envelope, duplicate-key triage, live WCAG 2.2 AA (`F-032`–`F-036, F-048, F-049`).
-11. **WP-011 (Security, Ops & Supply Chain, XL):** exFAT runtime state separation, Linux vault-key/secret-file templates, login throttle availability, container stop grace/readiness, `file_opener.rs` identity, native build provenance, artifact-level license review, diagnostic path redaction/rotation (`F-038`–`F-045`).
-12. **WP-012 (Final Release Qualification, XL):** Close adjusted mandatory/enabled-conditional evidence backlog, run external gates (live provider, 1M–100M+ mixed-load/ADR-003 benchmarks, signing, GHCR, Unraid, `DEC-002` owner sign-off), and authorize release via `WP-005`.
+9. **WP-009 (Reliability, Concurrency & Naming, XL):** Tier A typed validation, checkpoint generation retirement, VFS alignment, `group_removal` error persistence, `reconcile_intents` isolation, still/prefetch bounds, permit lifetime, 250 ms Range/playback/thumbnail auth, bounded `JobStore` queries, off-lock copy hashing, unwritten job-end retry, same-session publish recovery, `safe_name` automatic downloads (`F-022`–`F-030, F-061`–`F-063, F-077`).
+10. **WP-010 (UX, Viewer & A11y, L):** Group-removal protection reasons, threaded off-top selection, pending loops + `file_blocked` SSE, duplicate `SameSource`, saved-search envelope, duplicate-key triage, live WCAG 2.2 AA, seek/stream-EOF/preview continuity (`F-032`–`F-036, F-048, F-049, F-080`–`F-082`).
+11. **WP-011 (Security, Ops & Supply Chain, XL):** exFAT runtime state separation, Linux vault-key/secret-file templates, 13-route pre-body auth + body timeouts, `SYS_prlimit64` `arg0==0` seccomp filter, login throttle availability, container stop grace/readiness, `file_opener.rs` identity, native build provenance, artifact-level license review, diagnostic path redaction/rotation (`F-038`–`F-045, F-070, F-072`).
+12. **WP-013 (Catalog Query, Prune, Password, Exception & Watch Correctness, L):** Balanced OR tree, password orphan cleanup/rejoin, prune processed-only ranges/reader preview/>3x FTS/structural rules, `add_exception` validation, and NZB watch groups (`F-051, F-052, F-053, F-055, F-057, F-058, F-078`).
+13. **WP-012 (Final Release Qualification, XL):** Close adjusted mandatory/enabled-conditional evidence backlog, run external gates (live provider, 1M–100M+ mixed-load/ADR-003 benchmarks, signing, GHCR, Unraid, `DEC-002` owner sign-off), and authorize release via `WP-005`.
 
-**Planned non-blocking backlog (4 findings):** `F-020` (crawl family matching/regroup optimization), `F-021` (grouped-list continuation hint), `F-031` (SSE drop-owned subscription & cap), `F-047` (NZB non-Western encoding policy).
+**Planned non-blocking backlog (21 findings):** `F-020`, `F-021`, `F-031`, `F-047`, plus deep-dive items `F-056`, `F-059`, `F-060`, `F-064`, `F-065`, `F-066`, `F-067`, `F-068`, `F-069`, `F-073`, `F-074`, `F-075`, `F-076`, `F-079`, `F-083`, `F-084`, `F-085`.
 
 ## Requirements and release gates
 
@@ -213,9 +269,10 @@ Trusted structural report validation (`validate_report.py --scope full`) is exec
 
 ## Final independent review and conclusion
 
-- **Actual reviewers:** Parent (Gemini Neon High) plus four headless Codex specialists (`A`, `B`, `C`, `D`) in read-only mode (`dvortsis` primary profile, one authorized switch to a single authorized secondary Codex profile for Phase 3–4, restored to `dvortsis` for Phase 5 Area `58`).
+- **Actual reviewers:** Three distinct model families participated: Parent (Gemini Neon High), four headless read-only Codex specialists (`A`, `B`, `C`, `D`) across Waves 1–5 (`dvortsis` primary profile, one authorized switch to a single authorized secondary Codex profile for Phase 3–4, restored to `dvortsis` for Phase 5 Area `58`), and four headless read-only Claude Code Opus 5.6 specialists (`A`–`D`) for the targeted deep-dives and Disproof Gate cross-checks (sessions logged in [specialists/cross-check.md](specialists/cross-check.md)).
 - **Phase 4 claim-level cross-check:** `A→B` (`6 confirmed`, `2 narrowed`; `F-009` strengthened with +4 GiB `rust-par2` inversion workspace; `F-002` mapped to `DAT-001/013/022`), `B→C` (`6 confirmed`, `4 narrowed`; lock-order assurance narrowed), `C→D` (`6 confirmed`, `4 narrowed`; Linux/Windows sandbox and Host/Origin/CSRF assurances confirmed), `D` Area `44` (independently challenged all 17 P1s, severities, Parent baseline claims, and Area 43; recommended `F-045` promotion to `P2`/`before_release`), and Parent directly verified all P1 source locations and `A`'s consequential claims (`A-F-001`–`007`). Zero findings were withdrawn.
-- **Independence limitation (`limited`):** While Parent (Gemini) and specialists (Codex) come from distinct model families, the four Codex specialists share one model family, D self-reinspected D-origin claims in Area `44` (mitigated by `C→D`), and runtime/external verification was unavailable.
+- **Deep-dive Disproof Gate (Claude Code `claude-opus-5-6`):** `A→B` adjusted `B-F-017` (`P1→P2`, blocking pool not async worker) and `B-F-019` (`P2→P3`), narrowed `B-F-022`, confirmed `B-F-018`/`B-F-020`/`B-F-021`; `B→C` adjusted `C-F-017` (`P2→P3`) and `C-F-018` (`P2→P3`), narrowed `C-F-020`, confirmed `C-F-016`/`C-F-019`; `C→D` narrowed `D-F-017` and `D-F-019`, confirmed `D-F-015`/`D-F-016`; `D→A` adjusted `A-F-013` (`P2→P3`) and `A-F-015` (`P3→P4`, dropping `resync_required`), narrowed `A-F-014`, confirmed `A-F-021` (merged with `B-F-025` into `F-058`). Zero findings withdrawn.
+- **Independence limitation (`limited`):** Three distinct model families (Gemini, Codex, Claude Code) substantially strengthen static triangulation, but each wave's four specialists share one model family, D self-reinspected D-origin claims in Area `44` (mitigated by `C→D`), and runtime/external verification was unavailable.
 - **Final delta check:** All 58 Phase 0 obligations reconciled; no P0 or unexamined material contradiction emerged after Phase 4; `F-045` promotion and narrowed claim wording applied consistently across all five artifacts.
 - **Code changes:** `none` (only new directory `audit-report-2026-12-26/` added and pushed as requested; pre-existing `debug.log` and `frontend/debug.log` untouched and excluded).
 - **Next action:** Execute `WP-001` alongside code work on `WP-002`, `WP-003`, and `WP-005`, record owner decisions, and rerun exact-revision release qualification before lifting the `not_ready` hold.

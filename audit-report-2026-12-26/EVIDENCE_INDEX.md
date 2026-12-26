@@ -519,3 +519,383 @@
 - Command: none
 - Result: Unavailable: GitHub branch protection and PR approval records (incl. frozen query.rs), GHCR namespace ownership and published image digest, Authenticode signing keys, final built release archives for full artifact-level licensing/SBOM verification, and qualified legal counsel review.
 - Limitations: Remote/external systems and legal review outside read-only repository scope.
+
+### E-053: crates/server/src/worker.rs:85-138
+- Class: E2
+- Source: crates/server/src/worker.rs:85-138; crates/engine/src/presets.rs:101-121,229-232; crates/server/src/api.rs:1388-1395; crates/engine/src/jobs/crawl.rs:326-337
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: automatic_destinations replaces any filename failing valid_filename wholesale with file_{id}.bin instead of calling presets::safe_name (which itself cuts multibyte names at 254 bytes from the end, losing extension). Batch manifests pass dest_rel_path: None. Confirmed by D->A cross-check.
+- Limitations: Static source inspection only; runtime download collision and multibyte length behavior not executed.
+
+### E-054: crates/engine/src/policies/mod.rs:185-202,250-257,901-945,1136-1160
+- Class: E2
+- Source: crates/engine/src/policies/mod.rs:185-202,250-257,901-945,1136-1160; crates/engine/src/query/mod.rs:419,492; frontend/src/components/RulesReviewView.tsx:30,232-239; crates/server/src/api.rs:2957-2967; crates/server/src/automation.rs:240-265
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: add_exception checks only that exception kind is known and rule exists, not target existence or rule/exception compatibility. logical_file works on every rule; membership also works on real_set in policy evaluation but not in browse; all other cross-kind pairs have no effect. Narrowed by D->A cross-check.
+- Limitations: Static inspection only; auto_delete_on_block deletion sequence was traced, not executed (off by default).
+
+### E-055: frontend/src/viewer/DetachedViewer.tsx:37-45,52-55,66
+- Class: E2
+- Source: frontend/src/viewer/DetachedViewer.tsx:37-45,52-55,66; frontend/src/App.tsx:454-471; crates/server/src/sse.rs:257-263,313-315
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: DetachedViewer subscribes only to revoked and connection_updated, omitting open and error handlers used by App.tsx to detect permanently closed EventSource after HTTP 401/proxy errors. Connected sessions still receive revoked within 15s and media errors trigger checkSession. Narrowed by D->A cross-check.
+- Limitations: Static frontend/SSE analysis; live disconnected-session flow not executed.
+
+### E-056: frontend/src/viewer/MediaPlayer.tsx:161-174,272-286
+- Class: E2
+- Source: frontend/src/viewer/MediaPlayer.tsx:161-174,272-286; frontend/src/viewer/playback.test.tsx:94-102
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: seekGenerated buffered branch clears timer and moves video position without incrementing seekGeneration, allowing an in-flight planSeek response to pass its generation check and overwrite playback.
+- Limitations: Static control-flow trace; seek timing race not reproduced in browser.
+
+### E-057: frontend/src/viewer/MediaPlayer.tsx:289-296,340,347,350-355
+- Class: E2
+- Source: frontend/src/viewer/MediaPlayer.tsx:289-296,340,347,350-355; crates/server/src/playback_api.rs:660; frontend/src/viewer/playback.test.tsx:108-117
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: pump turns a 0-byte pipe read from an exited FFmpeg worker into a normal EOF. Per HTML media event order, pause fires before ended, clearing wanted.playing so reopen reloads at the position paused.
+- Limitations: Event order derived from HTML standard; not observed live with a terminated FFmpeg worker.
+
+### E-058: frontend/src/components/PanePreview.tsx:82-94
+- Class: E2
+- Source: frontend/src/components/PanePreview.tsx:82-94; frontend/src/components/InspectorDrawer.tsx:82-88,289-297; frontend/src/App.tsx:539,647; crates/server/src/playback_api.rs:89-121
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: Opening the viewer does not unmount or pause an active video in the preview drawer and does not transfer position. For converted streams, admit allows one stream per session and file, causing mutual eviction.
+- Limitations: Static ownership trace; exact browser error/eviction timing depends on buffering.
+
+### E-059: crates/engine/src/watches.rs:169-193,497-593
+- Class: E2
+- Source: crates/engine/src/watches.rs:169-193,497-593; migrations/0013_accounts_watches_presets.sql; migrations/0014_scale_catalog.sql:315-321; crates/engine/src/catalog/crawl_ingest.rs:540-548
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: No writer of watch_dirty_files reacts to set_members inserts or sets.set_tag updates, so watches scoped to a set or filtered by set tag miss files added later.
+- Limitations: Static trigger and writer enumeration; automatic grouping race frequency unmeasured.
+
+### E-060: crates/engine/src/watches.rs:21,383-495
+- Class: E2
+- Source: crates/engine/src/watches.rs:21,383-495; crates/server/src/automation.rs:81-102
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: automation::tick runs six upkeep tasks sequentially on one blocking thread. Watch evaluation iterates in name order sharing a 2-second budget, and seed runs up to 120s without checking the stop flag.
+- Limitations: Control-flow review only; actual watch backlog and shutdown delay not measured.
+
+### E-061: crates/engine/src/catalog/maintenance.rs:216-228,716-726
+- Class: E2
+- Source: crates/engine/src/catalog/maintenance.rs:216-228,716-726; migrations/0001_init.sql:65-72; migrations/0003:15-18; crates/engine/src/catalog/group_removal.rs:224-231,327,391-405; crates/engine/src/catalog/repository.rs:438-509
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: execute_prune deletes only logical_file rules, leaving source_observation/membership rules, their exceptions, and emptied sets behind while location_id lacks a monotonic floor (file/set/membership IDs have floors). Confirmed by D->A cross-check.
+- Limitations: UI rule form cannot create source_observation rules (API/restored backup only); ID reuse reasoned from schema, not executed.
+
+### E-062: crates/engine/src/media/prefetch.rs:38-44,176-188
+- Class: E2
+- Source: crates/engine/src/media/prefetch.rs:38-44,176-188; frontend/src/components/MediaViewerDialog.tsx:140-147,237; frontend/src/api.ts:573-575; crates/server/src/api.rs:659
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: Prefetch keeps one global scope across windows, never reads the generation field, and receives no clear request when a viewer unmounts.
+- Limitations: Static inspection; unwanted fetch count applies only with optional_automation and auto_prefetch enabled.
+
+### E-063: crates/engine/src/archives/mod.rs:306-380
+- Class: E2
+- Source: crates/engine/src/archives/mod.rs:306-380; crates/server/src/api.rs:300,342-358,3229-3254,3594; crates/server/src/automation.rs:170-206; crates/server/src/worker.rs:1012; migrations/0004_complete_product.sql:56
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: inspect_rar5 performs unchecked pos + 4 and accepts end.checked_add(data) up to usize::MAX without bounds/progress checks. Python 64-bit wrapping model cycled indefinitely without adding entries (~60-197 bytes). Release builds have no overflow-checks (wrap); debug panics. off_runtime runs inspect_archive on the blocking pool (not Tokio async worker); auto_extract is off by default. Narrowed by A->B cross-check.
+- Limitations: Reproduced in Python 64-bit arithmetic model, not executed against compiled Rust binary.
+
+### E-064: crates/engine/src/query/mod.rs:378-400
+- Class: E2
+- Source: crates/engine/src/query/mod.rs:378-400; crates/engine/src/policies/mod.rs:358,396,679-685,794-844; frontend/src/components/CategoryDialogs.tsx:97,116
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: scoped_ctes joins enabled predicate rules with tests.join(" OR ") inside a correlated NOT EXISTS; SQLite counts height ~2N+20 against max depth 1,000. Python SQLite 3.53.4 model passed 488 simple terms and failed above that. No cap exists on total predicate rules. Confirmed by A->B cross-check.
+- Limitations: Exact threshold modeled on SQLite 3.53.4 rather than bundled SQLite 3.55.0.
+
+### E-065: crates/engine/src/catalog/group_removal.rs:189-250,322,391-433
+- Class: E2
+- Source: crates/engine/src/catalog/group_removal.rs:189-250,322,391-433; migrations/0016_archive_passwords.sql:14-15,23-27; crates/engine/src/catalog/rejoin.rs:134-198; crates/engine/src/passwords.rs:478-498
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: apply_removal runs under WithoutTriggers so FK cascades empty file_passwords without firing file_passwords_last_one (confirmed in Python SQLite model), leaving unreachable archive_passwords rows. rejoin::remove_singles neither copies password links nor exempts linked files. execute_prune keeps triggers on. Narrowed by A->B cross-check.
+- Limitations: Orphaned password behavior modeled in Python SQLite, not executed on Rust binary.
+
+### E-066: crates/engine/src/catalog/maintenance.rs:253-261,1005-1139
+- Class: E2
+- Source: crates/engine/src/catalog/maintenance.rs:253-261,1005-1139; crates/engine/src/catalog/group_removal.rs:396-397; crates/engine/src/jobs/crawl.rs:1318-1332; crates/engine/src/catalog/crawl_coverage.rs:127-137; frontend/src/components/StorageBackupPanel.tsx:148,169
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: PRUNE_RANGES_SQL marks every range with r.state<>'pruned' (including partial and unresolved) as pruned, unlike automatic retention (state='processed'). Normal retries and recrawls skip pruned ranges. Confirmed by A->B cross-check.
+- Limitations: Static query inspection; prune test covers only processed ranges.
+
+### E-067: crates/engine/src/catalog/message_index.rs:92-99,105-178
+- Class: E2
+- Source: crates/engine/src/catalog/message_index.rs:92-99,105-178; crates/cold-store/src/message_index.rs:79,105-110; crates/engine/src/catalog/browse_tests.rs:866; docs/DEPLOYMENT.md:29
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: Messages::open rebuilds only on open error or token/state mismatch. Errors from index.state(), find(), and add() return directly without dropping the handle or marking for rebuild. Existing test corrupts only CURRENT. Confirmed by A->B cross-check.
+- Limitations: Static error-path inspection; data-block SST corruption not fault-injected.
+
+### E-068: crates/engine/src/catalog/maintenance.rs:677-746
+- Class: E2
+- Source: crates/engine/src/catalog/maintenance.rs:677-746; crates/engine/src/catalog/group_removal.rs:192-204; frontend/src/components/StorageBackupPanel.tsx:148,169
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: plan_prune acquires the writer lock for preview; execute_prune runs in one IMMEDIATE transaction and runs full FTS rebuild whenever deleted_files > 0 (ignoring how few files were deleted, unlike group_removal's >3x threshold). Narrowed by A->B cross-check.
+- Limitations: Static inspection; wall-clock stall duration unmeasured on large catalogs.
+
+### E-069: crates/engine/src/catalog/message_index.rs:56-103
+- Class: E2
+- Source: crates/engine/src/catalog/message_index.rs:56-103; crates/engine/src/catalog/crawl_ingest.rs:683; crates/engine/src/catalog/ingest.rs:136; crates/engine/src/nzb/mod.rs:618,772,1006
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: begin catches up missing articles in 50,000-row batches while the caller holds an IMMEDIATE write transaction, with no progress report, yield, or cancellation.
+- Limitations: Static control-flow analysis; rebuild duration unmeasured.
+
+### E-070: crates/engine/src/watches.rs:146-167
+- Class: E2
+- Source: crates/engine/src/watches.rs:146-167; crates/engine/src/query/mod.rs:343-347,482-486; crates/engine/src/nzb/mod.rs:1421
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: matching_sql leaves both rule inputs unset so honor=false, causing by_group and groups_json to skip file_groups/NZB_GROUPS for newsgroup-scoped watches.
+- Limitations: Static inspection; watch test with NZB-only file not run.
+
+### E-071: crates/engine/src/catalog/posted_size.rs:136-142,199-209
+- Class: E2
+- Source: crates/engine/src/catalog/posted_size.rs:136-142,199-209
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: posted_size cache tracks progress with reusable file_segments.segment_id and lowers the mark only on the next list request, so deletion followed by ingest before listing can retain a stale size.
+- Limitations: Static interleaving trace; not executed.
+
+### E-072: crates/engine/src/catalog/maintenance.rs:128-145,606-674
+- Class: E2
+- Source: crates/engine/src/catalog/maintenance.rs:128-145,606-674
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: scope_new_count counts files by content_type without a created_revision index (including inside IMMEDIATE write transactions), and provider_contribution_stats counts all article_locations per provider.
+- Limitations: EXPLAIN QUERY PLAN and timings not executed on large catalog.
+
+### E-073: crates/engine/src/catalog/containment.rs:388-473
+- Class: E2
+- Source: crates/engine/src/catalog/containment.rs:388-473; crates/engine/src/jobs/date_search.rs; crates/engine/src/watches.rs:346; crates/engine/src/duplicates.rs:270-296
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: vfs_x_open returns errors without setting pMethods to NULL (supporting F-024 fix). Additional minor deep-dive B notes: date_search hi - lo i64 wrap, single water mark > i64::MAX failing directory sync, per-file evaluate_permissions loops, and VirtualGroups binding cap (32,766).
+- Limitations: SQLite caller zero-initialization of sqlite3_file before xOpen not verified in bundled C source.
+
+### E-074: crates/engine/src/catalog/group_removal.rs:467-477,752-770,983-994
+- Class: E2
+- Source: crates/engine/src/catalog/group_removal.rs:467-477,752-770,983-994; crates/engine/src/policies/mod.rs:460-560,1255-1347; crates/server/src/worker.rs:593-634,931-940
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: remove_group_batch, category deletion, and selection deletion hold the global catalog writer lock (and group/category removal hold claim + download-transition locks) while BLAKE3-hashing every deleted copy before the first unlink (hashed twice on Unix). Confirmed by B->C cross-check.
+- Limitations: Hold durations are arithmetic estimates, not measured I/O benchmarks.
+
+### E-075: crates/server/src/worker.rs:833-844,867,892,905-920
+- Class: E2
+- Source: crates/server/src/worker.rs:833-844,867,892,905-920; crates/engine/src/jobs/group_crawl.rs:222-238; crates/server/src/automation.rs:128-151; crates/server/src/backups_api.rs:189-190; crates/engine/src/jobs/mod.rs:440,529; crates/server/src/stuck_jobs.rs:236; crates/server/src/api.rs:3528-3529
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: If complete/requeue/fail fails twice consecutively, run_job only logs and exits leaving the row running. Stale crawl occupies a groups_at_once slot (download slots unaffected) and blocks daily maintenance and automatic full backups until cancelled, paused, provider-refreshed, offline-requeued, or restarted. Narrowed by B->C cross-check.
+- Limitations: Static trace only; dual write failure not fault-injected.
+
+### E-076: crates/engine/src/downloads/mod.rs:111-123
+- Class: E2
+- Source: crates/engine/src/downloads/mod.rs:111-123; crates/engine/src/storage/intents.rs:299-353,373-384,452-486; crates/server/src/api.rs:135-144; crates/desktop/src/app.rs:315
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: check_destination returns ExternalFileConflict for files without a finalized local_copies row without checking publishing intents. Startup reconciliation finalizes such intents on restart, failing closed without overwriting, so only same-session retries stay blocked. Narrowed by B->C cross-check.
+- Limitations: Static trace only; finish failure not fault-injected.
+
+### E-077: crates/engine/src/catalog/repository.rs:2167-2195
+- Class: E2
+- Source: crates/engine/src/catalog/repository.rs:2167-2195; crates/engine/src/jobs/crawl.rs:36,1031-1045,1075-1104; crates/server/src/failure_text.rs:74-109
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: claim_crawl_lease deletes all expired leases of the epoch without excluding caller owner_token. Because each commit renews all leases, triggering requires >600s without renewal followed by a claim before commit. Confirmed by B->C cross-check.
+- Limitations: Static interleaving analysis; sleep/long-write ordering not tested live.
+
+### E-078: crates/engine/src/storage/intents/staged.rs:362-381,571-612
+- Class: E2
+- Source: crates/engine/src/storage/intents/staged.rs:362-381,571-612; crates/engine/src/downloads/mod.rs:200-201
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: publish_stage calls forget_partial at line 611 after transient staging failures (early returns at 571-578 and 585 keep the record), dropping the resume row; the ? at line 611 can also mask the original error. Narrowed by B->C cross-check.
+- Limitations: Static trace; not executed on NTFS or exFAT.
+
+### E-079: crates/server/src/lib.rs:224-232,268-280
+- Class: E2
+- Source: crates/server/src/lib.rs:224-232,268-280; crates/server/src/scheduler.rs:143-164,376; crates/server/src/worker.rs:764-765; crates/server/src/backups_api.rs:207-220; crates/engine/src/media/prefetch.rs:129-131
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: scheduler and prefetch share one tokio::join! task; scheduler holds a std Mutex with .expect; watch_connections sits in an unpolled JoinSet; automatic full-backup thread exit is unobserved; serve ignores JoinError at shutdown.
+- Limitations: Structural observation; no live panicking input identified.
+
+### E-080: crates/server/src/lib.rs:142-154,253-298
+- Class: E2
+- Source: crates/server/src/lib.rs:142-154,253-298; crates/server/src/worker.rs:667-675,1012; crates/server/src/compact_api.rs:134; crates/server/src/backups_api.rs:224
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: requeue_for_shutdown waits synchronously on claim/transition/writer locks with no timeout, and dropping the #[tokio::main] runtime waits indefinitely for running blocking threads after shutdown logs complete.
+- Limitations: Static code inspection plus documented Tokio runtime drop behavior; not timed.
+
+### E-081: crates/server/src/worker.rs:705-724,818-879,1421-1458
+- Class: E2
+- Source: crates/server/src/worker.rs:705-724,818-879,1421-1458; crates/server/src/compact_api.rs:182-190
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: claim reads held before taking the claim lock and inserts into active after releasing it; grouping refresh jobs never recheck that their row is still running.
+- Limitations: Static concurrency trace; race window not forced in tests.
+
+### E-082: crates/engine/src/catalog/aggregate.rs:385-454
+- Class: E2
+- Source: crates/engine/src/catalog/aggregate.rs:385-454
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: Waiters in Aggregates::get match by key rather than run started token; after replacement, a waking waiter can decrement the new run's waiters counter (wrapping in release, panicking in debug).
+- Limitations: Static concurrency trace; not reproduced.
+
+### E-083: crates/server/src/api.rs:250-306,342-369,581-586,617-622,927-934
+- Class: E2
+- Source: crates/server/src/api.rs:250-306,342-369,581-586,617-622,927-934; crates/server/src/lib.rs:239; packaging/docker/compose.yml:32-38; packaging/unraid/bindiggity.xml:15; crates/desktop/src/main.rs:139-141
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: off_runtime takes 1 of 128 global HANDLERS permits before Json body extraction on 13 older routes (e.g., bootstrap, login, query) with no body timeout (axum::serve sets no timer). Unraid exposes port 8765 directly; bundled Caddy sets no body buffering; nginx buffers by default. Confirmed by C->D cross-check.
+- Limitations: Static analysis; live 128-connection slow-body test through Caddy/Unraid not run.
+
+### E-084: crates/engine/src/catalog/hand_made_sets.rs:17-26,308-350
+- Class: E2
+- Source: crates/engine/src/catalog/hand_made_sets.rs:17-26,308-350; crates/server/src/api.rs:2548-2550
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: sets_of_file duplicates the incomplete direct-only policy filter (omitting predicate/source rules and exceptions) and the route adds no visibility check. Returns set ID, title, type, origin, count, and position (no filenames/content). Confirmed by C->D cross-check.
+- Limitations: Static SQL/route inspection; not executed against a catalog.
+
+### E-085: crates/media-worker/src/linux.rs:215-246,304-328
+- Class: E2
+- Source: crates/media-worker/src/linux.rs:215-246,304-328; crates/desktop/src/worker_linux.rs:39-46; packaging/docker/Dockerfile:76; packaging/linux/bindiggity.service:8
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: Linux TOOL seccomp allowlist permits SYS_prlimit64 without an arg0 == 0 argument filter while worker shares UID with server (PID 1 in container, user processes on native Linux). Enables DoS (lowering limits), not file/memory access. Image BASE list excludes prlimit64. Narrowed by C->D cross-check.
+- Limitations: Static seccomp filter inspection; same-UID prlimit64 kernel rule not executed live.
+
+### E-086: crates/engine/src/storage/credentials.rs:252-285,363-393
+- Class: E2
+- Source: crates/engine/src/storage/credentials.rs:252-285,363-393; crates/engine/src/storage/private_root.rs:85-98
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: write_vault creates runtime/.providers-<uuid>.tmp removed only on returned errors; no startup cleanup exists (unlike .root-*.tmp), and enabling encryption rewrites only the main vault.
+- Limitations: Static inspection; power-loss leftover not simulated.
+
+### E-087: crates/server/src/auth.rs:13,315-329,394-415,585-589,699-743
+- Class: E2
+- Source: crates/server/src/auth.rs:13,315-329,394-415,585-589,699-743; packaging/linux/bindiggity:43,65; docs/SECURITY_MODEL.md:13,22; crates/desktop/src/shell/view.rs:154-160,200
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: In browser mode (including native Linux default; excluding Windows WebView2 window), bindiggity_session is shared across 127.0.0.1 ports per RFC 6265 s8.5, auth_status returns CSRF token to cookie holders, and loopback sessions intentionally lack expiry. Narrowed by C->D cross-check.
+- Limitations: Browser cookie sharing reasoned from RFC 6265; not executed live.
+
+### E-088: Windows host ACL query on BinDiggity.MediaWorker AppContainer profile
+- Class: E1
+- Source: Windows host ACL query on BinDiggity.MediaWorker AppContainer profile; crates/desktop/src/worker_windows.rs:104-167,180-205,289-314; docs/SECURITY_MODEL.md:24
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Windows 11 x86-64 host read-only ACL query
+- Command: read-only host permission query
+- Result: Live permission check confirmed the shared persistent AppContainer profile folder exists on this Windows host granting full inherited access to the BinDiggity.MediaWorker SID. Job object does not cap disk use or UI access.
+- Limitations: No confined write attempt executed; cross-worker interference unverified.
+
+### E-089: crates/desktop/src/shell/mod.rs:73-98,183-239
+- Class: E2
+- Source: crates/desktop/src/shell/mod.rs:73-98,183-239; crates/desktop/src/shell/tray.rs:64-111
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: Instance mutex is claimed before folder selection/browser startup while tray contact window is created last; second start gives up after 5s writing to stderr (hidden in GUI build). --quit returns 0 early when running process handle cannot be opened.
+- Limitations: Static control-flow inspection; slow-start GUI interaction not executed.
+
+### E-090: Exhaustive HTTP route audit & sandbox/crypto review (Deep-Dive D)
+- Class: E2
+- Source: Exhaustive HTTP route audit & sandbox/crypto review (Deep-Dive D); crates/server/src/api.rs; crates/engine/src/storage/credentials.rs; crates/video-job/src/lib.rs
+- Revision: 3e36ea4
+- Date: 2026-12-26
+- Environment: Static inspection (Claude Code Opus 5.6 deep-dive + cross-check)
+- Command: none
+- Result: Deep-dive D verified every /api/v1 route group has session and Origin+CSRF checks on writes (zero missing auth/CSRF routes), confirmed clean Linux/Windows sandbox launchers, vault ChaCha20-Poly1305 crypto, typed FFmpeg args, and image decode limits. Minor notes D-E-068..D-E-072 (Sec-Fetch-Site GET, missing no-store on crawls/estimate, playback inspection slots, WebView2 reload backoff, key-file perms/zeroize).
+- Limitations: Static inspection only; probe.rs and playback.rs not read line by line; live proxy/WebView2/kernel testing unavailable.

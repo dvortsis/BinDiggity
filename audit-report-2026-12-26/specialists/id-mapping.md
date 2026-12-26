@@ -52,4 +52,45 @@
 | F-048 | P3 | 11 | validation_gap | before_release | A-F-008 | React duplicate-key warnings (`301`, `302`) in `App.test.tsx` need component stack triage and deduplication |
 | F-049 | P3 | 12 | validation_gap | before_release | A-F-012 | Live browser/WebView2 WCAG 2.2 AA accessibility and deterministic frontend test-storage setup unverified |
 
-Note: Final count (post-Phase 4) = **0 P0, 17 P1, 28 P2, 4 P3 = 49 unique reconciled findings** (`F-001`..`F-049`).
+## Phase 5 Deep-Dive Blind-Spot Addendum (Claude Code Opus 5.6, Baseline `3e36ea4`)
+
+| Final ID | Severity | Primary Area | Type | Disposition | Temp Source ID(s) | Cross-Check Outcome | Short Title |
+|---|---|---|---|---|---|---|---|
+| F-050 | P2 | 27 | defect | fix_now | B-F-017 | A->B severity_adjusted (P1->P2) | Crafted RAR5 header chain causes infinite loop in `inspect_rar5` (blocking pool thread) |
+| F-051 | P2 | 06 | defect | before_release | B-F-018 | A->B confirmed | ~488+ enabled predicate rules exceed SQLite 1,000 expression depth |
+| F-052 | P3 | 06 | defect | before_release | B-F-019 | A->B severity_adjusted (P2->P3) | Archive passwords outlive files (`WithoutTriggers`); rejoin drops password link |
+| F-053 | P2 | 06 | defect | before_release | B-F-020 | A->B confirmed | Manual prune marks unfinished (`partial`/`unresolved`) crawl ranges as `pruned` |
+| F-054 | P2 | 06 | defect | before_release | B-F-021 | A->B confirmed | Runtime RocksDB `message-index` corruption blocks ingestion instead of rebuilding |
+| F-055 | P2 | 09 | optimization | before_release | B-F-022 | A->B narrowed | Manual prune holds writer lock for preview; full FTS rebuild for any deletion > 0 |
+| F-056 | P3 | 09 | design_risk | planned | B-F-023 | Self-reviewed | `message-index` catch-up runs 50k batches inside caller's `IMMEDIATE` write tx |
+| F-057 | P3 | 21 | defect | before_release | B-F-024 | Self-reviewed | Newsgroup-scoped watches leave `honor=false`, missing NZB-only files |
+| F-058 | P3 | 06 | defect | before_release | B-F-025; A-F-021 | D->A confirmed (A-F-021 P4) | Manual prune leaves `source_observation`/`membership` rules & exceptions; `location_id` lacks floor |
+| F-059 | P3 | 06 | defect | planned | B-F-026 | Self-reviewed | Posted-size cache keeps stale size when `segment_id` reused before next list |
+| F-060 | P3 | 09 | optimization | planned | B-F-027 | Self-reviewed | `scope_new_count` and `provider_contribution_stats` scan whole tables |
+| F-061 | P2 | 20 | defect | before_release | C-F-016 | B->C confirmed | Deleting copies BLAKE3-hashes all copies while holding global locks (twice on Unix) |
+| F-062 | P3 | 24 | defect | before_release | C-F-017 | B->C severity_adjusted (P2->P3) | Job whose end-state write fails twice stays `running` until cancelled/requeued/restarted |
+| F-063 | P3 | 25 | defect | before_release | C-F-018 | B->C severity_adjusted (P2->P3) | Catalog `finish` failure turns published file into false `ExternalFileConflict` on retry |
+| F-064 | P3 | 20 | defect | planned | C-F-019 | B->C confirmed | Crawl can delete its own expired leases (>600s + claim before commit) |
+| F-065 | P3 | 22 | defect | planned | C-F-020 | B->C narrowed | `publish_stage` discards `partial` resume record on transient `staging` failures |
+| F-066 | P3 | 24 | design_risk | planned | C-F-021 | Self-reviewed | Long-lived background loops neither restarted nor reported when they die |
+| F-067 | P3 | 18 | defect | planned | C-F-022 | Self-reviewed | Console/Docker shutdown has unbounded waits before/after timeouts |
+| F-068 | P3 | 20 | defect | planned | C-F-023 | Self-reviewed | Compaction `hold` can miss an in-progress claim or just-claimed grouping job |
+| F-069 | P4 | 21 | defect | planned | C-F-024 | Self-reviewed | Aggregate waiter can decrement replacement run's counter and wrap |
+| F-070 | P2 | 07 | security_privacy_risk | before_release | D-F-015 | C->D confirmed | Slow unauthenticated bodies on 13 older JSON routes exhaust 128 `HANDLERS` permits |
+| F-071 | P3 | 07 | security_privacy_risk | fix_now | D-F-016 | C->D confirmed | `GET /files/{id}/sets` omits predicate/source rules and exceptions (sibling of `F-013`) |
+| F-072 | P3 | 07 | security_privacy_risk | before_release | D-F-017 | C->D narrowed | Linux FFmpeg `TOOL` seccomp permits `SYS_prlimit64` without `arg0==0` (same-UID DoS) |
+| F-073 | P4 | 07 | security_privacy_risk | planned | D-F-018 | Self-reviewed | Crash-leftover plaintext `.providers-*.tmp` survives enabling vault encryption |
+| F-074 | P3 | 07 | security_privacy_risk | planned | D-F-019 | C->D narrowed | Loopback `bindiggity_session` shared across `127.0.0.1` ports in browser mode |
+| F-075 | P4 | 07 | security_privacy_risk | planned | D-F-020 | Self-reviewed | Windows workers share one persistent writable AppContainer profile folder (E1 ACL) |
+| F-076 | P4 | 39 | defect | planned | D-F-021 | Self-reviewed | `BinDiggity.exe` second start fails silently after 5s; `--quit` can return 0 early |
+| F-077 | P3 | 24 | defect | before_release | A-F-013 | D->A severity_adjusted (P2->P3) | Automatic downloads discard filename+extension to `file_{id}.bin` |
+| F-078 | P2 | 16 | defect | before_release | A-F-014 | D->A narrowed | `add_exception` accepts ineffective rule/exception pairs and unverified targets |
+| F-079 | P4 | 07 | security_privacy_risk | planned | A-F-015 | D->A narrowed + adjusted (P3->P4) | Idle detached viewer ignores permanently closed SSE stream |
+| F-080 | P3 | 20 | defect | before_release | A-F-016 | Self-reviewed | Abandoned seek still takes over playback (`seekGeneration` skipped) |
+| F-081 | P3 | 20 | defect | before_release | A-F-017 | Self-reviewed | Cut-off stream recovery leaves video paused (`pause` before `ended`) |
+| F-082 | P3 | 11 | defect | before_release | A-F-018 | Self-reviewed | Inline preview drawer keeps playing under viewer; converted streams evict each other |
+| F-083 | P3 | 14 | defect | planned | A-F-019 | Self-reviewed | Watches on a set or set tag miss files that join later |
+| F-084 | P3 | 19 | design_risk | planned | A-F-020 | Self-reviewed | Watch evaluation starves later watches and 120s seed blocks upkeep/shutdown |
+| F-085 | P4 | 20 | unexpected_gap | planned | A-F-022 | Self-reviewed | Prefetch scope outlives viewer and ignores `generation` field |
+
+Note: Final reconciled total = **0 P0, 17 P1, 36 P2, 26 P3, 6 P4 = 85 unique findings** (`F-001`..`F-085`; **64 mandatory**, **21 planned**).
