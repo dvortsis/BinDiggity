@@ -502,6 +502,20 @@ fn a_start_opens_no_folder_for_finished_files_but_clears_their_leftovers() {
     let _ = fs::remove_dir_all(parent);
 }
 
+#[test]
+fn copies_of_the_provider_accounts_left_by_a_crash_are_removed() {
+    let dir = unique_temp_dir("stale_accounts");
+    let root = dir.join("root");
+    drop(PrivateRootManager::open(&root).unwrap());
+    let stale = root.join("runtime/.providers-0123.tmp");
+    let other = root.join("runtime/notes.tmp");
+    fs::write(&stale, "secret").unwrap();
+    fs::write(&other, "kept").unwrap();
+    drop(PrivateRootManager::open(&root).unwrap());
+    assert!(!stale.exists() && other.exists());
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// The catalog could not be written after the file had got its name, or the application stopped.
 #[test]
 fn a_new_try_finishes_an_interrupted_publication() {

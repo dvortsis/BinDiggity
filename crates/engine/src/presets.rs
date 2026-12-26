@@ -110,7 +110,14 @@ pub fn safe_name(text: &str) -> Option<String> {
         })
         .collect();
     let trim = |s: &str| s.trim_start().trim_end_matches(['.', ' ']).to_owned();
-    let mut name = trim(cut(&trim(&replaced), MAX_NAME_BYTES - 1));
+    let whole = trim(&replaced);
+    // The extension of a name that is too long tells what is in the file.
+    let ending = match whole.rfind('.') {
+        Some(at) if whole.len() >= MAX_NAME_BYTES && whole.len() - at <= 16 => &whole[at..],
+        _ => "",
+    };
+    let stem = &whole[..whole.len() - ending.len()];
+    let mut name = trim(cut(stem, MAX_NAME_BYTES - 1 - ending.len())) + ending;
     if name.chars().all(|c| c == '.' || c == '_') {
         return None;
     }
@@ -550,6 +557,11 @@ mod tests {
             assert_eq!(safe_name(raw).as_deref(), safe, "{raw:?}");
         }
         assert!(safe_name(&"é".repeat(400)).unwrap().len() <= MAX_NAME_BYTES);
+        let long = safe_name(&format!("{}.part01.rar", "é".repeat(400))).unwrap();
+        assert!(
+            long.len() <= MAX_NAME_BYTES && long.ends_with("é.rar"),
+            "{long}"
+        );
     }
 
     #[test]

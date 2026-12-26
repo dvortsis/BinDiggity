@@ -154,10 +154,10 @@ impl MediaCoordinator {
         let engine = self.playback_engine().ok_or_else(|| {
             ContractError::MandatorySandboxUnavailable("no sandboxed video tools attached".into())
         })?;
-        // The permit is dropped with this future, when nobody waits for the picture any more.
-        let _slot = self
-            .stills
-            .acquire()
+        // While it fetches, the permit is dropped with this future when nobody waits for the
+        // picture any more. The video tool can't be stopped, so then it keeps the permit.
+        let slot = Arc::clone(&self.stills)
+            .acquire_owned()
             .await
             .map_err(|e| ContractError::Persistence(e.to_string()))?;
         let (input, complete) = self
@@ -169,6 +169,7 @@ impl MediaCoordinator {
                 }
             })?;
         blocking(move || {
+            let _slot = slot;
             let still = make_still(&*engine, &input, complete);
             drop(input);
             engine.drop_unused_copies();

@@ -1985,3 +1985,32 @@ fn a_panic_in_the_middle_of_a_write_undoes_it_and_stops_no_later_one() {
     assert_eq!(store.list().unwrap().len(), 2);
     fx.cleanup();
 }
+
+#[test]
+fn deleting_the_downloads_of_a_group_needs_no_other_choice() {
+    use crate::catalog::test_support::add_file;
+    use bindiggity_contracts::GroupId;
+    let fx = Fixture::new("group_downloads");
+    let cat = &fx.catalog;
+    for id in 1..=4 {
+        add_file(cat, id, "photos", &format!("{id}.jpg"));
+    }
+    let sql = "INSERT INTO local_copies(local_copy_id,file_id,managed_rel_path,blake3_hex,byte_size,state,verified_at_utc)
+        VALUES(1,1,'downloads/1','00',1,'finalized',0),(2,2,'downloads/2','00',1,'finalized',0);";
+    cat.lock().unwrap().conn.execute_batch(sql).unwrap();
+    // This file is downloaded and also bookmarked.
+    cat.upsert_bookmark("file", 2, "saved", None).unwrap();
+    let copies = |copies: &[crate::catalog::LocalCopyRow]| -> Vec<i64> {
+        copies.iter().map(|copy| copy.local_copy_id).collect()
+    };
+    assert_eq!(copies(&cat.group_copies(GroupId(1)).unwrap()), [1, 2]);
+    let mut deleted = Vec::new();
+    cat.execute_group_removal_checked(GroupId(1), false, true, |found| {
+        deleted = copies(found);
+        Ok(Vec::new())
+    })
+    .unwrap();
+    assert_eq!(deleted, [1]);
+    assert_eq!(count(cat, "SELECT sum(file_id) FROM files"), 2);
+    fx.cleanup();
+}
