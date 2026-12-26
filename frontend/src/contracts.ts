@@ -328,7 +328,7 @@ export interface GroupRemovalOutcomeDto {
   meta: QueryPublicationMeta;
 }
 
-export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "subject_pattern" | "file_pattern" | "date_day" | "date_month" |
+export type FacetDimension = "content_type" | "extension" | "group_name" | "sender" | "subject_pattern" | "subject_start" | "file_pattern" | "date_day" | "date_month" |
   "age_bucket" | "size_bucket" | "completeness" | "availability" | "set_status" | "set_tag" | MediaGroupKey;
 
 /** The size of many files. */
@@ -431,7 +431,7 @@ export const MEDIA_GROUP_KEYS = ["resolution_bucket", "duration_bucket", "aspect
 export type MediaGroupKey = typeof MEDIA_GROUP_KEYS[number];
 
 export const THREAD_GROUP_KEYS = ["group_name", "content_type", "extension", "sender", "release_set",
-  "subject_pattern", "file_pattern", "date_day", "date_month", "age_bucket", "size_bucket", "completeness", "availability", "set_tag", ...MEDIA_GROUP_KEYS] as const;
+  "subject_pattern", "subject_start", "file_pattern", "date_day", "date_month", "age_bucket", "size_bucket", "completeness", "availability", "set_tag", ...MEDIA_GROUP_KEYS] as const;
 export type ThreadGroupKey = typeof THREAD_GROUP_KEYS[number];
 export type ThreadSortBy = "count" | "label" | "latest_date" | "total_bytes";
 

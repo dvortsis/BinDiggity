@@ -164,8 +164,10 @@ fn read_outside_name(subject: &str, filename: Option<&str>) -> SubjectParts {
     let mut kept = String::with_capacity(text.len());
     let mut rest = text.as_str();
     while let Some(next) = rest.chars().next() {
-        let starts = !next.is_ascii_digit()
-            || !kept.ends_with(|c: char| c.is_alphanumeric() || c == '/' || c == '-');
+        // Any other character begins no counter.
+        let starts = matches!(next, '[' | '(')
+            || (next.is_ascii_digit()
+                && !kept.ends_with(|c: char| c.is_alphanumeric() || c == '/' || c == '-'));
         if starts && let Some((length, index, total)) = counter(rest) {
             parts.counter = Some((index.to_owned(), total.to_owned()));
             let name_follows = drop_counter_word(&mut kept, !next.is_ascii_digit());
@@ -336,26 +338,22 @@ fn filename_pattern(filename: &str) -> String {
 
 /// The start and end of the first number in `text`. A random word counts as one.
 fn first_number(text: &str) -> Option<(usize, usize)> {
-    let mut at = 0;
-    while let Some(skipped) = text[at..].find(char::is_alphanumeric) {
-        at += skipped;
-        let word = &text[at..];
-        let word = &word[..word
-            .find(|c: char| !c.is_alphanumeric())
-            .unwrap_or(word.len())];
-        if is_random(word, 8) {
-            return Some((at, at + word.len()));
-        }
-        if let Some(digit) = word.find(|c: char| c.is_ascii_digit()) {
-            let digits = &word[digit..];
-            let length = digits
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(digits.len());
-            return Some((at + digit, at + digit + length));
-        }
-        at += word.len();
+    let digit = text.bytes().position(|b| b.is_ascii_digit())?;
+    let start = text[..digit]
+        .rfind(|c: char| !c.is_alphanumeric())
+        .map_or(0, |at| {
+            at + text[at..].chars().next().map_or(0, char::len_utf8)
+        });
+    let word = &text[start..];
+    let word = &word[..word
+        .find(|c: char| !c.is_alphanumeric())
+        .unwrap_or(word.len())];
+    if is_random(word, 8) {
+        return Some((start, start + word.len()));
     }
-    None
+    let digits = &text.as_bytes()[digit..];
+    let length = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    Some((digit, digit + length))
 }
 
 /// Takes off what `text` ends with before its number: separators, an opened bracket, and a word
@@ -389,7 +387,7 @@ fn before_number(text: &str) -> Option<&str> {
         let (start, end) = (from + start, from + end);
         let (before, after) = (&text[..start], &text[end..]);
         let name = before.trim_end_matches('-');
-        let short_name = name.chars().count() <= 2
+        let short_name = name.chars().nth(2).is_none()
             && name.chars().all(char::is_alphabetic)
             && (before.len() > name.len() || !after.starts_with(char::is_alphanumeric));
         // `3d models` begins with a number that is part of a word.
@@ -442,6 +440,114 @@ pub fn subject_pattern(subject: Option<&str>, filename: Option<&str>) -> Option<
         .filter(|name| first_number(crate::passwords::release_stem(name)).is_some())
         .and_then(name_before_number)
         .or_else(|| subject_title(subject, filename))
+}
+
+/// Words that say nothing about what a post shows, so that they don't count as one of the two
+/// words of `subject_start`.
+fn is_filler_word(word: &str) -> bool {
+    matches!(
+        word,
+        "an" | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "attn"
+            | "by"
+            | "das"
+            | "de"
+            | "der"
+            | "des"
+            | "die"
+            | "du"
+            | "el"
+            | "et"
+            | "fill"
+            | "for"
+            | "from"
+            | "in"
+            | "is"
+            | "it"
+            | "la"
+            | "las"
+            | "le"
+            | "les"
+            | "los"
+            | "misc"
+            | "mit"
+            | "more"
+            | "my"
+            | "new"
+            | "of"
+            | "on"
+            | "or"
+            | "our"
+            | "repost"
+            | "req"
+            | "request"
+            | "reup"
+            | "some"
+            | "the"
+            | "this"
+            | "to"
+            | "und"
+            | "various"
+            | "von"
+            | "with"
+            | "you"
+            | "your"
+    )
+}
+
+/// The words of `text` up to the second one that says something, in lower case and with single
+/// spaces, so that `Harbour.Walk.dusk` and `harbour walk - dawn` give the same.
+fn first_two_words(text: &str) -> Option<String> {
+    let mut words = String::with_capacity(text.len());
+    let (mut end, mut found) = (0, 0);
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        let start = words.len();
+        words.push_str(&word.to_lowercase());
+        let word = &words[start..];
+        let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+        let says_something = word.contains(|c: char| c.is_numeric())
+            || (!word.is_ascii() && letters > 0)
+            || (letters >= 2
+                && !is_filler_word(word)
+                && !super::generic(word)
+                && !from_camera(word));
+        if says_something {
+            end = words.len();
+            found += 1;
+        }
+        if found == 2 {
+            break;
+        }
+    }
+    words.truncate(end);
+    (found > 0).then_some(words)
+}
+
+/// What several subject patterns have in common: their first two words. It joins `harbour.walk`,
+/// `Harbour Walk - dusk` and `harbour_walk_extras`.
+///
+/// It depends on nothing but this file. So a group is the same in every list and at any time
+/// during a crawl, and an action on it gets exactly the files that it shows.
+pub fn subject_start(subject: Option<&str>, filename: Option<&str>) -> Option<String> {
+    let title = subject.map(|s| read(s, filename).title).unwrap_or_default();
+    let start = if title.is_empty() {
+        filename
+            .and_then(name_before_number)
+            .and_then(|name| first_two_words(&name))
+    } else {
+        let title = without_reply_prefix(&title);
+        first_two_words(before_number(title).unwrap_or(title))
+    };
+    start.or_else(|| subject_pattern(subject, filename))
 }
 
 /// Words that cameras and phone apps put before the number of a picture or video, besides those
@@ -701,6 +807,50 @@ mod tests {
                 "{subject}"
             );
         }
+    }
+
+    #[test]
+    fn a_subject_start_joins_patterns_with_the_same_first_two_words() {
+        let start = |subject: &str| subject_start(Some(subject), None);
+        for subject in [
+            "Harbour Walk",
+            "harbour.walk.dusk 12",
+            "Harbour_Walk_extras [3/12]",
+            "harbour walk - at dawn part 3",
+            "Re: Harbour Walk 2019",
+            "HARBOUR (walk) new pics",
+        ] {
+            assert_eq!(start(subject).as_deref(), Some("harbour walk"), "{subject}");
+        }
+        for (subject, expected) in [
+            ("harbour view 3", "harbour view"),
+            ("harbour 3", "harbour"),
+            // Words that say little don't count, but stay where they are.
+            ("The best of the harbour 4", "the best of the harbour"),
+            ("harbour new pics 4", "harbour"),
+            ("F-104 Starfighter museum 12", "f 104 starfighter"),
+            (
+                "Caf\u{e9} \u{65c5}\u{884c} blue 12",
+                "caf\u{e9} \u{65c5}\u{884c}",
+            ),
+            // Nothing is left to compare, so it is the subject pattern.
+            ("the pics 12", "the pics"),
+            ("x 12", "x"),
+        ] {
+            assert_eq!(start(subject).as_deref(), Some(expected), "{subject}");
+        }
+        // Subjects that only name the file.
+        let named = |name: &str| subject_start(Some(&format!("\"{name}\" yenc")), Some(name));
+        for (name, expected) in [
+            ("Harbour.Walk.dusk.012.jpg", "harbour walk"),
+            ("harbour.walk.jpg", "harbour walk"),
+            ("station.jpg", "station"),
+            ("IMG_0012.jpg", "img"),
+            ("123.jpg", "#.jpg"),
+        ] {
+            assert_eq!(named(name).as_deref(), Some(expected), "{name}");
+        }
+        assert_eq!(subject_start(None, None), None);
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub(super) enum Grouping {
     SetStatus,
     ReleaseSet,
     SubjectPattern,
+    SubjectStart,
     FilePattern,
 }
 
@@ -453,6 +454,7 @@ impl Population {
             }
             Age | Size | Resolution | Duration => self.range_expression(key),
             SubjectPattern => "subject_pattern(f.normalized_subject,f.display_filename)".into(),
+            SubjectStart => "subject_start(f.normalized_subject,f.display_filename)".into(),
             FilePattern => "file_pattern(f.normalized_subject,f.display_filename)".into(),
         }
     }

@@ -196,7 +196,10 @@ impl Held for GroupedList {
 fn joins_singles(key: ThreadGroupKey) -> bool {
     matches!(
         key,
-        ThreadGroupKey::Sender | ThreadGroupKey::SubjectPattern | ThreadGroupKey::FilePattern
+        ThreadGroupKey::Sender
+            | ThreadGroupKey::SubjectPattern
+            | ThreadGroupKey::SubjectStart
+            | ThreadGroupKey::FilePattern
     )
 }
 

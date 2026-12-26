@@ -415,6 +415,52 @@ fn files_are_grouped_by_their_names_and_camera_names_by_their_subject() {
 }
 
 #[test]
+fn the_first_two_words_join_subjects_and_hold_all_their_files() {
+    let (fx, _, _) = catalog(300);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET display_filename=file_id||'.jpg',normalized_subject=CASE file_id%4
+            WHEN 0 THEN 'harbour.walk.dusk ' WHEN 1 THEN 'harbour walk - extras '
+            WHEN 2 THEN 'harbour walk ' ELSE 'harbour view ' END||file_id;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let ast = ast(QueryScope::FollowedGroups, vec![], 50);
+    let options = by(&[ThreadGroupKey::SubjectStart, ThreadGroupKey::SubjectPattern]);
+    let found = walk(cat, &ast, &options);
+    let headings = |depth: usize| {
+        let mut named: Vec<_> = (found.iter())
+            .filter(|(h, _)| h.path.len() == depth)
+            .map(|(h, _)| (h.label.as_str(), h.file_count))
+            .collect();
+        named.sort();
+        named
+    };
+    let outer = headings(1);
+    assert_eq!([outer[0].0, outer[1].0], ["harbour view", "harbour walk"]);
+    assert_eq!(outer.len(), 2);
+    let inner = headings(2);
+    assert_eq!(inner.len(), 4);
+    assert_eq!(
+        inner.iter().map(|g| g.1).sum::<u64>(),
+        outer[0].1 + outer[1].1
+    );
+    // The same group as a filter, and for an action on all of its files.
+    let only = GroupedOptions {
+        within: vec![ThreadPathSegment {
+            key: ThreadGroupKey::SubjectStart,
+            value: Some("harbour walk".into()),
+            set_id: None,
+        }],
+        ..Default::default()
+    };
+    let page = cat.browse_grouped(request(&ast), &only).unwrap();
+    assert_eq!(page.total, outer[1].1);
+    let files = cat.grouped_files(request(&ast), &only, &[]).unwrap();
+    assert_eq!(files.unwrap().len() as u64, outer[1].1);
+}
+
+#[test]
 fn the_files_of_a_branch_of_the_threaded_view_can_be_read_at_once() {
     let (fx, _, _) = catalog(400);
     let cat = &fx.catalog;

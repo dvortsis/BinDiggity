@@ -18,7 +18,7 @@ import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { Skeleton } from "./Skeleton";
 
 const dimensions: Record<FacetDimension, string> = {
-  sender: "Sender", subject_pattern: "Subject pattern", file_pattern: "File pattern", group_name: "Newsgroup", date_day: "Date", date_month: "Month",
+  sender: "Sender", subject_pattern: "Subject up to number", subject_start: "Subject, first two words", file_pattern: "File pattern", group_name: "Newsgroup", date_day: "Date", date_month: "Month",
   extension: "Extension", content_type: "File type", size_bucket: "Size", age_bucket: "Age", completeness: "Completeness",
   availability: "Availability", set_tag: "Set tag", set_status: "Set status", ...MEDIA_GROUP_LABELS,
 };
@@ -31,7 +31,7 @@ export function bucketLabel(key: string, bucket: { value: string | null; label: 
 }
 
 /** What the values of each attribute are called, for the line that counts them. */
-export const VALUES: Partial<Record<FacetDimension, [string, string]>> = { sender: ["sender", "senders"], subject_pattern: ["subject", "subjects"], file_pattern: ["file name", "file names"], group_name: ["newsgroup", "newsgroups"],
+export const VALUES: Partial<Record<FacetDimension, [string, string]>> = { sender: ["sender", "senders"], subject_pattern: ["subject", "subjects"], subject_start: ["subject start", "subject starts"], file_pattern: ["file name", "file names"], group_name: ["newsgroup", "newsgroups"],
   date_day: ["day", "days"], date_month: ["month", "months"], extension: ["extension", "extensions"], set_tag: ["tag", "tags"] };
 const ORDERS = [
   { id: "most", label: "Most files", sort_by: "count", ascending: false }, { id: "largest", label: "Largest", sort_by: "total_bytes", ascending: false },
@@ -227,7 +227,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   }
   const subjects = dimension === "subject_pattern";
   /** A pattern is no filter, but the list can be limited to exactly its files. */
-  const pattern = subjects || dimension === "file_pattern" ? dimension : null;
+  const pattern = subjects || dimension === "subject_start" || dimension === "file_pattern" ? dimension : null;
   function showOnly(bucket: FacetBucketDto) {
     if (pattern) onQueryChange(withinGroup(query, { key: pattern, value: bucket.value, set_id: null, label: bucket.label })); else filter([bucket]);
   }

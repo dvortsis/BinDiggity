@@ -3,7 +3,7 @@
 
 mod subject;
 
-pub use subject::{file_pattern, shared_names, subject_pattern, subject_title};
+pub use subject::{file_pattern, shared_names, subject_pattern, subject_start, subject_title};
 
 use bindiggity_contracts::FileId;
 use std::cmp::Ordering;
