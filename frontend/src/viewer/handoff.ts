@@ -40,3 +40,18 @@ export function viewerIdFromLocation(location: Pick<Location, "pathname" | "hash
   if (location.pathname !== "/viewer") return null;
   return /^#[0-9a-f]{32}$/.test(location.hash) ? location.hash.slice(1) : "";
 }
+
+/** The video that plays in the preview pane. There is one pane. */
+let pane: { fileId: DecimalId; position: () => PlaybackPosition | undefined; stop: () => void } | null = null;
+export function holdPane(player: NonNullable<typeof pane>) {
+  pane = player;
+  return () => { if (pane === player) pane = null; };
+}
+/** Stops the video in the preview pane, because a viewer opens. Returns where it was if it is this file. */
+export function takeOverPane(fileId: DecimalId): PlaybackPosition | undefined {
+  const player = pane;
+  pane = null;
+  const at = player?.fileId === fileId ? player.position() : undefined;
+  player?.stop();
+  return at;
+}

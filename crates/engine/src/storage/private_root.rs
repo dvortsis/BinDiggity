@@ -97,6 +97,20 @@ impl PrivateRootManager {
                 directory.remove(name)?;
             }
         }
+        // A crash while the provider accounts were saved leaves a copy of them, and one from
+        // before a vault key was set is not encrypted.
+        let runtime = directory.child("runtime", false)?;
+        for entry in std::fs::read_dir(path.join("runtime")).map_err(persist)? {
+            let entry = entry.map_err(persist)?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && name.starts_with(".providers-")
+                && name.ends_with(".tmp")
+                && entry.file_type().map_err(persist)?.is_file()
+            {
+                runtime.remove(name)?;
+            }
+        }
         let marker = match directory.leaf(Self::MARKER, OpenMode::Read)? {
             None => directory.leaf(Self::LEGACY_MARKER, OpenMode::Read)?,
             primary => primary,

@@ -14,7 +14,7 @@ import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "
 import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { useViews } from "./components/views";
-import { announceReconnected, refreshedText } from "./components/connection";
+import { announceReconnected, refreshedText, STREAM_RESTART_MS } from "./components/connection";
 import { useRefreshable, useViewRefresh } from "./components/viewRefresh";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { DownloadLocationProvider } from "./components/SavedFiles";
@@ -22,10 +22,10 @@ import { ContextMenuHost } from "./components/contextMenu";
 import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
 import { segments } from "./components/grouping";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
-import { MediaViewerDialog } from "./components/MediaViewerDialog";
+import { MediaViewerDialog, savedEnd } from "./components/MediaViewerDialog";
 import { fileName } from "./components/FileDetails";
 import { DetachedViewer } from "./viewer/DetachedViewer";
-import { viewerIdFromLocation, type ViewerState } from "./viewer/handoff";
+import { takeOverPane, viewerIdFromLocation, type ViewerState } from "./viewer/handoff";
 import { useDetachedWindows } from "./viewer/useDetachedWindows";
 import { NewsgroupsView } from "./components/NewsgroupsView";
 import { NzbDropTarget } from "./components/NzbDropTarget";
@@ -47,11 +47,16 @@ export { SLIDESHOW_INTERVAL_MS } from "./components/MediaViewerDialog";
 export interface AppProps { client?: ApiClient; autoLoad?: boolean }
 
 /** Wait before live updates are asked for again when the browser gave up on them. */
-const STREAM_RESTART_MS = 5000;
 /** How long the answer to "Refresh providers" stays at the top. */
 const REFRESH_NOTE_MS = 10_000;
 
 const threadStorageKey = "bindiggity.threadLevels";
+
+/** The files to move through in the viewer: those given, or only this one. */
+function filesAround(file: FileRowDto, sequence?: readonly FileRowDto[]) {
+  const index = sequence?.findIndex(f => f.file_id === file.file_id) ?? -1;
+  return index < 0 ? { sequence: [file], index: 0 } : { sequence: sequence!, index };
+}
 
 function readThreadLevels(config: unknown): ThreadLevelSpec[] | null {
   if (typeof config === "string") {
@@ -422,6 +427,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     events.addEventListener("automation_updated", refreshSwitches);
     events.addEventListener("catalog_updated", markCatalogUpdated);
     events.addEventListener("policy_updated", markCatalogUpdated);
+    events.addEventListener("file_blocked", markCatalogUpdated);
     events.addEventListener("provider_usage_updated", () => setUsageRevision(n => n + 1));
     const watchesChanged = () => { setWatchRevision(n => n + 1); void refreshWatches(); };
     events.addEventListener("watch_matches", event => {
@@ -539,7 +545,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     try { if (!(await client.getAuthStatus()).authenticated) onExpired(); }
     catch (err) { setStatus(errorText(err, "Session check failed.")); }
   }
-  function openViewer(file: FileRowDto, sequence?: readonly FileRowDto[], setId?: DecimalId) { setViewer({ file, sequence, setId }); }
+  function openViewer(file: FileRowDto, sequence?: readonly FileRowDto[], setId?: DecimalId) {
+    const position = takeOverPane(file.file_id);
+    setViewer({ file, sequence, setId, resume: position && { ...filesAround(file, sequence), setId, end: savedEnd(), position } });
+  }
   function inspect(next: InspectorItem) { setItem(next); setInspectorOpen(true); }
   function inspectSet(id: DecimalId, file?: DecimalId) {
     setSetStart(file === undefined ? null : { set: id, file });
@@ -592,8 +601,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       if (how === "pane") { uncover(); if (!browsing) navigate("discover"); inspect(file); }
       else if (how === "download") await downloadFile({ client, onStatus: setStatus }, file);
       else if (how === "window") {
-        const files = sequence?.some(f => f.file_id === file.file_id) ? sequence : [file];
-        const opened = await detach({ sequence: files, index: files.findIndex(f => f.file_id === file.file_id), setId, end: "stop" });
+        const opened = await detach({ ...filesAround(file, sequence), setId, end: "stop", position: takeOverPane(file.file_id) });
         if (!opened) { setStatus("The separate window did not open. Allow pop-ups for this address, then try again."); openViewer(file, sequence, setId); }
       } else { setViewerDocked(how === "corner"); openViewer(file, sequence, setId); }
     } catch (err) { setStatus(errorText(err, `Could not open ${fileName(file)}.`)); }

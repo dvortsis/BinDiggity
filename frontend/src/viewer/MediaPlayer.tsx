@@ -277,6 +277,8 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
     wanted.current.time = bounded;
     // Reuse what this stream already holds before asking for a new one.
     if (v && bounded >= from && bufferedAhead(v.buffered, bounded - from) > 0) {
+      // An answer to an earlier seek must not take over any more.
+      seekGeneration.current++;
       window.clearTimeout(scrub.current); setTarget(null); v.currentTime = bounded - from; return;
     }
     if (v && !v.paused) wanted.current.playing = true;
@@ -344,14 +346,20 @@ function VideoStage({ client, file, initial, autoPlay, onSessionCheck, onEnded, 
       onSeeking={() => { underway.current = false; setStatus("seeking"); }}
       onSeeked={e => { setNow(e.currentTarget.currentTime + base); setStatus(e.currentTarget.paused ? "paused" : "playing"); }}
       onPlaying={() => { underway.current = true; releaseHold(false); setTarget(null); setPlaying(true); setStatus("playing"); wanted.current.playing = true; }}
-      onPause={() => { setPlaying(false); if (hold.current === null) { setStatus("paused"); wanted.current.playing = false; } }}
+      onPause={e => {
+        setPlaying(false);
+        if (hold.current !== null) return;
+        setStatus("paused");
+        // The browser also pauses at the end, before it says so, and a stream that was cut off goes on after that.
+        if (!e.currentTarget.ended) wanted.current.playing = false;
+      }}
       onWaiting={startHold}
       onVolumeChange={e => { sound.current = { volume: e.currentTarget.volume, muted: e.currentTarget.muted }; }}
       onEnded={e => {
         releaseHold(false);
         // A generated stream has no length of its own, so an early end means that it was cut off.
         if (source.mode !== "direct" && duration !== null && e.currentTarget.currentTime + base < duration - CUT_OFF_SECS) reopen();
-        else { setStatus("paused"); onEnded?.(); }
+        else { setStatus("paused"); wanted.current.playing = false; onEnded?.(); }
       }}
       onError={() => {
         releaseHold(false); onSessionCheck();

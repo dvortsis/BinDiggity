@@ -32,7 +32,11 @@ use bindiggity_engine::storage::{
     ProviderPoolBuildResult, build_draft_pool, build_provider_pools, remove_endpoint_credentials,
     set_endpoint_credentials,
 };
-use bindiggity_engine::{archives, downloads, nzb, policies::PolicyEngine, storage::lifecycle};
+use bindiggity_engine::{
+    archives, downloads, nzb,
+    policies::{CheckedCopies, PolicyEngine},
+    storage::lifecycle,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -2879,8 +2883,15 @@ async fn category_delete_execute(
     State(s): State<Arc<AppState>>,
     Json(req): Json<CategoryDeleteRequest>,
 ) -> ApiResult {
-    let _claims = s.jobs_runner.lock_claims();
     let storage = s.media_coordinator.storage_root();
+    // Reading many large files takes minutes, and everything would wait for it below.
+    let checked = match storage.as_deref() {
+        Some(root) if req.confirmed == Some(true) => {
+            CheckedCopies::check(root, s.catalog.category_delete_copies(&req)?, || false)
+        }
+        _ => CheckedCopies::default(),
+    };
+    let _claims = s.jobs_runner.lock_claims();
     let outcome = s.jobs_runner.cancel_jobs_for_files(&req, |copies| {
         if copies.is_empty() {
             return Ok(Vec::new());
@@ -2888,9 +2899,7 @@ async fn category_delete_execute(
         let root = storage
             .as_deref()
             .ok_or_else(|| invalid("private storage is not attached"))?;
-        Ok(bindiggity_engine::policies::unlink_verified_copies(
-            root, copies,
-        ))
+        Ok(checked.unlink(root, copies))
     })?;
     for &id in &outcome.deleted_file_ids {
         s.media.evict(id);

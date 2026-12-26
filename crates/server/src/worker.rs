@@ -28,6 +28,7 @@ use bindiggity_engine::nntp::Pool;
 use bindiggity_engine::repair::repair_and_publish;
 use bindiggity_engine::retrieval::DownloadProgress;
 use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager, PrivateRootManager};
+use bindiggity_engine::{policies::CheckedCopies, presets::safe_name};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -96,6 +97,10 @@ pub(crate) fn automatic_destinations(
         .map(|(&file, folder)| {
             let name = catalog
                 .get_file_display_filename(file)?
+                .and_then(|name| match valid_filename(&name) {
+                    true => Some(name),
+                    false => safe_name(&name),
+                })
                 .filter(|name| valid_filename(name))
                 .unwrap_or_else(|| format!("file_{file}.bin"));
             let Some(folder) = folder.filter(|folder| valid_filename(folder)) else {
@@ -611,19 +616,15 @@ impl JobRunner {
         id: GroupId,
         override_protections: bool,
         release_copies: bool,
-        storage: Option<&bindiggity_engine::storage::PrivateRootManager>,
+        storage: Option<(&PrivateRootManager, CheckedCopies)>,
     ) -> Result<bindiggity_engine::catalog::GroupRemovalDbOutcome, ContractError> {
         let _guard = self.transition();
-        let outcome = if let Some(root) = storage {
+        let outcome = if let Some((root, checked)) = storage {
             self.catalog.execute_group_removal_checked(
                 id,
                 override_protections,
                 release_copies,
-                |copies| {
-                    Ok(bindiggity_engine::policies::unlink_verified_copies(
-                        root, copies,
-                    ))
-                },
+                |copies| Ok(checked.unlink(root, copies)),
             )?
         } else {
             self.catalog
@@ -831,7 +832,11 @@ impl JobRunner {
 
     /// Claim the oldest queued job that has a free slot for its kind. Only the
     /// runner loop calls this, one call at a time.
-    async fn claim(&self, stopping: &Arc<AtomicBool>) -> Result<Option<DurableJob>, ContractError> {
+    async fn claim(
+        self: &Arc<Self>,
+        stopping: &Arc<AtomicBool>,
+    ) -> Result<Option<DurableJob>, ContractError> {
+        let runner = Arc::clone(self);
         let catalog = Arc::clone(&self.catalog);
         let transition = self.claim_transition.clone();
         let stopping = Arc::clone(stopping);
@@ -848,9 +853,10 @@ impl JobRunner {
             && queue_pools.iter().any(|pool| !pool.is_unreachable());
         let (mut busy, kinds): (Vec<_>, Vec<_>) =
             self.active().iter().map(|(&id, &k)| (id, k)).unzip();
-        let claimed = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _guard = blocking::lock(&transition);
-            if stopping.load(Ordering::Acquire) {
+            // `hold` takes the same lock after it has said so.
+            if stopping.load(Ordering::Acquire) || runner.is_held() {
                 return Ok(None);
             }
             let coordinator = Coordinator(&catalog);
@@ -889,14 +895,15 @@ impl JobRunner {
                     runnable_kinds.push(JobKind::FileDownload);
                 }
             }
-            JobStore(&catalog).claim_next_excluding(&runnable_kinds, &busy)
+            let claimed = JobStore(&catalog).claim_next_excluding(&runnable_kinds, &busy)?;
+            // Before the lock is free, or `hold` would find nothing to wait for.
+            if let Some(job) = &claimed {
+                runner.active().insert(job.job_id, job.kind);
+            }
+            Ok(claimed)
         })
         .await
-        .map_err(|err| ContractError::Persistence(format!("claim task: {err}")))??;
-        if let Some(job) = &claimed {
-            self.active().insert(job.job_id, job.kind);
-        }
-        Ok(claimed)
+        .map_err(|err| ContractError::Persistence(format!("claim task: {err}")))?
     }
 
     async fn run_job(self: Arc<Self>, job: DurableJob) {
@@ -926,19 +933,33 @@ impl JobRunner {
         };
         let Err(err) = result else { return };
         tracing::error!(job_id = %id, error = %err, "unable to persist job outcome");
-        match JobStore(&self.catalog).fail(id, FailureClass::InternalPersistence, &err.to_string())
-        {
-            Ok(state) => {
-                self.events
-                    .publish("job_updated", json!({"job_id":id, "state":state}));
-            }
-            Err(fallback) => {
-                tracing::error!(job_id = %id, error = %fallback, "unable to record persistence failure");
-                if let Ok(Some(current)) = JobStore(&self.catalog).get(id) {
-                    self.events
-                        .publish("job_updated", json!({"job_id":id,"state":current.state}));
+        let store = JobStore(&self.catalog);
+        let mut pause = Duration::from_millis(500);
+        // Until this is written, the job would seem to run, and the daily upkeep waits for it.
+        let state = loop {
+            match store.fail(id, FailureClass::InternalPersistence, &err.to_string()) {
+                Ok(state) => break Some(state),
+                Err(fallback) => {
+                    tracing::error!(job_id = %id, error = %fallback, "unable to record persistence failure");
                 }
             }
+            match store.get(id) {
+                Ok(job)
+                    if job
+                        .as_ref()
+                        .is_none_or(|job| job.state != JobState::Running) =>
+                {
+                    break job.map(|job| job.state);
+                }
+                _ if self.is_closing() || self.is_held() => break None,
+                _ => {}
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(30));
+        };
+        if let Some(state) = state {
+            self.events
+                .publish("job_updated", json!({"job_id":id, "state":state}));
         }
     }
 
@@ -1460,6 +1481,12 @@ impl JobRunner {
         let cancel_flag = Arc::new(CancelSignal::default());
         if let Ok(mut guard) = self.cancels.lock() {
             guard.insert(job.job_id, Arc::clone(&cancel_flag));
+        }
+        // Someone may have taken it back before there was a flag to set.
+        let current = JobStore(&self.catalog).get(job.job_id)?;
+        if current.is_none_or(|job| job.state != JobState::Running) {
+            self.cancels().remove(&job.job_id);
+            return Ok(());
         }
 
         self.events.publish(
