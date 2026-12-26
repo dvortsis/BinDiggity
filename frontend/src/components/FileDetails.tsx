@@ -8,7 +8,8 @@ import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
-import { loadInView, takeTurns } from "./inView";
+import { loadInView } from "./inView";
+import { loadPhoto } from "../turns";
 import { SavedFileActions, useSavedCopy } from "./SavedFiles";
 import type { UndoNotice } from "./UndoToast";
 
@@ -70,8 +71,6 @@ export function thumbnailEdge(width: number, pixelRatio = window.devicePixelRati
   return width * pixelRatio > 256 ? 512 : 256;
 }
 
-/** The browser has six connections to the server and live updates hold one. Slow pictures must leave one for the rest of the page. */
-const loadPhoto = takeTurns(4);
 /** Tiles that scroll past faster than this ask for nothing. */
 const SETTLE_MS = 100;
 /** About one row of tiles, which is then there when it comes into view. */

@@ -6,13 +6,12 @@
 //! long for them is shown without the rest while they are added up in the background.
 use super::{
     SqliteCatalog,
-    aggregate::{Held, Key},
-    browse::{PopulationSpec, ScopeSize},
+    aggregate::{Held, Key, Rank},
+    browse::PopulationSpec,
     repository::persistence,
 };
-use crate::query::Drive;
 use bindiggity_contracts::{ContractError, FileId, QueryPublicationMeta};
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::Connection;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -32,12 +31,15 @@ const POSTED_BYTES: &str = "SELECT CAST(nullif((a.range_end-a.range_start)*(z.pa
 
 /// How long a list may take to look up sizes that are not in memory.
 const PATIENCE: Duration = Duration::from_millis(500);
+const GLANCE: Duration = Duration::from_millis(150);
 const BLOCK: i64 = 1024;
 /// Blocks held at most, which is 128 MiB or up to 16 million files.
 const MAX_BLOCKS: usize = 16_384;
 /// More new parts than this take longer to go through than the sizes are worth.
 const MAX_NEW_PARTS: i64 = 3_000_000;
 const MAX_CHANGED: usize = 500_000;
+/// Files whose sizes are found before others may use the disk again.
+const FILL_STEP: usize = 1_000;
 
 pub(crate) fn posted_bytes(db: &Connection, file: FileId) -> Result<Option<i64>, ContractError> {
     look_up(
@@ -90,6 +92,24 @@ impl State {
         Some(&mut block[at])
     }
 
+    /// Forgets the sizes of files that got parts, of which `last` is the newest.
+    fn changed(&mut self, last: i64, files: impl IntoIterator<Item = i64>) {
+        for file in files {
+            if self.known(file).is_some()
+                && let Some(slot) = self.slot(file)
+            {
+                *slot = 0;
+            }
+            let newest = self.changed.entry(file).or_default();
+            *newest = last.max(*newest);
+        }
+        if self.changed.len() > MAX_CHANGED {
+            self.changed.clear();
+            self.floor = self.floor.max(last);
+        }
+        self.mark = self.mark.max(last);
+    }
+
     fn known(&self, file: i64) -> Option<Option<i64>> {
         let block = self.blocks.get(&file.div_euclid(BLOCK))?;
         match block[file.rem_euclid(BLOCK) as usize] {
@@ -108,6 +128,19 @@ impl PostedSizes {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A committed crawl batch added parts to these files. `before` and `last` are the newest
+    /// file segments without and with them.
+    ///
+    /// Without this, every list would look through all parts that came since the last one, and
+    /// a fast crawl brings millions of them a minute.
+    pub fn grew(&self, before: i64, last: i64, files: impl IntoIterator<Item = i64>) {
+        let mut state = self.lock();
+        // Nobody has asked for a size yet, or parts are missing that only a look will find.
+        if !state.blocks.is_empty() && state.mark >= before && state.mark < last {
+            state.changed(last, files);
+        }
+    }
+
     #[cfg(test)]
     pub fn slow(&self) {
         self.lock().slow = true;
@@ -115,12 +148,24 @@ impl PostedSizes {
 }
 
 /// How complete the sizes of a cached list are.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct SizeProgress {
     /// Files whose size was not looked up, because that would have taken too long.
-    missing: u64,
+    missing: Vec<i64>,
     /// How many lists had been completed when this one was begun.
     fills: u64,
+}
+
+impl SizeProgress {
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+impl Held for SizeProgress {
+    fn held_bytes(&self) -> usize {
+        self.missing.held_bytes()
+    }
 }
 
 /// Finds the sizes for one pass over a list.
@@ -160,29 +205,30 @@ impl<'a> Sizer<'a> {
                 .prepare("SELECT DISTINCT file_id FROM file_segments WHERE segment_id>?")
                 .and_then(|mut q| q.query_map([mark], |r| r.get(0))?.collect())
                 .map_err(persistence)?;
-            let mut state = shared.lock();
-            for file in changed {
-                if state.known(file).is_some()
-                    && let Some(slot) = state.slot(file)
-                {
-                    *slot = 0;
-                }
-                let newest = state.changed.entry(file).or_default();
-                *newest = seen.max(*newest);
-            }
-            if state.changed.len() > MAX_CHANGED {
-                state.changed.clear();
-                state.floor = state.floor.max(seen);
-            }
-            state.mark = state.mark.max(seen);
+            shared.lock().changed(seen, changed);
         }
         Ok(Self {
             db,
             shared,
             seen,
             left: None,
-            progress: SizeProgress { missing: 0, fills },
+            progress: SizeProgress {
+                missing: Vec::new(),
+                fills,
+            },
         })
+    }
+
+    /// Finds a few sizes at once, for a list that is only shown until the whole one is there.
+    pub fn brief(db: &'a Connection, shared: &'a PostedSizes) -> Self {
+        Self {
+            db,
+            shared,
+            // Knows nothing of new parts, so it must not store anything.
+            seen: -1,
+            left: Some(GLANCE),
+            progress: SizeProgress::default(),
+        }
     }
 
     /// Leaves sizes out when finding them would hold up the list.
@@ -201,7 +247,7 @@ impl<'a> Sizer<'a> {
             return Ok(size);
         }
         if self.left.is_some_and(|left| left.is_zero()) {
-            self.progress.missing += 1;
+            self.progress.missing.push(file);
             return Ok(None);
         }
         let began = Instant::now();
@@ -228,31 +274,27 @@ impl Held for Filled {
     }
 }
 
+/// Finds the sizes that a list was made without. What is found is kept, also when this stops.
 fn fill(
     db: &Connection,
-    spec: &PopulationSpec,
+    mut files: Vec<i64>,
     shared: &PostedSizes,
 ) -> Result<Filled, ContractError> {
-    let drive = match ScopeSize::read(db, &spec.scope, spec.content_type)? {
-        Some(size) => size.drive(db, spec.search_phrase.as_deref())?,
-        None => Drive::Files,
-    };
-    let (pop, source) = spec.build(drive)?;
-    let mut files: Vec<i64> = db
-        .prepare(&format!(
-            "{} SELECT f.file_id FROM {source} f WHERE f.known_bytes IS NULL",
-            pop.sql
-        ))
-        .and_then(|mut q| {
-            q.query_map(params_from_iter(&pop.args), |r| r.get(0))?
-                .collect()
-        })
-        .map_err(persistence)?;
     // Parts are stored about in the order of their files.
     files.sort_unstable();
-    let mut sizer = Sizer::patient(db, shared)?;
-    for file in files {
-        sizer.size(file)?;
+    for step in files.chunks(FILL_STEP) {
+        let began = Instant::now();
+        let mut sizer = Sizer::patient(db, shared)?;
+        for &file in step {
+            sizer.size(file)?;
+        }
+        // A read that stays open for minutes keeps a crawl's log from being cleared, and the
+        // parts that come meanwhile would be missing here.
+        db.execute_batch("COMMIT; BEGIN").map_err(persistence)?;
+        if step.len() == FILL_STEP {
+            // Nobody waits for this. Whoever crawls or browses needs the disk more.
+            std::thread::sleep(began.elapsed().min(Duration::from_secs(1)));
+        }
     }
     let mut state = shared.lock();
     state.fills += 1;
@@ -267,18 +309,18 @@ impl SqliteCatalog {
         spec: &PopulationSpec,
         meta: &QueryPublicationMeta,
         list: &Key,
-        sizes: SizeProgress,
+        sizes: &SizeProgress,
     ) -> Result<bool, ContractError> {
-        if sizes.missing == 0 {
+        if sizes.is_complete() {
             return Ok(false);
         }
         let key = spec.key("posted-sizes", "", meta.policy_generation);
-        let (owned, shared) = (spec.clone(), Arc::clone(&self.posted_sizes));
-        let filled = self
-            .aggregates
-            .get(key, meta.clone(), Duration::ZERO, move |db| {
-                fill(db, &owned, &shared)
-            })?;
+        let (files, shared) = (sizes.missing.clone(), Arc::clone(&self.posted_sizes));
+        let filled =
+            self.aggregates
+                .get(key, Rank::Extra, meta.clone(), Duration::ZERO, move |db| {
+                    fill(db, files, &shared)
+                })?;
         let Some(filled) = filled else {
             return Ok(true);
         };
@@ -308,7 +350,11 @@ impl SqliteCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::browse_tests::{catalog, sql};
+    use crate::catalog::{
+        CrawlCandidate,
+        browse_tests::{catalog, sql},
+    };
+    use bindiggity_contracts::ContentType;
 
     fn size(cat: &SqliteCatalog, file: i64) -> Option<i64> {
         let db = cat.checkout_reader().unwrap();
@@ -357,5 +403,56 @@ mod tests {
             "UPDATE file_segments SET range_end=50 WHERE file_id=4;",
         );
         assert_eq!(size(cat, 4), Some(100));
+    }
+
+    #[test]
+    fn a_crawl_reports_which_files_grew() {
+        let (fx, _, epochs) = catalog(20);
+        let cat = &fx.catalog;
+        let post = |part: i64, article: i64| {
+            let row = CrawlCandidate {
+                message_id: Some(format!("<part{part}@test>")),
+                raw_subject: format!("\"long.rar\" yEnc ({part}/3)"),
+                base_subject: "\"long.rar\" yEnc".into(),
+                sender: Some("p@x".into()),
+                post_date_utc: Some(1_700_000_000),
+                declared_bytes: Some(100),
+                article_number: article,
+                observed_at_utc: 0,
+                filename: Some("long.rar".into()),
+                content_type: ContentType::Archives,
+                part_number: part,
+                total_parts: 3,
+                range_start: (part - 1) * 100,
+                range_end: part * 100,
+            };
+            let at = article as u64;
+            cat.ingest_crawl_subranges(epochs[0], &[(at, at, "processed")], &[row])
+                .unwrap();
+        };
+        let segments = || {
+            cat.with_reader(|db| {
+                let last = "SELECT max(segment_id) FROM file_segments";
+                Ok(db.query_row(last, [], |r| r.get::<_, i64>(0)).unwrap())
+            })
+            .unwrap()
+        };
+        post(1, 900_001);
+        let file = cat
+            .with_reader(|db| {
+                let last = "SELECT max(file_id) FROM files";
+                Ok(db.query_row(last, [], |r| r.get::<_, i64>(0)).unwrap())
+            })
+            .unwrap();
+        assert_eq!(size(cat, file), Some(100));
+        post(2, 900_002);
+        // The next list has no parts to look through.
+        assert_eq!(cat.posted_sizes.lock().mark, segments());
+        assert_eq!(cat.posted_sizes.lock().known(file), None);
+        assert_eq!(size(cat, file), Some(200));
+        // Without a list that knows all parts before, only a look can tell what grew.
+        cat.posted_sizes.lock().mark -= 1;
+        post(3, 900_003);
+        assert_eq!(size(cat, file), Some(300));
     }
 }

@@ -6,7 +6,7 @@
 //! adds or removes meanwhile neither shift nor repeat the rest.
 use super::{
     HierarchyBucket, SqliteCatalog,
-    aggregate::{Held, Key},
+    aggregate::{Held, Key, Rank},
     grouped::{Grouping, Population},
     interface::CatalogFileRow,
     read::file_row,
@@ -16,7 +16,10 @@ use crate::query::{Drive, PopulationMode, QueryInputs, group_scalar};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// Most files that one [`SqliteCatalog::matching_files`] call tests.
 const MAX_MATCH_IDS: usize = 1_000;
@@ -36,6 +39,10 @@ const MAX_CHUNK: usize = 4096;
 const WALK_BUDGET: Duration = Duration::from_millis(1500);
 /// Limit for sorts that no index supports.
 const SORT_BUDGET: Duration = Duration::from_secs(30);
+/// A first look at a long list has so many files, or as many as are found in this time.
+const LOOK_FILES: usize = if cfg!(test) { 100 } else { 10_000 };
+const LOOK_STEP: usize = if cfg!(test) { 50 } else { 500 };
+const LOOK_BUDGET: Duration = Duration::from_millis(600);
 const HIERARCHY_BUCKETS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
@@ -527,6 +534,69 @@ impl ScopeSize {
         Ok(Some(size))
     }
 
+    /// The size of what has to be read for the files of a population. That can be more than its
+    /// scope, because a threaded path may name another newsgroup of a cross-posted file.
+    pub fn of(db: &Connection, spec: &PopulationSpec) -> Result<Option<Self>, ContractError> {
+        if let Some(name) = spec.lead_group() {
+            let id = db
+                .prepare_cached("SELECT group_id FROM newsgroups WHERE group_name=?1")
+                .and_then(|mut q| q.query_map([name], |r| r.get(0))?.next().transpose())
+                .map_err(persistence)?;
+            if let Some(id) = id {
+                return Self::read(db, &QueryScope::Group(GroupId(id)), spec.content_type);
+            }
+        }
+        Self::read(db, &spec.scope, spec.content_type)
+    }
+
+    pub fn one_newsgroup(&self) -> bool {
+        self.partitions.windows(2).all(|p| p[0].0 == p[1].0)
+    }
+
+    /// Each newsgroup with its number of files and its newest post.
+    pub fn newsgroups(
+        &self,
+        db: &Connection,
+    ) -> Result<Vec<(String, u64, Option<i64>)>, ContractError> {
+        let mut groups: std::collections::BTreeMap<i64, (String, u64, Option<i64>)> =
+            Default::default();
+        let mut read = || -> rusqlite::Result<()> {
+            let mut partition = db.prepare(
+                "SELECT ng.group_name,c.file_count,(SELECT max(fg.post_date_utc) FROM file_groups fg
+                   WHERE fg.group_id=c.group_id AND fg.kind=c.kind)
+                 FROM group_file_counts c JOIN newsgroups ng ON ng.group_id=c.group_id
+                 WHERE c.group_id=?1 AND c.kind=?2",
+            )?;
+            for &(id, kind) in &self.partitions {
+                let (name, files, latest): (String, i64, Option<i64>) =
+                    partition.query_row([id, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let group = groups.entry(id).or_insert((name, 0, None));
+                group.1 += files as u64;
+                group.2 = group.2.max(latest);
+            }
+            Ok(())
+        };
+        read().map_err(persistence)?;
+        Ok(groups.into_values().collect())
+    }
+
+    /// The files of each content type, by its number in `kind`.
+    pub fn kinds(&self, db: &Connection) -> Result<[u64; 4], ContractError> {
+        let mut kinds = [0; 4];
+        let mut count = db
+            .prepare("SELECT file_count FROM group_file_counts WHERE group_id=?1 AND kind=?2")
+            .map_err(persistence)?;
+        for &(id, kind) in &self.partitions {
+            let files: i64 = count
+                .query_row([id, kind], |r| r.get(0))
+                .map_err(persistence)?;
+            if let Some(sum) = kinds.get_mut(kind as usize) {
+                *sum += files as u64;
+            }
+        }
+        Ok(kinds)
+    }
+
     /// The cheapest table to lead a scan of the whole population.
     pub fn drive(&self, db: &Connection, search: Option<&str>) -> Result<Drive, ContractError> {
         if self.files > SMALL && matches(db, search)?.is_some() {
@@ -556,6 +626,24 @@ pub(super) fn matches(db: &Connection, search: Option<&str>) -> Result<Option<u6
     Ok((found as u64 <= SMALL).then_some(found as u64))
 }
 
+/// The files that a query finds, unless there are many. The query takes the limit as its second
+/// parameter.
+fn some_ids(
+    db: &Connection,
+    sql: &str,
+    mut args: Vec<Value>,
+) -> Result<Option<Vec<i64>>, ContractError> {
+    args.insert(1, Value::Integer(SMALL as i64 + 1));
+    let found: Vec<i64> = db
+        .prepare_cached(sql)
+        .and_then(|mut q| {
+            q.query_map(params_from_iter(&args), |r| r.get(0))?
+                .collect()
+        })
+        .map_err(persistence)?;
+    Ok((found.len() as u64 <= SMALL).then_some(found))
+}
+
 /// Everything that defines a population, detached from the request.
 #[derive(Clone)]
 pub(super) struct PopulationSpec {
@@ -573,9 +661,130 @@ pub(super) struct PopulationSpec {
 }
 
 impl PopulationSpec {
+    /// The newsgroup that the path limits the files to.
+    fn lead_group(&self) -> Option<&str> {
+        self.path.iter().find_map(|(key, value, _)| match key {
+            Grouping::Attribute(AttributeKey::GroupName) => value.as_deref(),
+            _ => None,
+        })
+    }
+
+    /// Files that include all of the population, when its path says that there are few. An
+    /// index finds those of a sender or a set, where a scan would read the whole newsgroup.
+    fn few(&self, db: &Connection) -> Result<Option<Vec<i64>>, ContractError> {
+        for (key, value, set) in &self.path {
+            let found = match (key, value, set) {
+                (Grouping::Attribute(AttributeKey::Sender), Some(sender), _) => {
+                    self.few_of_sender(db, sender)?
+                }
+                (Grouping::ReleaseSet, _, Some(set)) => some_ids(
+                    db,
+                    "SELECT file_id FROM set_members WHERE set_id=?1 LIMIT ?2",
+                    vec![set.get().into()],
+                )?,
+                _ => None,
+            };
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    fn few_of_sender(
+        &self,
+        db: &Connection,
+        sender: &str,
+    ) -> Result<Option<Vec<i64>>, ContractError> {
+        use ContentType::*;
+        let types = match self.content_type {
+            Some(one) => vec![one],
+            None => vec![Photos, Videos, Archives, Unidentified],
+        };
+        let mut files = Vec::new();
+        for ty in types {
+            let name = super::content_type_name(ty).to_owned();
+            // The index leaves out unidentified files, so all of those stand for the sender's.
+            let found = if ty == Unidentified {
+                some_ids(
+                    db,
+                    "SELECT file_id FROM files INDEXED BY idx_files_type_id
+                     WHERE content_type=?1 LIMIT ?2",
+                    vec![name.into()],
+                )?
+            } else {
+                some_ids(
+                    db,
+                    "SELECT file_id FROM files INDEXED BY idx_files_browse_sender
+                     WHERE content_type=?1 AND content_type<>'unidentified'
+                       AND normalized_sender=?3 LIMIT ?2",
+                    vec![name.into(), sender.to_owned().into()],
+                )?
+            };
+            let Some(found) = found else {
+                return Ok(None);
+            };
+            files.extend(found);
+        }
+        Ok((files.len() as u64 <= SMALL).then_some(files))
+    }
+
+    /// The population, read in the way that costs least.
+    pub fn cheapest(&self, db: &Connection) -> Result<(Population, String), ContractError> {
+        if let Some(files) = self.few(db)? {
+            return self.among(&files);
+        }
+        self.build(match ScopeSize::of(db, self)? {
+            Some(size) => size.drive(db, self.search_phrase.as_deref())?,
+            None => Drive::Files,
+        })
+    }
+
+    /// Those of these files that belong to the population.
+    pub fn among(&self, files: &[i64]) -> Result<(Population, String), ContractError> {
+        let (mut pop, source) = self.build(Drive::Ids)?;
+        pop.args[0] = Value::Text(serde_json::to_string(files).map_err(persistence)?);
+        Ok((pop, source))
+    }
+
+    /// The newest files of the population, as many as can be found in a moment, and whether
+    /// these are all. They make a first look at a list that takes long.
+    pub fn newest(&self, db: &Connection) -> Result<(Vec<i64>, bool), ContractError> {
+        if let Some(files) = self.few(db)?
+            && files.len() <= LOOK_FILES
+        {
+            return Ok((files, true));
+        }
+        let mut files = Vec::new();
+        let Some(size) = ScopeSize::of(db, self)? else {
+            return Ok((files, false));
+        };
+        let walk = Walk {
+            index: WalkIndex::GroupDate,
+            descending: true,
+            nulls_first: false,
+        };
+        let started = Instant::now();
+        let mut after = None;
+        while files.len() < LOOK_FILES {
+            let left = LOOK_BUDGET.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            let page = self.walk(db, &size, &walk, after, LOOK_STEP, left)?;
+            files.extend(page.ids);
+            after = page.next;
+            if after.is_none() {
+                return Ok((files, true));
+            }
+        }
+        Ok((files, false))
+    }
+
     /// The population and the name of its final relation.
     pub fn build(&self, drive: Drive) -> Result<(Population, String), ContractError> {
         let inputs = QueryInputs {
+            lead_group: self.lead_group(),
             search_phrase: self.search_phrase.as_deref(),
             inline_predicate_rules: Some(self.rules.clone()),
             drive,
@@ -595,6 +804,14 @@ impl PopulationSpec {
             source = pop.narrow(&source, index, *key, value.clone(), *set);
         }
         Ok((pop, source))
+    }
+
+    /// Whether every file of the scope belongs to the population, apart from hidden ones.
+    pub fn whole_scope(&self) -> bool {
+        self.selector.is_none()
+            && !self.hide_known_incomplete
+            && self.search_phrase.is_none()
+            && self.path.is_empty()
     }
 
     /// Identifies the population for the aggregate cache.
@@ -620,12 +837,8 @@ impl PopulationSpec {
     }
 
     /// Whether every file of the scope belongs to the population.
-    fn unfiltered(&self, db: &Connection) -> Result<bool, ContractError> {
-        if self.selector.is_some()
-            || self.hide_known_incomplete
-            || self.search_phrase.is_some()
-            || !self.path.is_empty()
-        {
+    pub fn unfiltered(&self, db: &Connection) -> Result<bool, ContractError> {
+        if !self.whole_scope() {
             return Ok(false);
         }
         db.query_row(
@@ -649,6 +862,13 @@ impl PopulationSpec {
         let small = if FORCE_WALK.get() { 0 } else { SORT_AT_ONCE };
         #[cfg(not(test))]
         let small = SORT_AT_ONCE;
+        if small > 0
+            && size.files > small
+            && let Some(files) = self.few(db)?
+        {
+            let source = self.among(&files)?;
+            return self.sorted(db, source, sort, after.as_ref(), skip, limit);
+        }
         let drive = if size.files <= small {
             Drive::Scope
         } else if small > 0 && matches(db, self.search_phrase.as_deref())?.is_some() {
@@ -656,11 +876,11 @@ impl PopulationSpec {
         } else if skip == 0
             && let Some(walk) = Walk::new(sort, self.content_type)
         {
-            return self.walk(db, size, &walk, after, limit);
+            return self.walk(db, size, &walk, after, limit, WALK_BUDGET);
         } else {
             size.drive(db, None)?
         };
-        self.sorted(db, drive, sort, after.as_ref(), skip, limit)
+        self.sorted(db, self.build(drive)?, sort, after.as_ref(), skip, limit)
     }
 
     fn walk(
@@ -670,6 +890,7 @@ impl PopulationSpec {
         walk: &Walk,
         mut after: Option<Position>,
         limit: usize,
+        budget: Duration,
     ) -> Result<IdPage, ContractError> {
         let (pop, source) = self.build(Drive::Ids)?;
         let sql = format!("{} SELECT f.file_id FROM {source} f", pop.sql);
@@ -705,7 +926,7 @@ impl PopulationSpec {
                     next,
                 });
             }
-            if exhausted || started.elapsed() > WALK_BUDGET {
+            if exhausted || started.elapsed() > budget {
                 return Ok(IdPage {
                     ids: found.iter().map(|p| p.id).collect(),
                     next: if exhausted { None } else { after },
@@ -718,13 +939,12 @@ impl PopulationSpec {
     fn sorted(
         &self,
         db: &Connection,
-        drive: Drive,
+        (mut pop, source): (Population, String),
         sort: &[SortKey],
         after: Option<&Position>,
         skip: u64,
         limit: usize,
     ) -> Result<IdPage, ContractError> {
-        let (mut pop, source) = self.build(drive)?;
         let condition = after
             .map(|p| after_condition(&mut pop, sort, p))
             .unwrap_or_else(|| "1".into());
@@ -815,7 +1035,31 @@ impl Held for Summary {
     }
 }
 
+/// A list from the files that were found in a moment.
+pub(super) struct Look<T> {
+    pub list: T,
+    /// These were all files of the population.
+    pub complete: bool,
+}
+
 impl SqliteCatalog {
+    /// What `make` finds in the newest files, to show while the whole list with this key is
+    /// being made. It is made once.
+    pub(super) fn first_look<T: Send + Sync + 'static>(
+        &self,
+        key: &Key,
+        make: impl FnOnce(&Connection) -> Result<Look<T>, ContractError>,
+    ) -> Result<Arc<Look<T>>, ContractError> {
+        if let Some(look) = self.aggregates.look(key) {
+            return Ok(look);
+        }
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let look = Arc::new(make(&tx)?);
+        self.aggregates.keep_look(*key, look.clone());
+        Ok(look)
+    }
+
     /// Whether [`Self::browse_files`] serves this query. Set scopes and set gates
     /// are bounded by their release and stay on the general path.
     pub fn browses_by_position(ast: &QueryAst) -> bool {
@@ -1006,11 +1250,11 @@ impl SqliteCatalog {
         };
         let cache_key = spec.key("files", &format!("{keys:?}"), meta.policy_generation);
         let wanted = keys.to_vec();
-        let found = self
-            .aggregates
-            .get(cache_key, meta.clone(), wait, move |db| {
-                spec.summarize(db, &wanted)
-            })?;
+        let found =
+            self.aggregates
+                .get(cache_key, Rank::Beside, meta.clone(), wait, move |db| {
+                    spec.summarize(db, &wanted)
+                })?;
         Ok(match found {
             Some(found) => PopulationSummary {
                 total: found.value.total,
@@ -1034,13 +1278,8 @@ impl SqliteCatalog {
 
 impl PopulationSpec {
     fn summarize(&self, db: &Connection, keys: &[AttributeKey]) -> Result<Summary, ContractError> {
-        let size = ScopeSize::read(db, &self.scope, self.content_type)?;
-        let drive = match &size {
-            Some(size) => size.drive(db, self.search_phrase.as_deref())?,
-            None => Drive::Files,
-        };
         let groupings: Vec<_> = keys.iter().map(|&k| Grouping::Attribute(k)).collect();
-        let (mut pop, source) = self.build(drive)?;
+        let (mut pop, source) = self.cheapest(db)?;
         let (total, buckets) = pop.tally(db, &source, &groupings, None)?;
         let hierarchy = buckets
             .into_iter()

@@ -6,7 +6,8 @@ import { QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type To
 import { countLabel, policyKey, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
 import { downloadStatus, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
-import { loadInView, takeTurns } from "./inView";
+import { loadInView } from "./inView";
+import { takeTurns } from "../turns";
 import { hasPictures, isListThumbnails, LIST_THUMBNAILS, type ListThumbnails } from "./listThumbnails";
 import { ConfirmButton } from "./ConfirmButton";
 import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from "./clickActions";
@@ -19,7 +20,7 @@ import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoI
   ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, FilterIcon, DownloadIcon, MoreIcon, RefreshIcon } from "./Icons";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
-import { formatBytes, formatDay, formatUtc, plural, senderName, totalSize } from "./format";
+import { filesInGroup, formatBytes, formatDay, formatUtc, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
 import { suggestedName } from "./SetDialog";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { LoadMore, LongList, useViewportCheck } from "./LongList";
@@ -422,7 +423,9 @@ function Results(props: BrowseViewProps & {
   }
   function selectHeading(heading: GroupHeadingDto, on: boolean) {
     const shown = shownFiles(result!, result!.headings!.indexOf(heading));
-    selectGroup(headingKey(heading), shown.length >= heading.file_count ? shown : null, () => filesOfGroup(client, query, heading.path), on);
+    // While the groups are still being counted, a group has more files than its heading says.
+    const complete = !result!.pending && shown.length >= heading.file_count;
+    selectGroup(headingKey(heading), complete ? shown : null, () => filesOfGroup(client, query, heading.path), on);
   }
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
@@ -508,7 +511,7 @@ function Results(props: BrowseViewProps & {
     props.onStatus(`Exported the details of ${plural(selected.length, "file")}.`);
   }
   function headingMenu(event: React.MouseEvent, heading: GroupHeadingDto) {
-    const label = headingLabel(heading), files = plural(heading.file_count, "file");
+    const label = headingLabel(heading), files = filesInGroup(heading.file_count, result?.pending);
     const inside = heading.closed ? undefined : result?.items[heading.at];
     const sample = inside && "file_id" in inside && inside.subject_pattern === heading.value ? inside : null;
     const read = () => filesOfGroup(client, query, heading.path);
@@ -527,14 +530,14 @@ function Results(props: BrowseViewProps & {
   function renderHeading(heading: GroupHeadingDto) {
     const label = headingLabel(heading), key = entryKey(heading), mark = marks?.get(headingKey(heading)) ?? "none";
     const title = <div className="group-heading">
-      <MarkBox mark={mark} label={`Select group ${label}`} title={`Select ${plural(heading.file_count, "file")}`} disabled={busy} onChange={on => selectHeading(heading, on)} />
+      <MarkBox mark={mark} label={`Select group ${label}`} title={`Select ${filesInGroup(heading.file_count, result?.pending)}`} disabled={busy} onChange={on => selectHeading(heading, on)} />
       <button type="button" className="group-toggle" aria-expanded={!heading.closed} aria-label={`${heading.closed ? "Open" : "Close"} group ${label}`}
         onClick={event => {
           if (event.ctrlKey || event.metaKey) { if (!busy) selectHeading(heading, mark !== "all"); }
           else page.folds?.toggle(heading.path, !heading.closed);
         }}>{heading.closed ? <ChevronRightIcon size={16} /> : <ChevronDownIcon size={16} />}
         <span className="group-label" title={heading.value ?? undefined}>{label}</span></button>
-      <span className="item-count">{plural(heading.file_count, "file")}{totalSize(heading) && <span className="group-size"> · {totalSize(heading)}</span>}
+      <span className="item-count">{filesInGroup(heading.file_count, result?.pending)}{totalSize(heading) && !result?.pending && <span className="group-size"> · {totalSize(heading)}</span>}
         {heading.continued && " · continued"}</span>
       <button type="button" className="icon-button" aria-label={"More actions for group " + label} title="More actions" aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
     </div>;
@@ -660,11 +663,11 @@ function Results(props: BrowseViewProps & {
         </>}</div></div> :
       result && <div className="results-list" data-outgoing={outgoing ? "" : undefined} inert={!!outgoing}><div className="result-count">
         {presentation !== "details" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} onChange={selectPage} />}
-        {result.headings?.length ? <><span><strong>{countLabel(result)}</strong> {result.total_distinct === 1 ? noun[0] : noun[1]} in {plural(result.total_groups ?? 0, "group")}</span>
+        {result.headings?.length ? <><span><strong>{countLabel(result)}</strong> {result.total_distinct === 1 ? noun[0] : noun[1]}{!result.pending && ` in ${plural(result.total_groups ?? 0, "group")}`}</span>
           <span className="group-folds"><button type="button" className="link-button" onClick={() => page.folds?.setAll(true)}>Close all groups</button>
           <button type="button" className="link-button" onClick={() => page.folds?.setAll(false)}>Open all groups</button></span></> :
         <span><strong>{result.items.length ? `${first.toLocaleString()}–${last.toLocaleString()}` : "0"}</strong> of {countLabel({ ...result, total_distinct: Math.max(result.total_distinct, last) })} {result.total_distinct === 1 ? noun[0] : noun[1]}</span>}
-        {result.pending && <span role="status">Counting…</span>}</div>
+        {result.pending && <span role="status">{result.headings?.length ? NEWEST_ONLY : "Counting…"}</span>}</div>
       {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
         <table className="data-table results-table" data-thumbnails={props.rows === "none" ? undefined : props.rows} aria-label="Browse results" aria-rowcount={entries.length + 1}>
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>

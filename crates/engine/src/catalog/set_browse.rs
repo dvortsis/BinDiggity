@@ -6,6 +6,7 @@
 //! row, so rows that a crawl adds meanwhile neither shift nor repeat the rest.
 use super::{
     SqliteCatalog,
+    aggregate::Rank,
     browse::{
         AggregateWait, Cursor, FileBrowseRequest, PopulationSpec, PopulationSummary, ScopeSize,
         file_rows, matches,
@@ -20,7 +21,7 @@ use rusqlite::{Connection, params_from_iter};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 /// A list that takes longer returns an empty page first, and the caller asks again.
-const LIST_WAIT: Duration = Duration::from_secs(10);
+const LIST_WAIT: Duration = Duration::from_secs(2);
 
 pub struct SetBrowsePage {
     pub meta: QueryPublicationMeta,
@@ -134,7 +135,7 @@ impl Plan {
         let files = self.size.files;
         let list = catalog
             .aggregates
-            .get(key, self.meta.clone(), wait, move |db| {
+            .get(key, Rank::List, self.meta.clone(), wait, move |db| {
                 let drive = list_drive(db, search.as_deref(), files)?;
                 let compiled = compile_browse(
                     &ast,

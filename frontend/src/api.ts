@@ -107,6 +107,7 @@ import type {
   ProviderCoverageDto,
   HeaderCrawlPayload,
 } from "./contracts";
+import { askAgain, loadList } from "./turns";
 
 export interface ApiClientConfig {
   csrfToken?: string;
@@ -216,6 +217,11 @@ export class ApiClient {
     return (text ? JSON.parse(text) : {}) as T;
   }
 
+  /** For what can take long in a large newsgroup, see `loadList`. */
+  private requestList<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+    return loadList(() => this.request<T>("POST", path, body, signal), signal);
+  }
+
   getAuthStatus(): Promise<AuthStatusDto> {
     return this.request("GET", "/api/v1/auth/status");
   }
@@ -249,7 +255,7 @@ export class ApiClient {
     branch?: MemberExpr | null;
     cursor?: string | null;
   }, signal?: AbortSignal): Promise<QueryResponse> {
-    return this.request("POST", "/api/v1/query", {
+    return this.requestList("/api/v1/query", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
@@ -257,9 +263,9 @@ export class ApiClient {
     }, signal);
   }
 
-  /** Counts for a page that came back with `pending` set. Waits on the server for up to ten seconds. */
+  /** Counts for a page that came back with `pending` set. The server waits up to two seconds for them. */
   queryCatalogSummary(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }, signal?: AbortSignal): Promise<QuerySummary> {
-    return this.request("POST", "/api/v1/query/summary", {
+    return this.requestList("/api/v1/query/summary", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
@@ -269,17 +275,17 @@ export class ApiClient {
   /** Files under the headings of their groups. */
   queryGrouped(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; cursor?: string | null },
     options: GroupedListOptions, signal?: AbortSignal): Promise<QueryResponse> {
-    return this.request("POST", "/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null }, ...options }, signal);
+    return this.requestList("/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null }, ...options }, signal);
   }
 
   /** Every file of one group, in the order of the list. */
   async queryGroupedFiles(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null },
     options: GroupedListOptions, group: string[]): Promise<DecimalId[]> {
-    for (;;) {
-      const answer = await this.request<{ pending: boolean; file_ids: DecimalId[] }>("POST", "/api/v1/query/grouped/files",
+    for (let turn = 0; ; turn++) {
+      const answer = await this.requestList<{ pending: boolean; file_ids: DecimalId[] }>("/api/v1/query/grouped/files",
         { query: { ...query, search_phrase: query.search_phrase || null }, ...options, group });
-      // Each request waits on the server until the list is ready or ten seconds have passed.
       if (!answer.pending) return answer.file_ids;
+      await askAgain(turn);
     }
   }
 
@@ -300,11 +306,11 @@ export class ApiClient {
   }
 
   queryFacets(req: FacetQueryRequest, signal?: AbortSignal): Promise<FacetQueryResponse> {
-    return this.request("POST", "/api/v1/query/facets", req, signal);
+    return this.requestList("/api/v1/query/facets", req, signal);
   }
 
   queryThreadNodes(req: ThreadNodesRequest, signal?: AbortSignal): Promise<ThreadNodesResponse> {
-    return this.request("POST", "/api/v1/query/thread-nodes", req, signal);
+    return this.requestList("/api/v1/query/thread-nodes", req, signal);
   }
 
   refreshGrouping(

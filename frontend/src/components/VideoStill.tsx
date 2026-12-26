@@ -3,12 +3,10 @@ import type { ApiClient, VideoStillData } from "../api";
 import type { DecimalId, FileRowDto } from "../contracts";
 import { thumbnailEdge } from "./FileDetails";
 import { PlayIcon } from "./Icons";
-import { loadInView, takeTurns } from "./inView";
+import { loadInView } from "./inView";
+import { loadStill } from "../turns";
 import { useReconnected } from "./connection";
 import { formatDuration } from "./mediaFields";
-
-/** The server makes two at a time. More requests would only hold the browser's few connections. */
-const loadInTurn = takeTurns(2);
 
 /** A picture from the video over its placeholder, which stays when there is none. */
 export function VideoStill({ client, file, width, children }: { client: ApiClient; file: FileRowDto; width: number; children: ReactNode }) {
@@ -20,7 +18,7 @@ export function VideoStill({ client, file, width, children }: { client: ApiClien
   useEffect(() => {
     if (!tile.current || typeof IntersectionObserver === "undefined") return;
     return loadInView(tile.current, 300, (signal, done) => {
-      loadInTurn(() => client.getVideoStill(file.file_id, edge, signal), signal).then(next => {
+      loadStill(() => client.getVideoStill(file.file_id, edge, signal), signal).then(next => {
         if (signal.aborted) { URL.revokeObjectURL(next.url); return; }
         done();
         setStill({ ...next, fileId: file.file_id });

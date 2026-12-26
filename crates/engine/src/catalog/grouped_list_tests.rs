@@ -315,7 +315,7 @@ fn subjects_are_counted_paged_searched_and_opened_as_a_filter() {
         within: vec![],
     };
     let read = |req: &FacetQueryRequest| {
-        let mut found = cat.browse_facets(req, LIST_WAIT).unwrap();
+        let mut found = cat.browse_facets(req, TEST_WAIT.get()).unwrap();
         assert!(!found.pending);
         found.facets.remove(0)
     };
@@ -538,7 +538,7 @@ fn sizes_of_files_that_only_the_posts_tell_are_added_and_marked() {
         containing: None,
         within: vec![],
     };
-    let counted = (cat.browse_facets(&request, LIST_WAIT).unwrap()).facets;
+    let counted = (cat.browse_facets(&request, TEST_WAIT.get()).unwrap()).facets;
     let counted = counted[0].buckets.iter().map(|b| {
         (
             b.label.clone(),
@@ -579,7 +579,7 @@ fn a_list_does_not_wait_for_sizes_that_take_long_to_find() {
             .all(|h| h.unknown_size_count == h.file_count)
     );
 
-    let until = std::time::Instant::now() + LIST_WAIT;
+    let until = std::time::Instant::now() + TEST_WAIT.get();
     let last = loop {
         let page = read();
         assert!(!page.pending && page.total == files, "the list stays there");
@@ -648,4 +648,149 @@ fn cross_posts_are_listed_once_and_bad_requests_are_refused() {
     let one = ast(QueryScope::Group(groups[0]), vec![], 50);
     let options = by(&[ThreadGroupKey::Sender]);
     assert!(cat.browse_grouped(request(&one), &options).is_ok());
+}
+
+/// Keeps other lists from being made until the senders are dropped.
+fn busy(cat: &SqliteCatalog) -> Vec<std::sync::mpsc::Sender<()>> {
+    let job = |n| {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let meta = cat.with_reader(|db| Ok(publication(db).unwrap())).unwrap();
+        let none = (cat.aggregates).get([n; 32], Rank::List, meta, Duration::ZERO, move |_| {
+            let _ = wait.recv();
+            Ok(Vec::<i64>::new())
+        });
+        assert!(none.unwrap().is_none());
+        go
+    };
+    (0..2).map(job).collect()
+}
+
+#[test]
+fn a_list_that_takes_long_shows_its_newest_files_first() {
+    let (fx, groups, _) = catalog(300);
+    let cat = &fx.catalog;
+    let list = ast(QueryScope::FollowedGroups, vec![], 1_000);
+    let options = by(&[ThreadGroupKey::Sender]);
+    let whole = walk(cat, &list, &options);
+    cat.aggregates.edited();
+    sql(
+        cat,
+        "UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    // Lists with other keys, so that nothing is in memory yet.
+    let sort = sorted(AttributeKey::PostDateUtc, SortDirection::Asc);
+    let list = ast(QueryScope::FollowedGroups, sort, 1_000);
+    let nodes = |keys: &[ThreadGroupKey]| ThreadNodesRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: by(keys).levels,
+        path: vec![],
+        within: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(1),
+    };
+    let short = AggregateWait {
+        small: Duration::from_millis(20),
+        large: Duration::from_millis(20),
+    };
+    let counts = |headings: &[GroupHeading]| -> BTreeMap<String, u64> {
+        let named = headings.iter().filter(|h| !h.single);
+        named.map(|h| (h.label.clone(), h.file_count)).collect()
+    };
+    let expected: BTreeMap<_, _> = (whole.iter())
+        .filter(|(h, _)| !h.single)
+        .map(|(h, _)| (h.label.clone(), h.file_count))
+        .collect();
+
+    TEST_WAIT.set(Duration::from_millis(20));
+    let others = busy(cat);
+    let first = cat.browse_grouped(request(&list), &options).unwrap();
+    assert!(first.pending && !first.total_is_exact && !first.items.is_empty());
+    let found = counts(&first.headings);
+    assert!((found.iter()).all(|(sender, files)| *files <= expected[sender]));
+    assert!(first.items.len() >= 100 && first.total > first.items.len() as u64);
+    // One sender has so few files that they are all found at once.
+    let rare = expected.iter().rfind(|(_, files)| **files <= 100);
+    let one = GroupedOptions {
+        within: vec![ThreadPathSegment {
+            key: ThreadGroupKey::Sender,
+            value: rare.map(|(sender, _)| sender.clone()),
+            set_id: None,
+        }],
+        ..by(&[ThreadGroupKey::Extension])
+    };
+    let one = cat.browse_grouped(request(&list), &one).unwrap();
+    assert!(!one.pending && !one.total_is_exact);
+    assert_eq!(Some(&one.total), rare.map(|(_, files)| files));
+    // Nobody may act on a group as if these were all of its files.
+    let group = &first.headings[0].path;
+    let files = cat.grouped_files(request(&list), &options, group).unwrap();
+    assert!(files.is_none());
+
+    let senders = cat
+        .browse_thread_nodes(&nodes(&[ThreadGroupKey::Sender]), short)
+        .unwrap();
+    assert!(senders.pending && senders.branches.len() > 1 && senders.next_cursor.is_none());
+    // The catalog knows how many files each newsgroup has.
+    let names = cat
+        .browse_thread_nodes(&nodes(&[ThreadGroupKey::GroupName]), short)
+        .unwrap();
+    assert!(!names.pending && names.sizes_pending && !names.total_is_exact);
+    let facets = |dimensions: &[FacetDimension]| FacetQueryRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        dimensions: dimensions.to_vec(),
+        limit: None,
+        offset: 0,
+        sort_by: None,
+        ascending: false,
+        containing: None,
+        within: vec![],
+        without_sizes: true,
+    };
+    let few = Duration::from_millis(20);
+    let extensions = facets(&[FacetDimension::Extension]);
+    let extensions = cat.browse_facets(&extensions, few).unwrap();
+    assert!(extensions.pending && !extensions.facets[0].buckets.is_empty());
+    let types = facets(&[FacetDimension::ContentType]);
+    let about = cat.browse_facets(&types, few).unwrap();
+    assert!(about.pending && about.facets[0].buckets.len() == 4);
+    // One newsgroup without rules needs no count at all.
+    let one = FacetQueryRequest {
+        scope: QueryScope::Group(groups[0]),
+        ..types
+    };
+    let exact = cat.browse_facets(&one, few).unwrap();
+    assert!(!exact.pending);
+
+    drop(others);
+    TEST_WAIT.set(Duration::from_secs(30));
+    let last = cat.browse_grouped(request(&list), &options).unwrap();
+    assert!(!last.pending && last.total_is_exact);
+    assert_eq!(counts(&last.headings), expected);
+    let names = cat
+        .browse_thread_nodes(&nodes(&[ThreadGroupKey::GroupName]), NOW)
+        .unwrap();
+    assert!(names.total_is_exact);
+    // An older count is not at hand, so this is what a scan finds.
+    let scanned = cat.compute_facets(&one, &[]).unwrap();
+    let sorted = |f: &crate::catalog::facets::FacetQueryResponse| -> BTreeMap<_, _> {
+        (f.facets[0].buckets.iter())
+            .map(|b| (b.label.clone(), b.file_count))
+            .collect()
+    };
+    assert_eq!(sorted(&exact), sorted(&scanned));
+    assert_eq!(exact.total_matching, scanned.total_matching);
+    fx.cleanup();
 }

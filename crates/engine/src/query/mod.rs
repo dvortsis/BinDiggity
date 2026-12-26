@@ -46,6 +46,10 @@ pub struct QueryInputs<'a> {
     /// Which table leads the scan. This never changes the result, only its cost.
     #[doc(hidden)]
     pub drive: Drive,
+    /// Reads this newsgroup with [`Drive::Scope`], when a later condition limits the files to
+    /// it anyway.
+    #[doc(hidden)]
+    pub lead_group: Option<&'a str>,
 }
 
 /// The leading table for a population scan. SQLite has no statistics that
@@ -305,6 +309,11 @@ fn scoped_ctes(
     );
     let leading = match (inputs.drive, scope) {
         (Drive::Ids, _) => " AND raw.file_id IN (SELECT value FROM json_each(?1))".to_owned(),
+        (Drive::Scope, _) if inputs.lead_group.is_some() => format!(
+            " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg
+            WHERE fg.group_id=(SELECT group_id FROM newsgroups WHERE group_name={}))",
+            c.text(inputs.lead_group.unwrap_or_default())
+        ),
         (Drive::Scope, QueryScope::FollowedGroups) => {
             " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg
             WHERE fg.group_id IN (SELECT group_id FROM newsgroups WHERE followed=1))"

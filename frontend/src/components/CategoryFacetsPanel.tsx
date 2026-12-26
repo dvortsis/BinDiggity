@@ -9,7 +9,8 @@ import { BlockCategoryDialog, DeleteCategoryDialog, rulePayload, undoRules, type
 import { useOperation } from "./FileDetails";
 import { filesOfBranch } from "./groupSelection";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
-import { plural, senderName, totalSize } from "./format";
+import { askAgain } from "../turns";
+import { filesInGroup, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
 import { groupValueLabel, segments, withinGroup } from "./grouping";
 import { patternFact } from "./itemMenus";
 import { useLiveRefresh } from "./liveRefresh";
@@ -165,6 +166,8 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   const { client, request, dimension, query, onQueryChange } = props;
   const [buckets, setBuckets] = useState<FacetBucketDto[]>();
   const [total, setTotal] = useState(0);
+  /** Only the newest files are counted yet. */
+  const [pending, setPending] = useState(false);
   const [limit, setLimit] = useState(PAGE);
   const [limitToFilters, setLimitToFilters] = useState(false);
   const [checked, setChecked] = useState<FacetBucketDto[]>([]);
@@ -175,6 +178,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   function show(result: FacetQueryResponse) {
     const next = named(result, dimension);
     setBuckets(next);
+    setPending(!!result.pending);
     setTotal(result.facets.find(group => group.dimension === dimension)?.total_values ?? next.length);
     setChecked(old => old.flatMap(bucket => next.find(b => b.value === bucket.value) ?? []));
   }
@@ -185,22 +189,25 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
     setError("");
     const wait = async () => {
       let result = await read(limit, signal);
-      // Each request waits on the server until the counts are ready or ten seconds have passed.
-      while (active && result.pending) result = await read(limit, signal);
+      for (let turn = 0; active && result.pending && !result.facets.length; turn++) {
+        await askAgain(turn);
+        if (active) result = await read(limit, signal);
+      }
       return result;
     };
     wait().then(result => {
       if (!active) return;
       show(result);
-      if (result.sizes_pending) refresh();
+      if (result.pending || result.sizes_pending) refresh();
     }).catch(err => { if (active) setError(errorText(err, "Could not load the counts.")); });
     return () => { active = false; stop.abort(); };
   }, [client, request, dimension, attempt, limit]);
   const { request: refresh } = useLiveRefresh(async () => {
     const result = await read(limit);
-    if (result.pending) return false;
+    // Counts of the newest files must not take the place of complete ones.
+    if (result.pending && (!result.facets.length || !pending)) return "soon";
     show(result);
-    return !result.sizes_pending;
+    return result.pending ? "soon" : !result.sizes_pending;
   }, !!buckets && !error);
   const tick = useRef(props.catalogTick);
   useEffect(() => {
@@ -237,14 +244,14 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
         <label className="check-label"><input type="checkbox" checked={limitToFilters} onChange={e => setLimitToFilters(e.target.checked)} />
           Only files that also match my filters</label>}
     </div>}
-    {!!buckets?.length && <p className="facet-total">{plural(Math.max(total, buckets.length), one, many)}</p>}
+    {!!buckets?.length && <p className="facet-total" role={pending ? "status" : undefined}>{pending ? NEWEST_ONLY : plural(Math.max(total, buckets.length), one, many)}</p>}
     <ul className="facet-list">{buckets?.map(bucket => <li key={JSON.stringify(bucket.value)} style={{ "--share": bucket.file_count / most } as CSSProperties}>
       {bucket.predicate && <input type="checkbox" aria-label={"Select " + bucket.label} checked={checked.includes(bucket)}
         onChange={e => setChecked(e.target.checked ? [...checked, bucket] : checked.filter(b => b !== bucket))} />}
       {bucket.predicate || (subjects && bucket.value) ? <button type="button" className="link-button" data-menu-label="Show only these" title={bucket.label} aria-label={bucket.label} onClick={() => showOnly(bucket)}>
         {dimension === "sender" ? senderName(bucket.label) : bucket.label}</button> : <span>{bucket.label}</span>}
-      <span className="item-count">{plural(bucket.file_count, "file")}</span>
-      <span className="item-size">{totalSize(bucket)}</span>
+      <span className="item-count">{filesInGroup(bucket.file_count, pending)}</span>
+      <span className="item-size">{!pending && totalSize(bucket)}</span>
       {bucket.predicate && <CategoryActions {...props} {...note} predicates={[bucket.predicate]} senders={sendersOf([bucket])} label={bucket.label}
         branch={subjects ? { path: [{ key: "subject_pattern", value: bucket.value, set_id: null }], count: bucket.file_count } : undefined} />}
     </li>)}</ul>

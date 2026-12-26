@@ -114,6 +114,8 @@ pub(super) struct Batch<'a> {
     group_counts: HashMap<(i64, i64), i64>,
     /// Files that reached another newsgroup.
     joined: HashSet<i64>,
+    /// Files stored before this batch that got more parts.
+    grown: HashSet<i64>,
     found: Found,
     identified: Vec<Identified>,
     segment_of: Statement<'a>,
@@ -155,6 +157,7 @@ impl<'a> Batch<'a> {
             families: HashMap::new(),
             group_counts: HashMap::new(),
             joined: HashSet::new(),
+            grown: HashSet::new(),
             found: Found::default(),
             identified: Vec::new(),
             segment_of: db.prepare(
@@ -497,6 +500,9 @@ impl<'a> Batch<'a> {
                 c.range_end
             ])
             .map_err(persistence)?;
+        if file < self.first_new_file {
+            self.grown.insert(file);
+        }
         if stored_article {
             let date: Option<i64> = c.post_date_utc;
             let added = self
@@ -658,6 +664,15 @@ impl SqliteCatalog {
         let mut counts = IngestCounts::default();
         let mut found = Found::default();
         let mut identified = Vec::new();
+        let last_segment = || {
+            tx.query_row("SELECT max(segment_id) FROM file_segments", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .map(Option::unwrap_or_default)
+            .map_err(persistence)
+        };
+        let segments = last_segment()?;
+        let mut grown = HashSet::new();
         if !candidates.is_empty() {
             let _off = WithoutTriggers::new(&tx).map_err(persistence)?;
             let mut next_file = file_id_floor(&tx)?;
@@ -673,6 +688,7 @@ impl SqliteCatalog {
                     counts.ignored += 1;
                 }
             }
+            grown = std::mem::take(&mut batch.grown);
             (found, identified) = batch.finish(&tx).map_err(persistence)?;
         }
         if !identified.is_empty() {
@@ -689,7 +705,9 @@ impl SqliteCatalog {
         for (start, end, state) in ranges {
             record_range(&tx, epoch_id, start as i64, end as i64, state)?;
         }
+        let segments_now = last_segment()?;
         tx.commit().map_err(persistence)?;
+        self.posted_sizes.grew(segments, segments_now, grown);
         Ok((counts, found))
     }
 }

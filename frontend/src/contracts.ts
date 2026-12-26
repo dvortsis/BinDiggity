@@ -204,7 +204,7 @@ export interface HierarchyGroup {
 export interface CountState {
   /** False while the count is an upper bound or belongs to an earlier catalog revision. */
   total_is_exact?: boolean;
-  /** The server is still counting. */
+  /** The server is still counting. Groups, if there are any, are those of the newest files only. */
   pending?: boolean;
   /** Sizes of some files are still being added up. Asking again gets them. */
   sizes_pending?: boolean;
@@ -380,6 +380,7 @@ export interface FacetQueryRequest extends GroupedQueryFilter {
 export interface FacetQueryResponse {
   meta: QueryPublicationMeta;
   total_matching: number;
+  /** While `pending`, those of the newest files, or about right for the content types. Empty when nothing is known yet. */
   facets: FacetGroupDto[];
   pending?: boolean;
   /** Sizes of some files are still being added up. Asking again gets them. */

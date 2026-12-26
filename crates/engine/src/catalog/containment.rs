@@ -629,7 +629,7 @@ impl Default for CatalogRuntimeConfig {
             page_size: 4096,
             reader_cache_kib: 32768,
             writer_cache_kib: 65536,
-            read_pool_size: 4,
+            read_pool_size: 6,
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
             compact_min_bytes: 1 << 30,
         }
@@ -643,7 +643,7 @@ impl CatalogRuntimeConfig {
                 "catalog page size must be 4096 or 8192",
             ));
         }
-        if !(1..=4).contains(&self.read_pool_size)
+        if !(1..=8).contains(&self.read_pool_size)
             || [self.reader_cache_kib, self.writer_cache_kib]
                 .iter()
                 .any(|&size| size == 0 || size > i32::MAX as u32)

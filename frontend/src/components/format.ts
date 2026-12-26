@@ -2,6 +2,14 @@ import type { TotalSizeDto } from "../contracts";
 
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
 
+/** What a grouped list, tree or count says until all files are counted. */
+export const NEWEST_ONLY = "Counts with a + are from the newest files. Counting the rest…";
+
+/** The files of a group: "12 files", or "12+ files" while only the newest ones are counted. */
+export function filesInGroup(files: number, pending?: boolean): string {
+  return pending ? `${files.toLocaleString()}+ files` : plural(files, "file");
+}
+
 /** The size of many files: "~1.2 GB" when a part of it goes by the posts, "at least 1.2 GB" when some sizes are missing. Null when nothing is known. */
 export function totalSize(size: TotalSizeDto): string | null {
   const estimated = size.estimated_bytes ?? 0, bytes = size.total_known_bytes + estimated;
