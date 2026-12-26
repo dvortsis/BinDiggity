@@ -69,6 +69,11 @@ link() {
 
 uninstall() {
     [ "$program" = "$installed" ] || fail "Not installed. You can delete $program."
+    case $(readlink -m "$BINDIGGITY_DATA_ROOT")/ in
+        "$(readlink -m "$installed")"/*)
+            fail "Your data folder $BINDIGGITY_DATA_ROOT is inside the program folder. Move it first, or it would be deleted too."
+            ;;
+    esac
     systemctl --user disable --now bindiggity 2>/dev/null || true
     rm -f "$HOME/.config/systemd/user/bindiggity.service" \
         "$HOME/.local/share/applications/bindiggity.desktop" "$HOME/.local/bin/bindiggity"

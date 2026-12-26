@@ -74,6 +74,18 @@ struct SinkState {
     claimed: BTreeMap<u64, u64>,
 }
 
+fn enough_space(needed: u64, usable: u64) -> Result<(), SegmentError> {
+    if needed <= usable {
+        return Ok(());
+    }
+    Err(SegmentError::new(
+        FailureClass::ResourcePressure,
+        format_args!(
+            "not enough free disk space: the file needs {needed} bytes and {usable} can be used"
+        ),
+    ))
+}
+
 impl Sink {
     fn store(&self, part: &Part, data: &[u8], message_id: &str) -> Result<Outcome, SegmentError> {
         let (start, end) = (part.range.start, part.range.end);
@@ -91,15 +103,7 @@ impl Sink {
                 }
                 Some(_) => {}
                 None => {
-                    if part.file_size > self.free_limit {
-                        return Err(SegmentError::new(
-                            FailureClass::ResourcePressure,
-                            format_args!(
-                                "not enough free disk space: the file needs {} bytes and {} can be used",
-                                part.file_size, self.free_limit
-                            ),
-                        ));
-                    }
+                    enough_space(part.file_size, self.free_limit)?;
                     state.size = Some(part.file_size);
                 }
             }
@@ -353,10 +357,14 @@ impl Assembly<'_> {
         if stage.is_complete() {
             return Ok(Encoding::Yenc);
         }
-        let (_, free) = crate::storage::lifecycle::volume_space(self.root.path())?;
+        let free_limit = self.free_space()?.saturating_add(covered);
+        // Other downloads may have filled the drive since this one began.
+        if let Some(size) = stage.size() {
+            enough_space(size, free_limit).map_err(|e| e.error)?;
+        }
         let sink = Arc::new(Sink {
             file: stage.file(),
-            free_limit: free.saturating_sub(FREE_RESERVE).saturating_add(covered),
+            free_limit,
             state: Mutex::new(SinkState {
                 size: stage.size(),
                 claimed: stage.extents().iter().map(|(&s, e)| (s, e.end)).collect(),
@@ -614,6 +622,12 @@ impl Assembly<'_> {
         Ok(())
     }
 
+    /// What downloads may still take from the drive.
+    fn free_space(&self) -> Result<u64, ContractError> {
+        let (_, free) = crate::storage::lifecycle::volume_space(self.root.path())?;
+        Ok(free.saturating_sub(FREE_RESERVE))
+    }
+
     async fn append(
         &self,
         stage: &mut StagedFile,
@@ -624,6 +638,8 @@ impl Assembly<'_> {
     ) -> Result<u64, ContractError> {
         let end = start + data.len() as u64;
         if !data.is_empty() {
+            // These posts do not say how large the file becomes.
+            enough_space(data.len() as u64, self.free_space()?).map_err(|e| e.error)?;
             let file = stage.file();
             let crc32 = crc32fast::hash(&data);
             blocking(move || pio::write_all_at(&file, &data, start))

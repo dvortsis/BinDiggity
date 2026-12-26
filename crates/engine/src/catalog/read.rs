@@ -480,18 +480,52 @@ impl SqliteCatalog {
         limit: Option<usize>,
     ) -> Result<Vec<(CatalogMembershipRow, CatalogFileRow)>, ContractError> {
         let reader = self.checkout_reader()?;
-        reader.prepare(
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        // Rules that go by a sender or a name. The others are tested by the query below.
+        let rules = crate::policies::inline_rules(&tx)?;
+        let mut denied = Vec::new();
+        if !rules.is_empty() {
+            let files: String = tx
+                .query_row(
+                    "SELECT json_group_array(m.file_id) FROM set_members m JOIN files f USING(file_id)
+                     WHERE m.set_id=? AND f.content_type=?",
+                    params![set_id.get(), content_type_name(content_type)],
+                    |r| r.get(0),
+                )
+                .map_err(persistence)?;
+            let mut exempt = tx
+                .prepare(
+                    "SELECT 1 FROM policy_rule_exceptions
+                     WHERE rule_id=? AND target_kind='logical_file' AND target_id=?",
+                )
+                .map_err(persistence)?;
+            for (rule, body) in rules {
+                let expr = crate::policies::parse_predicate_rule(&body)?;
+                for file in crate::query::predicate_matches_among(&tx, &expr, &files)
+                    .map_err(persistence)?
+                {
+                    if !exempt.exists([rule, file]).map_err(persistence)? {
+                        denied.push(file);
+                    }
+                }
+            }
+        }
+        tx.prepare(
             "SELECT f.*,m.membership_id,m.set_id,m.ordinal,0 AS is_personally_hidden,0 AS is_personally_blocked
              FROM set_members m JOIN files f USING(file_id)
              WHERE m.set_id=? AND f.content_type=? AND NOT EXISTS (
                  SELECT 1 FROM policy_rules p WHERE p.enabled AND p.axis IN ('hide','block') AND (
                      (p.target_kind='logical_file' AND p.target_id=f.file_id) OR
                      (p.target_kind='membership' AND p.target_id=m.membership_id) OR
-                     (p.target_kind='real_set' AND p.target_id=m.set_id)))
+                     (p.target_kind='real_set' AND p.target_id=m.set_id))
+                     AND NOT EXISTS (SELECT 1 FROM policy_rule_exceptions ex
+                         WHERE ex.rule_id=p.rule_id AND ex.target_kind=p.target_kind AND ex.target_id=p.target_id))
+                 AND f.file_id NOT IN (SELECT value FROM json_each(?))
              ORDER BY m.ordinal,m.membership_id LIMIT ? OFFSET ?"
         ).and_then(|mut q| q.query_map(params![
             set_id.get(),
             content_type_name(content_type),
+            serde_json::Value::from(denied).to_string(),
             limit.map_or(-1, |n| n.min(i64::MAX as usize) as i64),
             offset.min(i64::MAX as usize) as i64
         ], |row| {

@@ -20,6 +20,9 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -40,6 +43,8 @@ jobs:
         run: |
           [ "$GITHUB_REF" = refs/heads/main ] || { echo "Publish from main only"; exit 1; }
           if git ls-remote --exit-code origin "refs/tags/v$VERSION"; then echo "v$VERSION exists already"; exit 1; fi
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq .total_count)
+          [ "$passed" -gt 0 ] || { echo "The checks of $GITHUB_SHA have not passed"; exit 1; }
 
   linux:
     needs: version

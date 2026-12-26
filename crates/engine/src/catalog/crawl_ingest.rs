@@ -48,8 +48,11 @@ pub(super) const MATCH_MULTIPART_SUBJECT: &str =
 
 /// `file_groups` rows for one file and article, as the segment trigger writes them.
 const GROUPS_OF_SEGMENT: &str = "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
-    SELECT DISTINCT ep.group_id,?3,?1,?4
+    SELECT DISTINCT ep.group_id,
+           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+           f.file_id,f.post_date_utc
     FROM article_locations l CROSS JOIN numbering_epochs ep ON ep.epoch_id=l.epoch_id
+    CROSS JOIN files f ON f.file_id=?1
     WHERE l.article_id=?2 AND NOT EXISTS (
         SELECT 1 FROM file_groups g WHERE g.file_id=?1 AND g.group_id=ep.group_id)
     RETURNING group_id,kind,file_id";
@@ -504,10 +507,9 @@ impl<'a> Batch<'a> {
             self.grown.insert(file);
         }
         if stored_article {
-            let date: Option<i64> = c.post_date_utc;
             let added = self
                 .groups_of_segment
-                .query_map(params![file, article, kind, date], added_group)
+                .query_map(params![file, article], added_group)
                 .and_then(Iterator::collect)
                 .map_err(persistence)?;
             self.add_groups(added);

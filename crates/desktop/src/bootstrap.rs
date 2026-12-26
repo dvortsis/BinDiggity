@@ -247,6 +247,14 @@ fn choose_root(
         } else {
             selected.join("UsenetData")
         };
+        if in_replaced_folder(&path, std::env::current_exe()?.parent()) {
+            let text = "Each update of BinDiggity replaces that folder with everything in it.\n\n\
+                        Choose another folder?";
+            if ask(text, MB_YESNO | MB_ICONWARNING) == IDYES {
+                continue;
+            }
+            return Err(RootProblem::Cancelled.into());
+        }
         let volume = Volume::of(&path)?;
         if !volume.has_permissions() && !volume.is_usable_without_permissions() {
             let text = format!(
@@ -281,6 +289,19 @@ fn choose_root(
         locator.save(config_dir)?;
         return Ok(root);
     }
+}
+
+/// Whether the installer deletes `path` with an update: packaging/windows/installer.nsi.
+fn in_replaced_folder(path: &Path, program: Option<&Path>) -> bool {
+    let plain = |p: &Path| {
+        let text = p.to_string_lossy().replace('/', "\\").to_lowercase();
+        text.trim_start_matches(r"\\?\").to_owned() + "\\"
+    };
+    program.is_some_and(|program| {
+        ["ui", "third-party"]
+            .iter()
+            .any(|name| plain(path).starts_with(&plain(&program.join(name))))
+    })
 }
 
 fn no_permissions_warning(volume: &Volume) -> String {
@@ -509,6 +530,24 @@ mod tests {
     }
 
     /// CI names an exFAT drive in `BINDIGGITY_TEST_EXFAT`.
+    #[test]
+    fn folders_that_an_update_replaces_are_refused() {
+        let program = Path::new(r"C:\Programs\BinDiggity");
+        for (path, refused) in [
+            (r"c:\programs\bindiggity\UI\UsenetData", true),
+            (r"\\?\C:\Programs\BinDiggity\third-party", true),
+            (r"C:\Programs\BinDiggity\UsenetData", false),
+            (r"C:\Programs\BinDiggity\ui-data", false),
+            (r"X:\ui\UsenetData", false),
+        ] {
+            assert_eq!(
+                in_replaced_folder(Path::new(path), Some(program)),
+                refused,
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn an_exfat_drive_is_used_only_after_a_yes() {
         let Some(drive) = std::env::var_os("BINDIGGITY_TEST_EXFAT").map(PathBuf::from) else {
