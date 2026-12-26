@@ -858,6 +858,16 @@ it("does not call a crawl failed while a new one from the same provider is under
   expect(host.querySelector(".group-problem")).toBeNull();
 });
 
+it("says that a crawl is finishing once it has read every header", async () => {
+  const client = new ApiClient();
+  withSchedule(client, { groups: [{ ...plan, sources: [{ ...source, epoch_id: "31" }] }] });
+  mount(client, group, [crawlFrom("12", "31", "running", { progress_done: 100, progress_total: 100 })]);
+  await settle();
+  const status = host.querySelector(".group-status")!.textContent;
+  expect(status).toContain("Finishing");
+  expect(status).not.toContain("Crawling");
+});
+
 it("lists the crawls of one group in its panel, and all of them without the downloads on their own tab", async () => {
   const client = new ApiClient();
   withSchedule(client, { groups: [{ ...plan, sources: [{ ...source, epoch_id: "31" }] }] });
