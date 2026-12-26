@@ -5,7 +5,8 @@ const ROW = "li, tbody tr, [role='treeitem'], article";
 
 const spoken = (element: Element) => {
   const copy = element.cloneNode(true) as Element;
-  copy.querySelectorAll(".visually-hidden, [aria-hidden='true']").forEach(part => part.remove());
+  // A count beside a name is no part of it.
+  copy.querySelectorAll(".visually-hidden, [aria-hidden='true'], .item-count").forEach(part => part.remove());
   return copy.textContent?.trim() ?? "";
 };
 
@@ -24,9 +25,10 @@ function choose(select: HTMLSelectElement, value: string) {
 
 /**
  * The buttons, checkboxes and drop-downs of the row at this place, as menu entries. The menu presses the real control,
- * so that both always do the same, ask the same question and are switched off together.
+ * so that both always do the same, ask the same question and are switched off together. `copy` takes the place of
+ * "Copy name", where the row knows better what its name is.
  */
-export function rowEntries(target: Element): MenuEntries {
+export function rowEntries(target: Element, copy?: MenuEntries): MenuEntries {
   const row = target.closest(ROW);
   if (!row) return [];
   const controls = [...row.querySelectorAll<HTMLElement>("button, input[type='checkbox'], select")].filter(control =>
@@ -44,6 +46,7 @@ export function rowEntries(target: Element): MenuEntries {
     const { disabled } = control as HTMLButtonElement;
     return [{ label, icon: glyph(control), disabled, checked: input?.checked, danger: "danger" in control.dataset || undefined, run: () => control.click() }];
   });
-  const name = row.querySelector("strong, .thread-toggle, .link-button")?.textContent?.trim();
-  return [...entries, "separator", !!name && { label: "Copy name", run: () => copyText(name) }, "separator"];
+  const named = row.querySelector("strong, .thread-toggle, .link-button");
+  const name = named && spoken(named);
+  return [...entries, "separator", ...(copy ?? [!!name && { label: "Copy name", run: () => copyText(name) }]), "separator"];
 }

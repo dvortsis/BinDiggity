@@ -6,7 +6,7 @@ import { ApiClient } from "./api";
 import type { FileRowDto, MemberExpr, QueryAst } from "./contracts";
 import { ContextMenuHost, openMenu, tidy } from "./components/contextMenu";
 import { copyText } from "./components/editMenu";
-import { factsOf, subjectFact, withFilter } from "./components/itemMenus";
+import { factsOf, groupCopies, headingFacts, subjectFact, withFilter } from "./components/itemMenus";
 import { readClickActions, DEFAULT_CLICKS } from "./components/clickActions";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -14,7 +14,7 @@ import { readClickActions, DEFAULT_CLICKS } from "./components/clickActions";
 HTMLElement.prototype.showPopover ??= function (this: HTMLElement) { this.removeAttribute("popover"); };
 const meta = { semantic_version: 1, catalog_revision: 1, policy_generation: 1 };
 const file = (id: string, extra: Partial<FileRowDto> = {}): FileRowDto => ({ file_id: id, content_type: "photos", display_filename: `walk-${id}.jpg`, extension: "JPG",
-  normalized_sender: "anna <anna@example.invalid>", normalized_subject: `harbour walk [${id}/3] - "walk-${id}.jpg"`, subject_pattern: "harbour walk",
+  normalized_sender: "anna <anna@example.invalid>", normalized_subject: `harbour walk [${id}/3] - "walk-${id}.jpg"`, subject_pattern: "harbour walk", subject_title: "harbour walk",
   post_date_utc: 1_700_000_000, known_bytes: 10, completeness: "structurally_complete", availability: "available", ...extra });
 
 let root: Root | null = null, host: HTMLElement;
@@ -131,7 +131,7 @@ describe("menus", () => {
 
   it("gives a row the entries of its own buttons", async () => {
     const remove = vi.fn(), priority = vi.fn();
-    await render(<><ul><li><strong>Report</strong><button title="Pause" aria-label="Pause job 1"><svg /></button><button data-danger onClick={remove}>Remove…</button>
+    await render(<><ul><li><strong>Report <span className="item-count">12 files</span></strong><button title="Pause" aria-label="Pause job 1"><svg /></button><button data-danger onClick={remove}>Remove…</button>
       <button disabled>Later</button><select aria-label="Priority" onChange={e => priority(e.target.value)}><option value="0">Normal</option><option value="1">High</option></select>
       <ul><li><button>Nested</button></li></ul></li></ul><ContextMenuHost /></>);
     rightClick(host.querySelector("strong")!);
@@ -142,6 +142,11 @@ describe("menus", () => {
     rightClick(host.querySelector("strong")!);
     await choose("Priority", "High");
     expect(priority).toHaveBeenCalledWith("1");
+    const copied = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { clipboard: { writeText: copied } });
+    rightClick(host.querySelector("strong")!);
+    await choose("Copy name");
+    expect(copied).toHaveBeenCalledWith("Report");
   });
 
   it("drops separators and submenus that are left over", () => {
@@ -152,9 +157,18 @@ describe("menus", () => {
 describe("what a file has in common with others", () => {
   it("offers a subject only where its words stand in the subject", () => {
     expect(subjectFact(file("1"))?.expr).toEqual({ node: "leaf", value: { op: "contains", field: "subject", value: "harbour walk" } });
-    expect(subjectFact(file("1", { subject_pattern: "trip - rome", normalized_subject: "trip 3 of 5 - rome - a.jpg" }))).toBeNull();
-    expect(subjectFact(file("1", { subject_pattern: "abc", normalized_subject: "abc a.jpg" }))).toBeNull();
+    expect(subjectFact(file("1", { subject_title: "trip - rome", normalized_subject: "trip 3 of 5 - rome - a.jpg" }))).toBeNull();
+    expect(subjectFact(file("1", { subject_title: "abc", normalized_subject: "abc a.jpg" }))).toBeNull();
     expect(factsOf(file("1", { extension: ".JPG" })).find(fact => fact.kind === "extension")?.expr).toEqual({ node: "leaf", value: { op: "eq", field: "extension", value: "jpg" } });
+  });
+  it("takes the subject of a group from its heading, and offers no filter for a file pattern", () => {
+    const heading = (key: "subject_pattern" | "file_pattern", value: string) => ({ path: ["=" + value], at: 0, file_count: 3, key, value, set_id: null, label: value,
+      single: false, total_known_bytes: 0, estimated_bytes: 0, unknown_size_count: 0, latest_post_date_utc: null, predicate: null, closed: false, continued: false });
+    const one = file("1", { subject_title: "harbour walk 2019", normalized_subject: "harbour walk 2019 - walk-1.jpg" });
+    expect(headingFacts(heading("subject_pattern", "harbour walk"), one)[0]?.expr).toEqual({ node: "leaf", value: { op: "contains", field: "subject", value: "harbour walk" } });
+    expect(subjectFact(one)?.expr).toEqual({ node: "leaf", value: { op: "contains", field: "subject", value: "harbour walk 2019" } });
+    expect(headingFacts(heading("subject_pattern", "walk"), file("1", { normalized_subject: null }))).toEqual([null]);
+    expect(headingFacts(heading("file_pattern", "walk"), one)).toEqual([null]);
   });
   it("replaces a filter that cannot hold together with the new one", () => {
     const sender = (value: string): MemberExpr => ({ node: "leaf", value: { op: "eq", field: "sender", value } });
@@ -206,6 +220,47 @@ describe("in the list of files", () => {
     expect(requests.find(r => r.url === "/api/v1/categories/policy")?.body).toEqual({ action: "hide", mode: "per_category",
       predicates: [{ node: "leaf", value: { op: "eq", field: "sender", value: "anna <anna@example.invalid>" } }] });
     expect(host.querySelector(".undo-toast")?.textContent).toContain("Hidden: 12 files from “anna”");
+  });
+
+  it("copies the name of a sender without the address or the count", async () => {
+    expect(groupCopies("sender", "anna <anna@example.invalid>", "anna <anna@example.invalid>").map(entry => entry && entry !== "separator" && entry.label)).toEqual(["Copy sender’s name", "Copy sender with address"]);
+    await app();
+    const copied = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { clipboard: { writeText: copied } });
+    for (const label of ["Sender’s name", "Sender with address", "Subject", "File name"]) { rightClick(card("1")); await choose("Copy", label); }
+    expect(copied.mock.calls).toEqual([["anna"], ["anna <anna@example.invalid>"], ["harbour walk"], ["walk-1.jpg"]]);
+  });
+
+  it("offers in each place only what fits there", async () => {
+    await app();
+    const at = (selector: string) => { rightClick(host.querySelector(selector)!); return labels(); };
+    expect(at("#browse-content-panel")).toEqual(["Refresh", "Select all shown", "Preview pane", "Choose what a click does…"]);
+    expect(at(".query-controls")).toEqual(["Save this search", "Full menu bar"]);
+    expect(at(".nav-rail button[aria-label='Queue']")).toEqual(["Open Queue", "Wide navigation"]);
+    expect(at(".brand")).toEqual(["About BinDiggity", "Reload BinDiggity"]);
+    expect(at(".status-widget")).toEqual(["Provider settings"]);
+    expect(at(".top-bar")).toEqual(["Search files", "Run a command", "Full menu bar", "Keyboard shortcuts"]);
+    await act(async () => host.querySelector<HTMLElement>(".nav-rail button[aria-label='Settings']")!.click());
+    expect(at("main")).not.toContain("Refresh");
+  });
+
+  it("reads the list again with the button, the R key and the menu", async () => {
+    await app();
+    const reads = () => requests.filter(r => r.url === "/api/v1/query").length;
+    const settle = () => act(async () => { await new Promise(done => setTimeout(done, 20)); });
+    for (const start of [
+      () => host.querySelector<HTMLElement>("button[aria-label='Refresh']")!.click(),
+      () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true, cancelable: true })),
+    ]) { const before = reads(); await act(async () => start()); await settle(); expect(reads()).toBe(before + 1); }
+    const before = reads();
+    rightClick(host.querySelector("#browse-content-panel")!);
+    await choose("Refresh"); await settle();
+    expect(reads()).toBe(before + 1);
+    expect(host.querySelector(".footer-status")?.textContent).toBe("Refreshed.");
+    vi.stubGlobal("fetch", async () => { throw new TypeError("offline"); });
+    await act(async () => host.querySelector<HTMLElement>("button[aria-label='Refresh']")!.click()); await settle();
+    expect(host.querySelector(".footer-status")?.textContent).toBe("Could not refresh everything. Try again.");
+    expect(card("1")).not.toBeNull();
   });
 
   it("asks before it blocks a sender", async () => {

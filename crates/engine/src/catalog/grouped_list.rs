@@ -194,7 +194,10 @@ impl Held for GroupedList {
 /// Whether groups of one file go together under one heading. Their values say little, and
 /// a large newsgroup has hundreds of thousands of them.
 fn joins_singles(key: ThreadGroupKey) -> bool {
-    matches!(key, ThreadGroupKey::Sender | ThreadGroupKey::SubjectPattern)
+    matches!(
+        key,
+        ThreadGroupKey::Sender | ThreadGroupKey::SubjectPattern | ThreadGroupKey::FilePattern
+    )
 }
 
 /// The groups of one level while the files are read.

@@ -449,8 +449,8 @@ fn real_subjects_give_the_title_of_their_post() {
         ),
     ] {
         let read = crate::jobs::crawl::classify_subject(raw, None);
-        let pattern =
-            crate::grouping::subject_pattern(Some(&read.base_subject), read.filename.as_deref());
-        assert_eq!(pattern.as_deref(), Some(title), "{raw}: {read:?}");
+        let found =
+            crate::grouping::subject_title(Some(&read.base_subject), read.filename.as_deref());
+        assert_eq!(found.as_deref(), Some(title), "{raw}: {read:?}");
     }
 }

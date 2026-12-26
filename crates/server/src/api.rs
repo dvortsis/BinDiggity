@@ -21,7 +21,7 @@ use bindiggity_engine::catalog::{
     ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog,
     facets::FacetQueryRequest, grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
 };
-use bindiggity_engine::grouping::subject_pattern;
+use bindiggity_engine::grouping::{subject_pattern, subject_title};
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use bindiggity_engine::jobs::{JobKind, JobStore};
 use bindiggity_engine::media::{MediaCoordinator, ThumbnailDecoder};
@@ -724,6 +724,10 @@ fn serialize_file_row(r: &CatalogFileRow) -> Value {
         "normalized_sender": r.normalized_sender,
         "normalized_subject": r.normalized_subject,
         "subject_pattern": subject_pattern(
+            r.normalized_subject.as_deref(),
+            r.display_filename.as_deref(),
+        ),
+        "subject_title": subject_title(
             r.normalized_subject.as_deref(),
             r.display_filename.as_deref(),
         ),

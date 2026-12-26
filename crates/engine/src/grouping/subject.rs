@@ -217,10 +217,23 @@ fn without_reply_prefix(mut title: &str) -> &str {
     title
 }
 
+/// What stands between the words of a title.
+fn filler(c: char) -> bool {
+    c.is_whitespace() || "()[]{}".contains(c) || SEPARATORS.contains(&c)
+}
+
+/// A word that only introduces the number after it, as in `beach trip part 03`.
+fn introduces_number(word: &str) -> bool {
+    [
+        "part", "pt", "vol", "volume", "no", "nr", "disc", "cd", "file", "page",
+    ]
+    .iter()
+    .any(|known| word.eq_ignore_ascii_case(known))
+}
+
 /// The title without a sequence number at its start or end: `beach trip` in `beach trip part 03`
 /// and in `03 - beach trip`, and `show s01` in `show s01e05`.
 fn without_number(title: &str) -> &str {
-    let filler = |c: char| c.is_whitespace() || "()[]{}".contains(c) || SEPARATORS.contains(&c);
     let end = title.trim_end_matches(filler);
     let mut root = end.trim_end_matches(|c: char| c.is_ascii_digit());
     if root.len() < end.len() {
@@ -235,15 +248,8 @@ fn without_number(title: &str) -> &str {
             root = &root[..root.len() - 1];
         } else {
             root = root.trim_end_matches(filler);
-            let counts = |word: &str| {
-                [
-                    "part", "pt", "vol", "volume", "no", "nr", "disc", "cd", "file", "page",
-                ]
-                .iter()
-                .any(|known| word.eq_ignore_ascii_case(known))
-            };
             if let Some((before, last)) = root.rsplit_once(filler)
-                && counts(last)
+                && introduces_number(last)
             {
                 root = before;
             }
@@ -288,6 +294,13 @@ pub fn shared_names(subject: Option<&str>, filename: Option<&str>, is_media: boo
         .collect()
 }
 
+/// Whether a word such as `f80b91e0ac8a` or `20190512` says nothing.
+fn is_random(word: &str, least: usize) -> bool {
+    (word.len() == least || word.len() >= 8)
+        && word.bytes().any(|b| b.is_ascii_digit())
+        && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The filename with its numbers and random parts as `#`, so that `IMG_001.jpg` gives `img_#.jpg`.
 fn filename_pattern(filename: &str) -> String {
     let name = filename.to_lowercase();
@@ -303,11 +316,8 @@ fn filename_pattern(filename: &str) -> String {
             .find(|c: char| !c.is_alphanumeric())
             .unwrap_or(rest.len());
         let (word, next) = rest.split_at(end);
-        let digits = word.bytes().any(|b| b.is_ascii_digit());
-        let random = digits
-            && word.bytes().all(|b| b.is_ascii_hexdigit())
-            // The short middle parts belong to a UUID.
-            && (word.len() >= 8 || (word.len() == 4 && pattern.ends_with("#-")));
+        // The short middle parts belong to a UUID.
+        let random = is_random(word, if pattern.ends_with("#-") { 4 } else { 8 });
         if random {
             pattern.push('#');
         } else {
@@ -324,8 +334,88 @@ fn filename_pattern(filename: &str) -> String {
     pattern
 }
 
-/// What the files of one post have in common in their subjects. Browsing groups by it.
-pub fn subject_pattern(subject: Option<&str>, filename: Option<&str>) -> Option<String> {
+/// The start and end of the first number in `text`. A random word counts as one.
+fn first_number(text: &str) -> Option<(usize, usize)> {
+    let mut at = 0;
+    while let Some(skipped) = text[at..].find(char::is_alphanumeric) {
+        at += skipped;
+        let word = &text[at..];
+        let word = &word[..word
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(word.len())];
+        if is_random(word, 8) {
+            return Some((at, at + word.len()));
+        }
+        if let Some(digit) = word.find(|c: char| c.is_ascii_digit()) {
+            let digits = &word[digit..];
+            let length = digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len());
+            return Some((at + digit, at + digit + length));
+        }
+        at += word.len();
+    }
+    None
+}
+
+/// Takes off what `text` ends with before its number: separators, an opened bracket, and a word
+/// or a single letter that belongs to the number, as in `beach trip part`, `show s` (from
+/// `show s01e05`) and `century series f` (from `century series f-104`).
+fn without_number_word(text: &str, joined: bool) -> &str {
+    let ends = |c: char| c.is_whitespace() || "([{".contains(c) || SEPARATORS.contains(&c);
+    let text = text.trim_end_matches(ends);
+    if let Some((before, last)) = text.rsplit_once(filler)
+        && (introduces_number(last) || (joined && last.chars().count() == 1))
+        && before.contains(char::is_alphanumeric)
+    {
+        return before.trim_end_matches(ends);
+    }
+    text
+}
+
+/// The text before the first number: `beach trip` in `beach trip part 3 of rome`. A number at the
+/// very start is passed over, and so is one that belongs to a short name at the start, such as
+/// `f-104` or `mp3`. Nothing is left of a text that has only numbers.
+fn before_number(text: &str) -> Option<&str> {
+    let mut text = text.trim();
+    while let Some((start, end)) = first_number(text)
+        && !text[..start].contains(char::is_alphanumeric)
+        && !text[end..].starts_with(char::is_alphanumeric)
+    {
+        text = text[end..].trim_start_matches(filler);
+    }
+    let mut from = 0;
+    while let Some((start, end)) = first_number(&text[from..]) {
+        let (start, end) = (from + start, from + end);
+        let (before, after) = (&text[..start], &text[end..]);
+        let name = before.trim_end_matches('-');
+        let short_name = name.chars().count() <= 2
+            && name.chars().all(char::is_alphabetic)
+            && (before.len() > name.len() || !after.starts_with(char::is_alphanumeric));
+        // `3d models` begins with a number that is part of a word.
+        if !short_name && before.contains(char::is_alphanumeric) {
+            let joined = before.ends_with(|c: char| c == '-' || c.is_alphanumeric());
+            text = without_number_word(before, joined);
+            break;
+        }
+        from = end;
+    }
+    text.contains(char::is_alphabetic).then_some(text)
+}
+
+/// The part of a filename before its first number. `None` if it begins with one.
+fn name_before_number(filename: &str) -> Option<String> {
+    let name = crate::passwords::release_stem(filename).to_lowercase();
+    let name = name.trim_matches(|c: char| c.is_whitespace() || SEPARATORS.contains(&c));
+    let starts_with_number =
+        first_number(name).is_some_and(|(start, _)| !name[..start].contains(char::is_alphanumeric));
+    (!starts_with_number)
+        .then(|| before_number(name).map(str::to_owned))
+        .flatten()
+}
+
+/// What a subject says besides the filename and its counters, with the numbers of the title.
+pub fn subject_title(subject: Option<&str>, filename: Option<&str>) -> Option<String> {
     let title = subject.map(|s| read(s, filename).title).unwrap_or_default();
     if !title.is_empty() {
         return Some(title);
@@ -339,6 +429,71 @@ pub fn subject_pattern(subject: Option<&str>, filename: Option<&str>) -> Option<
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         })
+}
+
+/// The title of the subject before its first number. Browsing groups by it. If the subject only
+/// names the file, the same is read from the filename.
+pub fn subject_pattern(subject: Option<&str>, filename: Option<&str>) -> Option<String> {
+    let title = subject.map(|s| read(s, filename).title).unwrap_or_default();
+    if !title.is_empty() {
+        return Some(before_number(&title).unwrap_or(&title).to_owned());
+    }
+    filename
+        .filter(|name| first_number(crate::passwords::release_stem(name)).is_some())
+        .and_then(name_before_number)
+        .or_else(|| subject_title(subject, filename))
+}
+
+/// Words that cameras and phone apps put before the number of a picture or video, besides those
+/// that `super::generic` knows.
+fn from_camera(word: &str) -> bool {
+    matches!(
+        word,
+        "burst"
+            | "capture"
+            | "cimg"
+            | "clip"
+            | "dcim"
+            | "dcp"
+            | "dji"
+            | "dscf"
+            | "dsci"
+            | "fullsizerender"
+            | "gopr"
+            | "hpim"
+            | "imag"
+            | "imgp"
+            | "mov"
+            | "movie"
+            | "mvi"
+            | "mvimg"
+            | "pano"
+            | "pict"
+            | "pxl"
+            | "received"
+            | "sam"
+            | "scanned"
+            | "screen"
+            | "shot"
+            | "signal"
+            | "snapchat"
+            | "vid"
+            | "videos"
+            | "whatsapp"
+    )
+}
+
+/// The filename before its first number. A name that a camera or a program made up, or one that
+/// begins with a number, says nothing about the file, so its subject stands in for it.
+pub fn file_pattern(subject: Option<&str>, filename: Option<&str>) -> Option<String> {
+    filename
+        .and_then(name_before_number)
+        .filter(|name| {
+            super::normalized(name)
+                .split(' ')
+                .any(|word| super::distinctive(word) && !from_camera(word))
+        })
+        .or_else(|| subject_pattern(subject, filename))
 }
 
 #[cfg(test)]
@@ -511,9 +666,102 @@ mod tests {
     }
 
     #[test]
+    fn a_subject_pattern_ends_before_the_first_number() {
+        for (subject, expected) in [
+            ("Beach Trip 2019 - day 3", "Beach Trip"),
+            ("Beach Trip [03/12]", "Beach Trip"),
+            ("Beach Trip part 03 - rome", "Beach Trip"),
+            ("Beach Trip (Vol. 3) rome", "Beach Trip"),
+            ("Beach Trip (2019) - rome", "Beach Trip"),
+            ("Beach Trip #12", "Beach Trip"),
+            ("Beach Trip no numbers", "Beach Trip no numbers"),
+            ("Show S01E05 720p", "Show"),
+            ("Beach012 rome", "Beach"),
+            ("party 12/25/2019", "party"),
+            // What the title begins with is no part of the sequence.
+            ("03 - Beach Trip 7", "Beach Trip"),
+            ("2019-05-12 Beach Trip", "Beach Trip"),
+            ("3D models 12", "3D models"),
+            // Short names need their number.
+            ("F-104 Starfighter 12", "F-104 Starfighter"),
+            ("F-104", "F-104"),
+            ("mp3 collection 4", "mp3 collection"),
+            ("Century Series F-104", "Century Series"),
+            ("xx 001", "xx"),
+            // A title of numbers only.
+            ("1984", "1984"),
+            (
+                "Caf\u{e9} \u{65c5}\u{884c} 12",
+                "Caf\u{e9} \u{65c5}\u{884c}",
+            ),
+        ] {
+            assert_eq!(
+                subject_pattern(Some(&format!("{subject} \"a.jpg\"")), Some("a.jpg")).as_deref(),
+                Some(expected),
+                "{subject}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_pattern_ends_before_the_first_number_of_the_name() {
+        let pattern = |name: &str| {
+            file_pattern(
+                Some(&format!("Trip to Rome 2019 [1/9] \"{name}\"")),
+                Some(name),
+            )
+        };
+        for (name, expected) in [
+            ("Beach_012.jpg", "beach"),
+            ("beach (3).png", "beach"),
+            ("beach-f80b91e0ac8a.jpg", "beach"),
+            ("Beach.jpg", "beach"),
+            ("Holiday.part03.rar", "holiday"),
+            ("Holiday.vol03+04.par2", "holiday"),
+            ("Show.S01E05.720p.mkv", "show"),
+            ("Artist - Album - 01.jpg", "artist - album"),
+            ("F-104_beach_2.jpg", "f-104_beach"),
+        ] {
+            assert_eq!(pattern(name).as_deref(), Some(expected), "{name}");
+        }
+        for name in [
+            "IMG_1234.JPG",
+            "IMG_E1234.JPG",
+            "_MG_1234.jpg",
+            "DSC0001.jpg",
+            "DSC_0001-2.jpg",
+            "DSCN0001.jpg",
+            "DSCF0001.jpg",
+            "P1010001.jpg",
+            "GOPR0001.mp4",
+            "GH010001.mp4",
+            "MVI_0001.avi",
+            "PXL_20230101_120000.jpg",
+            "VID-20190512-WA0001.mp4",
+            "WhatsApp Image 2019-05-12 at 10.11.12.jpeg",
+            "Screenshot_20190512-101112.png",
+            "20190512_101112.jpg",
+            "100_1234.jpg",
+            "01 - arrival.jpg",
+            "1a.jpg",
+            "image.jpg",
+            "e7c26fc7-2182-4a2f-8b3e-f80b91e0ac8a.jpg",
+            "4pwqa9p.jpg",
+        ] {
+            assert_eq!(pattern(name).as_deref(), Some("Trip to Rome"), "{name}");
+        }
+        let only_name = file_pattern(Some("\"IMG_1234.JPG\" yenc"), Some("IMG_1234.JPG"));
+        assert_eq!(only_name.as_deref(), Some("img"));
+        assert_eq!(file_pattern(Some("Trip 3"), None).as_deref(), Some("Trip"));
+        assert_eq!(file_pattern(None, None), None);
+    }
+
+    #[test]
     fn a_subject_with_only_a_filename_falls_back_to_the_name() {
         let pattern = |name: &str| subject_pattern(Some(&format!("\"{name}\" yenc")), Some(name));
-        assert_eq!(pattern("IMG_001.jpg").as_deref(), Some("img_#.jpg"));
+        assert_eq!(pattern("IMG_001.jpg").as_deref(), Some("img"));
+        assert_eq!(pattern("Beach-Trip_12b.jpg").as_deref(), Some("beach-trip"));
+        assert_eq!(pattern("station.jpg").as_deref(), Some("station.jpg"));
         for name in [
             "1b60e76385b39cbe865cc41e8cb63d5d.jpg",
             "123.jpg",

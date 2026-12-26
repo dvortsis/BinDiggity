@@ -15,6 +15,7 @@ import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { useViews } from "./components/views";
 import { announceReconnected, refreshedText } from "./components/connection";
+import { useRefreshable, useViewRefresh } from "./components/viewRefresh";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { DownloadLocationProvider } from "./components/SavedFiles";
 import { ContextMenuHost } from "./components/contextMenu";
@@ -611,6 +612,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     catch (err) { say(errorText(err, "Could not refresh the providers.")); }
     void transfers.refresh();
   }
+  useRefreshable("resource", transfers.refresh, autoLoad);
+  const refresh = useViewRefresh(isBrowseSection(section), setStatus);
   const offline = switches.data?.switches.find(s => s.switch_key === "offline_mode");
   const paused = switches.data?.switches.find(s => s.switch_key === "pause_all");
   // Set mutations can return an identity before the next catalog page contains its metadata.
@@ -629,7 +632,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
     onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections()} refreshNote={refreshNote} sessionMode={sessionMode}
     transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
-    signingOut={signingOut} statusMessage={status} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
+    signingOut={signingOut} statusMessage={status} refresh={refresh} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
     scrollKey={browsing ? selectionQueryKey(query) + JSON.stringify(query.levels ?? []) + "/" + (page.pageNumber ?? 1) : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
@@ -648,7 +651,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
-    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts }} catalogTick={facetRevision}
+    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, refresh }} catalogTick={facetRevision}
       showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
       toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
       onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={choosePresentation} groups={groups.data?.groups ?? []}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { errorText } from "../api";
 import { ignoreKey } from "./interaction";
+import { useRefreshable } from "./viewRefresh";
 
 // Check collection envelopes before treating a successful transport response as inventory.
 export async function inventoryResponse<T>(request: Promise<T>, ...keys: (keyof T)[]): Promise<T> {
@@ -56,6 +57,7 @@ export function useResource<T>(read: () => Promise<T>, enabled = true) {
       return visits.current === visit ? lastEnd.current = readNow() : undefined;
     });
   }, [readNow]);
+  useRefreshable("resource", refresh, enabled);
   /** Drops the answers of all reads that are under way. */
   const outdate = useCallback(() => { shown.current = ++newest.current; }, []);
   useEffect(() => {

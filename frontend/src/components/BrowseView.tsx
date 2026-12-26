@@ -14,10 +14,11 @@ import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from
 import { openMenu, openMenuBelow, usePageMenu } from "./contextMenu";
 import { filesOfGroup, headingLabel, isGrouped } from "./grouping";
 import { filesOfBranch, headingKey, headingMarks, knownGroups, MarkBox, shownFiles } from "./groupSelection";
-import { headingFacts, onlyGroup, useItemMenus } from "./itemMenus";
+import { groupCopies, headingFacts, onlyGroup, useItemMenus } from "./itemMenus";
 import { selectionEntries } from "./selectionMenu";
 import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
-  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, FilterIcon, DownloadIcon, MoreIcon, RefreshIcon } from "./Icons";
+  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, FilterIcon, DownloadIcon, MoreIcon, BookmarkIcon } from "./Icons";
+import { refreshEntry, type ViewRefresh } from "./viewRefresh";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { filesInGroup, formatBytes, formatDay, formatUtc, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
@@ -63,6 +64,8 @@ export interface BrowseViewProps {
   onOpenFile?: (how: FileClick, file: FileRowDto, sequence: FileRowDto[]) => void;
   onOpenSet?: (how: SetClick, set: SetRowDto) => void;
   onRefresh: () => void;
+  /** Reads the list again in place, from its button and the menu. */
+  refresh?: ViewRefresh;
   onStatus: (message: string) => void;
   onFollowGroup: () => void;
   onProviders: () => void;
@@ -382,11 +385,15 @@ function Results(props: BrowseViewProps & {
     if ("file_id" in item) menus.file(event, item, { sequence: filesShown(), select, saved: statuses.get(item.file_id)?.saved });
     else menus.set(event, item, { lead, select });
   }
-  usePageMenu(() => presentation === "threaded" ? [] : [
-    { label: "Select all shown", icon: CheckCircleIcon, disabled: busy || !items.length, run: () => selectPage(true) },
-    totalSelected > 0 && { label: "Clear the selection", hint: "Esc", run: clearSelection },
-    { label: "Read the list again", icon: RefreshIcon, run: props.onRefresh },
-  ]);
+  usePageMenu(target => target.closest(".top-tools, .page-bar") ? [
+    hasConstraints && { label: "Clear all filters", icon: FilterIcon, run: () => props.onQueryChange(clearBrowseFilters(query)) },
+    { label: "Save this search", icon: BookmarkIcon, run: props.onSaveSearch },
+  ] : target.closest("main") ? [
+    !!props.refresh && refreshEntry(props.refresh, singleChar), "separator",
+    presentation !== "threaded" && { label: "Select all shown", icon: CheckCircleIcon, hint: "Ctrl+A", disabled: busy || !items.length, run: () => selectPage(true) },
+    totalSelected > 0 && { label: "Clear the selection", hint: "Esc", run: clearSelection }, "separator",
+    { label: "Preview pane", checked: props.inspectorOpen, hint: singleChar ? "I" : undefined, run: props.onToggleInspector },
+  ] : []);
   function clearSelection() {
     if (totalSelected >= 2) {
       const previous = [...selected], previousFiles = [...singletons], previousActive = visibleActive;
@@ -475,7 +482,7 @@ function Results(props: BrowseViewProps & {
   }
   function collectSelected() {
     menus.collect?.({ files: () => selectedFiles("download_entire_set"), count: selectionProjection === "files" ? selected.length : null,
-      title: suggestedName(shared(items.filter((row): row is FileRowDto => "file_id" in row && selected.includes(row.file_id)).map(row => row.subject_pattern))) });
+      title: suggestedName(shared(items.filter((row): row is FileRowDto => "file_id" in row && selected.includes(row.file_id)).map(row => row.subject_title))) });
   }
   /** Fixes the exact files on the server. The question that follows names their number and size. */
   async function freeze(kind: ActionKind) {
@@ -525,7 +532,7 @@ function Results(props: BrowseViewProps & {
       "separator",
       { label: "Close all groups", icon: ChevronUpIcon, run: () => page.folds?.setAll(true) },
       { label: "Open all groups", icon: ChevronDownIcon, run: () => page.folds?.setAll(false) },
-    ]);
+    ], heading.single ? [] : groupCopies(heading.key, heading.value, label));
   }
   function renderHeading(heading: GroupHeadingDto) {
     const label = headingLabel(heading), key = entryKey(heading), mark = marks?.get(headingKey(heading)) ?? "none";
