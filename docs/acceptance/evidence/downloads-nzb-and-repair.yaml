@@ -33,7 +33,18 @@ entries:
   - frontend/src/components/Transfers.test.tsx::shows byte progress and queues a PAR2 repair after a check
   - crates/engine/tests/par2_repair.rs::says_what_is_missing_when_repair_is_impossible
   - crates/engine/tests/large_downloads.rs::a_cancelled_download_keeps_its_parts_and_reports_bytes
+  - frontend/src/components/DownloadQueue.test.tsx::show the speed, the time left and how far each download is
   gap: The age of the observations behind a missing part is not shown, and there are no user-defined stop or wait rules.
+- id: CFW-016
+  status: partial
+  tests:
+  - crates/engine/src/jobs/tests.rs::downloads_start_in_the_order_the_user_gave_them
+  - crates/engine/src/jobs/tests.rs::many_downloads_change_in_one_step_and_ended_ones_leave_the_list
+  - crates/engine/src/jobs/tests.rs::an_upgraded_catalog_goes_on_with_its_old_queue
+  - crates/server/tests/download_queue_gate.rs::the_user_decides_what_downloads_and_when
+  - frontend/src/components/DownloadQueue.test.tsx::change all that are selected, and only what the filter shows
+  - frontend/src/components/DownloadQueue.test.tsx::moves a row by one place, or by dragging it
+  gap: The queue is searched by name and filtered by state only, not by preset, priority, failure class or size.
 - id: DAT-006
   status: met
   tests:

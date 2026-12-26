@@ -37,7 +37,7 @@ export const WORKSPACE_SECTIONS: readonly SectionDefinition[] = [
   { id: "videos", label: "Videos", title: "Videos", subtitle: "All videos in the chosen groups.", icon: VideoIcon, group: 0 },
   { id: "archives", label: "Archives", title: "Archives", subtitle: "All archives in the chosen groups.", icon: ArchiveIcon, group: 0 },
   { id: "saved", label: "Saved views", title: "Saved views", subtitle: "Saved searches, bookmarks and watches.", icon: SavedViewsIcon, group: 0, shortcut: "Alt+4" },
-  { id: "queue", label: "Queue", title: "Queue", subtitle: "Downloads that wait, run or are finished.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
+  { id: "queue", label: "Queue", title: "Queue", subtitle: "What is downloading, what comes next, and what has finished.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
   { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Downloaded files, NZB import and export, and presets.", icon: DownloadIcon, group: 1, shortcut: "Alt+6" },
   { id: "rules", label: "Rules", title: "Rules & review", subtitle: "Files you hid, blocked or protected, and the rules that do it.", icon: RulesIcon, group: 2, shortcut: "Alt+7" },
   { id: "settings", label: "Settings", title: "Settings", subtitle: "Appearance, providers, automation, storage and shortcuts.", icon: SettingsIcon, group: 2, shortcut: "Alt+8" },
@@ -59,6 +59,8 @@ export interface AppShellProps {
   jobs: readonly DurableJobDto[] | null;
   /** The server's time when it listed the jobs. */
   jobsAtUtc?: number | null;
+  /** The speed of the running downloads and the time they still take. */
+  downloadPace?: string;
   /** How long one write to the catalog has kept all others waiting. */
   writingSecs?: number;
   hiddenCount: number | null;
@@ -483,8 +485,8 @@ export function AppShell(props: AppShellProps) {
       <span className="footer-item footer-provider"><span className={"connection-dot" + (providersHealthy ? " ok" : "")} aria-hidden="true" />
         {[!lost.length && primaryProvider?.name, providerDetail, props.offlineMode && "Offline mode"].filter(Boolean).join(" · ")}</span>
       <a className="footer-item footer-jobs" href="#queue" onClick={e => { e.preventDefault(); navigate("queue"); }}><QueueIcon size={16} />
-        {props.jobs ? (["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
-          .map(state => `${jobCount(state)} ${state}`).join(" · ") || "Queue idle" : "Queue"}
+        {props.jobs ? [...(["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
+          .map(state => `${jobCount(state)} ${state}`), props.downloadPace].filter(Boolean).join(" · ") || "Queue idle" : "Queue"}
         {props.transfersStale && " · Stale"}</a>
       {!props.jobsError && <CrawlFinds finds={crawl.finds} empty={crawl.nothingFound} onOpen={() => navigate("groups")} />}
       {props.compacting != null && <span className="footer-item footer-compacting">Compacting catalog {props.compacting}%</span>}
