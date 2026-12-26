@@ -341,10 +341,49 @@ fn wants(method: &Method, path: &str) -> Wants {
     }
 }
 
+/// How long the body of a request may take to arrive. Everything but an NZB file is small.
+const BODY_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+/// The most that a handler with a small body accepts, which is also Axum's own limit.
+const SMALL_BODY: usize = 2 * 1024 * 1024;
+
+fn takes_large_body(path: &str) -> bool {
+    path.starts_with("/api/v1/nzb/")
+        || path.contains("/supplemental-nzb")
+        || path == "/api/v1/backups/restore-tier-a"
+}
+
+/// Waits for the body before the request takes a place among the handlers. Otherwise a few slow
+/// clients, who need not be signed in, could take all of them. Requests that may carry a large
+/// file are checked for a session first and pass unread.
+async fn with_body(request: axum::extract::Request) -> Result<axum::extract::Request, Response> {
+    use axum::body::HttpBody;
+    if request.body().is_end_stream() || takes_large_body(request.uri().path()) {
+        return Ok(request);
+    }
+    let (parts, body) = request.into_parts();
+    match tokio::time::timeout(BODY_TIME, axum::body::to_bytes(body, SMALL_BODY)).await {
+        Ok(Ok(bytes)) => Ok(axum::extract::Request::from_parts(parts, bytes.into())),
+        Ok(Err(_)) => Err(json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            "the request is too large or was cut off",
+        )),
+        Err(_) => Err(json_error(
+            StatusCode::REQUEST_TIMEOUT,
+            "body_timeout",
+            "the request took too long to arrive",
+        )),
+    }
+}
+
 /// Handlers read and write the catalog directly, and a write waits for the crawl
 /// commit in progress. Run them on the blocking pool, so that none of that stalls
 /// the network connections, streams and timers on the async runtime.
 async fn off_runtime(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let request = match with_body(request).await {
+        Ok(request) => request,
+        Err(refusal) => return refusal,
+    };
     let _permit = HANDLERS.acquire().await.expect("never closed");
     let runtime = tokio::runtime::Handle::current();
     // Both are dropped with this future when the client disconnects.
@@ -3321,12 +3360,14 @@ struct SearchRequest {
     query_ast: QueryAst,
     presentation: String,
     thread_config_json: Option<String>,
+    search_phrase: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ScopeRequest {
     name: String,
     query_ast: QueryAst,
+    search_phrase: Option<String>,
 }
 
 fn ast_json(ast: &QueryAst) -> Result<String, ContractError> {
@@ -3341,6 +3382,7 @@ async fn save_search(State(s): State<Arc<AppState>>, Json(req): Json<SearchReque
         &ast_json(&req.query_ast)?,
         &req.presentation,
         req.thread_config_json.as_deref(),
+        req.search_phrase.as_deref(),
     )?;
     Ok(json_with_status(
         StatusCode::CREATED,
@@ -3349,19 +3391,33 @@ async fn save_search(State(s): State<Arc<AppState>>, Json(req): Json<SearchReque
 }
 
 async fn save_scope(State(s): State<Arc<AppState>>, Json(req): Json<ScopeRequest>) -> ApiResult {
-    let scope = s
-        .catalog
-        .upsert_virtual_scope(None, &req.name, &ast_json(&req.query_ast)?)?;
+    let scope = s.catalog.upsert_virtual_scope(
+        None,
+        &req.name,
+        &ast_json(&req.query_ast)?,
+        req.search_phrase.as_deref(),
+    )?;
     Ok(json_with_status(
         StatusCode::CREATED,
         json!({"scope":scope}),
     ))
 }
 
-async fn review_scope(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
-    Ok(json_ok(
-        json!({"scope":s.catalog.mark_virtual_scope_reviewed(decimal_id(&id)?)?}),
-    ))
+#[derive(Deserialize)]
+struct ReviewScopeRequest {
+    /// The `counted_revision` of the list on the page.
+    up_to_revision: Option<i64>,
+}
+
+async fn review_scope(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ReviewScopeRequest>,
+) -> ApiResult {
+    let scope = s
+        .catalog
+        .mark_virtual_scope_reviewed(decimal_id(&id)?, req.up_to_revision)?;
+    Ok(json_ok(json!({"scope":scope})))
 }
 
 #[derive(Deserialize)]

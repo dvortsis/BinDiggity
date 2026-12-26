@@ -516,13 +516,7 @@ impl JobRunner {
     ) -> Result<Vec<JobId>, ContractError> {
         let epochs: std::collections::HashSet<_> = epoch_ids.iter().map(|id| id.get()).collect();
         let mut jobs = Vec::new();
-        for job in JobStore(&self.catalog).list()? {
-            if !matches!(
-                job.state,
-                JobState::Queued | JobState::Running | JobState::Paused
-            ) {
-                continue;
-            }
+        for job in JobStore(&self.catalog).list_unfinished()? {
             let Ok(payload) = serde_json::from_str::<serde_json::Value>(&job.payload_json) else {
                 continue;
             };
@@ -743,7 +737,7 @@ impl JobRunner {
     pub(crate) fn requeue_running(&self, kinds: &[JobKind]) -> Result<usize, ContractError> {
         let _guard = self.transition();
         let mut requeued = 0;
-        for job in JobStore(&self.catalog).list()? {
+        for job in JobStore(&self.catalog).list_unfinished()? {
             if job.state == JobState::Running && kinds.contains(&job.kind) {
                 requeued += usize::from(self.requeue_running_job(job.job_id)?);
             }
@@ -779,7 +773,15 @@ impl JobRunner {
         let runner = Arc::clone(self);
         tokio::spawn(async move {
             let mut watch = tokio::task::JoinSet::new();
-            watch.spawn(Arc::clone(&runner).watch_connections(stopping.clone()));
+            watch.spawn({
+                let (runner, stopping) = (Arc::clone(&runner), stopping.clone());
+                async move {
+                    crate::keep_running("connection watch", &stopping, || {
+                        Arc::clone(&runner).watch_connections(stopping.clone())
+                    })
+                    .await;
+                }
+            });
             let mut tasks = tokio::task::JoinSet::new();
             let mut claim_error = None;
             while !stopping.load(Ordering::Acquire) {

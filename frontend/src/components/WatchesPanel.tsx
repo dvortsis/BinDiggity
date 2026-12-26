@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../api";
-import type { DecimalId, MemberExpr, ReviewItemDto, WatchDto, WatchPayload } from "../contracts";
+import type { DecimalId, MemberExpr, QueryAst, ReviewItemDto, WatchDto, WatchPayload } from "../contracts";
 import { groupExpr } from "./itemMenus";
 import { PillSelect } from "./PillSelect";
 import type { BrowseQuery } from "./BrowseQueryControls";
@@ -9,11 +9,14 @@ import { useOperation } from "./FileDetails";
 import { formatBytes, formatUtc } from "./format";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 
+/** The search with its category and its groups as filters, so that it can be kept without them. A group that no filter names is left out. */
+export function filteredAst(query: BrowseQuery): QueryAst {
+  const parts = [query.ast.member_selector, query.branch, ...(query.within ?? []).map(groupExpr)].filter((part): part is MemberExpr => part !== null);
+  return { ...query.ast, member_selector: parts.length > 1 ? { node: "and", value: parts } : parts[0] ?? null };
+}
 /** A watch checks files, so a set view is watched through its files. */
 export function watchInput(query: BrowseQuery, name: string, include_existing: boolean): WatchPayload {
-  const parts = [query.ast.member_selector, query.branch, ...(query.within ?? []).map(groupExpr)].filter((part): part is MemberExpr => part !== null);
-  return { name, include_existing, search_phrase: query.phrase.trim() || null, query_ast: { ...query.ast, projection: "files",
-    member_selector: parts.length > 1 ? { node: "and", value: parts } : parts[0] ?? null } };
+  return { name, include_existing, search_phrase: query.phrase.trim() || null, query_ast: { ...filteredAst(query), projection: "files" } };
 }
 
 const REASONS: Record<string, string> = { new_file: "New file", new_evidence: "Matches since new details arrived",

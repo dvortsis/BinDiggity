@@ -219,18 +219,32 @@ fn bounded_text(raw: &str, what: &str) -> Result<String, ContractError> {
 }
 
 /// Older indexers wrote Latin-1, with or without declaring it, and others declare Latin-1 but
-/// write UTF-8. So the bytes decide: whatever is not valid UTF-8 is read as Windows-1252,
-/// which extends Latin-1.
+/// write UTF-8. So the bytes come first: valid UTF-8 is read as such. Anything else is read as
+/// its byte order mark or its declaration says, and as Windows-1252, which extends Latin-1,
+/// when neither says anything useful.
 fn decode_document(bytes: &[u8]) -> Cow<'_, str> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    std::str::from_utf8(bytes).map_or_else(
-        |_| {
-            encoding_rs::WINDOWS_1252
-                .decode_without_bom_handling(bytes)
-                .0
-        },
-        Cow::Borrowed,
-    )
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(text);
+    }
+    if let Some((encoding, mark)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode_without_bom_handling(&bytes[mark..]).0;
+    }
+    let encoding = declared_encoding(bytes)
+        .filter(|declared| declared.is_ascii_compatible() && *declared != encoding_rs::UTF_8)
+        .unwrap_or(encoding_rs::WINDOWS_1252);
+    encoding.decode_without_bom_handling(bytes).0
+}
+
+/// From `<?xml version="1.0" encoding="..."?>`.
+fn declared_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let start = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+    let (declaration, _) = start.trim_start().strip_prefix("<?xml")?.split_once("?>")?;
+    let value = declaration.split_once("encoding")?.1.trim_start();
+    let value = value.strip_prefix('=')?.trim_start();
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (label, _) = value[1..].split_once(quote)?;
+    encoding_rs::Encoding::for_label(label.as_bytes())
 }
 
 fn attributes(e: &BytesStart<'_>) -> Result<Vec<(Vec<u8>, String)>, ContractError> {
@@ -1793,6 +1807,25 @@ mod tests {
         let ids: Vec<_> = files[0].segments.iter().map(|s| &s.message_id).collect();
         assert_eq!(ids, ["a&b$1@x", "c&d@x"]);
         assert_eq!(files[0].duplicate_segments, 2);
+    }
+
+    #[test]
+    fn a_document_is_read_in_the_encoding_it_declares() {
+        let subject = "Привет";
+        let xml = |label: &str| {
+            format!(
+                "<?xml version='1.0' encoding='{label}'?><nzb><file subject=\"{subject}\"><segments><segment number=\"1\">a@b</segment></segments></file></nzb>"
+            )
+        };
+        let read = |bytes: &[u8]| parse_nzb(bytes).unwrap().remove(0).subject;
+        let cyrillic = |label| encoding_rs::WINDOWS_1251.encode(&xml(label)).0.into_owned();
+        assert_eq!(read(&cyrillic("windows-1251")), subject);
+        // Declared wrongly or not at all: UTF-8 is recognised, and the rest is Windows-1252.
+        assert_eq!(read(xml("iso-8859-1").as_bytes()), subject);
+        assert_eq!(read(&cyrillic("no-such-thing")), "Ïðèâåò");
+        let mut wide = vec![0xff, 0xfe];
+        wide.extend(xml("utf-16").encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(read(&wide), subject);
     }
 
     #[test]

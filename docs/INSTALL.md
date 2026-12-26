@@ -110,7 +110,7 @@ It waits for you to type the password and press Enter. The password is visible w
 Create `admin.hash` as in step 2 above, and point your reverse proxy at `http://127.0.0.1:8080`. Then:
 
 ```sh
-docker run -d --name bindiggity --restart unless-stopped --stop-timeout 20 \
+docker run -d --name bindiggity --restart unless-stopped --stop-timeout 60 \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 \
   -p 127.0.0.1:8080:8080 \
   -v bindiggity:/var/lib/bindiggity/UsenetData \

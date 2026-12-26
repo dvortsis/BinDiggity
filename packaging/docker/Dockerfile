@@ -72,5 +72,5 @@ ENV BINDIGGITY_BIND=0.0.0.0:8080 \
     BINDIGGITY_MODE=docker \
     SQLITE_TMPDIR=/var/lib/bindiggity/UsenetData
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["/app/bindiggity-app", "--healthcheck"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 CMD ["/app/bindiggity-app", "--healthcheck"]
 ENTRYPOINT ["/app/bindiggity-app"]

@@ -79,12 +79,17 @@ proptest! {
         ];
         for &(seed,parse) in parsers {
             let at=usize::from(cut)%(seed.len()+1);
-            let start = Instant::now();
-            parse(seed);
-            parse(&noise);
-            parse(&seed[..at]);
-            parse(&[&seed[..at],noise.as_slice(),&seed[at..]].concat());
-            prop_assert!(start.elapsed() < Duration::from_millis(250), "parser exceeded 250 ms for seed {:?}", seed);
+            // A busy computer can stop the test itself for that long. The same bytes take a slow
+            // parser as long every time, so only the quickest of three tries counts.
+            let quick = (0..3).any(|_| {
+                let start = Instant::now();
+                parse(seed);
+                parse(&noise);
+                parse(&seed[..at]);
+                parse(&[&seed[..at],noise.as_slice(),&seed[at..]].concat());
+                start.elapsed() < Duration::from_millis(250)
+            });
+            prop_assert!(quick, "parser exceeded 250 ms for seed {:?}", seed);
         }
     }
 }

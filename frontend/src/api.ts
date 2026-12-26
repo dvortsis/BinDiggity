@@ -862,8 +862,8 @@ export class ApiClient {
     return this.request("GET", "/api/v1/saved-searches");
   }
 
-  createSavedSearch(name: string, ast: QueryAst, presentation: Presentation, threadConfigJson?: string | null): Promise<{ search: SavedSearchDto }> {
-    return this.request("POST", "/api/v1/saved-searches", { name, query_ast: ast, presentation, thread_config_json: threadConfigJson });
+  createSavedSearch(name: string, ast: QueryAst, presentation: Presentation, threadConfigJson?: string | null, phrase = ""): Promise<{ search: SavedSearchDto }> {
+    return this.request("POST", "/api/v1/saved-searches", { name, query_ast: ast, presentation, thread_config_json: threadConfigJson, search_phrase: phrase.trim() || null });
   }
 
   deleteVirtualScope(scopeId: number): Promise<{ deleted: boolean }> {
@@ -903,12 +903,13 @@ export class ApiClient {
     return this.request("GET", "/api/v1/virtual-scopes");
   }
 
-  createVirtualScope(name: string, ast: QueryAst): Promise<{ scope: VirtualScopeDto }> {
-    return this.request("POST", "/api/v1/virtual-scopes", { name, query_ast: ast });
+  createVirtualScope(name: string, ast: QueryAst, phrase = ""): Promise<{ scope: VirtualScopeDto }> {
+    return this.request("POST", "/api/v1/virtual-scopes", { name, query_ast: ast, search_phrase: phrase.trim() || null });
   }
 
-  markVirtualScopeReviewed(scopeId: number): Promise<{ scope: VirtualScopeDto }> {
-    return this.request("POST", `/api/v1/virtual-scopes/${encodeURIComponent(scopeId)}/mark-reviewed`, {});
+  /** Files that arrived after the count on the page stay new. */
+  markVirtualScopeReviewed(scopeId: number, upToRevision: number): Promise<{ scope: VirtualScopeDto }> {
+    return this.request("POST", `/api/v1/virtual-scopes/${encodeURIComponent(scopeId)}/mark-reviewed`, { up_to_revision: upToRevision });
   }
 
   // ---- Phase 5: storage & backups ----
