@@ -1193,12 +1193,14 @@ impl SqliteCatalog {
         f(&reader)
     }
 
+    /// Whether a crawl alone led from one revision to the other. A still newer one may be
+    /// published at any moment, and then it has to be true for that one too.
     pub(super) fn thread_revisions_allow(&self, cursor_revision: i64, revision: i64) -> bool {
         self.thread_revisions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|state| state.revision == revision && state.floor <= cursor_revision)
+            .is_some_and(|state| state.revision >= revision && state.floor <= cursor_revision)
     }
 
     /// The write that all others wait for at this moment.

@@ -613,7 +613,13 @@ impl SqliteCatalog {
             .map(|c| Cursor::parse(c, 0))
             .transpose()?;
         let found = match &cursor {
-            Some(c) if c.policy != meta.policy_generation || c.revision > meta.catalog_revision => {
+            // Files that were added since do not matter, but every other change does.
+            Some(c)
+                if c.policy != meta.policy_generation
+                    || c.revision > meta.catalog_revision
+                    || (c.revision < meta.catalog_revision
+                        && !self.thread_revisions_allow(c.revision, meta.catalog_revision)) =>
+            {
                 return Err(ContractError::StaleRevision);
             }
             Some(c) => self.aggregates.snapshot::<Branches>(&key, c.revision),
