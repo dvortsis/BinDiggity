@@ -326,10 +326,13 @@ impl Drop for Waiting {
     }
 }
 
-/// Requests for lists and counts. They change nothing, so they can end half way when the user
-/// has gone on to another list.
+/// Requests for lists, counts and exports. They change nothing, so they can end half way when
+/// the user has gone on to another list or cancels the export.
 fn only_reads(path: &str) -> bool {
-    path == "/api/v1/query" || path.starts_with("/api/v1/query/") || path == "/api/v1/files/status"
+    path == "/api/v1/query"
+        || path.starts_with("/api/v1/query/")
+        || path == "/api/v1/files/status"
+        || path == "/api/v1/nzb/export"
 }
 
 /// Handlers read and write the catalog directly, and a write waits for the crawl
@@ -3171,7 +3174,8 @@ fn nzb_document(
 async fn nzb_task<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work)
+    let asker = Asker::current();
+    tokio::task::spawn_blocking(move || Asker::during(asker, work))
         .await
         .map_err(|err| ContractError::Persistence(format!("NZB task failed: {err}")))?
 }
@@ -3247,12 +3251,7 @@ async fn export_nzb(State(s): State<Arc<AppState>>, Json(req): Json<ExportReques
             require_retrieval(&s, *id)?;
         }
         let ids: Vec<_> = req.file_ids.into_iter().collect();
-        let report = nzb::nzb_export_report(&s.catalog, &ids)?;
-        let xml = if report.is_incomplete() && !req.allow_incomplete {
-            None
-        } else {
-            Some(nzb::export_nzb(&s.catalog, &ids)?)
-        };
+        let (report, xml) = nzb::export_nzb(&s.catalog, &ids, req.allow_incomplete)?;
         let file_count = ids.len() - report.empty_files.len();
         Ok(json_ok(
             json!({"xml":xml,"file_count":file_count,"report":report}),

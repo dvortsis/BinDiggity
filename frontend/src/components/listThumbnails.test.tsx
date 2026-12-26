@@ -20,7 +20,7 @@ function List({ type, extension }: { type: ContentType; extension: string }) {
     page={{ result: result(type, extension), error: null, loading: false, previous: null, next: null, retry: nothing }}
     providerCount={1} showFileTypeIcons inspectorOpen={false} onQueryChange={nothing} onToggleInspector={nothing} onSaveSearch={nothing}
     onActiveItem={nothing} onInspect={nothing} onInspectSet={nothing} onPreview={nothing} onRefresh={nothing} onStatus={nothing}
-    onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} />;
+    onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} onExportNzb={nothing} />;
 }
 function show(type: ContentType, extension: string) {
   const host = document.body.appendChild(document.createElement("div"));

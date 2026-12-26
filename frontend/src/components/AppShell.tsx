@@ -96,6 +96,8 @@ export interface AppShellProps {
   onToolbarCollapsedChange?: (collapsed: boolean) => void;
   drawer?: ReactNode;
   overlays?: ReactNode;
+  /** Work that goes on in the background, above the footer. */
+  tray?: ReactNode;
   children: ReactNode;
 }
 
@@ -452,6 +454,7 @@ export function AppShell(props: AppShellProps) {
     {inspector && !railOpen && <ResizeHandle className="pane-handle" label="Width of the preview pane" orientation="vertical" direction={-1}
       measure={handle => shellRight(handle) - handle.getBoundingClientRect().left} limits={paneLimits} onResize={setPaneWidth} />}
     {inspector && !railOpen && props.drawer}
+    {props.tray}
     <footer className="status-footer" inert={covered}>
       <details className="footer-summary" open={!narrow || summaryOpen}
         onToggle={e => { if (narrow) setSummaryOpen(e.currentTarget.open); }}>

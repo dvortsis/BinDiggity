@@ -40,7 +40,7 @@ function show(count: number) {
     page={{ result: { meta, total_distinct: count, next_cursor: null, items, hierarchy: [] }, error: null, loading: false, previous: null, next: null, retry: vi.fn() }}
     providerCount={1} showFileTypeIcons={false} inspectorOpen={false} onQueryChange={vi.fn()} onPresentationChange={vi.fn()}
     onToggleInspector={vi.fn()} onSaveSearch={vi.fn()} onActiveItem={vi.fn()} onInspect={vi.fn()} onInspectSet={vi.fn()} onPreview={vi.fn()}
-    onRefresh={vi.fn()} onStatus={vi.fn()} onFollowGroup={vi.fn()} onProviders={vi.fn()} onImportNzb={vi.fn()} />));
+    onRefresh={vi.fn()} onStatus={vi.fn()} onFollowGroup={vi.fn()} onProviders={vi.fn()} onImportNzb={vi.fn()} onExportNzb={vi.fn()} />));
   onTestFinished(() => { act(() => root.unmount()); host.remove(); });
   const cards = [...look.keys()];
   return { cards, see: (index: number, visible = true) => act(() => look.get(cards[index])!(visible)),
