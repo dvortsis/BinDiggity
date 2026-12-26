@@ -253,17 +253,19 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
   background: rgb(8 10 20 / 55%);
 }
 
-/* Work that goes on while the page is used, in a row between the page and the footer. */
-.export-tray {
-  grid-area: tray; position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4);
-  padding: var(--space-2) clamp(14px, 2.2vw, 32px); overflow: hidden;
-  background: var(--surface); color: var(--text); border-block-start: 1px solid var(--accent);
+/* Work that goes on while the page is used, in rows between the page and the footer. */
+.tray { grid-area: tray; min-width: 0; max-height: min(40vh, 22rem); overflow-y: auto; background: var(--surface); color: var(--text); }
+.tray-row {
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) clamp(14px, 2.2vw, 32px); overflow: hidden; border-block-start: 1px solid var(--accent);
 }
-.export-tray-text { flex: 1 1 18rem; min-width: 0; }
-.export-tray p { margin: 0; }
-.export-tray .export-warnings { margin: 2px 0 0; padding-inline-start: 1.2em; color: var(--muted); font-size: .9rem; }
-.export-tray-bar { position: absolute; inset: 0 auto auto 0; width: 30%; height: 3px; background: var(--accent); animation: export-tray 1.6s ease-in-out infinite alternate; }
-@keyframes export-tray { to { transform: translateX(233.4%); } }
+.tray-text { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
+.tray-row p { margin: 0; }
+.tray-row .tray-note { color: var(--muted); font-size: .9rem; font-variant-numeric: tabular-nums; }
+.tray-note > span { display: block; }
+.tray-bar { position: absolute; inset: 0 auto auto 0; width: 30%; height: 3px; background: var(--accent); }
+.tray-bar[aria-hidden] { animation: tray 1.6s ease-in-out infinite alternate; }
+@keyframes tray { to { transform: translateX(233.4%); } }
 
 /* Footer */
 .status-footer {

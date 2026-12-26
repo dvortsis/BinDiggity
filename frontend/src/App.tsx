@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiClient, ApiError, arrayField, errorText } from "./api";
 import {
-  buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type BookmarkDto, type CompactEndedDto, type ContentType,
+  buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type BookmarkDto, type WorkDto, type CompactEndedDto, type ContentType,
   type DecimalId, type FacetQueryRequest, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec, type WatchNoticeDto,
 } from "./contracts";
 import { compactResult } from "./components/CompactPanel";
@@ -36,6 +36,8 @@ import { SettingsView, type SettingsTab } from "./components/SettingsView";
 import { isDownloadJob } from "./components/JobList";
 import { TransfersView } from "./components/TransfersView";
 import { NzbExportTray, useNzbExport } from "./components/nzbExport";
+import { BackgroundWorkProvider, OldPostRow, Tray, useBackgroundWork, useOldPostCount, WorkRows, workResult } from "./components/backgroundWork";
+import { CategoryQuestionProvider, useCategoryQuestionHost } from "./components/CategoryDialogs";
 import { useUndoNotice } from "./components/UndoToast";
 import { useLiveRefresh } from "./components/liveRefresh";
 import { useStored } from "./components/stored";
@@ -318,7 +320,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  // Observe rejected requests from every workspace panel, including injected clients.
+  const workBegan = useRef<(work: WorkDto) => void>(() => {});
+  // Observe rejected requests from every workspace panel, including injected clients, and the work that goes on after an answer.
   const client = useMemo(() => new Proxy(source, {
     get(target, key) {
       const value = Reflect.get(target, key);
@@ -329,6 +332,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         if (typeof result?.catch !== "function") return result;
         return result.then((response: unknown) => {
           if (!mounted.current) throw new Error("Session closed.");
+          if (response && typeof response === "object" && "work" in response && !Array.isArray(response.work)) workBegan.current(response.work as WorkDto);
           return response;
         }).catch((err: unknown) => {
           if (mounted.current && err instanceof ApiError && err.status === 401) { mounted.current = false; onExpired(); }
@@ -391,6 +395,16 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const jumpRequest = useRef(0);
   const { toast, onUndoNotice } = useUndoNotice();
   const { start: exportNzb, ...nzbExport } = useNzbExport(client, setStatus);
+  const oldPosts = useOldPostCount(client);
+  const questions = useCategoryQuestionHost();
+  const background = useBackgroundWork(client, autoLoad, work => {
+    setStatus(workResult(work));
+    // Live updates read the lists again, and these two are not among them.
+    void hidden.refresh(); void transfers.refresh();
+  });
+  workBegan.current = background.put;
+  const { put: putWork, remove: removeWork, refresh: refreshWork } = background;
+  const services = useMemo(() => ({ works: background.works, oldPosts }), [background.works, oldPosts]);
   const liveUpdates = autoLoad && typeof EventSource !== "undefined";
   function groupingFinished() {
     if (liveUpdates) markCatalogUpdated();
@@ -452,12 +466,15 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       setStatus(`Deleted ${deleted_files ?? 0} downloaded copies of blocked files.` + (kept_files ? ` ${kept_files} could not be deleted.` : ""));
       refreshJobs();
     });
+    events.addEventListener("work_updated", event => putWork(eventData(event) as WorkDto));
+    events.addEventListener("work_removed", event => removeWork((eventData(event) as { id?: DecimalId }).id));
     events.addEventListener("connection_updated", event => {
       void refreshProviders();
       if ((eventData(event) as { regained?: boolean }).regained) announceReconnected();
     });
     const readAll = () => {
       watchesChanged(); setUsageRevision(n => n + 1); setCompacting(null);
+      refreshWork().catch(() => { /* The next report shows it. */ });
       refreshJobs(); void refreshGroups(); void refreshSwitches(); void refreshProviders(); markCatalogUpdated();
     };
     events.addEventListener("resync_required", readAll);
@@ -479,7 +496,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       void client.getAuthStatus().then(status => { if (!status.authenticated) onExpired(); else again(); }).catch(again);
     });
     return () => { window.clearTimeout(restart); events.close(); };
-  }, [liveUpdates, streamRestarts, client, refreshGroups, refreshSwitches, refreshProviders, refreshWatches, markCatalogUpdated, onExpired]);
+  }, [liveUpdates, streamRestarts, client, refreshGroups, refreshSwitches, refreshProviders, refreshWatches, markCatalogUpdated, putWork, removeWork, refreshWork, onExpired]);
 
   const scope = query.ast.scope;
   useEffect(() => {
@@ -637,7 +654,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <DownloadLocationProvider client={client} enabled={autoLoad}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
+  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
@@ -647,7 +664,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
     scrollKey={browsing ? selectionQueryKey(query) + JSON.stringify(query.levels ?? []) + "/" + (page.pageNumber ?? 1) : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
-    tray={<NzbExportTray {...nzbExport} />}
+    tray={<Tray>{questions.rows}
+      {!(section === "settings" && settingsTab === "Storage") && <OldPostRow {...oldPosts} onOpen={() => settings("Storage")} />}
+      <NzbExportTray {...nzbExport} /><WorkRows {...background} onStatus={setStatus} /></Tray>}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
@@ -694,6 +713,6 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "settings" && <SettingsView onGroups={() => navigate("groups")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} views={views} onViewsChange={next => { borrowPresentation(query.ast.content_type); saveViews(next); }} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
-      catalogRevision={page.result?.meta.catalog_revision} onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
-  </AppShell></ItemMenusProvider></DownloadLocationProvider>;
+      onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
+  </AppShell></ItemMenusProvider></CategoryQuestionProvider></BackgroundWorkProvider></DownloadLocationProvider>;
 }

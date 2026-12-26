@@ -53,7 +53,7 @@ impl Fixture {
             catalog.ingest_batch(batch).unwrap();
         }
         catalog
-            .execute_prune(Some(1_700_000_000 + FILES as i64 / 2), None)
+            .execute_prune(Some(1_700_000_000 + FILES as i64 / 2), None, |_| true)
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -73,6 +73,10 @@ impl Fixture {
         .unwrap();
         state.attach_storage_and_pools(root, vec![]).unwrap();
         state.start_job_runner();
+        // A slow machine must not turn the answers into work that goes on.
+        state
+            .works
+            .answer_within(std::time::Duration::from_secs(60));
         let router = build_router(state.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let boot = send_http(

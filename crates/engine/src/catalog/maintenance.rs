@@ -322,8 +322,8 @@ const PRUNE_SETUP_SQL: &str = "
     CREATE TEMP TABLE prune_articles(article_id INTEGER PRIMARY KEY);
     CREATE TEMP TABLE prune_ranges(range_id INTEGER PRIMARY KEY);";
 
+/// Files of the chosen age and newsgroup after a file ID.
 const PRUNE_CANDIDATES_SQL: &str = "
-    INSERT INTO temp.prune_candidates(file_id)
     SELECT f.file_id FROM files f
     WHERE f.file_id>?3 AND (?1 IS NULL OR (f.post_date_utc IS NOT NULL AND f.post_date_utc < ?1))
       AND (?2 IS NULL OR EXISTS (
@@ -387,15 +387,16 @@ const PRUNE_ARTICLES_SQL: &str = "
       )";
 
 /// A range that is not read to its end stays as it is, or its missing posts would never be read.
+/// It starts from the articles, because a catalog has many ranges with many posts each.
 const PRUNE_RANGES_SQL: &str = "
     INSERT INTO temp.prune_ranges(range_id)
-    SELECT r.range_id FROM crawl_ranges r
-    WHERE r.state='processed' AND EXISTS (
-        SELECT 1 FROM article_locations l
-        WHERE l.article_id IN (SELECT article_id FROM temp.prune_articles)
-          AND l.epoch_id=r.epoch_id
-          AND l.article_number BETWEEN r.range_start AND r.range_end
-    )";
+    SELECT DISTINCT r.range_id FROM (
+        SELECT (SELECT CASE WHEN r.range_start<=l.article_number THEN r.range_id END FROM crawl_ranges r
+                WHERE r.epoch_id=l.epoch_id AND r.range_end>=l.article_number
+                ORDER BY r.range_end LIMIT 1) AS range_id
+        FROM temp.prune_articles CROSS JOIN article_locations l USING(article_id)
+    ) CROSS JOIN crawl_ranges r USING(range_id)
+    WHERE r.state='processed'";
 
 const PRUNE_TEARDOWN_SQL: &str = "
     DROP TABLE IF EXISTS temp.prune_candidates;
@@ -410,18 +411,8 @@ fn count_table(conn: &Connection, table: &str) -> rusqlite::Result<usize> {
     .map(|n| usize::try_from(n).unwrap_or(0))
 }
 
-fn build_prune_sets(
-    conn: &Connection,
-    older_than_utc: Option<i64>,
-    group_id: Option<GroupId>,
-    after: i64,
-    most: i64,
-) -> rusqlite::Result<PrunePlan> {
-    conn.execute_batch(PRUNE_SETUP_SQL)?;
-    conn.execute(
-        PRUNE_CANDIDATES_SQL,
-        params![older_than_utc, group_id.map(GroupId::get), after, most],
-    )?;
+/// Works out what goes with the staged candidates.
+fn build_prune_sets(conn: &Connection) -> rusqlite::Result<PrunePlan> {
     conn.execute(PRUNE_ELIGIBLE_SQL, [])?;
     conn.execute(PRUNE_ARTICLES_SQL, [])?;
     conn.execute(PRUNE_RANGES_SQL, [])?;
@@ -464,9 +455,10 @@ impl SqliteCatalog {
     }
 
     pub fn quick_check(&self) -> Result<(), ContractError> {
-        // Reads the whole catalog, so it runs beside the writer rather than in its place.
+        // Reads the whole catalog, so it runs beside the writer rather than in its place, and
+        // ends early when its asker leaves.
         let result: String = self
-            .open_dedicated_read_connection()?
+            .open_counting_connection()?
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .map_err(persistence)?;
         if result != "ok" {
@@ -843,47 +835,64 @@ impl SqliteCatalog {
         older_than_utc: Option<i64>,
         group_id: Option<GroupId>,
     ) -> Result<PrunePlan, ContractError> {
-        // Minutes in a huge catalog, so this must not hold up the writer. The connection stays
-        // read-only for the catalog; only TEMP tables are written.
-        let mut db = self.open_dedicated_read_connection()?;
-        db.pragma_update(None, "query_only", false)
-            .map_err(persistence)?;
+        // Minutes in a huge catalog, so this must not hold up the writer.
+        let mut db = self.open_counting_connection()?;
         let tx = db.transaction().map_err(persistence)?;
-        build_prune_sets(&tx, older_than_utc, group_id, 0, -1).map_err(persistence)
+        tx.execute_batch(PRUNE_SETUP_SQL).map_err(persistence)?;
+        tx.execute(
+            &format!("INSERT INTO temp.prune_candidates(file_id) {PRUNE_CANDIDATES_SQL}"),
+            params![older_than_utc, group_id.map(GroupId::get), 0, -1],
+        )
+        .map_err(persistence)?;
+        build_prune_sets(&tx).map_err(persistence)
     }
 
     /// Reference-safe prune (`SRL-024`): removes unprotected files, their segments, and articles no
     /// other file still uses; covering crawl ranges become `pruned` (`SRL-025`) so they are not
     /// silently re-fetched. It goes in steps, so that other writes don't wait for all of it.
+    /// `go_on` hears after each step how many files are gone, and ends the prune with `false`.
     pub fn execute_prune(
         &self,
         older_than_utc: Option<i64>,
         group_id: Option<GroupId>,
+        mut go_on: impl FnMut(usize) -> bool,
     ) -> Result<PruneOutcome, ContractError> {
         let (mut deleted_files, mut deleted_articles, mut pruned_ranges) = (0, 0, 0);
         let mut after = 0;
-        loop {
+        while go_on(deleted_files) {
+            // Few old files among many others take long to find, so nobody waits for that. Age
+            // and newsgroup of a file don't change, and the step checks all else.
+            let candidates: Vec<i64> = {
+                let db = self.open_counting_connection()?;
+                db.prepare(PRUNE_CANDIDATES_SQL)
+                    .and_then(|mut stmt| {
+                        let group = group_id.map(GroupId::get);
+                        stmt.query_map(
+                            params![older_than_utc, group, after, PRUNE_STEP_FILES],
+                            |r| r.get(0),
+                        )?
+                        .collect()
+                    })
+                    .map_err(persistence)?
+            };
+            let Some(&last) = candidates.last() else {
+                break;
+            };
             let mut handle = self.lock_after_others()?;
             let tx = handle
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(persistence)?;
-            build_prune_sets(&tx, older_than_utc, group_id, after, PRUNE_STEP_FILES)
-                .map_err(persistence)?;
-            let last: Option<i64> = tx
-                .query_row("SELECT max(file_id) FROM temp.prune_candidates", [], |r| {
-                    r.get(0)
-                })
-                .map_err(persistence)?;
-            let Some(last) = last else {
-                let meta = publication(&tx).map_err(persistence)?;
-                return Ok(PruneOutcome {
-                    deleted_files,
-                    deleted_articles,
-                    pruned_ranges,
-                    meta,
-                });
-            };
+            tx.execute_batch(PRUNE_SETUP_SQL).map_err(persistence)?;
+            {
+                let mut stage = tx
+                    .prepare("INSERT INTO temp.prune_candidates(file_id) SELECT file_id FROM files WHERE file_id=?")
+                    .map_err(persistence)?;
+                for id in candidates {
+                    stage.execute([id]).map_err(persistence)?;
+                }
+            }
+            build_prune_sets(&tx).map_err(persistence)?;
             after = last;
             pruned_ranges += tx
                 .execute(
@@ -898,6 +907,12 @@ impl SqliteCatalog {
             tx.execute_batch(PRUNE_TEARDOWN_SQL).map_err(persistence)?;
             tx.commit().map_err(persistence)?;
         }
+        Ok(PruneOutcome {
+            deleted_files,
+            deleted_articles,
+            pruned_ranges,
+            meta: self.with_reader(|db| publication(db).map_err(persistence))?,
+        })
     }
 
     /// Renews the statistics for the query planner of tables that have grown or shrunk tenfold.
@@ -1279,7 +1294,7 @@ mod tests {
             1
         );
 
-        let outcome = cat.execute_prune(Some(1_000), None).unwrap();
+        let outcome = cat.execute_prune(Some(1_000), None, |_| true).unwrap();
         assert_eq!(outcome.deleted_files, 4);
         assert_eq!(outcome.deleted_articles, 4);
         assert_eq!(outcome.pruned_ranges, 2);
@@ -1338,7 +1353,7 @@ mod tests {
             0
         );
 
-        let again = cat.execute_prune(Some(1_000), None).unwrap();
+        let again = cat.execute_prune(Some(1_000), None, |_| true).unwrap();
         assert_eq!(
             (
                 again.deleted_files,
@@ -1369,6 +1384,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_prune_keeps_what_it_has_not_reached() {
+        let cat = catalog("maint_prune_stopped");
+        for id in 1..=PRUNE_STEP_FILES + 3 {
+            seed_file(&cat, id, Some(100), 1);
+        }
+        let mut told = Vec::new();
+        let outcome = cat
+            .execute_prune(Some(1_000), None, |files| {
+                told.push(files);
+                files == 0
+            })
+            .unwrap();
+        assert_eq!(told, [0, PRUNE_STEP_FILES as usize]);
+        assert_eq!(outcome.deleted_files as i64, PRUNE_STEP_FILES);
+        assert_eq!(count(&cat, "SELECT count(*) FROM files"), 3);
+        let rest = cat.execute_prune(Some(1_000), None, |_| true).unwrap();
+        assert_eq!(rest.deleted_files, 3);
+    }
+
+    #[test]
     fn a_prune_leaves_unfinished_ranges_open_and_nothing_of_its_files_behind() {
         let cat = catalog("maint_prune_rest");
         let files = PRUNE_STEP_FILES + 3;
@@ -1387,7 +1422,7 @@ mod tests {
             cat.plan_prune(Some(1_000), None).unwrap().eligible_files as i64,
             files
         );
-        let outcome = cat.execute_prune(Some(1_000), None).unwrap();
+        let outcome = cat.execute_prune(Some(1_000), None, |_| true).unwrap();
         assert_eq!(outcome.deleted_files as i64, files);
         assert_eq!(outcome.pruned_ranges, 1);
         assert_eq!(

@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, errorText, type ApiClient } from "../api";
+import { ApiError, errorText, isHandedOver, type ApiClient } from "../api";
 import type { ContentType, DecimalId, FileRowDto, FileSetDto, SetMemberDto, SetRowDto } from "../contracts";
 import { editableTarget, ignoreKey, openPopover } from "./interaction";
 import { ArchivePasswords } from "./ArchivePasswords";
@@ -9,7 +9,7 @@ import { useItemMenus } from "./itemMenus";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import { formatUtc, plural, senderName, totalSize } from "./format";
-import { ArchiveMembers, FileActions, FileMetadata, FileProblems, FileTypeIcon, PhotoThumbnail, downloadStatus, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
+import { ArchiveMembers, FileActions, FileMetadata, FileProblems, FileTypeIcon, PhotoThumbnail, downloadStatus, QUEUING, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
 import { FilePreview, FileStage, PreviewFrame } from "./PanePreview";
 import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./FileEvidence";
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, PreviewIcon,
@@ -307,6 +307,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
         if (!mounted.current) return;
         const receipt = await client.enqueueManifestDownload(manifest.manifest_id);
         if (!mounted.current) return;
+        if (isHandedOver(receipt)) { onStatus(QUEUING); return; }
         setQueuedJob(receipt.jobs[0]?.job_id ?? null); onStatus(downloadStatus(receipt, `Queued ${receipt.jobs.length} jobs for ${name}.`)); if (receipt.jobs.length || !receipt.already_downloaded?.length) onRefresh();
       }}/>
       <button type="button" ref={menuTrigger} className="split-toggle" popoverTarget={menuId} aria-label="More download options"><ChevronDownIcon size={16} /></button>

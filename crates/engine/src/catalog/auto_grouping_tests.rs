@@ -371,7 +371,10 @@ fn removed_files_leave_no_keys_behind() {
     let before = count(&fx.db, keys);
     fx.run("UPDATE files SET post_date_utc=CASE file_id WHEN 1 THEN 5 ELSE 500 END");
     assert_eq!(
-        fx.db.execute_prune(Some(100), None).unwrap().deleted_files,
+        fx.db
+            .execute_prune(Some(100), None, |_| true)
+            .unwrap()
+            .deleted_files,
         1
     );
     assert_eq!(count(&fx.db, keys), before * 2 / 3);

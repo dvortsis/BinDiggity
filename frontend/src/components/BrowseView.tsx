@@ -1,10 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { errorText, type ApiClient } from "../api";
+import { errorText, isHandedOver, type ApiClient } from "../api";
 import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
 import { countLabel, policyKey, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
-import { downloadStatus, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
+import { downloadStatus, QUEUING, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { loadInView } from "./inView";
 import { takeTurns } from "../turns";
@@ -285,8 +285,16 @@ function Results(props: BrowseViewProps & {
   const [notice, setNotice] = useState<UndoNotice | null>(null);
   const bulkMenu = useId();
   const [presetFiles, setPresetFiles] = useState<DecimalId[] | null>(null);
+  /** Only for what takes a moment, because the selection cannot change meanwhile. Anything longer goes through `aside`. */
   const { run, busy: working, error } = useOperation();
   const busy = working || !!outgoing;
+  const [asideError, setAsideError] = useState("");
+  /** Runs what can take a while. The page stays usable. */
+  async function aside(action: () => Promise<void>) {
+    setAsideError("");
+    try { await action(); }
+    catch (err) { if (mounted.current) setAsideError(errorText(err, "Operation failed. Try again.")); }
+  }
   const singleChar = useSingleCharacterShortcuts();
   const list = useRef<HTMLDivElement>(null);
   const mounted = useRef(true);
@@ -294,6 +302,11 @@ function Results(props: BrowseViewProps & {
   selectionCallback.current = props.onSelectionChange;
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { selectionCallback.current?.(selectionProjection, selected); }, [selectionProjection, selected]);
+  /** The question that the server prepares for the selection. Another selection needs another question. */
+  const [checking, setChecking] = useState(false);
+  const question = useRef(0);
+  const dropQuestion = () => { question.current++; setChecking(false); };
+  useEffect(dropQuestion, [selected, singletons]);
   // The narrowest column the grid allows (`.items-grid` and `.items-gallery` in workspace.css).
   const tileWidth = presentation === "details" ? LIST_THUMBNAILS.find(({ id }) => id === props.rows)!.width :
     presentation === "gallery" ? props.size * 1.45 : props.size;
@@ -382,12 +395,12 @@ function Results(props: BrowseViewProps & {
   function rowMenu(event: React.MouseEvent, item: Row, isSelected: boolean, lead?: FileRowDto) {
     if (isSelected && totalSelected > 1) {
       openMenu(event, selectionEntries({ client, count: totalSelected, fileIds: selectionProjection === "files" ? selected : null, disabled: busy || unready,
-        onDownload: () => run(() => freeze("download_matching")),
+        onDownload: () => aside(() => freeze("download_matching")),
         onPreset: selectionProjection === "files" && typeof client.previewPreset === "function" ? () => setPresetFiles(selected) : undefined,
         onCollect: menus.collect && collectSelected,
         onExportNzb: exportSelected,
-        onExportCsv: selectionProjection === "files" && typeof client.exportFilesCsv === "function" ? () => run(exportCsv) : undefined,
-        onDeleteCopies: () => run(() => freeze("delete_local_copy")), onClear: clearSelection,
+        onExportCsv: selectionProjection === "files" && typeof client.exportFilesCsv === "function" ? () => aside(exportCsv) : undefined,
+        onDeleteCopies: () => aside(() => freeze("delete_local_copy")), onClear: clearSelection,
         onUndoNotice: props.onUndoNotice, onRefresh: props.onRefresh }), plural(totalSelected, "selected item"));
       return;
     }
@@ -503,19 +516,24 @@ function Results(props: BrowseViewProps & {
   }
   /** Fixes the exact files on the server. The question that follows names their number and size. */
   async function freeze(kind: ActionKind) {
-    const ids = await selectedFiles(kind);
-    if (!mounted.current) return;
-    const frozen = await client.createSelection(kind, ids);
-    if (mounted.current) props.onManifest({ ...frozen, kind, count: ids.length });
+    const mine = ++question.current, current = () => mounted.current && question.current === mine;
+    setChecking(true);
+    try {
+      const ids = await selectedFiles(kind, current);
+      if (!current()) return;
+      const frozen = await client.createSelection(kind, ids);
+      if (current()) props.onManifest({ ...frozen, kind, count: ids.length });
+    } catch (err) { if (current()) throw err; }
+    finally { if (current()) setChecking(false); }
   }
   async function execute(manifest: FrozenManifest) {
     if (manifest.kind === "delete_local_copy") {
       const outcome = await client.executeSelectionManifest(manifest.manifest_id, { confirmed: true });
-      props.onStatus(`Deleted ${plural(outcome.changed, "local copy", "local copies")}.` + (outcome.failed_local_paths?.length ?
+      props.onStatus(isHandedOver(outcome) ? "The downloaded copies are being deleted in the background." : `Deleted ${plural(outcome.changed, "local copy", "local copies")}.` + (outcome.failed_local_paths?.length ?
         ` ${outcome.failed_local_paths.length} could not be deleted.` : ""));
     } else {
       const receipt = await client.enqueueManifestDownload(manifest.manifest_id);
-      props.onStatus(downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")}.`));
+      props.onStatus(isHandedOver(receipt) ? QUEUING : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")}.`));
     }
     props.onManifest(null);
     props.onRefresh();
@@ -529,6 +547,7 @@ function Results(props: BrowseViewProps & {
     props.onExportNzb(selectionProjection === "files" ? selected : signal => selectedFiles("export_nzb", () => !signal.aborted));
   }
   async function exportCsv() {
+    props.onStatus(`Exporting the details of ${plural(selected.length, "file")}…`);
     const link = document.createElement("a");
     link.href = "data:text/csv;charset=utf-8," + encodeURIComponent(await client.exportFilesCsv(selected));
     link.download = "bindiggity-files.csv"; link.click();
@@ -605,7 +624,7 @@ function Results(props: BrowseViewProps & {
     const title = file ? <button type="button" className="file-title" aria-label={`Preview ${name}`} title={name}
       onClick={event => click(event, item)}>{name}</button> : <span className="set-title" title={name}>{name}</span>;
     const actions = <div className="card-actions">
-      {file && <button type="button" aria-label={"Download " + name} title="Download" disabled={busy} onClick={() => run(() => download(file))}><DownloadIcon size={16} /></button>}
+      {file && <button type="button" aria-label={"Download " + name} title="Download" onClick={() => void aside(() => download(file))}><DownloadIcon size={16} /></button>}
       {set && <button aria-label={`Browse set files ${name}`} title="Browse the files" type="button" onClick={() => props.onQueryChange({ ...query, branch: null,
         ast: { ...query.ast, projection: "files", scope: { scope: "set", value: id } } })}><FolderIcon size={16} /></button>}
       <button type="button" aria-label={(set ? "Inspect set " : "Details for ") + name} title="Details" onClick={() => props.onInspect(item)}><InfoIcon size={16} /></button>
@@ -666,7 +685,7 @@ function Results(props: BrowseViewProps & {
     <div className="new-rows" data-rows={presentation === "details" || undefined} role="status">{waiting && presentation !== "threaded" && <button type="button" className="primary-btn" onClick={() => {
       list.current?.closest("main")?.scrollTo({ top: 0 }); waiting.show();
     }}><ChevronUpIcon size={16} />{waiting.count === null ? "Show new files" : waiting.count === Infinity ? "New " + noun[1] : plural(waiting.count, "new " + noun[0])}</button>}</div>
-    {(error || selectError) && <p role="alert">{error || selectError}</p>}
+    {(error || selectError || asideError) && <p role="alert">{error || selectError || asideError}</p>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
       onSelectBranch={(path, count, shown, on) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
       snapshot={policyKey(result?.meta)} /> : page.loading && !page.refreshing && !outgoing ? <WaitingRows rows={presentation === "details"} label="Loading catalog." /> : page.error ? <div className="browse-state">
@@ -718,7 +737,8 @@ function Results(props: BrowseViewProps & {
         disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>
       <strong className="bulk-count">{totalSelected.toLocaleString()} selected</strong>
       {selecting.size > 0 && <span className="muted" role="status">Selecting…</span>}
-      <button type="button" className="primary-btn" disabled={busy || unready} onClick={() => run(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
+      {checking && <><span className="muted" role="status">Checking the files…</span><button type="button" className="quiet-btn" onClick={dropQuestion}>Cancel</button></>}
+      <button type="button" className="primary-btn" disabled={busy || unready || checking} onClick={() => void aside(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
       {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || unready}
         aria-label="Download with preset…" title="Download with a preset" onClick={() => setPresetFiles(selected)}>With preset…</button>}
       {menus.collect && <button type="button" disabled={busy || unready} title="Put the selected files together in a set" onClick={collectSelected}><LayersIcon size={16} />Put in a set…</button>}
@@ -726,11 +746,11 @@ function Results(props: BrowseViewProps & {
       <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || unready}><MoreIcon size={18} /></button>
       <div popover="auto" id={bulkMenu} className="panel browse-popover menu-popover" aria-label="More actions">
         {selectionProjection === "sets" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
-          onClick={() => run(() => freeze("download_entire_set"))}>Download whole sets, without the filters…</button>}
+          onClick={() => void aside(() => freeze("download_entire_set"))}>Download whole sets, without the filters…</button>}
         {selectionProjection === "files" && selected.length > 0 && typeof client.exportFilesCsv === "function" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
-          onClick={() => run(exportCsv)}>Export the list as CSV</button>}
+          onClick={() => void aside(exportCsv)}>Export the list as CSV</button>}
         <button type="button" className="menu-danger" popoverTarget={bulkMenu} popoverTargetAction="hide"
-          onClick={() => run(() => freeze("delete_local_copy"))}>Delete downloaded copies…</button>
+          onClick={() => void aside(() => freeze("delete_local_copy"))}>Delete downloaded copies…</button>
       </div>
       {selectionProjection === "sets" && !singletons.length && selected.length >= 2 && <ConfirmButton label="Merge sets…" confirmLabel="merge" variant="default"
         target={JSON.stringify(selected)} disabled={busy || page.loading || !!page.error}
@@ -744,7 +764,7 @@ function Results(props: BrowseViewProps & {
     </section>}
     {notice && <UndoToast {...notice} onDismiss={() => setNotice(null)} />}
     {presetFiles && <PresetDownloadDialog client={client} fileIds={presetFiles} onClose={() => setPresetFiles(null)}
-      onManage={props.onManagePresets} onQueued={jobs => { props.onStatus(`Queued ${jobs.length} download jobs.`); props.onRefresh(); }} />}
+      onManage={props.onManagePresets} onQueued={jobs => { props.onStatus(jobs ? `Queued ${jobs.length} download jobs.` : QUEUING); props.onRefresh(); }} />}
   </div>;
 }
 

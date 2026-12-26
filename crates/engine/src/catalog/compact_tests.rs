@@ -37,7 +37,7 @@ fn half_empty(label: &str) -> (PathBuf, Arc<SqliteCatalog>) {
         catalog.ingest_batch(batch).unwrap();
     }
     let removed = catalog
-        .execute_prune(Some(1_700_000_000 + FILES as i64 / 2), None)
+        .execute_prune(Some(1_700_000_000 + FILES as i64 / 2), None, |_| true)
         .unwrap();
     assert!(removed.deleted_files > 2_000);
     (base, Arc::new(catalog))

@@ -1,13 +1,14 @@
 //! Periodic upkeep and the optional automation switches (F-008, CFW-002, CFW-010, CFW-017).
 
 use crate::api::{ApiError, AppState};
+use crate::work::{self, Kind, Work};
 use bindiggity_contracts::{ContractError, FileId};
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::schedule::ScheduleStore;
 use bindiggity_engine::policies::PolicyEngine;
 use bindiggity_engine::watches::Watches;
 use bindiggity_engine::{accounts, archives, duplicates::DownloadHistory, storage};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -263,33 +264,46 @@ impl BlockCleanup {
         })
     }
 
-    /// Call after the new rules are in force. Protected files and changed files are kept.
-    pub(crate) fn finish(self, state: &AppState) {
-        delete_blocked_copies(state, self.unblocked.unwrap_or_default());
+    /// Call after the new rules are in force. Protected files and changed files are kept. What
+    /// takes long goes on in the background.
+    pub(crate) async fn finish(self, state: &Arc<AppState>) {
+        let copies = self.unblocked.unwrap_or_default();
+        if copies.is_empty() {
+            return;
+        }
+        let deletion = work::finish_soon(state, Kind::DeleteBlockedCopies, None, |state, work| {
+            Ok(delete_blocked_copies(state, copies.into_iter(), work))
+        });
+        deletion.await;
     }
 }
 
 /// Deletes those of the downloaded copies whose file is blocked now. Protected files and
-/// changed files are kept. Returns how many files lost their copies and how many kept some.
+/// changed files are kept. Says how many files lost their copies and how many kept some.
 pub(crate) fn delete_blocked_copies(
     state: &AppState,
-    copies: impl IntoIterator<Item = (i64, FileId)>,
-) -> (u64, u64) {
-    let blocked: Vec<_> = copies
-        .into_iter()
-        .filter(|(_, file)| state.auth.is_known_to_be_blocked(*file))
-        .collect();
-    let Some(root) = state
-        .media_coordinator
-        .storage_root()
-        .filter(|_| !blocked.is_empty())
-    else {
-        return (0, 0);
-    };
+    copies: impl ExactSizeIterator<Item = (i64, FileId)>,
+    work: &Work,
+) -> Value {
+    let total = copies.len() as u64;
     let mut deleted = HashSet::new();
     let mut kept = HashSet::new();
-    for (copy, file) in blocked {
-        match PolicyEngine(&state.catalog).delete_local_copy(&root, copy) {
+    let mut stopped = false;
+    let root = state.media_coordinator.storage_root();
+    for (done, (copy, file)) in copies.enumerate() {
+        let Some(root) = &root else {
+            break;
+        };
+        if work.is_stopped() {
+            stopped = true;
+            break;
+        }
+        work.report(state, done as u64, Some(total));
+        // Asked for each one just before it goes, because the user can take the rule back.
+        if !state.auth.is_known_to_be_blocked(file) {
+            continue;
+        }
+        match PolicyEngine(&state.catalog).delete_local_copy(root, copy) {
             Ok(_) => deleted.insert(file),
             Err(err) => {
                 tracing::warn!(file_id = %file, error = %err, "kept the local copy of a blocked file");
@@ -297,11 +311,13 @@ pub(crate) fn delete_blocked_copies(
             }
         };
     }
-    state.events.publish(
-        "blocked_copies_deleted",
-        json!({"deleted_files":deleted.len(),"kept_files":kept.len()}),
-    );
-    (deleted.len() as u64, kept.len() as u64)
+    if !deleted.is_empty() || !kept.is_empty() {
+        state.events.publish(
+            "blocked_copies_deleted",
+            json!({"deleted_files":deleted.len(),"kept_files":kept.len()}),
+        );
+    }
+    json!({"deleted_copies": deleted.len(), "kept_copies": kept.len(), "stopped": stopped})
 }
 
 /// Refuses network tests while the user has stopped network work.

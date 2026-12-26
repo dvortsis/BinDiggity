@@ -80,7 +80,7 @@ fn main() -> Result<()> {
             .map_err(|err| bindiggity_contracts::ContractError::Persistence(err.to_string()))
         })?;
         let started = Instant::now();
-        let removed = catalog.execute_prune(Some(middle), None)?;
+        let removed = catalog.execute_prune(Some(middle), None, |_| true)?;
         removal_seconds = started.elapsed().as_secs_f64();
         eprintln!(
             "removed {} articles in {removal_seconds:.0} s",

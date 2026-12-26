@@ -177,3 +177,32 @@ async fn requests_that_make_no_sense_are_refused() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_files_are_queued_behind_an_early_answer() {
+    let f = Fixture::start("queue-later", &[6]).await;
+    let crawl = f.start_crawl(0).await;
+    f.succeeds(&crawl, SOON).await;
+    queue(&f, "pause", json!({"minutes": 30})).await;
+    f.state.works.answer_within(Duration::ZERO);
+    let files = json!({"action_kind": "download_matching", "file_ids": ["1", "2", "3"]});
+    let selection = f.client.post("/api/v1/selections", files).await.json();
+    let request = json!({"manifest_id": selection["manifest_id"]});
+    let answer = f.client.post("/api/v1/downloads", request).await;
+    assert_eq!(answer.status, 202);
+    let id = answer.json()["work"]["id"].as_str().unwrap().to_owned();
+    let started = Instant::now();
+    let work = loop {
+        let work = f.client.get(&format!("/api/v1/work/{id}")).await.json()["work"].clone();
+        if work["state"] != "running" {
+            break work;
+        }
+        assert!(started.elapsed() < SOON, "{work}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(work["state"], "done", "{work}");
+    assert_eq!([&work["done"], &work["total"]], [3, 3], "{work}");
+    let jobs = work["result"]["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert!(jobs.iter().all(|job| job["state"] == "queued"), "{work}");
+}

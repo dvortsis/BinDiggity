@@ -772,7 +772,7 @@ it("reviews exact removal metrics and confirms with both deletion options off by
     const callbacks = mount(client);
     await click("Settings");
     await click("Remove…");
-    expect(plan).toHaveBeenCalledWith("7");
+    expect(plan).toHaveBeenCalledWith("7", expect.any(AbortSignal));
     expect(remove).not.toHaveBeenCalled();
     expect(Array.from(host.querySelectorAll("dialog dd"), dd => dd.textContent)).toEqual(["11","22","3","4","5","6","7","8 (9 KB)"]);
     expect(checkbox("Also delete the downloaded files from disk").checked).toBe(false);

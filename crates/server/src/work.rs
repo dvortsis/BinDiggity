@@ -1,0 +1,475 @@
+//! Work that can take longer than anyone wants to wait, such as counting before a deletion, or
+//! the deletion itself.
+//!
+//! A request for such work is answered after a moment in any case: with the result when that is
+//! there, or else with `202` and `{"work": …}`. The work then goes on by itself, the page shows
+//! how far it is, and the user goes on with something else. A browser has few connections, so
+//! long requests would keep it from asking for anything else.
+
+use crate::api::{ApiError, ApiResult, AppState, json_ok, json_with_status};
+use crate::automation::now;
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::{get, post};
+use bindiggity_engine::catalog::{Asker, Wants};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How long a request waits for the end of its work.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
+/// A count ends when no page has asked for it for this long. Browsers let pages in the
+/// background ask once a minute.
+const COUNT_IS_WANTED: Duration = Duration::from_secs(180);
+/// The page hears of progress this often at most.
+const REPORT_EVERY: Duration = Duration::from_millis(700);
+/// So many ended pieces of work are kept until the user has seen them.
+const KEPT: usize = 20;
+const MAX_LABEL_CHARS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    CountDelete,
+    CountBlock,
+    CountPrune,
+    CountGroup,
+    DeleteFiles,
+    DeleteCopies,
+    DeleteBlockedCopies,
+    QueueDownloads,
+    Prune,
+    CheckCatalog,
+}
+
+impl Kind {
+    /// It changes nothing, and nobody needs it once the page is gone.
+    fn is_count(self) -> bool {
+        use Kind::*;
+        matches!(self, CountDelete | CountBlock | CountPrune | CountGroup)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Running,
+    Done,
+    /// The user stopped it. What it did until then stays done.
+    Stopped,
+    Failed,
+}
+
+struct Progress {
+    phase: Phase,
+    done: u64,
+    total: Option<u64>,
+    result: Option<Value>,
+    error: Option<String>,
+    reported: Instant,
+    /// When a page last asked for it.
+    asked: Instant,
+}
+
+pub(crate) struct Work {
+    id: u64,
+    kind: Kind,
+    /// What it is about, in the words of the page.
+    label: String,
+    started_at_utc: i64,
+    asker: Asker,
+    stopping: AtomicBool,
+    /// Its request was answered, so the list shows it.
+    listed: AtomicBool,
+    progress: Mutex<Progress>,
+}
+
+impl Work {
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn view(&self) -> Value {
+        let progress = self.progress();
+        json!({
+            "id": self.id.to_string(), "kind": self.kind, "label": self.label,
+            "started_at_utc": self.started_at_utc, "state": progress.phase,
+            "stopping": progress.phase == Phase::Running && self.is_stopped(),
+            "done": progress.done, "total": progress.total,
+            "result": progress.result, "error": progress.error,
+        })
+    }
+
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.asker.leave();
+    }
+
+    /// Long work asks this between its steps.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    /// Reads the catalog in a way that a stop ends at once. Nothing may be written in it.
+    pub(crate) fn reading<T>(&self, read: impl FnOnce() -> T) -> T {
+        Asker::during(Some(self.asker.clone()), read)
+    }
+
+    /// Says how much is done.
+    pub(crate) fn report(&self, s: &AppState, done: u64, total: Option<u64>) {
+        {
+            let mut progress = self.progress();
+            (progress.done, progress.total) = (done, total);
+            if progress.reported.elapsed() < REPORT_EVERY || !self.listed.load(Ordering::Acquire) {
+                return;
+            }
+            progress.reported = Instant::now();
+        }
+        s.events.publish("work_updated", self.view());
+    }
+
+    fn end(&self, s: &AppState, result: &Result<Value, ApiError>) {
+        {
+            let mut progress = self.progress();
+            progress.phase = match result {
+                // It may have been through before it heard of the stop.
+                Ok(value) if value["stopped"] == true => Phase::Stopped,
+                Ok(value) if value["error"].is_string() => Phase::Failed,
+                Ok(_) => Phase::Done,
+                Err(_) if self.is_stopped() => Phase::Stopped,
+                Err(_) => Phase::Failed,
+            };
+            if progress.phase == Phase::Done
+                && let Some(total) = progress.total
+            {
+                progress.done = total;
+            }
+            match result {
+                Ok(value) => {
+                    progress.error = value["message"].as_str().map(str::to_owned);
+                    progress.result = Some(outline(value));
+                }
+                Err(err) if progress.phase == Phase::Failed => progress.error = Some(err.message()),
+                Err(_) => {}
+            }
+        }
+        if self.listed.load(Ordering::Acquire) {
+            s.events.publish("work_updated", self.view());
+        }
+    }
+}
+
+/// The list says only how many there were of a long list of jobs or paths. All of them could be
+/// megabytes, sent to every open page.
+fn outline(result: &Value) -> Value {
+    let mut result = result.clone();
+    for value in result
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|o| o.values_mut())
+    {
+        if let Value::Array(entries) = value
+            && entries.len() > 20
+        {
+            *value = json!(entries.len());
+        }
+    }
+    result
+}
+
+pub struct Works {
+    next: AtomicU64,
+    list: Mutex<Vec<Arc<Work>>>,
+    answer_within_ms: AtomicU64,
+}
+
+impl Default for Works {
+    fn default() -> Self {
+        Self {
+            next: AtomicU64::new(1),
+            list: Mutex::default(),
+            answer_within_ms: AtomicU64::new(ANSWER_WITHIN.as_millis() as u64),
+        }
+    }
+}
+
+impl Works {
+    fn list(&self) -> MutexGuard<'_, Vec<Arc<Work>>> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<Work>> {
+        let id: u64 = id.parse().ok()?;
+        self.list().iter().find(|work| work.id == id).cloned()
+    }
+
+    fn forget(&self, id: u64) {
+        self.list().retain(|work| work.id != id);
+    }
+
+    fn begin(&self, kind: Kind, label: Option<String>) -> Arc<Work> {
+        let label = label.unwrap_or_default();
+        let now_instant = Instant::now();
+        let work = Arc::new(Work {
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            kind,
+            label: label.chars().take(MAX_LABEL_CHARS).collect(),
+            started_at_utc: now(),
+            asker: Asker::new(Wants::List),
+            stopping: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
+            progress: Mutex::new(Progress {
+                phase: Phase::Running,
+                done: 0,
+                total: None,
+                result: None,
+                error: None,
+                reported: now_instant,
+                asked: now_instant,
+            }),
+        });
+        let mut list = self.list();
+        let ended = |work: &Arc<Work>| work.progress().phase != Phase::Running;
+        let mut surplus = (list.iter().filter(|work| ended(work)).count() + 1).saturating_sub(KEPT);
+        list.retain(|work| {
+            let drop = surplus > 0 && ended(work);
+            surplus -= usize::from(drop);
+            !drop
+        });
+        list.push(work.clone());
+        work
+    }
+
+    /// Whether something goes on that changes the catalog.
+    pub(crate) fn are_changing(&self) -> bool {
+        let list = self.list();
+        (list.iter()).any(|work| !work.kind.is_count() && work.progress().phase == Phase::Running)
+    }
+
+    /// The application ends.
+    pub(crate) fn stop_all(&self) {
+        for work in self.list().iter() {
+            work.stop();
+        }
+    }
+
+    /// Waits until everything that was told to stop has done so.
+    pub(crate) async fn have_ended(&self, within: Duration) -> bool {
+        let started = Instant::now();
+        let running = |work: &Arc<Work>| work.progress().phase == Phase::Running;
+        while self.list().iter().any(running) {
+            if started.elapsed() > within {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
+    pub fn answer_within(&self, patience: Duration) {
+        let ms = u64::try_from(patience.as_millis()).unwrap_or(u64::MAX);
+        self.answer_within_ms.store(ms, Ordering::Relaxed);
+    }
+}
+
+type Job = Result<Value, ApiError>;
+
+/// Runs work on a thread of its own, and keeps it in the list until the user has seen its end.
+fn start(
+    s: &Arc<AppState>,
+    kind: Kind,
+    label: Option<String>,
+    job: impl FnOnce(&Arc<AppState>, &Work) -> Job + Send + 'static,
+) -> (Arc<Work>, tokio::sync::oneshot::Receiver<Job>) {
+    /// Also after a panic, so that the page does not wait for ever.
+    struct End<'a>(
+        &'a AppState,
+        &'a Work,
+        Option<tokio::sync::oneshot::Sender<Job>>,
+    );
+    impl End<'_> {
+        fn with(&mut self, result: Job) {
+            self.1.end(self.0, &result);
+            if let Some(answer) = self.2.take() {
+                let _ = answer.send(result);
+            }
+        }
+    }
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            if self.2.is_some() {
+                self.with(Err(ApiError::Unavailable("It stopped unexpectedly.")));
+            }
+        }
+    }
+    let work = s.works.begin(kind, label);
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let (state, own) = (s.clone(), work.clone());
+    // Not on the runtime's blocking threads, which it waits for without a limit when it stops.
+    std::thread::spawn(move || {
+        let mut end = End(&state, &own, Some(sender));
+        let result = job(&state, &own);
+        end.with(result);
+    });
+    (work, receiver)
+}
+
+/// Runs work to its end.
+#[cfg(test)]
+pub(crate) fn finish(
+    s: &Arc<AppState>,
+    job: impl FnOnce(&Arc<AppState>, &Work) -> Job + Send + 'static,
+) -> Job {
+    start(s, Kind::DeleteFiles, None, job)
+        .1
+        .blocking_recv()
+        .unwrap()
+}
+
+/// Runs work that no request asks for, such as the rest of what the last run began.
+pub(crate) fn start_listed(
+    s: &Arc<AppState>,
+    kind: Kind,
+    label: Option<String>,
+    job: impl FnOnce(&Arc<AppState>, &Work) -> Job + Send + 'static,
+) {
+    let (work, _) = start(s, kind, label, job);
+    work.listed.store(true, Ordering::Release);
+}
+
+/// Runs work and answers its request: with `status` and the result if that is there in a moment,
+/// or else with `202` and the state of the work.
+pub(crate) async fn run(
+    s: &Arc<AppState>,
+    status: StatusCode,
+    kind: Kind,
+    label: Option<String>,
+    job: impl FnOnce(&Arc<AppState>, &Work) -> Job + Send + 'static,
+) -> ApiResult {
+    match finish_soon(s, kind, label, job).await {
+        Soon::Done(result) => Ok(json_with_status(status, result?)),
+        Soon::Later(work) => Ok(accepted(work)),
+    }
+}
+
+pub(crate) fn accepted(work: Value) -> Response {
+    json_with_status(StatusCode::ACCEPTED, json!({ "work": work }))
+}
+
+pub(crate) enum Soon {
+    Done(Job),
+    Later(Value),
+}
+
+pub(crate) async fn finish_soon(
+    s: &Arc<AppState>,
+    kind: Kind,
+    label: Option<String>,
+    job: impl FnOnce(&Arc<AppState>, &Work) -> Job + Send + 'static,
+) -> Soon {
+    /// Whoever asked may be gone before the answer. A count then ends, and a change shows in the
+    /// list.
+    struct Unanswered(Arc<Work>, Arc<AppState>, bool);
+    impl Drop for Unanswered {
+        fn drop(&mut self) {
+            if !self.2 {
+                if self.0.kind.is_count() {
+                    self.0.stop();
+                    self.1.works.forget(self.0.id);
+                } else {
+                    self.0.listed.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+    let (work, mut end) = start(s, kind, label, job);
+    let mut unanswered = Unanswered(work.clone(), s.clone(), false);
+    let patience = Duration::from_millis(s.works.answer_within_ms.load(Ordering::Relaxed));
+    // Without patience the answer is always the early one, however fast the work is.
+    let soon = if patience.is_zero() {
+        None
+    } else {
+        tokio::time::timeout(patience, &mut end).await.ok()
+    };
+    unanswered.2 = true;
+    if let Some(done) = soon {
+        s.works.forget(work.id);
+        let gone = || Err(ApiError::Unavailable("It stopped unexpectedly."));
+        return Soon::Done(done.unwrap_or_else(|_| gone()));
+    }
+    work.listed.store(true, Ordering::Release);
+    if kind.is_count() {
+        tokio::spawn(end_unwanted(s.clone(), work.clone()));
+    }
+    let view = work.view();
+    s.events.publish("work_updated", view.clone());
+    Soon::Later(view)
+}
+
+async fn end_unwanted(s: Arc<AppState>, work: Arc<Work>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (phase, asked) = {
+            let progress = work.progress();
+            (progress.phase, progress.asked)
+        };
+        if asked.elapsed() > COUNT_IS_WANTED {
+            work.stop();
+            s.works.forget(work.id);
+            return;
+        }
+        // The result of a count stays for as long as a page wants it.
+        if phase != Phase::Running && s.works.get(&work.id.to_string()).is_none() {
+            return;
+        }
+    }
+}
+
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/work", get(list))
+        .route("/api/v1/work/{id}", get(show).delete(dismiss))
+        .route("/api/v1/work/{id}/stop", post(stop))
+}
+
+const UNKNOWN: ApiError = ApiError::Missing("this work is no longer known");
+
+pub(crate) async fn list(State(s): State<Arc<AppState>>) -> ApiResult {
+    let works: Vec<_> = s.works.list().clone();
+    let shown = (works.iter()).filter(|work| work.listed.load(Ordering::Acquire));
+    Ok(json_ok(
+        json!({ "work": shown.map(|work| work.view()).collect::<Vec<_>>() }),
+    ))
+}
+
+async fn show(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let work = s.works.get(&id).ok_or(UNKNOWN)?;
+    work.progress().asked = Instant::now();
+    Ok(json_ok(json!({ "work": work.view() })))
+}
+
+pub(crate) async fn stop(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let work = s.works.get(&id).ok_or(UNKNOWN)?;
+    work.stop();
+    let view = work.view();
+    s.events.publish("work_updated", view.clone());
+    Ok(json_ok(json!({ "work": view })))
+}
+
+/// Takes work off the list. A count that still goes on ends.
+pub(crate) async fn dismiss(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
+    let work = s.works.get(&id).ok_or(UNKNOWN)?;
+    if work.progress().phase == Phase::Running {
+        if !work.kind.is_count() {
+            return Err(crate::api::invalid("stop it first").into());
+        }
+        work.stop();
+    }
+    s.works.forget(work.id);
+    s.events.publish("work_removed", json!({ "id": id }));
+    Ok(json_ok(json!({ "removed": true })))
+}

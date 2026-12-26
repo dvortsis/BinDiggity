@@ -6,6 +6,7 @@ pub mod api;
 pub mod auth;
 pub mod automation;
 pub mod backups_api;
+mod category_api;
 pub mod compact_api;
 mod connections;
 mod download_queue;
@@ -26,6 +27,7 @@ mod startup;
 pub mod static_ui;
 mod stuck_jobs;
 mod thumbnail_api;
+pub mod work;
 pub mod worker;
 
 pub use api::{AppState, build_router};
@@ -259,6 +261,7 @@ async fn serve(
     );
     api::remove_stored_thumbnails(&state);
     group_removal::resume(&state);
+    category_api::resume(&state);
     let router = build_router_with_static_ui(state.clone(), static_dir);
     let stopping = Arc::new(AtomicBool::new(false));
     let runner = state.jobs_runner.spawn_until(stopping.clone());
@@ -300,6 +303,7 @@ async fn serve(
     state.jobs_runner.close();
     state.backups.stop();
     state.compact.stop();
+    state.works.stop_all();
     // Hand running jobs back to the queue and cancel them, so the
     // process exits promptly and the interruption does not spend an attempt.
     let runner_state = state.clone();
@@ -344,6 +348,12 @@ async fn serve(
         .await
     {
         tracing::warn!("compacting did not stop within 5 s; the next start finishes or undoes it");
+    }
+    if !(state.works)
+        .have_ended(std::time::Duration::from_secs(3))
+        .await
+    {
+        tracing::warn!("background work did not stop within 3 s; exiting anyway");
     }
     if let Err(err) = state.accounts().save() {
         tracing::warn!(error = %err, "unable to save provider usage at shutdown");

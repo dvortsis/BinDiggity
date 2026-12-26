@@ -629,24 +629,28 @@ impl JobRunner {
         Ok(outcome)
     }
 
-    /// Order the transactional cancellation/deletion against download publication.
-    pub(crate) fn cancel_jobs_for_files(
+    /// One step of a deletion. Ordered against the start and the publication of downloads.
+    pub(crate) fn delete_category_files(
         &self,
         req: &bindiggity_engine::catalog::CategoryDeleteRequest,
+        files: &[FileId],
         remove_paths: impl FnOnce(
             &[bindiggity_engine::catalog::LocalCopyRow],
         ) -> Result<Vec<i64>, ContractError>,
     ) -> Result<bindiggity_engine::catalog::CategoryDeleteOutcome, ContractError> {
-        let _guard = self.transition();
-        let outcome = self.catalog.execute_category_delete(req, remove_paths)?;
+        let outcome = {
+            let _claims = self.lock_claims();
+            let _guard = self.transition();
+            self.catalog
+                .delete_category_files(req, files, remove_paths)?
+        };
         self.signal_committed_cancellations(&outcome.cancelled_jobs);
-        self.sweep_orphaned_stages();
         Ok(outcome)
     }
 
     /// Deleted files may have left staged parts behind. A running download still holds
     /// its own, and discards them when it notices the cancellation.
-    fn sweep_orphaned_stages(&self) {
+    pub(crate) fn sweep_orphaned_stages(&self) {
         if let Some(root) = self.media_coordinator.storage_root()
             && let Err(err) =
                 FilesystemIntentManager::new(&root, &self.catalog).sweep_orphaned_stages()
@@ -1417,22 +1421,10 @@ impl JobRunner {
                 {
                     files_changed(&state);
                 }
-                let completed = !flag.load(Ordering::Acquire) && store.complete(id)?;
                 // Known for sure only now, also for a file that was there already.
-                let size = payload["byte_size"].as_i64().filter(|&size| size > 0);
-                if completed {
-                    if let Some(size) = size {
-                        store.update_progress(id, size, Some(size))?;
-                    } else if let Some(current) = store.get(id)?
-                        && let Some(total) = current.progress_total.filter(|&t| t > 0)
-                    {
-                        if current.progress_done < total {
-                            store.update_progress(id, total, Some(total))?;
-                        }
-                    } else {
-                        store.update_progress(id, 1, Some(1))?;
-                    }
-                }
+                let size = payload["byte_size"].as_i64();
+                let completed =
+                    !flag.load(Ordering::Acquire) && store.complete_in_full(id, size)?;
                 if completed || job.kind == JobKind::HeaderCrawl {
                     self.events.publish(event, payload);
                 }

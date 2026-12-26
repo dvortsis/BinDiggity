@@ -1,13 +1,13 @@
 use super::Fixture;
 use crate::catalog::{
-    CategoryDeleteRequest, facets::*, generate_synthetic_corpus, test_support::count, threaded::*,
+    Asker, CategoryDeleteRequest, Wants, facets::*, generate_synthetic_corpus, test_support::count,
+    threaded::*,
 };
 use crate::policies::{
     CategoryPolicyMode, CategoryPolicyRequest, PolicyEngine, parse_predicate_rule,
 };
 use bindiggity_contracts::*;
 use serde_json::json;
-use std::sync::atomic::Ordering;
 
 fn fixture(n: usize) -> Fixture {
     let fx = Fixture::new("grouped_categories");
@@ -598,20 +598,15 @@ fn a_group_is_deleted_hidden_or_blocked_exactly_as_it_is_shown() {
     assert_eq!(db.plan_category_delete(&req).unwrap().eligible_files, 0);
     req.search_phrase = None;
 
-    // A deletion does not wait for a plan that is still being made.
+    // Counting does not wait for a write, and none waits for it.
     let hold = db.lock().unwrap();
-    std::thread::scope(|scope| {
-        let plan = scope.spawn(|| db.plan_category_delete(&req));
-        while db.category_requests.load(Ordering::Relaxed) < 3 {
-            std::thread::yield_now();
-        }
-        db.category_requests.fetch_add(1, Ordering::Relaxed);
-        drop(hold);
-        assert!(matches!(
-            plan.join().unwrap(),
-            Err(ContractError::StaleRevision)
-        ));
-    });
+    assert_eq!(db.plan_category_delete(&req).unwrap().eligible_files, 2);
+    drop(hold);
+    // It ends when nobody waits for the count any more.
+    let asker = Asker::new(Wants::List);
+    asker.leave();
+    let left = Asker::during(Some(asker), || db.plan_category_delete(&req));
+    assert!(left.is_err());
 
     let done = db
         .execute_category_delete(&req, |_| Ok(Vec::new()))
@@ -670,7 +665,7 @@ fn category_policy_validates_and_counts_overlaps_once() {
     let r = policy.apply_category_policy(&req).unwrap();
     assert_eq!(
         (r.rule_ids.len(), r.affected_files, r.meta.policy_generation),
-        (2, 3, before.policy_generation + 1)
+        (2, Some(3), before.policy_generation + 1)
     );
     for id in r.rule_ids {
         policy.delete_rule(id.get()).unwrap();
@@ -678,7 +673,7 @@ fn category_policy_validates_and_counts_overlaps_once() {
     req.mode = CategoryPolicyMode::Combined;
     req.action = "block".into();
     let r = policy.apply_category_policy(&req).unwrap();
-    assert_eq!((r.rule_ids.len(), r.affected_files), (1, 3));
+    assert_eq!((r.rule_ids.len(), r.affected_files), (1, Some(3)));
     assert!(
         !policy
             .evaluate_file_permissions(FileId(1))
@@ -742,10 +737,9 @@ fn category_delete_respects_protections_commits_jobs_and_cleans_only_orphans() {
             plan.matching_files,
             plan.eligible_files,
             plan.skipped_protected_files,
-            plan.affected_sets,
-            plan.orphan_articles
+            plan.affected_sets
         ),
-        (7, 2, 5, 1, 1)
+        (7, 2, 5, 1)
     );
     assert_eq!((plan.local_copies_count, plan.local_copies_bytes), (1, 99));
     assert!(
@@ -1186,7 +1180,7 @@ fn every_local_delete_commits_its_intent_before_disk_unlink() {
                     .create_selection_manifest("delete_local_copy", &[FileId(1)])
                     .unwrap();
                 policy
-                    .delete_selection_local_copies(&root, manifest)
+                    .delete_selection_local_copies(&root, manifest, |_, _| true)
                     .map(|_| ())
             }
             "group" => db
@@ -1243,4 +1237,70 @@ fn every_local_delete_commits_its_intent_before_disk_unlink() {
         drop(root);
         fx.cleanup();
     }
+}
+
+#[test]
+fn a_deletion_in_steps_checks_each_file_again_and_leaves_newer_ones() {
+    use crate::catalog::{StepLimit, UnfinishedDeletion};
+    let fx = fixture(6);
+    let db = &fx.catalog;
+    let mut req: CategoryDeleteRequest = serde_json::from_value(serde_json::json!({
+        "scope": {"scope": "followed_groups"}, "confirmed": true,
+        "predicates": [{"node": "leaf",
+            "value": {"op": "eq", "field": "extension", "value": "jpg"}}],
+    }))
+    .unwrap();
+    let files = db.category_files(&req, FileId(5)).unwrap().file_ids;
+    assert_eq!(files, [1, 2, 3, 4, 5].map(FileId));
+
+    let step = |files| StepLimit {
+        files,
+        articles: 1_000,
+    };
+    let batch = db.category_delete_batch(&files, false, step(2)).unwrap();
+    assert_eq!(batch.files, 2);
+    let small = StepLimit {
+        files: 100,
+        articles: 1,
+    };
+    // At least one file, however many articles it has.
+    let batch = db.category_delete_batch(&files, false, small).unwrap();
+    assert_eq!(batch.files, 1);
+
+    let delete = |req: &_, files: &_| {
+        db.delete_category_files(req, files, |copies| {
+            assert!(copies.is_empty());
+            Ok(Vec::new())
+        })
+    };
+    assert_eq!(delete(&req, &files[..2]).unwrap().deleted_files, 2);
+    // What changes between the steps counts: a bookmark, and a file that is gone already.
+    run_sql(
+        &fx,
+        "INSERT INTO bookmarks(target_kind,target_id,label,created_at_utc) VALUES('file',4,'mine',1)",
+    );
+    let rest = delete(&req, &files[1..]).unwrap();
+    assert_eq!(rest.deleted_file_ids, [3, 5].map(FileId));
+    assert_eq!(rest.skipped_protected_files, 1);
+    assert_eq!(count(db, "SELECT count(*) FROM files"), 2);
+
+    // The note outlives a restart, but settings from a backup do not bring it to another catalog.
+    req.include_protected = Some(true);
+    let note = UnfinishedDeletion {
+        request: req,
+        up_to: FileId(5),
+        label: Some("jpg".into()),
+    };
+    db.note_deletion("a", Some(&note)).unwrap();
+    db.note_deletion("b", Some(&note)).unwrap();
+    db.note_deletion("a", None).unwrap();
+    let noted = db.unfinished_deletions().unwrap();
+    assert_eq!(noted.keys().collect::<Vec<_>>(), ["b"]);
+    let noted = &noted["b"];
+    assert_eq!(
+        (noted.up_to, noted.label.as_deref()),
+        (FileId(5), Some("jpg"))
+    );
+    assert_eq!(noted.request.include_protected, Some(true));
+    fx.cleanup();
 }

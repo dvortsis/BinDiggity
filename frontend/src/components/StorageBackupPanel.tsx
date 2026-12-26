@@ -1,6 +1,7 @@
 import { formatBytes, formatUtc, plural } from "./format";
-import { useState } from "react";
-import { type ApiClient, errorText } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { type ApiClient, errorText, isHandedOver } from "../api";
+import { useBackground, useOldPostCount, workResult } from "./backgroundWork";
 import { BackupsPanel } from "./BackupsPanel";
 import { CompactPanel } from "./CompactPanel";
 import { ConfirmButton } from "./ConfirmButton";
@@ -10,8 +11,7 @@ import type {
   AutomationSwitchDto,
   NewsgroupDto,
   PruneCriteria,
-  PruneOutcomeDto,
-  PrunePlanDto,
+  WorkKind,
   StorageDiagnosticsDto,
 } from "../contracts";
 
@@ -23,10 +23,6 @@ function isDiagnostics(value: unknown): value is StorageDiagnosticsDto {
   return !!v && typeof v.volume_total_bytes === "number" && typeof v.catalog_db_bytes === "number";
 }
 
-function isPlan(value: unknown): value is PrunePlanDto {
-  return !!value && typeof (value as PrunePlanDto).eligible_files === "number";
-}
-
 const count = (n: number | null | undefined) => n?.toLocaleString() ?? "Unknown";
 const FORECAST_ARTICLES = 1_000_000;
 
@@ -36,8 +32,8 @@ function FactTable({ label, rows }: { label: string; rows: [string, string][] })
 }
 
 /** Storage diagnostics, reference-safe pruning, DB maintenance, and backups. */
-export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogChanged, switches, pendingSwitch, onSwitch }: {
-  client: ApiClient; groups: NewsgroupDto[]; catalogRevision?: number; onCatalogChanged: () => void;
+export function StorageBackupPanel({ client, groups, onCatalogChanged, switches, pendingSwitch, onSwitch }: {
+  client: ApiClient; groups: NewsgroupDto[]; onCatalogChanged: () => void;
   switches: ReturnType<typeof useResource<{ switches: AutomationSwitchDto[] }>>;
   pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
 }) {
@@ -49,24 +45,44 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
   const diag = diagnostics.data;
   const freeInside = diag ? diag.sqlite_freelist_count * diag.sqlite_page_size : null;
   const worthCompacting = freeInside !== null && freeInside > 2 ** 30 && freeInside >= diag!.catalog_db_bytes / 5;
-  const [olderThanDays, setOlderThanDays] = useState("90");
-  const [groupId, setGroupId] = useState("");
-  const [plan, setPlan] = useState<{ criteria: PruneCriteria; result: PrunePlanDto; revision?: number } | null>(null);
-  const [outcome, setOutcome] = useState<PruneOutcomeDto | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const { works, oldPosts } = useBackground();
+  const own = useOldPostCount(client);
+  /** The count outlives this page where the application keeps it. */
+  const { count: counted, start, clear } = oldPosts ?? own;
+  const plan = counted?.result ? { criteria: counted.criteria, result: counted.result } : null;
+  const counting = !!counted && !counted.result && !counted.error;
+  const [olderThanDays, setOlderThanDays] = useState(String(counted?.days ?? 90));
+  const [groupId, setGroupId] = useState(counted?.criteria.group_id ?? "");
+  const [asked, setAsked] = useState<ReadonlySet<WorkKind>>(new Set());
+  const [messages, setMessages] = useState<Partial<Record<WorkKind, string>>>({});
+  /** Asked for here, or already under way when the page was opened. */
+  const goesOn = (kind: WorkKind) => asked.has(kind) || works.some(work => work.kind === kind && work.state === "running");
+  const removing = goesOn("prune");
 
-  const run = async (action: () => Promise<string>, failure: string) => {
-    setBusy(true);
+  /** Work that takes longer than a moment goes on by itself, and its row above the footer says how it ends. */
+  const run = async (kind: WorkKind, action: () => ReturnType<ApiClient["runMaintenance"]> | ReturnType<ApiClient["executePrune"]>, failure: string) => {
+    const say = (text: string) => setMessages(old => ({ ...old, [kind]: text }));
+    setAsked(old => new Set(old).add(kind));
+    say("");
     try {
-      setMessage(await action());
+      const answer = await action();
+      if (isHandedOver(answer)) return;
+      say(workResult({ kind, label: "", state: "done", result: { ...answer }, error: null }));
+      if (kind === "prune") onCatalogChanged();
       await diagnostics.refresh();
     } catch (err) {
-      setMessage(`Error: ${errorText(err, failure)}`);
+      say(`Error: ${errorText(err, failure)}`);
     } finally {
-      setBusy(false);
+      setAsked(old => { const next = new Set(old); next.delete(kind); return next; });
     }
   };
+  const ended = works.filter(work => (work.kind === "prune" || work.kind === "check_catalog") && work.state !== "running").length;
+  const seen = useRef(ended);
+  const { refresh: readSizes } = diagnostics;
+  useEffect(() => {
+    if (ended > seen.current) void readSizes();
+    seen.current = ended;
+  }, [ended, readSizes]);
 
   const days = Number(olderThanDays);
   const cutoff = Math.floor(Date.now() / 1000) - days * 86_400;
@@ -101,17 +117,14 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
 
   return (
     <div className="settings-stack">
-      <p className="status-banner section-message" aria-live="polite">{message}</p>
-
       <section className="panel" aria-labelledby="storage-diag-heading">
         <div className="panel-heading">
           <h2 id="storage-diag-heading">Space used</h2>
           <button type="button" className="icon-button" aria-label="Refresh sizes" title="Refresh" onClick={() => void diagnostics.refresh()}><RefreshIcon size={16} /></button>
-          <button type="button" title="Tidies the database and checks it for damage" disabled={busy} onClick={() => void run(async () => {
-            const res = await client.runMaintenance();
-            return `The catalog is ${res.integrity_ok ? "in order" : "damaged. Restore a backup"}. ${formatBytes(res.freed_bytes)} freed.`;
-          }, "The check failed")}>Check the catalog now</button>
+          <button type="button" title="Tidies the database and checks it for damage" disabled={goesOn("check_catalog")}
+            onClick={() => void run("check_catalog", () => client.runMaintenance(), "The check failed")}>{goesOn("check_catalog") ? "Checking the catalog…" : "Check the catalog now"}</button>
         </div>
+        <p className="status-banner section-message" aria-live="polite">{messages.check_catalog}</p>
         {diagnostics.error && <p role="alert">{diagnostics.error} {diag && "Showing last successful reading."}</p>}
         {diag && (
           <>
@@ -133,26 +146,22 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
           <label>
             Older than (days){" "}
             <input type="number" min={0} max={36500} step={1} aria-invalid={!daysValid}
-              aria-describedby={daysValid ? undefined : "prune-days-error"} disabled={busy} value={olderThanDays}
-              onChange={(e) => { setOlderThanDays(e.target.value); setPlan(null); }} />
+              aria-describedby={daysValid ? undefined : "prune-days-error"} value={olderThanDays}
+              onChange={(e) => { setOlderThanDays(e.target.value); clear(); }} />
           </label>
           {!daysValid && <small id="prune-days-error">Enter a whole number from 0 through 36,500 days.</small>}
-          <label>Newsgroup <select value={groupId} disabled={busy} onChange={e => { setGroupId(e.target.value); setPlan(null); }}>
+          <label>Newsgroup <select value={groupId} onChange={e => { setGroupId(e.target.value); clear(); }}>
             <option value="">All newsgroups</option>{groups.map(g => <option key={g.group_id} value={g.group_id}>{g.group_name}</option>)}
           </select></label>
-          <button type="button" disabled={busy || !daysValid} onClick={() => void run(async () => {
-            const criteria: PruneCriteria = {
-              older_than_utc: cutoff,
-              group_id: groupId || null,
-            };
-            const result = await client.planPrune(criteria);
-            if (!isPlan(result)) throw new Error("The server sent an answer that could not be read.");
-            setPlan({ criteria, result, revision: catalogRevision });
-            setOutcome(null);
-            return "";
-          }, "The posts could not be counted")}>Count old posts</button>
+          <button type="button" disabled={counting || !daysValid} onClick={() => {
+            setMessages(old => ({ ...old, prune: "" }));
+            start({ older_than_utc: cutoff, group_id: groupId || null }, days);
+          }}>Count old posts</button>
         </div>
-        {plan && plan.revision === catalogRevision && (
+        <p className="status-banner section-message" aria-live="polite">{messages.prune}</p>
+        {counting && <p role="status">Counting the old posts… You can leave this page meanwhile. <button type="button" className="quiet-btn" onClick={clear}>Cancel</button></p>}
+        {counted?.error && <p role="alert">{counted.error}</p>}
+        {plan && (
           <div>
             <dl className="stat-grid" aria-label="Posts to remove">
               <dt>Posted before</dt><dd>{formatUtc(plan.criteria.older_than_utc!)}</dd>
@@ -163,21 +172,10 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
             </dl>
             {plan.result.eligible_files === 0 && plan.result.eligible_articles === 0 ? <p>Nothing is old enough to remove.</p> :
             <ConfirmButton label="Remove old posts" confirmLabel="Remove old posts"
-              target={JSON.stringify([plan.criteria, plan.revision])}
+              target={JSON.stringify(plan.criteria)}
               description={`Remove ${plural(plan.result.eligible_files, "file")} and ${plural(plan.result.eligible_articles, "post")} from the catalog? This cannot be undone.`}
-              disabled={busy} onConfirm={() => run(async () => {
-                const res = await client.executePrune(plan.criteria);
-                setOutcome(res);
-                onCatalogChanged();
-                setPlan(null);
-                return "";
-              }, "The old posts could not be removed")} />}
+              disabled={removing} onConfirm={async () => { await run("prune", () => client.executePrune(plan.criteria), "The old posts could not be removed"); clear(); }} />}
           </div>
-        )}
-        {outcome && (
-          <p className="status-banner">
-            Removed {plural(outcome.deleted_files, "file")} and {plural(outcome.deleted_articles, "post")} from the catalog.
-          </p>
         )}
       </section>
 
@@ -186,7 +184,7 @@ export function StorageBackupPanel({ client, groups, catalogRevision, onCatalogC
       </div><div className="panel-column">
       <BackupsPanel client={client} switches={switches.data?.switches ?? []} pendingSwitch={pendingSwitch} onSwitch={onSwitch}
         rootPath={diag?.root_path} onChanged={() => void diagnostics.refresh()} onRestored={() => {
-          setPlan(null);
+          clear();
           onCatalogChanged();
           void switches.refresh();
         }} /></div></div>

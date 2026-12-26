@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, NzbExportDto } from "../contracts";
 import { plural } from "./format";
+import { TrayRow } from "./backgroundWork";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 
 /** What to export. The files of a set or a selection of sets are read from the server first. */
@@ -57,19 +58,15 @@ export function NzbExportTray({ state, stop, exportAnyway }: Omit<ReturnType<typ
   const files = state.ids ? plural(state.ids.length, "file") : "the selected files";
   const warnings = "result" in state ? exportWarnings(state.result.report) : [];
   const xml = "result" in state ? state.result.xml : null;
-  return <section className="export-tray" aria-label="NZB export" data-phase={state.phase}>
-    <div className="export-tray-text" role={state.phase === "failed" ? "alert" : "status"}>
-      {state.phase === "running" && <p><strong>Making an NZB of {files}…</strong> You can go on with other things.</p>}
-      {state.phase === "failed" && <p><strong>The NZB was not made.</strong> {state.error}</p>}
-      {state.phase === "incomplete" && <p><strong>Export an incomplete NZB?</strong></p>}
-      {state.phase === "saved" && <p><strong>Exported {plural(state.result.file_count, "file")} to NZB.</strong>{state.result.report?.includes_password && " Includes the archive password."}</p>}
-      {warnings.length > 0 && <ul className="export-warnings">{warnings.map(text => <li key={text}>{text}</li>)}</ul>}
-    </div>
-    <div className="row-inline">
-      {state.phase === "incomplete" && <button type="button" className="primary-btn" onClick={exportAnyway}>Export anyway</button>}
+  const { phase } = state;
+  return <TrayRow label="NZB export" phase={phase === "incomplete" ? "question" : phase === "saved" ? "done" : phase}
+    title={phase === "running" ? `Making an NZB of ${files}…` : phase === "failed" ? "The NZB was not made." : phase === "incomplete" ? "Export an incomplete NZB?" : `Exported ${plural(state.result.file_count, "file")} to NZB.`}
+    note={warnings.length > 0 && warnings.map(text => <span key={text}>{text}</span>)}
+    actions={<>
+      {phase === "incomplete" && <button type="button" className="primary-btn" onClick={exportAnyway}>Export anyway</button>}
       {xml !== null && <button type="button" onClick={() => saveNzb(xml, state.name)}>Save again</button>}
-      <button type="button" onClick={stop}>{state.phase === "running" || state.phase === "incomplete" ? "Cancel" : "Dismiss"}</button>
-    </div>
-    {state.phase === "running" && <span className="export-tray-bar" aria-hidden="true" />}
-  </section>;
+      <button type="button" onClick={stop}>{phase === "running" || phase === "incomplete" ? "Cancel" : "Dismiss"}</button>
+    </>}>
+    {phase === "running" ? "You can go on with other things." : phase === "failed" ? state.error : phase === "saved" && state.result.report?.includes_password ? "Includes the archive password." : null}
+  </TrayRow>;
 }

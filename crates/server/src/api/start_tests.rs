@@ -124,7 +124,25 @@ fn everything_is_refused_until_the_rules_can_be_read_again() {
             .unwrap();
     }
     let copies = s.state.catalog.list_local_copies().unwrap();
-    let copies = || copies.iter().map(|copy| (copy.local_copy_id, copy.file_id));
+    let copies: Vec<_> = (copies.iter())
+        .map(|copy| (copy.local_copy_id, copy.file_id))
+        .collect();
+    let deleted = || {
+        let copies = copies.clone();
+        let result = crate::work::finish(&s.state, move |s, work| {
+            Ok(crate::automation::delete_blocked_copies(
+                s,
+                copies.into_iter(),
+                work,
+            ))
+        })
+        .ok()
+        .unwrap();
+        (
+            result["deleted_copies"].clone(),
+            result["kept_copies"].clone(),
+        )
+    };
     s.sql("ALTER TABLE policy_rules RENAME TO away");
     assert_eq!(s.blocked(), [true; 3]);
 
@@ -132,18 +150,12 @@ fn everything_is_refused_until_the_rules_can_be_read_again() {
     assert_eq!(s.blocked(), [true; 3]);
     assert!(require_retrieval(&s.state, FileId(2)).is_err());
     // Refused is not the same as blocked by the user, so no copy goes.
-    assert_eq!(
-        crate::automation::delete_blocked_copies(&s.state, copies()),
-        (0, 0)
-    );
+    assert_eq!(deleted(), (json!(0), json!(0)));
 
     s.sql("ALTER TABLE away RENAME TO policy_rules");
     sync_policy(&s.state).unwrap();
     assert_eq!(s.blocked(), [true, false, false]);
-    assert_eq!(
-        crate::automation::delete_blocked_copies(&s.state, copies()),
-        (1, 0)
-    );
+    assert_eq!(deleted(), (json!(1), json!(0)));
     let left = [1, 2, 3].map(|id| {
         let name = format!("downloads/copy-{id}.jpg");
         s.root.path().join(name).exists()

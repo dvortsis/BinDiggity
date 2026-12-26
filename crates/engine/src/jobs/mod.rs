@@ -239,6 +239,50 @@ fn size_to_expect(db: &Connection, payload_json: &str) -> Result<Option<i64>, Co
     Ok(size.filter(|&bytes| bytes > 0))
 }
 
+/// Queues a job, or finds the unfinished one with the same key.
+fn insert_job(
+    db: &rusqlite::Connection,
+    kind: JobKind,
+    payload_json: &str,
+    dedupe_key: Option<&str>,
+    max_attempts: i64,
+    priority: i64,
+) -> Result<JobId, ContractError> {
+    validate_job_target(db, kind, payload_json)?;
+    if let Some(key) = dedupe_key
+        && let Some(existing) = db
+            .prepare_cached(
+                "SELECT job_id FROM durable_jobs
+                 WHERE dedupe_key=?1 AND state IN ('queued','running','paused') LIMIT 1",
+            )
+            .and_then(|mut stmt| stmt.query_row([key], |r| r.get::<_, i64>(0)).optional())
+            .map_err(persistence)?
+    {
+        return JobId::new(existing).ok_or_else(|| persistence("invalid job_id"));
+    }
+    let total = if kind == JobKind::FileDownload {
+        size_to_expect(db, payload_json)?
+    } else {
+        None
+    };
+    db.prepare_cached(
+        "INSERT INTO durable_jobs(kind,state,payload_json,dedupe_key,attempts,max_attempts,progress_done,created_at_utc,updated_at_utc,priority,progress_total)
+         VALUES(?1,'queued',?2,?3,0,?4,0,unixepoch(),unixepoch(),?5,?6)",
+    )
+    .and_then(|mut stmt| {
+        stmt.execute(params![
+            kind.as_str(),
+            payload_json,
+            dedupe_key,
+            max_attempts,
+            priority,
+            total
+        ])
+    })
+    .map_err(persistence)?;
+    JobId::new(db.last_insert_rowid()).ok_or_else(|| persistence("invalid job_id"))
+}
+
 impl<'a> JobStore<'a> {
     pub fn enqueue(
         &self,
@@ -266,41 +310,44 @@ impl<'a> JobStore<'a> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        validate_job_target(&tx, kind, payload_json)?;
-        if let Some(key) = dedupe_key
-            && let Some(existing) = tx
-                .query_row(
-                    "SELECT job_id FROM durable_jobs
-                     WHERE dedupe_key=?1 AND state IN ('queued','running','paused') LIMIT 1",
-                    [key],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(persistence)?
-        {
-            return JobId::new(existing).ok_or_else(|| persistence("invalid job_id"));
-        }
-        let total = if kind == JobKind::FileDownload {
-            size_to_expect(&tx, payload_json)?
-        } else {
-            None
-        };
-        tx.execute(
-            "INSERT INTO durable_jobs(kind,state,payload_json,dedupe_key,attempts,max_attempts,progress_done,created_at_utc,updated_at_utc,priority,progress_total)
-             VALUES(?1,'queued',?2,?3,0,?4,0,unixepoch(),unixepoch(),?5,?6)",
-            params![
-                kind.as_str(),
-                payload_json,
-                dedupe_key,
-                max_attempts,
-                priority,
-                total
-            ],
-        )
-        .map_err(persistence)?;
-        let id = tx.last_insert_rowid();
+        let id = insert_job(&tx, kind, payload_json, dedupe_key, max_attempts, priority)?;
         tx.commit().map_err(persistence)?;
-        JobId::new(id).ok_or_else(|| persistence("invalid job_id"))
+        Ok(id)
+    }
+
+    /// Queues downloads, given by dedupe key and payload, in one write. A file that is queued
+    /// already keeps its job. One that is gone from the catalog is left out.
+    pub fn enqueue_downloads(
+        &self,
+        downloads: &[(String, String)],
+        priority: i64,
+    ) -> Result<Vec<DurableJob>, ContractError> {
+        if downloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = {
+            let mut handle = self.0.lock()?;
+            let tx = handle
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(persistence)?;
+            let mut ids = Vec::with_capacity(downloads.len());
+            for (key, payload) in downloads {
+                let kind = JobKind::FileDownload;
+                match insert_job(&tx, kind, payload, Some(key), 3, priority) {
+                    Ok(id) => ids.push(id),
+                    Err(ContractError::InvalidQuery(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            tx.commit().map_err(persistence)?;
+            ids
+        };
+        let mut jobs = Vec::with_capacity(ids.len());
+        for id in ids {
+            jobs.extend(self.get(id)?);
+        }
+        Ok(jobs)
     }
 
     /// Recovers crashed `running` jobs on startup (`requeue` if attempts remain, else `failed`).
@@ -578,6 +625,29 @@ impl<'a> JobStore<'a> {
             )
             .map_err(persistence)?;
         Ok(changed > 0)
+    }
+
+    /// Completes the running job together with its final figures, so that nobody sees an ended
+    /// job with the figures of its start. `size` is the real one, if it is known.
+    pub fn complete_in_full(
+        &self,
+        job_id: JobId,
+        size: Option<i64>,
+    ) -> Result<bool, ContractError> {
+        self.0
+            .lock()?
+            .conn
+            .execute(
+                "UPDATE durable_jobs SET state='succeeded', updated_at_utc=unixepoch(),
+                     progress_done=CASE WHEN ?2>0 THEN ?2
+                         WHEN progress_total>0 THEN max(progress_done,progress_total) ELSE 1 END,
+                     progress_total=CASE WHEN ?2>0 THEN ?2
+                         WHEN progress_total>0 THEN progress_total ELSE 1 END
+                 WHERE job_id=?1 AND state='running'",
+                params![job_id.get(), size],
+            )
+            .map(|n| n > 0)
+            .map_err(persistence)
     }
 
     /// The running job made durable progress, so earlier failures no longer count

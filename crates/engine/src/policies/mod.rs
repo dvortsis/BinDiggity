@@ -5,7 +5,7 @@
 //! retention (`protect`, `auto_delete`) axes (`FIC-024..028`, `FIC-050..051`). Predicate rules
 //! accept only the frozen `MemberExpr` grammar, never category or spam labels (`EFM-029`, `SEC-019`).
 
-use crate::catalog::{LocalCopyRow, SqliteCatalog};
+use crate::catalog::{Asker, LocalCopyRow, SqliteCatalog};
 use crate::query::predicate_matching_file_ids;
 use crate::storage::{Directory, OpenMode, PrivateRootManager};
 use bindiggity_contracts::{
@@ -13,8 +13,9 @@ use bindiggity_contracts::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const AXES: [&str; 5] = ["hide", "block", "auto_delete", "protect", "group_exclude"];
 const RULE_TARGETS: [&str; 5] = [
@@ -442,7 +443,8 @@ pub(crate) fn add_block_rules(
 #[derive(Debug, Serialize)]
 pub struct CategoryPolicyOutcome {
     pub rule_ids: Vec<bindiggity_contracts::PolicyRuleId>,
-    pub affected_files: u64,
+    /// Unknown when counting them would have taken longer than a moment.
+    pub affected_files: Option<u64>,
     /// Files whose downloaded copies were deleted, when that was asked for.
     pub deleted_copies: u64,
     /// Files with copies that stay on disk, because they are protected, changed or in use.
@@ -597,7 +599,7 @@ impl CheckedCopies {
     pub fn check(
         root: &PrivateRootManager,
         copies: Vec<LocalCopyRow>,
-        stop: impl Fn() -> bool,
+        mut stop: impl FnMut() -> bool,
     ) -> Self {
         let mut checked = Self::default();
         for copy in copies {
@@ -753,10 +755,6 @@ impl PolicyEngine<'_> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let affected_files = match &union {
-            Some(union) => crate::query::predicate_match_count(&tx, union).map_err(persistence)?,
-            None => req.file_ids.len() as u64,
-        };
         let mut rule_ids = Vec::new();
         for p in predicates {
             let json = serde_json::to_string(p).map_err(persistence)?;
@@ -782,13 +780,36 @@ impl PolicyEngine<'_> {
         bump_policy_generation(&tx)?;
         let meta = publication_meta(&tx)?;
         tx.commit().map_err(persistence)?;
+        // The rule holds already, and nobody else has to wait for the count.
+        drop(handle);
         Ok(CategoryPolicyOutcome {
             rule_ids,
-            affected_files,
+            affected_files: match &union {
+                Some(union) => self.count_for_a_moment(union)?,
+                None => Some(req.file_ids.len() as u64),
+            },
             deleted_copies: 0,
             kept_copies: 0,
             meta,
         })
+    }
+
+    /// Counts the files of a predicate, unless that takes long.
+    fn count_for_a_moment(&self, union: &MemberExpr) -> Result<Option<u64>, ContractError> {
+        const MOMENT: Duration = Duration::from_millis(700);
+        let mut db = self.0.open_dedicated_read_connection()?;
+        let until = Instant::now() + MOMENT;
+        db.progress_handler(10_000, Some(move || Instant::now() > until))
+            .map_err(persistence)?;
+        match crate::query::predicate_match_count(&db, union) {
+            Ok(files) => Ok(Some(files)),
+            Err(err)
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(persistence(err)),
+        }
     }
 
     /// The downloaded copies of files that a category covers.
@@ -799,13 +820,15 @@ impl PolicyEngine<'_> {
         let union = req.union()?;
         let named: BTreeSet<FileId> = req.file_ids.iter().copied().collect();
         let mut copies = self.0.list_local_copies()?;
-        let db = self.0.checkout_reader()?;
+        let db = self.0.open_counting_connection()?;
+        let asker = Asker::current();
         let mut covered: BTreeMap<FileId, bool> = BTreeMap::new();
         for copy in &copies {
             let file = copy.file_id;
             if covered.contains_key(&file) {
                 continue;
             }
+            Asker::check(asker.as_ref())?;
             let covers = match &union {
                 Some(union) => !crate::query::predicate_matching_file_ids(&db, union, Some(file))
                     .map_err(persistence)?
@@ -824,7 +847,7 @@ impl PolicyEngine<'_> {
         req: &CategoryPolicyRequest,
     ) -> Result<CategoryPolicyPlan, ContractError> {
         let copies = self.category_copies(req)?;
-        let db = self.0.checkout_reader()?;
+        let db = self.0.open_counting_connection()?;
         let mut plan = CategoryPolicyPlan {
             affected_files: match req.union()? {
                 Some(union) => {
@@ -1417,43 +1440,118 @@ impl PolicyEngine<'_> {
         })
     }
 
+    /// Deletes the downloads of a frozen selection, a few at a time. Posts that arrive meanwhile
+    /// don't matter, because the selection names its files, but each file is checked against the
+    /// rules again (`FIC-044`). `go_on` hears after each step how many of all downloads were dealt
+    /// with, and ends the deletion with `false`.
     pub fn delete_selection_local_copies(
         &self,
         root: &PrivateRootManager,
         manifest_id: i64,
+        mut go_on: impl FnMut(usize, usize) -> bool,
     ) -> Result<SelectionCopyDeletion, ContractError> {
-        let find = |db: &Connection| {
-            if crate::catalog::current_manifest_action(db, manifest_id)? != "delete_local_copy" {
+        const STEP: usize = 50;
+        const STEP_BYTES: u64 = 1 << 30;
+        let mut copies: VecDeque<LocalCopyRow> = {
+            let db = self.0.checkout_reader()?;
+            let action: String = db
+                .query_row(
+                    "SELECT action_kind FROM selection_manifests WHERE manifest_id=?",
+                    [manifest_id],
+                    |r| r.get(0),
+                )
+                .map_err(persistence)?;
+            if action != "delete_local_copy" {
                 return Err(invalid("not a local copy selection"));
             }
             let copies = db
-                .prepare("SELECT c.* FROM local_copies c JOIN selection_manifest_items USING(file_id) WHERE manifest_id=? ORDER BY local_copy_id")
+                .prepare("SELECT c.* FROM selection_manifest_items i CROSS JOIN local_copies c USING(file_id) WHERE i.manifest_id=? ORDER BY local_copy_id")
                 .and_then(|mut s| {
                     s.query_map([manifest_id], LocalCopyRow::from_row)?
-                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .collect::<rusqlite::Result<VecDeque<_>>>()
                 })
                 .map_err(persistence)?;
+            // Nothing goes when one of them is protected from the start.
             for copy in &copies {
-                authorize_copy_deletion(db, copy.file_id)?;
+                authorize_copy_deletion(&db, copy.file_id)?;
             }
-            Ok(copies)
+            copies
         };
-        let checked = {
-            let reader = self.0.checkout_reader()?;
-            let copies = find(&reader)?;
-            drop(reader);
-            CheckedCopies::check(root, copies, || false)
+        let total = copies.len();
+        let mut done = SelectionCopyDeletion {
+            deleted_file_ids: Vec::new(),
+            failed_local_paths: Vec::new(),
         };
-        let mut h = self.0.lock()?;
+        while !copies.is_empty() && go_on(total - copies.len(), total) {
+            let (mut step, mut bytes) = (Vec::new(), 0);
+            while step.len() < STEP
+                && bytes < STEP_BYTES
+                && let Some(copy) = copies.pop_front()
+            {
+                bytes += copy.byte_size;
+                step.push(copy);
+            }
+            let mut before = total - copies.len() - step.len();
+            let mut stopped = false;
+            let checked = CheckedCopies::check(root, step.clone(), || {
+                stopped = !go_on(before, total);
+                before += 1;
+                stopped
+            });
+            if stopped {
+                break;
+            }
+            self.delete_copies(root, checked, &step, &mut done)?;
+        }
+        go_on(total - copies.len(), total);
+        Ok(done)
+    }
+
+    /// Deletes those of the copies that are still what they were and may go.
+    fn delete_copies(
+        &self,
+        root: &PrivateRootManager,
+        checked: CheckedCopies,
+        expected: &[LocalCopyRow],
+        done: &mut SelectionCopyDeletion,
+    ) -> Result<(), ContractError> {
+        let mut h = self.0.lock_after_others()?;
         let tx = h
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let copies = find(&tx)?;
+        let mut copies = Vec::new();
+        for copy in expected {
+            let now = tx
+                .prepare_cached("SELECT * FROM local_copies WHERE local_copy_id=?")
+                .and_then(|mut s| {
+                    s.query_row([copy.local_copy_id], LocalCopyRow::from_row)
+                        .optional()
+                })
+                .map_err(persistence)?;
+            match now {
+                Some(now) if now == *copy && authorize_copy_deletion(&tx, copy.file_id).is_ok() => {
+                    copies.push(now);
+                }
+                // Changed or protected since.
+                Some(now) => done.failed_local_paths.push(now.managed_rel_path),
+                None => {}
+            }
+        }
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let delete_row = |tx: &Connection, copy: &LocalCopyRow| {
+            tx.prepare_cached("DELETE FROM local_copies WHERE local_copy_id=?")
+                .and_then(|mut s| s.execute([copy.local_copy_id]))
+                .map_err(persistence)
+        };
         // Preflight all row deletions, including deferred constraints, before touching disk.
         tx.execute_batch("SAVEPOINT copy_preflight")
             .map_err(persistence)?;
-        tx.execute("DELETE FROM local_copies WHERE file_id IN (SELECT file_id FROM selection_manifest_items WHERE manifest_id=?)",[manifest_id]).map_err(persistence)?;
+        for copy in &copies {
+            delete_row(&tx, copy)?;
+        }
         check_before_unlink(&tx)?;
         tx.execute_batch("ROLLBACK TO copy_preflight; RELEASE copy_preflight")
             .map_err(persistence)?;
@@ -1464,34 +1562,26 @@ impl PolicyEngine<'_> {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
         let failures: BTreeSet<_> = checked.unlink(root, &copies).into_iter().collect();
-        let mut deleted_file_ids = Vec::new();
-        let mut failed_local_paths = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
         for row in copies {
             clear_pending_deletion(&tx, &row.managed_rel_path)?;
             if failures.contains(&row.local_copy_id) {
-                failed_local_paths.push(row.managed_rel_path);
+                failed.push(row.managed_rel_path);
             } else {
-                tx.execute(
-                    "DELETE FROM local_copies WHERE local_copy_id=?",
-                    [row.local_copy_id],
-                )
-                .map_err(persistence)?;
-                deleted_file_ids.push(row.file_id);
+                delete_row(&tx, &row)?;
+                deleted.push(row.file_id);
             }
         }
-        if !deleted_file_ids.is_empty() {
+        if !deleted.is_empty() {
             bump_catalog_revision(&tx)?;
-            if !failed_local_paths.is_empty() {
-                // Only this manifest may resume at the revision its partial execution published.
-                tx.execute("UPDATE selection_manifests SET catalog_revision=(SELECT catalog_revision FROM catalog_meta WHERE id=1) WHERE manifest_id=?", [manifest_id]).map_err(persistence)?;
-            }
         }
         tx.commit().map_err(persistence)?;
-        Ok(SelectionCopyDeletion {
-            deleted_file_ids,
-            failed_local_paths,
-        })
+        done.deleted_file_ids.extend(deleted);
+        done.failed_local_paths.extend(failed);
+        Ok(())
     }
+
     /// Reference-safe metadata purge (`EFM-031`, `FIC-027`). Refuses protected files, files with
     /// managed local copies or in-flight publication, and user-confirmed or locked memberships.
     /// Shared `articles` rows are kept because other logical files may reference them.
@@ -1991,7 +2081,7 @@ mod tests {
         let applied = engine
             .apply_category_policy(&request(2, CategoryPolicyMode::Combined))
             .unwrap();
-        assert_eq!(applied.affected_files, 2);
+        assert_eq!(applied.affected_files, Some(2));
 
         let too_many = MemberExpr::Or(vec![hundred_patterns("named-1."); 3]);
         let handle = catalog.lock().unwrap();
@@ -2464,7 +2554,7 @@ mod tests {
             .create_selection_manifest("delete_local_copy", &[FileId(1), FileId(2)])
             .unwrap();
         let partial = engine
-            .delete_selection_local_copies(&root, manifest)
+            .delete_selection_local_copies(&root, manifest, |_, _| true)
             .unwrap();
         assert_eq!(partial.failed_local_paths, ["downloads/readonly"]);
         assert_eq!(partial.deleted_file_ids, [FileId(2)]);
@@ -2481,9 +2571,42 @@ mod tests {
         );
         std::fs::set_permissions(&path, original).unwrap();
         engine
-            .delete_selection_local_copies(&root, manifest)
+            .delete_selection_local_copies(&root, manifest, |_, _| true)
             .unwrap();
         assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 0);
+    }
+
+    #[test]
+    fn copies_of_a_selection_go_step_by_step_while_the_catalog_changes() {
+        let (catalog, dir) = catalog_with_files("selection_steps", 60);
+        let engine = PolicyEngine(&catalog);
+        let root = PrivateRootManager::open(&dir.join("root")).unwrap();
+        for id in 1..=60 {
+            let rel = format!("downloads/{id}.jpg");
+            std::fs::write(root.path().join(&rel), b"x").unwrap();
+            add_local_copy(&catalog, id, &rel, b"x");
+        }
+        let files: Vec<_> = (1..=60).map(FileId).collect();
+        let (manifest, _, _) = catalog
+            .create_selection_manifest("delete_local_copy", &files)
+            .unwrap();
+        // A crawl goes on during the deletion. A stop leaves the copies it has not reached.
+        let crawl = "UPDATE catalog_meta SET catalog_revision=catalog_revision+1";
+        catalog.lock().unwrap().conn.execute(crawl, []).unwrap();
+        let first = engine
+            .delete_selection_local_copies(&root, manifest, |done, total| {
+                assert_eq!(total, 60);
+                done < 50
+            })
+            .unwrap();
+        assert_eq!(first.deleted_file_ids.len(), 50);
+        assert_eq!(count(&catalog, "SELECT count(*) FROM local_copies"), 10);
+        let rest = engine
+            .delete_selection_local_copies(&root, manifest, |_, _| true)
+            .unwrap();
+        assert_eq!(rest.deleted_file_ids.len(), 10);
+        drop((root, catalog));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
