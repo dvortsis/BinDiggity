@@ -103,10 +103,10 @@ function ConditionPart({ condition, actions }: { condition: Condition; actions: 
   const wrong = actions.problem?.id === id ? name : undefined;
   return <div className="rule-part" role="group" aria-label={nameOf(condition)} {...takeAnywhere(condition, actions)}>
     <Grip node={condition} actions={actions} />
-    <span className="rule-part-name" title={info.hint}><Icon size={16} />{info.label}</span>
+    <div className="rule-part-body"><span className="rule-part-name" title={info.hint}><Icon size={16} />{info.label}</span>
     <select aria-label={`How to compare the ${info.noun}`} value={op} onChange={e => actions.change(id, node => ({ ...node, op: e.target.value as Op }) as RuleNode)}>
       {opsFor(condition).map(one => <option key={one} value={one}>{opLabel(field, one)}</option>)}</select>
-    <Values condition={condition} actions={actions} describedBy={wrong} />
+    <Values condition={condition} actions={actions} describedBy={wrong} /></div>
     <Tools node={condition} actions={actions} />
     <Problem actions={actions} id={id} name={name} />
   </div>;
@@ -150,7 +150,7 @@ function Parts({ group, actions, root = false }: { group: Group; actions: FlowAc
 function GroupPart({ group, actions }: { group: Group; actions: FlowActions }) {
   const name = useId();
   return <div className="rule-group" role="group" aria-label={nameOf(group)} {...takeAnywhere(group, actions)}>
-    <div className="rule-group-head"><Grip node={group} actions={actions} /><Matching group={group} actions={actions} /><span className="rule-group-help">{MATCHES[group.match].help}</span><Tools node={group} actions={actions} /></div>
+    <div className="rule-group-head"><Grip node={group} actions={actions} /><div className="rule-part-body"><Matching group={group} actions={actions} /><span className="rule-group-help">{MATCHES[group.match].help}</span></div><Tools node={group} actions={actions} /></div>
     <Problem actions={actions} id={group.id} name={name} />
     <Parts group={group} actions={actions} />
   </div>;

@@ -34,7 +34,7 @@ export interface RuleWork {
   draft: RuleDraft;
 }
 let works = 0;
-export const newWork = (saved: RuleDraft = emptyDraft(), rule: RuleWork["rule"] = null, draft = saved): RuleWork => ({ key: ++works, rule, saved, draft });
+export const newWork = (saved: RuleDraft = emptyDraft(), rule: RuleWork["rule"] = null): RuleWork => ({ key: ++works, rule, saved, draft: saved });
 
 /** The rule as it would be stored, or as far as it goes. Names and the order of clicks make no difference. */
 const essence = (draft: RuleDraft) => JSON.stringify(draft, (key, value: unknown) => key === "id" && typeof value === "number" ? undefined : key === "name" ? undefined : value);

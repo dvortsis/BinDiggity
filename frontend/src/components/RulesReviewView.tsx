@@ -63,7 +63,7 @@ function Rules({ client, start, started, desk, groups, hiddenFiles, onChanged, o
   groups: readonly NewsgroupDto[]; onChanged: () => void; onUndoNotice: (notice: UndoNotice) => void }) {
   const policies = useResource(() => inventoryResponse(client.listPolicies(), "rules", "exceptions"));
   const newRule = useRef<HTMLButtonElement>(null);
-  const [work, setWork] = useState<RuleWork | null>(() => start && start !== started.current ? newWork(undefined, null, draftOf(start, start.file && fileName(start.file))) : desk.current);
+  const [work, setWork] = useState<RuleWork | null>(() => start && start !== started.current ? newWork(draftOf(start, start.file && fileName(start.file))) : desk.current);
   const [receipt, setReceipt] = useState<{ text: string; id?: number } | null>(null);
   function show(next: RuleWork | null) { desk.current = next; setWork(next); }
   /** Offers the way back to a rule that nobody has saved. */
@@ -76,7 +76,7 @@ function Rules({ client, start, started, desk, groups, hiddenFiles, onChanged, o
     begun.current = true;
     started.current = start;
     const left = desk.current;
-    if (start && left !== work) leave(left, "The rule that you had not saved was put aside");
+    if (start && left?.key !== work?.key) leave(left, "The rule that you had not saved was put aside");
     desk.current = work;
   });
   async function changed(result: PolicyChange) {
@@ -109,7 +109,10 @@ function Rules({ client, start, started, desk, groups, hiddenFiles, onChanged, o
   const showSingle = opened ?? single.length <= 10;
   const card = (rule: PolicyRuleDto, i: number) => <RuleCard key={Number.isSafeInteger(rule.rule_id) ? rule.rule_id : "unsafe-" + i}
     {...{ client, rule, changed }} fresh={receipt?.id === rule.rule_id} name={rule.target_kind === "logical_file" ? hiddenNames.get(String(rule.target_id)) : undefined} entries={policies.data?.exceptions.filter(e => e.rule_id === rule.rule_id) ?? []}
-    onEdit={draft => { setReceipt(null); show(newWork(draft, rule)); }} />;
+    onEdit={draft => {
+      const { target } = draft, name = hiddenNames.get(String(rule.target_id));
+      setReceipt(null); show(newWork(target.kind === "logical_file" && name ? { ...draft, target: { ...target, name } } : draft, rule));
+    }} />;
   return <section className="panel"><div className="panel-heading"><h2>Your rules</h2>
       <button type="button" ref={newRule} className="primary-btn" onClick={() => { setReceipt(null); show(newWork()); }}><PlusIcon size={16} /> New rule</button></div>
     <p className="panel-lead">A rule hides, blocks or protects files as they arrive. You put it together from parts.</p>
