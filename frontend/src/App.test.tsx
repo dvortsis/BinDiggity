@@ -2001,10 +2001,10 @@ describe("provider and newsgroup configuration", () => {
     await flushAsync();
     const view = await openSection(root, "Groups");
     await clickAndFlush(button(view, "Settings"));
-    await clickAndFlush(button(view, "Crawl more"));
-    await clickAndFlush(button(view, "Crawl now"));
+    await clickAndFlush(button(view, "Crawl a part"));
+    await clickAndFlush(button(view, "Crawl these posts"));
     expect(view.textContent).toContain("Retry crawl");
-    await clickAndFlush(button(view, "Crawl now"));
+    await clickAndFlush(button(view, "Crawl these posts"));
     expect(view.textContent).toContain("Show this crawl");
     const posts = requests.mock.calls.filter(([, init]) => init.method === "POST");
     expect(posts.filter(([url]) => url.endsWith("/groups"))).toHaveLength(1);
@@ -2075,7 +2075,7 @@ describe("provider and newsgroup configuration", () => {
     await openSection(root, "Groups");
     await clickAndFlush(Array.from(view.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(tab => tab.textContent === "Find groups")!);
     setFieldValue(input(view, "group"), "alt.test");
-    await clickAndFlush(button(view, "Follow"));
+    await clickAndFlush(button(view, "Only follow"));
     await clickAndFlush(button(view, "Start"));
     const bodyFor = (path: string) => JSON.parse(String(fetchMock.mock.calls.find(([url, init]) =>
       url === path && init.method === "POST")![1].body));

@@ -26,9 +26,13 @@ export function TrayRow({ label, phase, title, children, done, total, note, acti
 const LABELS: Record<WorkKind, string> = {
   count_delete: "Counting files", count_block: "Counting files", count_prune: "Counting old posts", count_group: "Counting files",
   delete_files: "Deleting files", delete_copies: "Deleting downloaded copies", delete_blocked_copies: "Deleting downloads of blocked files",
+  remove_group: "Removing",
   queue_downloads: "Adding downloads to the queue", prune: "Removing old posts", check_catalog: "Checking the catalog",
   back_up_settings: "Backing up the settings", back_up_catalog: "Backing up the full catalog",
 };
+
+/** What some work does, and to what. A newsgroup is the thing itself, and anything else a place to take files from. */
+const named = (kind: WorkKind, label: string) => LABELS[kind] + (!label ? "" : kind === "remove_group" ? ` ${label}` : ` from “${label}”`);
 
 /** The server gives a long list by its length. */
 const size = (value: unknown) => Array.isArray(value) ? value.length : typeof value === "number" ? value : 0;
@@ -36,7 +40,7 @@ const size = (value: unknown) => Array.isArray(value) ? value.length : typeof va
 /** What the end of some work says, and whether something went wrong. */
 export function workResult({ kind, label, state, result, error }: Pick<WorkDto, "kind" | "label" | "state" | "result" | "error">): string {
   const of = label && ` from “${label}”`;
-  if (state === "failed") return `${LABELS[kind]}${of} did not work. ${error ?? "Try again."}`;
+  if (state === "failed") return `${named(kind, label)} did not work. ${error ?? "Try again."}`;
   const stopped = state === "stopped" ? "Stopped. " : "";
   const r = result ?? {}, n = (key: string) => size(r[key]);
   const outOf = (done: number, total: number, one: string, many = one + "s") => stopped && total > done
@@ -54,6 +58,8 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
       parts.push(`Queued ${outOf(n("jobs"), n("total_files") - n("already_downloaded"), "download")}.`,
         n("already_downloaded") > 0 && ` ${n("already_downloaded") === 1 ? "1 file was" : `${n("already_downloaded").toLocaleString()} files were`} already downloaded.`,
         n("missing_files") > 0 && ` ${n("missing_files") === 1 ? "1 file is" : `${n("missing_files").toLocaleString()} files are`} no longer in the catalog.`); break;
+    case "remove_group":
+      parts.push(stopped ? `${label} is only partly removed. Remove it again to go on.` : failed ? `${label} is still here.` : `Removed ${label}.`, failed); break;
     case "prune":
       parts.push(`Removed ${plural(n("deleted_files"), "file")} and ${plural(n("deleted_articles"), "post")} from the catalog.`); break;
     case "check_catalog":
@@ -173,7 +179,7 @@ export function WorkRows({ works, stop, dismiss, onStatus }: Pick<ReturnType<typ
       {ended.length > 1 && work === ended[ended.length - 1] && <button type="button" onClick={() => ended.forEach(one => void dismiss(one.id))}>Dismiss all</button>}
       <button type="button" onClick={() => void dismiss(id)}>Dismiss</button></>} />;
     return <TrayRow key={id} label={LABELS[kind]} phase="running" done={work.done} total={work.total} note={progress(work)}
-      title={stopping ? "Stopping…" : LABELS[kind] + (label && ` from “${label}”`) + "…"}
+      title={stopping ? "Stopping…" : named(kind, label) + "…"}
       actions={<button type="button" disabled={stopping} title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is removed" : "What is done until then stays done"}
         onClick={() => void stop(id).catch(err => onStatus(errorText(err, "Could not stop it.")))}>Stop</button>} />;
   })}</>;

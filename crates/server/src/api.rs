@@ -1899,6 +1899,7 @@ async fn create_group(
     State(state): State<Arc<AppState>>,
     Json(req): Json<GroupCreateRequest>,
 ) -> ApiResult {
+    crate::group_removal::check_stays(&state, req.group_name.trim())?;
     let _guard = state.providers.read().map_err(|_| provider_lock_error())?;
     let (group_id, epoch_id) =
         state
@@ -1919,18 +1920,21 @@ pub(crate) async fn off_the_runtime(
         .map_err(|err| ContractError::Persistence(format!("request task failed: {err}")))?
 }
 
-async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
+pub(crate) async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
     off_the_runtime(move || {
         let removing = s.jobs_runner.removing().clone();
         let errors = s.jobs_runner.removal_errors().clone();
-        let mut groups = json!(s.catalog.list_newsgroups_enriched()?);
-        for group in groups.as_array_mut().into_iter().flatten() {
-            let id = serde_json::from_value(group["group_id"].clone());
-            if let Ok(id) = id {
-                group["removing"] = json!(removing.contains(&id));
-                group["removal_error"] = json!(errors.get(&id));
-            }
-        }
+        // One that is being removed is gone for whoever removed it, however long the rest takes.
+        let groups = s.catalog.list_newsgroups_enriched()?.into_iter();
+        let groups = groups.filter(|group| !removing.contains(&group.group_id));
+        let groups: Vec<_> = groups
+            .map(|group| {
+                let error = errors.get(&group.group_id);
+                let mut group = json!(group);
+                group["removal_error"] = json!(error);
+                group
+            })
+            .collect();
         Ok(json_ok(json!({ "groups": groups })))
     })
     .await
@@ -1943,7 +1947,19 @@ async fn group_directory(
     State(s): State<Arc<AppState>>,
     Query(query): Query<DirectorySearchQuery>,
 ) -> ApiResult {
-    off_the_runtime(move || Ok(json_ok(json!(s.catalog.search_group_directory(&query)?)))).await
+    off_the_runtime(move || {
+        let removing = s.jobs_runner.removing().clone();
+        let mut page = s.catalog.search_group_directory(&query)?;
+        for group in &mut page.items {
+            // A provider still has it, but it is not one of the user's any more.
+            if group.group_id.is_some_and(|id| removing.contains(&id)) {
+                (group.group_id, group.followed) = (None, false);
+                group.catalog_stats = None;
+            }
+        }
+        Ok(json_ok(json!(page)))
+    })
+    .await
 }
 #[derive(Deserialize)]
 struct SyncDirectoryRequest {

@@ -72,6 +72,16 @@ export function crawlOf(job: DurableJobDto): { group_id?: DecimalId; epoch_id?: 
   } catch { return {}; }
 }
 
+/** Without the ended crawls of newsgroups that are no longer there. One that goes on belongs to a newsgroup that was only just added. */
+export function withoutRemovedGroups(jobs: readonly DurableJobDto[] | null, groups: readonly NewsgroupDto[] | null | undefined): DurableJobDto[] | null {
+  if (!jobs || !groups) return jobs && [...jobs];
+  const known = new Set(groups.map(g => g.group_id));
+  return jobs.filter(job => {
+    const { group_id } = crawlOf(job);
+    return !group_id || known.has(group_id) || activeJob(job) || job.state === "paused";
+  });
+}
+
 /** How many newsgroups are being crawled, or are about to be. */
 export const busyGroups = (crawls: ReadonlyMap<DecimalId, readonly DurableJobDto[]>) =>
   [...crawls.values()].filter(jobs => jobs.some(activeJob)).length;

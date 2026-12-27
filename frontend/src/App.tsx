@@ -30,6 +30,7 @@ import { DetachedViewer } from "./viewer/DetachedViewer";
 import { takeOverPane, viewerIdFromLocation, type ViewerState } from "./viewer/handoff";
 import { useDetachedWindows } from "./viewer/useDetachedWindows";
 import { NewsgroupsView } from "./components/NewsgroupsView";
+import { withoutRemovedGroups } from "./components/groupCrawlState";
 import { NzbDropTarget } from "./components/NzbDropTarget";
 import { useNzbIntake } from "./components/NzbIntake";
 import { RulesReviewView } from "./components/RulesReviewView";
@@ -437,6 +438,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const downloadPace = useMemo(() => paceText(transfers.summary?.filter(isDownloadJob) ?? [], downloadFigures.queue), [transfers.summary, downloadFigures.queue]);
   const providers = useResource(() => inventoryResponse(client.listProviders(), "providers"), autoLoad);
   const groups = useResource(() => inventoryResponse(client.listGroups(), "groups"), autoLoad);
+  const jobs = useMemo(() => withoutRemovedGroups(transfers.summary, groups.data?.groups), [transfers.summary, groups.data]);
   const switches = useResource(() => inventoryResponse(client.listAutomationSwitches(), "switches"), autoLoad);
   const hidden = useResource(() => inventoryResponse(client.listHiddenFiles(), "files"), autoLoad);
   const watches = useResource(() => inventoryResponse(client.listWatches(), "watches"), autoLoad && typeof client.listWatches === "function");
@@ -744,7 +746,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (!browsing) navigate("discover");
   } };
   return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
-    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
+    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
     onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections()} refreshNote={refreshNote} sessionMode={sessionMode}
@@ -767,7 +769,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer} onSessionCheck={checkMediaSession}
       onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} setStart={setStart} onTransfers={viewJob} onViewCrawl={viewCrawl} onOpenQueue={() => showTransfers("Queue")}
       groupName={query.ast.scope.scope === "group" ? groups.data?.groups.find(g => g.group_id === (query.ast.scope as {value: string}).value)?.group_name : undefined} />}>
-    {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} jobsError={jobsError}
+    {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
     {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, refresh }} catalogTick={facetRevision}
@@ -783,7 +785,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         if (scope.scope === "group") setGroupDraft(groups.data?.groups.find(g => g.group_id === scope.value)?.group_name ?? "");
       }} onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} onExportNzb={exportNzb} onManagePresets={() => showTransfers("Presets")}
       initialSelection={selected} onSelectionChange={(_, ids) => setSelection({ snapshot, ids })} />}
-    {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null} jobs={transfers.summary} onSettings={settings}
+    {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null} jobs={jobs} onSettings={settings}
       error={[groups.error, providers.error].filter(Boolean).join(" ")} refresh={() => { void groups.refresh(); void providers.refresh(); }}
       initialGroup={groupDraft} initialProvider={groupProvider} onStatus={setStatus} onUndoNotice={onUndoNotice} onJobChanged={transfers.refresh} onBrowse={id => browseScope({ scope: "group", value: id })} onProviders={beginProviderSetup}
       jobsError={transfers.jobsError} jobsStale={transfers.jobsStale} jobsBusy={transfers.busy} reconcileJob={transfers.reconcileJob} focusJob={focusJob} />}

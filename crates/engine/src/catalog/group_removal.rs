@@ -578,6 +578,18 @@ impl SqliteCatalog {
         })
     }
 
+    /// The files that the lists show in a newsgroup.
+    pub fn group_file_count(&self, id: GroupId) -> Result<u64, ContractError> {
+        self.with_reader(|db| {
+            db.query_row(
+                "SELECT coalesce(sum(file_count),0) FROM group_file_counts WHERE group_id=?",
+                [id.get()],
+                |r| r.get::<_, i64>(0).map(|files| files.max(0) as u64),
+            )
+            .map_err(persistence)
+        })
+    }
+
     pub fn has_newsgroup(&self, id: GroupId) -> Result<bool, ContractError> {
         self.with_reader(|db| {
             db.query_row(
@@ -619,7 +631,8 @@ impl SqliteCatalog {
         })
     }
 
-    /// Stop collecting a group that is about to be removed in steps. Returns the cancelled crawls.
+    /// Stop collecting a group that is about to be removed, and take it out of the lists of
+    /// followed ones. Returns the cancelled crawls.
     pub fn begin_group_removal(
         &self,
         id: GroupId,
