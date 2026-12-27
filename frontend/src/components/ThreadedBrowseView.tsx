@@ -7,20 +7,21 @@ import type { BrowseQuery } from "./BrowseQueryControls";
 import { bucketLabel, CategoryActions, groupedFilter, VALUES } from "./CategoryFacetsPanel";
 import { FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge } from "./FileDetails";
 import { MEDIA_GROUP_LABELS } from "./mediaFields";
+import { openEntries, type Part } from "./openedPart";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { GroupSort } from "./GroupSort";
 import { LongList, useViewportCheck } from "./LongList";
 import { useLiveRefresh } from "./liveRefresh";
 import { UNLIMITED } from "./pageSize";
 import { editableTarget, ignoreKey } from "./interaction";
-import { openMenu } from "./contextMenu";
+import { openMenu, openMenuBelow } from "./contextMenu";
 import { rowEntries } from "./rowEntries";
 import { joinMarks, knownMark, MarkBox, markOf, partlyLoaded, restOf, type KnownGroups, type Mark, type Rest } from "./groupSelection";
 import { groupCopies, patternFact, useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { askAgain } from "../turns";
 import { filesInGroup, formatDay, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
-import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
+import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon, MoreIcon } from "./Icons";
 import { useBriefly } from "./Skeleton";
 import { appendNodes, branchId, openPages, pathKey, segment, treeRows, updateNodes, type BranchRow, type FileRow, type TreePages, type TreeRow } from "./threadRows";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
@@ -476,6 +477,13 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     const own = row.node.key === "subject_pattern" ? patternFact(row.node.value)?.expr : row.node.predicate;
     return above && own ? [...above, own] : null;
   }
+  /** What a branch stands for, when its files are shown on a page of their own. */
+  function partOf(row: BranchRow): Part {
+    const steps: Part["steps"] = [...row.parent ? partOf(row.parent).steps! : [], { ...segment(row.node), predicate: row.node.predicate, label: nameOf(row) }];
+    return { title: nameOf(row), steps, row: row.id, mixed: !request.content_type };
+  }
+  const beside = (row: BranchRow) => rows.filter((other): other is BranchRow => other.kind === "branch" && other.parent?.id === row.parent?.id).map(partOf);
+  function around(row: BranchRow | null): Part[] { return row ? [partOf(row), ...around(row.parent)] : []; }
   const place = (row: TreeRow) => ({ "--level": row.level - 1 } as CSSProperties);
   function itemProps(row: BranchRow | FileRow) {
     return { role: "treeitem", className: "thread-line", "data-row-key": row.id, "aria-level": row.level, "aria-posinset": row.index + 1, "aria-setsize": row.size,
@@ -491,9 +499,11 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     return <div {...itemProps(row)} key={id} data-branch="" aria-label={label} aria-expanded={open} aria-selected={mark === "all"} data-selected={mark === "all" || undefined}
       aria-busy={props.selecting?.has(id) || undefined}
       onFocus={() => setFocused(id)} onContextMenu={e => openMenu(e, () => [
+        ...openEntries(menus.openPart, partOf(row), beside(row)), "separator",
         menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
         { label: mark === "all" ? `Clear ${files} from the selection` : `Select ${files}`,
-          icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(row, mark !== "all") }, "separator", ...rowEntries(e.currentTarget, groupCopies(node.key, node.value, label))], label)}>
+          icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(row, mark !== "all") }, "separator", // The box in the row does the same as the entry above.
+        ...rowEntries(e.currentTarget, groupCopies(node.key, node.value, label)).filter(entry => !entry || entry === "separator" || entry.label !== `Select ${files}`)], label)}>
       <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(row, on)} />
       <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(row)}>
         {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{nameOf(row)}</span>
@@ -503,13 +513,14 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         branch={{ path: row.path, count: node.file_count, section: sectionOf(row) }} senders={node.key === "sender" && node.value ? [node.value] : undefined}
         policyScopeNote={byText ? "The rule goes by the text, so it covers every subject that contains it." : undefined} />
       {node.set_id && <button type="button" className="quiet-btn" onClick={() => props.onInspectSet(node.set_id!)}>Set details</button>}
+      <button type="button" className="icon-button" aria-label={"More actions for " + label} title="More actions" aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
     </div>;
   }
   function renderFile(row: FileRow) {
     const { file, id, data } = row, name = fileName(file), selected = props.selected.has(file.file_id);
     return <div {...itemProps(row)} key={id} aria-label={name} aria-selected={selected}
       onFocus={() => { setFocused(id); props.onActiveItem?.(file); }}
-      onContextMenu={e => menus.file(e, file, { sequence: data.files, select: { selected, disabled: props.busy, toggle: () => props.onToggle(file.file_id) } })}>
+      onContextMenu={e => menus.file(e, file, { sequence: data.files, around: around(row.parent), select: { selected, disabled: props.busy, toggle: () => props.onToggle(file.file_id) } })}>
       <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={selected} onChange={() => props.onToggle(file.file_id)} />
       {file.content_type === "photos" ? <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
       <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />

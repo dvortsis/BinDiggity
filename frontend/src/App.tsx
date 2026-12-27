@@ -6,7 +6,7 @@ import {
 } from "./contracts";
 import { compactResult } from "./components/CompactPanel";
 import { type AppearancePreferences, applyAppearanceToDocument, loadAppearancePreferences, saveAppearancePreferences } from "./skins";
-import { AppShell, isBrowseSection, LIBRARY_SECTIONS, type WorkspaceSection } from "./components/AppShell";
+import { AppShell, type OpenedHead, isBrowseSection, LIBRARY_SECTIONS, WORKSPACE_SECTIONS, type WorkspaceSection } from "./components/AppShell";
 import { AboutView, readAbout } from "./components/AboutView";
 import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
@@ -19,6 +19,8 @@ import { useRefreshable, useViewRefresh } from "./components/viewRefresh";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { DownloadLocationProvider } from "./components/SavedFiles";
 import { ContextMenuHost } from "./components/contextMenu";
+import { openedPath, openedQuery, type OpenedPart, type OpenPart, type Part } from "./components/openedPart";
+import { useBrowserBack } from "./components/browserBack";
 import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
 import { segments } from "./components/grouping";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
@@ -111,6 +113,22 @@ function useThreadLevels(client: ApiClient, autoLoad: boolean, onStatus: (messag
   return { threadLevels, onThreadLevelsChange };
 }
 
+/** Frames in which a list that is shown again gets back to its place. */
+const RETURN_FRAMES = 30;
+/** Gives the focus back to the row that a page was opened from, as soon as the list has drawn it. `moved` rows can be off the screen. */
+function focusRow({ row, moved }: { row: string; moved: boolean }) {
+  let frames = 0, target: HTMLElement | null | undefined, frame = requestAnimationFrame(function look() {
+    if (!target) {
+      const found = [...document.querySelectorAll<HTMLElement>("main [data-row-key], main [data-group-key]")].find(element => (element.dataset.rowKey ?? element.dataset.groupKey) === row);
+      target = found?.dataset.groupKey ? found.querySelector<HTMLElement>(".group-toggle") : found;
+      target?.focus({ preventScroll: true });
+    }
+    if (++frames < RETURN_FRAMES) { if (!target || moved) frame = requestAnimationFrame(look); }
+    else if (target && target === document.activeElement) target.scrollIntoView?.({ block: "nearest" });
+  });
+  return () => cancelAnimationFrame(frame);
+}
+
 /** The payload of a server event, or an empty object when it cannot be read. */
 function eventData(event: Event): unknown {
   try { return JSON.parse((event as MessageEvent<string>).data) ?? {}; } catch { return {}; }
@@ -132,6 +150,8 @@ function withoutContentType(expr: MemberExpr | null): MemberExpr | null {
 
 function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: BrowseQuery, revision: number) {
   const [counts, setCounts] = useState<Partial<Record<ContentType, number>>>();
+  /** What the counts are of. They stay while those of another list are read. */
+  const [counted, setCounted] = useState<string>();
   const { scope, member_selector, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs } = query.ast;
   const selector = withoutContentType(member_selector), branchFilter = withoutContentType(query.branch);
   const within = segments(query.within);
@@ -156,6 +176,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
           if (type === "photos" || type === "videos" || type === "archives" || type === "unidentified") next[type] = bucket.file_count;
         }
         setCounts(next);
+        if (!result.pending) setCounted(request);
       } else if (!result.pending) setCounts(undefined);
       return result.pending ? "soon" : true;
     } catch {
@@ -170,7 +191,7 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
     return () => stop.abort();
   }, [client, request, now]);
   useEffect(refresh, [revision, refresh]);
-  return counts;
+  return { contentTypeCounts: counts, countsAreCurrent: counted === request };
 }
 
 export function App({ client: providedClient, autoLoad = true }: AppProps) {
@@ -374,9 +395,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const timer = window.setTimeout(() => void readAbout(client).catch(() => { /* The page reads it again. */ }), 2000);
     return () => window.clearTimeout(timer);
   }, [client, autoLoad]);
-  const contentTypeCounts = useContentTypeCounts(client, autoLoad, query, facetRevision);
+  const { contentTypeCounts, countsAreCurrent } = useContentTypeCounts(client, autoLoad, query, facetRevision);
   // The threaded view has levels of its own, so its page needs no groups, which take long to make.
-  const listed = presentation === "threaded" ? { ...query, levels: undefined } : query;
+  const listed = { ...query, opened: undefined, ...(presentation === "threaded" && { levels: undefined }) };
   const page = useBrowsePage(client, listed, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
   const { refresh: refreshPage } = page;
   const markCatalogUpdated = useCallback(() => {
@@ -502,7 +523,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   useEffect(() => {
     if (scope.scope !== "group" || !groups.data || groups.error || groups.data.groups.some(group => group.group_id === scope.value)) return;
     setQuery(previous => previous.ast.scope !== scope ? previous : {
-      ...previous, ast: { ...previous.ast, scope: { scope: "followed_groups" } }, branch: null,
+      ...previous, ast: { ...previous.ast, scope: { scope: "followed_groups" } }, branch: null, opened: undefined,
     });
     setItem(null); setInspectorOpen(false); setSelection(null);
   }, [groups.data, groups.error, scope]);
@@ -542,9 +563,60 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   function changeQuery(next: BrowseQuery) {
     // Another grouping shows the same files, so what is selected and inspected stays.
     if (selectionQueryKey(next) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
-    if (next.ast.content_type !== query.ast.content_type) borrowPresentation(next.ast.content_type);
+    // The page of a part keeps the view that it was opened in, which changes no default.
+    if (next.ast.content_type !== query.ast.content_type) borrowPresentation(next.ast.content_type, next.opened && presentation);
     setQuery(next);
   }
+  /** The parts beside each opened one, and what the preview pane showed before. */
+  const beside = useRef(new WeakMap<OpenedPart, { siblings: readonly Part[]; item: InspectorItem | null; inspectorOpen: boolean; row?: string }>());
+  const opened = openedPath(query);
+  /** The row to go back to. Another object for each return. */
+  const [returned, setReturned] = useState<{ row: string; moved: boolean } | null>(null);
+  const openPart: OpenPart = (part, view, siblings = []) => {
+    uncover();
+    const next = openedQuery(query, part, { query, view: presentation, section });
+    beside.current.set(next.opened!, { siblings, item, inspectorOpen, row: part.row });
+    changeQuery(next); borrowPresentation(next.ast.content_type, view);
+    if (!browsing) navigate("discover");
+  };
+  /** Leaves the pages of parts until this many are open. */
+  function backTo(depth: number) {
+    const part = opened[depth];
+    if (!part) return;
+    const { from, row } = part, before = beside.current.get(part);
+    uncover();
+    changeQuery({ ...from.query, ast: { ...from.query.ast, page_size: query.ast.page_size } });
+    borrowPresentation(from.query.ast.content_type, from.view === views[from.query.ast.content_type] ? undefined : from.view);
+    if (from.section !== section) { leave(from.section); setSection(from.section); }
+    if (before && isBrowseSection(from.section)) { setItem(before.item); setInspectorOpen(before.inspectorOpen); }
+    setReturned(row ? { row, moved: row !== before?.row } : null);
+  }
+  /** Shows the group before or after this one, in the same way. */
+  function stepTo(part: Part) {
+    const now = opened.at(-1)!;
+    const next = openedQuery(now.from.query, part, now.from);
+    beside.current.set(next.opened!, beside.current.get(now)!);
+    changeQuery({ ...next, levels: query.levels, ast: { ...next.ast, page_size: query.ast.page_size, sort_keys: query.ast.sort_keys,
+      ...(next.opened!.mixed && { content_type: query.ast.content_type }) } });
+    borrowPresentation(next.ast.content_type, presentation);
+  }
+  useBrowserBack(opened.length, depth => {
+    if (viewer && !viewerDocked) { setViewer(null); return false; }
+    backTo(depth);
+    return true;
+  });
+  useEffect(() => returned ? focusRow(returned) : undefined, [returned]);
+  const mixed = !!query.opened?.mixed, type = query.ast.content_type;
+  /** The page whose first type of file is settled. After that the user chooses. */
+  const typed = useRef<OpenedPart>(undefined);
+  useEffect(() => {
+    // The branch holds none of the files of the type that was shown, so its page begins with the type it has most of.
+    if (!mixed || !countsAreCurrent || !contentTypeCounts || typed.current === query.opened) return;
+    typed.current = query.opened;
+    if (contentTypeCounts[type]) return;
+    const [most, count] = (Object.entries(contentTypeCounts) as [ContentType, number][]).reduce((a, b) => b[1] > a[1] ? b : a);
+    if (count) { setQuery(now => now.opened?.mixed ? { ...now, ast: { ...now.ast, content_type: most } } : now); borrowPresentation(most, presentation); }
+  }, [mixed, countsAreCurrent, contentTypeCounts, type, query.opened, presentation]);
   function browseScope(scope: QueryScope, type = query.ast.content_type) {
     changeQuery({ ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null, levels: query.levels });
     borrowPresentation(type);
@@ -633,6 +705,23 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       } catch (err) { setStatus(errorText(err, "Could not load the files of this set.")); }
     }
   }
+  /** The navigation leads to the whole list, and to the page of a part only from a page beside the lists. */
+  function visit(next: WorkspaceSection) {
+    if (!opened.length || !isBrowseSection(next) || (!browsing && next === opened[0].from.section)) { navigate(next); return; }
+    const { query: whole, view } = opened[0].from, library = LIBRARY_SECTIONS[next];
+    leave(next); setSection(next);
+    changeQuery(library && library !== whole.ast.content_type ? { ...whole, branch: null, ast: { ...whole.ast, content_type: library } } : whole);
+    borrowPresentation(library ?? whole.ast.content_type, !library || library === whole.ast.content_type ? view : undefined);
+  }
+  function openedHead(): OpenedHead | undefined {
+    const now = opened.at(-1);
+    if (!now) return undefined;
+    const siblings = beside.current.get(now)?.siblings ?? [], at = siblings.findIndex(part => part.row === now.row);
+    const step = (part: Part | undefined) => part && { title: part.title, go: () => stepTo(part) };
+    return { title: now.title, onBack: () => backTo(opened.length - 1), previous: at > 0 ? step(siblings[at - 1]) : undefined, next: at >= 0 ? step(siblings[at + 1]) : undefined, steps: siblings.length > 1,
+      path: [{ label: WORKSPACE_SECTIONS.find(s => s.id === opened[0].from.section)!.title, go: () => backTo(0) }, ...opened.flatMap((part, depth) =>
+        [...part.around.map(label => ({ label, go: undefined })), ...(depth < opened.length - 1 ? [{ label: part.title, go: () => backTo(depth + 1) }] : [])])] };
+  }
   async function refreshConnections() {
     const say = (text: string) => { setStatus(text); setRefreshNote(text); };
     say("Refreshing the providers…");
@@ -649,12 +738,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     page.result?.items.find(r => "set_id" in r && r.set_id === item.set_id) ?? item : item;
   const browsing = isBrowseSection(section);
   const jobsError = "jobsError" in transfers && typeof transfers.jobsError === "string" ? transfers.jobsError : transfers.errors;
-  const menuServices = { ...actions, clicks, onExportNzb: exportNzb, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
+  const menuServices = { ...actions, clicks, onOpenPart: openPart, onExportNzb: exportNzb, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
     uncover();
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
+  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
@@ -663,7 +752,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     signingOut={signingOut} statusMessage={status} refresh={refresh} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
-    scrollKey={browsing ? selectionQueryKey(query) + JSON.stringify(query.levels ?? []) + "/" + (page.pageNumber ?? 1) : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
+    scrollKey={browsing ? selectionQueryKey(query) + JSON.stringify(query.levels ?? []) + "/" + (page.pageNumber ?? 1) + "/" + opened.length : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
     tray={<Tray>{questions.rows}
       {!(section === "settings" && settingsTab === "Storage") && <OldPostRow {...oldPosts} onOpen={() => settings("Storage")} />}
       <NzbExportTray {...nzbExport} /><WorkRows {...background} onStatus={setStatus} /></Tray>}
@@ -682,9 +771,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
     {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, refresh }} catalogTick={facetRevision}
-      showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
+      showContentTabs={section === "discover" || mixed} onBack={() => backTo(opened.length - 1)} viewControlsSlot={viewControlsSlot}
       toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
-      onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={choosePresentation} groups={groups.data?.groups ?? []}
+      onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={view => query.opened ? borrowPresentation(type, view) : choosePresentation(view)} groups={groups.data?.groups ?? []}
       providerCount={providers.data?.providers.filter(p => p.role !== "disabled").length ?? null} showFileTypeIcons={appearance.showFileTypeIcons}
       onToggleInspector={() => setInspectorOpen(!inspectorOpen)} onSaveSearch={() => navigate("saved")}
       onActiveItem={setItem} onInspect={inspect} onInspectSet={inspectSet}

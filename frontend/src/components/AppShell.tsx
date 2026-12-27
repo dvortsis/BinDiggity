@@ -4,7 +4,7 @@ import { SKINS, type AppearancePreferences, type SkinId } from "../skins";
 import { ThemeOptions } from "./ThemesSettings";
 import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, RulesIcon, SettingsIcon, SearchIcon,
   PanelLeftIcon, PaletteIcon, LogOutIcon, HomeIcon, ImageIcon, VideoIcon, ArchiveIcon, BellIcon, UserIcon,
-  ChevronDownIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon } from "./Icons";
+  ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { shellEntries } from "./placeMenus";
@@ -48,7 +48,21 @@ export const LIBRARY_SECTIONS: Partial<Record<WorkspaceSection, ContentType>> = 
 export function isBrowseSection(section: WorkspaceSection) { return section === "discover" || section in LIBRARY_SECTIONS; }
 export function isTransferSection(section: WorkspaceSection) { return section === "queue" || section === "downloads"; }
 
+/** The head of a page that shows a part of a list. */
+export interface OpenedHead {
+  title: string;
+  /** Where the part belongs, from the outside in. Those with `go` can be opened again. */
+  path: readonly { label: string; go?: () => void }[];
+  onBack: () => void;
+  /** Whether there are groups beside it, and the ones next to it. */
+  steps: boolean;
+  previous?: { title: string; go: () => void };
+  next?: { title: string; go: () => void };
+}
+
 export interface AppShellProps {
+  /** Takes the place of the page title. */
+  opened?: OpenedHead;
   section: WorkspaceSection;
   onSectionChange: (section: WorkspaceSection) => void;
   appearance: AppearancePreferences;
@@ -199,7 +213,7 @@ const STUCK_MINUTES = 3;
 const RESTART_MINUTES = 10;
 
 export function AppShell(props: AppShellProps) {
-  const { section, onSectionChange, appearance, onAppearanceChange, onInspectorChange } = props;
+  const { section, opened, onSectionChange, appearance, onAppearanceChange, onInspectorChange } = props;
   // "auto" follows the window width; the toggle records an explicit choice that overrides it.
   const [railPreference, setRailPreference] = useState<"auto" | "expanded" | "collapsed">("auto");
   const [searchText, setSearchText] = useState(props.searchPhrase);
@@ -258,7 +272,7 @@ export function AppShell(props: AppShellProps) {
   const crawlRates = speed.points.map(point => point.rate);
   const speedRange = crawl.running > 0 && crawlRates.length > 1
     && `Speed in the last 2 minutes: ${speedText(Math.min(...crawlRates))} to ${speedText(Math.max(...crawlRates))}`;
-  const pageTitle = [crawl.percent !== null && `${crawl.percent}%`, current.title, "BinDiggity"].filter(Boolean).join(" · ");
+  const pageTitle = [crawl.percent !== null && `${crawl.percent}%`, opened?.title ?? current.title, "BinDiggity"].filter(Boolean).join(" · ");
   useEffect(() => { document.title = pageTitle; }, [pageTitle]);
   const sessionLabel = props.sessionMode === "docker" ? "Docker session" : "Local session";
 
@@ -273,6 +287,14 @@ export function AppShell(props: AppShellProps) {
     if (shownSection.current !== section) heading.current?.focus({ preventScroll: true });
     shownSection.current = section;
   }, [section]);
+  const openedDepth = opened?.path.length ?? 0;
+  const headed = useRef(openedDepth);
+  useLayoutEffect(() => {
+    // The button to the next group keeps the focus until there is none.
+    const lost = document.activeElement === document.body || document.activeElement?.matches(":disabled");
+    if (openedDepth && (headed.current !== openedDepth || lost)) heading.current?.focus({ preventScroll: true });
+    headed.current = openedDepth;
+  }, [openedDepth, opened?.title]);
   const closeRail = useCallback(() => {
     setRailOpen(false);
     requestAnimationFrame(() => {
@@ -455,7 +477,16 @@ export function AppShell(props: AppShellProps) {
     <main id="main-results" ref={main} tabIndex={-1} inert={covered} data-section={section}>
       <div className="page-bar" ref={pageBar} data-fixed={props.toolbar ? "" : undefined}>
         <header className="page-header">
-          <div className="page-heading"><h1 ref={heading} tabIndex={-1}>{current.title}</h1><p>{current.subtitle}</p></div>
+          {opened ? <div className="page-heading opened-heading">
+            <button type="button" className="icon-button" aria-label={`Back to ${opened.path.filter(place => place.go).at(-1)!.label}`} title="Back (Esc)" onClick={opened.onBack}><ChevronLeftIcon /></button>
+            {/* Before the title, so that the buttons stay under the pointer when its length changes. */}
+            {opened.steps && <div className="opened-steps" role="group" aria-label="Other groups">{([["Previous", opened.previous, ChevronUpIcon], ["Next", opened.next, ChevronDownIcon]] as const).map(([word, step, Icon]) =>
+              <button type="button" className="icon-button" key={word} aria-label={`${word} group${step ? `: ${step.title}` : ""}`} title={step ? `${word}: ${step.title}` : `No ${word.toLowerCase()} group`}
+                disabled={!step} onClick={step?.go}><Icon /></button>)}</div>}
+            <div className="opened-title"><nav aria-label="Where this belongs"><ol>{opened.path.map(({ label, go }, index) => <li key={index}>
+              {go ? <button type="button" className="link-button" title={label} onClick={go}>{label}</button> : <span title={label}>{label}</span>}</li>)}</ol></nav>
+              <h1 ref={heading} tabIndex={-1} title={opened.title}>{opened.title}</h1></div>
+          </div> : <div className="page-heading"><h1 ref={heading} tabIndex={-1}>{current.title}</h1><p>{current.subtitle}</p></div>}
           {props.pageAside}
           {!props.toolbar && refresh && ["home", "groups", "saved", "rules"].includes(section) && <button type="button" className="icon-button" aria-label="Refresh this page" aria-keyshortcuts="r"
             title="Refresh (r)" aria-busy={refresh.busy} onClick={refresh.refresh}><RefreshIcon /></button>}
