@@ -1,23 +1,28 @@
 //! The download queue: its controls, and the figures that show whether it moves (CFW-015).
 
-use crate::api::{ApiResult, AppState, decimal_id, invalid, json_ok};
+use crate::api::{ApiError, ApiResult, AppState, decimal_id, evict_files, invalid, json_ok, root};
 use crate::automation::{jobs_changed, now};
-use crate::worker::JobRunner;
+use crate::work::{self, Kind, Work};
+use crate::worker::{DownloadRequest, JobRunner};
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use bindiggity_contracts::{ContractError, JobId};
+use bindiggity_contracts::{ContractError, FileId, JobId};
 use bindiggity_engine::accounts;
+use bindiggity_engine::catalog::{CatalogReadRepository, LocalCopyRow};
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::queue::{QueueAction, QueuePlace, QueueSettings};
 use bindiggity_engine::jobs::schedule::ScheduleStore;
-use bindiggity_engine::jobs::{JobKind, JobState, JobStore};
+use bindiggity_engine::jobs::{DurableJob, JobKind, JobState, JobStore};
+use bindiggity_engine::policies::PolicyEngine;
 use bindiggity_engine::retrieval::DownloadProgress;
+use bindiggity_engine::storage::{FilesystemIntentManager, PrivateRootManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How far back the figures go.
 const SPAN_SECS: u64 = 120;
@@ -28,6 +33,8 @@ const SHORTEST_SECS: f64 = 2.0;
 /// The distance between two points of the history. Each averages as much as the speed beside the line, so that the two agree.
 const STEP_SECS: u64 = 2;
 const POINT_SECS: u64 = WINDOW_SECS;
+/// Longer than a download needs to record its parts after it was told to stop.
+const STOPS_WITHIN: Duration = Duration::from_secs(30);
 /// The longest pause that is accepted, a month.
 const LONGEST_PAUSE_MINUTES: i64 = 31 * 24 * 60;
 
@@ -41,6 +48,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/downloads/queue/start", post(start_now))
         .route("/api/v1/downloads/queue/change", post(change))
         .route("/api/v1/downloads/queue/clear", post(clear))
+        .route("/api/v1/downloads/delete", post(delete))
 }
 
 /// Bytes that came in, by second.
@@ -287,6 +295,135 @@ impl JobRunner {
         self.notify();
         Ok(changed)
     }
+
+    /// Pauses those of these downloads that wait or run, and returns once none of them writes any
+    /// more. Their finished parts are recorded by then.
+    fn stop_downloads(&self, ids: &[JobId]) -> Result<(), ApiError> {
+        self.change_downloads(ids, QueueAction::Pause)?;
+        let started = Instant::now();
+        while ids.iter().any(|id| self.active().contains_key(id)) {
+            if started.elapsed() > STOPS_WITHIN {
+                return Err(ApiError::Unavailable(
+                    "A download is still being stopped. Try again in a moment.",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// Deletes what these downloads left on the disk, and takes each off the list whose files are
+    /// gone. All of them have ended or are paused.
+    fn delete_downloads(
+        &self,
+        s: &AppState,
+        work: &Work,
+        root: &PrivateRootManager,
+        ids: &[JobId],
+        copy_ids: &[i64],
+    ) -> Result<serde_json::Value, ApiError> {
+        let store = JobStore(&s.catalog);
+        let chosen: HashSet<JobId> = ids.iter().copied().collect();
+        let (jobs, others): (Vec<_>, Vec<_>) = store
+            .list()?
+            .into_iter()
+            .partition(|job| chosen.contains(&job.job_id));
+        let request = |job: &DurableJob| -> Option<DownloadRequest> {
+            serde_json::from_str(&job.payload_json).ok()
+        };
+        // Its parts belong to a download that goes on.
+        let needed: HashSet<FileId> = others
+            .iter()
+            .filter(|job| job.kind == JobKind::FileDownload)
+            .filter(|job| {
+                matches!(
+                    job.state,
+                    JobState::Queued | JobState::Running | JobState::Paused
+                )
+            })
+            .filter_map(|job| request(job).map(|request| request.file_id))
+            .collect();
+        let partials: HashSet<FileId> = FilesystemIntentManager::new(root, &s.catalog)
+            .list_partials()?
+            .iter()
+            .map(|partial| partial.file_id)
+            .collect();
+        let mut copies: BTreeMap<i64, LocalCopyRow> = BTreeMap::new();
+        for &id in copy_ids {
+            if let Some(copy) = s.catalog.local_copy(id)? {
+                copies.insert(id, copy);
+            }
+        }
+        // The copy that each finished download saved.
+        let mut saved: HashMap<JobId, i64> = HashMap::new();
+        for job in &jobs {
+            if work.is_stopped() {
+                return Ok(json!({"changed": 0, "cleared": 0, "stopped": true}));
+            }
+            let Some(request) = (job.kind == JobKind::FileDownload)
+                .then(|| request(job))
+                .flatten()
+            else {
+                continue;
+            };
+            if job.state == JobState::Succeeded {
+                let of_file = s.catalog.local_copies_of(request.file_id)?;
+                if of_file.is_empty() {
+                    continue;
+                }
+                let path = format!("downloads/{}", request.destination(&s.catalog, Some(root))?);
+                if let Some(copy) = of_file.into_iter().find(|c| c.managed_rel_path == path) {
+                    saved.insert(job.job_id, copy.local_copy_id);
+                    copies.insert(copy.local_copy_id, copy);
+                }
+            } else if partials.contains(&request.file_id) && !needed.contains(&request.file_id) {
+                self.discard_partial(job);
+            }
+        }
+        let (mut done, mut all) = (0, 0);
+        let result = PolicyEngine(&s.catalog).delete_these_copies(
+            root,
+            copies.into_values().collect(),
+            |so_far, total| {
+                (done, all) = (so_far, total);
+                work.report(s, so_far as u64, Some(total as u64));
+                !work.is_stopped()
+            },
+        )?;
+        let mut gone = Vec::new();
+        for job in &jobs {
+            let left = match saved.get(&job.job_id) {
+                Some(&copy) => s.catalog.local_copy(copy)?.is_some(),
+                None => false,
+            };
+            if !left {
+                gone.push(job.job_id);
+            }
+        }
+        let stopped = work.is_stopped() && done < all;
+        let cleared = if gone.is_empty() {
+            0
+        } else {
+            let ended = [
+                JobState::Succeeded,
+                JobState::Failed,
+                JobState::Cancelled,
+                JobState::Paused,
+            ];
+            store.clear(Some(&gone), &ended)?
+        };
+        evict_files(s, &result.deleted_file_ids);
+        if !result.deleted_file_ids.is_empty() {
+            let meta = s.catalog.current_publication_meta()?;
+            s.events.publish("catalog_updated", json!(&meta));
+        }
+        jobs_changed(s);
+        Ok(json!({
+            "changed": result.deleted_file_ids.len(), "total_copies": all,
+            "failed_local_paths": result.failed_local_paths, "cleared": cleared,
+            "stopped": stopped,
+        }))
+    }
 }
 
 /// Why no download starts now, the widest reason first.
@@ -479,7 +616,8 @@ async fn change(State(s): State<Arc<AppState>>, Json(req): Json<ChangeRequest>) 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClearRequest {
-    /// Without it, every ended download in one of the `states`.
+    /// Without it, every download in one of the `states`. Those that are not finished are
+    /// stopped, and what they fetched stays as an interrupted download.
     job_ids: Option<Vec<String>>,
     states: Vec<JobState>,
 }
@@ -489,11 +627,78 @@ async fn clear(State(s): State<Arc<AppState>>, Json(req): Json<ClearRequest>) ->
         return Err(invalid("name the states to clear").into());
     }
     let ids = req.job_ids.as_deref().map(job_ids).transpose()?;
-    let cleared = JobStore(&s.catalog).clear_ended(ids.as_deref(), &req.states)?;
+    let wanted = |job: &DurableJob| {
+        req.states.contains(&job.state) && ids.as_ref().is_none_or(|ids| ids.contains(&job.job_id))
+    };
+    let store = JobStore(&s.catalog);
+    let open: Vec<JobId> = store
+        .list_unfinished()?
+        .iter()
+        .filter(|job| matches!(job.kind, JobKind::FileDownload | JobKind::FileRetrieve))
+        .filter(|job| wanted(job))
+        .map(|job| job.job_id)
+        .collect();
+    let mut cleared = 0;
+    if !open.is_empty() {
+        let state = s.clone();
+        cleared += tokio::task::spawn_blocking(move || -> Result<usize, ApiError> {
+            state.jobs_runner.stop_downloads(&open)?;
+            // One of them may have finished before it heard of it.
+            let states = [JobState::Paused, JobState::Succeeded, JobState::Failed];
+            Ok(JobStore(&state.catalog).clear(Some(&open), &states)?)
+        })
+        .await
+        .map_err(|err| ContractError::Persistence(format!("clearing downloads: {err}")))??;
+    }
+    let ended: Vec<JobState> = (req.states.iter().copied())
+        .filter(|state| {
+            matches!(
+                state,
+                JobState::Succeeded | JobState::Failed | JobState::Cancelled
+            )
+        })
+        .collect();
+    if !ended.is_empty() {
+        cleared += store.clear(ids.as_deref(), &ended)?;
+    }
     if cleared > 0 {
         jobs_changed(&s);
     }
     Ok(json_ok(json!({"cleared": cleared})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteRequest {
+    /// Downloads of the queue, whatever became of them.
+    #[serde(default)]
+    job_ids: Vec<String>,
+    /// Files of the downloads folder.
+    #[serde(default)]
+    local_copy_ids: Vec<String>,
+    confirmed: bool,
+}
+
+/// Deletes downloads for good: the saved files, the parts of what is not finished, and the
+/// entries of the queue.
+async fn delete(State(s): State<Arc<AppState>>, Json(req): Json<DeleteRequest>) -> ApiResult {
+    if !req.confirmed {
+        return Err(invalid("confirmation required").into());
+    }
+    let ids = job_ids(&req.job_ids)?;
+    let copies = (req.local_copy_ids.iter())
+        .map(|id| decimal_id(id))
+        .collect::<Result<Vec<i64>, _>>()?;
+    if ids.is_empty() && copies.is_empty() {
+        return Err(invalid("name what to delete").into());
+    }
+    let root = root(&s)?;
+    let job = move |s: &Arc<AppState>, work: &Work| {
+        let runner = &s.jobs_runner;
+        runner.stop_downloads(&ids)?;
+        runner.delete_downloads(s, work, &root, &ids, &copies)
+    };
+    work::run(&s, StatusCode::OK, Kind::DeleteDownloads, None, job).await
 }
 
 #[cfg(test)]

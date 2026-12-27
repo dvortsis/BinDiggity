@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
-import type { ApiClient } from "../api";
+import { isHandedOver, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, JobState, NzbDocument, QueueAction, QueuePlace } from "../contracts";
+import { workResult } from "./backgroundWork";
 import { ask, openMenu, openMenuBelow, type MenuEntries } from "./contextMenu";
 import { SpeedLine } from "./CrawlStatus";
 import { amountOf, durationText, holdText, inSections, leftText, leftToDownload, neighbour, NO_FIGURES, rateText, secondsFor, SECTIONS, speedPoints,
@@ -8,7 +9,7 @@ import { amountOf, durationText, holdText, inSections, leftText, leftToDownload,
 import { copyText } from "./editMenu";
 import { relativeAge, useOperation } from "./FileDetails";
 import { formatBytes, formatUtc, plural } from "./format";
-import { AlertIcon, ArrowDownIcon, ArrowUpIcon, CheckIcon, ChevronDownIcon, CloseIcon, ClockIcon, DownloadIcon, GaugeIcon, MoreIcon, PauseIcon, PlayIcon, RefreshIcon, ZapIcon } from "./Icons";
+import { AlertIcon, ArrowDownIcon, ArrowUpIcon, CheckIcon, ChevronDownIcon, CloseIcon, ClockIcon, DownloadIcon, GaugeIcon, ListIcon, MoreIcon, PauseIcon, PlayIcon, RefreshIcon, TrashIcon, ZapIcon } from "./Icons";
 import { downloadTarget, jobFailureText, jobTitle, RowToggle, useOpenFile, type LocalCopy } from "./JobList";
 import { readNzbFile, SupplementalNzb } from "./NzbExchange";
 import { PillSelect } from "./PillSelect";
@@ -25,7 +26,7 @@ const PAGE_SIZE = 50;
 const AT_ONCE = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16];
 const LIMITS_MB = [1, 2, 5, 10, 25, 50, 100, 250];
 const PAUSES: readonly [number, string][] = [[15, "For 15 minutes"], [30, "For 30 minutes"], [60, "For 1 hour"], [180, "For 3 hours"], [480, "For 8 hours"]];
-const ENDED: readonly JobState[] = ["succeeded", "cancelled"];
+const EVERY: readonly JobState[] = ["running", "queued", "paused", "succeeded", "failed", "cancelled"];
 const isOpen = ({ state }: DurableJobDto) => state === "running" || state === "queued" || state === "paused";
 /** The name of the file, without the folder that it is saved in. */
 const fileName = (job: DurableJobDto) => jobTitle(job).split("/").at(-1)!;
@@ -38,7 +39,10 @@ interface Commands {
   cancel: (jobs: readonly DurableJobDto[]) => Promise<void>;
   move: (ids: readonly DecimalId[], to: QueuePlace) => Promise<void>;
   start: (job: DurableJobDto) => Promise<void>;
-  clear: (states: readonly JobState[], jobs?: readonly DurableJobDto[]) => Promise<void>;
+  /** Takes them off the list. Nothing on the disk is deleted. Asks first when some of them have to be stopped for it. */
+  clear: (jobs: readonly DurableJobDto[]) => Promise<void>;
+  /** Deletes what they left on the disk, and takes them off the list. Always asks first. */
+  remove: (jobs: readonly DurableJobDto[]) => void;
   prioritize: (job: DurableJobDto, priority: number) => Promise<void>;
 }
 
@@ -47,7 +51,9 @@ function Fact({ label, title, children }: { label: string; title?: string; child
 }
 
 /** The speed, what is left, and the controls of the whole queue. */
-function QueueStatus({ client, sections, figures, status }: {
+function QueueStatus({ client, sections, figures, status, clearEntries }: {
+  /** Null while there is nothing in the list. */
+  clearEntries: (() => MenuEntries) | null;
   client: ApiClient; sections: ReturnType<typeof inSections>; figures: QueueFigures; status: (text: string) => void;
 }) {
   const { queue, setQueue, refresh } = figures;
@@ -87,6 +93,8 @@ function QueueStatus({ client, sections, figures, status }: {
           ...PAUSES.map(([minutes, label]) => ({ label, icon: ClockIcon, run: () => pause(minutes) }))], "Pause the queue")}>
           <button type="button" disabled={!queue || op.busy} onClick={() => pause()}><PauseIcon size={16} />Pause queue</button>
           <button type="button" className="icon-button" disabled={!queue || op.busy} aria-label="Pause the queue for a time" title="Pause for a time" aria-haspopup="menu" onClick={openMenuBelow}><ChevronDownIcon size={16} /></button></span>}
+      <span className="queue-clear" onContextMenu={e => clearEntries && openMenu(e, clearEntries, "Clear or delete all downloads")}>
+        <button type="button" aria-haspopup="menu" disabled={!clearEntries} {...off(!clearEntries && "Nothing is in the list")} onClick={openMenuBelow}>Clear or delete all<ChevronDownIcon size={16} /></button></span>
       <PillSelect label="Downloads at once" text="Downloads at once" icon={<DownloadIcon size={16} />} value={queue?.at_once ?? 1} disabled={!queue || op.busy}
         onChange={value => op.run(async () => { setQueue(await client.setDownloadsAtOnce(Number(value))); status(`Up to ${plural(Number(value), "download")} at once.`); })}>
         {places.map(count => <option key={count} value={count}>{count}</option>)}</PillSelect>
@@ -146,12 +154,13 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
       down && { label: "Down", run: () => op.run(() => commands.move([id], down), "Moving down") },
       { label: "To the bottom", icon: ArrowDownIcon, run: () => op.run(() => commands.move([id], "last"), "Moving to the bottom") }] },
     isOpen(job) && { label: "Priority", entries: PRIORITIES.map(([value, label]) => ({ label, checked: (job.priority ?? 0) === value, run: () => commands.prioritize(job, value) })) },
-    !isOpen(job) && { label: "Remove from this list", icon: CloseIcon, run: () => commands.clear([state], [job]) },
-    failed && { label: "Copy the error message", run: () => copyText(job.last_error ?? jobFailureText(job)) }];
+    failed && { label: "Copy the error message", run: () => copyText(job.last_error ?? jobFailureText(job)) }, "separator",
+    { label: "Clear from list", icon: ListIcon, run: () => commands.clear([job]) },
+    { label: "Delete…", icon: TrashIcon, danger: true, run: () => commands.remove([job]) }];
   return <li ref={row} tabIndex={-1} className="job-row download-row" data-state={state} data-focused={focus || undefined} data-selected={selected || undefined}
     data-over={drag?.over ?? undefined} data-dragged={drag?.dragged || undefined} draggable={drag ? true : undefined} {...drag?.handlers}
     onContextMenu={e => openMenu(e, entries, title)}>
-    <input type="checkbox" aria-label={`Select ${title}`} data-menu-label={selected ? "Clear selection" : "Select"} checked={selected} onChange={() => {}} onClick={onSelect} />
+    <input type="checkbox" aria-label={`Select ${title}`} data-menu-label={selected ? "Deselect" : "Select"} checked={selected} onChange={() => {}} onClick={onSelect} />
     <span className="job-kind-icon" aria-hidden="true">{place ?? <StateIcon state={state} />}</span>
     <div className="job-identity"><strong title={title}>{title.slice(slash + 1)}</strong>{about && <small title={tip(about, ["Last news", formatUtc(job.updated_at_utc)])}><span>{about}</span></small>}</div>
     <div className="job-progress">{ended ? null
@@ -205,10 +214,10 @@ function StateIcon({ state }: { state: JobState }) {
 }
 
 /** The checkbox for all rows. It shows when only some of them are selected. */
-function SelectAll({ checked, some, disabled, why, onChange }: { checked: boolean; some: boolean; disabled: boolean; why?: string | false; onChange: () => void }) {
+export function SelectAll({ label = "Select all downloads in the list", checked, some, disabled, why, onChange }: { label?: string; checked: boolean; some: boolean; disabled: boolean; why?: string | false; onChange: () => void }) {
   const box = useRef<HTMLInputElement>(null);
   useEffect(() => { if (box.current) box.current.indeterminate = some && !checked; }, [some, checked]);
-  return <input ref={box} type="checkbox" aria-label="Select all downloads in the list" title="Select all" checked={checked} disabled={disabled} {...off(why)} onChange={onChange} />;
+  return <input ref={box} type="checkbox" aria-label={label} title="Select all" checked={checked} disabled={disabled} {...off(why)} onChange={onChange} />;
 }
 
 /** The queue: what is being downloaded, what comes next, and what has ended, with everything that can be done about it. */
@@ -247,6 +256,7 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
     }
   }, [focusJob, focused]);
 
+  const fetchedBy = (list: readonly DurableJobDto[]) => list.reduce((sum, job) => sum + amountOf(job, figures.queue).done, 0);
   const commands: Commands = {
     async change(list, action) {
       const { changed } = await client.changeDownloads(list.map(job => job.job_id), action);
@@ -255,7 +265,7 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
       refresh(); figures.refresh();
     },
     async cancel(list) {
-      const fetched = list.reduce((sum, job) => sum + amountOf(job, figures.queue).done, 0);
+      const fetched = fetchedBy(list);
       if (!fetched && list.length === 1) return commands.change(list, "cancel");
       ask({ title: `Stop and delete ${list.length === 1 ? "this download" : plural(list.length, "download")}?`, action: "Stop and delete", danger: true,
         text: <>{list.length === 1 && <><strong>{fileName(list[0])}</strong>. </>}{fetched ? `The ${formatBytes(fetched)} that are already here are deleted. Pause instead to keep them.` : "Nothing of them has been fetched yet."}</>,
@@ -267,10 +277,33 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
       status(figures.queue?.hold ? `${fileName(job)} comes first once the queue goes on.` : `Downloading ${fileName(job)} now.`);
       refresh(); figures.refresh();
     },
-    async clear(states, list) {
-      const { cleared } = await client.clearDownloads(states, list?.map(job => job.job_id));
-      status(cleared ? `Removed ${plural(cleared, "download")} from the list. The files stay.` : "Nothing to remove.");
-      refresh();
+    async clear(list) {
+      const open = list.filter(isOpen), fetched = fetchedBy(open);
+      const go = async () => {
+        const { cleared } = await client.clearDownloads(EVERY, list.map(job => job.job_id));
+        status(cleared ? `Cleared ${plural(cleared, "download")} from the list. The files stay.` : "Nothing to clear.");
+        refresh(); figures.refresh();
+      };
+      if (!open.length) return go();
+      ask({ title: `Clear ${list.length === 1 ? "this download" : plural(list.length, "download")} from the list?`, action: "Clear from list",
+        text: <>{list.length === 1 ? <><strong>{fileName(list[0])}</strong> has not finished and is stopped.</> : open.length === list.length ? `None of them has finished. They are stopped.`
+          : `${open.length.toLocaleString()} of them ${open.length === 1 ? "has not finished and is" : "have not finished and are"} stopped.`}
+          {" "}{fetched > 0 ? `No file is deleted. The ${formatBytes(fetched)} that are already here stay under Downloads, in “Interrupted downloads”.` : "No file is deleted."}</>, run: go });
+    },
+    remove(list) {
+      const open = list.filter(isOpen), one = list.length === 1;
+      const copies = list.map(copyOf).filter(copy => copy !== undefined), saved = copies.reduce((sum, copy) => sum + copy.byte_size, 0);
+      const fetched = fetchedBy(list.filter(job => job.state !== "succeeded" && job.state !== "cancelled"));
+      const files = copies.length > 0 && (one ? `The saved file (${formatBytes(saved)}) is deleted from the disk.` : `${plural(copies.length, "saved file")} (${formatBytes(saved)}) ${copies.length === 1 ? "is" : "are"} deleted from the disk.`);
+      const parts = open.length > 0 && (one ? "It has not finished and is stopped." : `${open.length.toLocaleString()} ${open.length === 1 ? "has not finished and is" : "have not finished and are"} stopped.`);
+      ask({ title: `Delete ${one ? "this download" : plural(list.length, "download")}?`, action: copies.length ? `Delete ${plural(copies.length, "file")}` : "Delete", danger: true,
+        text: <>{one && <><strong>{fileName(list[0])}</strong>. </>}{[files, parts, fetched > 0 && `The ${formatBytes(fetched)} of unfinished files are deleted too.`,
+          !files && !fetched && "Nothing of this is on the disk.", `${one ? "It leaves" : "All of them leave"} the list.`].filter(Boolean).join(" ")}</>,
+        run: async () => {
+          const answer = await client.deleteDownloads({ job_ids: list.map(job => job.job_id) });
+          status(isHandedOver(answer) ? "Deleting the downloads in the background." : workResult({ kind: "delete_downloads", label: "", state: "done", result: { ...answer }, error: null }));
+          refresh(); figures.refresh();
+        } });
     },
     async prioritize(job, priority) {
       await client.setJobPriority(job.job_id, priority);
@@ -320,16 +353,22 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
   };
 
   const having = (test: (job: DurableJobDto) => boolean) => selected.filter(test);
-  const toPause = having(job => job.state === "running" || job.state === "queued"), toResume = having(job => job.state === "paused"), toRetry = having(canRetry),
-    open = having(isOpen), ended = having(job => !isOpen(job));
+  const toPause = having(job => job.state === "running" || job.state === "queued"), toResume = having(job => job.state === "paused"), toRetry = having(canRetry), open = having(isOpen);
+  const clearAll = (section: Section) => <button type="button" title="Takes them off this list. The files stay." disabled={op.busy} onClick={run(() => commands.clear(sections[section]), "Clearing")}>Clear from list</button>;
   const heads: Partial<Record<Section, ReactNode>> = {
     paused: <button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.paused, "resume"), "Resuming")}>Resume all</button>,
-    failed: <button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.failed, "retry"), "Queueing again")}>Retry all</button>,
-    finished: <button type="button" title="Takes them off this list. The files stay." disabled={op.busy} onClick={run(() => commands.clear(["succeeded"]), "Clearing")}>Clear list</button>,
-    cancelled: <button type="button" disabled={op.busy} onClick={run(() => commands.clear(["cancelled"]), "Clearing")}>Clear list</button>,
+    failed: <><button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.failed, "retry"), "Queueing again")}>Retry all</button>{clearAll("failed")}</>,
+    finished: <>{clearAll("finished")}<button type="button" title="Deletes the files from the disk" disabled={op.busy} onClick={() => commands.remove(sections.finished)}>Delete files…</button></>,
+    cancelled: clearAll("cancelled"),
   };
+  const everything = jobs ?? [], ended = everything.filter(job => !isOpen(job)), count = everything.length.toLocaleString();
+  const clearing = (list: readonly DurableJobDto[]) => () => op.run(() => commands.clear(list), "Clearing");
+  const listEntries = (): MenuEntries => [
+    ended.length > 0 && ended.length < everything.length && { label: `Clear the ${ended.length.toLocaleString()} that have ended from the list`, icon: CheckIcon, run: clearing(ended) },
+    { label: `Clear all ${count} from the list`, icon: ListIcon, run: clearing(everything) }, "separator",
+    { label: `Delete all ${count}…`, icon: TrashIcon, danger: true, run: () => commands.remove(everything) }];
   return <>
-    <QueueStatus client={client} sections={sections} figures={figures} status={status} />
+    <QueueStatus client={client} sections={sections} figures={figures} status={status} clearEntries={everything.length ? listEntries : null} />
     <section className="panel" aria-label="Downloads in the queue">
       <div className="queue-filters">
         <SelectAll checked={shown.length > 0 && selected.length === shown.length} some={selected.length > 0} disabled={!shown.length} why={!shown.length && "Nothing is listed"}
@@ -340,10 +379,10 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
           {toPause.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.change(toPause, "pause"), "Pausing")}><PauseIcon size={16} />Pause</button>}
           {toRetry.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.change(toRetry, "retry"), "Queueing again")}><RefreshIcon size={16} />Retry</button>}
           {open.length > 0 && <><button type="button" disabled={op.busy} onClick={run(() => commands.move(open.map(job => job.job_id), "first"), "Moving to the top")}><ArrowUpIcon size={16} />To the top</button>
-            <button type="button" disabled={op.busy} onClick={run(() => commands.move(open.map(job => job.job_id), "last"), "Moving to the bottom")}><ArrowDownIcon size={16} />To the bottom</button>
-            <button type="button" disabled={op.busy} onClick={run(() => commands.cancel(open))}><CloseIcon size={16} />Cancel</button></>}
-          {ended.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.clear(["failed", ...ENDED], ended))}>Remove from list</button>}
-          <button type="button" className="quiet-btn" onClick={() => setChosen(new Set())}>Clear selection</button>
+            <button type="button" disabled={op.busy} onClick={run(() => commands.move(open.map(job => job.job_id), "last"), "Moving to the bottom")}><ArrowDownIcon size={16} />To the bottom</button></>}
+          <button type="button" title="Takes them off this list. The files stay." disabled={op.busy} onClick={run(() => commands.clear(selected), "Clearing")}><ListIcon size={16} />Clear from list</button>
+          <button type="button" title="Deletes the files from the disk" disabled={op.busy} onClick={() => commands.remove(selected)}><TrashIcon size={16} />Delete…</button>
+          <button type="button" className="quiet-btn" onClick={() => setChosen(new Set())}>Deselect all</button>
         </div> : <>
           <div className="segmented-control" role="group" aria-label="Show downloads">
             {([{ section: "all", label: "All" }, ...SECTIONS] as const).map(({ section, label }) => {
@@ -366,7 +405,7 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
       <ul className="job-list download-list">{visible.flatMap(({ section, job }, index) => [
         section !== visible[index - 1]?.section && <li key={section} className="download-section" data-section={section}>
           <h2>{SECTIONS.find(other => other.section === section)!.label} <span className="tab-count">{sections[section].length.toLocaleString()}</span></h2>
-          {!words && sections[section].length > 1 && heads[section]}</li>,
+          {!words && sections[section].length > 1 && heads[section] && <div className="row-inline">{heads[section]}</div>}</li>,
         <DownloadRow key={job.job_id} {...{ job, client, figures, commands, refresh, status }} place={places.get(job.job_id) ?? null} copy={copyOf(job)} queued={sections.queued}
           selected={chosen.has(job.job_id)} onSelect={event => select(job.job_id, event.shiftKey)} focus={job.job_id === focusJob} drag={dragOf(job)} />])}</ul>
       {shown.length > PAGE_SIZE && <nav className="pager" aria-label="Pages of the queue">

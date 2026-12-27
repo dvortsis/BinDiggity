@@ -115,7 +115,8 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `cancelJob` | `POST /jobs/{jobId}/cancel` | Confirm Cancel Job for a queued/running/paused job. |
 | `getDownloadQueue` | `GET /downloads/queue` | Speed, history, connections and settings of the queue. Read every second on Queue while something downloads, and every 2.5 seconds elsewhere for the bottom bar. |
 | `pauseDownloadQueue`, `resumeDownloadQueue`, `setDownloadsAtOnce` | `POST /downloads/queue/pause`, `/resume`, `/at-once` | The answer is the new state of the queue. |
-| `moveDownloads`, `startDownloadNow`, `changeDownloads`, `clearDownloads` | `POST /downloads/queue/move`, `/start`, `/change`, `/clear` | For one row, the selection or a whole section. Cancel asks first when something was already fetched. |
+| `moveDownloads`, `startDownloadNow`, `changeDownloads`, `clearDownloads` | `POST /downloads/queue/move`, `/start`, `/change`, `/clear` | For one row, the selection or a whole section. Cancel asks first when something was already fetched. Clearing takes downloads off the list and keeps every file, so it asks only when it has to stop some. |
+| `deleteDownloads` | `POST /downloads/delete` | For one row, the selection, all finished ones or the whole queue, and for several files under Downloads. Deletes the files from the disk. The question says how many and how large. |
 | `listDownloads` | `GET /downloads` | Read `local_copies` for Local copies and `jobs` for Queue. Deduplicate by `job_id` in combined summaries. |
 | `enqueueDownload` | `POST /downloads` | Download a file from Browse, member preview or Viewer. Optional advanced `dest_rel_path`. A file with an unchanged finished copy at its destination gets no job; the receipt lists it in `already_downloaded` and the status says so. |
 | `enqueueManifestDownload` | `POST /downloads` | Queue Manifest Downloads using the frozen `manifest_id`. Show returned jobs. |
@@ -301,6 +302,7 @@ Each public mutator appears **once** in the table. Methods grouped in one cell s
 | `cancelJob` | Two-step confirmation | **Confirm Cancel Job** names job ID, kind and state. A cancelled job has no Resume transition. |
 | `addPolicyException` | Two-step confirmation | **Confirm Add Exception** identifies rule, target kind and ID. The client exposes no remove-exception method. |
 | `deleteLocalCopy` | Two-step confirmation | **Confirm Delete Local Copy** names managed path, bytes and copy ID. |
+| `deleteDownloads` | Two-step confirmation | The question names how many saved files go, their size, what is stopped and which unfinished parts go. |
 | `purgeFileMetadata` | Two-step confirmation | **Confirm Remove from catalog** names the file and catalog effect. Preserve server protection/refusal. |
 | `executePrune` | Two-step confirmation | Plan and review immutable criteria/counts, then **Confirm Execute Prune** / **Cancel**. Never recompute the cutoff during confirmation. |
 | `restoreTierA` | Two-step confirmation | Validate and review bundle and replaced user state, then **Confirm Restore Tier A** / **Cancel**. |

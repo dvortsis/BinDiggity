@@ -1448,11 +1448,9 @@ impl PolicyEngine<'_> {
         &self,
         root: &PrivateRootManager,
         manifest_id: i64,
-        mut go_on: impl FnMut(usize, usize) -> bool,
+        go_on: impl FnMut(usize, usize) -> bool,
     ) -> Result<SelectionCopyDeletion, ContractError> {
-        const STEP: usize = 50;
-        const STEP_BYTES: u64 = 1 << 30;
-        let mut copies: VecDeque<LocalCopyRow> = {
+        let copies = {
             let db = self.0.checkout_reader()?;
             let action: String = db
                 .query_row(
@@ -1468,7 +1466,7 @@ impl PolicyEngine<'_> {
                 .prepare("SELECT c.* FROM selection_manifest_items i CROSS JOIN local_copies c USING(file_id) WHERE i.manifest_id=? ORDER BY local_copy_id")
                 .and_then(|mut s| {
                     s.query_map([manifest_id], LocalCopyRow::from_row)?
-                        .collect::<rusqlite::Result<VecDeque<_>>>()
+                        .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .map_err(persistence)?;
             // Nothing goes when one of them is protected from the start.
@@ -1477,6 +1475,20 @@ impl PolicyEngine<'_> {
             }
             copies
         };
+        self.delete_these_copies(root, copies, go_on)
+    }
+
+    /// Deletes these downloads, a few at a time. One that is protected, that changed or that
+    /// cannot be deleted stays, and its path is returned. `go_on` works as above.
+    pub fn delete_these_copies(
+        &self,
+        root: &PrivateRootManager,
+        copies: Vec<LocalCopyRow>,
+        mut go_on: impl FnMut(usize, usize) -> bool,
+    ) -> Result<SelectionCopyDeletion, ContractError> {
+        const STEP: usize = 50;
+        const STEP_BYTES: u64 = 1 << 30;
+        let mut copies = VecDeque::from(copies);
         let total = copies.len();
         let mut done = SelectionCopyDeletion {
             deleted_file_ids: Vec::new(),

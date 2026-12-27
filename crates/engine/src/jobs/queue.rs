@@ -189,9 +189,10 @@ impl JobStore<'_> {
         .map_err(persistence)
     }
 
-    /// Takes ended downloads off the list: these, or without a selection all in these states.
-    /// Files on the disk stay. Returns how many there were.
-    pub fn clear_ended(
+    /// Takes downloads that do not run or wait off the list: these, or without a selection all
+    /// in these states. A paused one counts as cancelled from then on. Everything on the disk
+    /// stays. Returns how many there were.
+    pub fn clear(
         &self,
         ids: Option<&[JobId]>,
         states: &[JobState],
@@ -201,7 +202,7 @@ impl JobStore<'_> {
             .filter(|state| {
                 matches!(
                     state,
-                    JobState::Succeeded | JobState::Failed | JobState::Cancelled
+                    JobState::Succeeded | JobState::Failed | JobState::Cancelled | JobState::Paused
                 )
             })
             .map(|state| format!("'{}'", state.as_str()))
@@ -217,7 +218,8 @@ impl JobStore<'_> {
         let cleared = tx
             .execute(
                 &format!(
-                    "UPDATE durable_jobs SET cleared=1
+                    "UPDATE durable_jobs SET cleared=1,
+                         state=CASE state WHEN 'paused' THEN 'cancelled' ELSE state END
                      WHERE cleared=0 AND kind IN ({kinds}) AND state IN ({})
                        AND (?1 IS NULL OR job_id IN (SELECT value FROM json_each(?1)))",
                     states.join(",")

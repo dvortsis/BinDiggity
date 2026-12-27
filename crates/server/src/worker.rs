@@ -440,7 +440,7 @@ impl JobRunner {
         })
     }
 
-    fn active(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, JobKind>> {
+    pub(crate) fn active(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, JobKind>> {
         self.active.lock().unwrap_or_else(|e| e.into_inner())
     }
 

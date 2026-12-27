@@ -475,15 +475,19 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .queue-page .queue-filters { justify-content: flex-start; min-height: 44px; }
 .queue-page .queue-filters > input[type="checkbox"] { flex: none; margin-inline: var(--space-2) var(--space-1); }
 .queue-page .queue-filters > .group-search { margin-inline-start: auto; }
+.queue-selection { flex: 1 1 0; min-width: 0; }
 .queue-selection button { min-height: 34px; padding-inline: var(--space-3); font-size: .85rem; }
 .job-list.download-list { grid-template-columns: auto 36px minmax(0, 1.5fr) minmax(11rem, 1fr) auto; column-gap: var(--space-3); }
 .download-section { display: flex; align-items: center; justify-content: space-between; grid-column: 1 / -1; min-height: 44px; margin-block-start: var(--space-4); border-block-end: 1px solid var(--border-soft); }
 .download-section:first-child { margin-block-start: 0; }
 .download-section > h2 { margin: 0; font-size: 1rem; }
 .download-section .tab-count { margin-inline-start: 4px; color: var(--muted); font-weight: 500; font-size: .85rem; }
-.download-section > button { min-height: 32px; padding: 0 var(--space-3); font-size: .85rem; }
+.download-section button { min-height: 32px; padding: 0 var(--space-3); font-size: .85rem; }
 .download-row > input[type="checkbox"] { margin: 0; }
-.download-row[data-selected] { background: var(--accent-soft); }
+.copy-selection { display: flex; margin-block-start: var(--space-4); align-items: center; gap: var(--space-3); min-height: 44px; padding-inline: var(--space-2); border-block-end: 1px solid var(--border-soft); }
+.copy-selection > input[type="checkbox"], .copy-row > input[type="checkbox"] { flex: none; margin: 0; }
+.copy-list.local-copies { grid-template-columns: auto 36px minmax(0, 1fr) auto auto auto; column-gap: var(--space-3); }
+.copy-row[data-selected], .download-row[data-selected] { background: var(--accent-soft); }
 .download-row > .job-kind-icon { font-weight: 650; font-size: .85rem; font-variant-numeric: tabular-nums; }
 .download-row[data-state="failed"] .job-kind-icon { background: var(--danger-soft); color: var(--danger); }
 .download-row[data-state="succeeded"] .job-kind-icon { background: var(--success-soft); color: var(--success); }
