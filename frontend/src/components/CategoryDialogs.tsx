@@ -6,6 +6,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { formatBytes, plural, senderName } from "./format";
 import { Modal } from "./interaction";
+import { together, useBuildRule } from "./ruleStart";
 import type { UndoNotice } from "./UndoToast";
 
 /** What a hide or block rule covers: predicates, or exactly these files where no predicate can name them. */
@@ -133,6 +134,7 @@ export function BlockCategoryDialog({ client, label, target, note, shown, onDism
   const disk = chosen ?? automatic;
   const { run, busy, error: failure } = useOperation();
   const lasting = "predicates" in target;
+  const build = useBuildRule(), expr = lasting ? together("or", target.predicates) : null;
   // The files are listed once, for the counts and for the block itself.
   const listed = useRef<ReturnType<typeof rulePayload> | null>(null);
   const payload = () => (listed.current ??= rulePayload(target).catch(err => { listed.current = null; throw err; }));
@@ -148,7 +150,8 @@ export function BlockCategoryDialog({ client, label, target, note, shown, onDism
     counts={<><Counts error={error} retry={retry} waiting="Counting the files… You can block them without waiting for this." rows={plan && [
       ["Files to block", plan.affected_files], ["Downloaded copies", copies(plan.local_copies_count, plan.local_copies_bytes) || (disk ? "None" : 0)],
       ["Protected copies kept", disk ? plan.protected_copies : 0]]} />{failure && <p role="alert">{failure}</p>}</>}
-    text={<>These files leave every list and cannot be loaded or downloaded. {lasting ? "This also goes for files that arrive later." : "Files that arrive later are not blocked, because no rule can name this group."} You can turn this off in Rules.{note && " " + note}</>}
+    text={<>These files leave every list and cannot be loaded or downloaded. {lasting ? "This also goes for files that arrive later." : "Files that arrive later are not blocked, because no rule can name this group."} You can turn this off in Rules.{note && " " + note}
+      {build && expr && <> <button type="button" className="link-button" disabled={busy} onClick={() => { onDismiss(); build({ axis: "block", expr }); }}>Add conditions in the rule builder</button></>}</>}
     action={disk && plan?.local_copies_count !== 0 ? <ConfirmButton label="Block and delete downloads" target="block" busy={busy} onConfirm={() => run(block)}
       description={(plan ? `Delete ${plural(plan.local_copies_count, "downloaded copy", "downloaded copies")} (${formatBytes(plan.local_copies_bytes)}) from disk` : `Delete every downloaded copy of these files${shown ? ` (about ${plural(shown, "file")})` : ""} from disk`) + "? They cannot be brought back."} />
       : <button type="button" className="danger-btn" disabled={busy} onClick={() => run(block)}>Block</button>} />;

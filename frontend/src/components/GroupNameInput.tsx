@@ -1,29 +1,13 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { DirectoryGroupEntryDto, ProviderDto } from "../contracts";
 import { shortCount } from "./format";
 import { ignoreKey } from "./interaction";
+import { marked, useBelow } from "./suggestions";
 
 const LEAST_TYPED = 2;
 const MOST_SHOWN = 8;
 const PAUSE_MS = 120;
-
-/** The typed words in bold, wherever the name has them. */
-function marked(name: string, words: readonly string[]): ReactNode {
-  const lower = name.toLowerCase();
-  const bold = new Array<boolean>(name.length).fill(false);
-  for (const word of words) {
-    for (let at = lower.indexOf(word); at >= 0; at = lower.indexOf(word, at + 1)) bold.fill(true, at, at + word.length);
-  }
-  const parts: ReactNode[] = [];
-  for (let from = 0; from < name.length;) {
-    let to = from + 1;
-    while (to < name.length && bold[to] === bold[from]) to++;
-    parts.push(bold[from] ? <b key={from}>{name.slice(from, to)}</b> : name.slice(from, to));
-    from = to;
-  }
-  return parts;
-}
 
 /**
  * The name of a newsgroup, with suggestions from the lists of the providers in use. Any other name can be typed too,
@@ -65,30 +49,7 @@ export function GroupNameInput({ client, providers, value, invalid, describedBy,
   }, [client, wanted, usable]);
   const open = answer !== null;
   const groups = answer?.groups ?? [];
-  useLayoutEffect(() => {
-    const list = popup.current;
-    if (!open || !list) return;
-    // In the top layer, so that no panel covers or cuts it.
-    list.showPopover?.();
-    const place = () => {
-      const at = input.current!.getBoundingClientRect();
-      const width = Math.min(Math.max(at.width, 420), window.innerWidth - 16);
-      const below = window.innerHeight - at.bottom - 12, above = at.top - 12;
-      const up = below < 200 && above > below;
-      list.style.width = width + "px";
-      list.style.left = Math.max(8, Math.min(at.left, window.innerWidth - width - 8)) + "px";
-      list.style.maxHeight = Math.max(80, up ? above : below) + "px";
-      list.style.top = up ? "auto" : at.bottom + 4 + "px";
-      list.style.bottom = up ? window.innerHeight - at.top + 4 + "px" : "auto";
-    };
-    place();
-    window.addEventListener("resize", place);
-    document.addEventListener("scroll", place, true);
-    return () => {
-      window.removeEventListener("resize", place);
-      document.removeEventListener("scroll", place, true);
-    };
-  }, [open]);
+  useBelow(input, popup, open);
   useEffect(() => { if (active >= 0) document.getElementById(`${id}-${active}`)?.scrollIntoView?.({ block: "nearest" }); }, [active, id]);
   function close() { setTyped(""); setAnswer(null); setActive(-1); }
   function pick(group: DirectoryGroupEntryDto) {

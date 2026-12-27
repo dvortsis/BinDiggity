@@ -33,7 +33,11 @@ use bindiggity_engine::storage::{
     ProviderPoolBuildResult, build_draft_pool, build_provider_pools, remove_endpoint_credentials,
     set_endpoint_credentials,
 };
-use bindiggity_engine::{archives, downloads, nzb, policies::PolicyEngine, storage::lifecycle};
+use bindiggity_engine::{
+    archives, downloads, nzb,
+    policies::{ExistingRule, PolicyEngine, RuleDraft},
+    storage::lifecycle,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -476,7 +480,10 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/api/v1/groups/{id}/remove/plan", post(plan_group))
         .route("/api/v1/groups/{id}/coverage", get(group_coverage))
-        .route("/api/v1/policies/{id}", delete(delete_rule))
+        .route(
+            "/api/v1/policies/{id}",
+            axum::routing::put(update_policy).delete(delete_rule),
+        )
         .route("/api/v1/virtual-scopes/{id}", delete(delete_scope))
         .route("/api/v1/files/{id}", get(single_file))
         .route("/api/v1/jobs/{id}/retry", post(retry_job))
@@ -3008,6 +3015,10 @@ struct RuleRequest {
     target_id: Option<String>,
     predicate_json: Option<String>,
     enabled: Option<bool>,
+    /// All exceptions of the rule. Without a list a changed rule keeps those that it has.
+    exceptions: Option<Vec<Target>>,
+    /// The revision that a change began with, so that it never undoes one from another window.
+    rule_revision: Option<i64>,
 }
 
 fn rule_response(s: &AppState, id: i64, meta: QueryPublicationMeta) -> ApiResult {
@@ -3021,19 +3032,46 @@ fn rule_response(s: &AppState, id: i64, meta: QueryPublicationMeta) -> ApiResult
 }
 
 async fn create_policy(State(s): State<Arc<AppState>>, Json(req): Json<RuleRequest>) -> ApiResult {
-    let cleanup = crate::automation::BlockCleanup::prepare(&s)?;
-    let engine = PolicyEngine(&s.catalog);
-    let (id, mut meta) = engine.create_rule(
-        &req.axis,
-        &req.target_kind,
-        req.target_id.as_deref().map(decimal_id).transpose()?,
-        req.predicate_json.as_deref(),
-    )?;
-    if req.enabled == Some(false) {
-        meta = engine.toggle_rule(id, false)?.1;
-    }
-    let response = rule_response(&s, id, meta)?;
-    cleanup.finish(&s).await;
+    save_policy(&s, None, req).await
+}
+
+async fn update_policy(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<RuleRequest>,
+) -> ApiResult {
+    let existing = ExistingRule {
+        rule_id: decimal_id(&id)?,
+        revision: req.rule_revision,
+    };
+    save_policy(&s, Some(existing), req).await
+}
+
+async fn save_policy(
+    s: &Arc<AppState>,
+    existing: Option<ExistingRule>,
+    req: RuleRequest,
+) -> ApiResult {
+    let exceptions = req
+        .exceptions
+        .map(|all| {
+            all.into_iter()
+                .map(|e| Ok((e.target_kind, decimal_id(&e.target_id)?)))
+                .collect::<Result<Vec<_>, ApiError>>()
+        })
+        .transpose()?;
+    let draft = RuleDraft {
+        axis: &req.axis,
+        target_kind: &req.target_kind,
+        target_id: req.target_id.as_deref().map(decimal_id).transpose()?,
+        predicate_json: req.predicate_json.as_deref(),
+        enabled: req.enabled != Some(false),
+        exceptions: exceptions.as_deref(),
+    };
+    let cleanup = crate::automation::BlockCleanup::prepare(s)?;
+    let (id, meta) = PolicyEngine(&s.catalog).save_rule(existing, &draft)?;
+    let response = rule_response(s, id, meta)?;
+    cleanup.finish(s).await;
     Ok(response)
 }
 

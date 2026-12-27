@@ -296,7 +296,7 @@ it("appends a branch cursor page without replacing its siblings or refetching th
   expect(items().map(row => row.getAttribute("aria-label"))).toEqual(["alt.samples", "sample.zip", "second.zip"]);
 });
 
-it("authors guided extension and content-type rules, displays summaries and confirms rule deletion", async () => {
+it("authors extension and content-type rules, displays summaries and confirms rule deletion", async () => {
   let rules: PolicyRuleDto[] = [];
   vi.spyOn(client, "listPolicies").mockImplementation(async () => ({ rules, exceptions: [] }));
   const create = vi.spyOn(client, "createPolicy").mockImplementation(async payload => {
@@ -305,10 +305,13 @@ it("authors guided extension and content-type rules, displays summaries and conf
     rules = [...rules, rule]; return { rule, meta };
   });
   const remove = vi.spyOn(client, "deletePolicy").mockImplementation(async id => { rules = rules.filter(r => r.rule_id !== id); return { deleted: true }; });
-  await render(<RulesReviewView client={client} initialFile={null} onChanged={vi.fn()} onUndoNotice={vi.fn()}
+  await render(<RulesReviewView client={client} onChanged={vi.fn()} onUndoNotice={vi.fn()}
     hidden={{ data: { files: [] }, error: "", refresh: vi.fn(), setData: vi.fn() }} />);
-  await field("Applies to", "extension"); await field("Extension", "par2"); await click("Create rule");
-  await field("Action", "block"); await field("Applies to", "content_type"); await field("Type", "archives"); await click("Create rule");
+  await click("New rule"); await click("Extension", host.querySelector(".rule-palette")!); await act(async () => {
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Extension is"]')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "par2"); input.dispatchEvent(new Event("input", { bubbles: true }));
+  }); await click("Create rule");
+  await click("New rule"); await click("Type"); await click("Archives"); await act(async () => host.querySelector<HTMLInputElement>('input[value="block"]')!.click()); await click("Create rule");
   expect(create.mock.calls.map(([p]) => [p.axis, JSON.parse(p.predicate_json!)])).toEqual([
     ["hide", branchForBucket("extension", "par2")], ["block", branchForBucket("content_type", "archives")],
   ]);
