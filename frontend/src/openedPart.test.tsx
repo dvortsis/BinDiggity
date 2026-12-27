@@ -67,6 +67,8 @@ it("shows a group on its own page, goes on to the next one, and comes back to th
     const wanted = JSON.stringify(ast.member_selector), items = files.filter(one => !ast.member_selector || wanted.includes(one.normalized_sender!));
     return { meta, items, hierarchy: [], next_cursor: null, total_distinct: items.length } as never;
   });
+  vi.spyOn(client, "queryFacets").mockImplementation(async ({ member_selector }) => ({ meta, pending: false, facets: [{ dimension: "content_type",
+    buckets: [{ value: "photos", file_count: member_selector ? 2 : 3 }] }] }) as never);
   host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
   await act(async () => root!.render(<App client={client} />));
   await pause();
@@ -86,9 +88,17 @@ it("shows a group on its own page, goes on to the next one, and comes back to th
   expect(grouped).toHaveBeenCalled();
   await act(async () => document.querySelector<HTMLElement>("[data-result='2'] input[type='checkbox']")!.click());
 
+  const railCounts = () => [...document.querySelectorAll(".rail-count")].map(count => count.textContent);
+  const countsBefore = railCounts();
+  expect(countsBefore).toContain("3");
   await open("anna", "Open in gallery view");
   expect([title(), view(), rows()]).toEqual(["anna", "Gallery view", ["1", "2"]]);
   expect(plain.mock.calls.at(-1)![0].ast.member_selector).toEqual(isSender("anna"));
+  // The title names the sender, so the cards and the filters do not.
+  expect(document.querySelector(".card-origin")).toBeNull();
+  expect(document.querySelector("[aria-label^='Sender']")).toBeNull();
+  // The left bar goes on to say what the whole list holds.
+  expect(railCounts()).toEqual(countsBefore);
   expect(document.querySelector(".filter-chips")).toBeNull();
   expect(document.querySelector(".bulk-bar")).toBeNull();
   expect(document.activeElement).toBe(document.querySelector("h1"));

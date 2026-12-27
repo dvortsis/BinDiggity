@@ -22,7 +22,7 @@ import { refreshEntry, type ViewRefresh } from "./viewRefresh";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { filesInGroup, formatBytes, formatDay, formatUtc, plural, senderName, totalSize, type CountsState } from "./format";
-import { headingPart, headingRow, openedPath, openEntries, partsAround } from "./openedPart";
+import { headingPart, headingRow, isOneSender, openedPath, openEntries, partsAround } from "./openedPart";
 import { suggestedName } from "./SetDialog";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { LoadMore, LongList, useViewportCheck } from "./LongList";
@@ -214,15 +214,18 @@ export function BrowseView(props: BrowseViewProps) {
     if (merged.current?.key === snapshot) merged.current = null;
   }, [snapshot]);
   const since = useSince(JSON.stringify(query), page.loading || !!page.result?.pending);
+  // Before the first provider and the first file there is nothing to filter, and the way to begin should stand out.
+  const nothingYet = props.providerCount === 0 && !props.countsState && !!props.contentTypeCounts && !Object.values(props.contentTypeCounts).some(Boolean) &&
+    !page.result?.items.length && JSON.stringify(clearBrowseFilters(query)) === JSON.stringify({ ...query, within: query.within ?? [] });
   const panel = { id: "browse-content-panel", tabIndex: 0, ...(showContentTabs && !props.toolbar?.collapsed
     ? { role: "tabpanel", "aria-labelledby": "tab-" + query.ast.content_type }
     : { role: "region", "aria-label": titleCase(query.ast.content_type) + " results" }) };
   return <section className="browse-workspace" aria-label="Browse">
-    <QueryControls {...props} showContentTabs={showContentTabs} hierarchy={page.result?.hierarchy ?? []}
+    {!nothingYet && <QueryControls {...props} showContentTabs={showContentTabs} hierarchy={page.result?.hierarchy ?? []}
       thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
       listThumbnails={rows} onListThumbnails={rows => setView(view => ({ ...view, rows }))}
       categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
-      collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />
+      collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />}
     <div {...panel}>
       <CategoryFacetsPanel {...props} open={categoriesOpen} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
       {/* The tree reads itself again when rules change, without starting anew. */}
@@ -332,6 +335,8 @@ function Results(props: BrowseViewProps & {
     presentation === "gallery" ? props.size * 1.45 : props.size;
   const visibleActive = items.some(r => rowKey(r) === active) ? active : items[0] && rowKey(items[0]);
   const pinned = entries.findIndex(entry => entryKey(entry) === visibleActive);
+  /** The title of the page names the sender already. */
+  const oneSender = !!query.opened?.parts.some(isOneSender);
   const scopeGroup = query.ast.scope.scope === "group" ? props.groups.find(g => g.group_id === (query.ast.scope as { value: string }).value)?.group_name : undefined;
   function toggle(id: DecimalId) {
     setSelected(prev => prev.includes(id) ? prev.filter(value => value !== id) : [...prev, id]); setNotice(null); props.onManifest(null);
@@ -679,7 +684,7 @@ function Results(props: BrowseViewProps & {
       <td className="col-status"><span className="cell-status">{problems}</span></td>
       <td className="col-actions">{actions}</td></tr>;
     const facts = [posted !== null ? relativeAge(posted) : null, file ? type !== "—" && type : null, size].filter(Boolean);
-    const origin = [sender ? senderName(sender) : set && sample === null ? "…" : "Unknown sender", scopeGroup ? null : set?.set_tag].filter(Boolean).join(" · ");
+    const origin = [oneSender ? null : sender ? senderName(sender) : set && sample === null ? "…" : "Unknown sender", scopeGroup ? null : set?.set_tag].filter(Boolean).join(" · ");
     return <article key={id} {...attrs} ref={cardRef} className="result-card" data-kind={set ? "set" : file!.content_type}>
       <div className="card-media">
         {cover ?? (file && <Thumb file={file} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />)}
@@ -688,7 +693,7 @@ function Results(props: BrowseViewProps & {
       </div>
       <div className="card-body">
         <strong className="card-title">{title}</strong>
-        <span className="card-origin" title={sender ?? undefined}>{origin}</span>
+        {origin && <span className="card-origin" title={sender ?? undefined}>{origin}</span>}
         <div className="card-facts">{facts.map((fact, i) => <span key={i}>{fact}</span>)}</div>
         <div className="card-evidence">{problems}</div>
       </div>

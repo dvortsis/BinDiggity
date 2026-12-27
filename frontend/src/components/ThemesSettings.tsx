@@ -1,4 +1,5 @@
 import type { EffectiveLimitsDto, ResourceProfile } from "../contracts";
+import { CheckIcon } from "./Icons";
 import { type ThemeDefinition, THEMES } from "../themes";
 
 export const RESOURCE_PROFILES: { id: ResourceProfile; label: string }[] = [
@@ -58,7 +59,8 @@ export function ThemeSwatch({ theme, selected, onSelect }: { theme: ThemeDefinit
   const { tokens } = theme;
   return (
     <button type="button" className="theme-swatch" aria-pressed={selected} onClick={onSelect}
-      style={{ background: tokens.surface, color: tokens.text, borderColor: selected ? tokens.accent : tokens.border }}>
+      style={{ background: tokens.surface, color: tokens.text }}>
+      {selected && <CheckIcon size={16} />}
       <span className="swatch-chips" aria-hidden="true">
         {[tokens.bg, tokens.surfaceAlt, tokens.accent, tokens.muted, tokens.danger].map((c, i) => (
           <span key={i} style={{ background: c }} />

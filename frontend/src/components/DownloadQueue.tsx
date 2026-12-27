@@ -9,7 +9,7 @@ import { copyText } from "./editMenu";
 import { relativeAge, useOperation } from "./FileDetails";
 import { formatBytes, formatUtc, plural } from "./format";
 import { AlertIcon, ArrowDownIcon, ArrowUpIcon, CheckIcon, ChevronDownIcon, CloseIcon, ClockIcon, DownloadIcon, GaugeIcon, MoreIcon, PauseIcon, PlayIcon, RefreshIcon, ZapIcon } from "./Icons";
-import { downloadTarget, jobFailureText, jobStateLabel, jobTitle, RowToggle, useOpenFile, type LocalCopy } from "./JobList";
+import { downloadTarget, jobFailureText, jobTitle, RowToggle, useOpenFile, type LocalCopy } from "./JobList";
 import { readNzbFile, SupplementalNzb } from "./NzbExchange";
 import { PillSelect } from "./PillSelect";
 import { PRIORITIES } from "./PresetDownloads";
@@ -150,7 +150,7 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
     <input type="checkbox" aria-label={`Select ${title}`} data-menu-label={selected ? "Clear selection" : "Select"} checked={selected} onChange={() => {}} onClick={onSelect} />
     <span className="job-kind-icon" aria-hidden="true">{place ?? <StateIcon state={state} />}</span>
     <div className="job-identity"><strong title={title}>{title.slice(slash + 1)}</strong>{about && <small title={formatUtc(job.updated_at_utc)}>{about}</small>}</div>
-    <div className="job-progress">{state === "cancelled" ? <span className="state-pill" data-state={state}>{jobStateLabel(state)}</span> : state === "succeeded" ? null
+    <div className="job-progress">{ended ? null
       : done > 0 && total ? <><progress value={done} max={total} aria-label={`Progress of ${title}`} />
         <span className="progress-line"><span>{percent}% · {formatBytes(done)} of {formatBytes(total)}</span>
           {live && <span>{live.bytes_per_sec === null ? "" : rateText(live.bytes_per_sec)}{seconds !== null && ` · ${durationText(seconds)} left`}</span>}</span></>
@@ -321,7 +321,8 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
   const heads: Partial<Record<Section, ReactNode>> = {
     paused: <button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.paused, "resume"), "Resuming")}>Resume all</button>,
     failed: <button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.failed, "retry"), "Queueing again")}>Retry all</button>,
-    finished: <button type="button" title="Takes them off this list. The files stay." disabled={op.busy} onClick={run(() => commands.clear(ENDED), "Clearing")}>Clear list</button>,
+    finished: <button type="button" title="Takes them off this list. The files stay." disabled={op.busy} onClick={run(() => commands.clear(["succeeded"]), "Clearing")}>Clear list</button>,
+    cancelled: <button type="button" disabled={op.busy} onClick={run(() => commands.clear(["cancelled"]), "Clearing")}>Clear list</button>,
   };
   return <>
     <QueueStatus client={client} sections={sections} figures={figures} status={status} />
@@ -343,7 +344,8 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
           <div className="segmented-control" role="group" aria-label="Show downloads">
             {([{ section: "all", label: "All" }, ...SECTIONS] as const).map(({ section, label }) => {
               const total = section === "all" ? jobs?.length : jobs ? sections[section].length : undefined;
-              return <button type="button" key={section} data-state={section} aria-pressed={filter === section} onClick={() => { setFilter(section); setPage(0); }}>
+              return <button type="button" key={section} data-state={section} aria-pressed={filter === section}
+                onClick={e => { setFilter(section); setPage(0); e.currentTarget.scrollIntoView?.({ block: "nearest", inline: "center" }); }}>
                 {label}{total !== undefined && <span className="tab-count" data-zero={!total || undefined}>{total.toLocaleString()}</span>}</button>;
             })}</div>
           <label className="group-search"><span className="visually-hidden">Search the queue</span>

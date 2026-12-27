@@ -1381,9 +1381,9 @@ describe("Phase 5 complete-product workspace", () => {
     });
     expect(rule.textContent).toContain("Except p3.jpg");
     const autoDeleteRule = [...view.querySelectorAll(".rule-card")].find(el => el.textContent?.includes("Delete the download of"))!;
-    expect(autoDeleteRule.textContent).not.toContain("Read-only");
-    await clickAndFlush(byLabel(autoDeleteRule, "Turn off rule 90"));
-    expect(lastCall(calls, "POST", "/api/v1/policies/90/toggle").body).toEqual({ enabled: false });
+    // It does nothing by itself, so it can be cleared away but not changed.
+    expect(autoDeleteRule.textContent).toContain("Read-only");
+    expect(autoDeleteRule.textContent).not.toMatch(/Turn off|Add exception/);
     await clickAndFlush(button(autoDeleteRule, "Delete"));
     await clickAndFlush(button(autoDeleteRule, "Confirm Delete"));
     expect(lastCall(calls, "DELETE", "/api/v1/policies/90").csrf).toBe("csrf-p5");

@@ -55,10 +55,10 @@ function Cache({ client, refresh }: { client: ApiClient; refresh: () => void }) 
     <p className="panel-lead">Recently loaded files and thumbnails, kept so that they open faster. Thumbnails on disk stay after a restart.</p>
     <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
     {stats.data && <div className="table-scroll"><table className="data-table" aria-label="Cache statistics"><thead><tr>
-      {["Category", "Entries", "Used", "Limit"].map(label => <th key={label} scope="col">{label}</th>)}
+      {["Category", "Entries", "Used", "Limit"].map((label, column) => <th key={label} scope="col" className={column ? "numeric" : undefined}>{label}</th>)}
     </tr></thead>
       <tbody>{CACHES.map(([key, label]) => <tr key={key}><th scope="row">{label}</th>
-        <td>{stats.data![`${key}_entries`]?.toLocaleString()}</td><td>{formatBytes(stats.data![`${key}_bytes`])}</td><td>{formatBytes(stats.data![`${key}_budget_bytes`])}</td></tr>)}</tbody></table></div>}
+        <td className="numeric">{stats.data![`${key}_entries`]?.toLocaleString()}</td><td className="numeric">{formatBytes(stats.data![`${key}_bytes`])}</td><td className="numeric">{formatBytes(stats.data![`${key}_budget_bytes`])}</td></tr>)}</tbody></table></div>}
     <div className="form-actions panel-footer"><ConfirmButton label="Empty cache" target="payload and thumbnail cache" description="Empty the cache? Files and thumbnails are loaded again when you open them."
       onConfirm={async () => { const res = await client.purgeCache(); stats.setData(res.stats); refresh(); }} /></div></section>;
 }

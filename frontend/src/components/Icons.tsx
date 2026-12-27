@@ -58,6 +58,7 @@ export const ArchiveIcon = icon("M2.5 3h15v4h-15z M4 7v10h12V7 M8 10h4");
 export const ImageIcon = icon("M2.5 2.5h15v15h-15z M3 14l5-6 4 5 2-2 3 4 M13 6h.2");
 export const VideoIcon = icon("M2 5h10v10H2z M12 8l5.5-3v10L12 12z");
 export const FileIcon = icon("M4.5 2H11l4.5 4.5V18h-11z M11 2v5h4");
+export const FileTextIcon = icon("M4.5 2H11l4.5 4.5V18h-11z M11 2v5h4.5 M7 10.5h6 M7 13.5h6");
 export const AlertIcon = icon("m10 2 8 15H2z M10 7v4m0 2.5v.2");
 export const InfoIcon = icon("M17.5 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z M10 9v5m0-8v.2");
 export const CoffeeIcon = icon("M3 8h11v5a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4z M14 9.5h1a2.5 2.5 0 0 1 0 5h-1.3 M6.5 2.5v2.5 M10.5 2.5v2.5");

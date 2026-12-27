@@ -13,8 +13,8 @@ const KIND_NAMES = { photos: ["photo", "photos"], videos: ["video", "videos"], a
 /** How much each row says: one line, the usual, or everything. */
 export const GROUP_DETAIL = { compact: "Compact", standard: "Standard", detailed: "Detailed" } as const;
 export type GroupDetail = keyof typeof GROUP_DETAIL;
-/** Exact as long as it fits its column. */
-const fileCount = (count: number, most = 1_000_000) => count < most ? count.toLocaleString() : short.format(count);
+/** Every large count in the same way, so that a row can be compared at a glance. The exact number is its hint, and in the most detailed view. */
+const fileCount = (count: number) => count < 10_000 ? count.toLocaleString() : short.format(count);
 
 interface Props {
   group: NewsgroupDto;
@@ -101,6 +101,6 @@ function Files({ group, state, detail }: { group: NewsgroupDto; state: GroupCraw
     const total = Math.max(stats[kind], fresh);
     const name = KIND_NAMES[kind][total === 1 ? 0 : 1];
     return <li key={kind} data-none={!total || undefined} title={`${total.toLocaleString()} ${name}${fresh ? `, ${fresh.toLocaleString()} of them from the crawls that go on now` : ""}`}>
-      <Icon size={16} /><b>{detail === "detailed" ? total.toLocaleString() : fileCount(total, detail === "compact" ? 10_000 : undefined)}</b><span className="visually-hidden"> {name}</span>{fresh > 0 && detail !== "compact" && <small>+{fileCount(fresh)}<span className="visually-hidden"> new</span></small>}</li>;
+      <Icon size={16} />{total ? <b>{detail === "detailed" ? total.toLocaleString() : fileCount(total)}</b> : <><b aria-hidden="true">–</b><span className="visually-hidden">0</span></>}<span className="visually-hidden"> {name}</span>{fresh > 0 && detail !== "compact" && <small>+{fileCount(fresh)}<span className="visually-hidden"> new</span></small>}</li>;
   })}</ul>;
 }

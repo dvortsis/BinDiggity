@@ -175,17 +175,24 @@ function OpenMenu({ request, onChoose, onClose }: { request: Request; onChoose: 
   useEffect(() => {
     const outside = (event: Event) => { if (!(event.target instanceof Node && root.current?.contains(event.target))) close.current(false); };
     const leave = () => close.current(false);
+    // A menu that takes the place of this one gets the focus before this one is gone.
+    const elsewhere = (event: Event) => { if (!(event.target instanceof Element && event.target.closest("[data-context-menu]"))) outside(event); };
     // The menu stays until the press has been handled: a dialog that sees it open does not take the press for its own.
     let closing: number | undefined;
     const press = (event: Event) => { window.clearTimeout(closing); closing = window.setTimeout(outside, 0, event); };
     document.addEventListener("pointerdown", press, true);
     document.addEventListener("wheel", outside, { capture: true, passive: true });
+    // Another page or a dialog takes the focus, and so does everything that is reached without the pointer.
+    document.addEventListener("focusin", elsewhere);
+    window.addEventListener("popstate", leave);
     window.addEventListener("resize", leave);
     window.addEventListener("blur", leave);
     return () => {
       window.clearTimeout(closing);
       document.removeEventListener("pointerdown", press, true);
       document.removeEventListener("wheel", outside, true);
+      document.removeEventListener("focusin", elsewhere);
+      window.removeEventListener("popstate", leave);
       window.removeEventListener("resize", leave);
       window.removeEventListener("blur", leave);
     };

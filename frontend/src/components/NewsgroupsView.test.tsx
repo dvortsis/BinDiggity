@@ -731,7 +731,7 @@ it("shows each group's name once, and icons with hidden names for its files", ()
   expect(host.querySelectorAll(".group-description")).toHaveLength(1);
   const files = host.querySelector(".group-files")!;
   files.querySelectorAll(".visually-hidden").forEach(hidden => hidden.remove());
-  expect(files.textContent).toBe("1203");
+  expect(files.textContent).toBe("12–3");
 });
 
 it("shows more or less of each group, and remembers how much", async () => {

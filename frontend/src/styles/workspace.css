@@ -17,6 +17,8 @@
 .catalog-search:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .catalog-search input { flex: 1; width: 0; min-width: 0; min-height: 0; padding: 0 4px; border: 0; background: transparent; color: var(--search-text); }
 .catalog-search input::placeholder { color: var(--search-muted); }
+.catalog-search input:placeholder-shown { text-overflow: ellipsis; }
+@media (1100px <= width < 1360px) { .catalog-search .kbd-chip { display: none; } }
 .catalog-search input:focus-visible { outline: none; }
 .catalog-search button { flex: none; min-height: 30px; padding: 0 6px; border: 0; background: transparent; color: var(--search-muted); }
 .catalog-search .kbd-chip {
@@ -54,9 +56,15 @@
 .crawl-widget small, .crawl-widget strong { font-variant-numeric: tabular-nums; }
 .crawl-widget small { max-width: 26rem; }
 .count-short { display: none; }
+/* The word takes over where the line below it, which says the same, has no room. */
+.provider-offline { display: none; }
 /* The search keeps room for a few words. */
+@media (width < 1360px) {
+  .provider-word { display: none; }
+  .provider-offline { display: inline; }
+}
 @media (1100px <= width < 1360px) {
-  .status-widget:not(.crawl-widget) small { display: none; }
+  .status-widget:not(.crawl-widget[data-state="busy"]) small { display: none; }
   .status-widget { padding-inline: 12px; }
 }
 .crawl-ring {
@@ -180,6 +188,17 @@
 .view-toggles { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--control-border, var(--border)); border-radius: var(--control-radius); background: var(--surface); }
 .view-toggles button { width: 34px; min-height: 30px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
 .view-toggles button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-soft-text); }
+/* An icon says its name as well where there is room for it. */
+.wide-label { display: none; }
+@container canvas (width >= 84rem) {
+  .view-toggles button:has(> .wide-label) { display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: auto; padding-inline: 10px; font-size: .84rem; }
+  .view-toggles .wide-label { display: inline; }
+}
+/* The name of an opened group goes before the names of the views. */
+@container canvas (width < 112rem) {
+  .page-header:has(.opened-heading) .view-toggles button { width: 34px; padding: 0; }
+  .page-header:has(.opened-heading) .view-toggles .wide-label { display: none; }
+}
 .browse-popover.filter-popover { width: min(34rem, calc(100vw - 1rem)); max-width: none; max-height: min(80dvh, 44rem); overflow: auto; }
 .filter-popover select { width: 100%; }
 /* Text filters: two boxes that grow with their text. */
@@ -233,6 +252,8 @@
 .size-slider { display: grid; gap: 6px; font-size: .875rem; font-weight: 600; }
 .list-thumbnail-choice { display: grid; justify-items: start; gap: 6px; font-size: .875rem; font-weight: 600; }
 .size-slider > span { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.size-slider > b { display: flex; font: inherit; justify-content: space-between; gap: 8px; }
+.size-slider b > span { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
 .size-slider input { flex: 1; min-width: 8rem; min-height: 24px; }
 .filter-chips { gap: 6px; }
 .filter-chips .chip svg { width: 14px; height: 14px; }
@@ -318,6 +339,7 @@
   display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 0; min-height: 0; border: 0; background: transparent; color: inherit; font: inherit; font-weight: 600; text-align: start;
 }
+.results-table:not([data-thumbnails]) .file-title { min-height: 24px; }
 .browse-results button.file-title:not(:disabled):hover { background: transparent; text-decoration: underline; }
 .card-facts { display: flex; flex-wrap: wrap; gap: 2px 0; min-width: 0; color: var(--muted); font-size: .8125rem; font-variant-numeric: tabular-nums; }
 .card-facts span + span::before { content: "·"; margin-inline: 6px; }
@@ -607,7 +629,9 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .job-row:has(> .job-actions > .confirm-box) > .job-actions, .copy-row:has(> .job-actions > .confirm-box) > .job-actions { grid-column: 2 / -1; }
 .row-toggle { border-color: transparent; background: transparent; color: var(--muted); }
 .job-actions > .row-toggle { width: 34px; padding: 0; }
-.job-progress:not(:empty) { min-width: 12rem; }
+.job-progress:not(:empty) { min-width: 12rem; max-width: 30rem; }
+/* Finished is what one expects, so it is said in plain text. */
+.job-state { font-size: .85rem; white-space: nowrap; }
 .job-kind-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 8px; background: var(--surface-alt); color: var(--muted); }
 .job-row[data-state="running"] .job-kind-icon { background: var(--accent-soft); color: var(--accent-soft-text); }
 .job-identity { display: grid; min-width: 0; }
@@ -638,7 +662,11 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 @container canvas (width < 80rem) {
   .filter-row > .pill > svg:first-child, .toolbar-end > .pill > svg:first-child { display: none; }
 }
-@container canvas (width < 1080px) { .pill-value { max-width: 9rem; } }
+@container canvas (width < 1080px) {
+  .pill-value { max-width: 9rem; }
+  /* Below the filters they start a row of their own. */
+  .filter-row .toolbar-end { margin-inline-start: 0; }
+}
 @container canvas (width < 720px) {
   .page-tools { width: 100%; }
   .page-tools .view-controls { flex: 1; }
@@ -692,7 +720,7 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
   [data-toolbar-collapsed] .widget-words { display: none; }
 }
 @media (width < 1100px) {
-  .status-widget:not(.crawl-widget) small { display: none; }
+  .status-widget:not(.crawl-widget[data-state="busy"]) small { display: none; }
   .status-widget { padding: 4px 12px; }
 }
 @media (width < 960px) {
@@ -742,11 +770,15 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 
 /* Media viewer: the same element is a dialog, a docked panel, full screen, or a whole window. */
 .viewer-body > header { flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin-block-end: var(--space-3); }
-.viewer-body > header h2 { flex: 1 1 14rem; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1.1rem; }
+.viewer-body > header h2 { flex: 1 1 14rem; min-width: 0; margin: 0; overflow: hidden; font-size: 1.1rem; line-height: 1.2; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .viewer-nav, .viewer-window-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .viewer-nav > span { min-width: 4.5rem; text-align: center; color: var(--muted); font-size: .875rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .viewer-nav > .pill-select { margin-inline-start: var(--space-2); }
 .viewer-body > header .icon-button { width: 36px; height: 36px; min-height: 36px; border-color: transparent; background: transparent; color: inherit; }
+@media (width >= 1440px) {
+  :not(.viewer-docked) > .viewer-body > header .icon-button:has(> .wide-label) { display: inline-flex; align-items: center; gap: 6px; width: auto; padding-inline: 10px; font-size: .84rem; }
+  :not(.viewer-docked) > .viewer-body > header .wide-label { display: inline; }
+}
 .viewer-body > header .icon-button:not(:disabled):hover { background: var(--accent-soft); color: var(--accent-soft-text); }
 .viewer-body > header .icon-button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-soft-text); }
 .media-viewer .file-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); margin-block-start: var(--space-3); }

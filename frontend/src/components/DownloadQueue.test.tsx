@@ -54,8 +54,8 @@ const row = (id: number) => [...host.querySelectorAll<HTMLElement>(".job-row")].
 describe("the order of the queue", () => {
   it("begins with what is downloading, then what comes next in its turn, and ends with the latest results", () => {
     show();
-    expect([...host.querySelectorAll(".download-section h2")].map(e => e.textContent)).toEqual(["Downloading 1", "Up next 3", "Paused 1", "Failed 1", "Finished 2"]);
-    expect(titles()).toEqual([7, 6, 1, 2, 3, 4, 8, 5].map(id => `file-${id}.rar`));
+    expect([...host.querySelectorAll(".download-section h2")].map(e => e.textContent)).toEqual(["Downloading 1", "Up next 3", "Paused 1", "Failed 1", "Finished 1", "Cancelled 1"]);
+    expect(titles()).toEqual([7, 6, 1, 2, 3, 4, 5, 8].map(id => `file-${id}.rar`));
     expect([6, 1, 2].map(id => row(id).querySelector(".job-kind-icon")!.textContent)).toEqual(["1", "2", "3"]);
   });
 
@@ -191,9 +191,9 @@ describe("the controls of the queue", () => {
   });
 
   it("clear what has finished", async () => {
-    show();
+    show([...some(), job(9, "succeeded")]);
     await click("Clear list");
-    expect(client.clearDownloads).toHaveBeenCalledWith(["succeeded", "cancelled"], undefined);
+    expect(client.clearDownloads).toHaveBeenCalledWith(["succeeded"], undefined);
     expect(status).toHaveBeenCalledWith("Removed 2 downloads from the list. The files stay.");
   });
 });

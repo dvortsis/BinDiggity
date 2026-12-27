@@ -4,12 +4,12 @@ import type { DecimalId, DownloadQueueDto, DurableJobDto, QueueHold } from "../c
 import { formatBytes } from "./format";
 import type { CrawlSpeed } from "./crawlSpeed";
 
-export type Section = "running" | "queued" | "paused" | "failed" | "finished";
+export type Section = "running" | "queued" | "paused" | "failed" | "finished" | "cancelled";
 export const SECTIONS: readonly { section: Section; label: string }[] = [
   { section: "running", label: "Downloading" }, { section: "queued", label: "Up next" }, { section: "paused", label: "Paused" },
-  { section: "failed", label: "Failed" }, { section: "finished", label: "Finished" },
+  { section: "failed", label: "Failed" }, { section: "finished", label: "Finished" }, { section: "cancelled", label: "Cancelled" },
 ];
-export const sectionOf = ({ state }: DurableJobDto): Section => state === "succeeded" || state === "cancelled" ? "finished" : state as Section;
+export const sectionOf = ({ state }: DurableJobDto): Section => state === "succeeded" ? "finished" : state as Section;
 
 // IDs are decimal strings and may exceed Number.MAX_SAFE_INTEGER.
 const byId = (a: DurableJobDto, b: DurableJobDto) => a.job_id.length - b.job_id.length || (a.job_id < b.job_id ? -1 : a.job_id > b.job_id ? 1 : 0);
@@ -20,10 +20,10 @@ const byTurn = (a: DurableJobDto, b: DurableJobDto) =>
 export type Sections = Record<Section, DurableJobDto[]>;
 /** What is open stands in the order in which it is downloaded. What has ended begins with the latest. */
 export function inSections(jobs: readonly DurableJobDto[]): Sections {
-  const all: Sections = { running: [], queued: [], paused: [], failed: [], finished: [] };
+  const all: Sections = { running: [], queued: [], paused: [], failed: [], finished: [], cancelled: [] };
   for (const job of jobs) all[sectionOf(job)]?.push(job);
   for (const section of ["running", "queued", "paused"] as const) all[section].sort(byTurn);
-  for (const section of ["failed", "finished"] as const) all[section].sort((a, b) => b.updated_at_utc - a.updated_at_utc || byId(b, a));
+  for (const section of ["failed", "finished", "cancelled"] as const) all[section].sort((a, b) => b.updated_at_utc - a.updated_at_utc || byId(b, a));
   return all;
 }
 

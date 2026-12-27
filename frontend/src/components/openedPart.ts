@@ -68,6 +68,8 @@ export function openedPath(query: BrowseQuery): OpenedPart[] {
   return path;
 }
 export const isPinned = (opened: OpenedPart | undefined, part: MemberExpr) => !!opened?.parts.some(other => same(other, part));
+/** Whether a part holds the files of a single sender. */
+export const isOneSender = (part: MemberExpr) => part.node === "leaf" && part.value.op === "eq" && part.value.field === "sender";
 export const isPinnedGroup = (opened: OpenedPart | undefined, group: WithinGroup) => !!opened?.within.some(other => sameGroup(other, group));
 
 export const headingRow = (heading: GroupHeadingDto) => "group:" + JSON.stringify(heading.path);

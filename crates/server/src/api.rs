@@ -1411,12 +1411,14 @@ async fn downloads_list_handler(
                 })
             })
             .collect::<Vec<_>>(),
-        Err(err) => return contract_err_response(err),
+        Err(err) => return unreadable_response(&err, "downloads_error", "The list of downloads"),
     };
     let partials = match state.media_coordinator.storage_root() {
         Some(root) => match FilesystemIntentManager::new(&root, &state.catalog).list_partials() {
             Ok(partials) => partials,
-            Err(err) => return contract_err_response(err),
+            Err(err) => {
+                return unreadable_response(&err, "downloads_error", "The list of downloads");
+            }
         },
         None => Vec::new(),
     };
@@ -1424,7 +1426,7 @@ async fn downloads_list_handler(
         Ok(jobs) => json_ok(
             json!({"local_copies":copies, "partials":partials, "jobs":jobs.into_iter().filter(|j| j.kind == JobKind::FileDownload).collect::<Vec<_>>()}),
         ),
-        Err(err) => contract_err_response(err),
+        Err(err) => unreadable_response(&err, "downloads_error", "The list of downloads"),
     }
 }
 
@@ -2115,12 +2117,9 @@ async fn jobs_list_handler(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
         return auth_error_response(err);
     }
-    let Ok(jobs) = JobStore(&state.catalog).list() else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "jobs_error",
-            "unable to list jobs",
-        );
+    let jobs = match JobStore(&state.catalog).list() {
+        Ok(jobs) => jobs,
+        Err(err) => return unreadable_response(&err, "jobs_error", "The list of jobs"),
     };
     let mut waits = state.jobs_runner.crawl_waits().unwrap_or_else(|err| {
         tracing::warn!(error = %err, "unable to tell what the crawls wait for");
@@ -2229,6 +2228,16 @@ pub(crate) fn json_with_status(status: StatusCode, value: Value) -> Response {
 fn parse_set_id(raw: i64) -> Result<SetId, Response> {
     SetId::new(raw)
         .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "invalid_set_id", "invalid set id"))
+}
+
+/// For a list that the catalog keeps, so that a failure is never blamed on a provider.
+fn unreadable_response(err: &ContractError, code: &str, what: &str) -> Response {
+    let (status, code) = if crate::failure_text::is_catalog_busy(err) {
+        (StatusCode::SERVICE_UNAVAILABLE, "catalog_busy")
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, code)
+    };
+    json_error(status, code, crate::failure_text::unreadable(err, what))
 }
 
 fn contract_err_response(err: ContractError) -> Response {
