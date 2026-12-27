@@ -29,14 +29,19 @@ const FIND_ICONS: Record<FindKind, typeof ImageIcon> = {
   photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon, parts: LayersIcon, identified: TagIcon,
 };
 
+/** Counts of new files, each with the icon of its kind. */
+export function FindCounts({ finds }: { finds: readonly CrawlFind[] }) {
+  return finds.map(({ kind, count, name }) => {
+    const Icon = FIND_ICONS[kind];
+    return <span key={kind} className="crawl-find" title={`${count.toLocaleString()} ${name}`}>
+      <Icon size={16} />{count.toLocaleString()}<span className="visually-hidden"> {name}</span></span>;
+  });
+}
+
 /** What the running crawls found, for the bottom bar. Each icon has its words in a tooltip and for screen readers. */
 export function CrawlFinds({ finds, empty, onOpen }: { finds: readonly CrawlFind[]; empty: string; onOpen: () => void }) {
   if (!finds.length && !empty) return null;
   return <a className="footer-item crawl-finds" href="#groups" onClick={e => { e.preventDefault(); onOpen(); }}>
     {finds.length ? <span className="crawl-finds-label">Found<span className="visually-hidden"> by the running crawls:</span></span> : empty}
-    {finds.map(({ kind, count, name }) => {
-      const Icon = FIND_ICONS[kind];
-      return <span key={kind} className="crawl-find" title={`${count.toLocaleString()} ${name}`}>
-        <Icon size={16} />{count.toLocaleString()}<span className="visually-hidden"> {name}</span></span>;
-    })}</a>;
+    <FindCounts finds={finds} /></a>;
 }

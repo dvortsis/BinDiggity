@@ -10,6 +10,7 @@
 @import "./styles/storage.css";
 @import "./styles/nzb.css";
 @import "./styles/context-menu.css";
+@import "./styles/home.css";
 @import "./styles/skins.css";
 
 :root { --control-border: var(--muted); }
@@ -90,7 +91,6 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   --heading-weight: 750;
   --border-soft: color-mix(in srgb, var(--border) 55%, var(--surface));
 }
-[data-skin="modern"] .home-hero h2 { font-style: normal; font-weight: 750; }
 :is(h1, h2)[tabindex="-1"]:focus:not(:focus-visible) { outline: none; box-shadow: none; }
 
 /* Match the base button's specificity so component and state styles take precedence. */

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { createContext, useEffect, useRef, useState } from "react";
 import type { DurableJobDto } from "../contracts";
 import { headersRead } from "./crawlProgress";
 
@@ -90,5 +90,9 @@ export function useCrawlSpeed(jobs: readonly DurableJobDto[] | null): CrawlSpeed
   return speed;
 }
 
+/** The speed that the top bar measures. A page that shows it too goes on from there, instead of measuring from the start. */
+export const CrawlSpeedContext = createContext<CrawlSpeed>(NO_SPEED);
+
 /** Three digits are enough. More of them would only flicker. */
-export const speedText = (rate: number) => `${Math.round(rate).toLocaleString(undefined, { maximumSignificantDigits: 3 })} headers/s`;
+export const headersPerSecond = (rate: number) => Math.round(rate).toLocaleString(undefined, { maximumSignificantDigits: 3 });
+export const speedText = (rate: number) => `${headersPerSecond(rate)} headers/s`;

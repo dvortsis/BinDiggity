@@ -20,7 +20,7 @@ export function SessionSplash({ message = "Starting." }: { message?: string }) {
 export function SessionConnectionError({ errorMessage, onRetryStatus, busy = false }:
   { errorMessage: string; onRetryStatus: () => void; busy?: boolean }) {
   return <main className="auth-gate auth-layout panel">
-    <img src="/branding/illustrations/08-connection-problem.webp" width="720" height="540" alt="" />
+    <img src="/branding/illustrations/08-connection-problem.webp" width="720" height="470" alt="" />
     <section><h1>BinDiggity</h1><p role="alert">{errorMessage}</p>
       <button disabled={busy} onClick={onRetryStatus}>Try again</button>
     </section>
@@ -35,7 +35,7 @@ export function AuthGate({ mode, busy, errorMessage, onLogin, onBootstrap, onRet
   const [pending, setPending] = useState(false);
   const locked = busy || pending;
   return <main className="auth-gate auth-layout panel">
-    <img src="/branding/illustrations/09-authentication-security.webp" width="720" height="540" alt="" />
+    <img src="/branding/illustrations/09-authentication-security.webp" width="720" height="459" alt="" />
     <section aria-busy={locked}>
     <h1>BinDiggity</h1>
     <p id="auth-help">{docker ? "Sign in with the admin password you set for this server."

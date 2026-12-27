@@ -12,7 +12,7 @@ import type { ViewRefresh } from "./viewRefresh";
 import { JumpButtons } from "./JumpButtons";
 import { isDownloadJob } from "./JobList";
 import { summarizeCrawls } from "./crawlProgress";
-import { speedText, useCrawlSpeed } from "./crawlSpeed";
+import { CrawlSpeedContext, speedText, useCrawlSpeed } from "./crawlSpeed";
 import { CrawlFinds, SpeedLine } from "./CrawlStatus";
 import { lostProviders, outageText } from "./connection";
 import { clearRecentSearches, recentSearches, rememberSearch } from "./recentSearches";
@@ -445,7 +445,7 @@ export function AppShell(props: AppShellProps) {
     </header>
     <nav className="nav-rail" ref={rail} aria-label="Workspace sections" inert={inspectorOverlay}>
       <div className="rail-mascot" aria-hidden="true">
-        <img src="/branding/mascot/rail-mascot.webp" alt="" width="360" height="340" />
+        <img src="/branding/mascot/rail-mascot.webp" alt="" width="400" height="364" />
       </div>
       {([0, 1, 2] as const).map(group => <div className="rail-group" key={group}>
         {WORKSPACE_SECTIONS.filter(s => s.group === group).map(railButton)}</div>)}
@@ -471,7 +471,7 @@ export function AppShell(props: AppShellProps) {
           ? `The catalog is busy with one long write, for ${writingMinutes} ${writingMinutes === 1 ? "minute" : "minutes"} so far. The crawl goes on after that.`
           : `${crawl.quietMinutes < RESTART_MINUTES ? `It is started again by itself after ${RESTART_MINUTES} minutes without news.` : "It is started again by itself soon."} What it read is kept.`}</p>
         {props.onRefreshProviders && !writingMinutes && <button type="button" onClick={props.onRefreshProviders}>Refresh providers</button>}</div>}
-      {props.children}
+      <CrawlSpeedContext.Provider value={speed}>{props.children}</CrawlSpeedContext.Provider>
     </main>
     {!covered && <JumpButtons scroller={main} watch={section} />}
     {inspector && !railOpen && <ResizeHandle className="pane-handle" label="Width of the preview pane" orientation="vertical" direction={-1}
