@@ -13,6 +13,7 @@ import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, Extern
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import type { StartExport } from "./nzbExport";
 import { savedFileEntries, useDownloadLocation } from "./SavedFiles";
+import { openChoices, openEntries, partsOf, type OpenPart, type Part } from "./openedPart";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { normalizePredicateText } from "./queryValidation";
 import { SetDialog, suggestedName, type FilesForSet } from "./SetDialog";
@@ -74,7 +75,6 @@ export function limitTo(query: BrowseQuery, group: Pick<GroupHeadingDto, "key" |
 }
 function short(text: string) { return text.length > 40 ? text.slice(0, 39).trimEnd() + "…" : text; }
 
-const partsOf = (expr: MemberExpr | null) => expr?.node === "and" ? expr.value : expr ? [expr] : [];
 /** Adds a condition to a filter. Another sender, type or day takes the place of the one before, because no file has both. */
 export function withFilter(current: MemberExpr | null, added: MemberExpr): MemberExpr {
   const parts = partsOf(added);
@@ -89,6 +89,8 @@ export interface MenuServices extends FileActionHandlers {
   clicks?: ClickActions;
   onOpenFile?: (how: FileClick, file: FileRowDto, sequence?: readonly FileRowDto[], setId?: DecimalId) => void;
   onOpenSet?: (how: SetClick, set: SetTarget) => void;
+  /** Shows a part of the list on a page of its own. */
+  onOpenPart?: OpenPart;
   /** The kind of files that the list shows. */
   contentType?: ContentType;
   /** Absent where there is no list to filter. */
@@ -102,6 +104,8 @@ interface Selecting { selected: boolean; disabled?: boolean; toggle: () => void 
 export interface FileMenuOptions {
   sequence?: readonly FileRowDto[];
   setId?: DecimalId;
+  /** The groups that hold it in the list, the closest one first. */
+  around?: readonly Part[];
   select?: Selecting;
   /** Entries of the place that opens the menu, such as the buttons of the viewer. */
   extra?: MenuEntries;
@@ -123,6 +127,7 @@ interface ItemMenus {
   collect?: (files: FilesForSet) => void;
   filter?: (expr: MemberExpr) => void;
   openFile?: MenuServices["onOpenFile"];
+  openPart?: OpenPart;
 }
 const nothing = () => {};
 const Menus = createContext<ItemMenus>({ file: nothing, set: nothing, facts: nothing });
@@ -135,7 +140,7 @@ export function ItemMenusProvider({ services, children }: { services: MenuServic
   latest.current = { ...services, downloads };
   const [presetFor, setPresetFor] = useState<FileRowDto | null>(null);
   const [collecting, setCollecting] = useState<FilesForSet | null>(null);
-  const filters = !!services.onFilter, opens = !!services.onOpenFile;
+  const filters = !!services.onFilter, opens = !!services.onOpenFile, parts = !!services.onOpenPart;
   // The menus read the services when they open, so that rows need not be drawn again when a service changes.
   const menus = useMemo<ItemMenus>(() => ({
     file: (event, file, options = {}) => openMenu(event, () => fileEntries(latest.current, file, options, { preset: () => setPresetFor(file), collect: setCollecting }), fileName(file)),
@@ -147,7 +152,8 @@ export function ItemMenusProvider({ services, children }: { services: MenuServic
     collect: setCollecting,
     filter: filters ? expr => latest.current.onFilter?.(expr) : undefined,
     openFile: opens ? (...args) => latest.current.onOpenFile?.(...args) : undefined,
-  }), [filters, opens]);
+    openPart: parts ? (...args) => latest.current.onOpenPart?.(...args) : undefined,
+  }), [filters, opens, parts]);
   return <Menus.Provider value={menus}>{children}
     {collecting && <SetDialog client={services.client} files={collecting} contentType={collecting.contentType ?? services.contentType ?? "photos"} onClose={() => setCollecting(null)} onDone={(id, message, undo) => {
       if (undo) services.onUndoNotice({ message, onUndo: async () => { await undo(); services.onRefresh(); } }); else services.onStatus(message);
@@ -235,6 +241,11 @@ function clickHint<T>(how: T, click: T | undefined, double: T | undefined) {
   return click === how ? "Click" : double === how ? "Double-click" : undefined;
 }
 
+/** A group in the words of a fact, so that the menu does not offer the same twice. */
+function around({ title, steps }: Part) { const step = steps?.at(-1); return step ? `${GROUP_LABELS[step.key]} “${short(title)}”` : title; }
+/** What a fact is called as the title of a page. */
+function factTitle({ kind, label, copy }: Fact) { return kind === "sender" ? senderName(copy!) : copy ?? label; }
+
 /** Everything that can be done with one file. */
 export function fileEntries(services: MenuServices, file: FileRowDto, options: FileMenuOptions,
   dialogs: { preset: () => void; collect: (files: FilesForSet) => void }): MenuEntries {
@@ -250,6 +261,8 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
       !options.opened && open("viewer", "Open in the viewer", PreviewIcon),
       !options.opened && { label: "Open in", icon: ExternalIcon, entries: [open("corner", "A small player in the corner", undefined), open("window", "A separate window", undefined)] },
     ] : []),
+    ...openChoices(services.onOpenPart, [...(options.around ?? []).map(part => ({ label: around(part), part })),
+      ...facts.filter(fact => !options.around?.some(part => around(part) === fact.label)).map(fact => ({ label: fact.label, part: { title: factTitle(fact), expr: fact.expr } }))]),
     "separator", ...savedFileEntries(client, services.downloads ?? null, options.saved),
     "separator", ...(options.extra ?? []), "separator",
     { label: "Download", icon: DownloadIcon, hint: clickHint("download", clicks?.file, clicks?.file_double), run: () => downloadFile(services, file) },
@@ -298,6 +311,7 @@ export function setEntries(services: MenuServices, set: SetTarget, { lead, selec
   };
   return [
     ...(onOpenSet ? [!shown && open("pane", "Show in the preview pane", PanelRightIcon), open("files", "Show its files", FolderIcon), open("viewer", "Open its files in the viewer", PreviewIcon)] : []),
+    ...openEntries(services.onOpenPart, { title: name, set: id, row: "set:" + id }),
     "separator", ...extra, "separator",
     { label: "Download the set", icon: DownloadIcon, run: async () => {
       const ids = await files();

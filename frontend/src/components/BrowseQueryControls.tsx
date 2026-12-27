@@ -9,6 +9,7 @@ import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFi
 import { ignoreKey } from "./interaction";
 import { GROUP_LABELS, groupKeysFor, levelFor, levelInstead, type WithinGroup } from "./grouping";
 import { GroupSort } from "./GroupSort";
+import { allOf, isPinned, isPinnedGroup, partsOf, type OpenedPart } from "./openedPart";
 import { PAGE_SIZES, UNLIMITED } from "./pageSize";
 import { hasPictures, ListThumbnailChoice, type ListThumbnails } from "./listThumbnails";
 import { PillSelect } from "./PillSelect";
@@ -26,10 +27,14 @@ export interface BrowseQuery {
   levels?: ThreadLevelSpec[];
   /** Only files in these groups. A filter cannot name some of them, such as a subject pattern. */
   within?: WithinGroup[];
+  /** Set while a part of a list is shown on a page of its own. */
+  opened?: OpenedPart;
 }
+/** Leaves the part that is opened as it is. */
 export function clearBrowseFilters(query: BrowseQuery): BrowseQuery {
-  return { ...query, phrase: "", branch: null, within: [], ast: { ...query.ast, scope: { scope: "followed_groups" },
-    member_selector: null, set_gate: null, hide_known_incomplete: false, include_singletons_in_sets: true } };
+  const { opened } = query;
+  return { ...query, phrase: "", branch: null, within: opened?.within ?? [], ast: { ...query.ast, scope: opened?.scope ?? { scope: "followed_groups" },
+    member_selector: allOf(opened?.parts ?? []), set_gate: null, hide_known_incomplete: false, include_singletons_in_sets: true } };
 }
 
 export const contentTypes: readonly ContentType[] = ["photos", "videos", "archives", "unidentified"];
@@ -200,12 +205,11 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   function update(patch: Partial<QueryAst>, resetBranch = false) {
     onQueryChange({ ...query, ast: { ...ast, ...patch }, branch: resetBranch ? null : branch });
   }
-  const selectors = ast.member_selector?.node === "and" ? ast.member_selector.value : ast.member_selector ? [ast.member_selector] : [];
-  function setSelectors(parts: MemberExpr[]) {
-    update({ member_selector: !parts.length ? null :
-      // A list of its own keeps a single "and" filter in one piece.
-      parts.length === 1 && parts[0].node !== "and" ? parts[0] : { node: "and", value: parts } });
-  }
+  const { opened } = query;
+  // What makes up the page is its title, and no filter that could be changed here.
+  const selectors = partsOf(ast.member_selector).filter(part => !isPinned(opened, part));
+  const within = (query.within ?? []).filter(group => !isPinnedGroup(opened, group));
+  function setSelectors(parts: MemberExpr[]) { update({ member_selector: allOf([...opened?.parts ?? [], ...parts]) }); }
   function applyTextFilter(expr: MemberExpr, replaced?: MemberExpr) {
     const at = replaced ? selectors.indexOf(replaced) : -1;
     const others = selectors.filter((s, i) => i === at || JSON.stringify(s) !== JSON.stringify(expr));
@@ -248,7 +252,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   const listed = new Set(groups.map(group => group.group_id));
   const savedGroups = ast.scope.scope === "virtual_groups" &&
     (ast.scope.value.length !== listed.size || ast.scope.value.some(id => !listed.has(id))) ? ast.scope.value : null;
-  const chips = !!(phrase || query.within?.length || selectors.length || ast.hide_known_incomplete || branch || (!ownSets && (ast.set_gate || !ast.include_singletons_in_sets)) || ast.scope.scope !== "followed_groups");
+  const chips = !!(phrase || within.length || selectors.length || ast.hide_known_incomplete || branch || (!ownSets && (ast.set_gate || !ast.include_singletons_in_sets)) || (!opened && ast.scope.scope !== "followed_groups"));
   const threaded = presentation === "threaded";
   const thumbnails = presentation === "grid" || presentation === "gallery";
   const ContentIcon = CONTENT_ICONS[ast.content_type];
@@ -316,7 +320,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       <p className="muted">Only files that you previewed or downloaded have these values.</p>
     </fieldset>}
   </>;
-  const scopeControls = <>
+  const scopeControls = !opened && <>
     <PillSelect label="Scope" icon={<GroupsIcon size={16} />} active={ast.scope.scope !== "followed_groups"} value={savedGroups ? "saved_groups" : ast.scope.scope} onChange={chooseScope}>
       {savedGroups && <option value="saved_groups">Saved groups ({savedGroups.map(id => groups.find(g => g.group_id === id)?.group_name ?? "#" + id).join(", ") || "none"})</option>}
       <option value="followed_groups">Followed groups</option>
@@ -375,7 +379,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
         }}>{words}</button>
         <button type="button" aria-label={"Remove " + words} title="Remove" onClick={remove}><CloseIcon size={14} /></button></span>;
     })}
-    {query.within?.map(group => <button type="button" className="chip" key={group.key} aria-label={`Remove ${GROUP_LABELS[group.key]} is ${group.label}`}
+    {within.map(group => <button type="button" className="chip" key={group.key} aria-label={`Remove ${GROUP_LABELS[group.key]} is ${group.label}`}
       onClick={() => onQueryChange({ ...query, within: query.within!.filter(other => other !== group) })}>{GROUP_LABELS[group.key]} is {group.label} <CloseIcon size={14} /></button>)}
     {ast.hide_known_incomplete && <button type="button" className="chip" aria-label="Show incomplete files again" onClick={() => update({ hide_known_incomplete: false })}>Incomplete files hidden <CloseIcon size={14} /></button>}
     {ast.set_gate && !ownSets && <button type="button" className="chip" onClick={() => update({ set_gate: null })} aria-label={"Remove set filter: " + describeSetGate(ast.set_gate)}>{describeSetGate(ast.set_gate)} <CloseIcon size={14} /></button>}

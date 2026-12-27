@@ -22,6 +22,7 @@ import { refreshEntry, type ViewRefresh } from "./viewRefresh";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { filesInGroup, formatBytes, formatDay, formatUtc, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
+import { headingPart, headingRow, openedPath, openEntries, partsAround } from "./openedPart";
 import { suggestedName } from "./SetDialog";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
 import { LoadMore, LongList, useViewportCheck } from "./LongList";
@@ -79,17 +80,19 @@ export interface BrowseViewProps {
   /** Where the tabs and filters go, and whether they are icon menus. Without it they stand above the results. */
   toolbar?: ToolbarPlace;
   onSelectionChange?: (projection: "sets" | "files", ids: readonly DecimalId[]) => void;
+  /** Leaves the page of a part of a list. */
+  onBack?: () => void;
 }
 
 /** Names a query for its selection, which another page size or grouping does not change. */
-export function selectionQueryKey({ levels: _, ...query }: BrowseQuery) {
+export function selectionQueryKey({ levels: _, opened: __, ...query }: BrowseQuery) {
   return JSON.stringify({ ...query, within: query.within ?? [], ast: { ...query.ast, page_size: 0 } });
 }
 
 /** What the list draws: the files and sets, and the headings between them. */
 type Entry = Row | GroupHeadingDto;
 const isHeading = (entry: Entry): entry is GroupHeadingDto => "path" in entry;
-const entryKey = (entry: Entry) => isHeading(entry) ? "group:" + JSON.stringify(entry.path) : rowKey(entry);
+const entryKey = (entry: Entry) => isHeading(entry) ? headingRow(entry) : rowKey(entry);
 
 /** The server names the files of a group up to this number. */
 const MOST_FILES = 100_000;
@@ -197,6 +200,13 @@ export function BrowseView(props: BrowseViewProps) {
   const selectionScope = JSON.stringify([queryKey, selectionKind, props.presentation === "threaded" && allTypes]);
   const lastSelectionScope = useRef(selectionScope);
   const snapshot = queryKey + "/" + policyKey(page.result?.meta);
+  /** What was selected in each list that has a page of one of its parts on top of it. */
+  const covered = useRef<{ scope: string; ids: readonly DecimalId[] }[]>([]);
+  const reported = useRef<{ scope: string; ids: readonly DecimalId[] } | null>(null);
+  const depth = openedPath(query).length, shownDepth = useRef(depth);
+  if (depth > shownDepth.current && reported.current) covered.current[shownDepth.current] = reported.current;
+  useEffect(() => { shownDepth.current = depth; covered.current.length = Math.min(covered.current.length, depth + 1); }, [depth]);
+  const before = covered.current[depth]?.scope === selectionScope ? covered.current[depth].ids : null;
   useEffect(() => {
     if (merged.current?.key === snapshot) merged.current = null;
   }, [snapshot]);
@@ -215,8 +225,12 @@ export function BrowseView(props: BrowseViewProps) {
       <Results key={(props.presentation === "threaded" ? "" : snapshot) + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice}
-        onSelectionChange={(projection, ids) => { lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids); }} collapse={collapse} size={size} rows={hasPictures(query.ast.content_type) ? rows : "none"} manifest={manifest} onManifest={setManifest}
-        initialSelection={merged.current?.key === snapshot ? [merged.current.id] : lastSelectionScope.current === selectionScope ? [...(props.initialSelection ?? [])] : []}
+        onSelectionChange={(projection, ids) => { 
+          lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids);
+          reported.current = { scope: selectionScope, ids };
+          if (ids !== before) delete covered.current[depth];
+        }} collapse={collapse} size={size} rows={hasPictures(query.ast.content_type) ? rows : "none"} manifest={manifest} onManifest={setManifest}
+        initialSelection={merged.current?.key === snapshot ? [merged.current.id] : before ?? (lastSelectionScope.current === selectionScope ? [...(props.initialSelection ?? [])] : [])}
         onMerged={(id, meta) => {
           // The results only start anew, and need the selection back, when a rule names one of the sets.
           const key = queryKey + "/" + policyKey(meta);
@@ -235,7 +249,7 @@ function Results(props: BrowseViewProps & {
   onManifest: (manifest: FrozenManifest | null) => void;
   allTypes: boolean;
   onAllTypesChange: (allTypes: boolean) => void;
-  initialSelection: DecimalId[];
+  initialSelection: readonly DecimalId[];
   onMerged: (id: DecimalId, meta: SelectionResponse["meta"]) => void;
 }) {
   const { client, query, page, presentation, manifest } = props;
@@ -265,7 +279,7 @@ function Results(props: BrowseViewProps & {
     }
     return { items, entries, places: new Map(items.map((row, index) => [row, index])), copies };
   }, [result, props.collapse, statuses, unfolded]);
-  const [selected, setSelected] = useState<DecimalId[]>(props.initialSelection);
+  const [selected, setSelected] = useState<readonly DecimalId[]>(props.initialSelection);
   const [singletons, setSingletons] = useState<DecimalId[]>([]);
   const totalSelected = selected.length + singletons.length;
   const selectedIds = useMemo(() => new Set(selected), [selected]);
@@ -396,7 +410,7 @@ function Results(props: BrowseViewProps & {
     if (isSelected && totalSelected > 1) {
       openMenu(event, selectionEntries({ client, count: totalSelected, fileIds: selectionProjection === "files" ? selected : null, disabled: busy || unready,
         onDownload: () => aside(() => freeze("download_matching")),
-        onPreset: selectionProjection === "files" && typeof client.previewPreset === "function" ? () => setPresetFiles(selected) : undefined,
+        onPreset: selectionProjection === "files" && typeof client.previewPreset === "function" ? () => setPresetFiles([...selected]) : undefined,
         onCollect: menus.collect && collectSelected,
         onExportNzb: exportSelected,
         onExportCsv: selectionProjection === "files" && typeof client.exportFilesCsv === "function" ? () => aside(exportCsv) : undefined,
@@ -405,7 +419,7 @@ function Results(props: BrowseViewProps & {
       return;
     }
     const select = { selected: isSelected, disabled: busy, toggle: () => toggleRow(item) };
-    if ("file_id" in item) menus.file(event, item, { sequence: filesShown(), select, saved: statuses.get(item.file_id)?.saved });
+    if ("file_id" in item) menus.file(event, item, { sequence: filesShown(), select, around: partsAround(result!.items.indexOf(item), result!.headings ?? []), saved: statuses.get(item.file_id)?.saved });
     else menus.set(event, item, { lead, select });
   }
   usePageMenu(target => target.closest(".top-tools, .page-bar") ? [
@@ -466,14 +480,15 @@ function Results(props: BrowseViewProps & {
   }
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
+      const leave = !totalSelected && !!query.opened && !!props.onBack;
       const all = event.key.toLowerCase() === "a" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && presentation !== "threaded" && items.length > 0;
-      if (!all && (event.key !== "Escape" || ignoreKey(event) || event.altKey || event.ctrlKey || event.shiftKey || !totalSelected)) return;
+      if (!all && (event.key !== "Escape" || ignoreKey(event) || event.altKey || event.ctrlKey || event.shiftKey || event.repeat || !(totalSelected || leave))) return;
       if (busy || editableTarget(event.target) || openPopover() || document.querySelector(MODAL_SELECTOR)) return;
       const main = list.current?.closest("main");
       if (!main || main.inert || !(event.target === document || event.target === document.body || main === event.target ||
-        (event.target instanceof Node && list.current?.contains(event.target)))) return;
+        (event.target instanceof Node && (leave && !all ? main : list.current)?.contains(event.target)))) return;
       event.preventDefault();
-      if (all) selectPage(true); else clearSelection();
+      if (all) selectPage(true); else if (leave) props.onBack!(); else clearSelection();
     }
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
@@ -544,12 +559,12 @@ function Results(props: BrowseViewProps & {
   }
   /** Not with `run`: a large export takes a while, and the bar stays usable meanwhile. */
   function exportSelected() {
-    props.onExportNzb(selectionProjection === "files" ? selected : signal => selectedFiles("export_nzb", () => !signal.aborted));
+    props.onExportNzb(selectionProjection === "files" ? [...selected] : signal => selectedFiles("export_nzb", () => !signal.aborted));
   }
   async function exportCsv() {
     props.onStatus(`Exporting the details of ${plural(selected.length, "file")}…`);
     const link = document.createElement("a");
-    link.href = "data:text/csv;charset=utf-8," + encodeURIComponent(await client.exportFilesCsv(selected));
+    link.href = "data:text/csv;charset=utf-8," + encodeURIComponent(await client.exportFilesCsv([...selected]));
     link.download = "bindiggity-files.csv"; link.click();
     props.onStatus(`Exported the details of ${plural(selected.length, "file")}.`);
   }
@@ -559,7 +574,9 @@ function Results(props: BrowseViewProps & {
     const sample = inside && "file_id" in inside && inside.subject_pattern === heading.value ? inside : null;
     const read = () => filesOfGroup(client, query, heading.path, result?.headings);
     const all = marks?.get(headingKey(heading)) === "all";
+    const found = headingPart(heading, result?.headings ?? []);
     menus.facts(event, headingFacts(heading, sample), label, [
+      ...(found ? openEntries(menus.openPart, found.part, found.siblings) : []), "separator",
       heading.set_id !== null && { label: "Show the set in the preview pane", icon: InfoIcon, run: () => props.onInspectSet(heading.set_id!) },
       !heading.single && { label: "Show only this group", icon: FilterIcon, run: () => props.onQueryChange(onlyGroup(query, heading, result?.headings ?? [])) },
       { label: all ? `Clear ${files} from the selection` : `Select ${files}`, icon: all ? CloseIcon : CheckCircleIcon, disabled: busy, run: () => selectHeading(heading, !all) },
@@ -585,7 +602,7 @@ function Results(props: BrowseViewProps & {
         {heading.continued && " · continued"}</span>
       <button type="button" className="icon-button" aria-label={"More actions for group " + label} title="More actions" aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
     </div>;
-    const attrs = { "data-level": heading.path.length, onContextMenu: (event: React.MouseEvent) => headingMenu(event, heading) };
+    const attrs = { "data-level": heading.path.length, "data-group-key": key, onContextMenu: (event: React.MouseEvent) => headingMenu(event, heading) };
     return presentation === "details"
       ? <tr key={key} className="group-row-heading" {...attrs}><th colSpan={2} scope="rowgroup">{title}</th>{COLUMNS.slice(2).map(column => <td key={column.id} className={"col-" + column.id} />)}</tr>
       : <div key={key} role="heading" aria-level={heading.path.length + 2} className="result-group-heading" {...attrs}>{title}</div>;
@@ -671,7 +688,7 @@ function Results(props: BrowseViewProps & {
       </div>
     </article>;
   }
-  const hasConstraints = !!(query.phrase || query.branch || query.ast.member_selector || query.ast.hide_known_incomplete ||
+  const hasConstraints = query.opened ? JSON.stringify(clearBrowseFilters(query)) !== JSON.stringify({ ...query, within: query.within ?? [] }) : !!(query.phrase || query.branch || query.ast.member_selector || query.ast.hide_known_incomplete ||
     query.within?.length || query.ast.set_gate || query.ast.scope.scope !== "followed_groups" || !query.ast.include_singletons_in_sets);
   const onboarding = props.providerCount === 0 && !hasConstraints;
   const noun = query.ast.projection === "sets" ? ["set", "sets"] : ["file", "files"];
@@ -694,13 +711,13 @@ function Results(props: BrowseViewProps & {
       result && !entries.length ? <div className="browse-state">
         <img src={`/branding/illustrations/${hasConstraints ? "07-no-results" : onboarding ? "01-onboarding-welcome" : "06-empty-state"}.webp`}
           alt="" width="720" height="540" />
-        <h2>{hasConstraints ? "No matching results" : onboarding ? "Connect your first provider" : "No catalog results"}</h2>
-        <p>{hasConstraints ? "Try a different search or remove a filter." : onboarding
+        <h2>{hasConstraints ? "No matching results" : query.opened ? "Nothing here any more" : onboarding ? "Connect your first provider" : "No catalog results"}</h2>
+        <p>{hasConstraints ? "Try a different search or remove a filter." : query.opened ? "These files are no longer in the list." : onboarding
           ? "Add a Usenet provider, then follow a group to start indexing." : "Follow a group and crawl it, or import an NZB."}</p>
         <div className="row-inline">
-        {query.ast.scope.scope === "group" && <button onClick={props.onFollowGroup}>Crawl now in Groups</button>}
+        {query.ast.scope.scope === "group" && !query.opened && <button onClick={props.onFollowGroup}>Crawl now in Groups</button>}
         {onboarding && <button className="primary-btn" onClick={props.onProviders}>Add provider</button>}
-        {hasConstraints ? <button type="button" className="primary-btn" onClick={() => props.onQueryChange(clearBrowseFilters(query))}>Clear filters</button> : <>
+        {hasConstraints ? <button type="button" className="primary-btn" onClick={() => props.onQueryChange(clearBrowseFilters(query))}>Clear filters</button> : query.opened ? <button type="button" className="primary-btn" onClick={props.onBack}>Go back</button> : <>
           {!onboarding && <button type="button" className="primary-btn" onClick={props.onFollowGroup}>Follow a group</button>}<button type="button" onClick={props.onImportNzb}>Import NZB</button>
         </>}</div></div> :
       result && <div className="results-list" data-outgoing={outgoing ? "" : undefined} inert={!!outgoing}><div className="result-count">
@@ -740,7 +757,7 @@ function Results(props: BrowseViewProps & {
       {checking && <><span className="muted" role="status">Checking the files…</span><button type="button" className="quiet-btn" onClick={dropQuestion}>Cancel</button></>}
       <button type="button" className="primary-btn" disabled={busy || unready || checking} onClick={() => void aside(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
       {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || unready}
-        aria-label="Download with preset…" title="Download with a preset" onClick={() => setPresetFiles(selected)}>With preset…</button>}
+        aria-label="Download with preset…" title="Download with a preset" onClick={() => setPresetFiles([...selected])}>With preset…</button>}
       {menus.collect && <button type="button" disabled={busy || unready} title="Put the selected files together in a set" onClick={collectSelected}><LayersIcon size={16} />Put in a set…</button>}
       <button type="button" disabled={busy || unready} onClick={exportSelected}>Export NZB</button>
       <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || unready}><MoreIcon size={18} /></button>
