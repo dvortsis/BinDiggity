@@ -19,7 +19,7 @@ Pair every status with its **evidence method**: `Source/spec inspection`, `Rende
 |---|---|---|
 | A CSS rule, token, label, or semantic attribute exists | Source/spec inspection | Assumption from framework defaults |
 | Visual balance, hierarchy, clipping, and composition-to-render match | Rendered visual observation (target widths & supported themes) | Reading JSX/CSS alone |
-| Text, focus or essential boundary contrast | Measured composited foreground/background pair in the affected theme and state | Token name or visual estimate |
+| Text, focus or essential boundary contrast | Measured composited foreground/background pair over actual effective backgrounds (incl. gradients, glass, `backdrop-filter`) in the affected theme and state | Token name, raw transparent `backgroundColor`, or visual estimate |
 | Primary workflow completes end-to-end | Interactive runtime exercise or applicable behavioral test | Static button existence |
 | Keyboard operation, focus order, focus visibility, restoration | Keyboard exercise or applicable interaction test | `aria-*` / `tabIndex` present in source |
 | Screen-reader usability and announcements | Assistive-technology assessment | Automated a11y scanner alone |
@@ -27,6 +27,13 @@ Pair every status with its **evidence method**: `Source/spec inspection`, `Rende
 | Observed defect is resolved | Reinspection at the affected dimensions, states, and interaction path | Editing code without re-checking |
 
 A passing narrow claim cannot establish a broader one. For example, a screenshot can verify a visible recovery button while retry behavior and the announcement remain `Unverified`. Record the missing method or why a check is inapplicable. A defect is `Failed` even if its existence is well documented.
+
+#### Measurement & evidence guardrails
+
+1. **Composited contrast over gradients/blur:** Raw DOM `backgroundColor` often reports `rgba(0,0,0,0)` or flat fallbacks over CSS gradients, glass, or `backdrop-filter`. Verify contrast via composited rendered pixel sampling in each affected theme and state.
+2. **Modal/scrim occlusion separation:** When an automated pixel/contrast scan runs while a modal, viewer, or command palette is open, exclude genuinely occluded inactive background nodes behind the backdrop scrim (which generate false-positive contrast failures), verify active foreground text inside the overlay separately, and still verify the underlying page in its normal active state.
+3. **Estimated paths vs. executed tests:** Clearly qualify manually estimated click counts or static walkthrough notes as *estimated interaction paths* (an evidence qualification, not a new verification status) unless an automated or interactive test actually executes and asserts every step.
+4. **Latency, stability & async claims:** Require recorded idle/busy timing measurements for feedback latency, like-for-like before/after anchor comparisons for docked-inspector stability, and exercised stale, reordered, cancelled, failed, and completed states for async status synchronization.
 
 For analytical work, report each metric and interaction separately. An independently observed mismatch is `Failed` for accuracy and `Known discrepancy` analytically. Missing authoritative data leaves accuracy `Unverified` and reconciliation `Blocked`. Lead with material discrepancies, then critical blocks, partial coverage and all remaining exceptions. Reserve `Validated` for complete reconciliation of every required check. Visual approval cannot change numerical status.
 
@@ -78,6 +85,13 @@ Record the observation before opening the design rationale. Example at a narrow 
 | **Redundant chrome / action clusters** | Same title, nav link, or Save action repeated in header, sidebar, card, and footer | Ambiguous authority and bloated vertical height | Keep one clear location per primary action and unmistakable current navigation state |
 | **Unrecoverable truncation** | Crucial names, IDs, amounts, or error messages cut with `...` and no expansion | Users cannot distinguish records or verify exact values | Allow sensible wrapping, full-value detail/popover/drawer, or intentional horizontal scroll |
 | **Pretty empty state hiding missing workflow** | Polished illustration masking an unimplemented action or failed fetch | Users get stuck with no recovery path | Distinguish first-use, no-results, no-permission, and error; always offer one concrete recovery/next action |
+| **Partial-theme chrome leak** | Top or bottom status bar stays dark inside light mode (still passes WCAG contrast) | Looks unpolished or stuck between themes; blurs active surface hierarchy | Bind every persistent shell region to semantic theme polarity tokens (or explicitly declare intentional inversion in the product DS) |
+| **Jittery metric baseline** | Row numbers jump vertically whenever an optional delta (`+14`) appears underneath | Breaks horizontal scanning across dense multi-column rows | Anchor primary values to a shared top or first-baseline track; reserve optional sub-lines below |
+| **Conflicting dual-scope progress** | Batch `%` and cumulative `%` sit unlabeled side by side (`49%` vs. `81.5%`) | Appears contradictory and undermines trust in displayed progress | Label and visually separate batch vs. total progress scopes consistently across rows |
+| **Orphaned / stuck overlay** | Context menu or submenu stays visible after `Escape`, navigation, or opening a modal | Blocks subsequent views and obscures destructive confirmations | Single overlay owner keyed to stable context/origin; dismiss obsolete menu chains synchronously |
+| **Redundant / missing tooltips** | Rounded numbers or disabled buttons lack context; visible text buttons echo their own label | Users cannot verify exact values or disabled reasons; hover noise adds clutter | Map tooltips to supplemental context (exact value, breakdown, status meaning, disabled reason with persistent accessible text) |
+| **Stale async footer status** | Footer still reads `"Queued <item>"` after the job already shows finished | Forces manual cross-checking and erodes confidence in real-time feedback | Key footer acknowledgements by operation ID + revision; replace immediately on terminal state without auto-clearing unresolved errors |
+| **Unmeasured background lag** | Visible feedback becomes delayed under background work, or responsiveness claims lack idle/busy measurements | Users repeat actions or lose confidence that input registered | Measure initial feedback under representative idle and busy conditions against the applicable budget, provide immediate acknowledgement where feasible, and add action-specific repeated-activation guards |
 
 ## Review report structure example
 

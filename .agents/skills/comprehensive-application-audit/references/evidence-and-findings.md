@@ -22,20 +22,28 @@ Record repository-relative file paths, symbols and line ranges where available, 
 
 Assign one class per indexed observation. Classify each finding's principal claim separately. Link the precise observation that supports an E1, E2 or E3 claim at that class. An E1 timeout supports a reproduced symptom. A proposed locking cause may still be E4. A specification can establish the expectation at E3 while runtime enforcement remains unknown. E5 alone cannot establish a defect. Record which obligation each observation addresses. Never upgrade a claim by taking the strongest class anywhere in its links.
 
+For UI journeys and representative checks, keep claims proportional to what was actually exercised: direct route/handler inspection supports `E2` for structure only; manually estimated interaction counts or static walkthrough notes are qualified estimates (at most `E4` for actual interaction counts, never `E1`); partial runtime checks support `E1` strictly for observed steps and outcomes; and representative sweeps (e.g., sampled secondary themes) must record the tested population, sample rationale, observed combinations, and untested material combinations. A risk-based representative sweep can satisfy a genuinely representative obligation without automatic downgrade to `partial`, whereas an exhaustive gate requires exhaustive evidence or an explicit gap.
+
 ### Disproof gate
 
 Challenge every P0/P1 finding, major recommendation, consequential positive assurance (including high-consequence `reviewed_clear` and `ready`) and material `not_applicable` exclusion. Record the obligation and authoritative expectation, paths and environments examined, supporting evidence, strongest plausible counterexample, existing mitigations, contrary evidence, unexamined boundaries, reviewer and outcome. Separate observed symptom, inferred mechanism, preconditions and impact. Check alternate entry points and exceptions before declaring a control universal or absent.
 
 For example, an isolated stub intentionally deferred beyond this milestone is planned work. Trace whether it can actually ship or affect current data before assigning severity. Narrow or withdraw unsupported claims, disclose unresolved checks and escalate material uncertainty. Reconcile all obligations before either fully reviewed disposition or a ready verdict.
 
+Common false-positive counterchecks:
+- **Contrast & occlusion:** Confirm a flagged node is genuinely active and visible (not dimmed behind an open modal/scrim), establish the rendered composited background over gradients/transparency/blur, and inspect the underlying page separately in its active state.
+- **Shell polarity:** Compare persistent chrome against the approved appearance contract (accounting for intentional inversions); a passing contrast ratio alone cannot establish mode-polarity coherence.
+- **Progress & stalls:** Establish an authoritative stall state or meaningful elapsed observation window; a single zero-delta sample supports only that observation.
+- **Error-layer attribution & disclosure:** Verify the actual failing layer before blaming a remote service or network (distinguishing local storage, decoding/parsing, transport, authorization, and service failures), and confirm collapsed technical disclosures redact secrets and sensitive values.
+
 ### 5.2 Test and performance rules
 
 - Record a safe reproducible command with placeholders for secrets, working directory, baseline revision, tool and dependency versions, synthetic fixture or seed, environment, date, exit status and sanitized output locator. Include setup, isolation, side effects and cleanup requirements. Describe sensitive or unsafe steps without publishing payloads, credentials, private URLs or personal data. Mark omissions and their effect on reproducibility.
 - Distinguish a test that passed, failed, skipped, was not run, or was blocked. A passing build is not proof of all functionality, and a passing test suite is not proof of security or full coverage.
-- For performance claims, document workload, dataset distribution and size, hardware, cache state, concurrency, durability/security configuration, warmup and repetitions. Compare equivalent conditions and report relevant latency percentiles, throughput and resource usage. Avoid claims of superiority based solely on library documentation or popularity.
+- For performance claims, document workload, dataset distribution and size, hardware, cache state, concurrency, durability/security configuration, warmup and repetitions. Compare equivalent conditions and report relevant latency percentiles, throughput and resource usage. For interactive responsiveness, compare idle against representative concurrent background load, separate initial visible acknowledgement from operation completion, and exercise relevant rapid repeated activations. Avoid claims of superiority based solely on library documentation or popularity.
 - For reliability, distinguish process termination from operating-system crash and power loss. Do not extrapolate one test to a stronger guarantee. Use isolated fault injection only when authorized.
 - For security, prefer safe static analysis and bounded local verification. Do not disclose exploit payloads or secrets in a general report; describe risk and remediation with sufficient evidence.
-- For accessibility and usability, combine applicable automated checks with task-based and keyboard/assistive-technology checks where feasible. Automated tests alone do not establish conformance.
+- For accessibility and usability, combine applicable automated checks with task-based and keyboard/assistive-technology checks where feasible. Check desktop OS display scaling separately from browser zoom and verify composited contrast over translucent or gradient surfaces. Automated tests alone do not establish conformance.
 - For dependencies, distinguish documented capability, actual integration feasibility, license compatibility, maintenance evidence and measured performance. Recommend additions/replacements only if benefits justify cost and risks.
 
 ## Canonical enum table

@@ -14,7 +14,9 @@ Apply a prompt only when the feature or boundary exists or is planned within sco
 | Personal or sensitive data | 06, 07, 23, 39 | Trace purpose, minimization, consent where applicable, retention, access, export and deletion across replicas, logs, backups and processors. |
 | Abuse or resource exhaustion | 07, 19, 20, 38 | Check per-principal limits, expensive inputs, concurrency, backpressure and spend caps. Use existing evidence or authorized isolated tests. |
 | Operational readiness | 25, 26, 35, 37, 40 | Connect service objectives to alerts, on-call ownership, runbooks, incident learning, restore drills, rollback and measured recovery. |
-| Async work, retries or replay | 06, 22, 24, 25, 41 | Trace idempotency keys and retention, ordering, duplicate delivery, partial commits, poison messages and reconciliation of external effects. |
+| Async work, retries or replay | 06, 13, 22, 24, 25, 35, 41 | Trace idempotency keys and retention, ordering, duplicate delivery, partial commits, poison messages and reconciliation of external effects. Correlate authoritative operation state with user-facing status, cancellation versus completion separation, failing-layer attribution and redacted diagnostics. |
+| Interactive surfaces, overlays or selectable themes | 11, 12, 13 | Check critical journeys and active surfaces across material viewport, desktop display-scaling (distinct from browser zoom), and appearance combinations. Verify rendered/composited contrast, overlay visibility and intended shell polarity. Record sampled and untested combinations. |
+| Interactive work under background load | 11, 16, 18, 24 | Compare initial visible acknowledgement against operation completion under equivalent idle and busy conditions. Exercise relevant rapid repeated activations and check resulting state and side effects. |
 
 ## Synthesis dependencies
 

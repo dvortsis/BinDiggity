@@ -47,6 +47,13 @@ Apply decisions in this order:
 - Transitions must handle rapid toggling, repeated clicks, and cancellation cleanly (interrupt in place rather than queuing stuck animations).
 - Hover, `focus-visible`, active (e.g., subtle `scale(0.98)` when appropriate), loading, and state transitions should reinforce state changes cleanly.
 - Do **not** reanimate an entire dashboard, list, or page after minor filter, sort, edit, or background refresh updates.
+- **Active-progress motion vs. distinct static states:** Subtle continuous animation (such as a low-contrast shimmer or sweep) is justified on progress indicators **only while work is genuinely active**. Keep all non-moving states completely still and visually distinguishable from one another without relying on color alone:
+  - **Determinate active:** subtle moving indicator + truthful measurable progress/rate.
+  - **Indeterminate active:** clear running indicator + active status label without inventing fake percentages.
+  - **Paused:** static bar/indicator + distinct neutral/amber pattern or pause icon + `"Paused"` label.
+  - **Stopped:** static muted/partial track + stop marker + `"Stopped"` label.
+  - **Stalled:** established by an authoritative stall state or meaningful elapsed-time threshold (not a single zero-delta sample) — static track + warning indicator/icon + elapsed stall duration + `"Stalled"` label.
+  - **Completed / cancelled / failed:** static presentation tailored to the outcome (quiet muted text where routine completion needs no emphasis; clear distinct indicators for cancellation or failure).
 
 Update expanded/selected state and focus with the logical action. On close, prevent interaction with an exiting visual copy. Cancel obsolete completion handlers if the user reopens it. Avoid making cleanup, navigation or focus restoration depend solely on `transitionend`, which may never fire after cancellation or with zero duration. Test open → close → reopen while tabbing and repeat with motion disabled.
 
@@ -55,14 +62,15 @@ Update expanded/selected state and focus with the logical action. On close, prev
 - Prefer GPU-composited `transform` and `opacity` properties.
 - Avoid animating layout-triggering properties (`top`, `left`, `width`, `height`) when an equivalent transform works.
 - Prevent layout shift and expensive reflow; apply `will-change` sparingly and only while actively animating.
+- **Concurrent animation cost & offscreen suspension:** For continuous progress motion, favor compositor-friendly properties (`transform`, `opacity`), suspend visual animation cleanly when rows leave the viewport or leave the active state (without stopping or discarding authoritative background progress), and measure frame timing/CPU overhead with many concurrent active rows to verify scrolling and input responsiveness remain smooth rather than assuming compositor properties are free.
 
 ## Reduced motion and motion safety
 
 - Honor `prefers-reduced-motion: reduce` with an immediate or substantially reduced variant that preserves meaning and full functionality.
-- Provide pause, stop or hide controls for applicable automatic movement, and a way to control nonessential auto-updates. Preserve progress text when removing a spinner.
+- Provide pause, stop or hide controls for applicable automatic movement, and a way to control nonessential auto-updates. Preserve progress text when removing a spinner, and under `prefers-reduced-motion: reduce` render a static progress track with clear active status text and icon.
 - Avoid gratuitous continuous motion, scroll-jacking, parallax, or decorative "look alive" loops without a clear task or communication benefit.
 - *(Note: aesthetic prohibitions such as no gradients belong to active visual-style skills like `minimalist-visual-style`, not motion safety.)*
 
 ## Review checklist
 
-Verify purpose, duration/easing coherence, immediate content availability (no delayed-mount reveal or invisible focusable controls), capped stagger delay, clean interruption, no reanimation on routine updates, `prefers-reduced-motion` parity, compositor performance, and absence of gratuitous continuous motion.
+Verify purpose, duration/easing coherence, immediate content availability (no delayed-mount reveal or invisible focusable controls), capped stagger delay, clean interruption, no reanimation on routine updates, active-only progress motion stopping immediately on pause/stop/stall/terminal states (with truthful determinate vs. indeterminate states and non-moving state distinction without color alone), offscreen suspension and measured concurrent animation cost, `prefers-reduced-motion` parity, compositor performance, and absence of gratuitous continuous motion.

@@ -52,7 +52,8 @@ Any implementation — whether Tremor, Recharts, Visx, ECharts, Vega, D3, or cus
 - accessible chart region name, concise key-takeaway summary, and structured exact-value equivalent (table or text list);
 - contextual error state keeping title/context visible with a recovery action (never fake zeros);
 - responsive adaptation preserving interpretation without shrunk unreadable text;
-- non-hover access to essential values for keyboard and touch users.
+- non-hover access to essential values for keyboard and touch users;
+- for live/streaming sparklines, specify sampling and redraw cadence, gap/stall handling, disclosed smoothing, scale stability, and endpoint-to-readout parity; label concurrent progress scopes separately and preserve their denominators.
 
 Record the field-to-encoding map, aggregation, domain, order, interaction scope and fallback representation. Keep the installed renderer when it can express the specification. After implementation reconcile marks with source calculations, labels and tooltips with marks, totals with peer KPIs/tables, and selected states with independently computed subsets. Use `design-review` for rendered QA separately.
 
@@ -62,7 +63,7 @@ Consult references and companions non-recursively — load only what the active 
 
 | Trigger | Read / Consult | Required result | Fallback when unavailable |
 |---|---|---|---|
-| Selecting/critiquing a chart, configuring axes/labels/legends/tooltips/annotations/formatting, or reviewing an existing chart | `references/chart-selection-and-craft.md` | Defensible chart choice, full safeguard compliance, and structured critique output | Apply core workflow and handoff checklist inline above |
+| Selecting/critiquing a chart, configuring axes/labels/legends/tooltips/annotations/formatting, streaming sparklines, dual-scope progress, or reviewing an existing chart | `references/chart-selection-and-craft.md` | Defensible chart choice, full safeguard compliance, and structured critique output | Apply core workflow and handoff checklist inline above |
 | Multi-chart dashboard narrative, filters, parameters, or linked interactions | `dashboard-storytelling` | Archetype, reading order, and interaction data contract | Keep one question per visual and label shared scope clearly |
 | Implementing in Tremor | `data-visualization-design` | Version-verified Tremor implementation honoring this spec | Follow the renderer-neutral handoff checklist above |
 | Reconciling marks/totals to source data | `analytics-validation` | Independent calculation & reconciliation outcomes | State explicitly that numerical accuracy is `Unverified` |
