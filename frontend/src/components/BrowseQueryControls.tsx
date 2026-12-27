@@ -2,6 +2,7 @@ import { useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, GalleryIcon, ThreadedIcon, FilterIcon, LayersIcon,
   UserIcon, CountsIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon, RefreshIcon, NzbIcon } from "./Icons";
+import { together, useBuildRule } from "./ruleStart";
 import type { ViewRefresh } from "./viewRefresh";
 import type { ApiClient } from "../api";
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
@@ -330,6 +331,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
       <p className="muted">Only files that you previewed or downloaded have these values.</p>
     </fieldset>}
   </>;
+  const buildRule = useBuildRule();
   const scopeControls = !opened && <>
     <PillSelect label="Scope" icon={<GroupsIcon size={16} />} active={ast.scope.scope !== "followed_groups"} value={savedGroups ? "saved_groups" : ast.scope.scope} onChange={chooseScope}>
       {savedGroups && <option value="saved_groups">Saved groups ({savedGroups.map(id => groups.find(g => g.group_id === id)?.group_name ?? "#" + id).join(", ") || "none"})</option>}
@@ -374,6 +376,10 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
   </>;
   const sortTitle = threaded || levels.length ? "Sort files" : "Sort";
   const sortEditor = <SortEditor mediaFields={mediaFields} keys={ast.sort_keys} onChange={sort_keys => update({ sort_keys })} />;
+  // What a rule can say too. Files that are left out because they are incomplete, and sets, are only about the list.
+  const phraseText = phrase.trim();
+  const ruleExpr = chips ? together("and", [...selectors, branch, !!phraseText && { node: "or", value: [{ node: "leaf", value: { op: "contains", field: "subject", value: phraseText.toLowerCase() } },
+    { node: "leaf", value: { op: "matches", field: "filename", value: phraseText.replace(/[*?\\]/g, "\\$&") } }] }]) : null;
   const appliedFilters = chips && <div className="filter-chips" aria-label="Applied filters" role="group">
     {phrase && <button type="button" className="chip" aria-label={"Remove search " + phrase} onClick={() => onQueryChange({ ...query, phrase: "" })}>“{phrase}” <CloseIcon size={14} /></button>}
     {selectors.map((s, i) => {
@@ -395,6 +401,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
     {!ast.include_singletons_in_sets && !ownSets && <button type="button" className="chip" aria-label="Include files that belong to no sequence" onClick={() => update({ include_singletons_in_sets: true })}>Only sequences <CloseIcon size={14} /></button>}
     {branch && <button type="button" className="chip" aria-label={"Remove category " + describe(branch)} onClick={() => onQueryChange({ ...query, branch: null })}>{describe(branch)} <CloseIcon size={14} /></button>}
     <button type="button" className="link-button" onClick={() => onQueryChange(clearBrowseFilters(query))}>Clear all</button>
+    {buildRule && ruleExpr && <button type="button" className="link-button" title="Opens the rule builder with these filters, to hide, block or protect such files" onClick={() => buildRule({ axis: "hide", expr: ruleExpr, contentType: ast.content_type })}>Make a rule…</button>}
   </div>;
 
   if (toolbar?.collapsed) return toolbar.top && createPortal(<div className="icon-menus" role="group" aria-label="Browse controls">

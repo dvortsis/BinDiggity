@@ -176,6 +176,18 @@ describe("PRD-011 / AID-037 workspace accessibility", () => {
     expect(host.textContent).not.toContain("schmoozeNET");
   });
 
+  it("names the controls of the rule builder with a part of every kind", async () => {
+    await mount();
+    const main = await sectionPage("Rules");
+    const press = (name: string) => act(async () => [...main.querySelectorAll("button")].find(b => b.textContent!.trim() === name)!.click());
+    await press("New rule");
+    auditControls(host);
+    for (const block of main.querySelectorAll<HTMLButtonElement>(".rule-block")) await act(async () => block.click());
+    expect(main.querySelectorAll(".rule-part, .rule-group")).toHaveLength(main.querySelectorAll(".rule-block").length);
+    await press("Leave out a file");
+    auditControls(host);
+  });
+
   it("opens About from the navigation and names its controls", async () => {
     await mount();
     const main = await sectionPage("About");

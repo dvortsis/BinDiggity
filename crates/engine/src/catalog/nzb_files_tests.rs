@@ -43,11 +43,8 @@ fn search(content_type: ContentType, selector: Option<&str>) -> String {
 
 /// A catalog that went through every migration up to 21.
 fn version_21(dir: &Path) -> Connection {
-    let mut handle = crate::catalog::open_contained_catalog(dir).unwrap();
-    SqliteCatalog::upgrade_to(&mut handle.conn, 21, || Ok(u64::MAX)).unwrap();
-    handle
-        .conn
-        .execute_batch(
+    let db = SqliteCatalog::make_older(dir, 21);
+    db.execute_batch(
             "INSERT INTO provider_endpoints(endpoint_id,name,host,port,tls_mode,role,max_connections)
              VALUES(1,'sim','127.0.0.1',563,'implicit_tls','primary',4);
              INSERT INTO newsgroups(group_id,group_name,followed) VALUES(1,'alt.binaries.test',1);
@@ -56,9 +53,7 @@ fn version_21(dir: &Path) -> Connection {
         )
         .unwrap();
     for (id, kind, name, extension) in FILES {
-        handle
-            .conn
-            .execute_batch(&format!(
+        db.execute_batch(&format!(
                 "INSERT INTO articles(article_id,message_id,raw_subject) VALUES({id},'<{id}@t>','{name}');
                  INSERT INTO article_locations(article_id,epoch_id,article_number,observed_at_utc)
                  VALUES({id},1,{id},0);
@@ -71,7 +66,7 @@ fn version_21(dir: &Path) -> Connection {
             ))
             .unwrap();
     }
-    handle.conn
+    db
 }
 
 fn schema_version(db: &Connection) -> i64 {

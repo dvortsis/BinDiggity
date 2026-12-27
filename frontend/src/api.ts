@@ -143,6 +143,16 @@ export interface CategoryPolicyRequest {
   delete_local_copies?: boolean;
 }
 
+export interface PolicyRequest {
+  axis: PolicyAxis;
+  target_kind: string;
+  target_id: DecimalId | null;
+  predicate_json?: string | null;
+  enabled?: boolean;
+  /** All exceptions of the rule. Without a list a changed rule keeps those that it has. */
+  exceptions?: { target_kind: string; target_id: DecimalId }[];
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -322,8 +332,8 @@ export class ApiClient {
   }
 
   /** Senders whose name or address contains the text, for someone who is typing it. */
-  async findSenders(containing: string, content_type: ContentType, signal?: AbortSignal): Promise<string[]> {
-    const { senders } = await this.request<{ senders: string[] }>("GET", "/api/v1/senders?" + new URLSearchParams({ containing, content_type }), undefined, signal);
+  async findSenders(containing: string, content_type: ContentType | null, signal?: AbortSignal): Promise<string[]> {
+    const { senders } = await this.request<{ senders: string[] }>("GET", "/api/v1/senders?" + new URLSearchParams({ containing, ...(content_type && { content_type }) }), undefined, signal);
     return senders;
   }
 
@@ -785,35 +795,17 @@ export class ApiClient {
     return this.request("POST", "/api/v1/categories/delete/execute", req);
   }
 
-  createPolicy(rule: {
-    axis: PolicyAxis;
-    target_kind: string;
-    target_id: DecimalId | null;
-    predicate_json?: string | null;
-    enabled?: boolean;
-  }): Promise<{ rule: PolicyRuleDto; meta: QueryPublicationMeta }> {
-    return this.request("POST", "/api/v1/policies", {
-      axis: rule.axis,
-      target_kind: rule.target_kind,
-      target_id: rule.target_id,
-      predicate_json: rule.predicate_json ?? null,
-      enabled: rule.enabled ?? true,
-    });
+  createPolicy(rule: PolicyRequest): Promise<{ rule: PolicyRuleDto; meta: QueryPublicationMeta }> {
+    return this.request("POST", "/api/v1/policies", { predicate_json: null, enabled: true, ...rule });
+  }
+
+  /** Changes a rule and its exceptions in one step. Rejects with 409 when the rule is no longer at `rule_revision`. */
+  updatePolicy(ruleId: number, rule: PolicyRequest & { rule_revision: number }): Promise<{ rule: PolicyRuleDto; meta: QueryPublicationMeta }> {
+    return this.request("PUT", `/api/v1/policies/${encodeURIComponent(ruleId)}`, rule);
   }
 
   togglePolicy(ruleId: number, enabled: boolean): Promise<{ rule: PolicyRuleDto; meta: QueryPublicationMeta }> {
     return this.request("POST", `/api/v1/policies/${encodeURIComponent(ruleId)}/toggle`, { enabled });
-  }
-
-  addPolicyException(
-    ruleId: number,
-    targetKind: string,
-    targetId: DecimalId,
-  ): Promise<{ exception: PolicyExceptionDto; meta: QueryPublicationMeta }> {
-    return this.request("POST", `/api/v1/policies/${encodeURIComponent(ruleId)}/exceptions`, {
-      target_kind: targetKind,
-      target_id: targetId,
-    });
   }
 
   getAbout(): Promise<AboutDto> {

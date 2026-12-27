@@ -872,7 +872,7 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
     assert!(extensions.pending && !extensions.facets[0].buckets.is_empty());
     let types = facets(&[FacetDimension::ContentType]);
     let about = cat.browse_facets(&types, few).unwrap();
-    assert!(about.pending && about.facets[0].buckets.len() == 4);
+    assert!(about.pending && about.facets[0].buckets.len() == 5);
     // One newsgroup without rules needs no count at all.
     let one = FacetQueryRequest {
         scope: QueryScope::Group(groups[0]),

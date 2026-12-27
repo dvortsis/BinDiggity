@@ -809,6 +809,7 @@ async fn authenticates_before_extracting_phase_five_requests() {
     for (method, path) in [
         ("GET", "policies"),
         ("POST", "policies"),
+        ("PUT", "policies/invalid"),
         ("POST", "policies/invalid/toggle"),
         ("POST", "policies/invalid/exceptions"),
         ("DELETE", "downloads/invalid"),
@@ -1495,6 +1496,55 @@ async fn archive_passwords_are_kept_found_and_removed() {
     let block = json!({"axis":"block","target_kind":"logical_file","target_id":"1"});
     c.api("POST", "policies", Some(block), 200).await;
     c.api("GET", path, None, 403).await;
+}
+
+#[tokio::test]
+async fn a_changed_rule_never_deletes_the_download_that_it_leaves_out() {
+    let f = fixture().await;
+    let c = &f.client;
+    let job = c.api("POST", "jobs", Some(f.crawl.clone()), 201).await["job_id"].clone();
+    c.succeeded(&job).await;
+    let id = files(c).await[0]["file_id"].clone();
+    let download = json!({"file_id":id,"dest_rel_path":"kept.jpg"});
+    let job = c.api("POST", "downloads", Some(download), 201).await;
+    c.succeeded(&job["jobs"][0]["job_id"]).await;
+    set_switch(c, "auto_delete_on_block", true).await;
+    let kept = f.root.path().join("downloads/kept.jpg");
+    let shown = async || files(c).await.iter().any(|r| r["file_id"] == id);
+
+    // Everything is blocked, except this file.
+    let everything = json!({"node":"and","value":[]}).to_string();
+    let mut rule = json!({"axis":"block","target_kind":"predicate","target_id":null,"predicate_json":everything,
+        "exceptions":[{"target_kind":"logical_file","target_id":id}]});
+    let made = c.api("POST", "policies", Some(rule.clone()), 200).await["rule"].clone();
+    assert!(shown().await && files(c).await.len() == 1 && kept.exists());
+
+    // A change leaves the exceptions out of account unless it lists them.
+    let path = format!("policies/{}", made["rule_id"]);
+    rule.as_object_mut().unwrap().remove("exceptions");
+    rule["axis"] = json!("hide");
+    rule["rule_revision"] = made["rule_revision"].clone();
+    let changed = c.api("PUT", &path, Some(rule.clone()), 200).await["rule"].clone();
+    assert_eq!(
+        (
+            &changed["rule_id"],
+            &changed["axis"],
+            &changed["rule_revision"]
+        ),
+        (&made["rule_id"], &json!("hide"), &json!(2))
+    );
+    assert!(shown().await && kept.exists());
+
+    // Another window has changed the rule since.
+    c.api("PUT", &path, Some(rule.clone()), 409).await;
+    rule["rule_revision"] = json!(2);
+    rule["axis"] = json!("block");
+    rule["exceptions"] = json!([]);
+    c.api("PUT", &path, Some(rule), 200).await;
+    assert!(!shown().await && !kept.exists());
+    let rules = c.api("GET", "policies", None, 200).await;
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1);
+    assert!(rules["exceptions"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

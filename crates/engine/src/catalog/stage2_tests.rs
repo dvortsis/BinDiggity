@@ -191,7 +191,8 @@ fn contextual_siblings_keep_independent_constraints_and_literal_search() {
             (Some("archives"), 1),
             (Some("photos"), 1),
             (Some("unidentified"), 1),
-            (Some("videos"), 1)
+            (Some("videos"), 1),
+            (Some("nzb"), 0),
         ]
     );
     assert_eq!(

@@ -96,3 +96,6 @@ export const MaximizeIcon = icon("M3 7.5V3h4.5 M12.5 3H17v4.5 M17 12.5V17h-4.5 M
 export const MinimizeIcon = icon("M7.5 3v4.5H3 M17 7.5h-4.5V3 M12.5 17v-4.5H17 M3 12.5h4.5V17");
 export const DockIcon = icon("M2.5 3.5h15v13h-15z M10.5 10h5v4.5h-5z");
 export const SlideshowIcon = icon("M2.5 4h15v10h-15z M8.5 6.7v4.6l3.8-2.3z M7 17h6");
+export const GripIcon = icon("M7 5h.1 M7 10h.1 M7 15h.1 M13 5h.1 M13 10h.1 M13 15h.1");
+export const UndoIcon = icon("M7 4 3 8l4 4 M3 8h9a4.5 4.5 0 0 1 0 9H8");
+export const RedoIcon = icon("m13 4 4 4-4 4 M17 8H8a4.5 4.5 0 0 0 0 9h4");

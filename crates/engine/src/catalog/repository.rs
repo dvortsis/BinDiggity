@@ -913,8 +913,16 @@ impl SqliteCatalog {
         Self::upgrade_to(conn, i64::MAX, free_bytes)
     }
 
+    /// A new catalog as it was after the migration `version`.
+    #[cfg(test)]
+    pub(crate) fn make_older(catalog_dir: &Path, version: i64) -> Connection {
+        let mut handle = super::open_contained_catalog(catalog_dir).unwrap();
+        Self::upgrade_to(&mut handle.conn, version, || Ok(u64::MAX)).unwrap();
+        handle.conn
+    }
+
     /// `last` is the last migration to run, so that tests can make an older catalog.
-    pub(super) fn upgrade_to(
+    fn upgrade_to(
         conn: &mut Connection,
         last: i64,
         free_bytes: impl FnOnce() -> Result<u64, ContractError>,
