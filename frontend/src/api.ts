@@ -960,8 +960,9 @@ export class ApiClient {
 
   // ---- Phase 5: storage & backups ----
 
-  getStorageDiagnostics(): Promise<StorageDiagnosticsDto> {
-    return this.request("GET", "/api/v1/storage/diagnostics");
+  /** With `follow`, it hears of the measurement that goes on, and starts no other. */
+  getStorageDiagnostics(follow = false): Promise<StorageDiagnosticsDto> {
+    return this.request("GET", "/api/v1/storage/diagnostics" + (follow ? "?follow=true" : ""));
   }
 
   planPrune(criteria: PruneCriteria, signal?: AbortSignal): Promise<PrunePlanDto> {
@@ -1005,7 +1006,7 @@ export class ApiClient {
     return this.request("GET", "/api/v1/backups");
   }
 
-  createBackup(tier: BackupTier): Promise<{ receipt: BackupReceiptDto }> {
+  createBackup(tier: BackupTier): Promise<{ receipt: BackupReceiptDto } | HandedOver> {
     return this.request("POST", "/api/v1/backups", { tier });
   }
 

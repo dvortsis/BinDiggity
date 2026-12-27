@@ -402,6 +402,7 @@ fn create_with_capture_hook(
         &reader,
         &output.0.join("hot").join(HOT_LEAF),
         &Default::default(),
+        &|_| {},
     )?;
     reader.execute_batch("COMMIT").map_err(persist)?;
     let db = file(&hot_dir, HOT_LEAF, OpenMode::Lock)?;

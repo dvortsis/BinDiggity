@@ -90,7 +90,7 @@ export function TextFilters({ drafts, setDrafts, onApply }: Pick<ReturnType<type
         <label>{label} <FilterBox value={draft.text} errorId={draft.error && errorId} onChange={text => change({ text })} /></label>
         <div className="filter-text-actions">
           {draft.editing && <button type="button" className="quiet-btn" onClick={reset}>Cancel</button>}
-          <button type="submit" aria-label={`${draft.editing ? "Update" : "Add"}${exclude ? " exclusion" : ""}`} disabled={!draft.text.trim()}>{draft.editing ? "Update" : "Add"}</button></div>
+          <button type="submit" aria-label={draft.editing ? `Update${exclude ? " exclusion" : ""}` : undefined} disabled={!draft.text.trim()}>{draft.editing ? "Update" : exclude ? "Exclude" : "Include"}</button></div>
         {draft.error && <p role="alert" id={errorId}>{draft.error}</p>}
       </form>;
     })}

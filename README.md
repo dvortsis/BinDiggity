@@ -2,7 +2,7 @@
 
 A private, single-user Usenet binaries browser. It crawls newsgroup headers from your own NNTP provider, reconstructs and groups the posted files, and lets you browse, preview and download them from one web interface. It runs as a hardened Docker/Unraid container, as a service on Linux, or as a local Windows process.
 
-**Status: pre-release, in active development.** The core journey (add provider, follow group, crawl, browse, preview, download) works end to end. Several plan requirements are not built yet and there is no signed installer or published image. See [what is and is not implemented](docs/specifications/PLAN_AMENDMENTS_v21.1.md) and the latest [audit report](audit-report-2026-12-26/FINAL_AUDIT_REPORT.md) with [what became of its findings](audit-report-2026-12-26/REVIEW.md).
+**Status: pre-release, in active development.** The core journey (add provider, follow group, crawl, browse, preview, download) works end to end. Several plan requirements are not built yet and there is no signed installer or published image. See [what is and is not implemented](docs/specifications/PLAN_AMENDMENTS_v21.1.md) and the latest [audit report](audit-report-2026-12-26/FINAL_AUDIT_REPORT.md) with [what became of its findings](audit-report-2026-12-26/REVIEW.md). A later report measured [daily use with 100 million posts](audit-report-2026-12-26-daily-use/EXECUTIVE_SUMMARY.md) and has [its own review](audit-report-2026-12-26-daily-use/REVIEW.md).
 
 ## Known limits today
 

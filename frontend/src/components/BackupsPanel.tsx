@@ -1,6 +1,7 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
-import type { ApiClient } from "../api";
-import type { AutomationSwitchDto, BackupPolicyDto, BackupReceiptDto, BackupsResponse, BackupKindStatusDto } from "../contracts";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { type ApiClient, isHandedOver } from "../api";
+import { useBackground } from "./backgroundWork";
+import type { AutomationSwitchDto, BackupPolicyDto, BackupReceiptDto, BackupsResponse, BackupKindStatusDto, WorkKind } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatUtc } from "./format";
@@ -88,15 +89,28 @@ export function BackupsPanel({ client, switches, pendingSwitch, onSwitch, rootPa
     return () => window.clearInterval(timer);
   }, [refresh]);
 
+  const { works } = useBackground();
+  const ofBackups = works.filter(work => work.kind === "back_up_settings" || work.kind === "back_up_catalog");
+  const ended = ofBackups.filter(work => work.state !== "running").length;
+  const seen = useRef(ended);
+  useEffect(() => {
+    if (ended > seen.current) { void refresh(); onChanged(); }
+    seen.current = ended;
+  }, [ended, refresh, onChanged]);
+  const goesOn = (kind: WorkKind) => ofBackups.some(work => work.kind === kind && work.state === "running");
+
   const on = (key: string) => switches.some(s => s.switch_key === key && s.enabled);
   const act = (work: () => Promise<string>) => op.run(async () => {
     setMessage("");
     setMessage(await work());
   });
   const create = (tier: BackupReceiptDto["tier"]) => act(async () => {
-    const { receipt } = await client.createBackup(tier);
+    const answer = await client.createBackup(tier);
     await refresh();
+    // It goes on by itself, and its row above the footer says how it ends.
+    if (isHandedOver(answer)) return "";
     onChanged();
+    const { receipt } = answer;
     return `${kindName(receipt)} created, ${formatBytes(receipt.byte_size)}.`;
   });
   const restore = (work: () => Promise<{ restored_rows: number }>) => act(async () => {
@@ -136,8 +150,8 @@ export function BackupsPanel({ client, switches, pendingSwitch, onSwitch, rootPa
       </ul>
       {waiting && <p role="note">No automatic backup is made now, because automatic work is off. Turn it on under Settings, Automation.</p>}
       <div className="form-actions backup-actions">
-        <button type="button" className="primary-btn" disabled={op.busy} onClick={() => create("tier_a")}>Back up settings now</button>
-        <button type="button" disabled={op.busy || !!running} onClick={() => create("tier_b")}>Back up full catalog now</button>
+        <button type="button" className="primary-btn" disabled={op.busy || goesOn("back_up_settings")} onClick={() => create("tier_a")}>Back up settings now</button>
+        <button type="button" disabled={op.busy || !!running || goesOn("back_up_catalog")} onClick={() => create("tier_b")}>Back up full catalog now</button>
       </div>
       <p className="panel-lead">Last settings backup: {last("tier_a")}. Last full backup: {last("tier_b")}.</p>
       {running && <p role="status">Backing up the full catalog since {formatUtc(running.started_at_utc)}. You can keep working.</p>}

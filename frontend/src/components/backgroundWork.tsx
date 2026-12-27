@@ -27,6 +27,7 @@ const LABELS: Record<WorkKind, string> = {
   count_delete: "Counting files", count_block: "Counting files", count_prune: "Counting old posts", count_group: "Counting files",
   delete_files: "Deleting files", delete_copies: "Deleting downloaded copies", delete_blocked_copies: "Deleting downloads of blocked files",
   queue_downloads: "Adding downloads to the queue", prune: "Removing old posts", check_catalog: "Checking the catalog",
+  back_up_settings: "Backing up the settings", back_up_catalog: "Backing up the full catalog",
 };
 
 /** The server gives a long list by its length. */
@@ -57,12 +58,20 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
       parts.push(`Removed ${plural(n("deleted_files"), "file")} and ${plural(n("deleted_articles"), "post")} from the catalog.`); break;
     case "check_catalog":
       parts.push(!stopped && `The catalog is ${r.integrity_ok ? "in order" : "damaged. Restore a backup"}. ${formatBytes(n("freed_bytes"))} freed.`); break;
+    case "back_up_settings": case "back_up_catalog": {
+      const { receipt } = r as { receipt?: { byte_size?: number } };
+      parts.push(state === "stopped" ? "No backup was kept." : `${kind === "back_up_catalog" ? "Full catalog backup" : "Settings backup"} created${receipt?.byte_size ? `, ${formatBytes(receipt.byte_size)}` : ""}.`); break;
+    }
     default: break;
   }
   return (stopped + parts.filter(Boolean).join("")).trim();
 }
 
+const isBackup = (kind: WorkKind) => kind === "back_up_settings" || kind === "back_up_catalog";
+
 function progress({ kind, done, total }: WorkDto) {
+  if (kind === "back_up_settings") return "";
+  if (kind === "back_up_catalog") return total !== null ? `${formatBytes(done)} of ${formatBytes(total)} copied. You can keep working.` : done ? "Everything is copied. Checking the copy…" : "Starting…";
   if (total !== null) return `${done.toLocaleString()} of ${plural(total, kind === "delete_copies" || kind === "delete_blocked_copies" ? "copy" : "file", kind === "delete_copies" || kind === "delete_blocked_copies" ? "copies" : "files")}`;
   if (done) return plural(done, "file") + " so far";
   return kind === "check_catalog" ? "This can take several minutes with a large catalog." : "Looking for the files…";
@@ -165,7 +174,7 @@ export function WorkRows({ works, stop, dismiss, onStatus }: Pick<ReturnType<typ
       <button type="button" onClick={() => void dismiss(id)}>Dismiss</button></>} />;
     return <TrayRow key={id} label={LABELS[kind]} phase="running" done={work.done} total={work.total} note={progress(work)}
       title={stopping ? "Stopping…" : LABELS[kind] + (label && ` from “${label}”`) + "…"}
-      actions={<button type="button" disabled={stopping} title={kind === "check_catalog" ? undefined : "What is done until then stays done"}
+      actions={<button type="button" disabled={stopping} title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is removed" : "What is done until then stays done"}
         onClick={() => void stop(id).catch(err => onStatus(errorText(err, "Could not stop it.")))}>Stop</button>} />;
   })}</>;
 }

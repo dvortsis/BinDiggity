@@ -60,7 +60,7 @@ function QueueStatus({ client, sections, figures, status }: {
   const pause = (minutes?: number) => op.run(async () => {
     setQueue(await client.pauseDownloadQueue(minutes));
     status(minutes ? `Paused the queue for ${durationText(minutes * 60)}.` : "Paused the queue.");
-  });
+  }, "Pausing the queue");
   const limit = queue?.speed_limit ?? null;
   const limits = [...new Set([...LIMITS_MB.map(mb => mb * 1_000_000), ...limit ? [limit] : []])].sort((a, b) => a - b);
   const places = [...new Set([...AT_ONCE, ...queue ? [queue.at_once] : []])].sort((a, b) => a - b);
@@ -99,6 +99,7 @@ function QueueStatus({ client, sections, figures, status }: {
     </div>
     {queue?.hold && (waiting || paused.length > 0 || queue.hold === "paused") &&
       <p className="queue-hold" role="status"><AlertIcon size={16} />{holdText(queue.hold, queue.paused_until_utc)}</p>}
+    {op.pending && <p role="status" className="muted">{op.pending}</p>}
     {op.error && <p role="alert">{op.error}</p>}
   </section>;
 }
@@ -123,7 +124,7 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
   const slash = title.lastIndexOf("/"), folder = slash > 0 && title.slice(0, slash);
   const live = state === "running" ? queue?.jobs[id] : undefined;
   const { done, total } = amountOf(job, queue);
-  const run = (action: () => Promise<void>) => () => void op.run(action);
+  const run = (action: () => Promise<void>, doing?: string) => () => void op.run(action, doing);
   const failed = state === "failed", ended = state === "succeeded" || state === "cancelled";
   // After a crash, a job that waits again still knows what stopped it. That is no news any more.
   const waitsForProvider = state === "queued" && job.failure_class === "transient_remote";
@@ -136,10 +137,10 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
   const up = neighbour(queued, id, "up"), down = neighbour(queued, id, "down");
   const entries = (): MenuEntries => [openFile(target.fileId), "separator", ...rowEntries(row.current!),
     isOpen(job) && { label: "Move", icon: ArrowUpIcon, entries: [
-      { label: "To the top", icon: ArrowUpIcon, run: () => commands.move([id], "first") },
-      up && { label: "Up", run: () => commands.move([id], up) },
-      down && { label: "Down", run: () => commands.move([id], down) },
-      { label: "To the bottom", icon: ArrowDownIcon, run: () => commands.move([id], "last") }] },
+      { label: "To the top", icon: ArrowUpIcon, run: () => op.run(() => commands.move([id], "first"), "Moving to the top") },
+      up && { label: "Up", run: () => op.run(() => commands.move([id], up), "Moving up") },
+      down && { label: "Down", run: () => op.run(() => commands.move([id], down), "Moving down") },
+      { label: "To the bottom", icon: ArrowDownIcon, run: () => op.run(() => commands.move([id], "last"), "Moving to the bottom") }] },
     isOpen(job) && { label: "Priority", entries: PRIORITIES.map(([value, label]) => ({ label, checked: (job.priority ?? 0) === value, run: () => commands.prioritize(job, value) })) },
     !isOpen(job) && { label: "Remove from this list", icon: CloseIcon, run: () => commands.clear([state], [job]) },
     failed && { label: "Copy the error message", run: () => copyText(job.last_error ?? jobFailureText(job)) }];
@@ -157,10 +158,10 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
     <div className="job-actions">
       {copy && <SavedFileActions client={client} copy={copy} name={title} />}
       {(state === "queued" || state === "paused") && job.kind === "file_download" && <button type="button" className="icon-button" title="Download now" aria-label={`Download ${title} now`}
-        disabled={op.busy} onClick={run(() => commands.start(job))}><ZapIcon size={16} /></button>}
-      {(state === "running" || state === "queued") && <button type="button" className="icon-button" title="Pause" aria-label={`Pause ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "pause"))}><PauseIcon size={16} /></button>}
-      {state === "paused" && <button type="button" className="icon-button" title="Resume" aria-label={`Resume ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "resume"))}><PlayIcon size={16} /></button>}
-      {canRetry(job) && <button type="button" aria-label={`Retry ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "retry"))}><RefreshIcon size={16} />Retry</button>}
+        disabled={op.busy} onClick={run(() => commands.start(job), "Starting")}><ZapIcon size={16} /></button>}
+      {(state === "running" || state === "queued") && <button type="button" className="icon-button" title="Pause" aria-label={`Pause ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "pause"), "Pausing")}><PauseIcon size={16} /></button>}
+      {state === "paused" && <button type="button" className="icon-button" title="Resume" aria-label={`Resume ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "resume"), "Resuming")}><PlayIcon size={16} /></button>}
+      {canRetry(job) && <button type="button" aria-label={`Retry ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "retry"), "Queueing again")}><RefreshIcon size={16} />Retry</button>}
       {isOpen(job) && <button type="button" className="icon-button" title="Cancel" aria-label={`Cancel ${title}`} disabled={op.busy} onClick={run(() => commands.cancel([job]))}><CloseIcon size={16} /></button>}
       <button type="button" className="icon-button" title="More actions" aria-label={`More actions for ${title}`} aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
       <RowToggle title="Details" label={`Job details for ${title}`} open={open} onToggle={() => setOpen(!open)} />
@@ -190,6 +191,7 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
           <SupplementalNzb client={client} jobId={id} nzb={nzb} disabled={op.busy} onAttached={text => { status(text); setNzb(""); refresh(); }} /></section>
       </>}
     </div>}
+    {op.pending && <p role="status" className="muted">{op.pending}</p>}
     {op.error && <p role="alert">{op.error}</p>}</li>;
 }
 
@@ -272,7 +274,7 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
       refresh();
     },
   };
-  const run = (action: () => Promise<void>) => () => void op.run(action);
+  const run = (action: () => Promise<void>, doing?: string) => () => void op.run(action, doing);
 
   function select(id: DecimalId, range: boolean) {
     const next = new Set(chosen), ids = shown.map(({ job }) => job.job_id);
@@ -290,7 +292,7 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
     const line = sections.queued.map(job => job.job_id);
     let at = line.indexOf(target.id) + (target.side === "after" ? 1 : 0);
     while (ids.includes(line[at])) at++;
-    void op.run(() => commands.move(ids, at < line.length ? { before: line[at] } : "last"));
+    void op.run(() => commands.move(ids, at < line.length ? { before: line[at] } : "last"), "Moving");
   }
   /** Only those that wait have a place to change. */
   const dragOf = (job: DurableJobDto) => job.state !== "queued" ? null : {
@@ -317,9 +319,9 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
   const toPause = having(job => job.state === "running" || job.state === "queued"), toResume = having(job => job.state === "paused"), toRetry = having(canRetry),
     open = having(isOpen), ended = having(job => !isOpen(job));
   const heads: Partial<Record<Section, ReactNode>> = {
-    paused: <button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.paused, "resume"))}>Resume all</button>,
-    failed: <button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.failed, "retry"))}>Retry all</button>,
-    finished: <button type="button" title="Takes them off this list. The files stay." disabled={op.busy} onClick={run(() => commands.clear(ENDED))}>Clear list</button>,
+    paused: <button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.paused, "resume"), "Resuming")}>Resume all</button>,
+    failed: <button type="button" disabled={op.busy} onClick={run(() => commands.change(sections.failed, "retry"), "Queueing again")}>Retry all</button>,
+    finished: <button type="button" title="Takes them off this list. The files stay." disabled={op.busy} onClick={run(() => commands.clear(ENDED), "Clearing")}>Clear list</button>,
   };
   return <>
     <QueueStatus client={client} sections={sections} figures={figures} status={status} />
@@ -329,11 +331,11 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
           onChange={() => setChosen(selected.length === shown.length ? new Set() : new Set(shown.map(({ job }) => job.job_id)))} />
         {selected.length ? <div className="toolbar-row queue-selection" role="toolbar" aria-label="Selected downloads">
           <strong>{selected.length.toLocaleString()} selected</strong>
-          {toResume.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.change(toResume, "resume"))}><PlayIcon size={16} />Resume</button>}
-          {toPause.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.change(toPause, "pause"))}><PauseIcon size={16} />Pause</button>}
-          {toRetry.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.change(toRetry, "retry"))}><RefreshIcon size={16} />Retry</button>}
-          {open.length > 0 && <><button type="button" disabled={op.busy} onClick={run(() => commands.move(open.map(job => job.job_id), "first"))}><ArrowUpIcon size={16} />To the top</button>
-            <button type="button" disabled={op.busy} onClick={run(() => commands.move(open.map(job => job.job_id), "last"))}><ArrowDownIcon size={16} />To the bottom</button>
+          {toResume.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.change(toResume, "resume"), "Resuming")}><PlayIcon size={16} />Resume</button>}
+          {toPause.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.change(toPause, "pause"), "Pausing")}><PauseIcon size={16} />Pause</button>}
+          {toRetry.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.change(toRetry, "retry"), "Queueing again")}><RefreshIcon size={16} />Retry</button>}
+          {open.length > 0 && <><button type="button" disabled={op.busy} onClick={run(() => commands.move(open.map(job => job.job_id), "first"), "Moving to the top")}><ArrowUpIcon size={16} />To the top</button>
+            <button type="button" disabled={op.busy} onClick={run(() => commands.move(open.map(job => job.job_id), "last"), "Moving to the bottom")}><ArrowDownIcon size={16} />To the bottom</button>
             <button type="button" disabled={op.busy} onClick={run(() => commands.cancel(open))}><CloseIcon size={16} />Cancel</button></>}
           {ended.length > 0 && <button type="button" disabled={op.busy} onClick={run(() => commands.clear(["failed", ...ENDED], ended))}>Remove from list</button>}
           <button type="button" className="quiet-btn" onClick={() => setChosen(new Set())}>Clear selection</button>
@@ -347,7 +349,8 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
           <label className="group-search"><span className="visually-hidden">Search the queue</span>
             <input type="search" placeholder="Search the queue" value={search} onChange={e => { setSearch(e.target.value); setPage(0); }} /></label></>}
       </div>
-      {op.error && <p role="alert">{op.error}</p>}
+      {op.pending && <p role="status" className="muted">{op.pending}</p>}
+    {op.error && <p role="alert">{op.error}</p>}
       {error && <p role="alert">{error}{stale && " The list below is the last one that loaded."}</p>}
       {!jobs && !error && <Skeleton label="Loading…" />}
       {jobs && shown.length === 0 && (jobs.length > 0

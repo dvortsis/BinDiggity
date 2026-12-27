@@ -76,6 +76,21 @@ export function useOpenFile(client: ApiClient) {
     run: async () => openFile("viewer", await client.getFile(id)) } : null;
 }
 
+/** Why a crawl does not go on, in words. Empty for any that runs or has ended. */
+export function waitText(job: DurableJobDto): string {
+  if (job.kind !== "header_crawl") return "";
+  if (job.state === "paused") return "No automatic crawl of this newsgroup starts until you resume or cancel it";
+  if (job.state !== "queued" || !job.waits) return "";
+  switch (job.waits.for) {
+    case "provider": return "Waiting for the provider to answer, then goes on by itself";
+    case "crawl": return `Waiting for crawl #${job.waits.job_id} of the same newsgroup`;
+    case "turn": return "Waiting for its turn";
+    case "paused": return "Waiting, because all work is paused";
+    case "offline": return "Waiting, because offline mode is on";
+    case "quiet_hours": return "Waiting for the end of the quiet hours";
+  }
+}
+
 interface RowProps {
   client: ApiClient;
   refresh: () => void;
@@ -107,8 +122,9 @@ function JobRow({ job, client, refresh, status, reconcile, focus, providerOf, of
         reconcile(res.job);
         status(`${jobTitle(res.job)}: ${jobStateLabel(res.job.state).toLowerCase()}${res.changed ? "" : " (unchanged)"}`);
       } finally { refresh(); }
-    });
+    }, { pauseJob: "Pausing", resumeJob: "Resuming", cancelJob: "Cancelling", retryJob: "Starting again" }[action]);
   }
+  const wait = waitText(job);
   const reads = crawlScope(job);
   const provider = job.kind === "header_crawl" ? providerOf?.(job) : undefined;
   const title = ofOneGroup && reads || jobTitle(job);
@@ -120,13 +136,15 @@ function JobRow({ job, client, refresh, status, reconcile, focus, providerOf, of
     hasFailure && { label: "Copy the error message", run: () => copyText(job.last_error ?? jobFailureText(job)) }], title)}>
     <span className="job-kind-icon" aria-hidden="true"><Icon size={18} /></span>
     <div className="job-identity"><strong title={title}>{title}</strong>
-      <small title={formatUtc(job.updated_at_utc)}>{about && about + " · "}{relativeAge(job.updated_at_utc)}{job.attempts > 1 && ` · Attempt ${job.attempts} of ${job.max_attempts}`}</small></div>
+      <small title={formatUtc(job.updated_at_utc)}>{about && about + " · "}{relativeAge(job.updated_at_utc)}{job.attempts > 1 && !wait && ` · Attempt ${job.attempts} of ${job.max_attempts}`}</small></div>
     <span className="state-pill" data-state={job.state}>{jobStateLabel(job.state)}</span>
     <div className="job-progress">{!finished && (measured ? <><progress value={job.progress_done} max={total!}
       aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {job.progress_done.toLocaleString()} of {total!.toLocaleString()}{job.kind === "header_crawl" && " headers"}</span></>
-      : job.state === "running" && <span className="muted">Starting…</span>)}{found && <span>{found}</span>}</div>
+      : job.state === "running" && <span className="muted">Starting…</span>)}{found && <span>{found}</span>}
+      {op.pending ? <span role="status">{op.pending}</span> : wait ? <span className="muted">{wait}</span>
+        : job.kind === "header_crawl" && job.state === "succeeded" && total === 0 && <span className="muted">Everything was on record already</span>}</div>
     <div className="job-actions">
-      {activeJob(job) && <button type="button" aria-label={`Pause job ${id}`} disabled={op.busy} onClick={() => transition("pauseJob")}><PauseIcon size={16} />Pause</button>}
+      {activeJob(job) && <button type="button" aria-label={`Pause job ${id}`} title={job.kind === "header_crawl" ? "Pause this crawl. Resume goes on where it stopped." : undefined} disabled={op.busy} onClick={() => transition("pauseJob")}><PauseIcon size={16} />Pause</button>}
       {job.state === "paused" && <button type="button" aria-label={`Resume job ${id}`} disabled={op.busy} onClick={() => transition("resumeJob")}><PlayIcon size={16} />Resume</button>}
       {(activeJob(job) || job.state === "paused") && <ConfirmButton variant="quiet" ariaLabel={`Cancel job ${id}`} label="Cancel" confirmLabel="Cancel job" busyLabel="Cancelling…" target={id}
         description={`Cancel ${title}? A cancelled job can’t resume.`}
@@ -141,6 +159,7 @@ function JobRow({ job, client, refresh, status, reconcile, focus, providerOf, of
         <div className="stat-row"><dt>Job</dt><dd>{kind} #{id}</dd></div>
         {provider && <div className="stat-row"><dt>Provider</dt><dd>{provider}</dd></div>}
         {reads && <div className="stat-row"><dt>Reads</dt><dd>{reads}</dd></div>}
+        {wait && <div className="stat-row"><dt>Waiting</dt><dd>{wait}</dd></div>}
         {reads && job.progress_done > 0 && <div className="stat-row"><dt>Headers read</dt><dd>{job.progress_done.toLocaleString()}{total ? ` of ${total.toLocaleString()}` : ""}</dd></div>}
         <div className="stat-row"><dt>Created</dt><dd>{formatUtc(job.created_at_utc)}</dd></div>
         <div className="stat-row"><dt>Updated</dt><dd>{formatUtc(job.updated_at_utc)}</dd></div>

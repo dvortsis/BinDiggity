@@ -38,6 +38,7 @@ pub mod maintenance;
 mod media_fields_tests;
 pub(crate) mod message_index;
 pub(crate) mod numbering;
+mod pace;
 mod posted_size;
 pub mod published_cut;
 mod read;

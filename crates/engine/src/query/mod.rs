@@ -8,6 +8,11 @@ use std::collections::BTreeMap;
 
 mod expr;
 pub(crate) mod pattern;
+
+/// What `LIKE … ESCAPE '\\'` needs for a pattern of the `matches` predicate.
+pub(crate) fn like_operand(pattern: &str) -> Result<String, ContractError> {
+    Ok(pattern::Pattern::parse(pattern)?.like())
+}
 pub(crate) use expr::{scalar, text_scalar as group_scalar};
 #[cfg(test)]
 mod tests;

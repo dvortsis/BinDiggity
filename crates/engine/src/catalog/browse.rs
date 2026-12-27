@@ -34,6 +34,12 @@ thread_local! {
 }
 const FIRST_CHUNK: usize = 128;
 const MAX_CHUNK: usize = 4096;
+/// The same for a search, which passes over the files that it did not find without reading them.
+const MAX_SEARCH_CHUNK: usize = 1 << 16;
+/// Most files of a search that are remembered while a page is read. They take 8 bytes each.
+const MOST_FOUND: usize = 4_000_000;
+/// A pattern that fits more senders than this is not looked up sender by sender.
+const MOST_SENDERS: usize = 1_000;
 /// A selective filter can reject most rows. After this long the page is returned
 /// as it is, with a cursor that continues at the last row examined.
 const WALK_BUDGET: Duration = Duration::from_millis(1500);
@@ -42,7 +48,7 @@ const SORT_BUDGET: Duration = Duration::from_secs(30);
 /// A first look at a long list has so many files, or as many as are found in this time.
 const LOOK_FILES: usize = if cfg!(test) { 100 } else { 10_000 };
 const LOOK_STEP: usize = if cfg!(test) { 50 } else { 500 };
-const LOOK_BUDGET: Duration = Duration::from_millis(600);
+const LOOK_BUDGET: Duration = Duration::from_millis(400);
 /// Whoever reads to the end of a look gets a longer one, up to this many files, and not more
 /// often than this, because the whole list is being made on the same drive.
 const LOOK_MOST: usize = 4 * LOOK_FILES;
@@ -69,7 +75,8 @@ impl Default for AggregateWait {
     fn default() -> Self {
         Self {
             small: Duration::from_secs(10),
-            large: Duration::from_millis(100),
+            // The page does not wait for them, it asks for them afterwards.
+            large: Duration::from_millis(20),
         }
     }
 }
@@ -611,7 +618,9 @@ impl ScopeSize {
 
     /// The cheapest table to lead a scan of the whole population.
     pub fn drive(&self, db: &Connection, search: Option<&str>) -> Result<Drive, ContractError> {
-        if self.files > SMALL && matches(db, search)?.is_some() {
+        // Reading a small part of the files by their number is less than reading all of them.
+        let few = SMALL.max(self.files / 16);
+        if self.files > SMALL && matches(db, search, few)?.is_some() {
             return Ok(Drive::Search);
         }
         Ok(if self.files < self.catalog / 4 || self.files <= SMALL {
@@ -622,20 +631,44 @@ impl ScopeSize {
     }
 }
 
+/// The search phrase as FTS5 wants it.
+fn literal(phrase: &str) -> String {
+    format!("\"{}\"", phrase.replace('"', "\"\""))
+}
+
+/// Every file that the search finds in the whole catalog, in order. `None` if there are too many.
+fn found_files(db: &Connection, phrase: &str) -> Result<Option<Vec<i64>>, ContractError> {
+    let mut found: Vec<i64> = db
+        .prepare_cached("SELECT rowid FROM files_fts WHERE files_fts MATCH ?1 LIMIT ?2")
+        .and_then(|mut q| {
+            q.query_map(
+                rusqlite::params![literal(phrase), MOST_FOUND as i64 + 1],
+                |r| r.get(0),
+            )?
+            .collect()
+        })
+        .map_err(persistence)?;
+    found.sort_unstable();
+    Ok((found.len() <= MOST_FOUND).then_some(found))
+}
+
 /// Number of full-text matches if there are few enough to collect.
-pub(super) fn matches(db: &Connection, search: Option<&str>) -> Result<Option<u64>, ContractError> {
+pub(super) fn matches(
+    db: &Connection,
+    search: Option<&str>,
+    few: u64,
+) -> Result<Option<u64>, ContractError> {
     let Some(phrase) = search else {
         return Ok(None);
     };
-    let literal = format!("\"{}\"", phrase.replace('"', "\"\""));
     let found: i64 = db
         .query_row(
             "SELECT count(*) FROM (SELECT 1 FROM files_fts WHERE files_fts MATCH ?1 LIMIT ?2)",
-            rusqlite::params![literal, SMALL as i64 + 1],
+            rusqlite::params![literal(phrase), few as i64 + 1],
             |r| r.get(0),
         )
         .map_err(persistence)?;
-    Ok((found as u64 <= SMALL).then_some(found as u64))
+    Ok((found as u64 <= few).then_some(found as u64))
 }
 
 /// The files that a query finds, unless there are many. The query takes the limit as its second
@@ -681,13 +714,14 @@ impl PopulationSpec {
         })
     }
 
-    /// Files that include all of the population, when its path says that there are few. An
-    /// index finds those of a sender or a set, where a scan would read the whole newsgroup.
+    /// Files that include all of the population, when its path or its filter says that there
+    /// are few. An index finds those of a sender or a set, where a scan would read the whole
+    /// newsgroup.
     fn few(&self, db: &Connection) -> Result<Option<Vec<i64>>, ContractError> {
         for (key, value, set) in &self.path {
             let found = match (key, value, set) {
                 (Grouping::Attribute(AttributeKey::Sender), Some(sender), _) => {
-                    self.few_of_sender(db, sender)?
+                    self.few_of_senders(db, std::slice::from_ref(sender))?
                 }
                 (Grouping::ReleaseSet, _, Some(set)) => some_ids(
                     db,
@@ -700,19 +734,91 @@ impl PopulationSpec {
                 return Ok(found);
             }
         }
+        // Each part of an `And` holds for all files.
+        let parts = match &self.selector {
+            Some(MemberExpr::And(parts)) => &parts[..],
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        for part in parts {
+            if let Some(senders) = self.senders_of(db, part)?
+                && let Some(files) = self.few_of_senders(db, &senders)?
+            {
+                return Ok(Some(files));
+            }
+        }
         Ok(None)
     }
 
-    fn few_of_sender(
+    /// The senders whose files include all that match, if the filter limits them to a few.
+    fn senders_of(
         &self,
         db: &Connection,
-        sender: &str,
+        filter: &MemberExpr,
+    ) -> Result<Option<Vec<String>>, ContractError> {
+        use FieldPredicate::{Eq, Matches};
+        const SENDER: AttributeKey = AttributeKey::Sender;
+        match filter {
+            MemberExpr::Leaf(Eq { field, value }) if *field == SENDER => {
+                Ok(Some(vec![value.clone()]))
+            }
+            MemberExpr::Leaf(Matches { field, value }) if *field == SENDER => {
+                self.senders_like(db, value)
+            }
+            MemberExpr::Or(any) => {
+                let mut all = Vec::new();
+                for one in any {
+                    match self.senders_of(db, one)? {
+                        Some(some) => all.extend(some),
+                        None => return Ok(None),
+                    }
+                }
+                Ok((all.len() <= MOST_SENDERS).then_some(all))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The senders that a pattern fits, unless there are many. Crawls list each sender once.
+    fn senders_like(
+        &self,
+        db: &Connection,
+        pattern: &str,
+    ) -> Result<Option<Vec<String>>, ContractError> {
+        // Outside of newsgroups there can be files that nothing lists the sender of.
+        if matches!(self.scope, QueryScope::Set(_)) {
+            return Ok(None);
+        }
+        let like = crate::query::like_operand(pattern)?;
+        let found: Vec<String> = db
+            .prepare_cached(
+                "SELECT normalized_sender FROM senders WHERE normalized_sender LIKE ?1 ESCAPE '\\'
+                 UNION
+                 SELECT f.normalized_sender FROM nzb_file_groups n CROSS JOIN files f USING(file_id)
+                 WHERE f.normalized_sender LIKE ?1 ESCAPE '\\'
+                 LIMIT ?2",
+            )
+            .and_then(|mut q| {
+                q.query_map(rusqlite::params![like, MOST_SENDERS as i64 + 1], |r| {
+                    r.get(0)
+                })?
+                .collect()
+            })
+            .map_err(persistence)?;
+        Ok((found.len() <= MOST_SENDERS).then_some(found))
+    }
+
+    fn few_of_senders(
+        &self,
+        db: &Connection,
+        senders: &[String],
     ) -> Result<Option<Vec<i64>>, ContractError> {
         use ContentType::*;
         let types = match self.content_type {
             Some(one) => vec![one],
             None => vec![Photos, Videos, Archives, Unidentified],
         };
+        let senders = serde_json::to_string(senders).map_err(persistence)?;
         let mut files = Vec::new();
         for ty in types {
             let name = super::content_type_name(ty).to_owned();
@@ -729,8 +835,8 @@ impl PopulationSpec {
                     db,
                     "SELECT file_id FROM files INDEXED BY idx_files_browse_sender
                      WHERE content_type=?1 AND content_type<>'unidentified'
-                       AND normalized_sender=?3 LIMIT ?2",
-                    vec![name.into(), sender.to_owned().into()],
+                       AND normalized_sender IN (SELECT value FROM json_each(?3)) LIMIT ?2",
+                    vec![name.into(), senders.clone().into()],
                 )?
             };
             let Some(found) = found else {
@@ -799,13 +905,14 @@ impl PopulationSpec {
             nulls_first: false,
         };
         let started = Instant::now();
+        let search = self.searched(db)?;
         let most = files.len() + LOOK_FILES;
         while files.len() < most {
             let left = LOOK_BUDGET.saturating_sub(started.elapsed());
             if left.is_zero() {
                 break;
             }
-            let page = self.walk(db, &size, &walk, after, LOOK_STEP, left)?;
+            let page = self.walk(db, &size, &walk, search.as_deref(), after, LOOK_STEP, left)?;
             files.extend(page.ids);
             after = page.next;
             if after.is_none() {
@@ -910,36 +1017,62 @@ impl PopulationSpec {
         }
         let drive = if size.files <= small {
             Drive::Scope
-        } else if small > 0 && matches(db, self.search_phrase.as_deref())?.is_some() {
+        } else if small > 0 && matches(db, self.search_phrase.as_deref(), SMALL)?.is_some() {
             Drive::Search
         } else if skip == 0
             && let Some(walk) = Walk::new(sort, self.content_type)
         {
-            return self.walk(db, size, &walk, after, limit, WALK_BUDGET);
+            let search = self.searched(db)?;
+            let search = search.as_deref();
+            return self.walk(db, size, &walk, search, after, limit, WALK_BUDGET);
         } else {
             size.drive(db, None)?
         };
         self.sorted(db, self.build(drive)?, sort, after.as_ref(), skip, limit)
     }
 
+    /// What the search found, for [`Self::walk`]. It is looked up in memory, because asking the
+    /// index about each file would make a word slow that many files have, but not the newest.
+    fn searched(&self, db: &Connection) -> Result<Option<Vec<i64>>, ContractError> {
+        match &self.search_phrase {
+            Some(phrase) => found_files(db, phrase),
+            None => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
         db: &Connection,
         size: &ScopeSize,
         walk: &Walk,
+        search: Option<&[i64]>,
         mut after: Option<Position>,
         limit: usize,
         budget: Duration,
     ) -> Result<IdPage, ContractError> {
-        let (pop, source) = self.build(Drive::Ids)?;
+        let started = Instant::now();
+        let (pop, source) = if search.is_some() {
+            let rest = Self {
+                search_phrase: None,
+                ..self.clone()
+            };
+            rest.build(Drive::Ids)?
+        } else {
+            self.build(Drive::Ids)?
+        };
         let sql = format!("{} SELECT f.file_id FROM {source} f", pop.sql);
         let mut filter = db.prepare(&sql).map_err(persistence)?;
         let mut args = pop.args;
-        let started = Instant::now();
-        let mut chunk = FIRST_CHUNK.max(limit + 1);
+        let first = FIRST_CHUNK.max(limit + 1);
+        let (mut chunk, most) = match search {
+            Some(_) => (MAX_CHUNK.max(first), MAX_SEARCH_CHUNK),
+            None => (first, MAX_CHUNK),
+        };
+        let mut part = first;
         let mut found: Vec<Position> = Vec::new();
         loop {
-            let candidates = walk
+            let mut candidates = walk
                 .next(
                     db,
                     &size.partitions,
@@ -949,29 +1082,45 @@ impl PopulationSpec {
                 )
                 .map_err(persistence)?;
             let exhausted = candidates.len() < chunk;
-            let ids: Vec<i64> = candidates.iter().map(|p| p.id).collect();
-            args[0] = Value::Text(serde_json::to_string(&ids).map_err(persistence)?);
-            let kept: std::collections::HashSet<i64> = filter
-                .query_map(params_from_iter(&args), |r| r.get(0))
-                .and_then(Iterator::collect)
-                .map_err(persistence)?;
-            after = candidates.last().cloned().or(after);
-            found.extend(candidates.into_iter().filter(|p| kept.contains(&p.id)));
-            if found.len() > limit {
-                found.truncate(limit);
-                let next = found.last().cloned();
-                return Ok(IdPage {
-                    ids: found.iter().map(|p| p.id).collect(),
-                    next,
-                });
+            let last = candidates.last().cloned();
+            if let Some(files) = search {
+                candidates.retain(|p| files.binary_search(&p.id).is_ok());
             }
+            let mut rest = &candidates[..];
+            while !rest.is_empty() {
+                let now;
+                (now, rest) = rest.split_at(part.min(rest.len()));
+                let ids: Vec<i64> = now.iter().map(|p| p.id).collect();
+                args[0] = Value::Text(serde_json::to_string(&ids).map_err(persistence)?);
+                let kept: std::collections::HashSet<i64> = filter
+                    .query_map(params_from_iter(&args), |r| r.get(0))
+                    .and_then(Iterator::collect)
+                    .map_err(persistence)?;
+                found.extend(now.iter().filter(|p| kept.contains(&p.id)).cloned());
+                if found.len() > limit {
+                    found.truncate(limit);
+                    let next = found.last().cloned();
+                    return Ok(IdPage {
+                        ids: found.iter().map(|p| p.id).collect(),
+                        next,
+                    });
+                }
+                if !rest.is_empty() && started.elapsed() > budget {
+                    return Ok(IdPage {
+                        ids: found.iter().map(|p| p.id).collect(),
+                        next: now.last().cloned(),
+                    });
+                }
+                part = (part * 4).min(MAX_CHUNK);
+            }
+            after = last.or(after);
             if exhausted || started.elapsed() > budget {
                 return Ok(IdPage {
                     ids: found.iter().map(|p| p.id).collect(),
                     next: if exhausted { None } else { after },
                 });
             }
-            chunk = (chunk * 4).min(MAX_CHUNK);
+            chunk = (chunk * 4).min(most);
         }
     }
 

@@ -670,18 +670,30 @@ impl SqliteCatalog {
         let offset = cursor
             .as_ref()
             .map_or(0, |c| c.rows.min(i64::MAX as u64) as i64);
+        // The newsgroups are known at once. Of everything else the newest files come first.
+        let counted = level.key == ThreadGroupKey::GroupName && spec.whole_scope();
+        let end = offset.saturating_add(limit);
+        let look = match &found {
+            None if !counted => Some(self.look_at_branches(&key, &spec, level, end as usize)?),
+            _ => None,
+        };
+        let found = match found {
+            // The whole list may be there by now. Then nobody has to see it replace a part.
+            None if cursor.is_none() => self.aggregates.snapshot(&key, meta.catalog_revision),
+            found => found,
+        };
         let Some(found) = found else {
-            let counted = level.key == ThreadGroupKey::GroupName && spec.whole_scope();
-            let end = offset.saturating_add(limit);
-            let (look, complete) = if counted {
-                let found = self.with_reader(|db| newsgroups(db, &spec))?;
-                let complete = !found.is_empty();
-                let list = Branches::new(found, level, SizeProgress::default());
-                (Arc::new((list, None)), complete)
-            } else {
-                let look = self.look_at_branches(&key, &spec, level, end as usize)?;
-                let complete = (look.1.as_ref()).is_some_and(|sample| sample.complete);
-                (look, complete)
+            let (look, complete) = match look {
+                None => {
+                    let found = self.with_reader(|db| newsgroups(db, &spec))?;
+                    let complete = !found.is_empty();
+                    let list = Branches::new(found, level, SizeProgress::default());
+                    (Arc::new((list, None)), complete)
+                }
+                Some(look) => {
+                    let complete = (look.1.as_ref()).is_some_and(|sample| sample.complete);
+                    (look, complete)
+                }
             };
             let all = &look.0.buckets;
             let sized = !counted && look.0.sizes.is_complete();

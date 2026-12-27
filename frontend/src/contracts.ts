@@ -390,7 +390,7 @@ export interface FacetQueryResponse {
 }
 
 export type WorkKind = "count_delete" | "count_block" | "count_prune" | "count_group" | "delete_files" | "delete_copies" |
-  "delete_blocked_copies" | "queue_downloads" | "prune" | "check_catalog";
+  "delete_blocked_copies" | "queue_downloads" | "prune" | "check_catalog" | "back_up_settings" | "back_up_catalog";
 /** Something long that the server does by itself, while the page goes on. */
 export interface WorkDto {
   id: DecimalId;
@@ -674,9 +674,13 @@ export interface DurableJobDto {
   priority?: number;
   /** The place of a download among those of the same priority. The lowest one comes first. */
   queue_rank?: number;
+  /** Why a crawl is still in the queue, as of the last reading of the list. */
+  waits?: CrawlWait;
   created_at_utc: number;
   updated_at_utc: number;
 }
+/** `crawl` is another one of the same newsgroup, and `turn` the limit of newsgroups at once. */
+export type CrawlWait = { for: "provider" | "turn" | "paused" | "offline" | "quiet_hours" } | { for: "crawl"; job_id: DecimalId };
 
 /** Why no download starts at the moment. */
 export type QueueHold = "offline" | "pause_all" | "paused" | "quiet_hours" | "catalog" | "no_provider" | "unreachable";
@@ -896,20 +900,22 @@ export interface StorageDiagnosticsDto {
   catalog_db_bytes: number;
   catalog_wal_bytes: number;
   catalog_shm_bytes: number;
-  downloads_bytes: number;
-  cache_dir_bytes: number;
   media_memory_cache_bytes: number;
-  staging_bytes: number;
-  backups_bytes: number;
-  scratch_bytes: number;
-  logs_bytes: number;
   sqlite_page_size: number;
   sqlite_page_count: number;
   sqlite_freelist_count: number;
   dbstat_allocated_bytes: number;
-  article_count: number;
-  file_count: number;
-  estimated_bytes_per_article: number;
+  /** The rest takes minutes to find out with a large catalog on a slow drive, and comes later. */
+  measuring?: boolean;
+  downloads_bytes?: number;
+  cache_dir_bytes?: number;
+  staging_bytes?: number;
+  backups_bytes?: number;
+  scratch_bytes?: number;
+  logs_bytes?: number;
+  article_count?: number;
+  file_count?: number;
+  estimated_bytes_per_article?: number;
 }
 
 export interface PruneCriteria {

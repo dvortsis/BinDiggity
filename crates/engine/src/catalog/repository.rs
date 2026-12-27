@@ -1,5 +1,6 @@
 use super::checkpoints::Checkpoints;
-use super::ingest::IngestCounts;
+use super::ingest::{IngestCounts, MAX_INGEST_BATCH};
+use super::pace::Pace;
 use super::{
     Asker, CatalogRuntimeConfig, ContainedCatalogHandle, SqliteRuntimeInfo, aggregate,
     asker::{self, Wants},
@@ -93,6 +94,12 @@ pub struct SqliteCatalog {
     writing: AtomicU8,
     /// Only used while holding the writer.
     pub(crate) messages: super::message_index::Messages,
+    /// How many headers of a crawl one write takes.
+    pub(crate) crawl_pace: Pace,
+    /// How many files one step of the grouping takes.
+    pub(super) grouping_pace: Pace,
+    /// How many file IDs one step takes that joins split files.
+    pub(super) rejoin_pace: Pace,
 }
 
 /// A write that keeps the others waiting for this long is worth a line in the log.
@@ -861,6 +868,9 @@ impl SqliteCatalog {
             next_long_write: Mutex::new(()),
             write: Mutex::default(),
             messages: super::message_index::Messages::new(catalog_dir),
+            crawl_pace: Pace::new(200, 5_000, MAX_INGEST_BATCH),
+            grouping_pace: Pace::new(20, 1_000, 20_000),
+            rejoin_pace: Pace::new(500, 10_000, 50_000),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
             readers: Mutex::new(Readers {
@@ -1396,10 +1406,15 @@ impl SqliteCatalog {
     /// The writer, also while writes are refused.
     #[track_caller]
     pub(super) fn writer(&self) -> Result<CatalogWriter<'_>, ContractError> {
+        let asked = Instant::now();
         let waiting = Waiting::new(&self.waiting_writers);
         let turn = blocking::lock(&self.next_writer);
         let handle = self.handle()?;
         drop((turn, waiting));
+        if asked.elapsed() >= LONG_WRITE {
+            let ms = asked.elapsed().as_millis();
+            tracing::warn!(ms, place = %Location::caller(), "a change had to wait for another write");
+        }
         Ok(self.writer_of(handle))
     }
 

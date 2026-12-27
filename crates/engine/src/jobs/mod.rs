@@ -628,7 +628,8 @@ impl<'a> JobStore<'a> {
     }
 
     /// Completes the running job together with its final figures, so that nobody sees an ended
-    /// job with the figures of its start. `size` is the real one, if it is known.
+    /// job with the figures of its start. `size` is the real one, if it is known. A crawl that
+    /// found everything on record already keeps its 0 of 0.
     pub fn complete_in_full(
         &self,
         job_id: JobId,
@@ -640,9 +641,11 @@ impl<'a> JobStore<'a> {
             .execute(
                 "UPDATE durable_jobs SET state='succeeded', updated_at_utc=unixepoch(),
                      progress_done=CASE WHEN ?2>0 THEN ?2
-                         WHEN progress_total>0 THEN max(progress_done,progress_total) ELSE 1 END,
+                         WHEN progress_total>0 THEN max(progress_done,progress_total)
+                         WHEN progress_total=0 AND kind='header_crawl' THEN progress_done ELSE 1 END,
                      progress_total=CASE WHEN ?2>0 THEN ?2
-                         WHEN progress_total>0 THEN progress_total ELSE 1 END
+                         WHEN progress_total>0 OR progress_total=0 AND kind='header_crawl'
+                         THEN progress_total ELSE 1 END
                  WHERE job_id=?1 AND state='running'",
                 params![job_id.get(), size],
             )

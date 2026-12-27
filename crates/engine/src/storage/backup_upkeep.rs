@@ -375,9 +375,15 @@ mod tests {
     fn old_automatic_backups_go_and_backups_made_by_hand_stay() {
         let (root, catalog) = open("upkeep_rotation");
         let by_hand = create_tier_a_backup(&root, &catalog).unwrap().0;
-        let full = back_up_catalog(&root, &catalog, BackupOrigin::Auto, &Arc::default())
-            .unwrap()
-            .0;
+        let full = back_up_catalog(
+            &root,
+            &catalog,
+            BackupOrigin::Auto,
+            &Arc::default(),
+            &|_| {},
+        )
+        .unwrap()
+        .0;
         let made: Vec<_> = (0..4).map(|_| auto(&root, &catalog)).collect();
         assert_eq!(rotate(&root, &catalog, &made[3], 2), 2);
         let left = [&by_hand, &full, &made[2], &made[3]].map(|r| r.receipt_id);
@@ -418,9 +424,15 @@ mod tests {
     fn a_stopped_or_refused_full_backup_leaves_nothing_behind() {
         let (root, catalog) = open("upkeep_stop");
         let stop = Arc::new(AtomicBool::new(true));
-        assert!(back_up_catalog(&root, &catalog, BackupOrigin::Auto, &stop).is_err());
+        assert!(back_up_catalog(&root, &catalog, BackupOrigin::Auto, &stop, &|_| {}).is_err());
         let turn = catalog.whole_copy().unwrap();
-        let err = back_up_catalog(&root, &catalog, BackupOrigin::Manual, &Arc::default());
+        let err = back_up_catalog(
+            &root,
+            &catalog,
+            BackupOrigin::Manual,
+            &Arc::default(),
+            &|_| {},
+        );
         assert!(matches!(err, Err(ContractError::InvalidQuery(_))));
         drop(turn);
         assert_eq!((files(&root), ids(&catalog).len()), (0, 0));
@@ -508,9 +520,15 @@ mod tests {
                 .to_string()
                 .contains("missing")
         );
-        let full = back_up_catalog(&root, &catalog, BackupOrigin::Manual, &Arc::default())
-            .unwrap()
-            .0;
+        let full = back_up_catalog(
+            &root,
+            &catalog,
+            BackupOrigin::Manual,
+            &Arc::default(),
+            &|_| {},
+        )
+        .unwrap()
+        .0;
         assert!(read(full.receipt_id).is_err());
     }
 

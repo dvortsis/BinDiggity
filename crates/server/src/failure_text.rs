@@ -109,6 +109,17 @@ pub(crate) fn classify(err: &ContractError) -> FailureClass {
     }
 }
 
+/// The error for the log. What a provider or the user's settings did is no trouble with the
+/// catalog, although the engine passes both on as the same kind of error.
+pub(crate) fn for_log(err: &ContractError) -> String {
+    match err {
+        ContractError::Persistence(m) if classify(err) != FailureClass::InternalPersistence => {
+            m.clone()
+        }
+        err => err.to_string(),
+    }
+}
+
 fn sentence(text: &str) -> String {
     let mut chars = text.trim_end_matches('.').chars();
     chars
@@ -235,6 +246,22 @@ mod tests {
 
     fn failed(detail: &str) -> ContractError {
         ContractError::Persistence(detail.into())
+    }
+
+    #[test]
+    fn the_log_blames_the_catalog_only_for_its_own_trouble() {
+        let log = |text: &str| for_log(&ContractError::Persistence(text.into()));
+        for text in [
+            "NNTP crawl error (TransientRemote): connection interrupted",
+            "NNTP crawl error (UserOrConfigAction): NNTP status 480",
+            "NNTP crawl error (UserOrConfigAction): NNTP status 481",
+        ] {
+            assert_eq!(log(text), text);
+        }
+        assert_eq!(
+            log("disk I/O error"),
+            "internal persistence error: disk I/O error"
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::settings;
 use bindiggity_contracts::{ContractError, FileId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Instant;
 
 /// More files than this with the same key are left as they are. Nobody pages through such
 /// a set, and each new member would mean reading all of them again.
@@ -595,8 +596,11 @@ impl Regrouping<'_> {
 
 impl SqliteCatalog {
     /// Groups the next files in one short transaction. Stopping between steps loses nothing.
+    /// It takes at most `limit` files, and fewer on a slow drive.
     pub fn grouping_step(&self, limit: usize) -> Result<GroupingStep, ContractError> {
-        let mut handle = self.lock()?;
+        let mut handle = self.lock_after_others()?;
+        let began = Instant::now();
+        let limit = limit.min(self.grouping_pace.next()).max(1);
         if settings::read(&handle.conn, RULES_KEY)? != Some(RULES) {
             let tx = handle
                 .conn
@@ -630,7 +634,7 @@ impl SqliteCatalog {
                  FROM files WHERE file_id>? ORDER BY file_id LIMIT ?",
             )
             .and_then(|mut stmt| {
-                stmt.query_map(params![after, limit.max(1) as i64], read_file)?
+                stmt.query_map(params![after, limit as i64], read_file)?
                     .collect()
             })
             .map_err(persistence)?;
@@ -679,10 +683,11 @@ impl SqliteCatalog {
         tx.execute("UPDATE grouping_progress SET after_file_id=?", [last])
             .map_err(persistence)?;
         tx.commit().map_err(persistence)?;
+        self.grouping_pace.took(files.len(), began.elapsed());
         Ok(GroupingStep {
             files: files.len(),
             changed,
-            finished: files.len() < limit.max(1),
+            finished: files.len() < limit,
         })
     }
 }

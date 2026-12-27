@@ -13,6 +13,7 @@ use crate::jobs::crawl::classify_subject;
 use bindiggity_contracts::{ContractError, FileId};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 /// Belongs to this catalog's file IDs, so settings backups leave it out.
 pub(crate) const REJOIN_KEY: &str = "catalog_rejoin_early_parts";
@@ -200,7 +201,10 @@ fn remove_singles(tx: &Connection, parts: &[Part]) -> Result<Vec<FileId>, Contra
 impl SqliteCatalog {
     /// Look at the next files in one short transaction. Stopping between steps loses nothing.
     pub fn rejoin_step(&self, limit: RejoinLimit) -> Result<RejoinStep, ContractError> {
-        let mut handle = self.lock()?;
+        let mut handle = self.lock_after_others()?;
+        let began = Instant::now();
+        let files = limit.files.min(self.rejoin_pace.next() as i64);
+        let limit = RejoinLimit { files, ..limit };
         let tx = handle
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -235,10 +239,12 @@ impl SqliteCatalog {
             step.removed = remove_singles(&tx, &parts)?;
         }
         step.finished = last >= progress.until - 1;
+        let looked_at = usize::try_from(last - progress.after).unwrap_or_default();
         progress.after = if step.finished { progress.until } else { last };
         let json = serde_json::to_string(&progress).map_err(persistence)?;
         crate::settings::write(&tx, REJOIN_KEY, &json)?;
         tx.commit().map_err(persistence)?;
+        self.rejoin_pace.took(looked_at, began.elapsed());
         Ok(step)
     }
 }

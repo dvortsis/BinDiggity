@@ -155,16 +155,21 @@ export function useOperation() {
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function run(action: () => Promise<void>) {
+  const [pending, setPending] = useState("");
+  /** `doing` is what to show meanwhile, such as "Pausing". */
+  async function run(action: () => Promise<void>, doing?: string) {
     if (lock.current) return;
     lock.current = true;
     setBusy(true);
     setError("");
+    const say = (text: string, after: number) => window.setTimeout(() => setPending(text), after);
+    // Most actions are done before anyone could read it.
+    const timers = doing ? [say(`${doing}…`, 150), say(`${doing}… The catalog is finishing another write first.`, 2500)] : [];
     try { await action(); }
     catch (err) { setError(errorText(err, "Operation failed. Try again.")); }
-    finally { lock.current = false; setBusy(false); }
+    finally { timers.forEach(window.clearTimeout); lock.current = false; setBusy(false); setPending(""); }
   }
-  return { busy, error, run };
+  return { busy, error, pending, run };
 }
 
 export interface FileActionHandlers {

@@ -47,6 +47,22 @@ async fn every_long_action_goes_on_behind_an_early_answer() {
     let checked = finished(&f, c.post("/api/v1/storage/maintenance", json!({})).await).await;
     assert_eq!(checked["result"]["integrity_ok"], true, "{checked}");
 
+    for tier in ["tier_a", "tier_b"] {
+        let accepted = c.post("/api/v1/backups", json!({"tier": tier})).await;
+        let made = finished(&f, accepted).await;
+        assert_eq!(made["state"], "done", "{made}");
+        assert_eq!(made["result"]["receipt"]["tier"], tier, "{made}");
+    }
+    // What takes longer to measure may come with a later answer.
+    let mut sizes = c.get("/api/v1/storage/diagnostics").await.json();
+    while sizes["measuring"] == true {
+        assert!(sizes["catalog_db_bytes"].as_u64().unwrap() > 0);
+        let follow = "/api/v1/storage/diagnostics?follow=true";
+        sizes = c.get(follow).await.json();
+    }
+    assert_eq!(sizes["file_count"], 3, "{sizes}");
+    assert!(sizes["backups_bytes"].as_u64().unwrap() > 0, "{sizes}");
+
     // The rule itself is there at once. Only the downloads go afterwards.
     let block = json!({"action": "block", "file_ids": ["2"], "delete_local_copies": true});
     let blocked = c.post("/api/v1/categories/policy", block).await;
@@ -65,7 +81,7 @@ async fn every_long_action_goes_on_behind_an_early_answer() {
 
     let list = c.get("/api/v1/work").await.json();
     let list = list["work"].as_array().unwrap().clone();
-    assert!(list.len() == 6, "{list:?}");
+    assert!(list.len() == 8, "{list:?}");
     for work in list {
         let path = format!("/api/v1/work/{}", work["id"].as_str().unwrap());
         assert_eq!(c.request("DELETE", &path, None, None).await.status, 200);

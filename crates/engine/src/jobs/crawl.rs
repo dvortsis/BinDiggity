@@ -740,6 +740,52 @@ struct Fetched {
     stats: OverviewUnresolvedStats,
 }
 
+impl Fetched {
+    /// Takes off the lower part, with about `most` rows. The rest stays.
+    fn split_off_first(&mut self, most: usize) -> Self {
+        self.rows.sort_by_key(|row| row.article_number);
+        let number = |row: &CrawlCandidate| u64::try_from(row.article_number).unwrap_or_default();
+        // The number of the first row that stays. One number is never in both parts.
+        let cut = number(&self.rows[most]).max(self.range.0 + 1);
+        let at = self.rows.partition_point(|row| number(row) < cut);
+        let rest = self.rows.split_off(at);
+        let mut first = Self {
+            range: (self.range.0, cut - 1),
+            subranges: Vec::new(),
+            rows: std::mem::replace(&mut self.rows, rest),
+            stats: Default::default(),
+        };
+        self.range.0 = cut;
+        for (lo, hi, state) in std::mem::take(&mut self.subranges) {
+            if lo < cut {
+                first.subranges.push((lo, hi.min(cut - 1), state));
+            }
+            if hi >= cut {
+                self.subranges.push((lo.max(cut), hi, state));
+            }
+        }
+        first
+    }
+}
+
+/// The chunks that the next write takes, with about `most` rows together.
+fn next_write(chunks: &mut VecDeque<Fetched>, most: usize) -> Option<Vec<Fetched>> {
+    let mut size = 0;
+    let mut write = Vec::new();
+    while let Some(chunk) = chunks.front_mut() {
+        if size + chunk.rows.len() <= most {
+            size += chunk.rows.len();
+            write.extend(chunks.pop_front());
+        } else {
+            if write.is_empty() {
+                write.push(chunk.split_off_first(most.max(1)));
+            }
+            break;
+        }
+    }
+    (!write.is_empty()).then_some(write)
+}
+
 enum FetchError {
     Nntp(NntpError),
     Fatal(ContractError),
@@ -1123,56 +1169,65 @@ impl<'a> Writer<'a> {
         self.renew_for_commit(&ranges)?;
         let mut summary = CrawlSummary::default();
         let mut done = 0;
-        let mut rows = Vec::new();
-        // Per chunk: its range, outcome and share of `rows`.
-        let mut chunks = Vec::new();
-        for chunk in batch {
+        let mut chunks = VecDeque::new();
+        for mut chunk in batch {
             let (lo, hi) = chunk.range;
             done += hi - lo + 1;
             summary.high_water = Some(summary.high_water.unwrap_or(0).max(hi));
-            merge_stats(&mut summary.unresolved_stats, chunk.stats);
-            let start = rows.len();
-            rows.extend(chunk.rows);
-            chunks.push((chunk.range, chunk.subranges, start..rows.len()));
+            merge_stats(
+                &mut summary.unresolved_stats,
+                std::mem::take(&mut chunk.stats),
+            );
+            summary.scanned_articles += chunk.rows.len();
+            chunks.push_back(chunk);
         }
-        let subranges: Vec<_> = chunks.iter().flat_map(|c| c.1.iter().copied()).collect();
         let ingest = |subranges: &[Subrange], rows: &[CrawlCandidate]| {
             // Checks the configured disk reserve, including estimated DB and WAL
             // growth, immediately before the transaction.
             self.db.ingest_crawl_found(self.epoch, subranges, rows)
         };
-        let mut counts = IngestCounts::default();
-        match ingest(&subranges, &rows) {
-            Ok(all) => (counts, summary.found) = all,
-            Err(err) if !is_numbering_conflict(&err) => return Err(err),
-            // The provider now serves other articles under numbers already on
-            // record. Withhold only the chunks that contradict the catalog, and
-            // leave them unresolved so that a later run checks them again.
-            Err(_) => {
-                // The next crawl compares the numbers with the provider again.
-                self.db.set_numbering_checked(self.epoch, false)?;
-                for ((lo, hi), subranges, share) in chunks {
-                    let (part, found) = match ingest(&subranges, &rows[share]) {
-                        Err(err) if is_numbering_conflict(&err) => {
-                            tracing::warn!(
-                                lo,
-                                hi,
-                                "article numbers changed at the provider; range withheld"
-                            );
-                            ingest(&[(lo, hi, "unresolved")], &[])?
-                        }
-                        part => part?,
-                    };
-                    counts.inserted += part.inserted;
-                    counts.ignored += part.ignored;
-                    summary.found += found;
+        let mut add = |(counts, found): (IngestCounts, Found)| {
+            summary.inserted += counts.inserted;
+            summary.ignored += counts.ignored;
+            summary.found += found;
+        };
+        // On a slow drive this takes several writes, so that others can write in between.
+        while let Some(part) = next_write(&mut chunks, self.db.crawl_pace.next()) {
+            let subranges: Vec<_> = part.iter().flat_map(|c| &c.subranges).copied().collect();
+            // Each chunk with its share of the rows.
+            let mut rows = Vec::new();
+            let mut shares = Vec::new();
+            for chunk in part {
+                let start = rows.len();
+                rows.extend(chunk.rows);
+                shares.push((chunk.range, chunk.subranges, start..rows.len()));
+            }
+            match ingest(&subranges, &rows) {
+                Ok(all) => add(all),
+                Err(err) if !is_numbering_conflict(&err) => return Err(err),
+                // The provider now serves other articles under numbers already on
+                // record. Withhold only the chunks that contradict the catalog, and
+                // leave them unresolved so that a later run checks them again.
+                Err(_) => {
+                    // The next crawl compares the numbers with the provider again.
+                    self.db.set_numbering_checked(self.epoch, false)?;
+                    for ((lo, hi), subranges, share) in shares {
+                        add(match ingest(&subranges, &rows[share]) {
+                            Err(err) if is_numbering_conflict(&err) => {
+                                tracing::warn!(
+                                    lo,
+                                    hi,
+                                    "article numbers changed at the provider; range withheld"
+                                );
+                                ingest(&[(lo, hi, "unresolved")], &[])?
+                            }
+                            part => part?,
+                        });
+                    }
                 }
             }
         }
-        summary.scanned_articles = rows.len();
         summary.unresolved = summary.unresolved_stats.total as usize;
-        summary.inserted = counts.inserted;
-        summary.ignored = counts.ignored;
         for range in ranges {
             self.release(range)?;
         }
@@ -2213,6 +2268,69 @@ mod lease_tests {
                 (1, 2),
                 "{space:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_batch_is_written_in_as_many_parts_as_the_drive_needs() {
+        let row = |n: u64| CrawlCandidate {
+            message_id: Some(format!("{n}@test.invalid")),
+            raw_subject: format!("post {n}"),
+            base_subject: format!("post {n}"),
+            sender: None,
+            post_date_utc: Some(1_700_000_000),
+            declared_bytes: Some(1),
+            article_number: n as i64,
+            observed_at_utc: 1,
+            filename: None,
+            content_type: bindiggity_contracts::ContentType::Unidentified,
+            part_number: 1,
+            total_parts: 1,
+            range_start: 1,
+            range_end: 100,
+        };
+        let chunk = |lo: u64, hi: u64, subranges: Vec<Subrange>| Fetched {
+            range: (lo, hi),
+            subranges,
+            // The provider lacks every fifth, and sent the rest in no order.
+            rows: (lo..=hi).rev().filter(|n| n % 5 != 0).map(row).collect(),
+            stats: Default::default(),
+        };
+        let chunks = || {
+            vec![
+                chunk(1, 40, vec![(1, 25, "processed"), (26, 40, "unresolved")]),
+                chunk(41, 44, vec![(41, 44, "processed")]),
+                chunk(45, 45, vec![(45, 45, "processed")]),
+                chunk(46, 100, vec![(46, 100, "processed")]),
+            ]
+        };
+        for most in [1, 7, 30, 32, 1_000] {
+            let (mut rest, mut states, mut rows) = (VecDeque::from(chunks()), Vec::new(), 0);
+            let mut next = 1;
+            while let Some(write) = next_write(&mut rest, most) {
+                assert!(write.iter().map(|c| c.rows.len()).sum::<usize>() <= most);
+                for part in write {
+                    assert_eq!(part.range.0, next, "no gap and no overlap");
+                    next = part.range.1 + 1;
+                    let within = |n: i64| (part.range.0 as i64..=part.range.1 as i64).contains(&n);
+                    assert!(part.rows.iter().all(|row| within(row.article_number)));
+                    rows += part.rows.len();
+                    for (lo, hi, state) in part.subranges {
+                        assert!(part.range.0 <= lo && lo <= hi && hi <= part.range.1);
+                        states.extend((lo..=hi).map(|n| (n, state)));
+                    }
+                }
+            }
+            assert_eq!((next, rows), (101, 80));
+            let state = |n| {
+                if (26..=40).contains(&n) {
+                    "unresolved"
+                } else {
+                    "processed"
+                }
+            };
+            let expected: Vec<_> = (1..=100).map(|n| (n, state(n))).collect();
+            assert_eq!(states, expected, "{most} at a time");
         }
     }
 

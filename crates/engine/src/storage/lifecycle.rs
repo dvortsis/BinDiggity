@@ -42,17 +42,23 @@ pub struct StorageDiagnostics {
     pub catalog_db_bytes: u64,
     pub catalog_wal_bytes: u64,
     pub catalog_shm_bytes: u64,
-    pub downloads_bytes: u64,
-    pub cache_dir_bytes: u64,
     pub media_memory_cache_bytes: u64,
-    pub staging_bytes: u64,
-    pub backups_bytes: u64,
-    pub scratch_bytes: u64,
-    pub logs_bytes: u64,
     pub sqlite_page_size: u64,
     pub sqlite_page_count: u64,
     pub sqlite_freelist_count: u64,
     pub dbstat_allocated_bytes: u64,
+}
+
+/// What only a look at every file, or at many places in the catalog, can tell. On a slow drive
+/// it takes minutes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageContents {
+    pub downloads_bytes: u64,
+    pub cache_dir_bytes: u64,
+    pub staging_bytes: u64,
+    pub backups_bytes: u64,
+    pub scratch_bytes: u64,
+    pub logs_bytes: u64,
     pub article_count: u64,
     pub file_count: u64,
     pub estimated_bytes_per_article: u64,
@@ -237,6 +243,41 @@ fn count_rows(db: &rusqlite::Connection, table: &str, id: &str) -> Result<u64, C
     ))
 }
 
+/// Pages in the catalog: their size, how many there are and how many of them are free.
+fn catalog_pages(db: &rusqlite::Connection) -> Result<(u64, u64, u64), ContractError> {
+    let pragma = |sql: &str| -> Result<u64, ContractError> {
+        db.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .map(to_u64)
+            .map_err(persist)
+    };
+    Ok((
+        pragma("PRAGMA page_size")?,
+        pragma("PRAGMA page_count")?,
+        pragma("PRAGMA freelist_count")?,
+    ))
+}
+
+/// Every page that is not free belongs to a table or an index.
+fn allocated_bytes((page_size, page_count, free): (u64, u64, u64)) -> u64 {
+    page_count.saturating_sub(free).saturating_mul(page_size)
+}
+
+/// The catalog's file, its log and the index of the log.
+fn catalog_file_bytes(catalog: &SqliteCatalog) -> [u64; 3] {
+    let db_path = catalog.db_path();
+    ["", "-wal", "-shm"].map(|suffix| {
+        let mut name = db_path.as_os_str().to_owned();
+        name.push(suffix);
+        regular_file_bytes(Path::new(&name))
+    })
+}
+
+/// What the catalog takes on the disk.
+pub fn catalog_disk_bytes(catalog: &SqliteCatalog) -> u64 {
+    catalog_file_bytes(catalog).into_iter().sum()
+}
+
+/// What is known in a moment. [`collect_storage_contents`] has the rest.
 pub fn collect_storage_diagnostics(
     root: &PrivateRootManager,
     catalog: &SqliteCatalog,
@@ -244,56 +285,49 @@ pub fn collect_storage_diagnostics(
 ) -> Result<StorageDiagnostics, ContractError> {
     let base = root.path();
     let (volume_total_bytes, volume_free_bytes) = volume_space(base)?;
-    let db_path = catalog.db_path();
-    // On a reader: counting every article of a huge catalog must not hold up the writer.
-    let (page_size, page_count, freelist_count, article_count, file_count) =
-        catalog.with_reader(|db| {
-            let pragma = |sql: &str| -> Result<u64, ContractError> {
-                db.query_row(sql, [], |r| r.get::<_, i64>(0))
-                    .map(to_u64)
-                    .map_err(persist)
-            };
-            Ok((
-                pragma("PRAGMA page_size")?,
-                pragma("PRAGMA page_count")?,
-                pragma("PRAGMA freelist_count")?,
-                count_rows(db, "articles", "article_id")?,
-                count_rows(db, "files", "file_id")?,
-            ))
-        })?;
-    // Every page that is not free belongs to a table or an index.
-    let dbstat_allocated_bytes = page_count
-        .saturating_sub(freelist_count)
-        .saturating_mul(page_size);
-    let sidecar = |suffix: &str| {
-        let mut name = db_path.as_os_str().to_owned();
-        name.push(suffix);
-        regular_file_bytes(Path::new(&name))
-    };
+    let pages = catalog.with_reader(catalog_pages)?;
+    let [catalog_db_bytes, catalog_wal_bytes, catalog_shm_bytes] = catalog_file_bytes(catalog);
     Ok(StorageDiagnostics {
         root_path: base.display().to_string(),
         root_uuid: root.root_uuid().to_owned(),
         volume_total_bytes,
         volume_free_bytes,
-        catalog_db_bytes: regular_file_bytes(&db_path),
-        catalog_wal_bytes: sidecar("-wal"),
-        catalog_shm_bytes: sidecar("-shm"),
-        downloads_bytes: tree_bytes(&base.join("downloads")),
-        cache_dir_bytes: tree_bytes(&base.join("cache")),
+        catalog_db_bytes,
+        catalog_wal_bytes,
+        catalog_shm_bytes,
         media_memory_cache_bytes,
-        staging_bytes: tree_bytes(&base.join("staging")),
-        backups_bytes: tree_bytes(&base.join(BACKUPS_DIR)),
-        scratch_bytes: tree_bytes(&base.join("scratch")),
-        logs_bytes: tree_bytes(&base.join("logs")),
-        sqlite_page_size: page_size,
-        sqlite_page_count: page_count,
-        sqlite_freelist_count: freelist_count,
-        dbstat_allocated_bytes,
+        sqlite_page_size: pages.0,
+        sqlite_page_count: pages.1,
+        sqlite_freelist_count: pages.2,
+        dbstat_allocated_bytes: allocated_bytes(pages),
+    })
+}
+
+/// Measures the folders and counts what is in the catalog.
+pub fn collect_storage_contents(
+    root: &PrivateRootManager,
+    catalog: &SqliteCatalog,
+) -> Result<StorageContents, ContractError> {
+    let (allocated, article_count, file_count) = {
+        // Not one of the few connections that the pages share.
+        let db = catalog.open_dedicated_read_connection()?;
+        (
+            allocated_bytes(catalog_pages(&db)?),
+            count_rows(&db, "articles", "article_id")?,
+            count_rows(&db, "files", "file_id")?,
+        )
+    };
+    let folder = |name: &str| tree_bytes(&root.path().join(name));
+    Ok(StorageContents {
+        downloads_bytes: folder("downloads"),
+        cache_dir_bytes: folder("cache"),
+        staging_bytes: folder("staging"),
+        backups_bytes: folder(BACKUPS_DIR),
+        scratch_bytes: folder("scratch"),
+        logs_bytes: folder("logs"),
         article_count,
         file_count,
-        estimated_bytes_per_article: dbstat_allocated_bytes
-            .checked_div(article_count)
-            .unwrap_or(0),
+        estimated_bytes_per_article: allocated.checked_div(article_count).unwrap_or(0),
     })
 }
 
@@ -444,6 +478,7 @@ fn snapshot_into(
     catalog: &SqliteCatalog,
     dst_path: &Path,
     stop: &Arc<AtomicBool>,
+    copied: &dyn Fn(CopyProgress),
 ) -> Result<(), ContractError> {
     let mut reader = catalog.open_dedicated_read_connection()?;
     let snapshot = reader
@@ -452,15 +487,28 @@ fn snapshot_into(
     snapshot
         .query_row("SELECT 1 FROM catalog_meta WHERE id=1", [], |_| Ok(()))
         .map_err(persist)?;
-    copy_pinned_snapshot(&snapshot, dst_path, stop)?;
+    copy_pinned_snapshot(&snapshot, dst_path, stop, copied)?;
     snapshot.commit().map_err(persist)
+}
+
+/// How far a full backup is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyProgress {
+    pub bytes: u64,
+    /// `None` once everything is copied and the copy is being checked.
+    pub total: Option<u64>,
 }
 
 pub(super) fn copy_pinned_snapshot(
     snapshot: &Connection,
     dst_path: &Path,
     stop: &Arc<AtomicBool>,
+    copied: &dyn Fn(CopyProgress),
 ) -> Result<(), ContractError> {
+    let page_size: i64 = snapshot
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .map_err(persist)?;
+    let size = |pages: i32| to_u64(i64::from(pages) * page_size);
     let mut dst = Connection::open_with_flags(
         dst_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -474,8 +522,18 @@ pub(super) fn copy_pinned_snapshot(
         loop {
             go_on(stop)?;
             match backup.step(BACKUP_PAGES_PER_STEP).map_err(persist)? {
-                StepResult::Done => break,
-                StepResult::More => {}
+                StepResult::Done => {
+                    let bytes = size(backup.progress().pagecount);
+                    copied(CopyProgress { bytes, total: None });
+                    break;
+                }
+                StepResult::More => {
+                    let now = backup.progress();
+                    copied(CopyProgress {
+                        bytes: size(now.pagecount - now.remaining),
+                        total: Some(size(now.pagecount)),
+                    });
+                }
                 _ => {
                     retries += 1;
                     if retries > MAX_BACKUP_BUSY_RETRIES {
@@ -518,7 +576,13 @@ pub fn create_tier_b_backup(
     root: &PrivateRootManager,
     catalog: &SqliteCatalog,
 ) -> Result<(BackupReceiptRow, String), ContractError> {
-    back_up_catalog(root, catalog, BackupOrigin::Manual, &Arc::default())
+    back_up_catalog(
+        root,
+        catalog,
+        BackupOrigin::Manual,
+        &Arc::default(),
+        &|_| {},
+    )
 }
 
 /// Bytes that must be free before a full backup starts: a copy of every page, and the reserve
@@ -541,11 +605,13 @@ pub fn full_backup_bytes(catalog: &SqliteCatalog) -> Result<u64, ContractError> 
 }
 
 /// A full copy of the catalog. `stop` ends it early and leaves nothing behind.
+/// `copied` hears often how far it is.
 pub fn back_up_catalog(
     root: &PrivateRootManager,
     catalog: &SqliteCatalog,
     origin: BackupOrigin,
     stop: &Arc<AtomicBool>,
+    copied: &dyn Fn(CopyProgress),
 ) -> Result<(BackupReceiptRow, String), ContractError> {
     let _copying = catalog.whole_copy()?;
     let dir = backups_directory(root)?;
@@ -556,7 +622,7 @@ pub fn back_up_catalog(
             .ok_or_else(|| persist("could not stage Tier B backup"))?,
     );
     let staged = root.path().join(BACKUPS_DIR).join(&tmp_leaf);
-    let published = snapshot_into(catalog, &staged, stop)
+    let published = snapshot_into(catalog, &staged, stop, copied)
         .and_then(|()| hash_sync_publish(&dir, &tmp_leaf, &final_leaf, stop));
     remove_sqlite_sidecars(&dir, &tmp_leaf);
     let digest = published.inspect_err(|_| {
@@ -1076,10 +1142,10 @@ pub fn back_up_settings(
     origin: BackupOrigin,
 ) -> Result<(BackupReceiptRow, String), ContractError> {
     let bundle = {
-        let mut handle = catalog.lock()?;
+        // Not the writer: on a slow drive this takes a while, and a crawl would wait for it.
+        let mut reader = catalog.open_dedicated_read_connection()?;
         // One read transaction so every table reflects the same catalog state.
-        let tx = handle
-            .conn
+        let tx = reader
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(persist)?;
         let bundle = export_bundle(&tx)?;
@@ -1509,13 +1575,14 @@ mod tests {
         }
 
         let d = collect_storage_diagnostics(&root, &catalog, 4096).unwrap();
+        let c = collect_storage_contents(&root, &catalog).unwrap();
         assert_eq!(d.root_uuid, root.root_uuid());
         assert!(d.volume_total_bytes > 0);
         assert!(d.volume_free_bytes > 0 && d.volume_free_bytes <= d.volume_total_bytes);
-        assert_eq!(d.downloads_bytes, 1234, "symlinks are never followed");
-        assert_eq!(d.cache_dir_bytes, 100);
-        assert_eq!(d.logs_bytes, 5);
-        assert_eq!(d.staging_bytes, 0);
+        assert_eq!(c.downloads_bytes, 1234, "symlinks are never followed");
+        assert_eq!(c.cache_dir_bytes, 100);
+        assert_eq!(c.logs_bytes, 5);
+        assert_eq!(c.staging_bytes, 0);
         assert_eq!(d.media_memory_cache_bytes, 4096);
         assert!(d.catalog_db_bytes + d.catalog_wal_bytes > 0);
         assert!(d.sqlite_page_size >= 512);
@@ -1523,8 +1590,8 @@ mod tests {
         let dbstat: u64 = catalog.dbstat_bytes().unwrap().iter().map(|r| r.1).sum();
         assert_eq!(d.dbstat_allocated_bytes, dbstat);
         assert!(catalog.catalog_bytes().unwrap() >= dbstat);
-        assert_eq!((d.article_count, d.file_count), (25, 25));
-        assert_eq!(d.estimated_bytes_per_article, d.dbstat_allocated_bytes / 25);
+        assert_eq!((c.article_count, c.file_count), (25, 25));
+        assert_eq!(c.estimated_bytes_per_article, d.dbstat_allocated_bytes / 25);
     }
 
     #[test]

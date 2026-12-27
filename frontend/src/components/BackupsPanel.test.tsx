@@ -2,8 +2,9 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../api";
-import type { BackupReceiptDto, BackupsResponse } from "../contracts";
+import type { BackupReceiptDto, BackupsResponse, WorkDto } from "../contracts";
 import { noBackups } from "../test-fixtures";
+import { BackgroundWorkProvider } from "./backgroundWork";
 import { BackupsPanel } from "./BackupsPanel";
 
 let host: HTMLDivElement;
@@ -121,4 +122,23 @@ it("offers no restore for a missing file, and no second full backup while one ru
   expect([...host.querySelectorAll("button")].some(b => b.textContent === "Restore")).toBe(false);
   expect(button("Back up full catalog now").disabled).toBe(true);
   expect(host.textContent).toContain("Backing up the full catalog since");
+});
+
+it("hands a full backup over to the row above the footer, and reads the list again when it ends", async () => {
+  await show({});
+  const job = (state: WorkDto["state"]): WorkDto => ({ id: "7", kind: "back_up_catalog", label: "", started_at_utc: 1, state, stopping: false, done: 0, total: null, result: null, error: null });
+  vi.spyOn(client, "createBackup").mockResolvedValue({ work: job("running") });
+  await click("Back up full catalog now");
+  expect(host.querySelector("[role=alert]")).toBeNull();
+  const onChanged = vi.fn();
+  const rerender = (works: WorkDto[]) => act(async () => root.render(<BackgroundWorkProvider value={{ works }}><BackupsPanel client={client} switches={[]}
+    pendingSwitch={null} onSwitch={onSwitch} onRestored={onRestored} onChanged={onChanged} /></BackgroundWorkProvider>));
+  await rerender([job("running")]);
+  expect(button("Back up full catalog now").disabled).toBe(true);
+  expect(button("Back up settings now").disabled).toBe(false);
+  const list = vi.spyOn(client, "listBackups").mockResolvedValue({ ...noBackups, receipts: [full] });
+  await rerender([job("done")]);
+  expect(list).toHaveBeenCalled();
+  expect(onChanged).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("Full catalog backup");
 });

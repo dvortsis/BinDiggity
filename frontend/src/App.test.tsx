@@ -1689,7 +1689,7 @@ describe("reversible and confirmed workspace actions", () => {
     expect(trigger.getAttribute("popovertarget")).toBe(filters.id);
     setFieldValue(byLabel<HTMLSelectElement>(filters, "Filter field"), "sender");
     setFieldValue(fieldLabelled(filters, "Contains"), "Alice");
-    await clickAndFlush(button(filters, "Add"));
+    await clickAndFlush(button(filters, "Include"));
     const ast = () => (lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast;
     expect(ast().member_selector).toEqual({node: "leaf", value: {op: "matches", field: "sender", value: "alice"}});
     await clickAndFlush(byLabel(root, "Remove Sender contains alice"));
@@ -1703,7 +1703,7 @@ describe("reversible and confirmed workspace actions", () => {
     const chips = () => [...root.querySelectorAll(".chip-pair")].map(chip => chip.textContent!.trim());
     const matches = (field: string, value: string) => ({node: "leaf", value: {op: "matches", field, value}});
     setFieldValue(fieldLabelled(filters, "Contains"), "beach day");
-    await clickAndFlush(button(filters, "Add"));
+    await clickAndFlush(button(filters, "Include"));
     const both = {node: "and", value: [matches("filename", "beach"), matches("filename", "day")]};
     // Alone, the two words still make one filter and one chip.
     expect(selector()).toEqual({node: "and", value: [both]});
@@ -1711,7 +1711,7 @@ describe("reversible and confirmed workspace actions", () => {
 
     setFieldValue(byLabel<HTMLSelectElement>(filters, "Exclude filter field"), "subject");
     setFieldValue(fieldLabelled(filters, "Does not contain"), "party OR \"(1/3)\"");
-    await clickAndFlush(byLabel(filters, "Add exclusion"));
+    await clickAndFlush(button(filters, "Exclude"));
     const known = {node: "not", value: {node: "leaf", value: {op: "is_unknown", field: "subject"}}};
     expect(selector()).toEqual({node: "and", value: [both, {node: "not", value: {node: "or", value: [
       {node: "and", value: [known, matches("subject", "party")]}, {node: "and", value: [known, matches("subject", "(1/3)")]}]}}]});
@@ -1724,7 +1724,7 @@ describe("reversible and confirmed workspace actions", () => {
     const filters = byLabel(root, "Filters");
     for (const text of ["beach", "lake"]) {
       setFieldValue(fieldLabelled(filters, "Contains"), text);
-      await clickAndFlush(button(filters, "Add"));
+      await clickAndFlush(button(filters, "Include"));
     }
     await clickAndFlush(byLabel(root, "Change Filename contains beach"));
     expect(fieldLabelled(filters, "Contains").value).toBe("beach");
@@ -1732,7 +1732,7 @@ describe("reversible and confirmed workspace actions", () => {
     await clickAndFlush(button(filters, "Update"));
     expect((lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast.member_selector).toEqual({node: "and", value: ["be?ch", "lake"]
       .map(value => ({node: "leaf", value: {op: "matches", field: "filename", value}}))});
-    expect(button(filters, "Add")).toBeTruthy();
+    expect(button(filters, "Include")).toBeTruthy();
   });
 
   it("explains a filter that it cannot read, and sends nothing", async () => {
@@ -1740,7 +1740,7 @@ describe("reversible and confirmed workspace actions", () => {
     const filters = byLabel(root, "Filters");
     const before = calls.length;
     setFieldValue(fieldLabelled(filters, "Contains"), "(beach");
-    await clickAndFlush(button(filters, "Add"));
+    await clickAndFlush(button(filters, "Include"));
     expect(filters.querySelector("[role=alert]")!.textContent).toContain("A bracket is not closed");
     expect(calls.length).toBe(before);
     expect(fieldLabelled(filters, "Contains").value).toBe("(beach");

@@ -201,6 +201,67 @@ fn every_sort_and_scope_pages_like_a_full_sort() {
     fx.cleanup();
 }
 
+/// An index finds a sender's files, which must be all that reading the newsgroup finds.
+#[test]
+fn a_filter_by_sender_finds_what_reading_everything_finds() {
+    use AttributeKey::{Extension, Sender};
+    let (fx, groups, _) = catalog(4_000);
+    let cat = &fx.catalog;
+    // This one is known only from an NZB, so no crawl has listed its sender.
+    let nzb = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+        <file poster="Only In Nzb &lt;nzb@test.invalid&gt;" date="1700000000" subject="&quot;nzb only.jpg&quot; yEnc (1/1)">
+        <groups><group>alt.test.one</group></groups>
+        <segments><segment bytes="10" number="1">nzb-only@test.invalid</segment></segments></file></nzb>"#;
+    crate::nzb::import_nzb_into_catalog(cat, nzb.as_bytes(), None).unwrap();
+    let known: Vec<String> = cat
+        .with_reader(|db| {
+            db.prepare("SELECT normalized_sender FROM senders ORDER BY sender_id LIMIT 3")
+                .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+                .map_err(super::repository::persistence)
+        })
+        .unwrap();
+    let eq = |field, value: &str| {
+        let value = value.to_owned();
+        MemberExpr::Leaf(FieldPredicate::Eq { field, value })
+    };
+    let like = |value: &str| {
+        let (field, value) = (Sender, value.to_owned());
+        MemberExpr::Leaf(FieldPredicate::Matches { field, value })
+    };
+    let part = known[1].split('@').next().unwrap().to_uppercase();
+    let png = || eq(Extension, "png");
+    let filters = [
+        (eq(Sender, &known[0]), true),
+        (eq(Sender, "nobody"), false),
+        (like(&part), true),
+        (like("only in nzb"), true),
+        (like("no%such_one"), false),
+        (like("*@*"), true),
+        (
+            MemberExpr::Or(vec![eq(Sender, &known[0]), like(&part)]),
+            true,
+        ),
+        (MemberExpr::Or(vec![eq(Sender, &known[0]), png()]), true),
+        (MemberExpr::And(vec![png(), eq(Sender, &known[0])]), true),
+        (MemberExpr::Not(Box::new(eq(Sender, &known[0]))), true),
+    ];
+    for scope in [
+        QueryScope::Group(groups[0]),
+        QueryScope::VirtualGroups(groups.clone()),
+    ] {
+        for (filter, any) in &filters {
+            let mut ast = ast(scope.clone(), sorts()[2].clone(), 700);
+            ast.member_selector = Some(filter.clone());
+            let all = expected(cat, &ast, None);
+            assert_eq!(!all.is_empty(), *any, "{filter:?}");
+            assert_eq!(all_pages(cat, &ast, None), all, "{filter:?}");
+            let (_, summary) = cat.browse_summary(request(&ast, None), NOW).unwrap();
+            assert_eq!(summary.total, all.len() as u64, "{filter:?}");
+        }
+    }
+    fx.cleanup();
+}
+
 #[test]
 fn filters_search_and_hide_rules_apply_to_the_walk() {
     let (fx, groups, _) = catalog(400);

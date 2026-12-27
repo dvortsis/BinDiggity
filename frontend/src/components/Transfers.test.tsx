@@ -54,6 +54,37 @@ describe("crawls", () => {
     expect([...host.querySelectorAll(".job-row strong")].map(title => title.textContent)).toEqual(["show.part1.rar"]);
   });
 
+  it("say what they wait for", () => {
+    const text = (waits: DurableJobDto["waits"], more: Partial<DurableJobDto> = {}) => {
+      list([{ ...crawl("queued", {}), attempts: 3, waits, ...more }]);
+      return host.querySelector(".job-row")!.textContent!;
+    };
+    expect(text({ for: "crawl", job_id: "7" })).toContain("Waiting for crawl #7 of the same newsgroup");
+    const lost = text({ for: "provider" });
+    expect(lost).toContain("Waiting for the provider to answer");
+    expect(lost).not.toContain("Attempt");
+    expect(text(undefined, { state: "paused" })).toContain("until you resume or cancel it");
+    expect(text({ for: "turn" }, { state: "running" })).not.toContain("Waiting");
+    expect(text(undefined, { state: "succeeded", progress_done: 0, progress_total: 0 })).toContain("Everything was on record already");
+  });
+
+  it("show at once that a click has arrived, and why it takes long", async () => {
+    vi.useFakeTimers();
+    try {
+      let answer!: () => void;
+      const pauseJob = vi.fn().mockReturnValue(new Promise(resolve => { answer = () => resolve({ job: crawl("paused", {}), changed: true }); }));
+      list([crawl("running", {})], { pauseJob });
+      await click("Pause job 7");
+      await act(async () => vi.advanceTimersByTime(200));
+      expect(host.textContent).toContain("Pausing…");
+      expect(host.textContent).not.toContain("another write");
+      await act(async () => vi.advanceTimersByTime(2500));
+      expect(host.textContent).toContain("The catalog is finishing another write first.");
+      await act(async () => answer());
+      expect(host.textContent).not.toContain("Pausing…");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("keep their row and the question before cancelling while they go on", async () => {
     let answer!: () => void;
     const cancelJob = vi.fn().mockReturnValue(new Promise(resolve => { answer = () => resolve({ job: crawl("cancelled", {}), changed: true }); }));

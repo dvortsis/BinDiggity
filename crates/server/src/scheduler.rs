@@ -539,7 +539,13 @@ impl Scheduler {
         let mut reading_older = HashSet::new();
         // Scans from before a restart, which are followed from now on.
         let mut unfinished = HashSet::new();
+        // Whoever pauses a crawl wants to go on with that one. Another would read the same posts
+        // and still be at it when the first is resumed.
+        let mut paused_by_hand = HashSet::new();
         for scan in store.open_scans()? {
+            if scan.paused && !scan.automatic {
+                paused_by_hand.extend(scan.group_id);
+            }
             if let (true, Some(group_id), Some(endpoint_id)) =
                 (scan.automatic, scan.group_id, scan.endpoint_id)
             {
@@ -580,7 +586,10 @@ impl Scheduler {
             let begun = |part: &&Part<'_>| unfinished.contains(&part.source.target);
             let next = if let Some(begun) = turn.parts.iter().find(begun) {
                 Some(begun)
-            } else if open.contains(&group_id) || open.len() >= places {
+            } else if open.contains(&group_id)
+                || open.len() >= places
+                || turn.kind != Due::Started && paused_by_hand.contains(&group_id)
+            {
                 // One job at a time. The next provider's turn comes when it has ended.
                 None
             } else {
@@ -839,6 +848,7 @@ pub(crate) fn resume_jobs(state: &AppState, jobs: &[JobId]) -> Result<(), Contra
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connections::CrawlWait;
     use crate::{AuthManager, DeploymentMode, EventBus, MediaRegistry};
     use bindiggity_engine::catalog::SqliteCatalog;
     use bindiggity_engine::jobs::adaptive::CADENCE_START_SECS;
@@ -1598,6 +1608,59 @@ mod tests {
         let automatic = automatic.iter().filter(|scan| scan.automatic);
         let groups: Vec<_> = automatic.map(|scan| scan.group_id.unwrap()).collect();
         assert_eq!(groups, [two]);
+    }
+
+    #[test]
+    fn a_crawl_that_someone_paused_is_not_overtaken_by_an_automatic_one() {
+        let f = fixture();
+        let request = json!({"group_id":f.group,"epoch_id":f.epoch(),"group_name":"alt.binaries.test","direction":"forward"});
+        let store = JobStore(&f.state().catalog);
+        let mine = store
+            .enqueue(JobKind::HeaderCrawl, &request.to_string(), None, 1)
+            .unwrap();
+        assert!(f.state().jobs_runner.pause_job(mine).unwrap());
+        for seconds in [0, 5, 2 * CADENCE_START_SECS as u64] {
+            f.pass(seconds);
+            assert_eq!(f.scans().len(), 1);
+        }
+        // Another newsgroup is not held up by it.
+        let two = f.follow("alt.binaries.two");
+        f.pass(3 * CADENCE_START_SECS as u64);
+        let open = f.store().open_scans().unwrap();
+        assert_eq!(open.last().unwrap().group_id, Some(two));
+        assert_eq!(open.len(), 2);
+        // Once it is over, the automatic ones go on.
+        assert!(store.cancel(mine).unwrap());
+        f.pass(5 * CADENCE_START_SECS as u64);
+        let open = f.store().open_scans().unwrap();
+        assert!(open.iter().any(|scan| scan.group_id == Some(f.group)));
+    }
+
+    #[test]
+    fn a_queued_crawl_says_what_it_waits_for() {
+        let f = fixture();
+        let store = JobStore(&f.state().catalog);
+        let add = |group: GroupId| {
+            let request =
+                json!({"group_id":group,"epoch_id":f.epoch(),"group_name":"alt.binaries.test"});
+            store
+                .enqueue(JobKind::HeaderCrawl, &request.to_string(), None, 1)
+                .unwrap()
+        };
+        let first = add(f.group);
+        assert_eq!(store.claim_next().unwrap().unwrap().job_id, first);
+        let (same, other) = (add(f.group), add(f.follow("alt.binaries.two")));
+        let waits = f.state().jobs_runner.crawl_waits().unwrap();
+        let expected = [
+            (same, CrawlWait::Crawl { job_id: first }),
+            (other, CrawlWait::Turn),
+        ];
+        assert_eq!(waits, expected.into());
+        Coordinator(&f.state().catalog)
+            .set_switch("pause_all", true, None)
+            .unwrap();
+        let waits = f.state().jobs_runner.crawl_waits().unwrap();
+        assert_eq!(waits[&other], CrawlWait::Paused);
     }
 
     #[test]
