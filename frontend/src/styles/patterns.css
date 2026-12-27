@@ -140,9 +140,9 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .hint-button:not(:disabled):hover { background: var(--surface-alt); color: var(--text); }
 .browse-popover.hint-popover { gap: var(--space-2); padding: var(--space-3) var(--space-4); font-family: var(--font-sans); font-size: .875rem; letter-spacing: normal; text-transform: none; }
 .tag + .tag { margin-inline-start: var(--space-1); }
-/* Your newsgroups. One grid for the whole list, so that states, files and buttons line up from row to row. */
+/* Your newsgroups. The name has the first line. All the rest stands on the bottom line of the row, in columns and lines that keep their place whatever a newsgroup has to show. */
 .group-list > .group-item:is(li) { padding: 0; }
-.group-main { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2) var(--space-6); align-items: start; padding: var(--space-3); border-radius: var(--control-radius); cursor: pointer; }
+.group-main { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1) var(--space-6); align-items: end; padding: var(--space-3); border-radius: var(--control-radius); cursor: pointer; }
 .group-main:hover { background: var(--surface-alt); }
 .group-main > .group-identity { font-size: 1rem; }
 .group-main .group-name { font-weight: 600; }
@@ -151,9 +151,10 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-main :is([title], .state-pill) { position: relative; z-index: 1; }
 .group-main .group-open :is([title], .group-text) { position: static; }
 .panel .group-main p { margin: 0; }
-.group-origin { overflow: hidden; color: var(--muted); font-size: .8125rem; text-overflow: ellipsis; white-space: nowrap; }
+.group-about { min-width: 0; }
+.group-origin { overflow: hidden; color: var(--muted); font-size: .8125rem; line-height: 24px; text-overflow: ellipsis; white-space: nowrap; }
 .group-main > .row-actions { position: relative; z-index: 1; }
-.group-status { display: grid; gap: 6px; min-width: 0; font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.group-status { display: grid; gap: 4px; min-width: 0; font-size: .8125rem; font-variant-numeric: tabular-nums; }
 .group-status .state-pill { justify-self: start; text-transform: none; }
 .group-now { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--space-2); min-height: 24px; }
 .group-problem { display: flex; flex-wrap: wrap; align-items: start; gap: 2px var(--space-2); color: var(--danger); font-size: .8125rem; }
@@ -161,8 +162,10 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-problem > span { flex: 1 1 10rem; min-width: 0; }
 .group-problem > .link-button { position: relative; z-index: 1; }
 /* Two shares below each other: the whole newsgroup, and the crawl of this moment. */
-.group-meters { container: meters / inline-size; display: grid; gap: 4px; min-width: 0; }
-.meter { display: grid; grid-template-columns: minmax(0, 1fr) auto 3.25rem; align-items: center; gap: 2px var(--space-2); min-width: 0; }
+.group-meters { container: meters / inline-size; display: grid; min-width: 0; }
+.meter { display: grid; grid-template-columns: minmax(0, 1fr) auto 3.25rem; align-items: center; gap: 2px var(--space-2); min-width: 0; min-height: 24px; }
+.meter[data-none] { opacity: .75; }
+.meter[data-none] > .meter-share { color: var(--muted); font-weight: 400; }
 .meter-name, .meter-count { color: var(--muted); white-space: nowrap; }
 .meter > .progress { grid-area: 2 / 1 / auto / -1; }
 .meter-share { grid-area: 1 / 3; display: inline-flex; align-items: center; justify-content: flex-end; gap: 3px; font-weight: 650; white-space: nowrap; }
@@ -173,11 +176,14 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
   .meter { grid-template-columns: 5.25rem minmax(3rem, 1fr) 3.5rem 7.75rem; }
   .meter > .progress, .meter-share, .meter-count { grid-area: auto; }
 }
-.group-files { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.6rem, 1fr)); align-items: start; gap: 2px 4px; margin: 0; padding: 0; list-style: none; font-size: .8125rem; font-variant-numeric: tabular-nums; }
-.group-files > li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; justify-self: start; gap: 0 6px; }
+.group-files { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.6rem, 1fr)); align-items: end; gap: 2px 4px; margin: 0; padding: 0; list-style: none; font-size: .8125rem; font-variant-numeric: tabular-nums; }
+/* What is new stands above the total, and its line stays free without it. */
+.group-files > li { display: grid; grid-template: 16px 24px / auto minmax(0, 1fr); align-items: center; justify-self: start; gap: 0 6px; }
 .group-files svg { color: var(--muted); }
 .group-files b { font-size: .9375rem; font-weight: 600; line-height: 24px; }
-.group-files > li > small { grid-column: 2; }
+.group-files > li > small { grid-area: 1 / 2; line-height: 16px; }
+.group-files > li > :is(svg, b) { grid-row: 2; }
+[data-detail="compact"] .group-files > li { grid-template-rows: 0 24px; }
 .group-files small { color: var(--accent-soft-text); font-size: .75rem; font-weight: 600; }
 .group-files > li[data-none] :is(b, svg) { color: var(--muted); font-weight: 400; opacity: .7; }
 .group-files-none { color: var(--muted); font-size: .8125rem; line-height: 24px; }
@@ -196,15 +202,19 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 @container canvas (44rem <= width < 66rem) { .group-main > .group-files { grid-template-columns: repeat(2, minmax(0, 6.5rem)); } }
 @container canvas (width < 60rem) { .group-files b { font-size: .875rem; } .group-files > li { column-gap: 4px; } }
 @container canvas (width >= 44rem) {
-  .group-main { grid-template: auto 1fr / minmax(0, 1fr) minmax(0, 17rem) auto; }
-  .group-main > .group-status { grid-area: 1 / 2 / span 2 / auto; }
-  .group-main > :is(.group-files, .group-files-none) { grid-area: 2 / 1; align-self: start; max-width: 24rem; }
-  .group-main > .row-actions { grid-area: 1 / 3 / span 2 / auto; flex-wrap: nowrap; justify-content: flex-end; }
+  .group-main { grid-template: auto 1fr auto / minmax(0, 1fr) minmax(0, 17rem) auto; }
+  .group-main > .group-identity { grid-area: 1 / 1 / auto / -1; }
+  .group-main > .group-about { grid-area: 2 / 1; }
+  .group-main > .group-status { grid-area: 2 / 2 / span 2 / auto; }
+  .group-main > :is(.group-files, .group-files-none) { grid-area: 3 / 1; max-width: 24rem; }
+  .group-main > .row-actions { grid-area: 2 / 3 / span 2 / auto; flex-wrap: nowrap; justify-content: flex-end; }
 }
 @container canvas (width >= 60rem) { .group-main { grid-template-columns: minmax(0, 1fr) minmax(0, 26rem) auto; } }
 @container canvas (width >= 84rem) {
-  .group-main { grid-template: auto / minmax(12rem, 1.1fr) minmax(23rem, 1.5fr) minmax(21rem, 1fr) auto; }
-  .group-main > .group-status, .group-main > :is(.group-files, .group-files-none), .group-main > .row-actions { grid-area: auto; max-width: none; }
+  .group-main { grid-template: auto auto / minmax(12rem, 1.1fr) minmax(23rem, 1.5fr) minmax(21rem, 1fr) auto; }
+  .group-main > .group-status { grid-area: 2 / 2; }
+  .group-main > :is(.group-files, .group-files-none) { grid-area: 2 / 3; max-width: none; }
+  .group-main > .row-actions { grid-area: 2 / 4; }
 }
 /* The most compact view: a line for each newsgroup, in columns from a small tablet on. */
 [data-detail="compact"] .group-main { padding-block: var(--space-1); gap: var(--space-1) var(--space-4); align-items: center; }
@@ -222,7 +232,7 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 }
 @container canvas (width >= 44rem) {
   [data-detail="compact"] .group-main { grid-template: auto / minmax(9rem, 1.2fr) minmax(11rem, 1fr) 20rem auto; }
-  [data-detail="compact"] .group-main > :is(.group-status, .group-files, .group-files-none, .row-actions) { grid-area: auto; align-self: center; }
+  [data-detail="compact"] .group-main > * { grid-area: auto; align-self: center; }
   [data-detail="compact"] .group-files, [data-detail="compact"] .group-files-none { display: grid; grid-template-columns: repeat(4, 5rem); gap: 0; }
 }
 .group-toggle { min-width: 6rem; }
@@ -465,15 +475,19 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .queue-page .queue-filters { justify-content: flex-start; min-height: 44px; }
 .queue-page .queue-filters > input[type="checkbox"] { flex: none; margin-inline: var(--space-2) var(--space-1); }
 .queue-page .queue-filters > .group-search { margin-inline-start: auto; }
+.queue-selection { flex: 1 1 0; min-width: 0; }
 .queue-selection button { min-height: 34px; padding-inline: var(--space-3); font-size: .85rem; }
 .job-list.download-list { grid-template-columns: auto 36px minmax(0, 1.5fr) minmax(11rem, 1fr) auto; column-gap: var(--space-3); }
 .download-section { display: flex; align-items: center; justify-content: space-between; grid-column: 1 / -1; min-height: 44px; margin-block-start: var(--space-4); border-block-end: 1px solid var(--border-soft); }
 .download-section:first-child { margin-block-start: 0; }
 .download-section > h2 { margin: 0; font-size: 1rem; }
 .download-section .tab-count { margin-inline-start: 4px; color: var(--muted); font-weight: 500; font-size: .85rem; }
-.download-section > button { min-height: 32px; padding: 0 var(--space-3); font-size: .85rem; }
+.download-section button { min-height: 32px; padding: 0 var(--space-3); font-size: .85rem; }
 .download-row > input[type="checkbox"] { margin: 0; }
-.download-row[data-selected] { background: var(--accent-soft); }
+.copy-selection { display: flex; margin-block-start: var(--space-4); align-items: center; gap: var(--space-3); min-height: 44px; padding-inline: var(--space-2); border-block-end: 1px solid var(--border-soft); }
+.copy-selection > input[type="checkbox"], .copy-row > input[type="checkbox"] { flex: none; margin: 0; }
+.copy-list.local-copies { grid-template-columns: auto 36px minmax(0, 1fr) auto auto auto; column-gap: var(--space-3); }
+.copy-row[data-selected], .download-row[data-selected] { background: var(--accent-soft); }
 .download-row > .job-kind-icon { font-weight: 650; font-size: .85rem; font-variant-numeric: tabular-nums; }
 .download-row[data-state="failed"] .job-kind-icon { background: var(--danger-soft); color: var(--danger); }
 .download-row[data-state="succeeded"] .job-kind-icon { background: var(--success-soft); color: var(--success); }

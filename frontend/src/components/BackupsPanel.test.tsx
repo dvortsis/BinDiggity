@@ -78,7 +78,7 @@ it("saves how many automatic backups stay and refuses zero", async () => {
 it("hides the numbers while old backups are kept", async () => {
   await show({}, ["optional_automation"]);
   expect(host.textContent).not.toContain("backups to keep");
-  expect(host.textContent).toContain("Backups made by hand are never removed.");
+  expect(host.textContent).toContain("Backups made by hand are never deleted.");
 });
 
 it("explains why an automatic backup was not made", async () => {

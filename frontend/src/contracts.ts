@@ -388,7 +388,7 @@ export interface FacetQueryResponse {
 }
 
 export type WorkKind = "count_delete" | "count_block" | "count_prune" | "count_group" | "delete_files" | "delete_copies" |
-  "delete_blocked_copies" | "remove_group" | "queue_downloads" | "prune" | "check_catalog" | "back_up_settings" | "back_up_catalog";
+  "delete_downloads" | "delete_blocked_copies" | "remove_group" | "queue_downloads" | "prune" | "check_catalog" | "back_up_settings" | "back_up_catalog";
 /** Something long that the server does by itself, while the page goes on. */
 export interface WorkDto {
   id: DecimalId;
@@ -633,6 +633,17 @@ export interface LocalCopyDto extends SavedCopyDto {
   byte_size: number;
   state: string;
   verified_at_utc: number;
+}
+
+export interface DownloadDeletionDto {
+  /** Files that were deleted from the disk. */
+  changed: number;
+  total_copies: number;
+  /** Files that stay, because they are protected, in use or changed by another program. */
+  failed_local_paths: string[];
+  /** Downloads that left the queue. */
+  cleared: number;
+  stopped: boolean;
 }
 
 /** The newsgroup under which most files of an imported NZB are listed. */

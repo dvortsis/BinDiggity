@@ -26,7 +26,7 @@ export function TrayRow({ label, phase, title, children, done, total, note, acti
 
 const LABELS: Record<WorkKind, string> = {
   count_delete: "Counting files", count_block: "Counting files", count_prune: "Counting old posts", count_group: "Counting files",
-  delete_files: "Deleting files", delete_copies: "Deleting downloaded copies", delete_blocked_copies: "Deleting downloads of blocked files",
+  delete_files: "Deleting files", delete_copies: "Deleting downloaded copies", delete_downloads: "Deleting downloads", delete_blocked_copies: "Deleting downloads of blocked files",
   remove_group: "Removing",
   queue_downloads: "Adding downloads to the queue", prune: "Removing old posts", check_catalog: "Checking the catalog",
   back_up_settings: "Backing up the settings", back_up_catalog: "Backing up the full catalog",
@@ -53,6 +53,12 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
       parts.push(`Deleted ${outOf(n("deleted_files"), n("total_files"), "file")}${of}.`, failed); break;
     case "delete_copies":
       parts.push(`Deleted ${outOf(n("changed"), n("total_copies"), "downloaded copy", "downloaded copies")}.`, failed); break;
+    case "delete_downloads": {
+      const kept = n("failed_local_paths");
+      parts.push(n("total_copies") > 0 && `Deleted ${outOf(n("changed"), n("total_copies"), "saved file")}.`,
+        n("cleared") > n("changed") && ` ${n("total_copies") > 0 ? `${plural(n("cleared"), "download")} left the list` : `Deleted ${plural(n("cleared"), "download")}`}.`,
+        kept > 0 && ` ${plural(kept, "file")} could not be deleted. ${kept === 1 ? "It is" : "They are"} protected, in use, or changed by another program.`); break;
+    }
     case "delete_blocked_copies":
       parts.push(`Deleted the downloads of ${plural(n("deleted_copies"), "blocked file")}${of}.`, n("kept_copies") > 0 && ` Those of ${n("kept_copies").toLocaleString()} were kept.`); break;
     case "queue_downloads":
@@ -181,7 +187,7 @@ export function WorkRows({ works, stop, dismiss, onStatus }: Pick<ReturnType<typ
       <button type="button" onClick={() => void dismiss(id)}>Dismiss</button></>} />;
     return <TrayRow key={id} label={LABELS[kind]} phase="running" done={work.done} total={work.total} note={progress(work)}
       title={stopping ? "Stopping…" : named(kind, label) + "…"}
-      actions={<button type="button" disabled={stopping} {...off(stopping && "It is being stopped")} title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is removed" : "What is done until then stays done"}
+      actions={<button type="button" disabled={stopping} {...off(stopping && "It is being stopped")} title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is deleted" : "What is done until then stays done"}
         onClick={() => void stop(id).catch(err => onStatus(errorText(err, "Could not stop it.")))}>Stop</button>} />;
   })}</>;
 }

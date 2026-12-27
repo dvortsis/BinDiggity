@@ -77,7 +77,7 @@ function ProviderTests({ client, usage }: { client: ApiClient; usage: ProviderUs
     {connection && <ConnectionReport report={connection.report} name={usage.name}
       summary={connection.group_name ? `Group used: ${connection.group_name}.` : ""} />}
     <details><summary>Speed test</summary><div className="provider-fields">
-      <p>Downloads known articles from {usage.name} and discards them. It uses up to the amount below of your account data.</p>
+      <p>Downloads known articles from {usage.name} to measure the speed. Nothing is saved. It uses up to the amount below of your account data.</p>
       <label>Data limit (MB)<input type="number" min="1" step="1" value={megabytes} onChange={e => setMegabytes(e.target.value)} /></label>
       <label>Time limit (seconds)<input type="number" min="1" step="1" value={seconds} onChange={e => setSeconds(e.target.value)} /></label>
       <label>Connections<input type="number" min="1" step="1" value={connections} onChange={e => setConnections(e.target.value)} /></label>

@@ -40,6 +40,7 @@ pub(crate) enum Kind {
     CountGroup,
     DeleteFiles,
     DeleteCopies,
+    DeleteDownloads,
     DeleteBlockedCopies,
     RemoveGroup,
     QueueDownloads,

@@ -395,7 +395,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
             description={`Remove ${fileName(m)} from ${name}? The file stays in the catalog.`}
             onConfirm={() => edit(async () => { await client.rejectSetMember(id, m.file_id); refreshMembers(); })} />
         </li>)}</ol>
-        <button type="button" disabled={!draft} {...off(!draft && "The order was not changed")} onClick={() => setDraft(null)}>Discard order</button>
+        <button type="button" disabled={!draft} {...off(!draft && "The order was not changed")} onClick={() => setDraft(null)}>Undo changes</button>
         <button type="button" disabled={!draft} {...off(!draft && "The order was not changed")} onClick={() => edit(async () => {
           await client.reorderSetMembers(id, ordered.map(m => m.file_id)); onStatus("Saved order for " + name); refreshMembers();
         })}>Save order</button>

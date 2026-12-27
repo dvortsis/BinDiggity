@@ -2374,19 +2374,23 @@ fn many_downloads_change_in_one_step_and_ended_ones_leave_the_list() {
 
     let ended = [JobState::Succeeded, JobState::Cancelled];
     let listed = || -> Vec<JobId> { store.list().unwrap().iter().map(|job| job.job_id).collect() };
-    assert_eq!(store.clear_ended(Some(&ids[..2]), &ended).unwrap(), 1);
+    assert_eq!(store.clear(Some(&ids[..2]), &ended).unwrap(), 1);
     assert_eq!(listed(), [ids[0], ids[2], ids[3], crawl]);
-    // What is still open is never cleared, whatever is asked for.
-    let open = [JobState::Queued, JobState::Paused, JobState::Cancelled];
-    assert_eq!(store.clear_ended(None, &open).unwrap(), 1);
+    // What waits or runs is never cleared, whatever is asked for.
+    let open = [JobState::Queued, JobState::Running, JobState::Cancelled];
+    assert_eq!(store.clear(None, &open).unwrap(), 1);
     assert_eq!(listed(), [ids[0], ids[3], crawl]);
+    let paused = [JobState::Paused];
+    assert_eq!(store.clear(Some(&[ids[0]]), &paused).unwrap(), 0);
+    assert_eq!(store.clear(None, &paused).unwrap(), 1);
+    assert_eq!(listed(), [ids[0], crawl]);
 
     // The highest number is not given out again.
     let last = store
         .enqueue(JobKind::FileDownload, r#"{"file_id":"1"}"#, None, 3)
         .unwrap();
     store.change_all(&[last], QueueAction::Cancel).unwrap();
-    assert_eq!(store.clear_ended(None, &ended).unwrap(), 1);
+    assert_eq!(store.clear(None, &ended).unwrap(), 1);
     assert!(!listed().contains(&last));
     let next = store
         .enqueue(JobKind::FileDownload, r#"{"file_id":"1"}"#, None, 3)

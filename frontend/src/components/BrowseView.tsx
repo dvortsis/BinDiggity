@@ -447,13 +447,13 @@ function Results(props: BrowseViewProps & {
   ] : target.closest("main") ? [
     !!props.refresh && refreshEntry(props.refresh, singleChar), "separator",
     presentation !== "threaded" && { label: "Select all shown", icon: CheckCircleIcon, hint: "Ctrl+A", disabled: busy || !items.length, run: () => selectPage(true) },
-    totalSelected > 0 && { label: "Clear the selection", hint: "Esc", run: clearSelection }, "separator",
+    totalSelected > 0 && { label: "Deselect all", hint: "Esc", run: clearSelection }, "separator",
     { label: "Preview pane", checked: props.inspectorOpen, hint: singleChar ? "I" : undefined, run: props.onToggleInspector },
   ] : []);
   function clearSelection() {
     if (totalSelected >= 2) {
       const previous = [...selected], previousFiles = [...singletons], previousActive = visibleActive;
-      setNotice({ message: `Cleared ${totalSelected} selected items.`, undoLabel: "Undo clear selection", onUndo: () => {
+      setNotice({ message: `Deselected ${plural(totalSelected, "item")}.`, undoLabel: "Select them again", onUndo: () => {
         setSelected(previous); setSingletons(previousFiles); setActive(previousActive ?? null); focus(previousActive);
       } });
     }
@@ -598,7 +598,7 @@ function Results(props: BrowseViewProps & {
       ...(found ? openEntries(menus.openPart, found.part, found.siblings) : []), "separator",
       heading.set_id !== null && { label: "Show the set in the preview pane", icon: InfoIcon, run: () => props.onInspectSet(heading.set_id!) },
       !heading.single && { label: "Show only this group", icon: FilterIcon, run: () => props.onQueryChange(onlyGroup(query, heading, result?.headings ?? [])) },
-      { label: all ? `Clear ${files} from the selection` : `Select ${files}`, icon: all ? CloseIcon : CheckCircleIcon, disabled: busy, run: () => selectHeading(heading, !all) },
+      { label: all ? `Deselect ${files}` : `Select ${files}`, icon: all ? CloseIcon : CheckCircleIcon, disabled: busy, run: () => selectHeading(heading, !all) },
       heading.set_id === null && menus.collect && { label: "Make a set of these files…", icon: LayersIcon,
         run: () => menus.collect!({ files: read, count: heading.file_count, title: heading.single || heading.value === null ? "" : heading.key === "subject_pattern" ? suggestedName(heading.value) : label }) },
       "separator",
@@ -778,7 +778,7 @@ function Results(props: BrowseViewProps & {
           {...off(manifest.count <= leftOut(manifest) && "All of these files are hidden or blocked")}
           onClick={() => run(() => execute(manifest))}>{manifest.kind === "delete_local_copy" ? "Delete copies" : "Start download"}</button>
         <button type="button" disabled={busy} onClick={() => props.onManifest(null)}>Cancel</button></div> : <>
-      <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
+      <button type="button" className="icon-button" aria-label="Deselect all" title="Deselect all (Esc)"
         disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>
       <strong className="bulk-count">{totalSelected.toLocaleString()} selected</strong>
       {selecting.size > 0 && <span className="muted" role="status">Selecting…</span>}

@@ -504,10 +504,12 @@ it("starts a stopped group and says why a started one waits", async () => {
   const start = vi.spyOn(client, "startGroup").mockResolvedValue({ ...workSchedule, scan_hold: "low_disk", groups: [{ ...plan, started: true }] });
   mount(client);
   await settle();
-  expect(host.querySelector(".group-status")!.textContent).toBe("Stopped");
+  expect(host.querySelector(".group-now")!.textContent).toBe("Stopped");
+  // Both bars keep their place while there is nothing to show.
+  expect(host.querySelectorAll(".group-status .meter[data-none]")).toHaveLength(2);
   await press("Start alt.photos");
   expect(start).toHaveBeenCalledWith("7");
-  expect(host.querySelector(".group-status")!.textContent).toBe("WaitingDisk almost fullStopped because the disk is almost full.");
+  expect(host.querySelector(".group-now")!.textContent).toBe("WaitingDisk almost fullStopped because the disk is almost full.");
   labelled("Stop alt.photos");
 });
 
@@ -529,7 +531,7 @@ it("stops one group for the chosen time and starts it again (AID-018)", async ()
   expect(host.querySelector(".group-status")!.textContent).toMatch(/^StoppedUntil .+/);
   await press("Start alt.photos");
   expect(start).toHaveBeenCalledWith("7");
-  expect(host.querySelector(".group-status")!.textContent).toBe("Starting");
+  expect(host.querySelector(".group-now")!.textContent).toBe("Starting");
 });
 
 it("joins how far each provider was read, and names the one that failed", async () => {

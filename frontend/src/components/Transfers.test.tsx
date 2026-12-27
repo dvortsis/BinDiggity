@@ -6,6 +6,7 @@ import type { DurableJobDto, FileRowDto, RepairPlanDto } from "../contracts";
 import { exportWarnings, readNzbFile, SupplementalNzb } from "./NzbExchange";
 import type { NzbIntake } from "./NzbIntake";
 import { DownloadLocationProvider } from "./SavedFiles";
+import { ContextMenuHost } from "./contextMenu";
 import { downloadStatus, FileActions } from "./FileDetails";
 import { jobFailureText, JobList } from "./JobList";
 import { TransfersView } from "./TransfersView";
@@ -242,7 +243,29 @@ describe("downloads", () => {
     expect(client.enqueueDownload).toHaveBeenLastCalledWith("4", "trips/rome/a_ b.jpg");
   });
 
-  it("resumes or discards an interrupted download, but not a running one", async () => {
+  it("deletes several saved files after one question", async () => {
+    const copy = (id: string) => ({ local_copy_id: id, file_id: id, managed_rel_path: `downloads/${id}.rar`, byte_size: 1_000_000_000, state: "finalized", verified_at_utc: 1, blake3_hex: "", openable: true });
+    const deleteDownloads = vi.fn(async () => ({ changed: 2, total_copies: 2, failed_local_paths: [], cleared: 0, stopped: false }));
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) { this.open = false; };
+    const inventory = view({ deleteDownloads }, "downloads", { downloads: { jobs: [], local_copies: ["1", "2", "3"].map(copy), partials: [] } });
+    const menus = host.appendChild(document.createElement("div")), menuRoot = createRoot(menus);
+    act(() => menuRoot.render(<ContextMenuHost />));
+    expect(host.querySelector(".copy-selection")!.textContent).toBe("3 files, 3 GB");
+    await act(async () => { host.querySelector<HTMLInputElement>("[aria-label='Select all local copies']")!.click(); });
+    await act(async () => { host.querySelector<HTMLInputElement>("[aria-label='Select downloads/2.rar']")!.click(); });
+    expect(host.querySelector(".copy-selection strong")!.textContent).toBe("2 selected");
+    await click("Delete files…");
+    expect(deleteDownloads).not.toHaveBeenCalled();
+    expect(menus.querySelector("dialog")!.textContent).toContain("Delete 2 files from the disk?That frees 2 GB.");
+    await click("Delete 2 files");
+    expect(deleteDownloads).toHaveBeenCalledWith({ local_copy_ids: ["1", "3"] });
+    expect(status).toHaveBeenCalledWith("Deleted 2 saved files.");
+    expect(inventory.refresh).toHaveBeenCalled();
+    act(() => menuRoot.unmount());
+  });
+
+  it("resumes or deletes an interrupted download, but not a running one", async () => {
     const partial = { file_id: "31", dest_rel_path: "show.part1.rar", bytes_done: 5_000_000, byte_size: 9_000_000, updated_at_utc: 5 };
     const client = { enqueueDownload: vi.fn().mockResolvedValue({ jobs: [] }), discardPartialDownload: vi.fn().mockResolvedValue({ discarded: true }) };
     const downloads = { jobs: [], local_copies: [], partials: [partial, { ...partial, file_id: "32", dest_rel_path: "b.rar" }] };
@@ -251,9 +274,9 @@ describe("downloads", () => {
     expect(host.querySelector('[aria-label="Resume download b.rar"]')).toBeNull();
     await click("Resume download show.part1.rar");
     expect(client.enqueueDownload).toHaveBeenCalledWith("31", "show.part1.rar");
-    await click("Discard partial download show.part1.rar");
+    await click("Delete the unfinished download show.part1.rar");
     expect(client.discardPartialDownload).not.toHaveBeenCalled();
-    await click("Confirm Discard");
+    await click("Confirm Delete unfinished file");
     expect(client.discardPartialDownload).toHaveBeenCalledWith("31");
   });
 });
