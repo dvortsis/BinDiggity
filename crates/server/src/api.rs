@@ -18,7 +18,7 @@ use bindiggity_contracts::{
 };
 use bindiggity_engine::catalog::{
     AggregateWait, Asker, BrowseSetItem, CatalogFileRow, CatalogReadRepository,
-    DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
+    DirectorySearchQuery, FileBrowseRequest, MAX_SENDERS, PopulationSummary, ProviderDeleteOutcome,
     ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, Wants, facets::FacetQueryRequest,
     grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
 };
@@ -437,6 +437,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/query/matches", post(query_matches))
         .route("/api/v1/query/facets", post(query_facets))
         .route("/api/v1/query/grouped", post(query_grouped))
+        .route("/api/v1/senders", get(senders))
         .route("/api/v1/query/grouped/files", post(query_grouped_files))
         .route("/api/v1/query/thread-nodes", post(thread_nodes))
         .route("/api/v1/sets", post(create_set))
@@ -2887,6 +2888,23 @@ async fn query_facets(
     Json(req): Json<FacetQueryRequest>,
 ) -> ApiResult {
     off_the_runtime(move || Ok(json_ok(json!(s.catalog.browse_facets(&req, FACETS_WAIT)?)))).await
+}
+
+#[derive(Deserialize)]
+struct SenderQuery {
+    containing: String,
+    content_type: Option<ContentType>,
+}
+
+/// Names for someone who is typing one.
+async fn senders(State(s): State<Arc<AppState>>, Query(query): Query<SenderQuery>) -> ApiResult {
+    off_the_runtime(move || {
+        let found =
+            s.catalog
+                .senders_containing(&query.containing, query.content_type, MAX_SENDERS)?;
+        Ok(json_ok(json!({ "senders": found })))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

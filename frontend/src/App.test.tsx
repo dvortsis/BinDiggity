@@ -1666,6 +1666,18 @@ describe("keyboard-first workspace", () => {
     expect(document.activeElement).toBe(first);
   });
 
+  it("makes a filter of a search that names a field, and leaves the search box empty", async () => {
+    const {root} = await setupPhase5Workspace();
+    const search = byLabel<HTMLInputElement>(root, "Search");
+    setFieldValue(search, "sender:poster"); act(() => search.form!.requestSubmit()); await flushAsync();
+    expect(root.textContent).toContain("Sender contains poster");
+    expect(search.value).toBe("");
+    setFieldValue(search, "harbour view"); act(() => search.form!.requestSubmit()); await flushAsync();
+    expect(root.textContent).toContain("“harbour view”");
+    expect(root.textContent).toContain("Sender contains poster");
+    expect(search.value).toBe("harbour view");
+  });
+
   it("returns to the same place in the results, and starts another list at its top", async () => {
     const {root} = await setupPhase5Workspace();
     const main = root.querySelector<HTMLElement>("#main-results")!;

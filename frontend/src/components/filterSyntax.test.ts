@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MemberExpr } from "../contracts";
-import { parseFilter, readFilter, type TextField } from "./filterSyntax";
+import { addCondition, containsText, parseFilter, readFilter, readSearch, type TextField } from "./filterSyntax";
 import { isMemberExpr } from "./queryValidation";
 
 const m = (value: string, field: TextField = "subject"): MemberExpr => ({ node: "leaf", value: { op: "matches", field, value } });
@@ -80,5 +80,30 @@ describe("filter syntax", () => {
     expect(readFilter(and(m("a"), { node: "leaf", value: { op: "gte_i64", field: "size_bytes", value: 1 } }))).toBeNull();
     expect(readFilter(not({ node: "leaf", value: { op: "is_unknown", field: "sender" } }))).toBeNull();
     expect(readFilter(m("a", "group_name" as TextField))).toBeNull();
+  });
+});
+
+describe("search at the top", () => {
+  it("is words, unless it names a field", () => {
+    for (const text of ["", "harbour view", "sender alice", "sender:", "Re: harbour", "https://example.test", "(sender:alice"]) expect(readSearch(text)).toEqual({ phrase: text, filter: null });
+    expect(readSearch("sender:Alice")).toEqual({ phrase: "", filter: m("alice", "sender") });
+    expect(readSearch("harbour sender:alice")).toEqual({ phrase: "", filter: and(m("harbour", "filename"), m("alice", "sender")) });
+  });
+  it("adds a condition once and keeps the others", () => {
+    const alice = containsText("sender", "alice"), jpg = containsText("extension", "jpg");
+    expect(addCondition(null, alice)).toEqual(alice);
+    expect(addCondition(alice, alice)).toEqual(alice);
+    expect(addCondition(alice, jpg)).toEqual(and(alice, jpg));
+    expect(addCondition(and(alice, jpg), alice)).toEqual(and(jpg, alice));
+    // A filter of several words stays one filter.
+    expect(addCondition(null, and(alice, jpg))).toEqual(and(and(alice, jpg)));
+  });
+  it("looks for the text itself, whatever characters it has", () => {
+    for (const text of ["alice", "a*b", "why?", "back\\slash", "\"quoted\"", "sender:x"]) {
+      const expr = containsText("sender", text);
+      expect(isMemberExpr(expr)).toBe(true);
+      expect(readFilter(expr)?.field).toBe("sender");
+    }
+    expect(containsText("sender", "a*b")).toEqual(m("a\\*b", "sender"));
   });
 });

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, GalleryIcon, ThreadedIcon, FilterIcon, LayersIcon,
   UserIcon, CountsIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon, RefreshIcon } from "./Icons";
 import type { ViewRefresh } from "./viewRefresh";
+import type { ApiClient } from "../api";
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
   type NewsgroupDto, type Presentation, type QueryAst, type SetGateExpr, type ThreadGroupKey, type ThreadLevelSpec } from "../contracts";
 import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFieldsFor, VIDEO_CODECS } from "./mediaFields";
@@ -17,7 +18,8 @@ import { MY_SETS } from "./SetDialog";
 import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
 import { describeTextFilter, TextFilters, useTextFilterDrafts } from "./TextFilters";
 import { readFilter } from "./filterSyntax";
-import { formatBytes, formatDay } from "./format";
+import { describeSender, SenderFilter } from "./SenderFilter";
+import { formatBytes, formatDay, typeCount, type CountsState } from "./format";
 
 export interface BrowseQuery {
   ast: QueryAst;
@@ -40,11 +42,11 @@ export function clearBrowseFilters(query: BrowseQuery): BrowseQuery {
 export const contentTypes: readonly ContentType[] = ["photos", "videos", "archives", "unidentified"];
 export const titleCase = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
 const CONTENT_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
-export function ContentTabs({ value, onChange, counts }: {
-  value: ContentType; onChange: (value: ContentType) => void; counts?: Partial<Record<ContentType, number>>;
+export function ContentTabs({ value, onChange, counts, countsState }: {
+  value: ContentType; onChange: (value: ContentType) => void; counts?: Partial<Record<ContentType, number>>; countsState?: CountsState;
 }) {
   return <div className="tablist section-tabs" role="tablist" aria-label="Content type">
-    {contentTypes.map((type, i) => { const Icon = CONTENT_ICONS[type];
+    {contentTypes.map((type, i) => { const Icon = CONTENT_ICONS[type], count = typeCount(counts?.[type], countsState);
       return <button type="button" role="tab" key={type} id={"tab-" + type}
       aria-selected={type === value} aria-controls="browse-content-panel" tabIndex={type === value ? 0 : -1}
       onClick={() => onChange(type)} onKeyDown={e => {
@@ -54,8 +56,8 @@ export function ContentTabs({ value, onChange, counts }: {
         e.preventDefault();
         const next = contentTypes[(step + contentTypes.length) % contentTypes.length];
         onChange(next); document.getElementById("tab-" + next)?.focus();
-      }}><Icon size={18} />{titleCase(type)}{counts?.[type] !== undefined &&
-        <span className="tab-count item-count">{counts[type].toLocaleString()}</span>}</button>; })}
+      }}><Icon size={18} />{titleCase(type)}{count !== null &&
+        <span className="tab-count item-count" title={countsState && countsState !== "about" ? "Counting…" : undefined}>{count}</span>}</button>; })}
   </div>;
 }
 
@@ -114,6 +116,8 @@ function MediaChoice<T extends number | string>({ field, values, value, onChange
 }
 
 export interface QueryControlsProps {
+  /** Without it, no senders are named while one is typed. */
+  client?: Pick<ApiClient, "findSenders">;
   /** Reads the list again in place. */
   refresh?: ViewRefresh;
   query: BrowseQuery;
@@ -141,6 +145,7 @@ export interface QueryControlsProps {
   toolbar?: ToolbarPlace;
   showContentTabs?: boolean;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
+  countsState?: CountsState;
   /** Changes the page size and remembers it. Without it, only this query changes. */
   onPageSize?: (size: number) => void;
 }
@@ -178,21 +183,20 @@ export function IconMenu({ label, title = label, icon, count = 0, active, classN
 
 /** Choices of an icon menu, of which one applies. Choosing one closes the menu. */
 export function MenuChoices<T extends string>({ label, value, choices, onChange }: {
-  label: string; value: T; choices: readonly { id: T; label: string; icon?: typeof ImageIcon; count?: number }[]; onChange: (value: T) => void;
+  label: string; value: T; choices: readonly { id: T; label: string; icon?: typeof ImageIcon; count?: string | null }[]; onChange: (value: T) => void;
 }) {
   return <div className="menu-choices" role="group" aria-label={label}>{choices.map(({ id, label, icon: Icon, count }) =>
     <button type="button" key={id} aria-label={label} aria-pressed={id === value} onClick={event => {
       event.currentTarget.closest<HTMLElement>("[popover]")?.hidePopover?.();
       onChange(id);
-    }}>{Icon && <Icon size={18} />}{label}{count !== undefined && <span className="item-count">{count.toLocaleString()}</span>}</button>)}</div>;
+    }}>{Icon && <Icon size={18} />}{label}{count && <span className="item-count">{count}</span>}</button>)}</div>;
 }
 
-export function QueryControls({ query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
+export function QueryControls({ client, query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
   thumbnailSize, onThumbnailSize, listThumbnails = "none", onListThumbnails, inspectorOpen, onToggleInspector, onSaveSearch,
   categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot, onPageSize,
-  toolbar, refresh, showContentTabs = false, contentTypeCounts }: QueryControlsProps) {
+  toolbar, refresh, showContentTabs = false, contentTypeCounts, countsState }: QueryControlsProps) {
   const { ast, phrase, branch } = query;
-  const [senderDraft, setSenderDraft] = useState("");
   const senderId = useId();
   const textDrafts = useTextFilterDrafts();
   const filterPanel = useRef<HTMLElement>(null);
@@ -244,7 +248,12 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
     else if (mode === "virtual_groups") update({ scope: { scope: "virtual_groups", value: groups.map(g => g.group_id) } }, true);
     else update({ scope: { scope: "followed_groups" } }, true);
   }
-  const sender = filterValue("sender", "eq");
+  const senderFilters = selectors.filter(s => describeSender(s) !== null);
+  /** One choice at a time. Another one takes its place. */
+  function chooseSender(expr: MemberExpr | null) {
+    const others = selectors.filter(s => !senderFilters.includes(s));
+    setSelectors(expr ? [...others, expr] : others);
+  }
   const posted = filterValue("post_date_utc", "gte_i64");
   const mediaFields = mediaFieldsFor(ast.content_type);
   const minimumSize = filterValue("size_bytes", "gte_i64");
@@ -332,11 +341,8 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
       onChange={value => update({ scope: { scope: "group", value } }, true)}>
       {groups.map(g => <option value={g.group_id} key={g.group_id}>{g.group_name}</option>)}</PillSelect>}
   </>;
-  const senderFields = <>
-    <label>Sender name<input value={senderDraft} onChange={e => setSenderDraft(e.target.value)} list={senderId + "-names"} /></label>
-    <datalist id={senderId + "-names"}>{hierarchy.find(h => h.key === "sender")?.buckets.map(b => b.value && <option key={b.value} value={b.value}/>)}</datalist>
-    <button type="submit" className="primary-btn">Apply sender</button>
-  </>;
+  const senderFields = (close?: () => void) => <SenderFilter client={client} contentType={ast.content_type} applied={senderFilters.length > 0}
+    common={(hierarchy.find(h => h.key === "sender")?.buckets ?? []).flatMap(b => b.value ?? []).slice(0, 8)} onChoose={expr => { chooseSender(expr); close?.(); }} />;
   const ageAndSize = <>
     <PillSelect label="Posted within" icon={<CalendarIcon size={16} />} active={posted !== ""} value={posted ? "applied" : ""}
       onChange={value => quickFilter("post_date_utc", "gte_i64", value ? Math.floor(Date.now()/1000) - Number(value)*86400 : "")}>
@@ -390,12 +396,12 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
 
   if (toolbar?.collapsed) return toolbar.top && createPortal(<div className="icon-menus" role="group" aria-label="Browse controls">
     {showContentTabs && <IconMenu label="Content type" icon={<ContentIcon />}><MenuChoices label="Content type" value={ast.content_type} onChange={chooseContentType}
-      choices={contentTypes.map(id => ({ id, label: titleCase(id), icon: CONTENT_ICONS[id], count: contentTypeCounts?.[id] }))} /></IconMenu>}
+      choices={contentTypes.map(id => ({ id, label: titleCase(id), icon: CONTENT_ICONS[id], count: typeCount(contentTypeCounts?.[id], countsState) }))} /></IconMenu>}
     <IconMenu label="View" icon={<ViewIcon />}><MenuChoices label="Presentation" value={presentation} choices={PRESENTATIONS} onChange={onPresentationChange} />
       {pageSize}{viewOptions}</IconMenu>
     <IconMenu label="Filters" className="filter-popover" icon={<FilterIcon />} count={filterCount} active={chips}>
       {appliedFilters}{scopeControls}{ageAndSize}
-      <form className="sender-filter" onSubmit={e => { e.preventDefault(); quickFilter("sender", "eq", senderDraft.trim()); }}>{senderFields}</form>
+      {senderFields()}
       {textFilter}</IconMenu>
     <button type="button" className="icon-button" aria-label="Counts" title="Counts by sender, subject and more" aria-expanded={categoriesOpen} onClick={onToggleCategories}><CountsIcon /></button>
     {groupControl && <IconMenu label="Grouping" icon={<LayersIcon />} active={cards || levels.length > 0}>{groupControl}</IconMenu>}
@@ -407,7 +413,7 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
   </div>, toolbar.top);
 
   const bar = <div className="query-controls">
-    {showContentTabs && <ContentTabs counts={contentTypeCounts} value={ast.content_type} onChange={chooseContentType} />}
+    {showContentTabs && <ContentTabs counts={contentTypeCounts} countsState={countsState} value={ast.content_type} onChange={chooseContentType} />}
     {viewControlsSlot ? createPortal(viewControls, viewControlsSlot) : viewControls}
     <div className="toolbar-row filter-row" role="group" aria-label="Browse controls">
       <button type="button" className="pill pill-menu" popoverTarget={filterId}><FilterIcon size={16} />Filters
@@ -418,10 +424,10 @@ export function QueryControls({ query, onQueryChange, groups, hierarchy, present
         {textFilter}
       </section>
       {scopeControls}
-      <button type="button" className="pill pill-menu" popoverTarget={senderId} data-active={!!sender || undefined}><UserIcon size={16} />
-        <span className="pill-text">{sender ? `Sender: ${sender}` : "Any sender"}</span><ChevronDownIcon size={16} /></button>
-      <form popover="auto" id={senderId} className="panel browse-popover" onSubmit={e => { e.preventDefault(); quickFilter("sender","eq",senderDraft.trim()); e.currentTarget.hidePopover?.(); }}>
-        {senderFields}</form>
+      <button type="button" className="pill pill-menu" popoverTarget={senderId} data-active={senderFilters.length > 0 || undefined}><UserIcon size={16} />
+        <span className="pill-text">{senderFilters.length ? senderFilters.map(describeSender).join(", ") : "Any sender"}</span><ChevronDownIcon size={16} /></button>
+      <section popover="auto" id={senderId} className="panel browse-popover sender-popover" aria-label="Sender">
+        {senderFields(() => document.getElementById(senderId)?.hidePopover?.())}</section>
       {ageAndSize}
       <button type="button" className="pill" aria-expanded={categoriesOpen} data-active={categoriesOpen || undefined} onClick={onToggleCategories}><CountsIcon size={16} />Counts</button>
       <div className="toolbar-end">

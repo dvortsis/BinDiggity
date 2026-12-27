@@ -427,3 +427,34 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
   .download-row > .job-identity strong { white-space: normal; overflow-wrap: anywhere; }
 }
 @container canvas (48rem <= width < 64rem) { .queue-figures > dl { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Says what is being read or counted, and for how long. It comes a moment later, because most answers are there sooner. */
+.working { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--muted); font-size: .875rem; animation: come-in .2s .3s backwards; }
+.working-ring { flex: none; width: 14px; height: 14px; border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent); border-inline-end-color: var(--accent); border-radius: 50%; animation: spin 1.1s linear infinite; }
+.working-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+@keyframes come-in { from { opacity: 0; } }
+
+/* Finds a sender by a part of the name. */
+.browse-popover.sender-popover { width: min(24rem, calc(100vw - 1rem)); }
+.sender-filter { display: grid; gap: var(--space-2); min-width: 0; }
+.sender-filter > label { font-size: .875rem; font-weight: 600; }
+.sender-filter > p { margin: 0; font-size: .875rem; overflow-wrap: anywhere; }
+.sender-filter > .quiet-btn { justify-self: start; }
+.sender-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
+.sender-search input { width: 100%; min-width: 0; }
+.sender-choices { display: grid; gap: 2px; max-height: 19rem; overflow: auto; overscroll-behavior: contain; }
+.sender-choices > small { color: var(--muted); }
+.sender-choice { display: grid; gap: 0; justify-content: stretch; min-height: 40px; padding: 4px 8px; border-color: transparent; background: transparent; color: var(--text); text-align: start; }
+.sender-choice > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sender-choice > span { font-weight: 600; }
+.sender-choice > small { color: var(--muted); font-size: .8125rem; font-weight: 400; }
+.sender-choice:hover { background: var(--accent-soft); color: var(--accent-soft-text); }
+.sender-choice:hover > small { color: inherit; }
+
+/* The line stands above the text, which keeps its place. */
+.browse-results > .working-bar { margin-block: -6px 6px; }
+.working-bar + .facet-total { margin-block-start: calc(var(--space-3) - 6px); padding-block-start: 6px; }
+
+/* Offered when a search for whole words finds nothing. */
+.search-instead { display: grid; justify-items: center; gap: var(--space-2); }
+.search-instead > p { margin: 0; overflow-wrap: anywhere; }
