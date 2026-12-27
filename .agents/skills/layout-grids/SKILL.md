@@ -58,6 +58,8 @@ Use position, space and scale to express importance. A critical status may need 
 - Near-miss alignment is a defect: elements align intentionally or differ intentionally.
 - Never stretch prose, forms, or settings rows merely because the viewport is wide; let dense tables and analytics use available width when task efficiency benefits.
 - Asymmetry is welcome when it improves hierarchy, provided every region aligns cleanly to the underlying grid. Keep nested grids minimal and intentional.
+- **Metric-cell baseline stability:** In tabular or repeated multi-column rows where some numeric cells carry an optional secondary line (delta like `+14`, trend tag, or secondary unit) and sibling cells do not, never vertically center the cell contents as a unit — vertical centering shifts the primary number upward whenever a sub-line appears. Anchor all primary numbers in the row to one shared top or first-baseline track, placing optional sub-lines in a dedicated secondary slot directly below while still allowing natural growth under wrapping, localization, and zoom.
+- **Docked side-panel / inspector stability:** When toggling a persistent docked detail pane beside a multi-column grid or list, size the grid track and dock gutter intentionally so column count does not collapse unexpectedly when minimum item widths still fit. Avoid animating grid-track widths when it causes disruptive continuous reflow (see `motion-ui`). Preserve positional continuity across open/close transitions by restoring the active record's ID and viewport offset (`responsive-layout`) and checking both page-level layout stability (illustrative target `CLS ≤ 0.10`) and direct local visual displacement of the active item against a defined viewport anchor (e.g., `≤ 4 CSS px` between settled states, excluding deliberate scroll-into-view).
 
 ## Review checklist
 
@@ -67,4 +69,6 @@ Verify:
 - grid tracks use `minmax(0, 1fr)` / `min-inline-size: 0` where overflow risk exists without blind clipping;
 - visual order matches DOM/keyboard reading order;
 - important regions receive proportional area and content widths fit the task;
+- primary numbers remain on a shared horizontal baseline regardless of optional sibling sub-lines;
+- toggling a docked inspector preserves positional continuity (page-level `CLS` and direct active-item anchor displacement);
 - nested grids are necessary and understandable.

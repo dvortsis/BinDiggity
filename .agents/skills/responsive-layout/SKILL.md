@@ -71,6 +71,7 @@ Put containment on a parent whose width comes from layout. Query descendants and
   - Use **`svh`** (small viewport height) when height stability matters and mobile browser chrome shifts would cause disruptive jumps.
   - Use **`dvh`** (dynamic viewport height) when following the dynamic browser viewport matters more than layout stability (e.g., bottom-anchored composer).
 - Account for **short-height landscape viewports**, **mobile virtual keyboards**, **safe areas (`env(safe-area-inset-*)`)**, and **split-screen / embedded panes**.
+- **Desktop OS DPI scaling (`125%–150%`) and short-height chrome budgets:** Test desktop-width, short-height effective CSS viewports produced by OS display scaling (e.g., `1500×840` at `150%` scaling on a `2250×1260` monitor, or `1280×720` laptops; measure the actual usable CSS viewport because browser and OS chrome reduce it further, using representative heights `≤ 900px` without mandating a fixed breakpoint). As an illustrative diagnostic trigger, when stacked persistent chrome (top bar, page header, tab strip, filter row, status footer) consumes more than `~28–30%` of usable viewport height and crowds primary working content, tighten vertical chrome padding/heights proportionally while preserving readable text sizes and applicable target-size requirements and ergonomic touch guidance from `component-geometry`.
 
 ## Overflow, RTL, and state continuity
 
@@ -83,4 +84,4 @@ When a pane becomes modal, move focus inside only if it opens and release backgr
 
 ## Validation
 
-Test **just below, at, and just above** actual layout transition widths, representative narrow-to-wide sizes (`320px`–`1920px+` where supported), short heights, zoom (`200%`), long labels/localization, unbreakable strings, empty content, and active editing/selection states across resize.
+Test **just below, at, and just above** actual layout transition widths, representative narrow-to-wide sizes (`320px`–`1920px+` where supported), short heights, desktop OS display scaling (e.g., `125%–150%` yielding `~840px` effective height, confirming stacked chrome leaves adequate room for primary content, tested separately from browser zoom and text scaling), zoom (`200%`), long labels/localization, unbreakable strings, empty content, and active editing/selection states across resize.

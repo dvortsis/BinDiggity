@@ -60,6 +60,7 @@ This reference is **implementation-neutral** — it specifies analytical intent,
 - **Distribution or category?** Declare bin edges and inclusion rules, e.g. `[0,10)` then `[10,20)`. Keep bins identical across cohorts, count boundary values once and include the final maximum. With unequal widths use density so area encodes frequency.
 - **Two axes?** First try aligned separate plots. Retain a second axis only if the combined view improves the decision. Identify both scales, units and series directly. Avoid aligning unrelated peaks through domain choices.
 - **Small differences?** A shift from 20% to 25% is +5 pp or +25% relative. With a zero prior rate the relative change is undefined. Use the absolute change or mark the comparison unavailable.
+- **Dual-scope progress?** Never place two unlabeled or ambiguously labeled percentages side by side on one row (e.g., current-batch `49%` next to cumulative `81.5%`). Visually separate the scopes, label numerator, denominator, scope, and reset semantics clearly (e.g., `Batch: 49%` vs. `Total: 81.5%`), keep scope semantics consistent across rows, and state explicitly when a total is unavailable rather than omitting it silently or manufacturing a percentage for an unbounded total.
 
 ## Chart hierarchy and internal order
 
@@ -109,6 +110,16 @@ Never silently convert missing observations to `0`. Do not connect across nulls 
 - not applicable;
 - suppressed (privacy/small-cell);
 - incomplete period.
+
+## Streaming and frequently updated sparklines
+
+When plotting live throughput, rate, or utilization in a compact sparkline beside a numeric readout:
+
+- **Sampling vs. event time:** Use a fixed, documented sample cadence for regular-interval metrics. For irregular event streams, preserve truthful elapsed-time positions or use documented resampling — never fabricate observations across gaps or let arrival jitter create false spikes.
+- **Smoothing vs. responsiveness:** Pair any mild smoothing (e.g., short moving window or EMA) with explicit disclosure and immediate detection of genuine slowdowns, stalls, gaps, or drops to zero — never smooth away an outage for tens of seconds.
+- **Y-axis scale hysteresis:** Avoid tightly auto-scaling on every tick (which makes steady traffic bounce vertically). Hold a stable ceiling with controlled step-up and delayed step-down hysteresis so minor fluctuations remain calm without hiding real range changes.
+- **Steady redraw cadence:** Update cleanly without full SVG remount flashes or shifting container width (`tabular-nums` on adjacent readouts).
+- **Readout-to-line parity:** Compute the displayed numeric readout beside the sparkline from the same window, aggregation, and unit as the plotted endpoint — or label differing windows explicitly (e.g., `"10s avg"` beside a `"2 min"` line).
 
 ## Downsampling and data-reduction analytical eligibility
 

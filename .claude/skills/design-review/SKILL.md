@@ -24,7 +24,7 @@ Apply decisions in this order:
 
 ## Evaluate against the effective system (no duplicated numeric authority)
 
-Review the **effective system** resolved by the product and the applicable canonical owners (`layout-spacing`, `layout-grids`, `responsive-layout`, `typography-ui`, `component-geometry`, `iconography-ui`, `motion-ui`, `application-interface-design`, plus `analytics-chart-selection` / `dashboard-storytelling` / `data-visualization-design` / `analytics-validation` / `infographic-design` / `minimalist-visual-style` / `material-design-3-ui` when applicable). Do **not** penalize a coherent, accessible product system merely for differing from fallback defaults.
+Review the **effective system** resolved by the product and the applicable canonical owners (`layout-spacing`, `layout-grids`, `responsive-layout`, `typography-ui`, `component-geometry`, `iconography-ui`, `motion-ui`, `application-interface-design`, plus `analytics-chart-selection` / `dashboard-storytelling` / `data-visualization-design` / `analytics-validation` / `infographic-design` / `minimalist-visual-style` / `theming-and-skins` / `material-design-3-ui` when applicable). Do **not** penalize a coherent, accessible product system merely for differing from fallback defaults.
 
 ## Independent rendered observation first (`Composition-to-Render Comparison`)
 
@@ -57,12 +57,12 @@ Match execution to one of 5 **verification modes**: `Design-only`, `Static revie
 
 ## Core review dimensions
 
-- **Task clarity, hierarchy & AI failure modes:** focal point, scan order, action emphasis, task-fit archetype, absence of card-itis, badge clutter, fake metrics, dead controls, or marketing heroes inside operational tools.
-- **Layout, spacing, grids & responsiveness:** grouping/rhythm, alignment (no near-miss edges), intrinsic/track overflow, no accidental page scroll, intentional contained dense scroll, breakpoint boundaries, short heights, RTL/long content, state continuity across resize.
-- **Typography, geometry, icons & motion:** effective system coherence, loaded fonts/optical sizing, measure/wrapping/numerals, radii/concentric corners/pill rule, hit target bounds & focus clearance, single icon family & RTL mirroring, immediate content availability (no delayed-mount reveals), interruption & reduced motion.
-- **Color, contrast & accessibility:** supported themes checked independently (`≥4.5:1` normal text, `≥3:1` large/essential UI), non-color status cues, modal vs. nonmodal focus contracts, WCAG 2.2 (`2.4.11`, `2.5.7`, `2.5.8`, `3.3.7`, `3.3.8`), zoom/text scaling, `forced-colors`, honest automated-vs-manual limits.
-- **States, content & workflows:** loading, first-use/no-results/no-permission empty, error recovery preserving input, dirty/uncertain states, realistic copy, outcome-oriented CTAs.
-- **Analytical charts, dashboards, infographics & correctness:** defer craft rules to owners. **Do not infer numerical accuracy from appearance.** Keep `analytics-validation` outcomes alongside UI evidence. Report material `Known discrepancy` items first, then critical `Blocked` checks, then `Partially validated` coverage. Include other exceptions and remaining gaps. Claim overall `Validated` only when every required check reconciles. Accepted discrepancies remain discrepancies. Missing source evidence permits a visual-only review.
+- **Task clarity, hierarchy & AI failure modes:** focal point, scan order, action emphasis, task-fit archetype, `> 1`-line operational copy audit, absence of card-itis, badge clutter, fake metrics, dead controls, or marketing heroes inside operational tools.
+- **Layout, spacing, grids & responsiveness:** grouping/rhythm, alignment (no near-miss edges), metric-cell baseline alignment, docked-inspector stability, intrinsic/track overflow, no accidental page scroll, intentional contained dense scroll, breakpoint boundaries, scaled desktop short-height viewports (`125%–150%`), RTL/long content, state continuity across resize.
+- **Typography, geometry, icons & motion:** effective system coherence, loaded fonts/optical sizing, measure/wrapping/numerals, cross-surface rounding parity, radii/concentric corners/pill rule, hit target bounds & focus clearance, focus-ring fit & preview-swatch disambiguation, single icon family & RTL mirroring, immediate content availability (no delayed-mount reveals), active-only progress motion vs. distinct static states & concurrent frame cost, interruption & reduced motion.
+- **Color, contrast & accessibility:** shell-wide light/dark mode polarity across every persistent chrome region (including bottom status bar and auth gates), supported themes checked independently (`≥4.5:1` normal text, `≥3:1` large/essential UI), non-color status cues, modal vs. nonmodal focus contracts, overlay lifecycle across submenu `Escape`, tab/view/route switches, and modal opening, WCAG 2.2 (`2.4.11`, `2.5.7`, `2.5.8`, `3.3.7`, `3.3.8`), zoom/text scaling, `forced-colors`, honest automated-vs-manual limits.
+- **States, content & workflows:** loading, first-use/no-results/no-permission empty, error recovery preserving input & error-layer attribution, dirty/uncertain states, async footer status sync, terminal-state separation, tooltip usefulness/clamping, idle/busy initial-feedback latency against the applicable performance budget & action-specific repeated-activation safety, realistic copy, outcome-oriented CTAs.
+- **Analytical charts, dashboards, infographics & correctness:** defer craft rules to owners (including streaming sparkline steadiness with scale hysteresis and readout-to-line parity, dual-scope progress disambiguation, and scoped drill-through count isolation). **Do not infer numerical accuracy from appearance.** Keep `analytics-validation` outcomes alongside UI evidence. Report material `Known discrepancy` items first, then critical `Blocked` checks, then `Partially validated` coverage. Include other exceptions and remaining gaps. Claim overall `Validated` only when every required check reconciles. Accepted discrepancies remain discrepancies. Missing source evidence permits a visual-only review.
 
 ## Report format
 
@@ -87,6 +87,7 @@ Consult references and companions non-recursively — load only what the active 
 |---|---|---|---|
 | Full critique, evidence matrix, 5 positive craft questions, AI failure-mode catalog, or report formatting example | `references/verification-and-failure-modes.md` | Minimum-credibility evidence mapping and concrete symptom→fix report | Apply statuses, methods, and report format inline above |
 | Checking specific subject rules or analytical correctness | Relevant owner (`layout-spacing` … `analytics-validation`, `material-design-3-ui`) | Findings grounded in effective system authority | Flag unconsulted specialist rules honestly |
+| Reviewing selectable visual skins, curated palettes, theme switching, or skin-specific chrome/artwork | `theming-and-skins` | Appearance contract coverage, skin × mode polarity matrix, composited contrast across themes, layout invariance, and swatch-selection checks | Evaluate each supported theme independently for polarity and composited contrast |
 
 ## Provenance
 

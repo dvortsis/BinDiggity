@@ -36,6 +36,7 @@ Load this reference when designing or changing navigation, multi-step or consequ
   - **Timeout / uncertain outcome:** do not blindly tell users to re-submit a payment, charge, email, or irreversible mutation; explain the status is unconfirmed and direct them to check status before retrying.
 - **Undo vs. confirmation:** prefer immediate action with Undo for reversible routine actions (archiving, removing a tag, dismissing). Reserve modal confirmation for irreversible or high-impact destructive actions, naming the exact affected object and consequence.
 - Support browser conveniences: correct `type`, `inputMode`, `name`, `autocomplete`, paste support (never block paste in passwords or codes), and password-manager compatibility.
+- **Consistent field order across peer consequential forms:** When stacked or adjacent forms perform similar high-impact actions (e.g., automatic vs. immediate retention or deletion), keep identical field order, column geometry, and units across both forms to prevent costly misentries.
 
 Guard both Enter and button activation through one submit handler. Reuse the operation's idempotency key on safe retries when supported. If edits can continue during a save, associate the response with the submitted revision and keep newer changes dirty. Discard outdated validation results when the field value changes.
 
@@ -51,6 +52,15 @@ Guard both Enter and button activation through one submit handler. Reuse the ope
 | `failed` | Preserved inputs + actionable error banner explaining what/why/next step | Retry, edit, cancel | Alert / polite error announcement | Retry re-runs without losing draft |
 | `uncertain` | Clear warning that outcome could not be confirmed (no blind retry) | Check status / refresh record, contact support if needed | Alert announcement explaining check-first step | Reconcile against authoritative state before repeating mutation |
 
+### Long-running operations, terminal states, and policy affordances
+
+Distinguish a form's immediate submission outcome from any subsequent background operation lifecycle (an accepted request can still fail later):
+
+- **Async status synchronization:** Key transient footer/status-bar acknowledgements (e.g., `"Queued <item>"`) by operation/job ID plus lifecycle revision so terminal transitions replace stale in-progress text immediately and clear on a bounded timer — never staying stuck on `"Queued"` after completion, and never auto-clearing unresolved errors or the only recovery instructions.
+- **Terminal-state separation:** Never group distinct terminal outcomes (such as `Completed` and `Cancelled`) under one heading with identical recovery buttons; separate sections clearly and label actions accurately (e.g., `"Run again"` vs. `"Retry"` for user-cancelled jobs).
+- **Error-layer attribution & redacted technical disclosure:** Attribute failures strictly to the failing layer — never blame remote servers or networks for local read, storage, or serialization errors. Replace raw parser/stack diagnostics with plain recovery copy plus a collapsed `"Technical details"` disclosure whose contents still redact secrets and sensitive values.
+- **Read-only / system-managed policy affordances:** Never render editable toggles, delete buttons, or override actions on read-only or system-managed rules/policies; clearly indicate read-only status (e.g., lock icon + `"Managed by system"`). UI affordances reflect authorization rather than replacing server-side enforcement.
+
 ## Data-dense tables and lists
 
 - Use tables for genuinely tabular record comparison across shared attributes; use lists or compact cards for heterogeneous content where shared columns do not help scanning.
@@ -61,6 +71,8 @@ Guard both Enter and button activation through one submit handler. Reuse the ope
   - Show a contextual bulk-action bar with exact selected count and a clear deselect action. On scope change, recompute membership or clear the selection visibly. Reconfirm the affected count before a destructive action.
 - Preserve search, active filters, sort order, and page position across detail-view round-trips when users are triaging a queue.
 - Display accurate pagination and result counts (e.g., `Showing 26–50 of 312 matching records`), and distinguish **no records exist yet** from **filters returned no results** (with a one-click Clear filters action).
+- **First-run empty-state toolbar suppression:** On first use when zero underlying records or data sources exist, suppress non-functional query, filter, sort, and facet toolbars (and uninformative rows of zeros) so the single primary setup action owns the viewport cleanly. Preserve filter controls and clear recovery paths whenever filters, permissions, errors, or loading explain an empty result.
+- **Quiet routine status presentation:** In operational lists and history views, use readable, accessible status text for routine terminal success rather than loud repeated colored pills that obscure exceptions; omit status chrome only when unambiguous, and preserve clear distinctions among success, cancellation, failure, and follow-up-required states.
 - Inline editing: clear Edit/Save/Cancel keyboard contract (in single-line editors `Enter` can commit outside IME composition, `Escape` reverts without closing parent drawer/modal unintentionally), visible dirty/error state per cell, never trap focus inside a grid unexpectedly.
 - Sticky headers and pinned columns: verify opaque/elevated surface backgrounds so scrolled content does not bleed through, and set `scroll-margin-block-start` so keyboard focus is never hidden behind sticky bars.
 - Virtualization: only add when measured row counts require it, and preserve keyboard navigation, find-in-page expectations where feasible, or provide an accessible export/detail alternative when DOM rows are recycled.
@@ -79,3 +91,11 @@ Guard both Enter and button activation through one submit handler. Reuse the ope
 | **Tooltip** | Brief supplemental label only (never essential instructions or interactive controls) | Trigger keeps focus | Appears on hover **and** focus-visible; `Escape` dismisses without moving focus | Focus never leaves trigger |
 
 Name dialogs with their visible heading. For custom disclosures keep `aria-expanded` synchronized and reference the controlled region by a unique ID. Close the innermost popup first on Escape. Keep hover content dismissible, hoverable and persistent while needed, with `aria-describedby` for a supplemental tooltip. Use a disclosure with links for ordinary navigation. A true menu needs arrow navigation, a Tab exit and an explicit menu button.
+
+**Overlay lifecycle ownership:** Manage floating action menus, context menus, and nested submenus through a single overlay owner keyed to stable origin/context identity (e.g., `(route, activeView, originRecordId)`). Pressing `Escape` in a submenu closes cleanly and restores submenu trigger focus without freezing parent menus; outside clicks, route/tab/view switches, opening a modal/confirmation dialog, or unmounting the origin item synchronously dismiss obsolete menu chains (preserving legitimate nested overlays and restoring focus sensibly if the origin trigger disappears).
+
+### Tooltips
+
+- **Content usefulness:** Add concise tooltips where helpful for rounded/compact figures (exact value), totals (component breakdown), shortened identifiers (full string), status badges/icons (meaning), icon-only controls (action name, alongside accessible name), and disabled controls (reason/prerequisite — pairing with persistent visible or adjacent accessible text because natively disabled controls often cannot receive keyboard focus). Respect privacy, permissions, and small-cell suppression rules in exact-value breakdowns.
+- **Avoid redundancy & overload:** Remove or enrich tooltips that merely echo an already visible, untruncated text label verbatim. Keep format plain and scannable (short `label → value` rows, not paragraphs); use a disclosure/popover for interactive breakdowns, and never rely on tooltips as the sole location for essential instructions or warnings.
+- **Keyboard & geometry:** Show on hover and `:focus-visible`, dismiss on `Escape` without moving focus, remain hoverable over the tooltip surface, and clamp within viewport bounds (keeping clipping/portal rules in `references/accessibility-and-resilience.md`).

@@ -42,6 +42,7 @@ Standardize across the product:
 - Reserve icon-only buttons for universally understood actions or genuinely constrained contexts — **always** provide an accessible name (`aria-label` or visually hidden text) and, where pointer hover is available, a descriptive tooltip (never rely on tooltips for touch discovery alone).
 - Hide purely decorative icons from assistive technology (`aria-hidden="true"`). Functional standalone icons require an accessible name via the icon or its containing control.
 - Do not rely on icon color alone to convey meaning or state.
+- **Brand-artwork boundary in data results:** Never reuse product logos, wordmarks, mascots, or unrelated brand artwork as generic placeholders for records, attachments, or file types inside search results, data rows, job lists, or media tiles. Use consistent semantic type glyphs from the active icon family paired with concise, readable type labels where differentiation aids scanning (avoiding unnecessary all-caps labels per `typography-ui`). Reserve product brand artwork for shell identity, empty/onboarding states, and About views; legitimate entity or source logos that identify the actual underlying record remain distinct and appropriate.
 
 For repeated row actions, label the button with its scope (e.g. `Edit invoice 1042`) and hide the child SVG from assistive technology to avoid double naming. For a two-state control use a stable name with `aria-pressed` or an action label that changes with the next action. Keep the visible label in the accessible name. Check keyboard focus and hit area on the control, independently of glyph size.
 
@@ -62,4 +63,4 @@ Evaluate the visible glyph rather than only its CSS box. Account for internal ic
 
 ## Review checklist
 
-Verify single icon family, verified dependency availability, consistent weight/size, optical alignment, RTL mirroring, recognizable labeling & icon-only accessible names, decorative hiding, and emoji policy compliance.
+Verify single icon family, verified dependency availability, consistent weight/size, optical alignment, RTL mirroring, recognizable labeling & icon-only accessible names, decorative hiding, absence of product/unrelated brand logos or mascots used as generic item/file-type placeholders inside results or task rows, and emoji policy compliance.

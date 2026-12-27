@@ -68,7 +68,7 @@ Never apply blanket focus trapping to every overlay:
 | **Persistent nonmodal pane** | Interactive | Do **not** trap focus; keep logical tab flow between pane and main page |
 | **Anchored popover / disclosure** | Reachable | No trap. Auto popovers support Escape and light dismissal. Preserve new outside focus. Inline disclosures toggle in place. |
 | **Menu (`role="menu"`)** | Triggered list | Arrow-key roving focus, `Enter`/`Space` activate, `Escape` closes and returns to trigger |
-| **Tooltip** | Non-blocking | Show on hover **and** focus-visible; never hold essential instructions or interactive controls |
+| **Tooltip** | Non-blocking | Show on hover **and** focus-visible; supplemental context only (avoid merely repeating an already visible, untruncated label); dismiss on `Escape` without moving focus; hoverable and viewport-clamped; never hold essential instructions or interactive controls |
 
 ### Universal state & recovery model
 
@@ -81,10 +81,18 @@ These apply to **every** interface (not only minimalist ones):
 - Avoid AI-copy clichés (`Elevate`, `Seamless`, `Unleash`, `Next-Gen`, `Game-changer`, `Delve`); write specific, outcome-oriented labels (`Save changes`, not `Submit`).
 - Do not insert a marketing hero or decorative KPI row into an operational workspace, wrap every section in a bordered card, scatter decorative badges/tinted icon boxes, hide essential actions behind hover only, or ship dead prominent controls.
 - Keep visible labels on form fields (placeholders are hints, not labels) and never communicate status or selection through color alone.
+- **Operational copy audit (`> 1`-line prose prompt):** During design or review of operational interfaces, inspect explanatory UI copy spanning more than roughly one line at a working width (without penalizing localized label wraps) and assign one explicit disposition:
+  1. **Keep** — words are genuinely clearest (always preserve destructive/data-loss warnings, legal/safety notices, recovery guidance, and accessibility instructions in plain words).
+  2. **Shorten** — tighter, scannable wording without losing meaning.
+  3. **Replace with compact visual** — swap repetitive sentence patterns for an equally clear, accessible icon, tag, number, progress bar, mini-table, or diagram (never cryptic icons).
+  4. **Move to supplemental detail** — move genuinely optional depth into a tooltip or expandable disclosure.
+  5. **Remove** — eliminate narration that merely repeats adjacent headings, controls, or obvious state.
 
 ### Semantic color, surface & theme discipline (palette-agnostic)
 
 Use semantic roles (`canvas`, `surface`, `foreground`, `muted`, `border`, `focus`, `primary/secondary/destructive action`, `status`) and verify WCAG AA contrast (`4.5:1` normal text, `3:1` large/essential UI) independently in **every** supported light/dark theme. When starting truly greenfield with no palette: reuse supplied brand assets → else framework/platform semantic defaults → else provisional accessible system-derived semantic roles (no invented brand hues or forced theme mode) → disclose missing identity if material → bespoke palette only if delegated.
+
+- **Shell-wide theme/mode polarity consistency:** Contrast checks alone do not catch mode-polarity leaks (e.g., a dark footer bar inside light mode can exceed `15:1` contrast while breaking coherence). Audit every persistent shell region independently in every supported theme/mode — top bar, navigation rail, main canvas, cards, bottom status bar, popovers, menus, dialogs, and sign-in/auth gates. Any intentionally inverted chrome region must be explicitly declared and justified in the product design system and independently accessible.
 
 ## Decision-triggered routing & non-recursive consultation
 
@@ -92,13 +100,14 @@ Consult each relevant owner when its decision becomes applicable. Reuse resolved
 
 | Trigger | Read / Consult | Required result | Standalone fallback |
 |---|---|---|---|
-| Navigation, consequential forms, 7-state recovery, dense tables/lists, or detailed overlay keyboard behavior | `references/workflows-and-patterns.md` | Complete interaction, recovery, selection-scope, and keyboard spec | Apply modal/state guardrails inline above |
+| Navigation, consequential forms, 7-state recovery, async operations, dense tables/lists, tooltips, or detailed overlay keyboard behavior | `references/workflows-and-patterns.md` | Complete interaction, recovery, selection-scope, and keyboard spec | Apply modal/state guardrails inline above |
 | WCAG 2.2 criteria, `dvh`/`svh`, `min-inline-size: 0`, popover clipping, `z-index`, sticky focus offset, RTL, state continuity, or performance | `references/accessibility-and-resilience.md` | Resilient DOM/CSS, accessible widgets, single source of state | Semantic HTML, logical properties, no blind `overflow: hidden` |
 | New screen/redesign needing visual direction, paired archetypes, semantic color/surface layering, or shared component architecture | `references/visual-direction-and-components.md` | Testable hypothesis, per-subject classification, canonical primitive reuse | Keep single primary focal area, semantic roles, minimal primitives |
 | Project uses or requests Tailwind CSS / daisyUI | `references/tailwind-daisyui.md` | Independently verified version syntax, semantic tokens, clean extraction | Inspect `package.json`/CSS config and use project semantic tokens |
 | Spacing/density, grid/alignment, responsive adaptation, type, radii/targets, icons, or motion | `layout-spacing`, `layout-grids`, `responsive-layout`, `typography-ui`, `component-geometry`, `iconography-ui`, `motion-ui` | Unresolved defaults resolved by canonical owner without overriding level 4 | Preserve coherent project conventions; keep clean alignment/readability |
 | Explicit editorial-minimalist style request or greenfield minimalist choice | `minimalist-visual-style` | Flat, quiet, no-gradient editorial aesthetic | Keep calm hierarchy without adding gradients/ornament |
 | Project uses/requests Material Design 3 | `material-design-3-ui` | M3 owns Material visual/component/adaptive conventions | Follow project M3 tokens and platform conventions |
+| Explicit work on multiple visual skins, curated palettes, selectable appearance systems, theme pickers, or multi-theme chrome polarity | `theming-and-skins` | Orthogonal skin × palette/mode model (when applicable), explicit shell polarity contract, artwork blending, picker UX, and theme coverage matrix | Keep the lightweight shell-wide Light/Dark polarity rule inline |
 | Quantitative charts, dashboards, or explanatory infographics | `analytics-chart-selection`, `dashboard-storytelling`, `infographic-design` | Right visual form, archetype, interaction contract, and validation handoff | Honest tables/simple charts/semantic HTML; mark metrics `Unverified` |
 | Tremor implementation or any quantitative claim | `data-visualization-design` for Tremor, `analytics-validation` for figures | Local API checks where applicable and independent reconciliation | Retain installed renderer and withhold analytical sign-off without evidence |
 | Substantive review or final QA sign-off | `design-review` | Independent rendered observation + evidence-backed findings | Run the completion gate below honestly |
