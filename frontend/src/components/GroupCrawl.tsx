@@ -105,7 +105,7 @@ export function GroupCrawl({ client, group, providers, unused, onJobChanged, onS
         onChange={e => change(() => { setProvider(e.target.value); setConfirmed(null); })}>
         {!available && <option value="">Choose a provider</option>}
         {providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
-      <label>What to crawl <select value={scope} disabled={op.busy} onChange={e => change(() => setScope(e.target.value as Scope))}>
+      <label>Which posts <select value={scope} disabled={op.busy} onChange={e => change(() => setScope(e.target.value as Scope))}>
         {group.followed && <option value="new">New posts, then older ones</option>}
         {followed && <option value="older">Older posts only</option>}
         <option value="newest">Newest headers</option><option value="dates">Dates</option>
@@ -135,10 +135,10 @@ export function GroupCrawl({ client, group, providers, unused, onJobChanged, onS
     {problem ? <p className="muted" role="status" id={problemId}>{problem}</p>
       : "options" in checked && <CrawlSize client={client} groupName={group.group_name} provider={provider} follow={confirmed} options={checked.options} />}
     <div className="form-actions">
-      <button type="button" className="primary-btn" aria-label={(followed ? "Crawl now " : "Follow and crawl ") + group.group_name}
+      <button type="button" className="primary-btn" aria-label={(followed ? "Crawl these posts of " : "Follow and crawl ") + group.group_name}
         disabled={!available || op.busy || !!problem || !!job}
         onClick={() => { if ("options" in checked) void enqueue(checked.options); }}>
-        {followed ? "Crawl now" : "Follow and crawl"}</button>
+        {followed ? "Crawl these posts" : "Follow and crawl"}</button>
       {job && <span role="status">Added. <button type="button" className="link-button" onClick={() => onShowJob(job)}>Show this crawl</button></span>}
     </div>
     {crawl.prompt}

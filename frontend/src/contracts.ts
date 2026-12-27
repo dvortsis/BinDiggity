@@ -255,8 +255,6 @@ export interface NewsgroupDto {
   estimated_articles?: number | null;
   description?: string | null;
   catalog_stats?: GroupCatalogStatsDto | null;
-  /** It is being taken out of the catalog now. */
-  removing?: boolean;
   /** Why it is still here after someone removed it. */
   removal_error?: string | null;
 }
@@ -313,7 +311,6 @@ export interface GroupRemovalPlanDto {
 }
 
 /** The answer when a removal takes longer than a moment. */
-export interface GroupRemovalUnderWayDto { removing: true }
 
 export interface GroupRemovalOutcomeDto {
   group_id: DecimalId;
@@ -390,7 +387,7 @@ export interface FacetQueryResponse {
 }
 
 export type WorkKind = "count_delete" | "count_block" | "count_prune" | "count_group" | "delete_files" | "delete_copies" |
-  "delete_blocked_copies" | "queue_downloads" | "prune" | "check_catalog";
+  "delete_blocked_copies" | "remove_group" | "queue_downloads" | "prune" | "check_catalog";
 /** Something long that the server does by itself, while the page goes on. */
 export interface WorkDto {
   id: DecimalId;

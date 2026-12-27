@@ -552,26 +552,27 @@ impl JobRunner {
     ) -> Result<usize, ContractError> {
         Ok(self.group_jobs(group_id, group_name, epoch_ids)?.len())
     }
-    /// Take the ordinary files out of a huge group in short steps, so downloads and other
-    /// writes go on in between. `remove_group` then decides on what is left. Returns the
+    /// Stop collecting a group and take the ordinary files out of it, in short steps if it is
+    /// large, so downloads and other writes go on in between. `remove_group` then decides on what is left. Returns the
     /// number of files, articles and sets removed.
     pub(crate) fn remove_group_in_steps(
         &self,
         id: GroupId,
         mut removed: impl FnMut(&[FileId]),
+        is_stopped: impl Fn() -> bool,
     ) -> Result<(usize, usize, usize), ContractError> {
         const MOST: u32 = 20_000;
         // A step holds up everything that is written, so it is kept to a fraction of a second.
         let mut size = 2_000;
-        if !self.catalog.group_removal_needs_steps(id)? {
-            return Ok((0, 0, 0));
-        }
         let crawls = {
             let _claims = self.lock_claims();
             let _guard = self.transition();
             self.catalog.begin_group_removal(id)?
         };
         self.signal_committed_cancellations(&crawls);
+        if !self.catalog.group_removal_needs_steps(id)? {
+            return Ok((0, 0, 0));
+        }
         let mut totals = (0, 0, 0);
         let mut cursor = Default::default();
         loop {
@@ -579,6 +580,9 @@ impl JobRunner {
                 return Err(ContractError::Persistence(
                     "the application is closing".into(),
                 ));
+            }
+            if is_stopped() {
+                return Err(ContractError::Persistence("the removal was stopped".into()));
             }
             let started = Instant::now();
             let step = {

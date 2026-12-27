@@ -5,6 +5,7 @@ import { ApiClient, ApiError } from "../api";
 import type { DirectoryGroupEntryDto, DirectorySearchPageDto, DurableJobDto, NewsgroupDto, ProviderDto, WorkScheduleResponse } from "../contracts";
 import { workSchedule } from "../test-fixtures";
 import { formatDay } from "./format";
+import { withoutRemovedGroups } from "./groupCrawlState";
 import { GroupDirectory } from "./GroupDirectory";
 import { NewsgroupsView } from "./NewsgroupsView";
 
@@ -85,7 +86,7 @@ async function openCrawlOptions(followed = true) {
     failure_class: null, last_error: null, progress_done: 0, progress_total: null, created_at_utc: 1, updated_at_utc: 1 });
   const callbacks = mount(client, { ...group, followed });
   await click("Settings");
-  await click("Crawl more");
+  await click("Crawl a part");
   return { create, enqueue, estimate, callbacks };
 }
 
@@ -100,13 +101,13 @@ it("counts the new files of all running crawls of a group in its row", () => {
 
 it("queues the selected recent window and full group on the confirmed epoch", async () => {
   const { create, enqueue } = await openCrawlOptions();
-  changeCrawlOption("What to crawl", "newest");
+  changeCrawlOption("Which posts", "newest");
   changeCrawlOption("Number of headers", "250000");
-  await click("Crawl now");
-  expect(button("Crawl now").disabled).toBe(true);
-  changeCrawlOption("What to crawl", "full");
+  await click("Crawl these posts");
+  expect(button("Crawl these posts").disabled).toBe(true);
+  changeCrawlOption("Which posts", "full");
   expect(host.textContent).not.toContain("Show this crawl");
-  await click("Crawl now");
+  await click("Crawl these posts");
   expect(enqueue.mock.calls).toEqual([
     [{ kind: "header_crawl", payload: { ...crawlIds, initial_window: 250000 } }],
     [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0 } }],
@@ -119,29 +120,29 @@ it("says why the size of a crawl is unknown", async () => {
   vi.spyOn(client, "estimateCrawl").mockRejectedValue(new ApiError(503, "Offline mode is on. Turn it off, then try again."));
   mount(client, group);
   await click("Settings");
-  await click("Crawl more");
+  await click("Crawl a part");
   await act(async () => { await new Promise(done => setTimeout(done, 550)); });
   expect(host.textContent).toContain("The size is unknown. Offline mode is on.");
 });
 
 it("continues from the last crawl by default for a followed group", async () => {
   const { enqueue } = await openCrawlOptions();
-  await click("Crawl now");
+  await click("Crawl these posts");
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, refresh: true } }]]);
 });
 
 it("asks before a very large crawl and sends the size that was confirmed", async () => {
   const { enqueue, estimate, callbacks } = await openCrawlOptions();
   estimate.mockResolvedValue(huge);
-  changeCrawlOption("What to crawl", "full");
-  await click("Crawl now");
+  changeCrawlOption("Which posts", "full");
+  await click("Crawl these posts");
   expect(host.textContent).toContain("174,200,000,000 headers");
   expect(host.textContent).toContain("about 202 days");
   expect(document.activeElement).toBe(button("Cancel"));
   await click("Cancel");
   expect(host.textContent).not.toContain("174,200,000,000 headers");
   expect(enqueue).not.toHaveBeenCalled();
-  await click("Crawl now");
+  await click("Crawl these posts");
   await click("Start large crawl");
   expect(enqueue.mock.calls).toEqual([
     [{ kind: "header_crawl", payload: { ...crawlIds, backfill: true, initial_window: 0, confirmed_headers: huge.headers } }],
@@ -154,7 +155,7 @@ it("asks before a very large crawl and sends the size that was confirmed", async
 it("queues without a confirmation when the size cannot be read, leaving the limit to the server", async () => {
   const { enqueue, estimate } = await openCrawlOptions();
   estimate.mockRejectedValue(new Error("provider offline"));
-  await click("Crawl now");
+  await click("Crawl these posts");
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, refresh: true } }]]);
 });
 
@@ -168,7 +169,7 @@ it("shows the size of the chosen crawl before it starts", async () => {
   expect(host.textContent).toContain("The catalog is 1.2 GB and 300 GB is free.");
 
   estimate.mockResolvedValue(huge);
-  changeCrawlOption("What to crawl", "full");
+  changeCrawlOption("Which posts", "full");
   changeCrawlOption("Stop when the catalog reaches (GB)", "50");
   await act(async () => { vi.advanceTimersByTime(500); });
   expect(estimate).toHaveBeenLastCalledWith({ group_name: group.group_name, endpoint_id: "3", backfill: true, initial_window: 0,
@@ -186,7 +187,7 @@ it("reports progress while the provider looks for the dates", async () => {
   const answers: ((body: unknown) => void)[] = [];
   vi.stubGlobal("fetch", vi.fn(() => new Promise(resolve => answers.push(body =>
     resolve(new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } }))))));
-  changeCrawlOption("What to crawl", "dates");
+  changeCrawlOption("Which posts", "dates");
   changeCrawlOption("From", "2026-12-20");
   await act(async () => { vi.advanceTimersByTime(500); });
   await act(async () => answers[0]({ searching: 0.42 }));
@@ -199,21 +200,21 @@ it("reports progress while the provider looks for the dates", async () => {
 
 it("crawls whole local days, including the last one", async () => {
   const { enqueue } = await openCrawlOptions();
-  changeCrawlOption("What to crawl", "dates");
-  expect(button("Crawl now").disabled).toBe(true);
+  changeCrawlOption("Which posts", "dates");
+  expect(button("Crawl these posts").disabled).toBe(true);
   changeCrawlOption("From", "2026-12-20");
   changeCrawlOption("To (optional)", "2026-12-19");
-  expect(button("Crawl now").disabled).toBe(true);
+  expect(button("Crawl these posts").disabled).toBe(true);
   expect(host.textContent).toContain("The last day must not be before the first.");
   changeCrawlOption("To (optional)", "2026-12-21");
-  await click("Crawl now");
+  await click("Crawl these posts");
   const local = (day: number) => new Date(2026, 11, day).getTime() / 1000;
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, since_utc: local(20), until_utc: local(22) } }]]);
 });
 
 it("blocks invalid custom ranges before following and queues inclusive bounds", async () => {
   const { create, enqueue } = await openCrawlOptions(false);
-  changeCrawlOption("What to crawl", "range");
+  changeCrawlOption("Which posts", "range");
   changeCrawlOption("First article", "0");
   changeCrawlOption("Last article", "8");
   expect(button("Follow and crawl").disabled).toBe(true);
@@ -230,9 +231,9 @@ it("blocks invalid custom ranges before following and queues inclusive bounds", 
 
 it("queues older headers directly for a followed group with the selected count", async () => {
   const { create, enqueue } = await openCrawlOptions();
-  changeCrawlOption("What to crawl", "older");
+  changeCrawlOption("Which posts", "older");
   changeCrawlOption("How many", "1000000");
-  await click("Crawl now");
+  await click("Crawl these posts");
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: group.group_name, followed: true });
   expect(enqueue.mock.calls).toEqual([[{ kind: "header_crawl", payload: { ...crawlIds, direction: "backward", backfill_count: 1000000 } }]]);
 });
@@ -241,8 +242,8 @@ it("allows a default backfill immediately after following and queuing a forward 
   const { create, enqueue, callbacks } = await openCrawlOptions(false);
   expect(host.textContent).not.toContain("Older posts only");
   await click("Follow and crawl");
-  changeCrawlOption("What to crawl", "older");
-  await click("Crawl now");
+  changeCrawlOption("Which posts", "older");
+  await click("Crawl these posts");
   expect(enqueue.mock.calls).toEqual([
     [{ kind: "header_crawl", payload: { ...crawlIds, initial_window: 50000 } }],
     [{ kind: "header_crawl", payload: { ...crawlIds, direction: "backward", backfill_count: 50000 } }],
@@ -383,8 +384,14 @@ it("adds a group by its name under Find groups only", async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "alt.photos");
     name.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  await click("Follow");
+  const start = vi.spyOn(client, "startGroup").mockResolvedValue(workSchedule);
+  await click("Only follow");
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: "alt.photos", followed: true });
+  expect(start).not.toHaveBeenCalled();
+  type(name, "alt.photos");
+  await click("Follow and start");
+  expect(start).toHaveBeenCalledWith("7");
+  expect(host.textContent).toContain("Crawling alt.photos.");
   await click("Browse alt.photos");
   expect(callbacks.onBrowse).toHaveBeenCalledWith("7");
 });
@@ -432,7 +439,7 @@ it("suggests newsgroups while a name is typed, and adds the chosen one", async (
   expect(options()).toEqual([]);
   await act(async () => { vi.advanceTimersByTime(500); });
   expect(search).toHaveBeenCalledTimes(1);
-  await click("Follow");
+  await click("Only follow");
   expect(create).toHaveBeenCalledWith({ endpoint_id: "3", group_name: "alt.binaries.example", followed: true });
 });
 
@@ -679,39 +686,74 @@ it("removes a large group without counting it first", async () => {
     await click("Remove group");
     expect(remove).toHaveBeenCalledWith("7", { confirmed: true, delete_local_copies: true, override_protections: false });
     expect(host.querySelector("dialog")).toBeNull();
-    expect(host.querySelector(".group-main")!.textContent).toContain("Removing…");
+    expect(host.querySelector(".group-main")).toBeNull();
     await act(async () => removed());
     expect(host.querySelector('[role="alert"]')!.textContent).toBe("alt.photos: The drive is full.");
-    expect(host.querySelector(".group-main")!.textContent).not.toContain("Removing…");
+    expect(host.querySelector(".group-main")!.textContent).toContain("alt.photos");
   });
 });
 
-it("follows a removal that takes longer than its request until the group is gone", async () => {
+it("hides a group as soon as it is removed, and shows it again with the reason if that fails later", async () => {
   await withDialogs(async () => {
     const client = new ApiClient();
     vi.spyOn(client, "getWorkSchedule").mockResolvedValue(workSchedule);
     vi.spyOn(client, "planGroupRemoval").mockReturnValue(new Promise(() => {}));
-    vi.spyOn(client, "removeGroup").mockResolvedValue({ removing: true });
-    mount(client);
+    vi.spyOn(client, "removeGroup").mockResolvedValue({ work: { id: "1", kind: "remove_group", label: "alt.photos", started_at_utc: 1, state: "running", stopping: false, done: 0, total: 9, result: null, error: null } });
+    mount(client, { ...group, removal_error: "The last removal failed." });
     await click("Settings");
     await click("Remove…");
     await click("Remove group");
-    const row = () => host.querySelector(".group-main")!.textContent;
-    expect(row()).toContain("Removing…");
+    const rows = () => host.querySelectorAll(".group-main").length;
+    expect(rows()).toBe(0);
     // The list that comes next may be from before the removal began.
-    mount(client, { ...group });
-    expect(row()).toContain("Removing…");
-    const { onStatus } = await act(async () => mount(client, []));
-    expect(onStatus).toHaveBeenCalledWith("Removed alt.photos.");
+    await act(async () => { mount(client, { ...group }); });
+    expect(rows()).toBe(0);
+    await act(async () => { mount(client, []); });
+    expect(rows()).toBe(0);
+    await act(async () => { mount(client, { ...group, removal_error: "It was not removed completely. Remove it again to go on." }); });
+    expect(host.querySelector(".group-problem")!.textContent).toContain("Remove it again to go on.");
+    expect(button("Settings").disabled).toBe(false);
   });
 });
 
-it("says why a group is still here when its removal failed later", async () => {
+it("lists no ended crawls of groups that were removed", () => {
+  const jobs = [crawlJob("cancelled", 1, 9, "8"), crawlJob("succeeded", 9, 9, "7"), crawlJob("running", 2, 9, "9"), crawlJob("succeeded", 3, 3, "8", "file_download")];
+  // A crawl that goes on belongs to a group that the list does not have yet.
+  expect(withoutRemovedGroups(jobs, [group])).toEqual(jobs.slice(1));
+  expect(withoutRemovedGroups(jobs, null)).toEqual(jobs);
+});
+
+it("shows each group's name once, and icons with hidden names for its files", () => {
+  const stats = { photos: 1, videos: 2, archives: 0, unidentified: 3, total_files: 6 };
+  localStorage.setItem("bindiggity.groupDetail", "detailed");
+  onTestFinished(() => localStorage.clear());
+  mount(new ApiClient(), [{ ...group, description: "Alt.Photos.", catalog_stats: stats }, { ...group, group_id: "8", group_name: "alt.trains", description: "Trains and stations" }]);
+  expect(host.querySelectorAll(".group-description")).toHaveLength(1);
+  const files = host.querySelector(".group-files")!;
+  files.querySelectorAll(".visually-hidden").forEach(hidden => hidden.remove());
+  expect(files.textContent).toBe("1203");
+});
+
+it("shows more or less of each group, and remembers how much", async () => {
+  onTestFinished(() => localStorage.clear());
   const client = new ApiClient();
-  vi.spyOn(client, "getWorkSchedule").mockResolvedValue(workSchedule);
-  mount(client, { ...group, removing: false, removal_error: "It was not removed completely. Remove it again to go on." });
-  expect(host.querySelector(".group-problem")!.textContent).toContain("Remove it again to go on.");
-  expect(button("Settings").disabled).toBe(false);
+  const source = { endpoint_id: "3", epoch_id: "18", used: true, reading_older: false, oldest_post_utc: 1_700_000_000, read_back: null, cadence: null };
+  vi.spyOn(client, "getWorkSchedule").mockResolvedValue({ ...workSchedule, groups: workSchedule.groups.map(plan => ({ ...plan, group_id: "7", sources: [source] })) } as WorkScheduleResponse);
+  const groups = [{ ...group, endpoint_ids: ["3"] }, { ...group, group_id: "8", group_name: "alt.trains" }];
+  mount(client, groups);
+  await act(async () => {});
+  const row = () => host.querySelector(".group-main")!;
+  const view = labelled("How much each group shows") as HTMLSelectElement;
+  const choose = (value: string) => act(() => { view.value = value; view.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(row().querySelector(".group-origin")!.textContent).toBe("Primary");
+  expect(row().querySelector(".group-reads")).toBeNull();
+  choose("compact");
+  expect(row().querySelector(".group-origin, .group-reach")).toBeNull();
+  // Its buttons keep their names.
+  expect(row().querySelector(".group-settings")!.getAttribute("aria-label")).toBe("Settings of alt.photos");
+  choose("detailed");
+  expect(row().querySelector(".group-reads")!.textContent).toContain("PrimaryCrawled back to");
+  expect(localStorage.getItem("bindiggity.groupDetail")).toBe("detailed");
 });
 
 it("says that the settings load, and why they could not be read, instead of leaving them blank", async () => {

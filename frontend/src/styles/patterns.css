@@ -141,18 +141,15 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-files > li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 6px; }
 .group-files svg { color: var(--muted); }
 .group-files b { font-size: .9375rem; font-weight: 600; }
-.group-files > li > :is(span, small) { grid-column: 2; }
-.group-files > li > span { color: var(--muted); }
+.group-files > li > small { grid-column: 2; }
 .group-files small { color: var(--accent-soft-text); font-size: .75rem; font-weight: 600; }
 .group-files > li[data-none] :is(b, svg) { color: var(--muted); font-weight: 400; opacity: .7; }
 .group-files-none { color: var(--muted); font-size: .8125rem; }
 .group-files :is(b, span, small) { white-space: nowrap; }
-@container canvas (width < 70rem) {
-  .group-files { grid-template-columns: repeat(4, auto); justify-content: space-between; }
-  .group-files > li { grid-template-columns: minmax(0, 1fr); }
-  .group-files > li > :is(span, small) { grid-column: 1; }
-  .group-files svg { display: none; }
-}
+.group-reads { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: .8125rem; }
+.group-reads > li { display: flex; flex-wrap: wrap; gap: 0 var(--space-2); }
+.group-reads strong { color: var(--text); font-weight: 600; }
+@container canvas (width < 70rem) { .group-files { display: flex; flex-wrap: wrap; gap: 2px var(--space-4); } }
 @container canvas (width >= 44rem) {
   .group-main { grid-template: auto 1fr / minmax(0, 1fr) minmax(0, 17rem) auto; }
   .group-main > .group-status { grid-area: 1 / 2 / span 2 / auto; }
@@ -160,8 +157,29 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
   .group-main > .row-actions { grid-area: 1 / 3 / span 2 / auto; flex-wrap: nowrap; justify-content: flex-end; }
 }
 @container canvas (width >= 70rem) {
-  .group-main { grid-template: auto / minmax(11rem, 1fr) minmax(17rem, 1fr) minmax(22rem, 1fr) auto; }
+  .group-main { grid-template: auto / minmax(11rem, 1.2fr) minmax(17rem, 1.2fr) minmax(20rem, 1fr) auto; }
   .group-main > .group-status, .group-main > :is(.group-files, .group-files-none), .group-main > .row-actions { grid-area: auto; align-self: center; max-width: none; }
+}
+/* The most compact view: a line for each newsgroup, in columns from a small tablet on. */
+[data-detail="compact"] .group-main { padding-block: var(--space-1); gap: var(--space-1) var(--space-4); }
+[data-detail="compact"] .group-main > .group-identity { font-size: .9375rem; }
+[data-detail="compact"] .group-files b { font-size: .875rem; }
+[data-detail="compact"] .group-now { flex-wrap: nowrap; min-width: 0; }
+[data-detail="compact"] .group-now > :is(.state-pill, .link-button) { flex: none; position: relative; z-index: 1; }
+.group-more { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+[data-detail="compact"] :is(.group-toggle, .group-settings) { display: grid; place-items: center; width: 36px; min-width: 36px; padding: 0; }
+[data-detail="compact"] :is(.group-toggle, .group-settings) > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+@container canvas (width < 44rem) {
+  [data-detail="compact"] .group-main { grid-template: auto auto / minmax(0, 1fr) auto; }
+  /* Only what is news. When it refreshes next is in the other views. */
+  [data-detail="compact"] .group-main > .group-status:not(:has(.state-pill)) { display: none; }
+  [data-detail="compact"] .group-main > .row-actions { grid-area: 1 / 2; }
+  [data-detail="compact"] .group-main > :is(.group-files, .group-files-none, .group-status) { grid-column: 1 / -1; }
+}
+@container canvas (width >= 44rem) {
+  [data-detail="compact"] .group-main { grid-template: auto / minmax(9rem, 1.2fr) minmax(8rem, 1fr) 18rem auto; }
+  [data-detail="compact"] .group-main > :is(.group-status, .group-files, .group-files-none, .row-actions) { grid-area: auto; align-self: center; }
+  [data-detail="compact"] .group-files, [data-detail="compact"] .group-files-none { display: grid; grid-template-columns: repeat(4, 4.5rem); gap: 0; }
 }
 .group-toggle { min-width: 6rem; }
 /* As wide open as closed, so that a second click lands on it again. */
