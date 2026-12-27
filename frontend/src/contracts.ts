@@ -42,7 +42,7 @@ export interface ProviderCoverageDto {
     job_id: DecimalId;
     state: string;
     updated_at_utc: number;
-    outcome: { headers: number; parts: number; identified: number; photos: number; videos: number; archives: number; unidentified: number };
+    outcome: { headers: number; parts: number; identified: number; photos: number; videos: number; archives: number; nzb: number; unidentified: number };
   } | null;
 }
 
@@ -58,7 +58,7 @@ export interface CrawlEstimateDto {
   confirmation_required: boolean;
 }
 
-export type ContentType = "photos" | "videos" | "archives" | "unidentified";
+export type ContentType = "photos" | "videos" | "archives" | "nzb" | "unidentified";
 export type Projection = "files" | "sets";
 export type Presentation = "grid" | "details" | "threaded" | "gallery";
 export type SortDirection = "asc" | "desc";
@@ -264,6 +264,7 @@ export interface GroupCatalogStatsDto {
   photos: number;
   videos: number;
   archives: number;
+  nzb: number;
   unidentified: number;
 }
 

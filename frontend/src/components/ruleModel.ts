@@ -1,8 +1,8 @@
 import type { AttributeKey, ContentType, FileRowDto, MediaAttribute, MemberExpr, PolicyExceptionDto, PolicyRuleDto } from "../contracts";
-import { contentTypes, titleCase } from "./BrowseQueryControls";
+import { contentTypes } from "./BrowseQueryControls";
 import { AUDIO_CODECS, formatMediaValue, MEDIA_LABELS, VIDEO_CODECS } from "./mediaFields";
 import { isMemberExpr, normalizePredicateText } from "./queryValidation";
-import { formatBytes, formatDay, formatUtc } from "./format";
+import { formatBytes, formatDay, formatUtc, TYPE_NAMES } from "./format";
 
 /**
  * A rule as the builder shows it: parts that can be moved, in groups, in place of the nested conditions that the server
@@ -49,7 +49,7 @@ export const FIELDS: Record<AttributeKey, FieldInfo> = {
   post_date_utc: { label: "Posted", noun: "date", input: "date", ops: RANGE },
   filename: { label: "File name", noun: "file name", input: "text", ops: TEXT, placeholder: "Part of the name" },
   extension: { label: "Extension", noun: "extension", input: "text", ops: [...EITHER, "known", "unknown"], placeholder: "jpg" },
-  content_type: { label: "Type", noun: "type", input: "choice", ops: EITHER, choices: contentTypes.map(type => [type, titleCase(type)] as const) },
+  content_type: { label: "Type", noun: "type", input: "choice", ops: EITHER, choices: contentTypes.map(type => [type, TYPE_NAMES[type]] as const) },
   size_bytes: { label: "Size", noun: "size", input: "number", ops: RANGE, units: [["MB", 1e6], ["GB", 1e9], ["KB", 1e3]], placeholder: "100" },
   completeness: { label: "Completeness", noun: "completeness", input: "choice", ops: EITHER,
     choices: [["structurally_complete", "Complete"], ["known_incomplete", "Incomplete"]] },

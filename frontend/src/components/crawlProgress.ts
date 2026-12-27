@@ -33,7 +33,7 @@ export function groupName(job: DurableJobDto): string {
 
 type Outcome = Record<string, unknown>;
 /** New files by kind, in the order in which they are listed. */
-const KINDS = [["photos", "new photo"], ["videos", "new video"], ["archives", "new archive"], ["unidentified", "new unidentified file"]] as const;
+const KINDS = [["photos", "new photo"], ["videos", "new video"], ["archives", "new archive"], ["nzb", "new NZB file"], ["unidentified", "new unidentified file"]] as const;
 /** What only a recrawl can report: in any other crawl, most parts belong to files that it found itself. */
 const REPAIRS = [["parts", "missing part"], ["identified", "newly identified file"]] as const;
 

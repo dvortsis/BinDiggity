@@ -72,6 +72,7 @@ pub struct Found {
     pub photos: u64,
     pub videos: u64,
     pub archives: u64,
+    pub nzb: u64,
     pub unidentified: u64,
     /// Parts added to files that were known already.
     pub parts: u64,
@@ -85,6 +86,7 @@ impl Found {
             ContentType::Photos => &mut self.photos,
             ContentType::Videos => &mut self.videos,
             ContentType::Archives => &mut self.archives,
+            ContentType::Nzb => &mut self.nzb,
             ContentType::Unidentified => &mut self.unidentified,
         } += 1;
     }
@@ -96,6 +98,7 @@ impl std::ops::AddAssign for Found {
         self.photos += other.photos;
         self.videos += other.videos;
         self.archives += other.archives;
+        self.nzb += other.nzb;
         self.unidentified += other.unidentified;
         self.parts += other.parts;
         self.identified += other.identified;

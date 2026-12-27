@@ -3,7 +3,7 @@ import type { ApiClient } from "../api";
 import type { ContentType, DecimalId, FileRowDto, FileStatusDto, MediaFactsDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
-import { mediaFactRows } from "./mediaFields";
+import { mediaFactRows, mediaFieldsFor } from "./mediaFields";
 import { formatBytes, formatUtc } from "./format";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 
@@ -119,7 +119,7 @@ export function DuplicateEvidence({ client, fileId, onOpen }: { client: ApiClien
 }
 
 export function MediaFacts({ client, fileId, contentType }: { client: ApiClient; fileId: DecimalId; contentType: ContentType }) {
-  const supported = typeof client.getMediaFacts === "function" && contentType !== "archives";
+  const supported = typeof client.getMediaFacts === "function" && mediaFieldsFor(contentType).length > 0;
   const [facts, setFacts] = useState<MediaFactsDto | null>();
   const [read, setRead] = useState(false);
   const op = useOperation();

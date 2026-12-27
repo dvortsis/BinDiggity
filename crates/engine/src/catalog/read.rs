@@ -25,6 +25,7 @@ pub(crate) fn content_type_name(kind: ContentType) -> &'static str {
         ContentType::Photos => "photos",
         ContentType::Videos => "videos",
         ContentType::Archives => "archives",
+        ContentType::Nzb => "nzb",
         ContentType::Unidentified => "unidentified",
     }
 }
@@ -34,6 +35,7 @@ pub(super) fn content_type(row: &Row<'_>) -> rusqlite::Result<ContentType> {
         "photos" => Ok(ContentType::Photos),
         "videos" => Ok(ContentType::Videos),
         "archives" => Ok(ContentType::Archives),
+        "nzb" => Ok(ContentType::Nzb),
         "unidentified" => Ok(ContentType::Unidentified),
         value => Err(rusqlite::Error::InvalidParameterName(value.to_owned())),
     }

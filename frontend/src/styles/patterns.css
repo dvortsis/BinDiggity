@@ -176,7 +176,7 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
   .meter { grid-template-columns: 5.25rem minmax(3rem, 1fr) 3.5rem 7.75rem; }
   .meter > .progress, .meter-share, .meter-count { grid-area: auto; }
 }
-.group-files { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.6rem, 1fr)); align-items: end; gap: 2px 4px; margin: 0; padding: 0; list-style: none; font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.group-files { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.75rem, 1fr)); align-items: end; gap: 2px 4px; margin: 0; padding: 0; list-style: none; font-size: .8125rem; font-variant-numeric: tabular-nums; }
 /* What is new stands above the total, and its line stays free without it. */
 .group-files > li { display: grid; grid-template: 16px 24px / auto minmax(0, 1fr); align-items: center; justify-self: start; gap: 0 6px; }
 .group-files svg { color: var(--muted); }
@@ -198,20 +198,21 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-line > .meter > :is(.meter-name, .meter-count) { display: none; }
 .group-line > .meter > :is(.progress, .meter-share) { grid-area: auto; }
 .group-line > .meter:only-child { grid-column: 1 / -1; }
-/* Two and two, and not three and one. */
-@container canvas (44rem <= width < 66rem) { .group-main > .group-files { grid-template-columns: repeat(2, minmax(0, 6.5rem)); } }
+/* Three and two, and not four and one. */
+@container canvas (width < 30rem) { .group-files { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container canvas (44rem <= width < 66rem) { .group-main > .group-files { grid-template-columns: repeat(3, minmax(0, 5.5rem)); } }
 @container canvas (width < 60rem) { .group-files b { font-size: .875rem; } .group-files > li { column-gap: 4px; } }
 @container canvas (width >= 44rem) {
   .group-main { grid-template: auto 1fr auto / minmax(0, 1fr) minmax(0, 17rem) auto; }
   .group-main > .group-identity { grid-area: 1 / 1 / auto / -1; }
   .group-main > .group-about { grid-area: 2 / 1; }
   .group-main > .group-status { grid-area: 2 / 2 / span 2 / auto; }
-  .group-main > :is(.group-files, .group-files-none) { grid-area: 3 / 1; max-width: 24rem; }
+  .group-main > :is(.group-files, .group-files-none) { grid-area: 3 / 1; max-width: 26rem; }
   .group-main > .row-actions { grid-area: 2 / 3 / span 2 / auto; flex-wrap: nowrap; justify-content: flex-end; }
 }
 @container canvas (width >= 60rem) { .group-main { grid-template-columns: minmax(0, 1fr) minmax(0, 26rem) auto; } }
 @container canvas (width >= 84rem) {
-  .group-main { grid-template: auto auto / minmax(12rem, 1.1fr) minmax(23rem, 1.5fr) minmax(21rem, 1fr) auto; }
+  .group-main { grid-template: auto auto / minmax(12rem, 1.1fr) minmax(23rem, 1.5fr) minmax(25rem, 1fr) auto; }
   .group-main > .group-status { grid-area: 2 / 2; }
   .group-main > :is(.group-files, .group-files-none) { grid-area: 2 / 3; max-width: none; }
   .group-main > .row-actions { grid-area: 2 / 4; }
@@ -223,17 +224,19 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-more { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 [data-detail="compact"] :is(.group-toggle, .group-settings) { display: grid; place-items: center; width: 36px; min-width: 36px; padding: 0; }
 [data-detail="compact"] :is(.group-toggle, .group-settings) > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-@container canvas (width < 44rem) {
+@container canvas (44rem <= width < 60rem) { [data-detail="compact"] .group-main > .group-files { grid-template-columns: repeat(5, minmax(0, 1fr)); max-width: none; } }
+@container canvas (width < 60rem) {
   [data-detail="compact"] .group-main { grid-template: auto auto / minmax(0, 1fr) auto; }
   /* Only what is news. When it refreshes next is in the other views. */
   [data-detail="compact"] .group-main > .group-status:not(:has(.state-pill)) { display: none; }
+  [data-detail="compact"] .group-main > .group-identity { grid-area: 1 / 1; }
   [data-detail="compact"] .group-main > .row-actions { grid-area: 1 / 2; }
-  [data-detail="compact"] .group-main > :is(.group-files, .group-files-none, .group-status) { grid-column: 1 / -1; }
+  [data-detail="compact"] .group-main > :is(.group-files, .group-files-none, .group-status) { grid-area: auto / 1 / auto / -1; }
 }
-@container canvas (width >= 44rem) {
-  [data-detail="compact"] .group-main { grid-template: auto / minmax(9rem, 1.2fr) minmax(11rem, 1fr) 20rem auto; }
+@container canvas (width >= 60rem) {
+  [data-detail="compact"] .group-main { grid-template: auto / minmax(9rem, 1.2fr) minmax(15rem, 1.1fr) 25rem auto; }
   [data-detail="compact"] .group-main > * { grid-area: auto; align-self: center; }
-  [data-detail="compact"] .group-files, [data-detail="compact"] .group-files-none { display: grid; grid-template-columns: repeat(4, 5rem); gap: 0; }
+  [data-detail="compact"] .group-files, [data-detail="compact"] .group-files-none { display: grid; grid-template-columns: repeat(5, 4.8rem); gap: 4px; }
 }
 .group-toggle { min-width: 6rem; }
 /* As wide open as closed, so that a second click lands on it again. */

@@ -49,6 +49,7 @@ fn not_applicable(field: AttributeKey) -> String {
         ContentType::Photos,
         ContentType::Videos,
         ContentType::Archives,
+        ContentType::Nzb,
         ContentType::Unidentified,
     ]
     .into_iter()
@@ -253,7 +254,7 @@ impl Compiler {
         let values = values.join(",");
         // The indexes leave the unidentified files out, so those are read one by one.
         format!(
-            "SELECT file_id FROM files WHERE content_type IN ('photos','videos','archives')
+            "SELECT file_id FROM files WHERE content_type IN ('photos','videos','archives','nzb')
                AND content_type<>'unidentified' AND {column} IN ({values})
              UNION ALL SELECT file_id FROM files
                WHERE content_type='unidentified' AND {column} IN ({values})"

@@ -124,7 +124,7 @@ it("reads a branch over all file types one type at a time", async () => {
   const read = vi.spyOn(client, "queryGroupedFiles").mockImplementation(async ({ ast }) => ast.content_type === "photos" ? ["1", "2"] : ast.content_type === "videos" ? ["3"] : []);
   const sender = { key: "sender" as const, value: "ann", set_id: null };
   expect(await filesOfBranch(client, query, null, [sender])).toEqual(["1", "2", "3"]);
-  expect(read).toHaveBeenCalledTimes(4);
-  expect(await filesOfBranch(client, query, null, [{ key: "content_type", value: "videos", set_id: null }, sender])).toEqual(["3"]);
   expect(read).toHaveBeenCalledTimes(5);
+  expect(await filesOfBranch(client, query, null, [{ key: "content_type", value: "videos", set_id: null }, sender])).toEqual(["3"]);
+  expect(read).toHaveBeenCalledTimes(6);
 });

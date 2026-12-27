@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
-import { shortCount } from "./format";
+import { shortCount, typeWords } from "./format";
 import { GroupName } from "./GroupName";
 import { tip } from "./tip";
 import type { DirectoryGroupEntryDto, NewsgroupDto, ProviderDto } from "../contracts";
 
-const fileTypes = [["photos", "photo"], ["videos", "video"], ["archives", "archive"], ["unidentified", ""]] as const;
+const fileTypes = [["photos", "photo"], ["videos", "video"], ["archives", "archive"], ["nzb", "NZB file"], ["unidentified", ""]] as const;
 
 /** What the provider says about a newsgroup. Many only repeat its name, which says nothing. */
 export function groupDescription({ group_name, description }: Pick<NewsgroupDto, "group_name" | "description">) {
@@ -36,7 +36,7 @@ export function GroupHead({ group, providers, place, onBrowse, children, among }
     <div className="group-facts">
       {count != null && <span className="item-count" title={tip(["Headers at the provider", count])}><b>{shortCount(count)}</b> headers</span>}
       {stats && fileTypes.filter(([key]) => stats[key] > 0).map(([key, label]) =>
-        <span key={key} className="item-count" title={stats[key] < 10_000 ? undefined : stats[key].toLocaleString()}><b>{shortCount(stats[key])}</b> {stats[key] === 1 && label ? label : key}</span>)}
+        <span key={key} className="item-count" title={stats[key] < 10_000 ? undefined : stats[key].toLocaleString()}><b>{shortCount(stats[key])}</b> {stats[key] === 1 && label ? label : typeWords(key)}</span>)}
       {!!carriers?.length && <span>On {carriers.map(p => p.name).join(", ")}</span>}
     </div>
     {children}

@@ -300,7 +300,7 @@ fn restore_nzb_groups(tx: &Connection) -> rusqlite::Result<()> {
         .prepare(
             "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
              SELECT ng.group_id,
-                    CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+                    CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 WHEN 'nzb' THEN 4 ELSE 3 END,
                     f.file_id,f.post_date_utc
              FROM nzb_file_groups n CROSS JOIN newsgroups ng ON ng.group_name=n.group_name
              CROSS JOIN files f ON f.file_id=n.file_id

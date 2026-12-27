@@ -32,6 +32,8 @@ Authoritative data/storage design: [USENET_BROWSER_MASTER_PLAN_v21.md](specifica
 
 **[`0021_saved_search_words.sql`](../migrations/0021_saved_search_words.sql)** adds the search words (`search_phrase`) to `saved_searches` and `virtual_scopes`. The chosen category and group of a search are kept as filters in `query_ast_json`.
 
+**[`0022_nzb_type.sql`](../migrations/0022_nzb_type.sql)** lets `content_type` be `nzb`, and gives it the number 4 in `file_groups.kind`. SQLite cannot change a `CHECK` in place, and making the tables again would take hours in a large catalog, so `nzb_files::migrate` edits the text of the four checks and nine triggers in `sqlite_schema`, in one transaction with the version number. It stops and changes nothing unless each of them reads exactly as expected before, and the whole schema reads as in a new catalog after. The `.nzb` files that are already there move from `archives` to `nzb` in small steps in the background. Stored rules, saved searches and watches that name archives go on to cover the same files.
+
 ## Cold RocksDB Schema
 
 Ten data column families plus `default` ([`cf.rs`](../crates/cold-store/src/cf.rs), [`codec.rs`](../crates/cold-store/src/codec.rs)).

@@ -100,6 +100,7 @@ pub struct SqliteCatalog {
     pub(super) grouping_pace: Pace,
     /// How many file IDs one step takes that joins split files.
     pub(super) rejoin_pace: Pace,
+    pub(super) nzb_pace: Pace,
 }
 
 /// A write that keeps the others waiting for this long is worth a line in the log.
@@ -871,6 +872,7 @@ impl SqliteCatalog {
             crawl_pace: Pace::new(200, 5_000, MAX_INGEST_BATCH),
             grouping_pace: Pace::new(20, 1_000, 20_000),
             rejoin_pace: Pace::new(500, 10_000, 50_000),
+            nzb_pace: Pace::new(20, 200, 5_000),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
             readers: Mutex::new(Readers {
@@ -908,6 +910,23 @@ impl SqliteCatalog {
         conn: &mut Connection,
         free_bytes: impl FnOnce() -> Result<u64, ContractError>,
     ) -> Result<ThreadRevisionState, ContractError> {
+        Self::upgrade_to(conn, i64::MAX, free_bytes)
+    }
+
+    /// A new catalog as it was after the migration `version`.
+    #[cfg(test)]
+    pub(crate) fn make_older(catalog_dir: &Path, version: i64) -> Connection {
+        let mut handle = super::open_contained_catalog(catalog_dir).unwrap();
+        Self::upgrade_to(&mut handle.conn, version, || Ok(u64::MAX)).unwrap();
+        handle.conn
+    }
+
+    /// `last` is the last migration to run, so that tests can make an older catalog.
+    fn upgrade_to(
+        conn: &mut Connection,
+        last: i64,
+        free_bytes: impl FnOnce() -> Result<u64, ContractError>,
+    ) -> Result<ThreadRevisionState, ContractError> {
         // Migration 14 replaces a table that others refer to. Both settings are
         // fixed inside a transaction, so they are chosen before it.
         let replaces_tables = conn
@@ -942,7 +961,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 19] = [
+        let migrations: [(i64, &str, &str); 20] = [
             (
                 1,
                 "0001_init",
@@ -1038,8 +1057,13 @@ impl SqliteCatalog {
                 "0021_saved_search_words",
                 include_str!("../../../../migrations/0021_saved_search_words.sql"),
             ),
+            (
+                super::nzb_files::MIGRATION,
+                "0022_nzb_type",
+                include_str!("../../../../migrations/0022_nzb_type.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 21;
+        const MAX_SCHEMA_VERSION: i64 = 22;
         /// The last migration that rewrites large tables. Later ones need almost no space or time.
         const LAST_LARGE_MIGRATION: i64 = 14;
         if current_version > MAX_SCHEMA_VERSION {
@@ -1063,8 +1087,12 @@ impl SqliteCatalog {
         }
         let started = std::time::Instant::now();
         for (version, name, sql) in migrations {
-            if current_version < version {
-                tx.execute_batch(sql).map_err(persistence)?;
+            if current_version < version && version <= last {
+                if version == super::nzb_files::MIGRATION {
+                    super::nzb_files::migrate(&tx, sql)?;
+                } else {
+                    tx.execute_batch(sql).map_err(persistence)?;
+                }
                 tx.execute(
                     "INSERT INTO schema_migrations VALUES (?1,?2,unixepoch())",
                     params![version, name],

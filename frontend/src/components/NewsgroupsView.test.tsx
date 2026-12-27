@@ -92,7 +92,7 @@ async function openCrawlOptions(followed = true) {
 
 it("counts the new files of all running crawls of a group in its row", () => {
   const found = (outcome: object) => ({ ...crawlJob("running", 50, 100), payload_json: JSON.stringify({ group_id: "7", outcome }) });
-  mount(new ApiClient(), { ...group, catalog_stats: { photos: 5000, videos: 9, archives: 1, unidentified: 0, total_files: 5010 } }, [found({ headers: 50, photos: 1200, videos: 3 }), found({ headers: 50, photos: 40 })]);
+  mount(new ApiClient(), { ...group, catalog_stats: { photos: 5000, videos: 9, archives: 1, nzb: 0, unidentified: 0, total_files: 5010 } }, [found({ headers: 50, photos: 1200, videos: 3 }), found({ headers: 50, photos: 40 })]);
   const counts = Array.from(host.querySelectorAll(".group-files > li"), kind => kind.textContent);
   expect(counts[0]).toContain("+1,240 new");
   expect(counts[1]).toContain("+3 new");
@@ -288,7 +288,7 @@ it("debounces directory searches and shows only available metadata for each grou
   const client = new ApiClient();
   const search = vi.spyOn(client, "searchGroupDirectory").mockResolvedValue({ items: [entry, { ...entry,
     group_name: "alt.indexed", description: "Indexed photos", catalog_stats: {
-      photos: 4, videos: 0, archives: 1, unidentified: 0, total_files: 5 } }],
+      photos: 4, videos: 0, archives: 1, nzb: 0, unidentified: 0, total_files: 5 } }],
     total: 2, last_synced_utc: null });
   mount(client);
   await click("Find groups");
@@ -680,7 +680,7 @@ it("removes a large group without counting it first", async () => {
     const count = vi.spyOn(client, "planGroupRemoval").mockReturnValue(new Promise(() => {}));
     let removed!: () => void;
     const remove = vi.spyOn(client, "removeGroup").mockReturnValue(new Promise((_, reject) => { removed = () => reject(new Error("The drive is full.")); }));
-    mount(client, { ...group, catalog_stats: { photos: 2_000_000, videos: 0, archives: 0, unidentified: 0, total_files: 2_000_000 } });
+    mount(client, { ...group, catalog_stats: { photos: 2_000_000, videos: 0, archives: 0, nzb: 0, unidentified: 0, total_files: 2_000_000 } });
     await click("Settings");
     await click("Remove…");
     expect(count).not.toHaveBeenCalled();
@@ -729,14 +729,14 @@ it("lists no ended crawls of groups that were removed", () => {
 });
 
 it("shows each group's name once, and icons with hidden names for its files", () => {
-  const stats = { photos: 1, videos: 2, archives: 0, unidentified: 3, total_files: 6 };
+  const stats = { photos: 1, videos: 2, archives: 0, nzb: 4, unidentified: 3, total_files: 10 };
   localStorage.setItem("bindiggity.groupDetail", "detailed");
   onTestFinished(() => localStorage.clear());
   mount(new ApiClient(), [{ ...group, description: "Alt.Photos.", catalog_stats: stats }, { ...group, group_id: "8", group_name: "alt.trains", description: "Trains and stations" }]);
   expect(host.querySelectorAll(".group-description")).toHaveLength(1);
   const files = host.querySelector(".group-files")!;
   files.querySelectorAll(".visually-hidden").forEach(hidden => hidden.remove());
-  expect(files.textContent).toBe("12–3");
+  expect(files.textContent).toBe("12–43");
 });
 
 it("shows more or less of each group, and remembers how much", async () => {
@@ -837,7 +837,7 @@ it("reviews exact removal metrics and confirms with both deletion options off by
 });
 
 const named = (id: string, group_name: string, files: number): NewsgroupDto => ({ group_id: id, group_name, followed: true,
-  catalog_stats: { photos: files, videos: 0, archives: 0, unidentified: 0, total_files: files } });
+  catalog_stats: { photos: files, videos: 0, archives: 0, nzb: 0, unidentified: 0, total_files: files } });
 const shownGroups = () => Array.from(host.querySelectorAll(".group-open"), open => open.lastChild!.textContent);
 const crawlFrom = (id: string, epoch: string, state: DurableJobDto["state"], more: Partial<DurableJobDto> = {}): DurableJobDto =>
   ({ ...crawlJob(state, 10, 100), job_id: id, payload_json: JSON.stringify({ group_id: "7", group_name: "alt.photos", epoch_id: epoch, refresh: true }), ...more });

@@ -18,12 +18,12 @@ export const isMediaAttribute = (field: string): field is MediaAttribute => Obje
 const PHOTO_FIELDS: MediaAttribute[] = ["pixel_count", "width", "height", "aspect_ratio_milli"];
 /** The attributes that can have a value for a content type. Mirrors the engine's own rule. */
 export function mediaFieldsFor(type: ContentType): MediaAttribute[] {
-  if (type === "archives") return [];
+  if (type === "archives" || type === "nzb") return [];
   return type === "photos" ? PHOTO_FIELDS : Object.keys(MEDIA_LABELS) as MediaAttribute[];
 }
 
 export function mediaGroupsFor(type: ContentType): MediaGroupKey[] {
-  if (type === "archives") return [];
+  if (type === "archives" || type === "nzb") return [];
   return type === "photos" ? ["resolution_bucket", "aspect_ratio"] : Object.keys(MEDIA_GROUP_LABELS) as MediaGroupKey[];
 }
 

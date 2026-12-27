@@ -2,7 +2,7 @@ import { useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, u
 import { errorText, isHandedOver, type ApiClient } from "../api";
 import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
-import { QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
+import { QueryControls, clearBrowseFilters, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
 import { countLabel, policyKey, totalLabel, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
 import { downloadStatus, QUEUING, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
@@ -17,11 +17,11 @@ import { filesOfBranch, headingKey, headingMarks, knownGroups, MarkBox, shownFil
 import { groupCopies, headingFacts, onlyGroup, useItemMenus } from "./itemMenus";
 import { selectionEntries } from "./selectionMenu";
 import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
-  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, FilterIcon, DownloadIcon, MoreIcon, BookmarkIcon } from "./Icons";
+  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, FilterIcon, DownloadIcon, MoreIcon, BookmarkIcon, NzbIcon } from "./Icons";
 import { refreshEntry, type ViewRefresh } from "./viewRefresh";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
-import { filesInGroup, formatBytes, formatDay, formatUtc, plural, senderName, totalSize, type CountsState } from "./format";
+import { filesInGroup, formatBytes, formatDay, formatUtc, plural, senderName, totalSize, type CountsState, TYPE_NAMES } from "./format";
 import { headingPart, headingRow, isOneSender, openedPath, openEntries, partsAround } from "./openedPart";
 import { suggestedName } from "./SetDialog";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
@@ -137,7 +137,7 @@ function savedView(): { size: number; collapse: boolean; rows: ListThumbnails } 
     return { size: typeof size === "number" && size >= 160 && size <= 340 ? size : 236, collapse: collapse === true, rows: isListThumbnails(rows) ? rows : "none" };
   } catch { return { size: 236, collapse: false, rows: "none" }; }
 }
-const MEDIA_ICONS: Record<ContentType, typeof ImageIcon> = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
+const MEDIA_ICONS: Record<ContentType, typeof ImageIcon> = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, nzb: NzbIcon, unidentified: FileIcon };
 
 /** A designed tile for media without a decoded thumbnail. */
 function MediaTile({ file, showIcons }: { file: FileRowDto; showIcons: boolean }) {
@@ -145,7 +145,7 @@ function MediaTile({ file, showIcons }: { file: FileRowDto; showIcons: boolean }
   return <div className="file-cover" data-medium={file.content_type} aria-hidden="true">
     {file.content_type === "videos" ? <span className="play-glyph"><PlayIcon /></span> :
       showIcons ? <FileTypeIcon file={file} showIcons /> : <Icon />}
-    <b>{file.extension?.replace(/^\./, "").toUpperCase() || titleCase(file.content_type)}</b>
+    <b>{file.extension?.replace(/^\./, "").toUpperCase() || TYPE_NAMES[file.content_type]}</b>
   </div>;
 }
 
@@ -224,7 +224,7 @@ export function BrowseView(props: BrowseViewProps) {
     !page.result?.items.length && JSON.stringify(clearBrowseFilters(query)) === JSON.stringify({ ...query, within: query.within ?? [] });
   const panel = { id: "browse-content-panel", tabIndex: 0, ...(showContentTabs && !props.toolbar?.collapsed
     ? { role: "tabpanel", "aria-labelledby": "tab-" + query.ast.content_type }
-    : { role: "region", "aria-label": titleCase(query.ast.content_type) + " results" }) };
+    : { role: "region", "aria-label": TYPE_NAMES[query.ast.content_type] + " results" }) };
   return <section className="browse-workspace" aria-label="Browse">
     {!nothingYet && <QueryControls {...props} showContentTabs={showContentTabs} hierarchy={page.result?.hierarchy ?? []}
       thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}

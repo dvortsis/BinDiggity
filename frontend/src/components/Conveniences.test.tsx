@@ -107,7 +107,7 @@ describe("the crawl indicator", () => {
   it("counts the new files that the running crawls found, and says nothing before the first headers", () => {
     const finds = (state: string, outcome: object, name = "alt.binaries.example") =>
       ({ ...crawl(state, 10, 100), payload_json: JSON.stringify({ group_name: name, outcome }) });
-    const rail = finds("running", { headers: 900, posts: 700, photos: 1640, videos: 1, archives: 0, unidentified: 2 });
+    const rail = finds("running", { headers: 900, posts: 700, photos: 1640, videos: 1, archives: 0, nzb: 0, unidentified: 2 });
     const summary = summarizeCrawls([rail, finds("running", { headers: 5, photos: 60, archives: 3 }, "alt.binaries.test"),
       finds("succeeded", { headers: 9, photos: 5000 })]);
     expect(summary.finds).toEqual([{ kind: "photos", count: 1700, name: "new photos" }, { kind: "videos", count: 1, name: "new video" },

@@ -2,7 +2,7 @@ import { useId, useRef } from "react";
 import type { CrawlFind, FindKind } from "./crawlProgress";
 import type { CrawlSpeed } from "./crawlSpeed";
 import { shortCount } from "./format";
-import { ArchiveIcon, FileIcon, ImageIcon, LayersIcon, TagIcon, VideoIcon } from "./Icons";
+import { ArchiveIcon, FileIcon, ImageIcon, LayersIcon, TagIcon, VideoIcon, NzbIcon } from "./Icons";
 
 const WIDTH = 120, HEIGHT = 30, EDGE = 3.5;
 
@@ -64,7 +64,7 @@ export function SpeedLine({ points }: Pick<CrawlSpeed, "points">) {
 }
 
 const FIND_ICONS: Record<FindKind, typeof ImageIcon> = {
-  photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon, parts: LayersIcon, identified: TagIcon,
+  photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, nzb: NzbIcon, unidentified: FileIcon, parts: LayersIcon, identified: TagIcon,
 };
 
 /** Counts of new files, each with the icon of its kind. */

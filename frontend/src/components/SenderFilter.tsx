@@ -2,7 +2,7 @@ import { useEffect, useId, useState, type KeyboardEvent } from "react";
 import type { ApiClient } from "../api";
 import type { ContentType, MemberExpr } from "../contracts";
 import { containsText, FilterSyntaxError, MAX_TEXT, parseFilter, readFilter } from "./filterSyntax";
-import { senderName } from "./format";
+import { senderName, typeWords } from "./format";
 import { Working } from "./Working";
 import { off } from "./tip";
 
@@ -68,7 +68,7 @@ export function SenderFilter({ client, contentType, common, applied, onChoose }:
     <div className="sender-search"><input id={id} type="search" maxLength={MAX_TEXT} autoComplete="off" spellCheck={false} value={draft} onChange={event => setDraft(event.target.value)} />
       <button type="submit" className="primary-btn" disabled={!text} {...off(!text && "Enter a part of the name or address first")}>Find files</button></div>
     {waiting && !senders.length ? <Working>Looking for senders…</Working>
-      : text && !wild && canFind && !waiting && !senders.length && <p className="muted" role="status">{found?.failed ? "Could not look for senders. Find files still works." : `No sender of ${contentType === "unidentified" ? "files" : contentType} contains “${text}”.`}</p>}
+      : text && !wild && canFind && !waiting && !senders.length && <p className="muted" role="status">{found?.failed ? "Could not look for senders. Find files still works." : `No sender of ${contentType === "unidentified" ? "files" : typeWords(contentType)} contains “${text}”.`}</p>}
     {senders.length > 0 && <div className="sender-choices" role="group" aria-label={text ? "Senders found" : "Senders in this list"} aria-busy={waiting || undefined}>
       <small>{text ? "Or choose one sender" : "Senders in this list"}</small>
       {senders.map(sender => { const name = senderName(sender);

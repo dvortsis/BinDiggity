@@ -7,7 +7,7 @@ import { useReconnected } from "./connection";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
-import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, FileTextIcon, ImageIcon, InfoIcon, ListIcon, ShieldIcon, VideoIcon } from "./Icons";
+import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, FileTextIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon, NzbIcon } from "./Icons";
 import { loadInView } from "./inView";
 import { loadPhoto } from "../turns";
 import { SavedFileActions, useSavedCopy } from "./SavedFiles";
@@ -27,11 +27,11 @@ export function downloadStatus({ jobs, already_downloaded: already = [] }: Downl
 }
 
 /** Small signs without the mascot, which has its place in the frame and not in the results. */
-const EXTENSION_ICONS: Record<string, typeof FileIcon> = { nfo: FileTextIcon, nzb: ListIcon, par2: ShieldIcon, sfv: CheckCircleIcon };
+const EXTENSION_ICONS: Record<string, typeof FileIcon> = { nfo: FileTextIcon, par2: ShieldIcon, sfv: CheckCircleIcon };
 export function FileTypeIcon({ file, showIcons }: { file: FileRowDto; showIcons: boolean }) {
   if (!showIcons) return null;
   const extension = file.extension?.toLowerCase().replace(/^\./, "");
-  const Icon = EXTENSION_ICONS[extension ?? ""] ?? { archives: ArchiveIcon, photos: ImageIcon, videos: VideoIcon, unidentified: FileIcon }[file.content_type];
+  const Icon = EXTENSION_ICONS[extension ?? ""] ?? { archives: ArchiveIcon, nzb: NzbIcon, photos: ImageIcon, videos: VideoIcon, unidentified: FileIcon }[file.content_type];
   return <Icon className="file-type-icon" />;
 }
 

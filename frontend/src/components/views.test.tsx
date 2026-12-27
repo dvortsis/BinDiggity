@@ -18,7 +18,7 @@ it("starts with archives in the list view, and keeps the view used before for th
   expect(readViews(null)).toEqual(DEFAULT_VIEWS);
   expect(DEFAULT_VIEWS.archives).toBe("details");
   localStorage.setItem("bindiggity.presentation", "gallery");
-  expect(readViews(null)).toEqual({ photos: "gallery", videos: "gallery", archives: "details", unidentified: "gallery" });
+  expect(readViews(null)).toEqual({ photos: "gallery", videos: "gallery", archives: "details", nzb: "details", unidentified: "gallery" });
   expect(readViews({ photos: "threaded", videos: "sideways" })).toEqual({ ...DEFAULT_VIEWS, photos: "threaded" });
 });
 
@@ -44,7 +44,7 @@ it("remembers the view of each file type, from the menu bar and from Settings", 
   await act(async () => labelled("Threaded view").click());
   await tab("photos"); expect(view()).toBe("Grid view");
   await tab("archives"); expect(view()).toBe("Threaded view");
-  expect(saved.at(-1)).toEqual({ default_views: { photos: "grid", videos: "gallery", archives: "threaded", unidentified: "grid" } });
+  expect(saved.at(-1)).toEqual({ default_views: { photos: "grid", videos: "gallery", archives: "threaded", nzb: "details", unidentified: "grid" } });
 
   await act(async () => [...host.querySelectorAll<HTMLButtonElement>("nav button")].find(b => b.getAttribute("aria-label") === "Settings")!.click());
   await act(async () => [...host.querySelectorAll<HTMLButtonElement>("[role=tab]")].find(b => b.textContent === "Browsing")!.click());

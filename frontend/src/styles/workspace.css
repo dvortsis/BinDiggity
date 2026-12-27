@@ -362,6 +362,7 @@
 .file-cover b { font-size: .8rem; letter-spacing: .08em; opacity: .9; }
 .file-cover[data-medium="videos"] { background: radial-gradient(circle at 70% 20%, #3d6ea8, transparent 55%), linear-gradient(135deg, #142038, #0b1124); }
 .file-cover[data-medium="archives"] { background: radial-gradient(circle at 75% 15%, #b05ce0, transparent 55%), linear-gradient(135deg, #4a1f78, #26123f); }
+.file-cover[data-medium="nzb"] { background: radial-gradient(circle at 75% 15%, #2f9c8f, transparent 55%), linear-gradient(135deg, #123f45, #0b2229); }
 .file-cover[data-medium="unidentified"] { background: linear-gradient(135deg, #4b5266, #2a2f40); }
 .play-glyph {
   display: grid; place-items: center; width: 58px; height: 58px; border-radius: 50%;
@@ -522,6 +523,7 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .inspector-tile { display: grid; place-items: center; }
 .inspector-photo[data-medium="videos"] .inspector-tile { background: radial-gradient(circle at 70% 20%, #3d6ea8, transparent 55%), linear-gradient(135deg, #142038, #0b1124); color: #fff; }
 .inspector-photo[data-medium="archives"] .inspector-tile { background: radial-gradient(circle at 75% 15%, #b05ce0, transparent 55%), linear-gradient(135deg, #4a1f78, #26123f); color: #fff; }
+.inspector-photo[data-medium="nzb"] .inspector-tile { background: radial-gradient(circle at 75% 15%, #2f9c8f, transparent 55%), linear-gradient(135deg, #123f45, #0b2229); color: #fff; }
 .inspector-tile :is(svg, img) { width: 56px; height: 56px; }
 .inspector-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--muted); font-size: .85rem; }
 .file-actions { display: grid; gap: 10px; }

@@ -6,12 +6,12 @@ import { plural, shortCount } from "./format";
 import { groupDescription } from "./GroupHead";
 import { GroupName } from "./GroupName";
 import { FILE_KINDS, type GroupCrawlState } from "./groupCrawlState";
-import { AlertIcon, ArchiveIcon, CalendarIcon, CheckIcon, ClockIcon, DatabaseIcon, FileIcon, ImageIcon, PauseIcon, PointerIcon, VideoIcon } from "./Icons";
+import { AlertIcon, ArchiveIcon, CalendarIcon, CheckIcon, ClockIcon, DatabaseIcon, FileIcon, ImageIcon, PauseIcon, PointerIcon, VideoIcon, NzbIcon } from "./Icons";
 import { ProgressBar, type ProgressState } from "./ProgressBar";
 import { tip } from "./tip";
 
-const KIND_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
-const KIND_NAMES = { photos: ["photo", "photos"], videos: ["video", "videos"], archives: ["archive", "archives"], unidentified: ["other file", "other files"] } as const;
+const KIND_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, nzb: NzbIcon, unidentified: FileIcon };
+const KIND_NAMES = { photos: ["photo", "photos"], videos: ["video", "videos"], archives: ["archive", "archives"], nzb: ["NZB file", "NZB files"], unidentified: ["other file", "other files"] } as const;
 const BRIEF_ICONS = { manual: PointerIcon, clock: ClockIcon, hold: PauseIcon };
 /** How much each row says: one line, the usual, or everything. */
 export const GROUP_DETAIL = { compact: "Compact", standard: "Standard", detailed: "Detailed" } as const;
