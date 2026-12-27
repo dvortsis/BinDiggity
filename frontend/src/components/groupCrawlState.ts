@@ -28,8 +28,8 @@ const SOON = { icon: "clock", text: "Goes on soon" } as const;
 /** These hold what someone starts too. */
 const HOLDS_ALL: readonly ScanHold[] = ["pause_all", "offline", "low_disk", "backlog"];
 
-export type FileKind = "photos" | "videos" | "archives" | "unidentified";
-export const FILE_KINDS: readonly FileKind[] = ["photos", "videos", "archives", "unidentified"];
+export type FileKind = "photos" | "videos" | "archives" | "nzb" | "unidentified";
+export const FILE_KINDS: readonly FileKind[] = ["photos", "videos", "archives", "nzb", "unidentified"];
 
 export interface GroupCrawlState {
   /** Offers Stop when true, and Start otherwise. */

@@ -8,7 +8,7 @@ import { openMenu } from "./contextMenu";
 import { useItemMenus } from "./itemMenus";
 import { SectionTabs, useResource, ReadStatus } from "./WorkspacePanels";
 import { exportWarnings, saveNzb } from "./NzbExchange";
-import { formatUtc, plural, senderName, totalSize } from "./format";
+import { formatUtc, plural, senderName, totalSize, typeWords } from "./format";
 import { ArchiveMembers, FileActions, FileMetadata, FileProblems, FileTypeIcon, PhotoThumbnail, downloadStatus, QUEUING, fileName, relativeAge, useOperation, type FileActionHandlers } from "./FileDetails";
 import { FilePreview, FileStage, PreviewFrame } from "./PanePreview";
 import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./FileEvidence";
@@ -127,7 +127,7 @@ function FileSize({ client, file }: { client: ApiClient; file: FileRowDto }) {
 function Grouping({ client, contentType, onStatus, onRefresh, onViewCrawl }: InspectorDrawerProps) {
   const { run, busy, error } = useOperation();
   const [job, setJob] = useState<DecimalId | null>(null);
-  return <section className="drawer-card" aria-busy={busy}><h3>Sets of {contentType}</h3><p className="muted">New files join their sets by themselves. Rebuild the sets if files that belong together are apart.</p><div className="row-inline">
+  return <section className="drawer-card" aria-busy={busy}><h3>Sets of {typeWords(contentType)}</h3><p className="muted">New files join their sets by themselves. Rebuild the sets if files that belong together are apart.</p><div className="row-inline">
     <button type="button" disabled={busy} onClick={() => run(async () => {
       const r = await client.refreshGrouping(contentType);
       onStatus(`Sets rebuilt: ${r.sets_created} new, ${r.sets_updated} changed, ${r.sets_removed} removed.`);

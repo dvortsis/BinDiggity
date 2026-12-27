@@ -10,7 +10,7 @@ export const LIST_THUMBNAILS = [
 export type ListThumbnails = typeof LIST_THUMBNAILS[number]["id"];
 
 export const isListThumbnails = (value: unknown): value is ListThumbnails => LIST_THUMBNAILS.some(({ id }) => id === value);
-/** Archives and unknown files have no picture, so their rows stay as low as they are. */
+/** Archives, NZB files and unknown files have no picture, so their rows stay as low as they are. */
 export const hasPictures = (type: ContentType) => type === "photos" || type === "videos";
 
 export function ListThumbnailChoice({ value, onChange }: { value: ListThumbnails; onChange: (value: ListThumbnails) => void }) {

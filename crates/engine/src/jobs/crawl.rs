@@ -206,7 +206,8 @@ fn classify_extension(filename: Option<&str>) -> ContentType {
         | "f4v" | "mpg" | "mpeg" | "vob" | "asf" | "ogv" | "3gp" | "divx" | "rm" | "rmvb" => {
             ContentType::Videos
         }
-        "rar" | "zip" | "7z" | "tar" | "gz" | "par2" | "nzb" => ContentType::Archives,
+        "rar" | "zip" | "7z" | "tar" | "gz" | "par2" => ContentType::Archives,
+        "nzb" => ContentType::Nzb,
         // Old-style RAR and split ZIP volumes: .r00, .s00, .z01.
         _ if ext.len() == 3
             && ext.starts_with(['r', 's', 'z'])

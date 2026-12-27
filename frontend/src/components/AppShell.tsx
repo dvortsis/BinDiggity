@@ -4,7 +4,7 @@ import { resolvePaletteTokens, SKINS, type AppearancePreferences, type SkinId } 
 import { ThemeOptions } from "./ThemesSettings";
 import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, RulesIcon, SettingsIcon, SearchIcon,
   PanelLeftIcon, PaletteIcon, LogOutIcon, HomeIcon, ImageIcon, VideoIcon, ArchiveIcon, BellIcon, UserIcon,
-  ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon } from "./Icons";
+  ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon, NzbIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { shellEntries } from "./placeMenus";
@@ -32,7 +32,7 @@ const LOGOS = {
   light: [["default", "horizontal-light", 520, 158], ["retro", "retro-horizontal-light", 520, 177], ["word", "wordmark-light", 400, 128]],
 } as const;
 
-export type WorkspaceSection = "home" | "discover" | "groups" | "photos" | "videos" | "archives" | "saved" |
+export type WorkspaceSection = "home" | "discover" | "groups" | "photos" | "videos" | "archives" | "nzb" | "saved" |
   "queue" | "downloads" | "rules" | "settings" | "about";
 type Icon = typeof HomeIcon;
 export interface SectionDefinition {
@@ -46,6 +46,7 @@ export const WORKSPACE_SECTIONS: readonly SectionDefinition[] = [
   { id: "photos", label: "Photos", title: "Photos", subtitle: "All photos in the chosen groups.", icon: ImageIcon, group: 0 },
   { id: "videos", label: "Videos", title: "Videos", subtitle: "All videos in the chosen groups.", icon: VideoIcon, group: 0 },
   { id: "archives", label: "Archives", title: "Archives", subtitle: "All archives in the chosen groups.", icon: ArchiveIcon, group: 0 },
+  { id: "nzb", label: "NZB", title: "NZB", subtitle: "All .nzb files that were posted in the chosen groups.", icon: NzbIcon, group: 0 },
   { id: "saved", label: "Saved views", title: "Saved views", subtitle: "Saved searches, bookmarks and watches.", icon: SavedViewsIcon, group: 0, shortcut: "Alt+4" },
   { id: "queue", label: "Queue", title: "Queue", subtitle: "What is downloading, what comes next, and what has finished.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
   { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Downloaded files, NZB import and export, and presets.", icon: DownloadIcon, group: 1, shortcut: "Alt+6" },
@@ -54,7 +55,7 @@ export const WORKSPACE_SECTIONS: readonly SectionDefinition[] = [
   { id: "about", label: "About", title: "About", subtitle: "The version you run, and where to find the project.", icon: InfoIcon, group: 2 },
 ];
 const SHORTCUT_SECTIONS = WORKSPACE_SECTIONS.filter(s => s.shortcut);
-export const LIBRARY_SECTIONS: Partial<Record<WorkspaceSection, ContentType>> = { photos: "photos", videos: "videos", archives: "archives" };
+export const LIBRARY_SECTIONS: Partial<Record<WorkspaceSection, ContentType>> = { photos: "photos", videos: "videos", archives: "archives", nzb: "nzb" };
 export function isBrowseSection(section: WorkspaceSection) { return section === "discover" || section in LIBRARY_SECTIONS; }
 export function isTransferSection(section: WorkspaceSection) { return section === "queue" || section === "downloads"; }
 

@@ -41,7 +41,7 @@ export function allOf(parts: readonly MemberExpr[]): MemberExpr | null {
   return !parts.length ? null : parts.length === 1 && parts[0].node !== "and" ? parts[0] : { node: "and", value: [...parts] };
 }
 const sameGroup = (a: WithinGroup, b: WithinGroup) => a.key === b.key && a.value === b.value && a.set_id === b.set_id;
-const isType = (value: string | null): value is ContentType => value === "photos" || value === "videos" || value === "archives" || value === "unidentified";
+const isType = (value: string | null): value is ContentType => value === "photos" || value === "videos" || value === "archives" || value === "nzb" || value === "unidentified";
 
 /** The query for the page of a part. The filters of the list it comes from still apply. */
 export function openedQuery(query: BrowseQuery, part: Part, from: OpenedPart["from"]): BrowseQuery {

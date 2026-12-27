@@ -13,6 +13,7 @@ pub struct GroupCatalogStats {
     pub photos: u64,
     pub videos: u64,
     pub archives: u64,
+    pub nzb: u64,
     pub unidentified: u64,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +104,7 @@ fn file_counts(db: &Connection) -> rusqlite::Result<HashMap<i64, GroupCatalogSta
             0 => stats.photos = files,
             1 => stats.videos = files,
             2 => stats.archives = files,
+            4 => stats.nzb = files,
             _ => stats.unidentified = files,
         }
     }

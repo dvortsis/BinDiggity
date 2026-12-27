@@ -50,7 +50,7 @@ export function HomeView(props: HomeViewProps) {
     <section className="home-hero" aria-labelledby="home-hero-title">
       <div className="hero-copy">
         <h2 id="home-hero-title">No diggity. Just binaries.</h2>
-        <p>Browse your newsgroups as photos, videos and archives. Preview first, then download what you want.</p>
+        <p>Browse your newsgroups as photos, videos, archives and NZB files. Preview first, then download what you want.</p>
         <div className="row-inline hero-actions">
           <button type="button" className="primary-btn" onClick={() => props.onNavigate("discover")}><CompassIcon size={18} />Discover</button>
           <button type="button" onClick={props.onImportNzb}><UploadIcon size={18} />Import NZB</button>

@@ -600,8 +600,8 @@ impl ScopeSize {
     }
 
     /// The files of each content type, by its number in `kind`.
-    pub fn kinds(&self, db: &Connection) -> Result<[u64; 4], ContractError> {
-        let mut kinds = [0; 4];
+    pub fn kinds(&self, db: &Connection) -> Result<[u64; 5], ContractError> {
+        let mut kinds = [0; 5];
         let mut count = db
             .prepare("SELECT file_count FROM group_file_counts WHERE group_id=?1 AND kind=?2")
             .map_err(persistence)?;
@@ -816,7 +816,7 @@ impl PopulationSpec {
         use ContentType::*;
         let types = match self.content_type {
             Some(one) => vec![one],
-            None => vec![Photos, Videos, Archives, Unidentified],
+            None => vec![Photos, Videos, Archives, Nzb, Unidentified],
         };
         let senders = serde_json::to_string(senders).map_err(persistence)?;
         let mut files = Vec::new();

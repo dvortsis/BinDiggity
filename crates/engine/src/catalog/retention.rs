@@ -18,7 +18,7 @@ pub const RETENTION_INTERVAL_SECS: i64 = 86_400;
 const DAY: i64 = 86_400;
 const MAX_KEEP_DAYS: u32 = 36_500;
 /// The highest `file_groups.kind`.
-const LAST_KIND: i64 = 3;
+const LAST_KIND: i64 = 4;
 
 /// How much one step takes, which bounds how long a crawl waits for it.
 #[derive(Clone, Copy, Debug)]
@@ -230,7 +230,7 @@ impl SqliteCatalog {
                         min(post_date_utc),
                         count(*) FILTER (WHERE post_date_utc IS NULL)
                  FROM file_groups
-                 WHERE group_id=?1 AND kind IN (0,1,2,3) AND (post_date_utc<?2 OR post_date_utc IS NULL)",
+                 WHERE group_id=?1 AND kind IN (0,1,2,3,4) AND (post_date_utc<?2 OR post_date_utc IS NULL)",
                 params![group_id.get(), cutoff],
                 |r| {
                     Ok(RetentionPlan {

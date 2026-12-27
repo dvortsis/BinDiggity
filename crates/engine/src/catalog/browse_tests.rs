@@ -404,12 +404,12 @@ fn a_policy_change_or_foreign_cursor_is_refused() {
 /// `file_groups` and its counters must equal the join they replace.
 fn assert_projection(cat: &SqliteCatalog, step: &str) {
     let source = "SELECT * FROM (SELECT DISTINCT ep.group_id,
-            CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END AS kind,
+            CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 WHEN 'nzb' THEN 4 ELSE 3 END AS kind,
             f.file_id,f.post_date_utc
         FROM file_segments s JOIN files f USING(file_id) JOIN article_locations l USING(article_id)
         JOIN numbering_epochs ep USING(epoch_id)
         UNION SELECT ng.group_id,
-            CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+            CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 WHEN 'nzb' THEN 4 ELSE 3 END,
             f.file_id,f.post_date_utc
         FROM nzb_file_groups n JOIN files f USING(file_id) JOIN newsgroups ng USING(group_name)
         WHERE NOT EXISTS(SELECT 1 FROM file_segments s JOIN article_locations l USING(article_id) WHERE s.file_id=f.file_id))";

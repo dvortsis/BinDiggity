@@ -55,6 +55,8 @@ export const LockIcon = icon("M4 8h12v9H4z M6.5 8V6a3.5 3.5 0 0 1 7 0v2 M10 11v3
 export const UnlockIcon = icon("M4 8h12v9H4z M6.5 8V6a3.5 3.5 0 0 1 6.8-1 M10 11v3");
 export const FolderIcon = icon("M2 4h6l2 2h8v10H2z");
 export const ArchiveIcon = icon("M2.5 3h15v4h-15z M4 7v10h12V7 M8 10h4");
+/** A file that says what to download. */
+export const NzbIcon = icon("M4.5 2H11l4.5 4.5V18h-11z M11 2v5h4.5 M10 9.5v5 M7.7 12.3l2.3 2.3 2.3-2.3");
 export const ImageIcon = icon("M2.5 2.5h15v15h-15z M3 14l5-6 4 5 2-2 3 4 M13 6h.2");
 export const VideoIcon = icon("M2 5h10v10H2z M12 8l5.5-3v10L12 12z");
 export const FileIcon = icon("M4.5 2H11l4.5 4.5V18h-11z M11 2v5h4");

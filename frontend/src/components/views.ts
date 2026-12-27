@@ -5,8 +5,8 @@ import { useSyncedPreference, type SyncedPreference } from "./stored";
 
 export const VIEW_LABELS: Record<Presentation, string> = { grid: "Grid", gallery: "Gallery", details: "List (Details)", threaded: "Threaded" };
 export type DefaultViews = Record<ContentType, Presentation>;
-/** An archive has no picture to show, so its facts say more than a tile. */
-export const DEFAULT_VIEWS: DefaultViews = { photos: "grid", videos: "grid", archives: "details", unidentified: "grid" };
+/** An archive or an NZB file has no picture to show, so its facts say more than a tile. */
+export const DEFAULT_VIEWS: DefaultViews = { photos: "grid", videos: "grid", archives: "details", nzb: "details", unidentified: "grid" };
 
 const isView = (value: unknown): value is Presentation => typeof value === "string" && Object.hasOwn(VIEW_LABELS, value);
 /** The one view that every kind of file had before each got its own. */
@@ -15,8 +15,8 @@ export function readViews(value: unknown): DefaultViews {
   const saved = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
   let old: string | null = null;
   if (!value) try { old = localStorage.getItem(OLD_KEY); } catch { /* Storage may be disabled. */ }
-  const pick = (type: ContentType) => isView(saved[type]) ? saved[type] : isView(old) && type !== "archives" ? old : DEFAULT_VIEWS[type];
-  return { photos: pick("photos"), videos: pick("videos"), archives: pick("archives"), unidentified: pick("unidentified") };
+  const pick = (type: ContentType) => isView(saved[type]) ? saved[type] : isView(old) && type !== "archives" && type !== "nzb" ? old : DEFAULT_VIEWS[type];
+  return { photos: pick("photos"), videos: pick("videos"), archives: pick("archives"), nzb: pick("nzb"), unidentified: pick("unidentified") };
 }
 
 const PREFERENCE: SyncedPreference<DefaultViews> = { server: "default_views", local: "bindiggity.defaultViews", read: readViews,

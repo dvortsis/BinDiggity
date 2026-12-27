@@ -50,7 +50,7 @@ pub(super) const MATCH_MULTIPART_SUBJECT: &str =
 /// `file_groups` rows for one file and article, as the segment trigger writes them.
 const GROUPS_OF_SEGMENT: &str = "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
     SELECT DISTINCT ep.group_id,
-           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 WHEN 'nzb' THEN 4 ELSE 3 END,
            f.file_id,f.post_date_utc
     FROM article_locations l CROSS JOIN numbering_epochs ep ON ep.epoch_id=l.epoch_id
     CROSS JOIN files f ON f.file_id=?1
@@ -60,7 +60,7 @@ const GROUPS_OF_SEGMENT: &str = "INSERT INTO file_groups(group_id,kind,file_id,p
 /// The same for a new location of a stored article, as the location trigger writes them.
 const GROUPS_OF_LOCATION: &str = "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
     SELECT DISTINCT ?2,
-           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 ELSE 3 END,
+           CASE f.content_type WHEN 'photos' THEN 0 WHEN 'videos' THEN 1 WHEN 'archives' THEN 2 WHEN 'nzb' THEN 4 ELSE 3 END,
            f.file_id,f.post_date_utc
     FROM file_segments s CROSS JOIN files f ON f.file_id=s.file_id
     WHERE s.article_id=?1 AND NOT EXISTS (

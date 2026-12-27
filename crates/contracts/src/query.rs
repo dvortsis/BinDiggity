@@ -10,6 +10,8 @@ pub enum ContentType {
     Videos,
     Archives,
     Unidentified,
+    /// NZB files, which counted as archives before.
+    Nzb,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -136,7 +138,7 @@ impl AttributeKey {
         );
         self.is_media()
             && match content_type {
-                ContentType::Archives => true,
+                ContentType::Archives | ContentType::Nzb => true,
                 ContentType::Photos => !still_image,
                 ContentType::Videos | ContentType::Unidentified => false,
             }

@@ -41,7 +41,7 @@ function validGate(expr: unknown, depth = 0): boolean {
 export function readSavedQuery(json: string): QueryAst {
   const raw: unknown = JSON.parse(json);
   if (!record(raw) || raw.semantic_version !== 1) throw new Error("Unsupported saved query version.");
-  if (typeof raw.content_type !== "string" || !["photos", "videos", "archives", "unidentified"].includes(raw.content_type)) {
+  if (typeof raw.content_type !== "string" || !["photos", "videos", "archives", "nzb", "unidentified"].includes(raw.content_type)) {
     throw new Error("Invalid saved content type.");
   }
   const defaults = buildDefaultQueryAst(raw.content_type as ContentType);

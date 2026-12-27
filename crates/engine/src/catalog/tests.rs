@@ -113,6 +113,7 @@ fn directory_search_aggregates_servers_and_uses_only_local_observations() {
             photos: 2,
             videos: 0,
             archives: 0,
+            nzb: 0,
             unidentified: 0
         })
     );
@@ -647,7 +648,7 @@ fn schema_five_upgrades_existing_searches_in_place() {
     );
     assert_eq!(
         count(&catalog, "SELECT max(version) FROM schema_migrations"),
-        21
+        22
     );
     drop(catalog);
     std::fs::remove_dir_all(base).unwrap();
@@ -710,7 +711,7 @@ fn an_upgrade_that_cannot_finish_changes_nothing() {
     let catalog = SqliteCatalog::open(&path).unwrap();
     assert!(count(&catalog, "PRAGMA foreign_keys") == 1);
     let new = state(&catalog.lock().unwrap().conn);
-    assert_eq!((new.0, &new.2), (21, &old.2));
+    assert_eq!((new.0, &new.2), (22, &old.2));
     drop(catalog);
     std::fs::remove_dir_all(base).unwrap();
 }

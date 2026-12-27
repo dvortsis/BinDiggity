@@ -115,7 +115,7 @@ pub(crate) fn likely_companions(
         .map_err(persistence)?;
     for key in keys(evidence) {
         // An archive and the pictures or text files beside it are in different sets.
-        for kind in ["photos", "videos", "archives", "unidentified"] {
+        for kind in ["photos", "videos", "archives", "nzb", "unidentified"] {
             let key = hash(&stored_key(kind, &key));
             let rows = by_key
                 .query_map(params![key, file.get(), PER_KEY], read_file)
@@ -591,6 +591,126 @@ impl Regrouping<'_> {
             self.changed = true;
         }
         Ok(())
+    }
+}
+
+/// Keeps the sets right while files change their type. Sets hold files of one type.
+pub(super) struct Retyping<'a> {
+    work: Regrouping<'a>,
+    old: &'static str,
+    new: &'static str,
+    /// Files up to this ID have been grouped. The others come up by themselves.
+    grouped: i64,
+}
+
+impl<'a> Retyping<'a> {
+    pub fn new(
+        tx: &'a Transaction<'a>,
+        revision: i64,
+        old: &'static str,
+        new: &'static str,
+    ) -> Result<Self, ContractError> {
+        let grouped = tx
+            .query_row("SELECT after_file_id FROM grouping_progress", [], |r| {
+                r.get(0)
+            })
+            .map_err(persistence)?;
+        Ok(Self {
+            work: Regrouping::new(tx, revision),
+            old,
+            new,
+            grouped,
+        })
+    }
+
+    /// The sets of this type that keep the file, because the user worked with them.
+    pub fn user_sets_of(tx: &Connection, kind: &str, file: i64) -> rusqlite::Result<Vec<i64>> {
+        let places = places(tx, kind, FileId(file))?.into_iter();
+        Ok(places
+            .filter(|p| p.fixed || p.key.is_none())
+            .map(|p| p.set)
+            .collect())
+    }
+
+    /// Gives a set the new type. All its files have to change with it.
+    pub fn change_set(&mut self, set: i64) -> Result<(), ContractError> {
+        let tx = self.work.tx;
+        tx.execute(
+            "UPDATE sets SET content_type=?2 WHERE set_id=?1",
+            params![set, self.new],
+        )
+        .map_err(persistence)?;
+        let key: Option<String> = tx
+            .query_row(
+                "SELECT group_key FROM set_group_keys WHERE set_id=?1",
+                [set],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)?;
+        if let Some(key) = key.and_then(|key| parse_stored_key(self.old, &key)) {
+            // New files may have made a set with this key already. Then this one goes on as a
+            // set that was made by hand.
+            let stored = stored_key(self.new, &key);
+            let taken = stored_set(tx, &stored).map_err(persistence)?.is_some();
+            let stored = if taken {
+                format!("manual:{set}")
+            } else {
+                stored
+            };
+            tx.execute(
+                "UPDATE set_group_keys SET group_key=?2 WHERE set_id=?1",
+                params![set, stored],
+            )
+            .map_err(persistence)?;
+        }
+        self.work.changed = true;
+        Ok(())
+    }
+
+    /// Before the file changes: takes it out of the sets that were found automatically.
+    pub fn leave(&mut self, file: i64) -> Result<(), ContractError> {
+        let tx = self.work.tx;
+        for place in places(tx, self.old, FileId(file)).map_err(persistence)? {
+            if let Some(key) = place.key.filter(|_| !place.fixed) {
+                self.work.remove_membership(place.membership)?;
+                self.work.waiting.insert((self.old.to_owned(), key));
+            }
+        }
+        forget_files(tx, &file.to_string())?;
+        // What the user took out of a set stays out of the one that takes its place.
+        tx.execute(
+            "UPDATE OR REPLACE grouping_rejections
+             SET group_key=?3||substr(group_key,length(?2)+1)
+             WHERE file_id=?1 AND substr(group_key,1,length(?2)+1)=?2||':'",
+            params![file, self.old, self.new],
+        )
+        .map_err(persistence)?;
+        Ok(())
+    }
+
+    /// After the file has changed: it may belong to a set of its new type.
+    pub fn arrive(&mut self, file: i64) -> Result<(), ContractError> {
+        if file > self.grouped {
+            return Ok(());
+        }
+        let Some((id, kind, evidence)) = file_evidence(self.work.tx, FileId(file))? else {
+            return Ok(());
+        };
+        for key in keys(&evidence) {
+            self.work
+                .tx
+                .prepare_cached("INSERT OR IGNORE INTO grouping_keys(key,file_id) VALUES(?,?)")
+                .and_then(|mut q| q.execute(params![hash(&stored_key(&kind, &key)), id.get()]))
+                .map_err(persistence)?;
+            self.work.waiting.insert((kind.clone(), key));
+        }
+        Ok(())
+    }
+
+    /// Works out the sets again that lost or can take files.
+    pub fn finish(mut self) -> Result<(), ContractError> {
+        self.work.finish()
     }
 }
 

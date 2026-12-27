@@ -64,7 +64,7 @@ fn read_files(
             .ok_or_else(|| invalid("some of these files are no longer in the catalog"))?;
         if kind.get_or_insert_with(|| found.clone()) != &found {
             return Err(invalid(
-                "a set holds files of one kind: photos, videos, archives or other files",
+                "a set holds files of one kind: photos, videos, archives, NZB files or other files",
             ));
         }
         files.insert(id, evidence);

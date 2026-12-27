@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const BACKUPS_DIR: &str = "backups";
 const TIER_A_FORMAT_VERSION: u32 = 1;
-const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 21;
+const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 22;
+/// From this version on, NZB files have a type of their own.
+const NZB_TYPE_SCHEMA_VERSION: i64 = 22;
 const BACKUP_PAGES_PER_STEP: i32 = 256;
 const MAX_BACKUP_BUSY_RETRIES: u32 = 2_000;
 pub(super) const MAX_TIER_A_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
@@ -1308,6 +1310,27 @@ fn target_exists(conn: &Connection, kind: &str, id: i64) -> rusqlite::Result<boo
     conn.query_row(sql, [id], |r| r.get(0))
 }
 
+/// NZB files counted as archives when this backup was made.
+fn cover_nzb_files(bundle: &mut TierABundle) {
+    let searches = bundle.saved_searches.iter_mut();
+    let scopes = bundle.virtual_scopes.iter_mut();
+    for json in
+        (searches.map(|s| &mut s.query_ast_json)).chain(scopes.map(|s| &mut s.query_ast_json))
+    {
+        if let Some(new) = crate::catalog::update_search(json) {
+            *json = new;
+        }
+    }
+    for entry in &mut bundle.watches {
+        crate::catalog::update_ast(&mut entry.watch.query_ast);
+    }
+    for json in (bundle.policy_rules.iter_mut()).filter_map(|r| r.predicate_json.as_mut()) {
+        if let Some(new) = crate::catalog::update_rule(json) {
+            *json = new;
+        }
+    }
+}
+
 pub fn restore_tier_a_bundle(
     catalog: &SqliteCatalog,
     bundle_json: &str,
@@ -1315,8 +1338,11 @@ pub fn restore_tier_a_bundle(
     if bundle_json.len() > MAX_TIER_A_BUNDLE_BYTES {
         return Err(invalid_bundle("bundle exceeds size limit"));
     }
-    let bundle: TierABundle = serde_json::from_str(bundle_json).map_err(invalid_bundle)?;
+    let mut bundle: TierABundle = serde_json::from_str(bundle_json).map_err(invalid_bundle)?;
     validate_bundle(&bundle)?;
+    if bundle.schema_version < NZB_TYPE_SCHEMA_VERSION {
+        cover_nzb_files(&mut bundle);
+    }
 
     let mut handle = catalog.lock()?;
     let tx = handle
@@ -1601,7 +1627,7 @@ mod tests {
         let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_b");
         assert_eq!(receipt.rel_path, rel_path);
-        assert_eq!(receipt.schema_version, 21);
+        assert_eq!(receipt.schema_version, 22);
         assert!(rel_path.starts_with("catalog-tier-b-") && rel_path.ends_with(".sqlite"));
 
         let backups = root.path().join("backups");
@@ -1648,6 +1674,31 @@ mod tests {
         let receipts = list_backup_receipts(&catalog).unwrap();
         assert_eq!(receipts.len(), 2);
         assert_eq!(receipts[0].receipt_id, second.receipt_id, "newest first");
+    }
+
+    #[test]
+    fn a_settings_backup_from_before_the_nzb_type_goes_on_to_cover_nzb_files() {
+        let (root, catalog) = open_root("lifecycle_nzb");
+        let archives =
+            r#"{"node":"leaf","value":{"op":"eq","field":"content_type","value":"archives"}}"#;
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "INSERT INTO policy_rules(axis,target_kind,predicate_json) VALUES('protect','predicate',?1)",
+                [archives],
+            )
+            .unwrap();
+        let (_, bundle) = create_tier_a_backup(&root, &catalog).unwrap();
+        for (version, nzb) in [(21, 1), (22, 0)] {
+            let (_root, target) = open_root("lifecycle_nzb_target");
+            let mut json: serde_json::Value = serde_json::from_str(&bundle).unwrap();
+            json["schema_version"] = version.into();
+            restore_tier_a_bundle(&target, &json.to_string()).unwrap();
+            let rules = "SELECT count(*) FROM policy_rules WHERE predicate_json LIKE '%nzb%'";
+            assert_eq!(count(&target, rules), nzb);
+        }
     }
 
     #[test]
@@ -1924,7 +1975,7 @@ mod tests {
 
         let value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
         assert_eq!(value["format_version"], 1);
-        assert_eq!(value["schema_version"], 21);
+        assert_eq!(value["schema_version"], 22);
         let endpoint = &value["provider_endpoints"][0];
         assert_eq!(endpoint["host"], "127.0.0.1");
         let mut keys: Vec<_> = endpoint.as_object().unwrap().keys().cloned().collect();

@@ -127,7 +127,7 @@ function auditControls(scope: Element) {
 }
 
 const sections = ["Home", "Discover", "Groups", "Saved views", "Queue", "Downloads", "Rules", "Settings"];
-const librarySections = ["Photos", "Videos", "Archives"];
+const librarySections = ["Photos", "Videos", "Archives", "NZB"];
 const pageTitles: Record<string, string> = { Rules: "Rules & review" };
 const subtabs: Record<string, string[]> = {
   Downloads: ["Local copies", "NZB", "Cache", "Presets", "History"],
@@ -217,13 +217,13 @@ describe("PRD-011 / AID-037 workspace accessibility", () => {
 
   it.each([
     ["ArrowRight", "Photos", "Videos"], ["ArrowRight", "Videos", "Archives"],
-    ["ArrowRight", "Archives", "Unidentified"], ["ArrowLeft", "Unidentified", "Archives"],
+    ["ArrowRight", "Archives", "NZB"], ["ArrowRight", "NZB", "Unidentified"], ["ArrowLeft", "Unidentified", "NZB"],
     ["Home", "Archives", "Photos"], ["End", "Videos", "Unidentified"],
   ])("%s from %s focuses and selects %s", async (key, from, to) => {
     await mount();
     const list = host.querySelector('[role="tablist"]')!;
     const tabs = [...list.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    expect(tabs.map(tab => tab.textContent)).toEqual(["Photos", "Videos", "Archives", "Unidentified"]);
+    expect(tabs.map(tab => tab.textContent)).toEqual(["Photos", "Videos", "Archives", "NZB", "Unidentified"]);
     const start = tabs.find(tab => tab.textContent === from)!;
     await act(async () => start.click());
     start.focus();

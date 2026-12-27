@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ImageIcon, VideoIcon, ArchiveIcon, FileIcon, GridIcon, ListIcon, GalleryIcon, ThreadedIcon, FilterIcon, LayersIcon,
-  UserIcon, CountsIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon, RefreshIcon } from "./Icons";
+  UserIcon, CountsIcon, CalendarIcon, DatabaseIcon, GroupsIcon, ChevronDownIcon, ChevronUpIcon, PanelRightIcon, BookmarkIcon, CloseIcon, SortIcon, SlidersIcon, RefreshIcon, NzbIcon } from "./Icons";
 import type { ViewRefresh } from "./viewRefresh";
 import type { ApiClient } from "../api";
 import { type AttributeKey, type ContentType, type HierarchyGroup, type MemberExpr,
@@ -19,7 +19,7 @@ import { SortEditor, sortDescription, sortSummary } from "./SortEditor";
 import { describeTextFilter, TextFilters, useTextFilterDrafts } from "./TextFilters";
 import { readFilter } from "./filterSyntax";
 import { describeSender, SenderFilter } from "./SenderFilter";
-import { formatBytes, formatDay, typeCount, type CountsState } from "./format";
+import { formatBytes, formatDay, typeCount, type CountsState, TYPE_NAMES } from "./format";
 import { ValueName } from "./GroupName";
 
 export interface BrowseQuery {
@@ -40,9 +40,9 @@ export function clearBrowseFilters(query: BrowseQuery): BrowseQuery {
     member_selector: allOf(opened?.parts ?? []), set_gate: null, hide_known_incomplete: false, include_singletons_in_sets: true } };
 }
 
-export const contentTypes: readonly ContentType[] = ["photos", "videos", "archives", "unidentified"];
+export const contentTypes: readonly ContentType[] = ["photos", "videos", "archives", "nzb", "unidentified"];
 export const titleCase = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
-const CONTENT_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
+const CONTENT_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, nzb: NzbIcon, unidentified: FileIcon };
 export function ContentTabs({ value, onChange, counts, countsState }: {
   value: ContentType; onChange: (value: ContentType) => void; counts?: Partial<Record<ContentType, number>>; countsState?: CountsState;
 }) {
@@ -57,7 +57,7 @@ export function ContentTabs({ value, onChange, counts, countsState }: {
         e.preventDefault();
         const next = contentTypes[(step + contentTypes.length) % contentTypes.length];
         onChange(next); document.getElementById("tab-" + next)?.focus();
-      }}><Icon size={18} />{titleCase(type)}{count !== null &&
+      }}><Icon size={18} />{TYPE_NAMES[type]}{count !== null &&
         <span className="tab-count item-count" title={countsState && countsState !== "about" ? "Counting…" : undefined}>{count}</span>}</button>; })}
   </div>;
 }
@@ -100,7 +100,7 @@ function describeSetGate(gate: SetGateExpr): string {
 /** The current search in one line, for places where it is about to be saved. */
 export function describeSearch({ ast, phrase, branch, within }: BrowseQuery): string {
   const scope = { followed_groups: "followed groups", group: "one group", virtual_groups: "chosen groups", set: "one set" }[ast.scope.scope];
-  return [titleCase(ast.content_type) + " in " + scope, phrase.trim() && `“${phrase.trim()}”`,
+  return [TYPE_NAMES[ast.content_type] + " in " + scope, phrase.trim() && `“${phrase.trim()}”`,
     ...(ast.member_selector?.node === "and" ? ast.member_selector.value : ast.member_selector ? [ast.member_selector] : []).map(describe),
     branch && describe(branch), ...(within ?? []).map(group => `${GROUP_LABELS[group.key]} is ${group.label}`), ast.set_gate && describeSetGate(ast.set_gate), ast.hide_known_incomplete && "Incomplete files hidden"].filter(Boolean).join(" · ");
 }
@@ -399,7 +399,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
 
   if (toolbar?.collapsed) return toolbar.top && createPortal(<div className="icon-menus" role="group" aria-label="Browse controls">
     {showContentTabs && <IconMenu label="Content type" icon={<ContentIcon />}><MenuChoices label="Content type" value={ast.content_type} onChange={chooseContentType}
-      choices={contentTypes.map(id => ({ id, label: titleCase(id), icon: CONTENT_ICONS[id], count: typeCount(contentTypeCounts?.[id], countsState) }))} /></IconMenu>}
+      choices={contentTypes.map(id => ({ id, label: TYPE_NAMES[id], icon: CONTENT_ICONS[id], count: typeCount(contentTypeCounts?.[id], countsState) }))} /></IconMenu>}
     <IconMenu label="View" icon={<ViewIcon />}><MenuChoices label="Presentation" value={presentation} choices={PRESENTATIONS} onChange={onPresentationChange} />
       {pageSize}{viewOptions}</IconMenu>
     <IconMenu label="Filters" className="filter-popover" icon={<FilterIcon />} count={filterCount} active={chips}>

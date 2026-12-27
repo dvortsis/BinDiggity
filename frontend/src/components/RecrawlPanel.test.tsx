@@ -61,7 +61,7 @@ it("shows what was read from each provider and what is missing, without asking t
 });
 
 it("follows a recrawl while it runs", async () => {
-  const outcome = { headers: 500, parts: 3, identified: 0, photos: 12, videos: 0, archives: 0, unidentified: 0 };
+  const outcome = { headers: 500, parts: 3, identified: 0, photos: 12, videos: 0, archives: 0, nzb: 0, unidentified: 0 };
   const recrawl = (state: string, found = outcome) =>
     ({ providers: [{ ...part, last_recrawl: { job_id: "9", state, updated_at_utc: Date.now() / 1000, outcome: found } }] });
   const read = vi.spyOn(client, "groupCoverage").mockResolvedValue(recrawl("running"));

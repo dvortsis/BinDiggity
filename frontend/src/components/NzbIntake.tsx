@@ -3,7 +3,7 @@ import { type ApiClient, errorText } from "../api";
 import type { ContentType, DecimalId, NzbDocument, NzbNewsgroup, NzbPreviewDto } from "../contracts";
 import { UploadIcon } from "./Icons";
 import { readNzbFile } from "./NzbExchange";
-import { formatBytes } from "./format";
+import { formatBytes, typeWords } from "./format";
 import { off } from "./tip";
 
 /** The most files one drop or one choice adds. */
@@ -175,7 +175,7 @@ function PreviewDetails({ entry, preview }: { entry: NzbEntry; preview: NzbPrevi
           {preview.files.slice(0, MAX_PREVIEW_ROWS).map((f, idx) => (
             <tr key={`${idx}:${f.subject}`}>
               <td>{f.filename ?? f.subject}{f.filename && f.filename !== f.subject && <small className="stacked-label">{f.subject}</small>}</td>
-              <td>{f.content_type}</td>
+              <td>{typeWords(f.content_type)}</td>
               <td>{f.groups.join(", ")}</td>
               <td>{f.segment_count}</td>
               <td>{f.declared_bytes === null ? "Unknown" : formatBytes(f.declared_bytes)}</td>

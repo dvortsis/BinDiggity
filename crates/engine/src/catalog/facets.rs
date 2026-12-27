@@ -335,7 +335,8 @@ impl FacetQueryRequest {
             return Ok(None);
         }
         use ContentType::*;
-        let types = [Photos, Videos, Archives, Unidentified];
+        // In the order of their numbers in `kind`.
+        let types = [Photos, Videos, Archives, Unidentified, Nzb];
         let mut buckets: Vec<_> = (types.into_iter().zip(size.kinds(db)?))
             .map(|(ty, files)| FacetBucket {
                 file_count: files,
@@ -388,6 +389,7 @@ impl FacetQueryRequest {
             // Browse has a tab for each type, including tabs with zero matches.
             for ty in [
                 ContentType::Archives,
+                ContentType::Nzb,
                 ContentType::Photos,
                 ContentType::Unidentified,
                 ContentType::Videos,

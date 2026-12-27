@@ -1,4 +1,4 @@
-import type { TotalSizeDto } from "../contracts";
+import type { ContentType, TotalSizeDto } from "../contracts";
 
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
 
@@ -72,3 +72,8 @@ export function shortCount(count: number): string {
 export function plural(count: number, one: string, many = one + "s"): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
+
+/** The content types as titles. */
+export const TYPE_NAMES: Record<ContentType, string> = { photos: "Photos", videos: "Videos", archives: "Archives", nzb: "NZB", unidentified: "Unidentified" };
+/** The same inside a sentence, such as "12 NZB files". */
+export const typeWords = (type: ContentType) => type === "nzb" ? "NZB files" : type;

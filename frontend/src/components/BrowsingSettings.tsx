@@ -1,5 +1,6 @@
+import { TYPE_NAMES } from "./format";
 import type { ContentType, Presentation } from "../contracts";
-import { contentTypes, titleCase } from "./BrowseQueryControls";
+import { contentTypes } from "./BrowseQueryControls";
 import { DEFAULT_CLICKS, FILE_CLICKS, SET_CLICKS, type ClickActions } from "./clickActions";
 import { DEFAULT_VIEWS, VIEW_LABELS, type DefaultViews } from "./views";
 import { off } from "./tip";
@@ -18,7 +19,7 @@ export function BrowsingSettings({ clicks, onChange, views, onViewsChange }: {
   const sameClicks = JSON.stringify(clicks) === JSON.stringify(DEFAULT_CLICKS);
   return <div className="settings-stack"><section className="panel"><h2>Default views</h2>
     <p className="panel-lead">Another view that you pick while you browse is remembered here.</p>
-    <div className="form-grid">{contentTypes.map((type: ContentType) => <label key={type} className="field">{titleCase(type)}
+    <div className="form-grid">{contentTypes.map((type: ContentType) => <label key={type} className="field">{TYPE_NAMES[type]}
       <select value={views[type]} onChange={e => onViewsChange({ ...views, [type]: e.target.value as Presentation })}>
         {Object.entries(VIEW_LABELS).map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>)}</div>
     <div className="form-actions"><button type="button" disabled={sameViews} {...off(sameViews && "These are the standard views already")} onClick={() => onViewsChange(DEFAULT_VIEWS)}>Reset views</button></div>

@@ -178,10 +178,10 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
       if (signal?.aborted) return true;
       const facet = result.facets.find(group => group.dimension === "content_type");
       if (facet) {
-        const next = { photos: 0, videos: 0, archives: 0, unidentified: 0 };
+        const next = { photos: 0, videos: 0, archives: 0, nzb: 0, unidentified: 0 };
         for (const bucket of facet.buckets) {
           const type = bucket.value;
-          if (type === "photos" || type === "videos" || type === "archives" || type === "unidentified") next[type] = bucket.file_count;
+          if (type === "photos" || type === "videos" || type === "archives" || type === "nzb" || type === "unidentified") next[type] = bucket.file_count;
         }
         const state = !result.pending ? undefined : isNarrowed(query) ? "newest" : "about";
         // Counts of a part must not take the place of complete ones.

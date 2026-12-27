@@ -109,6 +109,7 @@ fn content_name(t: ContentType) -> &'static str {
         ContentType::Photos => "photos",
         ContentType::Videos => "videos",
         ContentType::Archives => "archives",
+        ContentType::Nzb => "nzb",
         ContentType::Unidentified => "unidentified",
     }
 }

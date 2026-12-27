@@ -12,7 +12,7 @@ import { inventoryResponse, ReadStatus, SectionTabs, useResource } from "./Works
 import { validTargetId } from "./WorkflowViews";
 import { off } from "./tip";
 
-const CONTENT_TYPES: readonly ContentType[] = ["photos", "videos", "archives", "unidentified"];
+const CONTENT_TYPES: readonly ContentType[] = ["photos", "videos", "archives", "nzb", "unidentified"];
 const tabs = ["Rules", "Hidden files", "Decision history"] as const;
 const axes = ["hide", "block", "protect", "auto_delete"] as const;
 type Axis = typeof axes[number];
@@ -29,7 +29,7 @@ const actionOf = (axis: string) => axes.find(a => a === axis);
 const targets = { sender: "Files from a sender", subject: "Files with words in the subject", group: "Files in a newsgroup", extension: "Files with an extension",
   content_type: "Files of a type", size: "Files of a size", completeness: "Files by completeness", logical_file: "One file", real_set: "One set, by ID",
   predicate: "Custom conditions (JSON)" };
-const choices = { content_type: { photos: "Photos", videos: "Videos", archives: "Archives", unidentified: "Unidentified" },
+const choices = { content_type: { photos: "Photos", videos: "Videos", archives: "Archives", nzb: "NZB files", unidentified: "Unidentified" },
   completeness: { structurally_complete: "Complete", known_incomplete: "Incomplete", unknown: "Unknown" } };
 type Target = keyof typeof targets;
 const FIELD_NAMES: Record<string, string> = { group_name: "newsgroup", content_type: "type", size_bytes: "size", post_date_utc: "date", filename: "file name", set_tag: "set tag" };
@@ -50,7 +50,7 @@ function describe(expr: MemberExpr): string {
     case "matches": return `${field} matches “${p.value}”`;
     case "eq": {
       const known: Record<string, string> | undefined = p.field === "content_type" || p.field === "completeness" ? choices[p.field] : undefined;
-      return `${field} is ${known?.[p.value]?.toLowerCase() ?? `“${p.value}”`}`;
+      return `${field} is ${known?.[p.value]?.replace(/^[A-Z](?=[a-z])/, first => first.toLowerCase()) ?? `“${p.value}”`}`;
     }
     case "none_in_collection": return `${field} is not “${p.value}”`;
     case "gte_i64": return `${field} is at least ${amount(p.value)}`;
