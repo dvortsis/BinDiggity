@@ -8,6 +8,7 @@ import { formatUtc } from "./format";
 import { CrawlSize, dayStart, wholeNumber } from "./GroupCrawl";
 import { RefreshIcon } from "./Icons";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
+import { ProgressBar } from "./ProgressBar";
 
 interface Props {
   client: ApiClient;
@@ -134,7 +135,7 @@ function Coverage({ name, part }: { name: string; part?: ProviderCoverageDto }) 
     : `Last recrawl ${relativeAge(last.updated_at_utc)}${last.state === "succeeded" ? "" : `, ${last.state}`}`, finds].filter(Boolean).join(": ");
   return <>
     {part.listed > 0 ? <>
-      <progress value={part.read + part.removed} max={part.listed} aria-label={`Read from ${name}`} />
+      <ProgressBar value={part.read + part.removed} max={part.listed} state="done" label={`Read from ${name}`} />
       <p><b>{share(part.read, part.listed)}%</b> read: {part.read.toLocaleString()} of {part.listed.toLocaleString()} headers</p>
       {REST.some(([key]) => part[key] > 0) &&
         <p className="muted">{REST.filter(([key]) => part[key] > 0).map(([key, text]) => `${part[key].toLocaleString()} ${text}`).join(", ")}</p>}

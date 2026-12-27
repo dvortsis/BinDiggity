@@ -5,6 +5,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes } from "./format";
 import { useResource } from "./WorkspacePanels";
 import { Skeleton } from "./Skeleton";
+import { ProgressBar } from "./ProgressBar";
 
 const POLL_MS = 1500;
 const PHASES: Record<CompactProgressDto["phase"], string> = {
@@ -91,7 +92,7 @@ export function CompactPanel({ client, freeSpace, onFinished }: {
     </dl>}
     {running && <div className="compact-progress">
       <div><span>{label}</span></div>
-      <progress max={100} value={running.percent} aria-label="Compacting the catalog" />
+      <ProgressBar value={running.percent} label="Compacting the catalog" />
       <small>Crawls, downloads and changes wait. Browsing keeps working.</small>
       <div className="form-actions">
         <button type="button" disabled={running.cancelling || cancelling || running.phase === "switching"} onClick={() => void cancel()}>Cancel</button>

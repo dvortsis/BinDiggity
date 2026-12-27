@@ -20,6 +20,7 @@ import { describeTextFilter, TextFilters, useTextFilterDrafts } from "./TextFilt
 import { readFilter } from "./filterSyntax";
 import { describeSender, SenderFilter } from "./SenderFilter";
 import { formatBytes, formatDay, typeCount, type CountsState } from "./format";
+import { ValueName } from "./GroupName";
 
 export interface BrowseQuery {
   ast: QueryAst;
@@ -388,7 +389,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
         <button type="button" aria-label={"Remove " + words} title="Remove" onClick={remove}><CloseIcon size={14} /></button></span>;
     })}
     {within.map(group => <button type="button" className="chip" key={group.key} aria-label={`Remove ${GROUP_LABELS[group.key]} is ${group.label}`}
-      onClick={() => onQueryChange({ ...query, within: query.within!.filter(other => other !== group) })}>{GROUP_LABELS[group.key]} is {group.label} <CloseIcon size={14} /></button>)}
+      onClick={() => onQueryChange({ ...query, within: query.within!.filter(other => other !== group) })}>{GROUP_LABELS[group.key]} is <ValueName>{group.label}</ValueName> <CloseIcon size={14} /></button>)}
     {ast.hide_known_incomplete && <button type="button" className="chip" aria-label="Show incomplete files again" onClick={() => update({ hide_known_incomplete: false })}>Incomplete files hidden <CloseIcon size={14} /></button>}
     {ast.set_gate && !ownSets && <button type="button" className="chip" onClick={() => update({ set_gate: null })} aria-label={"Remove set filter: " + describeSetGate(ast.set_gate)}>{describeSetGate(ast.set_gate)} <CloseIcon size={14} /></button>}
     {!ast.include_singletons_in_sets && !ownSets && <button type="button" className="chip" aria-label="Include files that belong to no sequence" onClick={() => update({ include_singletons_in_sets: true })}>Only sequences <CloseIcon size={14} /></button>}

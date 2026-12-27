@@ -1,20 +1,21 @@
-import type { ReactNode } from "react";
+import type { ComponentType, ReactNode } from "react";
 import type { DecimalId, GroupScheduleDto, NewsgroupDto, ProviderDto } from "../contracts";
-import { crawledBackTo, readBackText } from "./CrawlRefresh";
+import type { SourceReach } from "./CrawlRefresh";
 import { relativeAge } from "./FileDetails";
-import { plural } from "./format";
-import { formatHeaderCount, groupDescription } from "./GroupHead";
+import { plural, shortCount } from "./format";
+import { groupDescription } from "./GroupHead";
+import { GroupName } from "./GroupName";
 import { FILE_KINDS, type GroupCrawlState } from "./groupCrawlState";
-import { AlertIcon, ArchiveIcon, FileIcon, ImageIcon, VideoIcon } from "./Icons";
+import { AlertIcon, ArchiveIcon, CalendarIcon, CheckIcon, ClockIcon, DatabaseIcon, FileIcon, ImageIcon, PauseIcon, PointerIcon, VideoIcon } from "./Icons";
+import { ProgressBar, type ProgressState } from "./ProgressBar";
+import { tip } from "./tip";
 
 const KIND_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, unidentified: FileIcon };
-const short = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const KIND_NAMES = { photos: ["photo", "photos"], videos: ["video", "videos"], archives: ["archive", "archives"], unidentified: ["other file", "other files"] } as const;
+const BRIEF_ICONS = { manual: PointerIcon, clock: ClockIcon, hold: PauseIcon };
 /** How much each row says: one line, the usual, or everything. */
 export const GROUP_DETAIL = { compact: "Compact", standard: "Standard", detailed: "Detailed" } as const;
 export type GroupDetail = keyof typeof GROUP_DETAIL;
-/** Every large count in the same way, so that a row can be compared at a glance. The exact number is its hint, and in the most detailed view. */
-const fileCount = (count: number) => count < 10_000 ? count.toLocaleString() : short.format(count);
 
 interface Props {
   group: NewsgroupDto;
@@ -32,62 +33,127 @@ interface Props {
   children?: ReactNode;
 }
 
-/** One newsgroup: what it is, how its crawls stand and what it holds, each in its own column. A click on it opens its files. */
+/** One newsgroup: what it is, how far it is read and what it holds, each in its own column. A click on it opens its files. */
 export function GroupRow({ group, providers, place, state, detail, plan, onBrowse, onRetry, retrying, children }: Props) {
   const carriers = (id: DecimalId) => group.endpoint_ids?.includes(id);
   const names = providers?.filter(p => carriers(p.endpoint_id)).map(p => p.name) ?? [];
-  const size = group.estimated_articles;
-  const description = detail === "detailed" && groupDescription(group);
+  const own = groupDescription(group);
+  const description = detail === "detailed" && own;
   // The most detailed view has a line for each account.
-  const origin = detail !== "compact" && [names.length > 0 && !(detail === "detailed" && plan) && names.join(", "), size != null && `${formatHeaderCount(size)} headers`].filter(Boolean).join(" · ");
-  return <div className="group-main">
+  const origin = detail !== "compact" && !(detail === "detailed" && plan) && names.join(", ");
+  return <div className="group-main" onClick={event => {
+    // Its name is the button, and lies over the rest except for what has a tooltip.
+    if (event.target instanceof Element && !event.target.closest("button, a, input")) onBrowse?.();
+  }}>
     <div className="group-identity">
-      <div className="group-name">{place !== undefined && <span className="group-place" title="Place in the crawl order">{place}</span>}
-        {onBrowse ? <button type="button" className="link-button group-open" title="Browse this newsgroup" onClick={onBrowse}><span className="visually-hidden">Browse </span>{group.group_name}</button>
-          : <strong>{group.group_name}</strong>}
-        {!group.followed && <span className="badge">Not followed</span>}</div>
+      <div className="group-name">{place !== undefined && <span className="group-place" title={tip(["Place in the crawl order", place], "Set order… changes it")}>{place}</span>}
+        {onBrowse ? <button type="button" className="link-button group-open" onClick={onBrowse}><span className="visually-hidden">Browse </span>
+          <GroupName name={group.group_name} more={[own, "Click to browse its files"]} /></button>
+          : <strong><GroupName name={group.group_name} /></strong>}
+        {!group.followed && <span className="badge" title="It is not crawled, and its files are not in Discover">Not followed</span>}</div>
       {description && <p className="group-description">{description}</p>}
-      {origin && <p className="group-origin">{origin}</p>}
+      {origin && <p className="group-origin" title={tip(names.length > 1 ? "Crawled from these accounts" : "Crawled from this account", ...names)}>{origin}</p>}
     </div>
-    <div className="group-status"><Status {...{ state, detail, onRetry, retrying }} name={group.group_name} />
-      {detail === "detailed" && plan && <Sources plan={plan} providers={providers} />}</div>
+    <div className="group-status"><Status {...{ state, detail, onRetry, retrying, plan }} name={group.group_name} total={group.estimated_articles ?? null} /></div>
     <Files group={group} state={state} detail={detail} />
     <div className="row-actions">{children}</div>
   </div>;
 }
 
-/** All crawls of a newsgroup as one, with a bar while there is something to measure. */
-function Status({ state, detail, name, onRetry, retrying }: { state: GroupCrawlState; detail: GroupDetail; name: string; onRetry: () => void; retrying: boolean }) {
-  const { progress, label, tone, text, problem, failed, back, covered } = state;
+/** A few words with an icon. Screen readers get the whole sentence. */
+function Tag({ icon: Icon, short, full, title }: { icon: ComponentType<{ size?: number }>; short: string; full: string; title?: string }) {
+  return <span className="tag" title={title ?? (full === short ? undefined : full)}><Icon size={14} />
+    {full === short ? short : <><span aria-hidden="true">{short}</span><span className="visually-hidden">{full}</span></>}</span>;
+}
+
+const PILL_TIPS: Partial<Record<string, string>> = {
+  Crawling: "New headers are being read now", Finishing: "Everything is read, and the last part is being stored", Starting: "The first crawl begins in a moment",
+  Stopped: "Nothing is crawled here until you press Start", Paused: "A crawl was paused. Start goes on where it stopped.",
+  Waiting: "It has a place in the queue and goes on by itself", "Waiting for its turn": "Other groups are being crawled. This one starts by itself when a place is free.",
+};
+
+/** The bar of a crawl that is not over. */
+const crawlBar = ({ tone, problem, label }: GroupCrawlState): ProgressState =>
+  tone === "running" ? "active" : label === "Stopped" ? "stopped" : tone === "paused" ? "paused" : problem ? "failed" : "waiting";
+
+/** A bar with its name, its share and its numbers in fixed columns, so that all of them line up from row to row. */
+function Meter({ name, value, max, state, share, count, title, spoken, label }: {
+  name: string; value: number | undefined; max: number; state: ProgressState; share: ReactNode; count: ReactNode; title?: string;
+  /** All of it in one sentence. */
+  spoken: string;
+  label: string;
+}) {
+  return <div className="meter" title={title}>
+    <span className="meter-name" aria-hidden="true">{name}</span>
+    <ProgressBar value={value} max={max} state={state} label={label} />
+    <b className="meter-share" aria-hidden="true">{share}</b><span className="meter-count" aria-hidden="true">{count}</span>
+    <span className="visually-hidden">{spoken}</span></div>;
+}
+
+const outOf = (done: number, total: number | null) => total === null ? shortCount(done) : <>{shortCount(done)} <i>of</i> {shortCount(total)}</>;
+
+/** How much of the whole newsgroup is read, at one account or at the one that is the furthest. */
+function ReachMeter({ reach, name, total, title, group, reading }: { reach?: SourceReach; name: string; total: number | null; title?: string; group: string; reading: boolean }) {
+  const articles = reach?.articles ?? total;
+  if (articles === null) return null;
+  const known = !!reach && reach.state !== "unknown", whole = reach?.state === "all" || reach?.state === "limit";
+  return <Meter {...{ name, title }} label={`${name === "Newsgroup" ? group : name}, read so far`} value={known ? whole ? articles : reach.covered : 0} max={articles || 1}
+    state={whole ? "done" : reading ? "waiting" : "stopped"}
+    share={!known ? "–" : whole ? <><CheckIcon size={14} />{reach.state === "all" ? "All" : "Limit"}</> : reach.share}
+    count={known && !whole ? outOf(reach.covered, articles) : shortCount(articles)}
+    spoken={`${name === "Newsgroup" ? "" : name + ": "}${reach?.text || "Not measured yet"}, ${articles.toLocaleString()} headers in all.`} />;
+}
+
+const reachValue = (reach: SourceReach) => [reach.share || "Not measured yet", reach.back && `back to ${reach.back}`].filter(Boolean).join(", ");
+
+/** The whole newsgroup and the crawl that goes on now, below each other, so that nobody takes one share for the other. */
+function Status({ state, detail, name, total, plan, onRetry, retrying }: {
+  state: GroupCrawlState; detail: GroupDetail; name: string; total: number | null; plan?: GroupScheduleDto; onRetry: () => void; retrying: boolean;
+}) {
+  const { progress, label, tone, text, brief, problem, failed, reach } = state;
   const percent = progress?.total ? Math.floor(Math.min(1, progress.done / progress.total) * 100) : null;
   const read = progress && (progress.done > 0 || percent !== null) && (percent === null ? `${progress.done.toLocaleString()} headers`
     : `${percent}% · ${progress.done.toLocaleString()} of ${progress.total!.toLocaleString()} headers`);
-  const reach = [back, covered].filter(Boolean).join(" · ");
+  const best = reach[0], days = [...new Set(reach.map(one => one.back).filter(Boolean))];
   const again = failed.length > 0 && <button type="button" className="link-button" disabled={retrying} aria-label={`Try the crawl of ${name} again`} onClick={onRetry}>{retrying ? "Trying…" : "Try again"}</button>;
+  const all = best?.articles ?? total;
+  const reachTip = tip("The whole newsgroup", best && best.state !== "unknown" && ["Headers read", best.covered], all !== null && ["Headers in all", all],
+    ...reach.length > 1 ? ["At each account:", ...reach.map((one): [string, string] => [one.name, reachValue(one)])]
+      : [best?.share && best.state === "part" && ["Read", best.share] as const, best?.back && ["Oldest post read", best.back] as const],
+    (!best || best.state === "unknown") && "How much is read is known after the next crawl.",
+    best?.state === "limit" && best.text);
+  const crawlTip = progress && tip("This crawl only", ["Headers read", progress.done], progress.total !== null && ["Headers to read", progress.total],
+    progress.total !== null && ["Left", Math.max(0, progress.total - progress.done)], "A crawl reads the newsgroup in parts, one after the other.");
+  const pill = label && <span className="state-pill" data-state={tone} title={problem ?? PILL_TIPS[label]}>{label}</span>;
+  const plans = text && (brief ? <Tag icon={BRIEF_ICONS[brief.icon]} short={brief.text} full={text} /> : <span>{text}</span>);
+  const whole = <ReachMeter reach={best} name="Newsgroup" total={total} title={reachTip} group={name} reading={tone === "running"} />;
   if (detail === "compact") {
-    // One line. The rest is a hint, and in the other views.
-    const more = problem ?? (percent !== null ? `${percent}%` : text);
-    return <p className="group-now" title={[problem, text, read, reach].filter(Boolean).join(" · ")}>{label && <span className="state-pill" data-state={tone}>{label}</span>}
-      {more && <span className="group-more">{more}</span>}{problem && again}</p>;
+    // One line. The numbers are in the tooltips, and in the other views.
+    return <div className="group-line">{pill || plans}{problem ? <><span className="group-more" title={problem}>{problem}</span>{again}</> : whole}</div>;
   }
   return <>
-    {(label || text) && <p className="group-now">{label && <span className="state-pill" data-state={tone}>{label}</span>}{text && <span>{text}</span>}</p>}
-    {progress && <div className="group-progress"><progress value={percent ?? undefined} max={100} aria-label={`Crawl of ${name}`} />{read && <span>{read}</span>}</div>}
+    {(pill || plans || days.length > 0) && <p className="group-now">{pill}{plans}
+      {days.length > 0 && detail !== "detailed" && <Tag icon={CalendarIcon} short={`Back to ${best.back || days[0]}`}
+        full={`Crawled back to ${days.length === 1 ? days[0] : reach.filter(one => one.back).map(one => `${one.back} at ${one.name}`).join(" and ")}`}
+        title={tip("The oldest posts that were read", ...reach.filter(one => one.back).map(one => [one.name, one.back] as const))} />}</p>}
+    <div className="group-meters">
+      {detail === "detailed" && plan && reach.length ? <Sources {...{ plan, reach, total, group: name, reading: tone === "running" }} /> : whole}
+      {progress && <Meter name="This crawl" title={crawlTip || undefined} value={percent ?? undefined} max={100} state={crawlBar(state)} label={`Crawl of ${name}`}
+        share={percent === null ? "" : `${percent}%`} count={progress.done || progress.total ? outOf(progress.done, progress.total) : ""} spoken={read ? `This crawl: ${read}` : ""} />}
+    </div>
     {problem && <p className="group-problem"><AlertIcon size={16} /><span>{problem}</span>
       {again}</p>}
-    {reach && detail !== "detailed" && <p className="group-reach">{reach}</p>}
   </>;
 }
 
 /** How far it was read from each account, and when. */
-function Sources({ plan, providers }: { plan: GroupScheduleDto; providers: readonly ProviderDto[] | null }) {
-  const used = plan.sources.filter(source => source.used);
-  return <ul className="group-reads">{used.map(source => {
-    const back = crawledBackTo(source), last = source.cadence?.last_completed_utc;
-    const read = readBackText(source, plan.keep_days);
-    const facts = [back && `Crawled back to ${back}`, read, last && `Last crawl ${relativeAge(last)}`].filter(Boolean).join(" · ") || "Not crawled yet";
-    return <li key={source.endpoint_id}><strong>{providers?.find(p => p.endpoint_id === source.endpoint_id)?.name ?? `Provider ${source.endpoint_id}`}</strong><span>{facts}</span></li>;
-  })}{plan.keep_days !== null && <li>Keeps posts for {plural(plan.keep_days, "day")}</li>}</ul>;
+function Sources({ plan, reach, total, group, reading }: { plan: GroupScheduleDto; reach: SourceReach[]; total: number | null; group: string; reading: boolean }) {
+  return <ul className="group-reads">{reach.map(one => {
+    const last = plan.sources.find(source => source.endpoint_id === one.endpoint_id)?.cadence?.last_completed_utc;
+    const facts = [one.back && `Crawled back to ${one.back}`, last && `Last crawl ${relativeAge(last)}`].filter(Boolean).join(" · ") || "Not crawled yet";
+    return <li key={one.endpoint_id}><strong><DatabaseIcon size={14} />{one.name}</strong><span>{facts}</span>
+      <ReachMeter reach={one} name="Newsgroup" total={total} {...{ group, reading }} title={tip(one.name, ["Headers read", one.covered], one.articles !== null && ["Headers in all", one.articles])} /></li>;
+  })}{plan.keep_days !== null && <li><span>Keeps posts for {plural(plan.keep_days, "day")}</span></li>}</ul>;
 }
 
 /** Its files by type, and below them how many the crawls that go on now have added. The icons stand for the types. */
@@ -100,7 +166,8 @@ function Files({ group, state, detail }: { group: NewsgroupDto; state: GroupCraw
     // The two numbers are read at different moments.
     const total = Math.max(stats[kind], fresh);
     const name = KIND_NAMES[kind][total === 1 ? 0 : 1];
-    return <li key={kind} data-none={!total || undefined} title={`${total.toLocaleString()} ${name}${fresh ? `, ${fresh.toLocaleString()} of them from the crawls that go on now` : ""}`}>
-      <Icon size={16} />{total ? <b>{detail === "detailed" ? total.toLocaleString() : fileCount(total)}</b> : <><b aria-hidden="true">–</b><span className="visually-hidden">0</span></>}<span className="visually-hidden"> {name}</span>{fresh > 0 && detail !== "compact" && <small>+{fileCount(fresh)}<span className="visually-hidden"> new</span></small>}</li>;
+    const plain = KIND_NAMES[kind][1];
+    return <li key={kind} data-none={!total || undefined} title={tip([plain[0].toUpperCase() + plain.slice(1), total], fresh > 0 && ["From this crawl", "+" + fresh.toLocaleString()])}>
+      <Icon size={16} />{total ? <b>{detail === "detailed" ? total.toLocaleString() : shortCount(total)}</b> : <><b aria-hidden="true">–</b><span className="visually-hidden">0</span></>}<span className="visually-hidden"> {name}</span>{fresh > 0 && detail !== "compact" && <small>+{shortCount(fresh)}<span className="visually-hidden"> new</span></small>}</li>;
   })}</ul>;
 }

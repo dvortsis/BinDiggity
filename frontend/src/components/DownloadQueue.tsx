@@ -17,6 +17,8 @@ import { RepairPanel } from "./RepairPanel";
 import { rowEntries } from "./rowEntries";
 import { SavedFileActions } from "./SavedFiles";
 import { Skeleton } from "./Skeleton";
+import { tip } from "./tip";
+import { ProgressBar, progressOf } from "./ProgressBar";
 
 const PAGE_SIZE = 50;
 /** As many as the server accepts. */
@@ -128,6 +130,8 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
   const failed = state === "failed", ended = state === "succeeded" || state === "cancelled";
   // After a crash, a job that waits again still knows what stopped it. That is no news any more.
   const waitsForProvider = state === "queued" && job.failure_class === "transient_remote";
+  // What was cancelled did not fail.
+  const again = failed ? "Retry" : "Download again";
   const percent = total ? Math.floor(done / total * 100) : null;
   const seconds = total === null ? null : secondsFor(total - done, live?.bytes_per_sec);
   const about = [folder, target.repair && "PAR2 repair", state === "succeeded" && total && formatBytes(total), ended || failed ? relativeAge(job.updated_at_utc) : null,
@@ -149,9 +153,9 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
     onContextMenu={e => openMenu(e, entries, title)}>
     <input type="checkbox" aria-label={`Select ${title}`} data-menu-label={selected ? "Clear selection" : "Select"} checked={selected} onChange={() => {}} onClick={onSelect} />
     <span className="job-kind-icon" aria-hidden="true">{place ?? <StateIcon state={state} />}</span>
-    <div className="job-identity"><strong title={title}>{title.slice(slash + 1)}</strong>{about && <small title={formatUtc(job.updated_at_utc)}>{about}</small>}</div>
+    <div className="job-identity"><strong title={title}>{title.slice(slash + 1)}</strong>{about && <small title={tip(about, ["Last news", formatUtc(job.updated_at_utc)])}><span>{about}</span></small>}</div>
     <div className="job-progress">{ended ? null
-      : done > 0 && total ? <><progress value={done} max={total} aria-label={`Progress of ${title}`} />
+      : done > 0 && total ? <><ProgressBar value={done} max={total} state={state === "queued" && queue?.hold ? "stopped" : progressOf(state)} label={`Progress of ${title}`} />
         <span className="progress-line"><span>{percent}% · {formatBytes(done)} of {formatBytes(total)}</span>
           {live && <span>{live.bytes_per_sec === null ? "" : rateText(live.bytes_per_sec)}{seconds !== null && ` · ${durationText(seconds)} left`}</span>}</span></>
       : state === "running" ? <span>Starting…</span> : <span>{total ? `~${formatBytes(total)}` : "Size unknown"}</span>}</div>
@@ -161,7 +165,7 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
         disabled={op.busy} onClick={run(() => commands.start(job), "Starting")}><ZapIcon size={16} /></button>}
       {(state === "running" || state === "queued") && <button type="button" className="icon-button" title="Pause" aria-label={`Pause ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "pause"), "Pausing")}><PauseIcon size={16} /></button>}
       {state === "paused" && <button type="button" className="icon-button" title="Resume" aria-label={`Resume ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "resume"), "Resuming")}><PlayIcon size={16} /></button>}
-      {canRetry(job) && <button type="button" aria-label={`Retry ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "retry"), "Queueing again")}><RefreshIcon size={16} />Retry</button>}
+      {canRetry(job) && <button type="button" aria-label={`${again} ${title}`} disabled={op.busy} onClick={run(() => commands.change([job], "retry"), "Queueing again")}><RefreshIcon size={16} />{again}</button>}
       {isOpen(job) && <button type="button" className="icon-button" title="Cancel" aria-label={`Cancel ${title}`} disabled={op.busy} onClick={run(() => commands.cancel([job]))}><CloseIcon size={16} /></button>}
       <button type="button" className="icon-button" title="More actions" aria-label={`More actions for ${title}`} aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
       <RowToggle title="Details" label={`Job details for ${title}`} open={open} onToggle={() => setOpen(!open)} />

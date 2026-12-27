@@ -12,6 +12,7 @@ import { RecrawlPanel } from "./RecrawlPanel";
 import { activeJob } from "./useTransfers";
 import { SectionTabs } from "./WorkspacePanels";
 import { Skeleton } from "./Skeleton";
+import { ProgressBar } from "./ProgressBar";
 
 export type GroupTab = "Settings" | "Crawls" | "Crawl a part";
 
@@ -110,7 +111,7 @@ function Accounts({ client, plan, nameOf, onSchedule, onJobChanged }: {
       return <li key={endpoint_id} data-off={!source.used || undefined}>
         {sources.length > 1 ? <label className="check-row"><input type="checkbox" checked={source.used} title={source.used && used.length === 1 ? "It needs at least one account" : undefined}
           disabled={op.busy || source.used && used.length === 1} onChange={() => void choose(endpoint_id)} />{nameOf(endpoint_id)}</label> : <strong>{nameOf(endpoint_id)}</strong>}
-        {read && read.articles > 0 && <progress value={Math.min(read.covered, read.articles)} max={read.articles} aria-label={`Read from ${nameOf(endpoint_id)}`} />}
+        {read && read.articles > 0 && <ProgressBar value={Math.min(read.covered, read.articles)} max={read.articles} state="done" label={`Read from ${nameOf(endpoint_id)}`} />}
         <p>{facts}</p>
         {(cadence?.error_streak ?? 0) > 0 && <p className="group-problem"><AlertIcon size={16} />The last crawl failed</p>}</li>;
     })}</ul>

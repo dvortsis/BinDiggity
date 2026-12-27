@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, useMemo } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, DirectoryGroupEntryDto, DirectorySearchPageDto, NewsgroupDto, ProviderDto } from "../contracts";
 import { useOperation } from "./FileDetails";
@@ -30,6 +30,7 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
   const [wildmat, setWildmat] = useState("");
   const [descriptions, setDescriptions] = useState(false);
   const [page, setPage] = useState<DirectorySearchPageDto | null>(null);
+  const names = useMemo(() => page?.items.map(item => item.group_name) ?? [], [page]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -106,7 +107,7 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
     {error ? <p role="alert">{error} <button onClick={() => setRevision(v => v + 1)}>Retry</button></p> :
       !page ? <Skeleton label="Loading groups…" rows={8} /> : <>
         {page.items.length ? <ul className="member-list" aria-busy={loading}>{page.items.map(g => <li className="group-row group-row-compact" key={g.group_name}>
-          <GroupHead group={g} onBrowse={g.group_id ? () => onBrowse(g.group_id!) : undefined} />
+          <GroupHead group={g} among={names} onBrowse={g.group_id ? () => onBrowse(g.group_id!) : undefined} />
           <div className="row-actions">
             <button aria-label={(g.followed ? "Start " : "Follow and start ") + g.group_name} disabled={op.busy || !providerFor(g)} onClick={() => act(g, true)}>{g.followed ? "Start" : "Follow and start"}</button>
             <button type="button" className={g.followed ? "quiet-btn" : undefined} aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy || (!g.group_id && (g.followed || !providerFor(g)))}

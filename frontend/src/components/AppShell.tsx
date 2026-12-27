@@ -12,17 +12,19 @@ import type { ViewRefresh } from "./viewRefresh";
 import { KeepPlace } from "./KeepPlace";
 import { JumpButtons } from "./JumpButtons";
 import { isDownloadJob } from "./JobList";
-import { summarizeCrawls } from "./crawlProgress";
+import { runningByGroup, summarizeCrawls } from "./crawlProgress";
 import { CrawlSpeedContext, speedText, useCrawlSpeed } from "./crawlSpeed";
 import { CrawlFinds, SpeedLine } from "./CrawlStatus";
 import { lostProviders, outageText } from "./connection";
 import { clearRecentSearches, recentSearches, rememberSearch } from "./recentSearches";
 import { readSearch } from "./filterSyntax";
-import { compactCount, typeCount, type CountsState } from "./format";
+import { shortCount, typeCount, typeCountTip, type CountsState } from "./format";
+import { tip } from "./tip";
 import { ResizeHandle } from "./ResizeHandle";
 import { parseSize, useStored } from "./stored";
 import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { editableTarget, ignoreKey, openPopover, useMediaQuery, MODAL_SELECTOR } from "./interaction";
+import { ValueName } from "./GroupName";
 
 export type WorkspaceSection = "home" | "discover" | "groups" | "photos" | "videos" | "archives" | "saved" |
   "queue" | "downloads" | "rules" | "settings" | "about";
@@ -254,6 +256,10 @@ export function AppShell(props: AppShellProps) {
   const queueJobs = useMemo(() => props.jobs?.filter(isDownloadJob), [props.jobs]);
   const activeJobs = queueJobs?.filter(job => job.state === "running" || job.state === "queued").length;
   const crawl = useMemo(() => summarizeCrawls(props.jobs, props.jobsAtUtc), [props.jobs, props.jobsAtUtc]);
+  const crawls = useMemo(() => runningByGroup(props.jobs ?? []).map(({ name, jobs }) => {
+    const { percent, done } = summarizeCrawls(jobs);
+    return { name, percent: percent === null ? `${shortCount(done)} headers` : `${percent}%` };
+  }), [props.jobs]);
   const writingMinutes = Math.floor((props.writingSecs ?? 0) / 60);
   const speed = useCrawlSpeed(props.jobs);
   const enabledProviders = props.providers?.filter(p => p.role !== "disabled").length ?? 0;
@@ -262,6 +268,7 @@ export function AppShell(props: AppShellProps) {
   const providersHealthy = !!props.providers && enabledProviders > 0 && props.offlineMode === false && !lost.length;
   const primaryProvider = props.providers?.find(p => p.role === "primary") ?? props.providers?.find(p => p.role !== "disabled");
   const jobCount = (state: DurableJobDto["state"]) => queueJobs?.filter(job => job.state === state).length ?? 0;
+  const downloading = jobCount("running") > 0;
   const providerDetail = props.providers === null ? (props.providersError ? "Providers unavailable" : "Loading providers")
     : lost.length ? lost.length === 1 ? `No connection to ${lost[0].name}` : `No connection to ${lost.length} providers`
     : props.providers.length ? `${props.offlineMode ? "Offline · " : ""}${enabledProviders} of ${props.providers.length} enabled` : "No provider configured";
@@ -274,7 +281,7 @@ export function AppShell(props: AppShellProps) {
     crawl.queued > 0 && `${crawl.queued.toLocaleString()} queued${props.pauseAll ? " · paused" : ""}`].filter(Boolean);
   const crawlRates = speed.points.map(point => point.rate);
   const speedRange = crawl.running > 0 && crawlRates.length > 1
-    && `Speed in the last 2 minutes: ${speedText(Math.min(...crawlRates))} to ${speedText(Math.max(...crawlRates))}`;
+    && `${speedText(Math.min(...crawlRates))} to ${speedText(Math.max(...crawlRates))}`;
   const pageTitle = [crawl.percent !== null && `${crawl.percent}%`, opened?.title ?? current.title, "BinDiggity"].filter(Boolean).join(" · ");
   useEffect(() => { document.title = pageTitle; }, [pageTitle]);
   const sessionLabel = props.sessionMode === "docker" ? "Docker session" : "Local session";
@@ -398,11 +405,13 @@ export function AppShell(props: AppShellProps) {
     const library = LIBRARY_SECTIONS[s.id];
     const count = library ? props.contentTypeCounts?.[library] :
       s.id === "queue" ? activeJobs : s.id === "rules" ? props.hiddenCount : s.id === "saved" ? props.reviewCount ?? null : null;
-    const shown = library ? typeCount(props.contentTypeCounts?.[library], props.countsState) : count ? count.toLocaleString() : null;
+    const shown = library ? typeCount(props.contentTypeCounts?.[library], props.countsState) : count ? shortCount(count) : null;
+    const exact = library ? typeCountTip(props.contentTypeCounts?.[library], props.countsState)
+      : !!count && (s.id === "rules" ? plural(count, "hidden file") : s.id === "saved" ? `${plural(count, "new file")} from your watches` : `${plural(count, "download")} running or waiting`);
     const showCount = appearance.showItemCounts && shown !== null;
     return <button key={s.id} type="button" aria-label={s.label} aria-description={showCount
         ? shown === "…" ? "Counting files" : shown + (library ? " matching files" : s.id === "rules" ? " hidden files" : " active or queued jobs") : undefined}
-      aria-current={section === s.id ? "page" : undefined} title={s.shortcut ? `${s.label} (${s.shortcut})` : s.label}
+      aria-current={section === s.id ? "page" : undefined} title={tip(s.label, exact, s.shortcut && ["Shortcut", s.shortcut])}
       aria-keyshortcuts={s.shortcut} onClick={() => navigate(s.id)}><s.icon /><span className="rail-label">{s.label}</span>
       {showCount && <span className="rail-count" data-attention={!library || undefined}>{shown}</span>}</button>;
   }
@@ -431,15 +440,16 @@ export function AppShell(props: AppShellProps) {
       {props.topTools}
       <div className="status-widgets">
         <button type="button" className="status-widget" data-state={providersHealthy ? "ok" : "attention"} onClick={props.onProviders}
-          title="Provider settings" aria-label={`Providers: ${providerDetail}`}>
+          title={tip("Your providers", ...(props.providers ?? []).map(p => [p.name, p.role === "disabled" ? "Off" : lost.includes(p) ? "No connection" : props.offlineMode ? "Offline" : "Ready"] as const), "Click for the provider settings")} aria-label={`Providers: ${providerDetail}`}>
           <span className="status-icon">{providersHealthy ? <CheckCircleIcon /> : <AlertIcon />}</span>
           <span className="widget-words"><strong>{props.offlineMode ? <><span className="provider-word">Providers</span><span className="provider-offline">Offline</span></> : "Providers"}</strong><small>{providerDetail}</small></span></button>
         <button type="button" className="status-widget crawl-widget" data-state={crawl.running ? "busy" : "idle"} data-measured={crawl.percent !== null || undefined}
           style={crawl.percent === null ? undefined : { "--crawled": crawl.percent + "%" } as CSSProperties} onClick={() => navigate("groups")}
-          title={["Open Groups", speedRange, ...crawl.lines].filter(Boolean).join("\n")}
+          title={tip(crawl.running ? `Crawling ${plural(crawl.groups, "newsgroup")}` : "Crawls", crawlHeaders && ["Headers read", crawl.done], crawl.total !== null && ["Headers to read", crawl.total],
+            crawl.running > 0 && speed.now !== null && ["Speed now", speedText(speed.now)], speedRange && ["In the last 2 minutes", speedRange], crawl.queued > 0 && ["Crawls waiting", crawl.queued], crawls.length > 1 && "Each newsgroup:", ...(crawls.length > 1 ? crawls.slice(0, 6).map((one): [string, string] => [one.name, one.percent]) : []), "Click to open Groups")}
           aria-label={"Crawl: " + [crawl.percent !== null && `${crawl.percent}%`, crawlHeaders && crawlHeaders + " headers", crawlState, ...crawlExtras].filter(Boolean).join(", ")}>
           <span className="crawl-ring" aria-hidden="true">{crawl.percent !== null && <b>{crawl.percent}</b>}</span>
-          <span className="widget-words"><strong>Crawl{crawl.percent !== null && ` ${crawl.percent}%`}{crawlHeaders && <i><span className="count-full">{crawlHeaders} headers</span><span className="count-short">{headersText(compactCount)}</span></i>}</strong>
+          <span className="widget-words"><strong>Crawl{crawl.percent !== null && ` ${crawl.percent}%`}{crawlHeaders && <i><span className="count-full">{crawlHeaders} headers</span><span className="count-short">{headersText(shortCount)}</span></i>}</strong>
             <small><span className="crawl-speed" data-measured={(crawl.running > 0 && speed.now !== null) || undefined}>{crawlState}</span>{crawlExtras.length > 0 && <span className="crawl-extras">{crawlExtras.map(extra => ` · ${extra}`)}</span>}</small></span>
           {crawl.running > 0 && <SpeedLine points={speed.points} />}</button>
       </div>
@@ -490,8 +500,8 @@ export function AppShell(props: AppShellProps) {
               <button type="button" className="icon-button" key={word} aria-label={`${word} group${step ? `: ${step.title}` : ""}`} title={step ? `${word}: ${step.title}` : `No ${word.toLowerCase()} group`}
                 disabled={!step} onClick={step?.go}><Icon /></button>)}</div>}
             <div className="opened-title"><nav aria-label="Where this belongs"><ol>{opened.path.map(({ label, go }, index) => <li key={index}>
-              {go ? <button type="button" className="link-button" title={label} onClick={go}>{label}</button> : <span title={label}>{label}</span>}</li>)}</ol></nav>
-              <h1 ref={heading} tabIndex={-1} title={opened.title}>{opened.title}</h1></div>
+              {go ? <button type="button" className="link-button" title={label} onClick={go}><ValueName>{label}</ValueName></button> : <span title={label}><ValueName>{label}</ValueName></span>}</li>)}</ol></nav>
+              <h1 ref={heading} tabIndex={-1} title={opened.title}><ValueName>{opened.title}</ValueName></h1></div>
           </div> : <div className="page-heading"><h1 ref={heading} tabIndex={-1}>{current.title}</h1><p>{current.subtitle}</p></div>}
           {props.pageAside}
           {!props.toolbar && refresh && ["home", "groups", "saved", "rules"].includes(section) && <button type="button" className="icon-button" aria-label="Refresh this page" aria-keyshortcuts="r"
@@ -520,12 +530,14 @@ export function AppShell(props: AppShellProps) {
       <details className="footer-summary" open={!narrow || summaryOpen}
         onToggle={e => { if (narrow) setSummaryOpen(e.currentTarget.open); }}>
       <summary>Transfer summary</summary>
-      <span className="footer-item footer-provider"><span className={"connection-dot" + (providersHealthy ? " ok" : "")} aria-hidden="true" />
-        {[!lost.length && primaryProvider?.name, providerDetail].filter(Boolean).join(" · ")}</span>
-      <a className="footer-item footer-jobs" href="#queue" onClick={e => { e.preventDefault(); navigate("queue"); }}><QueueIcon size={16} />
-        {props.jobs ? [...(["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
-          .map(state => `${jobCount(state)} ${state}`), props.downloadPace].filter(Boolean).join(" · ") || "Queue idle" : "Queue"}
-        {props.transfersStale && " · Stale"}</a>
+      <span className="footer-item footer-provider" title={[!lost.length && primaryProvider?.name, providerDetail].filter(Boolean).join(" · ")}><span className={"connection-dot" + (providersHealthy ? " ok" : "")} aria-hidden="true" />
+        <span className="footer-text">{[!lost.length && primaryProvider?.name, providerDetail].filter(Boolean).join(" · ")}</span></span>
+      <a className="footer-item footer-jobs" href="#queue" data-active={downloading || undefined} title={tip("Downloads", ...(["running", "queued", "paused", "failed"] as const).filter(state => jobCount(state) > 0)
+        .map(state => [state[0].toUpperCase() + state.slice(1), jobCount(state)] as const), props.downloadPace && ["Speed", props.downloadPace], "Click to open the queue")}
+        onClick={e => { e.preventDefault(); navigate("queue"); }}>{downloading ? <span className="busy-bars" aria-hidden="true"><i /><i /><i /></span> : <QueueIcon size={16} />}
+        <span className="footer-text">{props.jobs ? [...(["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
+          .map(state => `${shortCount(jobCount(state))} ${state}`), props.downloadPace].filter(Boolean).join(" · ") || "Queue idle" : "Queue"}
+        {props.transfersStale && " · Stale"}</span></a>
       {!props.jobsError && <CrawlFinds finds={crawl.finds} empty={crawl.nothingFound} onOpen={() => navigate("groups")} />}
       {props.compacting != null && <span className="footer-item footer-compacting">Compacting catalog {props.compacting}%</span>}
       </details>
@@ -535,7 +547,7 @@ export function AppShell(props: AppShellProps) {
         <button type="button" className="switch-button" aria-pressed={props.pauseAll} disabled={props.pauseAll === undefined || props.switchPending}
           onClick={() => props.onSwitch("pause_all", !props.pauseAll)}><span className="switch-track" aria-hidden="true" />Pause all{props.pauseAll === undefined && " · Unavailable"}</button>
       </div>
-      <div className="footer-status" role="status" aria-live="polite">{props.statusMessage}</div>
+      <div className="footer-status" role="status" aria-live="polite" title={props.statusMessage || undefined}>{props.statusMessage}</div>
     </footer>
     <div className="visually-hidden" role="status" aria-live="polite">{props.resultMessage}</div>
     {covered && <div className="visually-hidden" role="status" aria-live="polite">{props.statusMessage}</div>}

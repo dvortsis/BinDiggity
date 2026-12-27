@@ -4,13 +4,18 @@ import { headersRead } from "./crawlProgress";
 
 /** What the sparkline shows. */
 export const SPEED_SPAN_MS = 120_000;
-/** Headers are stored in large pieces, so a speed is the average of this long. */
-const WINDOW_MS = 10_000;
+/** The line has a point for each of these steps, and moves on by one step at a time. */
+const STEP_MS = 2_000;
+/** How long a change of the speed takes to show for the most part. Shorter ones are only the size of the pieces that are stored. */
+const SMOOTH_MS = 8_000;
+/** Read before the span, so that its first points are smooth too. */
+const LEAD_MS = 10_000;
 /** Less than this says nothing about the speed. */
 const SHORTEST_MS = 2_000;
-const STEP_MS = 3_000;
-/** The server writes the progress about once a second. Without news for this long, a crawl stands still. */
+/** The server writes the progress about once a second. Without news for this long, the time is noted. */
 const STILL_MS = 4_000;
+/** Headers are stored in large pieces. A pause that is this much longer than those before it is a real one. */
+const LONG_PAUSE = 2.5, SHORTEST_PAUSE_MS = 5_000, LONGEST_PAUSE_MS = 20_000;
 /** One crawl often follows another. After a longer break the measurement begins again. */
 const BREAK_MS = 10_000;
 
@@ -42,7 +47,7 @@ export function trackCrawls(track: SpeedTrack, jobs: readonly DurableJobDto[], n
   if (!more && now - last.at < STILL_MS) return sameCrawls ? track : { running, samples: track.samples };
   const samples = [...track.samples, { at: now, read: last.read + more }];
   // One sample from before the span is kept, to measure from.
-  const first = samples.findIndex(sample => sample.at > now - SPEED_SPAN_MS - WINDOW_MS);
+  const first = samples.findIndex(sample => sample.at > now - SPEED_SPAN_MS - LEAD_MS);
   return { running, samples: samples.slice(Math.max(0, first - 1)) };
 }
 
@@ -54,37 +59,68 @@ export interface CrawlSpeed {
 }
 export const NO_SPEED: CrawlSpeed = { now: null, points: [] };
 
+/** When headers arrived, and how long a pause between them is still an ordinary one. */
+function arrivals(samples: readonly Sample[]) {
+  const at = samples.filter((sample, i) => !i || sample.read > samples[i - 1].read);
+  const gaps = at.slice(1).map((sample, i) => sample.at - at[i].at).sort((a, b) => a - b);
+  const usual = gaps[gaps.length >> 1] ?? 0;
+  return { at, usual, longest: Math.max(SHORTEST_PAUSE_MS, Math.min(LONGEST_PAUSE_MS, usual * LONG_PAUSE)) };
+}
+
+/**
+ * The speed at fixed moments, so that the line moves on without changing its shape. Each point leans on the ones before it,
+ * which evens out the large pieces. A real pause is not evened out: the speed is zero at once, and starts anew after it.
+ */
 export function crawlSpeed({ samples }: SpeedTrack): CrawlSpeed {
   const first = samples[0], last = samples.at(-1);
   if (!first || !last || last.at - first.at < SHORTEST_MS) return NO_SPEED;
-  const readAt = (at: number) => {
-    const next = samples.findIndex(sample => sample.at >= at);
-    if (next <= 0) return samples[Math.max(0, next)].read;
-    const a = samples[next - 1], b = samples[next];
-    return a.read + (b.read - a.read) * (at - a.at) / (b.at - a.at);
+  const { at: known, usual, longest } = arrivals(samples);
+  /** The headers read up to a moment, or null while it stood still. */
+  const readAt = (at: number): { read: number; still: boolean } => {
+    const next = known.findIndex(sample => sample.at >= at);
+    if (next === 0) return { read: known[0].read, still: false };
+    const before = known.at(next < 0 ? -1 : next - 1)!;
+    if (next < 0) {
+      // Nothing arrived since then. A short time without news is no slowdown yet.
+      const pause = last.at - before.at;
+      return { read: before.read, still: pause > longest };
+    }
+    const after = known[next], pause = after.at - before.at;
+    const from = pause > longest ? after.at - Math.max(usual, STEP_MS) : before.at;
+    return at < from ? { read: before.read, still: true } : { read: before.read + (after.read - before.read) * (at - from) / (after.at - from), still: false };
   };
-  const rateAt = (at: number) => {
-    const from = Math.max(first.at, at - WINDOW_MS);
-    return (readAt(at) - readAt(from)) / (at - from) * 1000;
-  };
-  const start = Math.max(first.at + SHORTEST_MS, last.at - SPEED_SPAN_MS);
-  const times: number[] = [];
-  // Fixed moments, so that the line moves on without changing its shape.
-  for (let at = Math.ceil(start / STEP_MS) * STEP_MS; at < last.at; at += STEP_MS) times.push(at);
-  times.push(last.at);
-  const points = times.map(at => ({ x: 1 - (last.at - at) / SPEED_SPAN_MS, rate: rateAt(at) }));
-  return { now: points.at(-1)!.rate, points };
+  const end = Math.floor(last.at / STEP_MS) * STEP_MS;
+  const points: { x: number; rate: number }[] = [];
+  const share = 1 - Math.exp(-STEP_MS / SMOOTH_MS);
+  let rate: number | null = null;
+  for (let at = Math.ceil(first.at / STEP_MS) * STEP_MS; at <= end; at += STEP_MS) {
+    const from = Math.max(first.at, at - STEP_MS);
+    if (at <= from) continue;
+    const now = readAt(at);
+    if (now.still) rate = 0;
+    else if (at <= known.at(-1)!.at) {
+      const measured = (now.read - readAt(from).read) / (at - from) * 1000;
+      rate = rate ? rate + (measured - rate) * share : measured;
+    }
+    if (rate !== null && at >= end - SPEED_SPAN_MS) points.push({ x: 1 - (end - at) / SPEED_SPAN_MS, rate });
+  }
+  return { now: points.at(-1)?.rate ?? null, points };
 }
 
 /** The speed of all running crawls together, measured from the jobs as they come in. */
 export function useCrawlSpeed(jobs: readonly DurableJobDto[] | null): CrawlSpeed {
   const track = useRef(NO_TRACK);
+  const shown = useRef(-1);
   const [speed, setSpeed] = useState(NO_SPEED);
   useEffect(() => {
     if (!jobs) return;
     const next = trackCrawls(track.current, jobs, performance.now());
     if (next === track.current) return;
     track.current = next;
+    // One step at a time, however often the list of jobs is read.
+    const step = Math.floor((next.samples.at(-1)?.at ?? 0) / STEP_MS);
+    if (step === shown.current) return;
+    shown.current = step;
     setSpeed(crawlSpeed(next));
   }, [jobs]);
   return speed;

@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { errorText, isHandedOver, type ApiClient } from "../api";
 import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
@@ -34,6 +34,7 @@ import { Skeleton, useBriefly } from "./Skeleton";
 import { groupingText, isNarrowed, readingText, useSince, Working, WorkingBar } from "./Working";
 import { SearchInstead } from "./SearchInstead";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
+import { ValueName } from "./GroupName";
 
 export { useBrowsePage };
 export type { BrowsePage, BrowseQuery };
@@ -265,6 +266,8 @@ function Results(props: BrowseViewProps & {
   // While another list is read, the rows of the last one stay in view for a moment, faded and out of reach.
   const brief = useBriefly(!page.result && !page.error && presentation !== "threaded" && !!page.outgoing?.items.length);
   const outgoing = brief ? page.outgoing! : null;
+  // Many rows take a moment to draw. The page and its buttons answer first, and the rows follow.
+  const drawn = useDeferredValue(presentation, null) === presentation;
   const result = outgoing ?? page.result;
   const fileIds = useMemo(() => (result?.items ?? []).flatMap(row => "file_id" in row ? [row.file_id] : []), [result]);
   const statuses = useFileStatuses(client, presentation === "threaded" ? NO_IDS : fileIds);
@@ -608,7 +611,7 @@ function Results(props: BrowseViewProps & {
           if (event.ctrlKey || event.metaKey) { if (!busy) selectHeading(heading, mark !== "all"); }
           else page.folds?.toggle(heading.path, !heading.closed);
         }}>{heading.closed ? <ChevronRightIcon size={16} /> : <ChevronDownIcon size={16} />}
-        <span className="group-label" title={heading.value ?? undefined}>{label}</span></button>
+        <span className="group-label" title={heading.value ?? undefined}><ValueName>{label}</ValueName></span></button>
       <span className="item-count">{filesInGroup(heading.file_count, result?.pending)}{totalSize(heading) && !result?.pending && <span className="group-size"> · {totalSize(heading)}</span>}
         {heading.continued && " · continued"}</span>
       <button type="button" className="icon-button" aria-label={"More actions for group " + label} title="More actions" aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>
@@ -746,7 +749,7 @@ function Results(props: BrowseViewProps & {
           <button type="button" className="link-button" onClick={() => page.folds?.setAll(false)}>Open all groups</button></span></> :
         <span><strong>{result.items.length ? `${first.toLocaleString()}–${last.toLocaleString()}` : "0"}</strong>{total && ` of ${total}`} {total && result.total_distinct === 1 ? noun[0] : noun[1]}</span>}
         {doing && <Working since={props.since}>{doing}</Working>}</div>
-      {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
+      {!drawn ? <WaitingRows rows={presentation === "details"} label="" /> : presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
         <table className="data-table results-table" data-thumbnails={props.rows === "none" ? undefined : props.rows} aria-label="Browse results" aria-rowcount={entries.length + 1}>
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>
           <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} grouped={!!query.levels?.length} sort={query.ast.sort_keys[0]}

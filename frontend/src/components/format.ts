@@ -11,7 +11,15 @@ export type CountsState = "none" | "newest" | "about";
 export function typeCount(files: number | undefined, state?: CountsState): string | null {
   if (state === "none" || (state === "newest" && !files)) return "…";
   if (files === undefined) return null;
-  return (state === "about" && files ? "~" : "") + files.toLocaleString() + (state === "newest" ? "+" : "");
+  return (state === "about" && files ? "~" : "") + shortCount(files) + (state === "newest" ? "+" : "");
+}
+
+/** The exact number behind `typeCount`, for its tooltip. */
+export function typeCountTip(files: number | undefined, state?: CountsState): string | undefined {
+  if (state === "none" || (state === "newest" && !files)) return "Counting…";
+  if (files === undefined) return undefined;
+  const exact = plural(files, "file");
+  return state === "newest" ? `${exact} so far. Still counting…` : state === "about" ? `About ${exact}. Hidden and cross-posted files count too.` : exact;
 }
 
 /** The files of a group: "12 files", or "12+ files" while only the newest ones are counted. */
@@ -53,9 +61,12 @@ export function senderName(sender: string): string {
   return named?.trim() || sender.trim();
 }
 
-/** A count for a narrow place, such as "414.9M". */
-export function compactCount(count: number): string {
-  return count.toLocaleString(undefined, { notation: "compact", maximumFractionDigits: 1 });
+/**
+ * A count in a row, a tab or a bar: "9,161" and "161.1K". Every such place uses this one, so that the same count looks the same
+ * everywhere. The exact number belongs in its tooltip.
+ */
+export function shortCount(count: number): string {
+  return count < 10_000 ? count.toLocaleString() : count.toLocaleString(undefined, { notation: "compact", maximumFractionDigits: 1 });
 }
 
 export function plural(count: number, one: string, many = one + "s"): string {

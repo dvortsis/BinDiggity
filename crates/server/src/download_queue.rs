@@ -25,9 +25,9 @@ const SPAN_SECS: u64 = 120;
 const WINDOW_SECS: u64 = 10;
 /// Less than this says nothing about the speed.
 const SHORTEST_SECS: f64 = 2.0;
-/// The distance between two points of the history, and how much each averages.
+/// The distance between two points of the history. Each averages as much as the speed beside the line, so that the two agree.
 const STEP_SECS: u64 = 2;
-const POINT_SECS: u64 = 6;
+const POINT_SECS: u64 = WINDOW_SECS;
 /// The longest pause that is accepted, a month.
 const LONGEST_PAUSE_MINUTES: i64 = 31 * 24 * 60;
 

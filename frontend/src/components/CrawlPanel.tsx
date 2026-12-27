@@ -1,14 +1,17 @@
 import { useContext, useMemo } from "react";
 import type { DurableJobDto } from "../contracts";
 import { relativeAge } from "./FileDetails";
-import { crawlDay, groupName, runningByGroup, summarizeCrawls, type CrawlFind } from "./crawlProgress";
+import { crawlDay, groupName, runningByGroup, summarizeCrawls, type CrawlFind, type CrawlSummary } from "./crawlProgress";
 import { CrawlSpeedContext, headersPerSecond } from "./crawlSpeed";
 import { FindCounts, SpeedLine } from "./CrawlStatus";
-import { plural } from "./format";
+import { plural, shortCount } from "./format";
 import { ChevronRightIcon } from "./Icons";
 import { jobStateLabel } from "./JobList";
 import { durationText } from "./queueFigures";
 import { Skeleton } from "./Skeleton";
+import { ProgressBar } from "./ProgressBar";
+import { GroupName } from "./GroupName";
+import { tip } from "./tip";
 
 /** More rows than this belong on the Groups page. */
 const ROWS = 5;
@@ -24,6 +27,10 @@ export interface CrawlPanelProps {
   onOpen: () => void;
   onViewJob: (job: DurableJobDto) => void;
 }
+
+/** A crawl without news for this long does not move any more. */
+const STALLED_MINUTES = 3;
+const barState = ({ quietMinutes }: CrawlSummary) => quietMinutes >= STALLED_MINUTES ? "stalled" : "active";
 
 /** The figures of the crawls for the home screen: what runs now, and what the last 24 hours brought. */
 export function CrawlPanel({ jobs, jobsAtUtc, error, pauseAll, offlineMode, onOpen, onViewJob }: CrawlPanelProps) {
@@ -46,7 +53,7 @@ export function CrawlPanel({ jobs, jobsAtUtc, error, pauseAll, offlineMode, onOp
         {running && <>
           <div className="crawl-figure-wide"><dt>Headers read</dt>
             <dd>{now.done.toLocaleString()}{now.total !== null && <small> of {now.total.toLocaleString()}</small>}</dd>
-            {now.percent !== null && <dd className="crawl-bar"><progress value={now.done} max={now.total!} aria-label="All running crawls" /><span>{now.percent}%</span></dd>}</div>
+            {now.percent !== null && <dd className="crawl-bar"><ProgressBar value={now.done} max={now.total!} state={barState(now)} label="All running crawls" /><span>{now.percent}%</span></dd>}</div>
           <div><dt>Speed</dt><dd>{speed.now === null ? <small>Measuring…</small> : <>{headersPerSecond(speed.now)}<small> headers/s</small></>}</dd>
             <dd className="crawl-line"><SpeedLine points={speed.points} /></dd></div>
           <div><dt>Time left</dt><dd>{left === null ? <small>{now.total === null ? "Not known yet" : "Measuring…"}</small> : left <= 0 ? "Finishing" : `~${durationText(left)}`}</dd></div>
@@ -59,15 +66,15 @@ export function CrawlPanel({ jobs, jobsAtUtc, error, pauseAll, offlineMode, onOp
             {!running && <dd className="find-counts"><FindCounts finds={day.finds} /></dd>}
             <dd className="crawl-note">{day.headers.toLocaleString()} headers · {plural(day.ended, "crawl")}{day.failed > 0 && <b> · {day.failed.toLocaleString()} failed</b>}</dd></>
             : <dd><small>No crawl ended</small></dd>}</div>
-        {!running && <div><dt>Last crawl</dt>{day.last ? <><dd className="crawl-last"><button type="button" className="link-button" onClick={() => onViewJob(day.last!)}>{groupName(day.last)}</button></dd>
+        {!running && <div><dt>Last crawl</dt>{day.last ? <><dd className="crawl-last"><button type="button" className="link-button" onClick={() => onViewJob(day.last!)}><GroupName name={groupName(day.last)} more={["Click to show its last crawl"]} /></button></dd>
           <dd className="crawl-note">{jobStateLabel(day.last.state)} · {relativeAge(day.last.updated_at_utc)}</dd></> : <dd><small>None yet</small></dd>}</div>}
       </dl>
       {groups.length > 0 && <ul className="crawl-rows" aria-label="Running crawls by newsgroup">{groups.slice(0, ROWS).map(({ name, jobs: own }) => {
-        const one = summarizeCrawls(own);
-        return <li key={name}><button type="button" onClick={() => onViewJob(own[0])} title={`Show ${name} in Groups`}>
-          <strong>{name}</strong>
-          <span className="crawl-bar">{one.total === null ? <progress aria-label={name} /> : <progress value={one.done} max={one.total} aria-label={name} />}<span>{one.percent === null ? "" : `${one.percent}%`}</span></span>
-          <span className="crawl-row-count">{one.done.toLocaleString()}{one.total !== null && ` of ${one.total.toLocaleString()}`}<small> headers</small></span>
+        const one = summarizeCrawls(own, jobsAtUtc);
+        return <li key={name}><button type="button" onClick={() => onViewJob(own[0])}>
+          <strong><GroupName name={name} more={["Click to show it in Groups"]} /></strong>
+          <span className="crawl-bar"><ProgressBar value={one.total === null ? undefined : one.done} max={one.total ?? undefined} state={barState(one)} label={name} /><span>{one.percent === null ? "" : `${one.percent}%`}</span></span>
+          <span className="crawl-row-count" title={tip("This crawl", ["Headers read", one.done], one.total !== null && ["Headers to read", one.total])}>{shortCount(one.done)}{one.total !== null && ` of ${shortCount(one.total)}`}<small> headers</small></span>
           <span className="find-counts">{one.finds.length ? <FindCounts finds={one.finds} /> : <small>{one.nothingFound}</small>}</span></button></li>;
       })}</ul>}
       {groups.length > ROWS && <p className="crawl-note"><button type="button" className="link-button" onClick={onOpen}>{plural(groups.length - ROWS, "more newsgroup")} in Groups</button></p>}

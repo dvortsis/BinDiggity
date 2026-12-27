@@ -7,6 +7,7 @@ import { useOperation } from "./FileDetails";
 import { RefreshIcon } from "./Icons";
 import { formatBytes, formatUtc } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
+import { ProgressBar } from "./ProgressBar";
 
 const GB = 1e9;
 const MB = 1e6;
@@ -106,7 +107,7 @@ function UsageCard({ client, usage, limit, apply }: {
     usage.optional_work_allowed ? ["In use", "success"] : ["Only for what you open", "neutral"];
   return <li className="usage-card"><div className="row-inline"><h3 className="grow">{usage.name}</h3>
     <span className={"badge status-badge tone-" + state[1]}>{state[0]}</span></div>
-    {allowance !== null && <progress max={allowance} value={Math.min(used, allowance)} aria-label={"Allowance used on " + usage.name} />}
+    {allowance !== null && <ProgressBar max={allowance} value={Math.min(used, allowance)} state={used >= allowance ? "failed" : "done"} label={"Allowance used on " + usage.name} />}
     <dl className="stat-grid">
       <div className="stat-row"><dt>Measured here</dt><dd>{formatBytes(used)}{allowance !== null && ` of ${formatBytes(allowance)}`}</dd></div>
       {reserved > 0 && <div className="stat-row"><dt>Set aside for running work</dt><dd>{formatBytes(reserved)}</dd></div>}

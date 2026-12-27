@@ -3,6 +3,7 @@ import { errorText, type ApiClient } from "../api";
 import type { GroupRemovalPlanDto, NewsgroupDto } from "../contracts";
 import { formatBytes } from "./format";
 import { Modal } from "./interaction";
+import { GroupName } from "./GroupName";
 
 export interface RemovalChoice { delete_local_copies: boolean; override_protections: boolean }
 
@@ -26,7 +27,7 @@ export function GroupRemoval({ client, group, close, onRemove }: { client: ApiCl
     return () => stop.abort();
   }, [client, group.group_id, counting]);
   return <Modal className="app-dialog" aria-labelledby={title} onDismiss={close}>
-    <h2 id={title}>Remove {group.group_name}?</h2>
+    <h2 id={title}>Remove <GroupName name={group.group_name} />?</h2>
     <p>{files > 0 && `It lists ${files.toLocaleString()} ${files === 1 ? "file" : "files"}. `}Files that other groups have too stay in the catalog. Removing goes on in the background, and in a large newsgroup it takes a while.</p>
     {plan && <dl className="stat-grid">{[
       ["Files to remove from the catalog", plan.exclusive_files], ["Articles to remove", plan.exclusive_articles],

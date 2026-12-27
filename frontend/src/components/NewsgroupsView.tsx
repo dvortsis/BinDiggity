@@ -14,6 +14,7 @@ import { useStored } from "./stored";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { useOperation } from "./FileDetails";
 import { ReadStatus, useResource } from "./WorkspacePanels";
+import { GroupName } from "./GroupName";
 
 interface Props {
   onGroupRemoved?: () => void;
@@ -319,7 +320,7 @@ function CrawlOrder({ groups, onOrder }: { groups: NewsgroupDto[]; onOrder: (ids
     onDragStart={event => { setDragged(g.group_id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", g.group_name); }}
     onDragEnd={() => { setDragged(null); setOver(null); }}
     onDragOver={event => { if (dragged) { event.preventDefault(); setOver(g.group_id); } }} onDrop={event => drop(event, index)}>
-    <span className="group-place">{index + 1}</span><strong>{g.group_name}</strong>
+    <span className="group-place">{index + 1}</span><strong><GroupName name={g.group_name} /></strong>
     <span className="row-actions">{([["first", "to the top", 0], ["up", "up", index - 1], ["down", "down", index + 1]] as const).map(([key, label, to]) =>
       <button key={key} type="button" className={key === "first" ? "quiet-btn" : "icon-button"} aria-label={`Move ${g.group_name} ${label}`} title={`Move ${label}`}
         data-move={key}

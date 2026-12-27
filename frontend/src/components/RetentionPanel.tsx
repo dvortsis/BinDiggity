@@ -4,6 +4,7 @@ import type { NewsgroupDto, RetentionHold, RetentionPlanDto, RetentionRuleDto } 
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatUtc } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
+import { GroupName } from "./GroupName";
 
 const REFRESH_MS = 15_000;
 const MAX_DAYS = 36_500;
@@ -53,7 +54,7 @@ export function RetentionPanel({ client, groups, reusable = 0 }: {
     <ReadStatus {...retention} loading={!data && !retention.error} retry={refresh} />
     {data?.hold && (data.rules.length > 0 || preview) && <p role="status">{HOLDS[data.hold]}</p>}
     {data && (data.rules.length ? <ul className="member-list schedule-list">{data.rules.map(rule => <li key={rule.group_id}>
-      <span><strong>{rule.group_name}</strong><small>Keeps {days(rule.keep_days)}. {lastRun(rule)}</small></span>
+      <span><strong><GroupName name={rule.group_name} /></strong><small>Keeps {days(rule.keep_days)}. {lastRun(rule)}</small></span>
       <span className="row-actions">
         <button type="button" disabled={op.busy} aria-label={`Change cleanup of ${rule.group_name}`}
           onClick={() => change(() => { setGroupId(rule.group_id); setKeep(String(rule.keep_days)); })}>Change</button>

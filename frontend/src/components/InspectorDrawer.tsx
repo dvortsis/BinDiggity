@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, errorText, isHandedOver, type ApiClient } from "../api";
 import type { ContentType, DecimalId, FileRowDto, FileSetDto, SetMemberDto, SetRowDto } from "../contracts";
 import { editableTarget, ignoreKey, openPopover } from "./interaction";
@@ -15,6 +15,8 @@ import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./File
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, PreviewIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
 import { Skeleton } from "./Skeleton";
+import { ProgressBar } from "./ProgressBar";
+import { GroupName } from "./GroupName";
 
 /** The least width of a picture in the filmstrip, in CSS pixels. A wider pane shows more of them. */
 const FILMSTRIP_PHOTO = 72;
@@ -51,6 +53,8 @@ function Drawer(props: InspectorDrawerProps) {
   const { item } = props;
   const menus = useItemMenus();
   const root = useRef<HTMLElement>(null);
+  // The pane opens first. What it holds follows a moment later.
+  const filled = useDeferredValue(true, false);
   useLayoutEffect(() => {
     const invoker = document.activeElement;
     root.current?.focus();
@@ -77,7 +81,7 @@ function Drawer(props: InspectorDrawerProps) {
         <FileTypeIcon file={item} showIcons={props.showFileTypeIcons !== false} /> : <LayersIcon />}</span>
       <h2 className="grow">{!item ? "Details" : "file_id" in item ? fileName(item) : item.title ?? "Set " + item.set_id}</h2>
       <button type="button" className="icon-button" title="Close (Esc)" onClick={props.onClose}><CloseIcon /><span className="visually-hidden">Close details</span></button></header>
-    {!item ? <p className="empty-note">Select a file or a set to see its details here.</p> : "file_id" in item ?
+    {!item ? <p className="empty-note">Select a file or a set to see its details here.</p> : !filled ? <Skeleton label="Loading details…" rows={6} /> : "file_id" in item ?
       <section key={"file-" + item.file_id} aria-label="File details">
         <FilePreview client={props.client} file={item} showIcons={props.showFileTypeIcons !== false}
           onOpen={() => props.onViewer(item)} onSessionCheck={props.onSessionCheck} />
@@ -92,7 +96,7 @@ function Drawer(props: InspectorDrawerProps) {
         <DuplicateEvidence key={"copies-" + item.file_id} client={props.client} fileId={item.file_id} onOpen={props.onViewer} />
         {item.content_type === "archives" && <ArchiveMembers client={props.client} fileId={item.file_id} />}
       </section> : <SetInspector key={item.set_id} {...props} set={item} />}
-    {(!item || "set_id" in item) && <Grouping key={props.contentType} {...props} />}
+    {filled && (!item || "set_id" in item) && <Grouping key={props.contentType} {...props} />}
   </aside>;
 }
 
@@ -337,7 +341,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
       {sequenceLocked && <span className="badge">Order locked</span>}
     </div><dl className="set-facts">
       <div><dt><UserIcon size={18} />Sender</dt><dd>{senders.map(senderName).join(", ") || "Unknown"}</dd></div>
-      {groupName && <div><dt><GroupsIcon size={18} />Group</dt><dd>{groupName}</dd></div>}
+      {groupName && <div><dt><GroupsIcon size={18} />Group</dt><dd><GroupName name={groupName} /></dd></div>}
       <div><dt><CalendarIcon size={18} />Age</dt><dd>{newest === null ? "Unknown" : <>{relativeAge(newest)} <span className="muted">({formatUtc(newest)})</span></>}</dd></div>
       <div><dt><FileIcon size={18} />Files</dt><dd>{members ? total.toLocaleString() : "—"}</dd></div>
       <div><dt><DatabaseIcon size={18} />Total size</dt><dd>{size ?? "Unknown"}</dd></div>
@@ -358,7 +362,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
     </div>}
     {set.content_type === "archives" && members?.[0] && <ArchivePasswords client={client} fileId={members[0].file_id} />}
     {set.matching_count != null && <p className="muted">{set.matching_count} of {set.eligible_count} files match your filters</p>}
-    {set.eligible_count != null && set.eligible_count > 0 && <progress value={set.matching_count} max={set.eligible_count} aria-label="Share of files that match your filters" />}
+    {set.eligible_count != null && set.eligible_count > 0 && <ProgressBar value={set.matching_count} max={set.eligible_count} state="done" label="Share of files that match your filters" />}
     <div className="row-inline"><button type="button" onClick={() => onBrowseSet(id)}><FolderIcon size={16} />Show as files</button>
       <button type="button" disabled={busy} onClick={() => run(async () => {
         const existing = (await client.listBookmarks()).bookmarks.some(b => b.target_kind === "set" && b.target_id === id);

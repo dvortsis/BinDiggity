@@ -169,12 +169,8 @@
 :root[data-skin="retro-90s"] :is(.state-pill[data-state="paused"], .tone-warning, .badge-warning) { background: #FFD23F; }
 :root[data-skin="retro-90s"] :is(.state-pill[data-state="succeeded"], .badge-success, .tone-success) { background: #5CFFA0; }
 :root[data-skin="retro-90s"] .state-pill:is([data-state="failed"], [data-state="dead_letter"], [data-state="cancelled"]) { background: #FF8CC6; }
-:root[data-skin="retro-90s"] progress {
-  appearance: none; height: 12px; border: 1px solid var(--neon-edge); border-radius: 999px; background: var(--surface-alt); overflow: hidden;
-}
-:root[data-skin="retro-90s"] progress::-webkit-progress-bar { background: var(--surface-alt); }
-:root[data-skin="retro-90s"] progress::-webkit-progress-value { background: linear-gradient(90deg, #22E4FF, #FF2BD6); border-radius: 999px; }
-:root[data-skin="retro-90s"] progress::-moz-progress-bar { background: linear-gradient(90deg, #22E4FF, #FF2BD6); border-radius: 999px; }
+:root[data-skin="retro-90s"] .progress { height: 10px; box-shadow: inset 0 0 0 1px var(--neon-edge); background: var(--surface-alt); }
+:root[data-skin="retro-90s"] .progress:is([data-state="active"], [data-state="waiting"]) { --bar: linear-gradient(90deg, #22E4FF, #FF2BD6); }
 :root[data-skin="retro-90s"] .status-footer {
   position: relative; border-block-start: 2px solid var(--neon-cyan); box-shadow: 0 -4px 18px rgb(34 228 255 / 22%);
 }
@@ -264,10 +260,8 @@
 :root[data-skin="retro-futuristic"] :is(.state-pill, .badge) { border-radius: 2px; text-transform: uppercase; font-size: .72rem; }
 :root[data-skin="retro-futuristic"] :is(.pill, .view-toggles button) { border-radius: 2px; }
 :root[data-skin="retro-futuristic"] .segmented-control { border: 2px solid var(--border); border-radius: 3px; gap: 2px; padding: 2px; background: var(--surface-alt); }
-:root[data-skin="retro-futuristic"] progress { appearance: none; height: 12px; border: 2px solid var(--border); border-radius: 2px; background: var(--surface-alt); }
-:root[data-skin="retro-futuristic"] progress::-webkit-progress-bar { background: var(--surface-alt); }
-:root[data-skin="retro-futuristic"] progress::-webkit-progress-value { background: repeating-linear-gradient(90deg, var(--accent) 0 8px, transparent 8px 10px); }
-:root[data-skin="retro-futuristic"] progress::-moz-progress-bar { background: repeating-linear-gradient(90deg, var(--accent) 0 8px, transparent 8px 10px); }
+:root[data-skin="retro-futuristic"] .progress { height: 10px; border: 1px solid var(--border); border-radius: 2px; background: var(--surface-alt); }
+:root[data-skin="retro-futuristic"] .progress:is([data-state="active"], [data-state="waiting"], [data-state="stopped"], [data-state="done"]) > .progress-fill { mask: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 8px); }
 :root[data-skin="retro-futuristic"] .status-footer { position: relative; border-block-start: 2px solid #3A4440; }
 :root[data-skin="retro-futuristic"] .footer-item { font-size: .8rem; }
 /* Narrower footers need the whole width for their text. */
@@ -331,10 +325,8 @@
 @supports (backdrop-filter: blur(12px)) {
   :root[data-skin="futuristic"] :is(.panel, .home-card) { backdrop-filter: blur(12px); }
 }
-:root[data-skin="futuristic"] progress { appearance: none; height: 8px; border: 0; border-radius: 999px; background: var(--surface-alt); overflow: hidden; }
-:root[data-skin="futuristic"] progress::-webkit-progress-bar { background: var(--surface-alt); }
-:root[data-skin="futuristic"] progress::-webkit-progress-value { background: linear-gradient(90deg, var(--accent), #2BB7C9); border-radius: 999px; }
-:root[data-skin="futuristic"] progress::-moz-progress-bar { background: linear-gradient(90deg, var(--accent), #2BB7C9); border-radius: 999px; }
+:root[data-skin="futuristic"] .progress { height: 7px; background: color-mix(in srgb, var(--accent) 16%, var(--surface)); }
+:root[data-skin="futuristic"] .progress:is([data-state="active"], [data-state="waiting"]) { --bar: linear-gradient(90deg, var(--accent), #2BB7C9); }
 :root[data-skin="futuristic"] .state-pill::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-inline-end: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 6px currentColor; }
 :root[data-skin="futuristic"] .status-footer { border-block-start: 1px solid transparent; border-image: linear-gradient(90deg, transparent, #B2ADFF, #7FE0F0, transparent) 1; }
 :root[data-skin="futuristic"] :focus-visible { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 24%, transparent); }
@@ -396,6 +388,16 @@
   :root[data-skin] :is(.top-bar, .nav-rail, .status-footer)::after,
   :root[data-skin] :is(.page-header h1, .panel > h2:first-child, .panel-heading h2)::after { content: none; }
 }
+
+/* ============ The bottom bar in light colors ============
+   It belongs to the page, like the left bar. The top bar is the sign of the skin and keeps its scene in both. */
+:root:is([data-skin="retro-90s"], [data-skin="retro-futuristic"], [data-skin="futuristic"])[data-scheme="light"] {
+  --footer-bg: var(--surface); --footer-text: var(--text); --footer-muted: var(--muted); --footer-border: var(--border-soft);
+}
+:root[data-skin="retro-90s"][data-scheme="light"] .status-footer { border-color: var(--neon-edge); box-shadow: 0 -4px 16px rgb(139 43 226 / 12%); }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-footer .switch-button[aria-pressed="true"] .switch-track { background: var(--accent); box-shadow: none; }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-footer .connection-dot.ok { background: var(--success); box-shadow: none; }
+:root[data-skin="retro-futuristic"][data-scheme="light"] .status-footer { border-color: var(--border); }
 
 /* ============ The left bar in light colors ============
    The bar takes the colors of the palette. The top bar keeps those of the skin. */
