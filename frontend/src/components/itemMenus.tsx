@@ -9,13 +9,15 @@ import { downloadStatus, fileName, QUEUING, type FileActionHandlers } from "./Fi
 import { formatDay, plural, senderName } from "./format";
 import { GROUP_LABELS, groupValueLabel, headingLabel, samePath, withinGroup, type WithinGroup } from "./grouping";
 import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, ExternalIcon, EyeOffIcon, FileIcon, FilterIcon, FolderIcon, LayersIcon,
-  PanelRightIcon, PreviewIcon, ShieldIcon, TrashIcon } from "./Icons";
+  PanelRightIcon, PreviewIcon, RulesIcon, ShieldIcon, TrashIcon } from "./Icons";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import type { StartExport } from "./nzbExport";
 import { savedFileEntries, useDownloadLocation } from "./SavedFiles";
 import { openChoices, openEntries, partsOf, type OpenPart, type Part } from "./openedPart";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { normalizePredicateText } from "./queryValidation";
+import type { RuleStart } from "./ruleModel";
+import { together } from "./ruleStart";
 import { SetDialog, suggestedName, type FilesForSet } from "./SetDialog";
 
 /** Something that a file has in common with others, and that a search or a rule can look for. */
@@ -95,6 +97,8 @@ export interface MenuServices extends FileActionHandlers {
   contentType?: ContentType;
   /** Absent where there is no list to filter. */
   onFilter?: (expr: MemberExpr) => void;
+  /** Opens the rule builder. Absent in a window of its own. */
+  onBuildRule?: (start: RuleStart) => void;
   downloads?: DownloadLocationDto | null;
   /** For exports that can be large. Absent in a window of its own, which has no room to show them. */
   onExportNzb?: StartExport;
@@ -190,12 +194,15 @@ async function applyRule({ client, onStatus, onUndoNotice, onRefresh }: MenuServ
 function ruleEntries(services: MenuServices, facts: readonly Fact[], own?: { hide: MenuAction; block: MenuAction }): MenuEntries {
   // A rule for one day would say nothing about what comes later.
   const lasting = facts.filter(fact => fact.kind !== "day" && fact.kind !== "group");
+  // Begins with all that is known, because taking a part out is easier than finding it.
+  const expr = together("and", facts.filter(fact => fact.kind !== "day").map(fact => fact.expr)), { onBuildRule } = services;
+  const build = (axis: "hide" | "block"): MenuEntries => onBuildRule && expr ? ["separator", { label: "Build a rule…", icon: RulesIcon, run: () => onBuildRule({ axis, expr }) }] : [];
   return [
-    { label: "Hide", icon: EyeOffIcon, entries: [own?.hide, "separator", ...lasting.map(fact => ({ label: fact.label, run: () => applyRule(services, "hide", fact) }))] },
+    { label: "Hide", icon: EyeOffIcon, entries: [own?.hide, "separator", ...lasting.map(fact => ({ label: fact.label, run: () => applyRule(services, "hide", fact) })), ...build("hide")] },
     { label: "Block", icon: BanIcon, entries: [own?.block, "separator", ...lasting.map((fact): MenuAction => ({ label: fact.label, confirm: {
       title: `Block everything ${fact.phrase}?`, danger: true, action: "Block",
       text: "These files leave every list and cannot be loaded or downloaded. This also goes for files that arrive later. You can turn the rule off in Rules.",
-      run: () => applyRule(services, "block", fact) } }))] },
+      run: () => applyRule(services, "block", fact) } })), ...build("block")] },
   ];
 }
 

@@ -923,6 +923,7 @@ async function setupPhase5Workspace() {
           predicate_json: body.predicate_json, enabled: body.enabled, rule_revision: 1,
         };
         rules.push(rule);
+        for (const e of body.exceptions ?? []) exceptions.push({ exception_id: nextId++, rule_id: rule.rule_id, target_kind: e.target_kind, target_id: Number(e.target_id), created_at_utc: 1 });
         return Response.json({ rule, meta: META }, { status: 201 });
       }
       if ((m = url.match(/^\/api\/v1\/policies\/(\d+)$/)) && method === "DELETE") {
@@ -930,19 +931,18 @@ async function setupPhase5Workspace() {
         if (index >= 0) rules.splice(index, 1);
         return Response.json({ removed: index >= 0, meta: META });
       }
+      if ((m = url.match(/^\/api\/v1\/policies\/(\d+)$/)) && method === "PUT") {
+        const rule = rules.find((r) => String(r.rule_id) === m![1])!;
+        Object.assign(rule, { axis: body.axis, target_kind: body.target_kind, predicate_json: body.predicate_json, enabled: body.enabled, rule_revision: body.rule_revision + 1 });
+        for (let i = exceptions.length; i--;) if (exceptions[i].rule_id === rule.rule_id) exceptions.splice(i, 1);
+        for (const e of body.exceptions) exceptions.push({ exception_id: nextId++, rule_id: rule.rule_id, target_kind: e.target_kind, target_id: Number(e.target_id), created_at_utc: 1 });
+        return Response.json({ rule, meta: META });
+      }
       if ((m = url.match(/^\/api\/v1\/policies\/(\d+)\/toggle$/))) {
         const rule = rules.find((r) => String(r.rule_id) === m![1])!;
         rule.enabled = body.enabled;
         rule.rule_revision = (rule.rule_revision as number) + 1;
         return Response.json({ rule, meta: META });
-      }
-      if ((m = url.match(/^\/api\/v1\/policies\/(\d+)\/exceptions$/))) {
-        const exception = {
-          exception_id: nextId++, rule_id: Number(m[1]), target_kind: body.target_kind,
-          target_id: Number(body.target_id), created_at_utc: 1,
-        };
-        exceptions.push(exception);
-        return Response.json({ exception, meta: META }, { status: 201 });
       }
 
       // Storage & backups.
@@ -1339,51 +1339,48 @@ describe("Phase 5 complete-product workspace", () => {
     expect(lastCall(calls, "DELETE", "/api/v1/files/301/metadata").csrf).toBe("csrf-p5");
     expect(root.textContent).toContain("from the catalog.");
     const view = await openSection(root, "Rules");
-    for (const [axis, kind, field, value, summary, predicate] of [
-      ["hide", "sender", "Sender contains", "spam", "sender contains “spam”", {op: "contains", field: "sender", value: "spam"}],
-      ["block", "group", "Newsgroup", "alt.test", "newsgroup is “alt.test”", {op: "eq", field: "group_name", value: "alt.test"}],
-      ["block", "logical_file", "File name", "302", "p2.jpg", null],
-      ["protect", "real_set", "Set ID", "10", "set 10", null],
+    const choose = async (axis: string) => { await act(async () => view.querySelector<HTMLInputElement>(`.rule-action input[value="${axis}"]`)!.click()); };
+    const findFile = async (name: string) => {
+      setFieldValue(byLabel<HTMLInputElement>(view, "File name"), name);
+      await clickAndFlush(button(view, "Find"));
+      await clickAndFlush(byLabel(view, "Files found").querySelector("button")!);
+    };
+    for (const [axis, part, field, value, summary, predicate] of [
+      ["hide", "Sender", "Sender contains", "spam", "sender contains “spam”", {op: "contains", field: "sender", value: "spam"}],
+      ["block", "Newsgroup", "Newsgroup is", "alt.test", "newsgroup is “alt.test”", {op: "eq", field: "group_name", value: "alt.test"}],
+      ["block", "one file", null, "302", "p2.jpg", null],
     ] as const) {
-      setFieldValue(byLabel<HTMLSelectElement>(view, "Action"), axis);
-      setFieldValue(byLabel<HTMLSelectElement>(view, "Applies to"), kind);
-      setFieldValue(byLabel<HTMLInputElement>(view, field), value);
-      if (kind === "logical_file") {
-        // A file is found by its name or number, then chosen.
-        await clickAndFlush(button(view, "Find"));
-        await clickAndFlush(byLabel(view, "Files found").querySelector("button")!);
-      }
-      expect(view.querySelector(".rule-author [aria-live]")?.textContent).toContain(summary);
+      await clickAndFlush(button(view, "New rule"));
+      await clickAndFlush(button(view, part));
+      // A file is found by its name or number, then chosen.
+      if (field) setFieldValue(byLabel<HTMLInputElement>(view, field), value); else await findFile(value);
+      await choose(axis);
+      expect(view.querySelector(".rule-preview")?.textContent).toContain(summary);
       await clickAndFlush(button(view, "Create rule"));
       expect(lastCall(calls, "POST", "/api/v1/policies")).toMatchObject({csrf: "csrf-p5", body: {
-        axis, target_kind: predicate ? "predicate" : kind, target_id: predicate ? null : value,
-        enabled: true, predicate_json: predicate ? JSON.stringify({node: "leaf", value: predicate}) : null,
+        axis, target_kind: predicate ? "predicate" : "logical_file", target_id: predicate ? null : value,
+        enabled: true, predicate_json: predicate ? JSON.stringify({node: "leaf", value: predicate}) : null, exceptions: [],
       }});
     }
-    setFieldValue(byLabel<HTMLSelectElement>(view, "Applies to"), "predicate");
-    setFieldValue(view.querySelector("textarea")!, "{nope");
-    const before = calls.length;
-    await clickAndFlush(button(view, "Create rule"));
-    expect(calls.length).toBe(before);
-    expect(view.textContent).toContain("Enter the conditions as valid JSON.");
 
     const rule = byLabel(view, "Turn off rule 101").closest("li")!;
     await clickAndFlush(byLabel(rule, "Turn off rule 101"));
     expect(lastCall(calls, "POST", "/api/v1/policies/101/toggle").body).toEqual({enabled: false});
     await clickAndFlush(byLabel(rule, "Turn on rule 101"));
     expect(lastCall(calls, "POST", "/api/v1/policies/101/toggle").body).toEqual({enabled: true});
-    setFieldValue(byLabel<HTMLInputElement>(rule, "File name"), "303");
-    await clickAndFlush(button(rule, "Find"));
-    await clickAndFlush(byLabel(rule, "Files found").querySelector("button")!);
-    await clickAndFlush(button(rule, "Add exception"));
-    expect(lastCall(calls, "POST", "/api/v1/policies/101/exceptions")).toMatchObject({
-      csrf: "csrf-p5", body: { target_kind: "logical_file", target_id: "303" },
+    // A rule and its exceptions are changed in one step.
+    await clickAndFlush(byLabel(rule, "Edit rule 101"));
+    await clickAndFlush(button(view, "Leave out a file"));
+    await findFile("303");
+    await clickAndFlush(button(view, "Save rule"));
+    expect(lastCall(calls, "PUT", "/api/v1/policies/101")).toMatchObject({
+      csrf: "csrf-p5", body: { rule_revision: 3, exceptions: [{ target_kind: "logical_file", target_id: "303" }] },
     });
-    expect(rule.textContent).toContain("Except p3.jpg");
+    expect(byLabel(view, "Turn off rule 101").closest("li")!.textContent).toContain("Except p3.jpg");
     const autoDeleteRule = [...view.querySelectorAll(".rule-card")].find(el => el.textContent?.includes("Delete the download of"))!;
     // It does nothing by itself, so it can be cleared away but not changed.
     expect(autoDeleteRule.textContent).toContain("Read-only");
-    expect(autoDeleteRule.textContent).not.toMatch(/Turn off|Add exception/);
+    expect(autoDeleteRule.textContent).not.toMatch(/Turn off|Edit/);
     await clickAndFlush(button(autoDeleteRule, "Delete"));
     await clickAndFlush(button(autoDeleteRule, "Confirm Delete"));
     expect(lastCall(calls, "DELETE", "/api/v1/policies/90").csrf).toBe("csrf-p5");

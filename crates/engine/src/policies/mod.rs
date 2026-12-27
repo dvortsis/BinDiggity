@@ -689,6 +689,84 @@ pub struct SelectionCopyDeletion {
     pub failed_local_paths: Vec<String>,
 }
 
+/// What a rule says.
+#[derive(Clone, Copy, Debug)]
+pub struct RuleDraft<'a> {
+    pub axis: &'a str,
+    pub target_kind: &'a str,
+    pub target_id: Option<i64>,
+    pub predicate_json: Option<&'a str>,
+    pub enabled: bool,
+    /// All exceptions that the rule has afterwards. `None` leaves them as they are.
+    pub exceptions: Option<&'a [(String, i64)]>,
+}
+
+/// The rule that a draft takes the place of.
+#[derive(Clone, Copy, Debug)]
+pub struct ExistingRule {
+    pub rule_id: i64,
+    /// The revision that the draft began with. A rule that has changed since is left alone.
+    pub revision: Option<i64>,
+}
+
+const USELESS_EXCEPTION: &str =
+    "this rule cannot have such an exception; delete it or switch it off instead";
+
+/// The lists know no other pairs, so the rule would go on as if nothing was excepted.
+fn exception_works(axis: &str, kind: &str, target: Option<i64>, except: &str, id: i64) -> bool {
+    let same = (kind, target) == (except, Some(id));
+    match kind {
+        "predicate" => except == "logical_file",
+        _ if matches!(axis, "hide" | "block") => same,
+        "real_set" => same || matches!(except, "logical_file" | "membership"),
+        _ => same || except == "logical_file",
+    }
+}
+
+/// Gives a rule the exceptions of its draft, and checks those that it keeps against what it says now.
+fn save_exceptions(
+    tx: &Connection,
+    rule_id: i64,
+    draft: &RuleDraft<'_>,
+) -> Result<(), ContractError> {
+    let stored: Vec<(i64, (String, i64))> = tx
+        .prepare(
+            "SELECT exception_id,target_kind,target_id FROM policy_rule_exceptions WHERE rule_id=?",
+        )
+        .and_then(|mut q| {
+            q.query_map([rule_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+                .collect()
+        })
+        .map_err(persistence)?;
+    let kept: Vec<_> = stored.iter().map(|(_, target)| target.clone()).collect();
+    let wanted = draft.exceptions.unwrap_or(&kept);
+    for (kind, id) in wanted {
+        if !EXCEPTION_TARGETS.contains(&kind.as_str())
+            || !exception_works(draft.axis, draft.target_kind, draft.target_id, kind, *id)
+        {
+            return Err(invalid(USELESS_EXCEPTION));
+        }
+    }
+    for (exception, target) in &stored {
+        if !wanted.contains(target) {
+            tx.execute(
+                "DELETE FROM policy_rule_exceptions WHERE exception_id=?",
+                [exception],
+            )
+            .map_err(persistence)?;
+        }
+    }
+    for (kind, id) in wanted {
+        tx.execute(
+            "INSERT INTO policy_rule_exceptions(rule_id,target_kind,target_id,created_at_utc)
+             VALUES(?1,?2,?3,unixepoch()) ON CONFLICT(rule_id,target_kind,target_id) DO NOTHING",
+            params![rule_id, kind, id],
+        )
+        .map_err(persistence)?;
+    }
+    Ok(())
+}
+
 pub struct PolicyEngine<'a>(pub &'a SqliteCatalog);
 
 impl PolicyEngine<'_> {
@@ -902,6 +980,32 @@ impl PolicyEngine<'_> {
         target_id: Option<i64>,
         predicate_json: Option<&str>,
     ) -> Result<(i64, QueryPublicationMeta), ContractError> {
+        self.save_rule(
+            None,
+            &RuleDraft {
+                axis,
+                target_kind,
+                target_id,
+                predicate_json,
+                enabled: true,
+                exceptions: None,
+            },
+        )
+    }
+
+    /// Makes a rule, or changes `existing`, in one step with its exceptions. A file that the rule
+    /// leaves out is therefore never hidden or blocked in between, and keeps its download.
+    pub fn save_rule(
+        &self,
+        existing: Option<ExistingRule>,
+        draft: &RuleDraft<'_>,
+    ) -> Result<(i64, QueryPublicationMeta), ContractError> {
+        let RuleDraft {
+            axis,
+            target_kind,
+            target_id,
+            ..
+        } = *draft;
         if !AXES.contains(&axis) {
             return Err(invalid(format!("unsupported policy axis {axis:?}")));
         }
@@ -914,11 +1018,12 @@ impl PolicyEngine<'_> {
             if target_id.is_some() {
                 return Err(invalid("predicate rules take no target_id"));
             }
-            let json = predicate_json.ok_or_else(|| invalid("predicate rule requires JSON"))?;
+            let json =
+                (draft.predicate_json).ok_or_else(|| invalid("predicate rule requires JSON"))?;
             let expr = parse_predicate_rule(json)?;
             Some(serde_json::to_string(&expr).map_err(persistence)?)
         } else {
-            if predicate_json.is_some() {
+            if draft.predicate_json.is_some() {
                 return Err(invalid("only predicate rules carry predicate JSON"));
             }
             None
@@ -934,13 +1039,43 @@ impl PolicyEngine<'_> {
                 return Err(invalid(format!("unknown {target_kind} target {id}")));
             }
         }
-        tx.execute(
-            "INSERT INTO policy_rules(axis,target_kind,target_id,predicate_json,enabled,rule_revision)
-             VALUES(?1,?2,?3,?4,1,1)",
-            params![axis, target_kind, target_id, stored_predicate],
-        )
-        .map_err(persistence)?;
-        let rule_id = tx.last_insert_rowid();
+        let rule_id = if let Some(ExistingRule { rule_id, revision }) = existing {
+            let current: i64 = tx
+                .query_row(
+                    "SELECT rule_revision FROM policy_rules WHERE rule_id=?1",
+                    [rule_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(persistence)?
+                .ok_or_else(|| invalid(format!("unknown policy rule {rule_id}")))?;
+            if revision.is_some_and(|seen| seen != current) {
+                return Err(ContractError::StaleRevision);
+            }
+            tx.execute(
+                "UPDATE policy_rules SET axis=?2,target_kind=?3,target_id=?4,predicate_json=?5,
+                 enabled=?6,rule_revision=rule_revision+1 WHERE rule_id=?1",
+                params![
+                    rule_id,
+                    axis,
+                    target_kind,
+                    target_id,
+                    stored_predicate,
+                    draft.enabled
+                ],
+            )
+            .map_err(persistence)?;
+            rule_id
+        } else {
+            tx.execute(
+                "INSERT INTO policy_rules(axis,target_kind,target_id,predicate_json,enabled,rule_revision)
+                 VALUES(?1,?2,?3,?4,?5,1)",
+                params![axis, target_kind, target_id, stored_predicate, draft.enabled],
+            )
+            .map_err(persistence)?;
+            tx.last_insert_rowid()
+        };
+        save_exceptions(&tx, rule_id, draft)?;
         bump_policy_generation(&tx)?;
         let meta = publication_meta(&tx)?;
         tx.commit().map_err(persistence)?;
@@ -1027,18 +1162,8 @@ impl PolicyEngine<'_> {
             .optional()
             .map_err(persistence)?
             .ok_or_else(|| invalid(format!("unknown policy rule {rule_id}")))?;
-        // The lists know no other pairs, so the rule would go on as if nothing was excepted.
-        let same = (kind.as_str(), target) == (target_kind, Some(target_id));
-        let works = match kind.as_str() {
-            "predicate" => target_kind == "logical_file",
-            _ if matches!(axis.as_str(), "hide" | "block") => same,
-            "real_set" => same || matches!(target_kind, "logical_file" | "membership"),
-            _ => same || target_kind == "logical_file",
-        };
-        if !works {
-            return Err(invalid(
-                "this rule cannot have such an exception; delete it or switch it off instead",
-            ));
+        if !exception_works(&axis, &kind, target, target_kind, target_id) {
+            return Err(invalid(USELESS_EXCEPTION));
         }
         tx.execute(
             "INSERT INTO policy_rule_exceptions(rule_id,target_kind,target_id,created_at_utc)
@@ -2149,6 +2274,107 @@ mod tests {
             engine.add_exception(9999, "logical_file", 1),
             Err(ContractError::InvalidQuery(_))
         ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_changed_rule_keeps_its_number_and_takes_its_exceptions_along() {
+        let (catalog, dir) = catalog_with_files("policy_change", 3);
+        let engine = PolicyEngine(&catalog);
+        let any = r#"{"node":"or","value":[]}"#;
+        let all = r#"{"node":"and","value":[]}"#;
+        let draft = RuleDraft {
+            axis: "hide",
+            target_kind: "predicate",
+            target_id: None,
+            predicate_json: Some(all),
+            enabled: true,
+            exceptions: None,
+        };
+        let except = |ids: &[i64]| -> Vec<(String, i64)> {
+            ids.iter().map(|id| ("logical_file".into(), *id)).collect()
+        };
+        let excepted = || -> Vec<i64> {
+            let all = engine.list_exceptions().unwrap();
+            all.iter().map(|e| e.target_id).collect()
+        };
+        let two = except(&[1, 2]);
+        let (rule_id, meta) = engine
+            .save_rule(
+                None,
+                &RuleDraft {
+                    exceptions: Some(&two),
+                    ..draft
+                },
+            )
+            .unwrap();
+        for (file, shown) in [(1, true), (2, true), (3, false)] {
+            let permissions = engine.evaluate_file_permissions(FileId(file)).unwrap();
+            assert_eq!(permissions.visible, shown);
+        }
+
+        // Without a list the exceptions stay, and with one it is the whole list.
+        let existing = |revision| {
+            Some(ExistingRule {
+                rule_id,
+                revision: Some(revision),
+            })
+        };
+        let block = RuleDraft {
+            axis: "block",
+            ..draft
+        };
+        let (same, changed) = engine.save_rule(existing(1), &block).unwrap();
+        assert_eq!(same, rule_id);
+        assert!(changed.policy_generation > meta.policy_generation);
+        assert_eq!(excepted(), [1, 2]);
+        let one = except(&[2, 3]);
+        let off = RuleDraft {
+            enabled: false,
+            predicate_json: Some(any),
+            exceptions: Some(&one),
+            ..block
+        };
+        engine.save_rule(existing(2), &off).unwrap();
+        assert_eq!(excepted(), [2, 3]);
+        let rules = engine.list_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            (
+                rules[0].axis.as_str(),
+                rules[0].enabled,
+                rules[0].rule_revision
+            ),
+            ("block", false, 3)
+        );
+        assert_eq!(rules[0].predicate_json.as_deref(), Some(any));
+
+        // Refused: a revision from before, a rule that is gone, and exceptions that would do nothing.
+        assert!(matches!(
+            engine.save_rule(existing(2), &draft),
+            Err(ContractError::StaleRevision)
+        ));
+        let gone = ExistingRule {
+            rule_id: 99,
+            revision: None,
+        };
+        assert!(engine.save_rule(Some(gone), &draft).is_err());
+        let one_file = RuleDraft {
+            target_kind: "logical_file",
+            target_id: Some(1),
+            predicate_json: None,
+            ..draft
+        };
+        assert!(engine.save_rule(existing(3), &one_file).is_err());
+        assert_eq!(engine.list_rules().unwrap(), rules);
+        assert_eq!(excepted(), [2, 3]);
+        let none = RuleDraft {
+            exceptions: Some(&[]),
+            ..one_file
+        };
+        engine.save_rule(existing(3), &none).unwrap();
+        assert!(excepted().is_empty());
+        assert_eq!(engine.list_rules().unwrap()[0].target_id, Some(1));
         let _ = std::fs::remove_dir_all(dir);
     }
 

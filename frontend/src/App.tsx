@@ -40,6 +40,9 @@ import { NewsgroupsView } from "./components/NewsgroupsView";
 import { withoutRemovedGroups } from "./components/groupCrawlState";
 import { NzbDropTarget } from "./components/NzbDropTarget";
 import { useNzbIntake } from "./components/NzbIntake";
+import type { RuleWork } from "./components/RuleBuilder";
+import type { RuleStart } from "./components/ruleModel";
+import { RuleStartProvider } from "./components/ruleStart";
 import { RulesReviewView } from "./components/RulesReviewView";
 import { SavedViewsPanel } from "./components/SavedViewsPanel";
 import { SettingsView, type SettingsTab } from "./components/SettingsView";
@@ -437,7 +440,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [setStart, setSetStart] = useState<{ set: DecimalId; file: DecimalId } | null>(null);
   const [viewer, setViewer] = useState<{file: FileRowDto; sequence?: readonly FileRowDto[]; setId?: DecimalId; resume?: ViewerState} | null>(null);
   const [viewerDocked, setViewerDocked] = useState(false);
-  const [protect, setProtect] = useState<FileRowDto | null>(null);
+  const [ruleStart, setRuleStart] = useState<{ start: RuleStart; key: number } | null>(null);
+  const ruleDesk = useRef<RuleWork | null>(null);
+  const navigateTo = useRef<(next: WorkspaceSection) => void>(() => {});
+  const buildRule = useCallback((start: RuleStart) => { navigateTo.current("rules"); setRuleStart(old => ({ start, key: (old?.key ?? 0) + 1 })); }, []);
   const jumpRequest = useRef(0);
   const { toast, onUndoNotice } = useUndoNotice();
   const { start: exportNzb, ...nzbExport } = useNzbExport(client, setStatus);
@@ -571,7 +577,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   function leave(next: WorkspaceSection) {
     if (next === section) return;
     jumpRequest.current++;
-    setFocusJob(null); if (!viewerDocked) setViewer(null); setProtect(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
+    setFocusJob(null); if (!viewerDocked) setViewer(null); setRuleStart(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
     if (!isBrowseSection(next)) setInspectorOpen(false);
   }
   function navigate(next: WorkspaceSection) {
@@ -693,6 +699,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       if (version === jumpRequest.current && mounted.current) setStatus(errorText(err, "Bookmarked file is unavailable."));
     }
   }
+  navigateTo.current = navigate;
   /** Opens a review item over the inbox, so that closing it returns there. */
   async function openFile(id: DecimalId) {
     const version = ++jumpRequest.current;
@@ -704,7 +711,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     }
   }
   const actions = { client, onStatus: setStatus, onRefresh: workChanged, onUndoNotice, onViewJob: viewJob,
-    onProtect: (file: FileRowDto) => { navigate("rules"); setProtect(file); },
+    onProtect: (file: FileRowDto) => buildRule({ axis: "protect", file }),
     onUnavailable: (id: DecimalId) => { setItem(current => current && "file_id" in current && current.file_id === id ? null : current); },
   };
   const detach = useDetachedWindows({
@@ -768,12 +775,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     page.result?.items.find(r => "set_id" in r && r.set_id === item.set_id) ?? item : item;
   const browsing = isBrowseSection(section);
   const jobsError = "jobsError" in transfers && typeof transfers.jobsError === "string" ? transfers.jobsError : transfers.errors;
-  const menuServices = { ...actions, clicks, onOpenPart: openPart, onExportNzb: exportNzb, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
+  const menuServices = { ...actions, clicks, onOpenPart: openPart, onExportNzb: exportNzb, onBuildRule: buildRule, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
     uncover();
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <GroupNamesContext value={groupNames}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
+  return <GroupNamesContext value={groupNames}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><RuleStartProvider value={buildRule}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
@@ -830,11 +837,11 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} figures={downloadFigures} nzbIntake={nzbIntake} focusJob={focusJob}
       selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
-    {section === "rules" && <RulesReviewView client={client} initialFile={protect} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
+    {section === "rules" && <RulesReviewView key={ruleStart?.key} client={client} start={ruleStart?.start} desk={ruleDesk} onReturn={() => navigate("rules")} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
     {section === "about" && <AboutView client={client} />}
     {section === "settings" && <SettingsView onGroups={() => navigate("groups")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} views={views} onViewsChange={next => { borrowPresentation(query.ast.content_type); saveViews(next); }} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
-  </AppShell></ItemMenusProvider></CategoryQuestionProvider></BackgroundWorkProvider></DownloadLocationProvider></GroupNamesContext>;
+  </AppShell></ItemMenusProvider></CategoryQuestionProvider></RuleStartProvider></BackgroundWorkProvider></DownloadLocationProvider></GroupNamesContext>;
 }
