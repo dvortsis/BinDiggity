@@ -1,0 +1,353 @@
+{
+  "shots": {
+    "gap-01-home-true-empty": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-01-home-true-empty.png",
+      "screen": "Home (Empty)",
+      "url": "http://127.0.0.1:18921/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 0 Videos 0 Archives 0 Un",
+      "dialogs": []
+    },
+    "gap-01b-discover-true-empty": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-01b-discover-true-empty.png",
+      "screen": "Discover (Empty)",
+      "url": "http://127.0.0.1:18921/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 0 Videos 0 Archives 0 Un",
+      "dialogs": []
+    },
+    "gap-02-home-populated-jobs": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-02-home-populated-jobs.png",
+      "screen": "Home (Populated Jobs)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Home",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Home What is new, what is running and what needs you. No diggity. Just binaries. Browse your newsgroups as photos, videos and archives. Preview first, then download what you want. Discover Import NZB Manage groups Crawls No crawl is run",
+      "dialogs": []
+    },
+    "gap-03-queue-populated": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-03-queue-populated.png",
+      "screen": "Queue (Populated)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Queue",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Queue What is downloading, what comes next, and what has finished. Idle Time left – Left to download Nothing This session 0 B Connections 0 of 8 Pause queue Downloads at once 2 1 2 3 4 5 6 8 10 12 16 Speed limit None None 1 MB/s 2 MB/s 5 ",
+      "dialogs": []
+    },
+    "gap-04-groups-standard-populated": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-04-groups-standard-populated.png",
+      "screen": "Groups (Standard, live jobs)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Groups",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Groups Your newsgroups, what they hold and how their crawls are doing. Your groups All crawls Find groups All 26 Crawling Waiting Stopped 1 Problems Search groups Sort Crawl order Crawl order Name Most files View Standard Compact Standard",
+      "dialogs": []
+    },
+    "gap-04b-groups-compact": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-04b-groups-compact.png",
+      "screen": "Groups (Compact)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Groups",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Groups Your newsgroups, what they hold and how their crawls are doing. Your groups All crawls Find groups All 26 Crawling Waiting Stopped 1 Problems Search groups Sort Crawl order Crawl order Name Most files View Compact Compact Standard ",
+      "dialogs": []
+    },
+    "gap-04c-groups-detailed": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-04c-groups-detailed.png",
+      "screen": "Groups (Detailed)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Groups",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Groups Your newsgroups, what they hold and how their crawls are doing. Your groups All crawls Find groups All 26 Crawling Waiting Stopped 1 Problems Search groups Sort Crawl order Crawl order Name Most files View Detailed Compact Standard",
+      "dialogs": []
+    },
+    "gap-05-groups-all-crawls-populated": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-05-groups-all-crawls-populated.png",
+      "screen": "Groups (All crawls, populated)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Groups",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Groups Your newsgroups, what they hold and how their crawls are doing. Your groups All crawls Find groups All 40 Running Queued Paused 1 Failed 3 Completed 36 Cancelled Sort Newest first Newest first Oldest first alt.binaries.test.crawl.p",
+      "dialogs": []
+    },
+    "gap-06-downloads-local-copies-populated": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-06-downloads-local-copies-populated.png",
+      "screen": "Downloads (Local copies, populated)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Downloads",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Downloads Downloaded files, NZB import and export, and presets. Local copies NZB Cache Presets History Local copies Saved in C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\root-rich\\downloads Open folder field-collect",
+      "dialogs": []
+    },
+    "gap-07-tooltip-hover-view-btn": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-07-tooltip-hover-view-btn.png",
+      "screen": "Tooltip (Gallery view button)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-08-discover-gallery": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-08-discover-gallery.png",
+      "screen": "Discover (Photos Gallery)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-09-discover-details": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-09-discover-details.png",
+      "screen": "Discover (Photos Details)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-10-context-menu-details-row": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-10-context-menu-details-row.png",
+      "screen": "Context Menu (Details Row)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-11-opened-part-grid": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-11-opened-part-grid.png",
+      "screen": "Opened Part (Grid view)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-12-discover-threaded": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-12-discover-threaded.png",
+      "screen": "Discover (Photos Threaded)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-13-discover-grouped-sender": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-13-discover-grouped-sender.png",
+      "screen": "Discover (Grouped by Sender)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-14-discover-videos": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-14-discover-videos.png",
+      "screen": "Discover (Videos)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-15-video-player-viewer": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-15-video-player-viewer.png",
+      "screen": "Media Viewer (Video)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": [
+        "forest-walk-field-recording-12.avi"
+      ]
+    },
+    "gap-16-discover-archives": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-16-discover-archives.png",
+      "screen": "Discover (Archives)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-17-archive-details-passwords": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-17-archive-details-passwords.png",
+      "screen": "Archive Details & Passwords",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-18-discover-unidentified": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-18-discover-unidentified.png",
+      "screen": "Discover (Unidentified)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-19-discover-sets": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-19-discover-sets.png",
+      "screen": "Discover (Sets)",
+      "setsClicked": false,
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-20-header-session-menu": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-20-header-session-menu.png",
+      "screen": "Header Session Menu",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-21-shortcuts-dialog": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-21-shortcuts-dialog.png",
+      "screen": "Shortcuts Dialog",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": [
+        "Keyboard shortcuts"
+      ]
+    },
+    "gap-22-confirm-empty-cache": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-22-confirm-empty-cache.png",
+      "screen": "Confirm Dialog (Empty cache)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Downloads",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Downloads Downloaded files, NZB import and export, and presets. Local copies NZB Cache Presets History Cache Recently loaded files and thumbnails, kept so that they open faster. Thumbnails on disk stay after a restart. CATEGORY ENTRIES ",
+      "dialogs": []
+    },
+    "gap-23-discover-counts-facets": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-23-discover-counts-facets.png",
+      "screen": "Discover (Counts panel)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    },
+    "gap-24-error-state-500": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-24-error-state-500.png",
+      "screen": "Queue (Simulated 500 Error)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Queue",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Queue What is downloading, what comes next, and what has finished. Idle Time left – Left to download Nothing This session 0 B Connections 0 of 8 Pause queue Downloads at once 2 1 2 3 4 5 6 8 10 12 16 Speed limit None None 1 MB/s 2 MB/s 5 ",
+      "dialogs": []
+    },
+    "gap-25-tray-row-above-footer": {
+      "file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-ui-review-2026-12-26\\captures\\gap-25-tray-row-above-footer.png",
+      "screen": "Tray / Row above footer (NZB Export)",
+      "url": "http://127.0.0.1:18922/",
+      "h1": "Discover",
+      "scrollY": 0,
+      "overflow": false,
+      "bodyTextSample": "Discover Find, preview and download files from your newsgroups. Save search 100 per page 25 per page 50 per page 100 per page 250 per page 500 per page 1,000 per page 2,500 per page 5,000 per page Unlimited Photos 10,209 Videos 5,081 Arch",
+      "dialogs": []
+    }
+  },
+  "flows": {
+    "add_group_by_name": {
+      "path": "Groups (1) -> Find groups (2) -> type name -> Follow and start (3)",
+      "clicks": 3,
+      "notes": "Requires switching off Your groups to Find groups; Follow and start is single-step."
+    },
+    "find_files_by_sender": {
+      "path": "Discover (1) -> Any sender (2) -> type/pick -> Enter (3)",
+      "clicks": 3,
+      "notes": "Sender filter autocomplete finds substring directly; no Apply button needed."
+    },
+    "preview_photo": {
+      "path": "Discover (1) -> click card (2)",
+      "clicks": 2,
+      "notes": "Opens Photo Viewer modal directly; Escape closes back to list."
+    },
+    "download_file": {
+      "path": "Discover (1) -> hover card -> Download icon (2) [OR click card -> Download (3)]",
+      "clicks": 2,
+      "notes": "Hover action button appears directly on card; also reachable via Details pane or right-click menu."
+    },
+    "cleanup_hide_undo": {
+      "path": "Details / Viewer -> Hide (1) -> Undo toast (2)",
+      "clicks": 2,
+      "notes": "Single-click Hide with focusable Undo toast; permanent Block/Remove ask confirmation."
+    },
+    "state_preservation_discover_groups_discover": {
+      "before": {
+        "scrollTop": 0,
+        "checkedCount": 1
+      },
+      "after": {
+        "scrollTop": 0,
+        "checkedCount": 1
+      }
+    }
+  },
+  "context_menus": {
+    "details_row": [
+      "Show in the preview pane",
+      "Open in the viewerClick",
+      "Open in",
+      "Open in grid view",
+      "Open in gallery view",
+      "Download",
+      "Download with a preset…",
+      "Export as NZB",
+      "Show only",
+      "Leave out",
+      "Hide",
+      "Block",
+      "Select",
+      "Put in a set…",
+      "Bookmark",
+      "Protect…",
+      "Copy",
+      "Remove from the catalog…"
+    ]
+  },
+  "jobs_api_check": {
+    "status": 200,
+    "bodySample": "{\"jobs\":[{\"attempts\":3,\"created_at_utc\":1798346483,\"dedupe_key\":null,\"failure_class\":\"user_or_config_action\",\"job_id\":\"1\",\"kind\":\"header_crawl\",\"last_error\":\"Invalid crawl payload: invalid type: integer `5`, expected a string at line 1 column 14.\",\"max_attempts\":3,\"payload_json\":\"{\\\"group_id\\\": 5, \\\"group_name\\\": \\\"alt.binaries.test.crawl.live\\\", \\\"epoch_id\\\": 9}\",\"priority\":0,\"progress_done\":1842"
+  },
+  "errors": []
+}

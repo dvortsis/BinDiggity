@@ -1,0 +1,420 @@
+{
+  "total_checked": 746,
+  "total_failures": 23,
+  "failures": [
+    {
+      "shot": "22-video-player-viewer",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "1\u2013100",
+      "sel": "strong",
+      "fg": "#161b30",
+      "sampled_bg": "#393b44",
+      "ratio": 1.53,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 294,
+        "y": 269,
+        "w": 39,
+        "h": 19
+      }
+    },
+    {
+      "shot": "27-photo-viewer-modal",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "1\u2013100",
+      "sel": "strong",
+      "fg": "#161b30",
+      "sampled_bg": "#393b44",
+      "ratio": 1.53,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 294,
+        "y": 269,
+        "w": 39,
+        "h": 19
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "1\u2013100",
+      "sel": "strong",
+      "fg": "#161b30",
+      "sampled_bg": "#393b44",
+      "ratio": 1.53,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 294,
+        "y": 269,
+        "w": 39,
+        "h": 19
+      }
+    },
+    {
+      "shot": "22-video-player-viewer",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Discover",
+      "sel": "h1",
+      "fg": "#161b30",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 3.0,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 92,
+        "w": 366,
+        "h": 29
+      }
+    },
+    {
+      "shot": "22-video-player-viewer",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Find, preview and download files from yo",
+      "sel": "p",
+      "fg": "#535a6e",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 125,
+        "w": 366,
+        "h": 22
+      }
+    },
+    {
+      "shot": "22-video-player-viewer",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Photos",
+      "sel": "button#tab-photos",
+      "fg": "#161b30",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 163,
+        "w": 142,
+        "h": 42
+      }
+    },
+    {
+      "shot": "22-video-player-viewer",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Videos",
+      "sel": "button#tab-videos",
+      "fg": "#535a6e",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 410,
+        "y": 163,
+        "w": 141,
+        "h": 42
+      }
+    },
+    {
+      "shot": "27-photo-viewer-modal",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Discover",
+      "sel": "h1",
+      "fg": "#161b30",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 3.0,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 92,
+        "w": 366,
+        "h": 29
+      }
+    },
+    {
+      "shot": "27-photo-viewer-modal",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Find, preview and download files from yo",
+      "sel": "p",
+      "fg": "#535a6e",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 125,
+        "w": 366,
+        "h": 22
+      }
+    },
+    {
+      "shot": "27-photo-viewer-modal",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Photos",
+      "sel": "button#tab-photos",
+      "fg": "#161b30",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 163,
+        "w": 142,
+        "h": 42
+      }
+    },
+    {
+      "shot": "27-photo-viewer-modal",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Videos",
+      "sel": "button#tab-videos",
+      "fg": "#535a6e",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 410,
+        "y": 163,
+        "w": 141,
+        "h": 42
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Discover",
+      "sel": "h1",
+      "fg": "#161b30",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 3.0,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 92,
+        "w": 366,
+        "h": 29
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Photos",
+      "sel": "button#tab-photos",
+      "fg": "#161b30",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 163,
+        "w": 142,
+        "h": 42
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Videos",
+      "sel": "button#tab-videos",
+      "fg": "#535a6e",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 410,
+        "y": 163,
+        "w": 141,
+        "h": 42
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Archives",
+      "sel": "button#tab-archives",
+      "fg": "#535a6e",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 555,
+        "y": 163,
+        "w": 153,
+        "h": 42
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Unidentified",
+      "sel": "button#tab-unidentified",
+      "fg": "#535a6e",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 712,
+        "y": 163,
+        "w": 182,
+        "h": 42
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "of about 7,729 files",
+      "sel": "span",
+      "fg": "#535a6e",
+      "sampled_bg": "#3b3d46",
+      "ratio": 1.57,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 294,
+        "y": 268,
+        "w": 161,
+        "h": 21
+      }
+    },
+    {
+      "shot": "22-video-player-viewer",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "of about 3,446 files",
+      "sel": "span",
+      "fg": "#535a6e",
+      "sampled_bg": "#3a3d46",
+      "ratio": 1.58,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 294,
+        "y": 268,
+        "w": 161,
+        "h": 21
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "Find, preview and download files from yo",
+      "sel": "p",
+      "fg": "#535a6e",
+      "sampled_bg": "#3a3d46",
+      "ratio": 1.58,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 264,
+        "y": 125,
+        "w": 366,
+        "h": 22
+      }
+    },
+    {
+      "shot": "22-video-player-viewer",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "5,048",
+      "sel": "span.tab-count.item-count",
+      "fg": "#535a6e",
+      "sampled_bg": "#3a3c45",
+      "ratio": 1.6,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 360,
+        "y": 174,
+        "w": 32,
+        "h": 20
+      }
+    },
+    {
+      "shot": "27-photo-viewer-modal",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "5,048",
+      "sel": "span.tab-count.item-count",
+      "fg": "#535a6e",
+      "sampled_bg": "#3a3c45",
+      "ratio": 1.6,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 360,
+        "y": 174,
+        "w": 32,
+        "h": 20
+      }
+    },
+    {
+      "shot": "27-photo-viewer-modal",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "of about 5,728 files",
+      "sel": "span",
+      "fg": "#535a6e",
+      "sampled_bg": "#3a3c46",
+      "ratio": 1.6,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 294,
+        "y": 268,
+        "w": 161,
+        "h": 21
+      }
+    },
+    {
+      "shot": "28-command-palette",
+      "skin": "modern",
+      "palette": "skin-light",
+      "text": "5,048",
+      "sel": "span.tab-count.item-count",
+      "fg": "#535a6e",
+      "sampled_bg": "#3a3c45",
+      "ratio": 1.6,
+      "required": 4.5,
+      "pass": false,
+      "rect": {
+        "x": 360,
+        "y": 174,
+        "w": 32,
+        "h": 20
+      }
+    }
+  ]
+}

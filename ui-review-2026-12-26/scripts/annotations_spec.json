@@ -1,0 +1,336 @@
+[
+  {
+    "id": "F01",
+    "output": "F01-opened-part-scope.png",
+    "source": "clean-06-opened-part-grid-page.png",
+    "priority": "High",
+    "title": "Opened-part page shrinks global rail counts and repeats sender",
+    "meta": "Opened-part (Grid) · Modern Light · 2250×1260 · Clean fixture",
+    "boxes": [
+      {"rect": [14, 345, 222, 470], "label": "Rail counts mutated to 11/2/1 (should stay 10,209/5,081/5,075)", "tone": "Blocking"},
+      {"rect": [250, 175, 815, 222], "label": "Tab counts duplicate rail counts", "tone": "Medium"},
+      {"rect": [365, 225, 520, 266], "label": "Contradictory 'Any sender' filter", "tone": "Blocking"},
+      {"rect": [265, 438, 495, 478], "label": "Sender repeated on every card", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F02",
+    "output": "F02-readonly-rules-editable.png",
+    "source": "37-rules-modern-light.png",
+    "priority": "High",
+    "title": "Server-managed auto_delete rule shows editable Turn off & Delete controls",
+    "meta": "Rules & review · Modern Light · 2250×1260",
+    "crop": [230, 60, 2250, 1080],
+    "boxes": [
+      {"rect": [938, 600, 2208, 680], "label": "auto_delete exposes Turn off + Delete (DS §5.5: read-only)", "tone": "Blocking"},
+      {"rect": [938, 705, 1600, 770], "label": "Awkward 'Group Exclude' casing", "tone": "Low"},
+      {"rect": [938, 825, 1300, 868], "label": "Awkward '1 rule for one file each'", "tone": "Low"}
+    ]
+  },
+  {
+    "id": "F03",
+    "output": "F03-stale-queued-footer.png",
+    "source": "clean-01-queue-real-download.png",
+    "priority": "High",
+    "title": "Completed download keeps stale 'Queued' message in footer",
+    "meta": "Queue & persistent footer · Modern Light · 2250×1260",
+    "boxes": [
+      {"rect": [250, 1110, 2205, 1212], "label": "File finished (Open / Show in folder)", "tone": "Low"},
+      {"rect": [1915, 1216, 2240, 1255], "label": "Footer still says 'Queued alpine-spire-vertical-study-39.jpg'", "tone": "Blocking"}
+    ]
+  },
+  {
+    "id": "F04",
+    "output": "F04-crawl-completed-badges.png",
+    "source": "gap-05-groups-all-crawls-populated.png",
+    "priority": "High",
+    "title": "Green 'Completed' pill repeated on all 36 normal crawl history rows",
+    "meta": "Groups → All crawls · Modern Light · 2250×1260",
+    "crop": [230, 60, 2250, 1160],
+    "boxes": [
+      {"rect": [1015, 585, 1135, 1140], "label": "36 routine 'Completed' badges drown out exceptions", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F05",
+    "output": "F05-connectivity-truth.png",
+    "source": "36-downloads-local-copies.png",
+    "priority": "High",
+    "title": "Local failure blames Usenet provider (see 41-state-offline-mode for Offline badge)",
+    "meta": "Downloads → Local copies · Modern Light · 2250×1260",
+    "crop": [230, 0, 2250, 620],
+    "boxes": [
+      {"rect": [270, 325, 920, 405], "label": "Local jobs failure blames provider Settings", "tone": "Blocking"}
+    ]
+  },
+  {
+    "id": "F06",
+    "output": "F06-group-mixed-counts-zeroes.png",
+    "source": "30-groups-your-groups-modern-light.png",
+    "priority": "High",
+    "title": "Groups Standard mixes 24.8M with 812,400 and repeats zeroes",
+    "meta": "Groups → Your groups (Standard) · Modern Light · 2250×1260",
+    "crop": [230, 230, 2250, 1080],
+    "boxes": [
+      {"rect": [1445, 875, 1965, 932], "label": "Mixed notation: 24.8M, 4.2M, 812,400, 2.1M", "tone": "Medium"},
+      {"rect": [1445, 315, 1920, 375], "label": "Repeated '0' across 3 empty type columns", "tone": "Low"}
+    ]
+  },
+  {
+    "id": "F07",
+    "output": "F07-oversized-h1-focus-ring.png",
+    "source": "11-discover-photos-grid-modern-light.png",
+    "priority": "High",
+    "title": "Programmatic H1 focus ring stretches across ~400 px flex width",
+    "meta": "All pages & all 5 skins · Modern Light · 2250×1260",
+    "crop": [230, 60, 1450, 240],
+    "boxes": [
+      {"rect": [256, 78, 636, 134], "label": "Focus outline wraps full block (~380 px), not 'Discover'", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F08",
+    "output": "F08-mascot-in-archive-results.png",
+    "source": "clean-02-archive-details-passwords.png",
+    "priority": "High",
+    "title": "Archive rows (and .nfo tiles) show mascot head instead of file-type icons",
+    "meta": "Discover → Archives Details · Modern Light · 2250×1260",
+    "crop": [230, 240, 1450, 820],
+    "boxes": [
+      {"rect": [306, 338, 356, 780], "label": "Mascot head used on RAR/ZIP/7Z rows (DS §3.10 violation)", "tone": "Blocking"}
+    ]
+  },
+  {
+    "id": "F09",
+    "output": "F09-stuck-context-menu-overlay.png",
+    "source": "gap-22-confirm-empty-cache.png",
+    "priority": "Medium",
+    "title": "Stuck context menu persists across Escape/navigation and overlaps Confirm dialog",
+    "meta": "Downloads → Cache Confirm · Modern Light · 2250×1260",
+    "crop": [220, 60, 2250, 1020],
+    "boxes": [
+      {"rect": [350, 345, 600, 990], "label": "Stale Discover file menu stuck over Downloads Confirm box", "tone": "Blocking"},
+      {"rect": [275, 535, 2205, 595], "label": "Empty cache confirmation obscured underneath", "tone": "Blocking"}
+    ]
+  },
+  {
+    "id": "F10",
+    "output": "F10-small-18px-targets.png",
+    "source": "38-settings-automation-modern-light.png",
+    "priority": "Medium",
+    "title": "18×18 px checkboxes and 20–21 px links fall below 24×24 px floor",
+    "meta": "Settings → Automation (+Discover, Footer) · Modern Light · 2250×1260",
+    "crop": [230, 180, 1280, 1050],
+    "boxes": [
+      {"rect": [270, 265, 345, 700], "label": "18×18 px checkboxes (< 24×24 SC 2.5.8 floor)", "tone": "Blocking"},
+      {"rect": [270, 815, 345, 995], "label": "15 small checkboxes on this tab alone", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F11",
+    "output": "F11-inspector-dock-reflow-cls.png",
+    "source": "24-set-inspector-modern-light.png",
+    "priority": "Medium",
+    "title": "Opening Details dock squeezes grid 7→6 cols (measured CLS = 0.4686)",
+    "meta": "Discover Grid + Details pane · Modern Light · 2250×1260",
+    "boxes": [
+      {"rect": [250, 285, 1810, 1180], "label": "Grid jumps 7→6 columns on dock open (CLS 0.4686)", "tone": "Medium"},
+      {"rect": [1825, 78, 2225, 1210], "label": "Docked inspector (no anchor restoration)", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F12",
+    "output": "F12-queue-identity-and-cancelled.png",
+    "source": "gap-03-queue-populated.png",
+    "priority": "Medium",
+    "title": "Unresolved jobs show bare 'Download', raw serde error, Cancelled in 'Finished'",
+    "meta": "Queue · Modern Light · 2250×1260",
+    "crop": [230, 280, 2250, 1220],
+    "boxes": [
+      {"rect": [270, 515, 940, 745], "label": "Bare 'Download' + raw serde error leaked to user", "tone": "Blocking"},
+      {"rect": [270, 1072, 2210, 1195], "label": "'Cancelled' grouped inside 'Finished' with Retry button", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F13",
+    "output": "F13-unlabeled-view-controls.png",
+    "source": "clean-04-view-options-popover.png",
+    "priority": "Medium",
+    "title": "Unlabeled view-toggle icons and Thumbnail size slider lacks current value",
+    "meta": "Discover toolbar · Modern Light · 2250×1260",
+    "crop": [1400, 60, 2250, 460],
+    "boxes": [
+      {"rect": [1915, 95, 2075, 145], "label": "4 unlabeled icon-only view toggles", "tone": "Medium"},
+      {"rect": [1535, 155, 1915, 345], "label": "Slider shows no value label (e.g. 'Medium')", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F14",
+    "output": "F14-details-pane-repetition.png",
+    "source": "24-set-inspector-modern-light.png",
+    "priority": "Medium",
+    "title": "Details pane repeats filename 3× and shows routine status & raw File ID",
+    "meta": "Discover Details pane · Modern Light · 2250×1260",
+    "crop": [1800, 70, 2250, 1220],
+    "boxes": [
+      {"rect": [1845, 102, 2190, 156], "label": "1. Filename in header", "tone": "Medium"},
+      {"rect": [1840, 700, 2205, 845], "label": "2. Repeated in table + raw subject string", "tone": "Medium"},
+      {"rect": [1840, 1025, 2190, 1170], "label": "Routine Complete/Available + File ID: 39", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F15",
+    "output": "F15-win150-chrome-height.png",
+    "source": "70-resp-win150-1500x840-discover.png",
+    "priority": "Medium",
+    "title": "150% Windows scaling spends ~310 px (37%) on chrome — only ~1.4 rows visible",
+    "meta": "Discover Grid · Modern Light · 1500×840 @ DPR 1.5",
+    "boxes": [
+      {"rect": [0, 0, 2250, 440], "label": "Header + Title + Tabs + Filter bar eat ~310 CSS px", "tone": "Medium"},
+      {"rect": [0, 1190, 2250, 1260], "label": "Footer bar adds extra vertical stack", "tone": "Low"}
+    ]
+  },
+  {
+    "id": "F16",
+    "output": "F16-storage-catalog-size-mismatch.png",
+    "source": "38-settings-storage-modern-light.png",
+    "priority": "Medium",
+    "title": "Storage shows 'Catalog: 62.7 MB' vs '21.8 MB' in Compact & Backups unexplained",
+    "meta": "Settings → Storage · Modern Light · 2250×1260",
+    "crop": [230, 200, 2250, 1220],
+    "boxes": [
+      {"rect": [635, 345, 1045, 405], "label": "Says 'Catalog: 62.7 MB'", "tone": "Blocking"},
+      {"rect": [1255, 675, 1740, 725], "label": "Says 'about 21.8 MB now'", "tone": "Blocking"},
+      {"rect": [275, 1135, 620, 1200], "label": "Says 'Catalog now: 21.8 MB'", "tone": "Blocking"}
+    ]
+  },
+  {
+    "id": "F17",
+    "output": "F17-wide-form-proximity-gaps.png",
+    "source": "38-settings-browsing-modern-light.png",
+    "priority": "Medium",
+    "title": "Wide 2250 px rows leave 500–1,200 px gaps between labels and controls",
+    "meta": "Settings → Browsing (+Groups, Saved views, Rules) · Modern Light · 2250×1260",
+    "crop": [230, 200, 2250, 960],
+    "boxes": [
+      {"rect": [270, 235, 2210, 505], "label": "Unconstrained panel width leaves ~1,200 px empty right side", "tone": "Medium"},
+      {"rect": [270, 540, 2210, 920], "label": "Same wide gap across Groups .setting-row & Rules rows", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F18",
+    "output": "F18-context-menu-hierarchy.png",
+    "source": "gap-10-context-menu-details-row.png",
+    "priority": "Medium",
+    "title": "18-item file menu repeats Open variants & crowds shortcut labels",
+    "meta": "Discover Details right-click menu · Modern Light · 2250×1260",
+    "crop": [260, 270, 760, 1020],
+    "boxes": [
+      {"rect": [350, 348, 600, 535], "label": "4 stacked Open variants ('viewerClick' gap tight)", "tone": "Medium"},
+      {"rect": [350, 345, 600, 995], "label": "18 flat items could nest cleanly under Open/Filter/Organize", "tone": "Low"}
+    ]
+  },
+  {
+    "id": "F19",
+    "output": "F19-find-groups-wrap-and-dupe.png",
+    "source": "33-groups-find-groups.png",
+    "priority": "Medium",
+    "title": "Find groups wraps '46 unidentified' onto line 2 & repeats Followed/Unfollow",
+    "meta": "Groups → Find groups · Modern Light · 2250×1260",
+    "crop": [230, 420, 2250, 1180],
+    "boxes": [
+      {"rect": [430, 500, 560, 540], "label": "Redundant 'Followed' badge beside 'Unfollow'", "tone": "Low"},
+      {"rect": [1550, 880, 2005, 960], "label": "'46 unidentified' wraps onto second line", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F20",
+    "output": "F20-numeric-header-alignment.png",
+    "source": "36c-downloads-cache.png",
+    "priority": "Medium",
+    "title": "Uppercase left-aligned headers sit above numeric columns",
+    "meta": "Downloads → Cache (+Providers, Details) · Modern Light · 2250×1260",
+    "crop": [230, 210, 2250, 590],
+    "boxes": [
+      {"rect": [1145, 345, 1980, 520], "label": "ENTRIES / USED / LIMIT should right-align with tabular-nums", "tone": "Low"}
+    ]
+  },
+  {
+    "id": "F21",
+    "output": "F21-retention-reversed-field-order.png",
+    "source": "38-settings-storage-modern-light.png",
+    "priority": "Medium",
+    "title": "Stacked retention cards reverse Newsgroup & Days field order",
+    "meta": "Settings → Storage · Modern Light · 2250×1260",
+    "crop": [230, 490, 1260, 1080],
+    "boxes": [
+      {"rect": [270, 705, 780, 815], "label": "Top card: Newsgroup → Keep posts (days)", "tone": "Medium"},
+      {"rect": [270, 912, 780, 1020], "label": "Bottom card: Older than (days) → Newsgroup (reversed!)", "tone": "Blocking"}
+    ]
+  },
+  {
+    "id": "F22",
+    "output": "F22-compact-width-clipping.png",
+    "source": "70-resp-1024-discover.png",
+    "priority": "Medium",
+    "title": "Collapsed rail badge overlaps icon & toolbar wraps into orphan row at 1024 px",
+    "meta": "Discover · Modern Light · 1024×768 (+390 px Queue tab clip in 70-resp-390-queue.png)",
+    "boxes": [
+      {"rect": [14, 470, 58, 520], "label": "Rules badge '1' overlaps sliders icon", "tone": "Medium"},
+      {"rect": [665, 290, 1005, 345], "label": "Orphan wrapped Group by / Sort row", "tone": "Medium"},
+      {"rect": [425, 6, 560, 62], "label": "Providers drops count while Crawl keeps label", "tone": "Low"}
+    ]
+  },
+  {
+    "id": "F23",
+    "output": "F23-signin-error-and-theme.png",
+    "source": "01b-signin-loopback-error.png",
+    "priority": "Low",
+    "title": "Sign-in renders dark on fresh launch & exposes raw unstyled error",
+    "meta": "Loopback Sign-in · Fresh empty root · 2250×1260",
+    "crop": [600, 160, 1650, 680],
+    "boxes": [
+      {"rect": [1110, 490, 1345, 535], "label": "Unstyled lowercase 'invalid bootstrap nonce'", "tone": "Blocking"},
+      {"rect": [1110, 540, 1235, 590], "label": "Try again stacked under Unlock w/o context", "tone": "Low"}
+    ]
+  },
+  {
+    "id": "F24",
+    "output": "F24-empty-onboarding-toolbar.png",
+    "source": "gap-01-home-true-empty.png",
+    "priority": "Low",
+    "title": "Empty first-run catalog renders full live filter toolbar & 0 counts above setup",
+    "meta": "Discover (Empty root) · 2250×1260",
+    "boxes": [
+      {"rect": [250, 145, 2225, 285], "label": "Unusable filter/sort toolbar + 0 counts before any provider", "tone": "Medium"},
+      {"rect": [995, 360, 1475, 665], "label": "Clean onboarding CTA competing with toolbar above", "tone": "Low"}
+    ]
+  },
+  {
+    "id": "F25",
+    "output": "F25-high-contrast-swatches-look-selected.png",
+    "source": "38-settings-appearance-modern-light.png",
+    "priority": "Low",
+    "title": "High Contrast swatches look selected while Skin Light is active",
+    "meta": "Settings → Appearance · Modern Light · 2250×1260",
+    "crop": [230, 490, 1350, 1020],
+    "boxes": [
+      {"rect": [275, 560, 395, 620], "label": "Actually selected: Skin Light", "tone": "Low"},
+      {"rect": [468, 725, 650, 795], "label": "Heavy border mimics selection", "tone": "Medium"},
+      {"rect": [468, 882, 650, 955], "label": "Heavy border mimics selection", "tone": "Medium"}
+    ]
+  },
+  {
+    "id": "F26",
+    "output": "F26-home-retro-duplicate-tagline.png",
+    "source": "60-skin-retro-90s-light-home.png",
+    "priority": "Low",
+    "title": "'90s Retro duplicates tagline in header & Home hero banner",
+    "meta": "Home · '90s Retro Light · 2250×1260",
+    "crop": [0, 0, 2250, 480],
+    "boxes": [
+      {"rect": [300, 12, 535, 86], "label": "Tagline #1 in header", "tone": "Medium"},
+      {"rect": [295, 225, 735, 285], "label": "Tagline #2 repeated inside ~170 px hero", "tone": "Medium"}
+    ]
+  }
+]
