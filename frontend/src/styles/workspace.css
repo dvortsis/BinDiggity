@@ -563,19 +563,6 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .inspector-drawer progress { width: 100%; accent-color: var(--accent); }
 
 /* ============ Home ============ */
-.home-page { display: grid; gap: var(--space-4); }
-.home-hero {
-  position: relative; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(12rem, .75fr); align-items: center; gap: var(--space-6);
-  padding: var(--space-4) clamp(20px, 3vw, 36px); overflow: hidden; border-radius: 16px; color: #f4f5fb;
-  background: radial-gradient(circle at 85% 10%, rgb(255 154 61 / 35%), transparent 45%), radial-gradient(circle at 10% 110%, rgb(184 51 255 / 35%), transparent 50%), linear-gradient(135deg, #182041, #0f1428);
-  box-shadow: 0 20px 44px rgb(10 14 30 / 22%);
-}
-.home-hero img { width: 100%; height: auto; max-height: 10rem; object-fit: contain; }
-.home-hero h2 { margin: 0 0 4px; font-size: clamp(1.4rem, 2.4vw, 1.9rem); font-style: italic; font-weight: 850; letter-spacing: -.03em; }
-.home-hero p { margin: 0; max-width: 34rem; color: #c9cde0; }
-.hero-actions { margin-top: var(--space-4); }
-.hero-actions button:not(.primary-btn) { background: rgb(255 255 255 / 8%); color: #f4f5fb; border-color: rgb(255 255 255 / 25%); }
-.hero-actions button:not(.primary-btn):hover { background: rgb(255 255 255 / 16%); }
 .next-step { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px 18px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--surface)); border-radius: 16px; background: var(--accent-soft); }
 .next-step p { flex: 1; margin: 0; font-weight: 600; }
 .next-step > svg { color: var(--accent-soft-text); }
@@ -602,7 +589,6 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .mini-stats > div:last-child { border: 0; }
 .mini-stats dt { display: flex; align-items: center; gap: 10px; color: var(--muted); }
 .mini-stats dd { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; }
-@media (width < 760px) { .home-hero { grid-template-columns: 1fr; } .home-hero img { max-height: 9rem; } }
 
 /* ============ Queue & Downloads ============ */
 /* One grid for the whole list, so that every row's columns line up. */

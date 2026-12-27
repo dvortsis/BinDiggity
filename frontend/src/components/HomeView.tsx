@@ -1,6 +1,7 @@
 import type { ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, NewsgroupDto, ProviderDto } from "../contracts";
 import type { WorkspaceSection } from "./AppShell";
+import { CrawlPanel } from "./CrawlPanel";
 import { relativeAge } from "./FileDetails";
 import { isDownloadJob, jobFailureText, jobLabel, jobStateLabel, jobTitle } from "./JobList";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
@@ -15,6 +16,8 @@ export interface HomeViewProps {
   groups: Resource<{ groups: NewsgroupDto[] }>;
   jobs: readonly DurableJobDto[] | null;
   jobsError: string;
+  /** The server's time when it listed the jobs. */
+  jobsAtUtc?: number | null;
   offlineMode?: boolean;
   pauseAll?: boolean;
   onNavigate: (section: WorkspaceSection) => void;
@@ -34,7 +37,6 @@ export function HomeView(props: HomeViewProps) {
   const providerList = providers.data?.providers;
   const enabled = providerList?.filter(p => p.role !== "disabled").length;
   const followed = groups.data?.groups.filter(g => g.followed).length;
-  const crawls = (state: DurableJobDto["state"]) => count(jobs, j => j.kind === "header_crawl" && j.state === state);
   const downloads = (state: DurableJobDto["state"]) => count(jobs, j => (j.kind === "file_download" || j.kind === "file_retrieve") && j.state === state);
   const failed = downloads("failed");
   const recent = jobs ? [...jobs].sort((a, b) => b.updated_at_utc - a.updated_at_utc).slice(0, 6) : null;
@@ -54,10 +56,12 @@ export function HomeView(props: HomeViewProps) {
           <button type="button" onClick={() => props.onNavigate("groups")}><GroupsIcon size={18} />Manage groups</button>
         </div>
       </div>
-      <img src="/branding/illustrations/01-onboarding-welcome.webp" alt="" width="720" height="540" />
+      <img className="hero-art" src="/branding/illustrations/01-onboarding-welcome.webp" alt="" width="720" height="449" />
     </section>
     {next && <div className="next-step" role="note"><ZapIcon /><p>{next.text}</p>
       <button type="button" className="primary-btn" onClick={next.run}>{next.label}</button></div>}
+    <CrawlPanel jobs={jobs} jobsAtUtc={props.jobsAtUtc} error={props.jobsError} pauseAll={props.pauseAll} offlineMode={props.offlineMode}
+      onOpen={() => props.onNavigate("groups")} onViewJob={props.onViewJob} />
     <div className="home-cards">
       <article className="home-card" data-state={providerList && enabled && !props.offlineMode ? "ok" : "attention"}>
         <header><span className="home-card-icon"><CheckCircleIcon /></span><h2>Providers</h2></header>
@@ -70,12 +74,6 @@ export function HomeView(props: HomeViewProps) {
         <p className="home-figure">{show(followed)}<small> followed of {show(groups.data?.groups.length)}</small></p>
         <p className="muted">{groups.error || "Followed groups show up in Discover."}</p>
         <button type="button" className="link-button" onClick={() => props.onNavigate("groups")}>Open Groups <ChevronRightIcon size={16} /></button>
-      </article>
-      <article className="home-card" data-state={crawls("running") ? "busy" : undefined}>
-        <header><span className="home-card-icon"><LayersIcon /></span><h2>Crawls</h2></header>
-        <p className="home-figure">{show(crawls("running"))}<small> running · {show(crawls("queued"))} queued</small></p>
-        <p className="muted">{props.jobsError || (props.pauseAll ? "Pause all is on. New work will not start." : "Crawls add new posts to your catalog.")}</p>
-        <button type="button" className="link-button" onClick={() => props.onNavigate("groups")}>See them in Groups <ChevronRightIcon size={16} /></button>
       </article>
       <article className="home-card" data-state={failed ? "attention" : undefined}>
         <header><span className="home-card-icon"><DownloadIcon /></span><h2>Downloads</h2></header>

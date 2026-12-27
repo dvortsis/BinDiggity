@@ -706,11 +706,11 @@ function Results(props: BrowseViewProps & {
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
       onSelectBranch={(path, count, shown, on) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
       snapshot={policyKey(result?.meta)} /> : page.loading && !page.refreshing && !outgoing ? <WaitingRows rows={presentation === "details"} label="Loading catalog." /> : page.error ? <div className="browse-state">
-      <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="540" />
+      <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="470" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
       result && !entries.length ? <div className="browse-state">
         <img src={`/branding/illustrations/${hasConstraints ? "07-no-results" : onboarding ? "01-onboarding-welcome" : "06-empty-state"}.webp`}
-          alt="" width="720" height="540" />
+          alt="" width="720" height={hasConstraints ? 582 : onboarding ? 449 : 463} />
         <h2>{hasConstraints ? "No matching results" : query.opened ? "Nothing here any more" : onboarding ? "Connect your first provider" : "No catalog results"}</h2>
         <p>{hasConstraints ? "Try a different search or remove a filter." : query.opened ? "These files are no longer in the list." : onboarding
           ? "Add a Usenet provider, then follow a group to start indexing." : "Follow a group and crawl it, or import an NZB."}</p>

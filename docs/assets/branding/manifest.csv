@@ -108,6 +108,11 @@ in-app-illustrations/06-empty-state.png,PNG,1448,1086,,,1781326,069610e7bf3a72bf
 in-app-illustrations/07-no-results.png,PNG,1448,1086,,,1934833,7499d151d4f7d7d740179a0e9916cd54ebb9340c662f95dd2ae4c171194828ec
 in-app-illustrations/08-connection-problem.png,PNG,1448,1086,,,1854054,0b743a2444265bda27dde185e5062b012c94cc9589ebfe46521f150942fdc740
 in-app-illustrations/09-authentication-security.png,PNG,1448,1086,,,1928705,8e677d0a9e9077fbdd93588b46de7f0dfada168dfc57b28979532982bf885c83
+in-app-illustrations/cutouts/01-onboarding-welcome.png,PNG,1317,821,"(0, 255)",,1242461,8c79fb3d1d798e58ad90c0caf5562b306a9fdf567b5fad517eb6c83180cf051d
+in-app-illustrations/cutouts/06-empty-state.png,PNG,1280,823,"(0, 255)",,872656,0f99cb0d14f8a50f13e3c04d43e44fb37360c62a8e6f1f55d4e58c82b149f908
+in-app-illustrations/cutouts/07-no-results.png,PNG,1197,968,"(0, 255)",,1094763,4f45c0545b48898fb5e714d8d4fca0d053242a8d4520b9147ef0084121de8429
+in-app-illustrations/cutouts/08-connection-problem.png,PNG,1268,828,"(0, 255)",,1102226,92a96ea49798630259a6e2b12fd6f7ecb89beaeecde0e6f47d5984e3120ab246
+in-app-illustrations/cutouts/09-authentication-security.png,PNG,1289,821,"(0, 255)",,1270429,0440e7cd4700a966a6663429f60cb81b1bc8b09330fcbd7fccef9f9580f5cad9
 large-icons/arcade-mascot-only-1024.png,PNG,1024,1024,"(0, 255)",,1133466,9b5691e58182db6afb7386b6fae2f9fac5b37e8297a012aa316c67bc9cae661c
 large-icons/arcade-mascot-only-256.png,PNG,256,256,"(0, 255)",,112264,8d5e94b2e70ad1a4290c73530b4329db10e009ddb699294e0e50683a1cc3ccc2
 large-icons/arcade-mascot-only-512.png,PNG,512,512,"(0, 255)",,354122,e2b319827266101dfd5d41d37f667ab5a5b584dea079829607350cb1fad9c362
@@ -136,6 +141,7 @@ logos/retro-stacked.webp,WEBP,1416,1073,"(0, 255)",,929426,534ce188c4d9fb1c1ae2e
 logos/wordmark-compact.png,PNG,334,133,"(0, 255)",,66455,54b4b6f7ced765320e130ed95f60a3b6f38c5ed24bd024bebe2e3380380172b2
 logos/wordmark-compact.webp,WEBP,334,133,"(0, 255)",,48034,5f0400b5830e59d222116dd16816c746ce26c411129a56fb928c975b60fe4b8e
 logos/wordmark.png,PNG,1126,393,"(0, 255)",,318790,a5b09a56618ad84e022f5e23686b72f3d8e6e00b262299b07a789ef4aac27c32
+mascot/bust-transparent.png,PNG,588,535,"(0, 255)",,418830,2bdf24ba89066c1b6c55c4d8bfda54fcd3968c74bca79c6e00de217c17759593
 mascot/full-emblem.png,PNG,1169,1179,"(0, 255)",,1478190,8ff5489c8b25852b6820bff9da83b041167f5bd8e189c3a0450e8bdeb84fd876
 mascot/full-emblem.webp,WEBP,1169,1179,"(0, 255)",,1025510,e3d2feabe5baa64c05df1383a34c292a12f9ee59a6e3d331d132f5cc20a32224
 mascot/head-purple-circle.png,PNG,1240,1239,"(0, 255)",,1340011,6fcc7e41d8315a2804034976c95969859a0b7a86d037b17015b078eb5c94ce22
