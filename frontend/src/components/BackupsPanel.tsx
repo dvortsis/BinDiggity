@@ -147,7 +147,7 @@ export function BackupsPanel({ client, switches, pendingSwitch, onSwitch, rootPa
         {setting("auto_backup", "Back up settings every day", "Rules, saved searches, newsgroups and settings. Usually less than 1 MB each.")}
         {setting("auto_backup_full", "Back up the full catalog every week",
           `Everything, about ${formatBytes(data.full_backup_bytes)} now, on the same disk. Starts when no crawl or download is running.`)}
-        {setting("auto_backup_cleanup", "Remove old automatic backups", "Backups made by hand are never removed.",
+        {setting("auto_backup_cleanup", "Delete old automatic backups", "Backups made by hand are never deleted.",
           on("auto_backup_cleanup") && <Keep key={JSON.stringify(data.policy)} policy={data.policy} disabled={op.busy}
             onSave={policy => void act(async () => { setData(await client.saveBackupPolicy(policy)); return "Saved."; })} />)}
       </ul>

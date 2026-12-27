@@ -229,7 +229,7 @@ impl Pool {
                         }
                         Ok(bytes)
                     },
-                    |bytes| format!("{bytes} bytes read and discarded."),
+                    |bytes| format!("{bytes} bytes read. Nothing was saved."),
                 )
                 .await;
         } else {

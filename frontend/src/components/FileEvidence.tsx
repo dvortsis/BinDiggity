@@ -150,9 +150,9 @@ export function HistoryPanel({ client }: { client: ApiClient }) {
     <p className="muted">Remembers which files you downloaded, so that you can recognise them after the copy is gone. It stays on this device and is not part of backups.</p>
     <ReadStatus {...history} retry={history.refresh} loading={!data && !history.error} />
     {data && (data.enabled ? <><p><strong>On</strong> since {formatUtc(data.since_utc)}. {data.entries.toLocaleString()} of at most {data.max_entries.toLocaleString()} downloads remembered. The oldest are forgotten first.</p>
-      <div className="row-inline"><ConfirmButton label="Clear history" target="clear" description="Forget every recorded download? Downloaded files are not affected."
+      <div className="row-inline"><ConfirmButton label="Clear history" target="clear" description="Clear the list of recorded downloads? Downloaded files are not affected."
         onConfirm={async () => history.setData(await client.clearDownloadHistory())} />
-        <ConfirmButton label="Turn off" confirmLabel="Turn off and forget" target="off" description="Turn the history off and forget every recorded download?"
+        <ConfirmButton label="Turn off" confirmLabel="Turn off and clear" target="off" description="Turn the history off and clear the list of recorded downloads?"
           onConfirm={async () => history.setData(await client.setDownloadHistory(false))} /></div></> :
       <><p><strong>Off.</strong> Nothing is recorded.</p><button type="button" disabled={op.busy}
         onClick={() => op.run(async () => history.setData(await client.setDownloadHistory(true)))}>Turn on history</button></>)}

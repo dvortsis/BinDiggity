@@ -1628,7 +1628,7 @@ describe("keyboard-first workspace", () => {
     expect(selected()).toEqual(["301", "302"]);
     keypress("Escape", second);
     expect(selected()).toEqual([]);
-    await clickAndFlush(button(root, "Undo clear selection"));
+    await clickAndFlush(button(root, "Select them again"));
     expect(selected()).toEqual(["301", "302"]);
     expect(document.activeElement).toBe(second);
     keypress("ArrowRight", second);

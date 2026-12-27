@@ -31,7 +31,7 @@ const SWITCH_LABELS: Record<string, string> = {
   auto_prefetch: "Load the next files while you browse",
   auto_backup: "Back up settings every day",
   auto_backup_full: "Back up the full catalog every week",
-  auto_backup_cleanup: "Remove old automatic backups",
+  auto_backup_cleanup: "Delete old automatic backups",
   auto_maintenance: "Tidy the catalog database every day",
   auto_delete_on_block: "Delete downloads of blocked files",
   auto_extract: "List the contents of downloaded archives",
