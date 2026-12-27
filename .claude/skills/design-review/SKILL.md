@@ -63,6 +63,12 @@ Match execution to one of 5 **verification modes**: `Design-only`, `Static revie
 - **Color, contrast & accessibility:** supported themes checked independently (`≥4.5:1` normal text, `≥3:1` large/essential UI), non-color status cues, modal vs. nonmodal focus contracts, WCAG 2.2 (`2.4.11`, `2.5.7`, `2.5.8`, `3.3.7`, `3.3.8`), zoom/text scaling, `forced-colors`, honest automated-vs-manual limits.
 - **States, content & workflows:** loading, first-use/no-results/no-permission empty, error recovery preserving input, dirty/uncertain states, realistic copy, outcome-oriented CTAs.
 - **Analytical charts, dashboards, infographics & correctness:** defer craft rules to owners. **Do not infer numerical accuracy from appearance.** Keep `analytics-validation` outcomes alongside UI evidence. Report material `Known discrepancy` items first, then critical `Blocked` checks, then `Partially validated` coverage. Include other exceptions and remaining gaps. Claim overall `Validated` only when every required check reconciles. Accepted discrepancies remain discrepancies. Missing source evidence permits a visual-only review.
+- Check **shell-wide light/dark mode polarity** across every chrome region (top bar, rail, **bottom status bar**, overlays, auth gates).
+- Check **metric-cell baseline alignment** and **cross-surface rounding parity** on live counts.
+- Check **active-only progress motion** vs. distinct static states (`paused`, `stopped`, `stalled`, `completed`) and **streaming sparkline steadiness** (scale hysteresis, readout-to-line parity).
+- Check **tooltip usefulness** (missing, label-echoing, verbose, keyboard/viewport safety) and run a **`> 1`-line prose audit** on dense screens.
+- Check **interaction latency (`≤ 100 ms` idle and under background load)** and **double-click safety**.
+- Check **overlay lifecycle** across submenu `Escape`, tab/view switches, route changes, and modal opening.
 
 ## Report format
 

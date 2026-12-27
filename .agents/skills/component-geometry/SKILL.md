@@ -59,6 +59,7 @@ Apply this only to concentric surfaces (e.g., media frame inside a padded card, 
 - Keep visible heights consistent across peer controls in the same context, with optically balanced icon and text alignment.
 - Prevent width/layout shifts when controls enter loading or busy states.
 - Define recurring heights, radii, borders, and size variants once in shared tokens or canonical primitives — extend an existing variant before creating a duplicate primitive.
+- **Preview-swatch vs. active-selection disambiguation:** When displaying theme/color/high-contrast preview swatches, render any strong intrinsic preview border inside an inset preview rectangle. Keep every unselected outer swatch frame uniform (e.g., `1px solid var(--border)`), reserving the bold accent outline and checkmark/indicator strictly for `[aria-checked="true"]` / `[aria-selected="true"]` so an unselected high-contrast sample never mimics the active choice.
 
 ## Touch and pointer target bounds
 
@@ -68,6 +69,7 @@ Distinguish accessibility floors from ergonomic touch targets and platform units
 - **Ergonomic touch targets (preferred where touch is plausible):** at least `44×44` CSS px on the web, `44×44pt` on native iOS and `48×48dp` on Android.
 - **Hybrid devices:** `pointer: fine` does **not** prove touch input is absent (laptops with touchscreens and tablets with mice expose both). Expand interactive hit bounds transparently around compact visible glyphs when needed rather than bloating dense desktop rows visually.
 - **Separation & clearance:** ensure expanded hit areas never overlap adjacent targets and leave clearance for visible `focus-visible` outlines. Measure actual clickable bounds during verification.
+- **Focus-ring bounding-box fit:** Constrain programmatic and keyboard focus targets (such as focusable page headings `h1[tabindex="-1"]`, inline action labels, or flex children) to `inline-size: fit-content; max-inline-size: 100%; flex: 0 1 auto;` so `:focus-visible` outlines hug the meaningful text or control rather than stretching across hundreds of pixels of empty horizontal flex space. Keep purely decorative stripes or badges outside the focusable element box.
 
 For the [SC 2.5.8 spacing exception](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html), center a 24 CSS px diameter circle on each undersized target's bounding box. It must avoid every other target and every other such circle. Two 16px square buttons aligned in a row with a 4px gap fail this test. Enlarge the actual buttons or increase separation. A generic inline display style does not qualify as inline prose. An equivalent control must meet the criterion on the same page. Check author overrides before claiming native sizing, and document any essential or legally required presentation.
 
@@ -80,3 +82,4 @@ Semantic surface layering and elevation roles belong to `application-interface-d
 ## Review checklist
 
 Verify radius precedence (preserved vs fallback), concentric corners where applicable, canonical pill rule, border restraint, consistent control heights, loading-state width stability, non-overlapping target bounds with WCAG 2.2 / touch compliance, focus clearance, and single-source geometry tokens.
+Verify `:focus-visible` rings hug text/control bounds without wrapping empty flex space, and verify unselected preview swatches cannot be mistaken for active selections.

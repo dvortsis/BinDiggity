@@ -29,6 +29,11 @@ Pair every status with its **evidence method**: `Source/spec inspection`, `Rende
 A passing narrow claim cannot establish a broader one. For example, a screenshot can verify a visible recovery button while retry behavior and the announcement remain `Unverified`. Record the missing method or why a check is inapplicable. A defect is `Failed` even if its existence is well documented.
 
 For analytical work, report each metric and interaction separately. An independently observed mismatch is `Failed` for accuracy and `Known discrepancy` analytically. Missing authoritative data leaves accuracy `Unverified` and reconciliation `Blocked`. Lead with material discrepancies, then critical blocks, partial coverage and all remaining exceptions. Reserve `Validated` for complete reconciliation of every required check. Visual approval cannot change numerical status.
+#### Measurement and evidence guardrails
+
+1. **Composited contrast over gradients/blur:** Raw DOM `backgroundColor` often reports transparent (`rgba(0,0,0,0)`) or flat fallbacks over CSS gradients, glass, or `backdrop-filter`. Verify contrast via composited rendered pixel sampling in each affected theme and state.
+2. **Modal/scrim occlusion separation:** When an automated pixel/contrast scan runs while a modal, viewer, or command palette is open, exclude dimmed background-page nodes occluded behind the backdrop scrim (they generate false-positive `~1.5:1` failures) and measure foreground text **inside** the open overlay separately.
+3. **Estimated paths vs. executed tests:** Never record manually estimated click counts or static walkthrough notes as programmatically executed end-to-end journey tests. Label them explicitly as *estimated interaction paths* unless an automated/interactive test actually executes and asserts every step.
 
 ## Five verification modes (side-effect and privacy boundaries)
 
@@ -78,6 +83,13 @@ Record the observation before opening the design rationale. Example at a narrow 
 | **Redundant chrome / action clusters** | Same title, nav link, or Save action repeated in header, sidebar, card, and footer | Ambiguous authority and bloated vertical height | Keep one clear location per primary action and unmistakable current navigation state |
 | **Unrecoverable truncation** | Crucial names, IDs, amounts, or error messages cut with `...` and no expansion | Users cannot distinguish records or verify exact values | Allow sensible wrapping, full-value detail/popover/drawer, or intentional horizontal scroll |
 | **Pretty empty state hiding missing workflow** | Polished illustration masking an unimplemented action or failed fetch | Users get stuck with no recovery path | Distinguish first-use, no-results, no-permission, and error; always offer one concrete recovery/next action |
+| **Partial-theme chrome leak** | Top or bottom status bar stays dark inside light mode (still passes WCAG contrast) | Looks unpolished or stuck between themes; blurs active surface hierarchy | Bind every persistent shell region to semantic theme polarity tokens (or explicitly document intentional inversion in the DS) |
+| **Jittery metric baseline** | Row numbers jump vertically whenever an optional delta (`+14`) appears underneath | Breaks horizontal scanning across dense multi-column rows | Align primary values to a shared top/first-baseline track; reserve optional sub-lines below |
+| **Conflicting dual-scope progress** | Batch `%` and cumulative `%` sit unlabelled side by side (`49%` vs. `81.5%`) | Appears contradictory and undermines trust in displayed progress | Label and visually separate batch vs. total progress scopes consistently on every row |
+| **Orphaned / stuck overlay** | Context menu or submenu stays visible after `Escape`, navigation, or opening a modal | Blocks subsequent views and obscures destructive confirmations | Single overlay owner keyed to route/view/item; dismiss entire menu chain synchronously |
+| **Redundant / missing tooltips** | Rounded numbers or disabled buttons have no tooltip; text buttons echo their own label | Users can't verify exact values or disabled reasons; hover noise adds clutter | Map each tooltip to context (exact value, breakdown, status meaning, action outcome, disabled reason) |
+| **Stale async footer status** | Footer still reads `"Queued <item>"` after the job already shows finished | Forces manual cross-checking and erodes confidence in real-time feedback | Key footer acknowledgements by job ID + revision and update immediately on terminal state |
+| **Unmeasured background lag** | Screen switches or menus stall past `100 ms` when background jobs run | Users double-click and accidentally trigger duplicate actions or close panels | Measure idle + busy latency; show feedback/skeleton within `100 ms`; guard repeated activation |
 
 ## Review report structure example
 

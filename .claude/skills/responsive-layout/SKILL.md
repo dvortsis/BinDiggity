@@ -71,6 +71,7 @@ Put containment on a parent whose width comes from layout. Query descendants and
   - Use **`svh`** (small viewport height) when height stability matters and mobile browser chrome shifts would cause disruptive jumps.
   - Use **`dvh`** (dynamic viewport height) when following the dynamic browser viewport matters more than layout stability (e.g., bottom-anchored composer).
 - Account for **short-height landscape viewports**, **mobile virtual keyboards**, **safe areas (`env(safe-area-inset-*)`)**, and **split-screen / embedded panes**.
+- **Desktop OS DPI scaling (`125%–150%`) and short-height chrome budgets:** Test desktop-width, short-height effective CSS viewports produced by OS display scaling (e.g., `1500×840` at `150%` scaling on a `2250×1260` monitor, or `1280×720` laptops). When stacked persistent chrome (top bar, page header, tab strip, filter row, status footer) consumes more than ~`28–30%` of viewport height at `max-height: 900px`, tighten vertical chrome padding/heights proportionally while preserving readable text sizes and `≥ 24–32 px` interactive target bounds so meaningful working content remains immediately visible above the fold.
 
 ## Overflow, RTL, and state continuity
 
@@ -84,3 +85,4 @@ When a pane becomes modal, move focus inside only if it opens and release backgr
 ## Validation
 
 Test **just below, at, and just above** actual layout transition widths, representative narrow-to-wide sizes (`320px`–`1920px+` where supported), short heights, zoom (`200%`), long labels/localization, unbreakable strings, empty content, and active editing/selection states across resize.
+Include scaled desktop short-height viewports (e.g., `150%` DPI scaling yielding `~840 px` effective height) and confirm stacked chrome leaves adequate room for primary content.

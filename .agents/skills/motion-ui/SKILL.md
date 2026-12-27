@@ -47,6 +47,13 @@ Apply decisions in this order:
 - Transitions must handle rapid toggling, repeated clicks, and cancellation cleanly (interrupt in place rather than queuing stuck animations).
 - Hover, `focus-visible`, active (e.g., subtle `scale(0.98)` when appropriate), loading, and state transitions should reinforce state changes cleanly.
 - Do **not** reanimate an entire dashboard, list, or page after minor filter, sort, edit, or background refresh updates.
+- **Active-progress motion vs. distinct static states:** Subtle continuous animation (such as a low-contrast shimmer or barber-pole sweep) is justified on progress bars **only while work is genuinely moving** (actively transferring bytes, ingesting records, or advancing a counter). All non-moving states must remain completely still and be visually distinct from one another without relying on color alone:
+  - **Active / running:** subtle moving indicator + live numeric progress/rate.
+  - **Paused:** static bar, distinct neutral/amber pattern or pause icon + `"Paused"` label.
+  - **Stopped:** static bar, muted unfilled/partial track + stop marker + `"Stopped"` label.
+  - **Stalled (supposed to run, zero progress):** static bar with warning indicator/icon + elapsed stall duration + `"Stalled"` label.
+  - **Completed:** static solid bar (or quiet muted text row where routine completion needs no emphasis).
+- **Animation performance verification:** Limit active progress motion strictly to GPU-composited properties (`transform`, `opacity`), stop animations cleanly when rows leave the viewport or transition out of active state, and measure frame timing/CPU overhead with many concurrent active rows to confirm the animation does not slow scrolling or input responsiveness. Under `prefers-reduced-motion: reduce`, render a static progress track with clear active status text and icon.
 
 Update expanded/selected state and focus with the logical action. On close, prevent interaction with an exiting visual copy. Cancel obsolete completion handlers if the user reopens it. Avoid making cleanup, navigation or focus restoration depend solely on `transitionend`, which may never fire after cancellation or with zero duration. Test open → close → reopen while tabbing and repeat with motion disabled.
 
@@ -66,3 +73,4 @@ Update expanded/selected state and focus with the logical action. On close, prev
 ## Review checklist
 
 Verify purpose, duration/easing coherence, immediate content availability (no delayed-mount reveal or invisible focusable controls), capped stagger delay, clean interruption, no reanimation on routine updates, `prefers-reduced-motion` parity, compositor performance, and absence of gratuitous continuous motion.
+Verify active-only progress motion stops immediately on pause/stop/stall/complete, non-moving states look distinct without color alone, reduced motion stays clear, and concurrent animated bars show negligible frame/CPU cost.

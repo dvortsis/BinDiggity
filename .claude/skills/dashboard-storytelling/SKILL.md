@@ -51,6 +51,8 @@ Never force an executive overview-first layout onto urgent operational triage. P
 - **Map each trigger to each target:** record field/key, scope, action, unaffected peers, persistence, empty behavior and how to clear it. Separate inspection, detail-panel updates and navigation. Clearing a mark preserves unrelated filters. Reset restores documented defaults.
 - **Async & keyboard reliability:** specify stale-response protection (older requests must never overwrite newer filter/selection state) and keyboard-equivalent selection/clear/drill paths (no hover-only interaction).
 - **Imperfect states:** design loading (reserved dimensions), empty (no data / no filter match / restricted / unavailable), stale (freshness timestamp + timezone), partial coverage, and isolated panel error recovery.
+- **Scoped drill-through count isolation:** Drilling from a global view into a scoped subset (e.g., one sender, owner, tag, or project) must **never mutate global navigation or rail totals**. Keep global navigation counts bound to the global catalog scope, show scoped counts exclusively inside the opened view's header/tabs, hide redundant filter controls for the dimension already locked by page scope, and omit repeating that locked dimension on every child card/row.
+- **Exception-first status suppression:** In operational lists and history views, do not attach loud colored status pills to every routine healthy/completed row (which drowns out failures and stalls). Render routine terminal success as calm muted text (or omit when redundant) and reserve semantic pills + icons strictly for active, waiting, paused, stalled, failed, or offline states.
 
 ## Decision-triggered reference routing
 
@@ -69,3 +71,4 @@ Hand the map to `analytics-validation` with the baseline, intended targets and u
 ## Quality check
 
 Verify audience and archetype match, first viewport prioritizes the right information, distinct question per panel, shared context (or labeled exception), clear global vs. local filter scope, parameter vs. filter distinction, explicit interaction contract (especially cross-highlight retaining base population), visible/resettable active state, keyboard-equivalent interaction, stale-response guard, responsive priority preservation, and handoff to `analytics-validation`.
+Verify drill-through pages leave global navigation counts untouched and do not repeat the locked scope dimension on every child item; verify routine success rows do not drown out exceptions.

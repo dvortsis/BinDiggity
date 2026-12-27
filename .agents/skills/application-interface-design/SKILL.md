@@ -81,10 +81,17 @@ These apply to **every** interface (not only minimalist ones):
 - Avoid AI-copy clichés (`Elevate`, `Seamless`, `Unleash`, `Next-Gen`, `Game-changer`, `Delve`); write specific, outcome-oriented labels (`Save changes`, not `Submit`).
 - Do not insert a marketing hero or decorative KPI row into an operational workspace, wrap every section in a bordered card, scatter decorative badges/tinted icon boxes, hide essential actions behind hover only, or ship dead prominent controls.
 - Keep visible labels on form fields (placeholders are hints, not labels) and never communicate status or selection through color alone.
+- **Prose-to-visual compression (`> 1`-line text audit):** During design or review of operational interfaces, inspect every block of prose longer than roughly one line (help text, status descriptions, empty states, warnings, dialogs, settings explanations) and assign one explicit disposition:
+  1. **Keep** — words are genuinely the clearest form (always keep destructive/data-loss warnings in plain words).
+  2. **Shorten** — provide tighter, scannable wording without losing meaning.
+  3. **Replace with compact visual** — swap repetitive sentence patterns for a clear icon, tag, number, progress bar, mini-table, or diagram (never swap clear words for cryptic icons users must guess).
+  4. **Move to tooltip or expandable detail** — keep primary rows clean while preserving depth on demand.
+  5. **Remove** — eliminate redundant narration that repeats adjacent headings, controls, or obvious state.
 
 ### Semantic color, surface & theme discipline (palette-agnostic)
 
 Use semantic roles (`canvas`, `surface`, `foreground`, `muted`, `border`, `focus`, `primary/secondary/destructive action`, `status`) and verify WCAG AA contrast (`4.5:1` normal text, `3:1` large/essential UI) independently in **every** supported light/dark theme. When starting truly greenfield with no palette: reuse supplied brand assets → else framework/platform semantic defaults → else provisional accessible system-derived semantic roles (no invented brand hues or forced theme mode) → disclose missing identity if material → bespoke palette only if delegated.
+- **Shell-wide theme/mode polarity consistency:** Contrast checks alone do not catch mode-polarity bugs — a dark footer bar sitting inside a light theme can pass `> 15:1` contrast while looking broken. Audit every persistent shell region independently in **every** supported theme and light/dark mode: top bar, navigation rail, main canvas, cards, **bottom status bar**, popovers, menus, dialogs, and sign-in/auth gates. Any intentionally inverted chrome region (e.g., a permanent dark header for brand identity) must be explicitly declared and justified in the product's design system; unannounced dark chrome in light mode (or bright flashes in dark mode) is a defect.
 
 ## Decision-triggered routing & non-recursive consultation
 

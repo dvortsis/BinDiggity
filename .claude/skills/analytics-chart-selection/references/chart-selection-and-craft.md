@@ -101,6 +101,16 @@ Place chart-specific controls near the chart they affect. Give primary charts mo
 - **Number formatting:** Minimum precision needed for the decision (no false precision), consistent decimals for comparable values, locale-aware formatting, unambiguous compact notation, and explicit `%` vs `pp`.
 - **Annotations & reference lines:** Mark material events, targets, thresholds, policy changes, outliers, and forecast boundaries sparingly. Explain **why** a change matters rather than restating the plotted number.
 
+## Live sparklines and dual-scope progress
+
+- **Real-time / streaming sparklines:** When plotting live throughput, rate, or utilization in a compact sparkline beside a numeric readout:
+  - **Sampling interval:** use a fixed, documented sample cadence (avoid irregular arrival jitter producing false spikes).
+  - **Smoothing vs. responsiveness:** pair mild smoothing (e.g., short moving window or EMA tuned to show steady trend) with immediate detection of genuine slowdowns, stalls, or drops to zero — never smooth away an outage for tens of seconds.
+  - **Y-axis scale hysteresis:** avoid auto-scaling tightly on every tick (which makes steady traffic bounce vertically). Hold a stable ceiling with controlled step-up and delayed step-down (hysteresis) so small fluctuations remain calm.
+  - **Steady redraw cadence:** update cleanly without full SVG remount flashes or shifting container width (`tabular-nums` on adjacent readout).
+  - **Readout-to-line parity:** compute the displayed numeric value beside the sparkline from the same window/unit as the plotted endpoint (or explicitly label the window if different, e.g., `"10s avg"` beside a `"2 min"` line).
+- **Dual-scope progress disambiguation:** Never place two unlabeled or ambiguously labeled percentages next to each other on one row (e.g., current-batch completion `49%` alongside cumulative/whole-record completion `81.5%`). Visually separate the two scopes, give each an unmistakable concise label (`Batch: 49%` vs. `Total: 81.5%`, or primary total bar + compact current-run indicator), and keep scope semantics consistent across every row (never omitting total progress on some rows without stating why it is unavailable).
+
 ## Missing data
 
 Never silently convert missing observations to `0`. Do not connect across nulls unless continuity is analytically justified — disclose interpolation/gap-bridging explicitly. Distinguish:
