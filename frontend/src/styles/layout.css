@@ -184,7 +184,7 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
 }
 /* Collapsed, the menus are icons in the bar at the very top. The title stays for screen readers. */
 [data-toolbar-collapsed] .page-bar { position: static; z-index: auto; padding-block-start: var(--canvas-padding); }
-[data-toolbar-collapsed] .page-header {
+[data-toolbar-collapsed] .page-header:not(:has(.opened-heading)) {
   position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
 }
 .page-header {
@@ -207,6 +207,18 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
 .page-header h1:focus { outline: none; }
 .page-header h1:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
 .page-header p { margin: var(--space-1) 0 0; color: var(--muted); font-size: .92rem; }
+/* A part of a list on a page of its own: the way back, where it belongs, and its name. */
+.opened-heading { display: flex; flex: 1 1 18rem; align-items: center; gap: var(--space-3); }
+.opened-heading .icon-button { flex: none; width: 36px; height: 36px; min-height: 36px; }
+.opened-title { min-width: 0; }
+.opened-title ol { display: flex; min-width: 0; margin: 0 0 2px; padding: 0; list-style: none; color: var(--muted); font-size: .85rem; }
+.opened-title li { display: flex; min-width: 0; align-items: center; }
+.opened-title li:first-child { flex: none; }
+.opened-title li:not(:last-child)::after { content: "›"; margin-inline: 6px; }
+.opened-title li > * { overflow: hidden; max-width: 16rem; text-overflow: ellipsis; white-space: nowrap; }
+.opened-title .link-button { min-height: 24px; padding: 0; font-size: inherit; }
+.page-header .opened-title h1 { overflow: hidden; padding-block: 2px; text-overflow: ellipsis; white-space: nowrap; }
+.opened-steps { display: flex; flex: none; gap: 4px; margin-inline-start: calc(-1 * var(--space-2)); }
 
 /* Inspector column */
 .app-shell > .inspector-drawer { grid-area: inspector; }
