@@ -7,7 +7,7 @@ import { useReconnected } from "./connection";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
-import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon } from "./Icons";
+import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, FileTextIcon, ImageIcon, InfoIcon, ListIcon, ShieldIcon, VideoIcon } from "./Icons";
 import { loadInView } from "./inView";
 import { loadPhoto } from "../turns";
 import { SavedFileActions, useSavedCopy } from "./SavedFiles";
@@ -26,15 +26,13 @@ export function downloadStatus({ jobs, already_downloaded: already = [] }: Downl
   return already.length === 1 ? `Already downloaded: ${already[0].managed_rel_path}` : `All ${already.length.toLocaleString()} files are already downloaded.`;
 }
 
+/** Small signs without the mascot, which has its place in the frame and not in the results. */
+const EXTENSION_ICONS: Record<string, typeof FileIcon> = { nfo: FileTextIcon, nzb: ListIcon, par2: ShieldIcon, sfv: CheckCircleIcon };
 export function FileTypeIcon({ file, showIcons }: { file: FileRowDto; showIcons: boolean }) {
   if (!showIcons) return null;
   const extension = file.extension?.toLowerCase().replace(/^\./, "");
-  if (extension && ["7z", "nfo", "nzb", "par2", "rar", "sfv", "zip"].includes(extension)) {
-    return <img className="file-type-icon" width="24" height="24" alt="" loading="lazy"
-      src={`/branding/file-types/${extension}-64.png`} />;
-  }
-  const Icon = { archives: ArchiveIcon, photos: ImageIcon, videos: VideoIcon, unidentified: FileIcon }[file.content_type];
-  return <Icon />;
+  const Icon = EXTENSION_ICONS[extension ?? ""] ?? { archives: ArchiveIcon, photos: ImageIcon, videos: VideoIcon, unidentified: FileIcon }[file.content_type];
+  return <Icon className="file-type-icon" />;
 }
 
 const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [["year", 31536000], ["month", 2592000], ["week", 604800],
@@ -138,17 +136,19 @@ export function FileMetadata({ client, file }: { client: ApiClient; file: FileRo
   }, [client, file.file_id]);
   const posted = read?.id === file.file_id ? read : null;
   const postedBytes = file.posted_bytes ?? posted?.bytes;
+  // The name stands above, and what is as it should be is no news.
   const rows = [
-    ["File name", file.display_filename], ["Subject", posted?.subject || file.normalized_subject],
-    ["Sender", file.normalized_sender], ["Type", file.content_type.charAt(0).toUpperCase() + file.content_type.slice(1)], ["Extension", file.extension],
+    ["Sender", file.normalized_sender ?? "Unknown"],
     ["Size", file.known_bytes === null ? postedBytes ? `~${formatBytes(postedBytes)}, by the size of its posts` : null : `${formatBytes(file.known_bytes)} (${file.known_bytes.toLocaleString()} bytes)`],
-    ["Posted", file.post_date_utc === null ? null : formatUtc(file.post_date_utc)],
-    ["Completeness", COMPLETENESS[file.completeness]?.label ?? file.completeness.replaceAll("_", " ")],
-    ["Availability", file.availability.charAt(0).toUpperCase() + file.availability.slice(1).replaceAll("_", " ")],
-    ["File ID", file.file_id],
+    ["Posted", file.post_date_utc === null ? "Unknown" : formatUtc(file.post_date_utc)],
+    ["Type", [sentence(file.content_type), file.extension?.replace(/^\./, "").toUpperCase()].filter(Boolean).join(" · ")],
+    ...(file.completeness === "structurally_complete" ? [] : [["Completeness", COMPLETENESS[file.completeness]?.label ?? sentence(file.completeness)]]),
+    ...(file.availability === "available" ? [] : [["Availability", sentence(file.availability)]]),
   ];
-  return <dl className="stat-grid">{rows.map(([key, value]) =>
+  const technical = [["Subject", posted?.subject || file.normalized_subject], ["File ID", file.file_id]];
+  const list = (facts: readonly (readonly (string | null)[])[]) => <dl className="stat-grid">{facts.map(([key, value]) =>
     <div className="stat-row" key={key}><dt>{key}</dt><dd>{value ?? "Unknown"}</dd></div>)}</dl>;
+  return <>{list(rows)}<details className="file-technical"><summary>Technical details</summary>{list(technical)}</details></>;
 }
 
 export function useOperation() {

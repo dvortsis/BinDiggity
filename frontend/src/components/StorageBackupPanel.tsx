@@ -26,6 +26,8 @@ function isDiagnostics(value: unknown): value is StorageDiagnosticsDto {
 const count = (n: number | null | undefined) => n?.toLocaleString() ?? "Unknown";
 const FORECAST_ARTICLES = 1_000_000;
 const MEASURE_AGAIN_MS = 1500;
+/** A smaller write-ahead log says nothing. */
+const NOTABLE_WAL = 1_000_000;
 
 function FactTable({ label, rows }: { label: string; rows: [string, string][] }) {
   return <table className="data-table fact-table" aria-label={label}><tbody>
@@ -96,6 +98,7 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
 
   const days = Number(olderThanDays);
   const cutoff = Math.floor(Date.now() / 1000) - days * 86_400;
+  const removedFrom = !plan?.criteria.group_id ? "all newsgroups" : groups.find(g => g.group_id === plan.criteria.group_id)?.group_name ?? "one newsgroup";
   const daysValid = olderThanDays.trim() !== "" && Number.isInteger(days) && days >= 0 && days <= 36_500 &&
     Number.isSafeInteger(cutoff) && Number.isFinite(new Date(cutoff * 1000).getTime());
 
@@ -103,7 +106,9 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
   const later = (value: number | undefined, text: (value: number) => string) => value !== undefined ? text(value) : diag?.measuring ? "Measuring…" : "Unknown";
   const summary: [string, string][] = diag ? [
     ["Free on this disk", `${formatBytes(diag.volume_free_bytes)} of ${formatBytes(diag.volume_total_bytes)}`],
-    ["Catalog", formatBytes(diag.catalog_db_bytes + diag.catalog_wal_bytes)],
+    ["Catalog", formatBytes(diag.catalog_db_bytes)],
+    // On top of the size that the parts below on backups and on compacting name.
+    ...(diag.catalog_wal_bytes >= NOTABLE_WAL ? [["Recent changes, not in the catalog file yet", formatBytes(diag.catalog_wal_bytes)] as [string, string]] : []),
     ["Downloads", later(diag.downloads_bytes, formatBytes)],
     ["Cache", later(diag.cache_dir_bytes, formatBytes)],
     ["Backups", later(diag.backups_bytes, formatBytes)],
@@ -155,20 +160,20 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
         <h2 id="prune-heading">Remove old posts now</h2>
         <p className="panel-lead">Removes posts from the catalog once. Downloads stay, and so do protected, bookmarked and downloaded files.</p>
         <div className="field-row">
+          <label>Newsgroup <select value={groupId} onChange={e => { setGroupId(e.target.value); clear(); }}>
+            <option value="">All newsgroups</option>{groups.map(g => <option key={g.group_id} value={g.group_id}>{g.group_name}</option>)}
+          </select></label>
           <label>
             Older than (days){" "}
             <input type="number" min={0} max={36500} step={1} aria-invalid={!daysValid}
               aria-describedby={daysValid ? undefined : "prune-days-error"} value={olderThanDays}
               onChange={(e) => { setOlderThanDays(e.target.value); clear(); }} />
           </label>
-          {!daysValid && <small id="prune-days-error">Enter a whole number from 0 through 36,500 days.</small>}
-          <label>Newsgroup <select value={groupId} onChange={e => { setGroupId(e.target.value); clear(); }}>
-            <option value="">All newsgroups</option>{groups.map(g => <option key={g.group_id} value={g.group_id}>{g.group_name}</option>)}
-          </select></label>
           <button type="button" disabled={counting || !daysValid} onClick={() => {
             setMessages(old => ({ ...old, prune: "" }));
             start({ older_than_utc: cutoff, group_id: groupId || null }, days);
           }}>Count old posts</button>
+          {!daysValid && <small id="prune-days-error">Enter a whole number from 0 through 36,500 days.</small>}
         </div>
         <p className="status-banner section-message" aria-live="polite">{messages.prune}</p>
         {counting && <p role="status">Counting the old posts… You can leave this page meanwhile. <button type="button" className="quiet-btn" onClick={clear}>Cancel</button></p>}
@@ -177,7 +182,7 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
           <div>
             <dl className="stat-grid" aria-label="Posts to remove">
               <dt>Posted before</dt><dd>{formatUtc(plan.criteria.older_than_utc!)}</dd>
-              <dt>Newsgroup</dt><dd>{plan.criteria.group_id ? groups.find(g => g.group_id === plan.criteria.group_id)?.group_name ?? "One newsgroup" : "All newsgroups"}</dd>
+              <dt>Newsgroup</dt><dd>{plan.criteria.group_id ? removedFrom : "All newsgroups"}</dd>
               <dt>Files to remove</dt><dd>{count(plan.result.eligible_files)}</dd>
               <dt>Posts to remove</dt><dd>{count(plan.result.eligible_articles)}</dd>
               <dt>Files kept because they are protected</dt><dd>{count(plan.result.skipped_protected_files)}</dd>
@@ -185,7 +190,7 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
             {plan.result.eligible_files === 0 && plan.result.eligible_articles === 0 ? <p>Nothing is old enough to remove.</p> :
             <ConfirmButton label="Remove old posts" confirmLabel="Remove old posts"
               target={JSON.stringify(plan.criteria)}
-              description={`Remove ${plural(plan.result.eligible_files, "file")} and ${plural(plan.result.eligible_articles, "post")} from the catalog? This cannot be undone.`}
+              description={`Remove ${plural(plan.result.eligible_files, "file")} and ${plural(plan.result.eligible_articles, "post")} posted before ${formatUtc(plan.criteria.older_than_utc!)} in ${removedFrom} from the catalog? This cannot be undone.`}
               disabled={removing} onConfirm={async () => { await run("prune", () => client.executePrune(plan.criteria), "The old posts could not be removed"); clear(); }} />}
           </div>
         )}

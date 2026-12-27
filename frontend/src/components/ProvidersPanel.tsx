@@ -169,10 +169,10 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
       <p role="alert">Stored sign-in details are locked. Edit the affected providers and enter the user name and password again.</p>}
     {providers.length > 0 && <div className="provider-table"><table className="data-table" aria-label="Configured providers">
       <thead><tr>{["Name", "Server", "Encryption", "Role", "Connections", "Sign-in", "Actions"].map(title =>
-        <th key={title} scope="col">{title}</th>)}</tr></thead>
+        <th key={title} scope="col" className={title === "Connections" ? "numeric" : undefined}>{title}</th>)}</tr></thead>
       <tbody>{providers.map(p => <tr key={p.endpoint_id} data-editing={editing?.endpoint_id === p.endpoint_id || undefined}>
         <th scope="row">{p.name}</th><td>{p.host}:{p.port}</td><td>{shown(p.tls_mode)}</td><td>{shown(p.role)}</td>
-        <td>{p.max_connections}</td><td>{p.credentials_locked ? "Locked" : p.has_credentials ? "Stored" : "None"}</td>
+        <td className="numeric">{p.max_connections}</td><td>{p.credentials_locked ? "Locked" : p.has_credentials ? "Stored" : "None"}</td>
         <td><div className="row-actions"><button type="button" disabled={busy || typeof client.updateProvider !== "function"}
           aria-label={`Edit ${p.name}`} onClick={() => openForm(p)}>Edit</button>
           <ConfirmButton ariaLabel={`Remove ${p.name}`} label="Remove" confirmLabel="Remove provider" variant="quiet" target={p.endpoint_id}

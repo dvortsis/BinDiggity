@@ -2,7 +2,7 @@ import { useId, useState, type InputHTMLAttributes } from "react";
 import type { ApiClient } from "../api";
 import { buildDefaultQueryAst, type ContentType, type FileRowDto, type MemberExpr, type NewsgroupDto, type PolicyExceptionDto, type PolicyRuleDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
-import { RefreshIcon } from "./Icons";
+import { LockIcon, RefreshIcon } from "./Icons";
 import { fileName, useOperation } from "./FileDetails";
 import { isMemberExpr, normalizePredicateText } from "./queryValidation";
 import { formatBytes, formatUtc, plural, senderName } from "./format";
@@ -21,6 +21,9 @@ const actions: Record<Axis, { label: string; verb: string; help: string }> = {
   protect: { label: "Protect", verb: "Protect", help: "Keeps matching files when old posts are cleaned up or downloads are deleted." },
   auto_delete: { label: "Delete downloads", verb: "Delete the download of", help: "Has no effect by itself. To delete downloads of blocked files, use the switch under Settings, Automation." },
 };
+/** What the server does by itself with rules that cannot be made here. */
+const VERBS: Record<string, string> = { group_exclude: "Exclude" };
+const sentenceCase = (key: string) => key.charAt(0).toUpperCase() + key.slice(1).replaceAll("_", " ");
 const actionOf = (axis: string) => axes.find(a => a === axis);
 const targets = { sender: "Files from a sender", subject: "Files with words in the subject", group: "Files in a newsgroup", extension: "Files with an extension",
   content_type: "Files of a type", size: "Files of a size", completeness: "Files by completeness", logical_file: "One file", real_set: "One set, by ID",
@@ -203,7 +206,9 @@ function RuleCard({ client, rule, entries, changed, name }: {
   const [file, setFile] = useState<FileRowDto | null>(null);
   const op = useOperation();
   const axis = actionOf(rule.axis);
-  const editable = !!axis && Number.isSafeInteger(rule.rule_id) && (rule.target_id === null || Number.isSafeInteger(rule.target_id));
+  // A rule of an axis that is not known here cannot be changed. One that deletes downloads does nothing by itself, so it can only be cleared away.
+  const known = !!axis && Number.isSafeInteger(rule.rule_id) && (rule.target_id === null || Number.isSafeInteger(rule.target_id));
+  const editable = known && axis !== "auto_delete";
   // A rule that hides or blocks one thing has nothing to except: it is deleted or turned off.
   const takesExceptions = editable && (rule.target_kind === "predicate" || (axis !== "hide" && axis !== "block"));
   let conditions: string | null = null;
@@ -213,12 +218,12 @@ function RuleCard({ client, rule, entries, changed, name }: {
     catch { /* Shows the text as it was stored. */ }
   }
   return <li className="rule-card" data-off={!rule.enabled || undefined}><div className="rule-head">
-    <div className="grow"><h3>{axis ? actions[axis].verb : humanizeKey(rule.axis)} {conditions ?? <TargetName client={client} kind={rule.target_kind} id={rule.target_id} known={name} lookup={!rule.enabled || (rule.axis !== "hide" && rule.axis !== "block")} />}</h3>
-      <small className="muted">{[rule.enabled ? "On" : "Off", !editable && "Read-only", entries.length > 0 && plural(entries.length, "exception")].filter(Boolean).join(" · ")}
+    <div className="grow"><h3>{axis ? actions[axis].verb : VERBS[rule.axis] ?? `${sentenceCase(rule.axis)}:`} {conditions ?? <TargetName client={client} kind={rule.target_kind} id={rule.target_id} known={name} lookup={!rule.enabled || (rule.axis !== "hide" && rule.axis !== "block")} />}</h3>
+      <small className="muted">{!editable && <><LockIcon size={14} /> Read-only · </>}{[rule.enabled ? "On" : "Off", entries.length > 0 && plural(entries.length, "exception")].filter(Boolean).join(" · ")}
         {axis === "auto_delete" && <> · {actions.auto_delete.help}</>}</small></div>
-    {editable && <div className="row-actions"><button aria-label={`Turn ${rule.enabled ? "off" : "on"} rule ${rule.rule_id}`} disabled={op.busy} onClick={() => op.run(async () => {
+    {known && <div className="row-actions">{editable && <button aria-label={`Turn ${rule.enabled ? "off" : "on"} rule ${rule.rule_id}`} disabled={op.busy} onClick={() => op.run(async () => {
       await changed(await client.togglePolicy(rule.rule_id, !rule.enabled));
-    })}>{rule.enabled ? "Turn off" : "Turn on"}</button>
+    })}>{rule.enabled ? "Turn off" : "Turn on"}</button>}
     <ConfirmButton variant="quiet" ariaLabel={`Delete rule ${rule.rule_id}`} label="Delete" target={String(rule.rule_id)} disabled={op.busy}
       description="Delete this rule and its exceptions?" onConfirm={async () => {
         await client.deletePolicy(rule.rule_id); await changed({ deleted: rule.rule_id });
@@ -267,7 +272,7 @@ function Rules({ client, initialFile, groups, hiddenFiles, onChanged }: { hidden
       {policies.data?.rules.length === 0 && <p className="empty-note">No rules yet. A rule hides, blocks or protects files as they arrive.</p>}
       {conditional.length > 0 && <ul className="member-list">{conditional.map(card)}</ul>}
       {single.length > 0 && <details className="single-file-rules" open={showSingle} onToggle={e => setOpened(e.currentTarget.open)}>
-        <summary>{plural(single.length, "rule")} for one file each</summary>
+        <summary>{plural(single.length, "rule")} for single files</summary>
         {showSingle && <><ul className="member-list">{single.slice(0, shown).map(card)}</ul>
           {single.length > shown && <button type="button" onClick={() => setShown(shown + SINGLE_PAGE)}>Show more</button>}</>}</details>}</section></div>;
 }

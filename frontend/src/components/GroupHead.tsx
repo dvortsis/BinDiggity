@@ -31,7 +31,7 @@ export function GroupHead({ group, providers, place, onBrowse, children }: {
       <div className="group-name">{place !== undefined && <span className="group-place" title="Place in the crawl order">{place}</span>}
         {onBrowse ? <button type="button" className="link-button group-open" title="Browse this newsgroup" onClick={onBrowse}><span className="visually-hidden">Browse </span>{group.group_name}</button>
           : <strong>{group.group_name}</strong>}
-        {!group.followed && providers && <span className="badge">Not followed</span>}{group.followed && !providers && <span className="badge badge-success">Followed</span>}</div>
+        {!group.followed && providers && <span className="badge">Not followed</span>}</div>
       {description && <p className="group-description">{description}</p>}
     </div>
     <div className="group-facts">

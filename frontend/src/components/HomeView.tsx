@@ -3,7 +3,7 @@ import type { DecimalId, DurableJobDto, NewsgroupDto, ProviderDto } from "../con
 import type { WorkspaceSection } from "./AppShell";
 import { CrawlPanel } from "./CrawlPanel";
 import { relativeAge } from "./FileDetails";
-import { isDownloadJob, jobFailureText, jobLabel, jobStateLabel, jobTitle } from "./JobList";
+import { isDownloadJob, jobFailureText, jobLabel, JobState, jobStateLabel, jobTitle } from "./JobList";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { BookmarkIcon, CheckCircleIcon, ChevronRightIcon, CompassIcon, DownloadIcon, GroupsIcon,
   LayersIcon, SavedViewsIcon, UploadIcon, ZapIcon } from "./Icons";
@@ -94,7 +94,7 @@ export function HomeView(props: HomeViewProps) {
             <span className="job-kind-icon" aria-hidden="true">{job.kind === "header_crawl" ? <GroupsIcon /> : job.kind === "grouping_refresh" ? <LayersIcon /> : <DownloadIcon />}</span>
             <span className="activity-text"><strong>{jobTitle(job)}</strong>
               <small>{jobTitle(job) !== jobLabel(job) && jobLabel(job) + " · "}{relativeAge(job.updated_at_utc)}{job.last_error ? " · " + jobFailureText(job) : ""}</small></span>
-            <span className="state-pill" data-state={job.state}>{jobStateLabel(job.state)}</span></button></li>)}</ul>
+            <JobState state={job.state} /></button></li>)}</ul>
       </section>
       <section className="panel">
         <div className="panel-heading"><h2>Saved views</h2>

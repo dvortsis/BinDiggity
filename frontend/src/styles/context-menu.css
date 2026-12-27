@@ -6,7 +6,7 @@
 .panel.context-menu:not(:popover-open) { display: none; }
 .context-menu > [role="separator"] { height: 1px; margin: 5px 8px; background: var(--border-soft); }
 :root .context-menu > button[role^="menuitem"], :root .context-menu > button[role^="menuitem"]:not(:disabled):hover:not(:focus, [aria-expanded="true"]) {
-  display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 5px 10px;
+  display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; column-gap: 10px; width: 100%; min-height: 32px; padding: 5px 10px;
   border: 0; border-radius: 6px; background: transparent; color: var(--text); box-shadow: none; font-size: .875rem; font-weight: 500; text-align: start; white-space: normal;
 }
 :root .context-menu > button[role^="menuitem"]:is(:focus, [aria-expanded="true"]) { background: var(--accent-soft); color: var(--accent-soft-text); outline: 0; }
@@ -16,7 +16,7 @@
 .context-icon { display: grid; place-items: center; width: 16px; height: 16px; color: var(--muted); }
 .context-menu > button:is(:focus, [aria-expanded="true"], [data-danger]) .context-icon { color: inherit; }
 .context-label { overflow-wrap: anywhere; }
-.context-menu kbd { border: 0; padding: 0; background: none; box-shadow: none; color: var(--muted); font: inherit; font-size: .75rem; }
+.context-menu kbd { margin-inline-start: 14px; border: 0; padding: 0; background: none; box-shadow: none; color: var(--muted); font: inherit; font-size: .75rem; }
 @media (pointer: coarse) { :root .context-menu > button[role^="menuitem"] { min-height: 44px; } }
 @media (forced-colors: active) { :root .context-menu > button[role^="menuitem"]:is(:focus, [aria-expanded="true"]) { outline: 2px solid Highlight; outline-offset: -2px; } }
 .settings-stack .form-grid + :is(.form-actions, .clicks-note) { margin-block-start: 14px; }

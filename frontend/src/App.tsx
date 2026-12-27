@@ -15,6 +15,7 @@ import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { useViews } from "./components/views";
 import { announceReconnected, refreshedText, STREAM_RESTART_MS } from "./components/connection";
+import { useDownloadNews } from "./components/downloadNews";
 import { useRefreshable, useViewRefresh } from "./components/viewRefresh";
 import { addCondition, readSearch } from "./components/filterSyntax";
 import { isNarrowed } from "./components/Working";
@@ -57,6 +58,8 @@ export interface AppProps { client?: ApiClient; autoLoad?: boolean }
 /** Wait before live updates are asked for again when the browser gave up on them. */
 /** How long the answer to "Refresh providers" stays at the top. */
 const REFRESH_NOTE_MS = 10_000;
+/** How long the footer shows what just happened. */
+const STATUS_MS = 12_000;
 
 const threadStorageKey = "bindiggity.threadLevels";
 
@@ -208,6 +211,9 @@ export function App({ client: providedClient, autoLoad = true }: AppProps) {
 function authErrorText(err: unknown, fallback: string) {
   if (err instanceof ApiError && err.code === "bootstrap_consumed") {
     return "This unlock code has already been used. Restart BinDiggity to write a new one to runtime/bootstrap.nonce.";
+  }
+  if (err instanceof ApiError && err.code === "invalid_bootstrap_nonce") {
+    return "This unlock code is not right, or it is from before the last restart. Copy it again from runtime/bootstrap.nonce.";
   }
   return errorText(err, fallback);
 }
@@ -377,6 +383,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
   const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
   const [status, setStatus] = useState("");
+  useEffect(() => {
+    if (!status) return;
+    // The footer is for what just happened. Later it would be read as how things stand. "Recent activity" keeps it.
+    const timer = window.setTimeout(() => setStatus(""), STATUS_MS);
+    return () => window.clearTimeout(timer);
+  }, [status]);
   const [refreshNote, setRefreshNote] = useState("");
   useEffect(() => {
     if (!refreshNote) return;
@@ -401,6 +413,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     return () => window.clearTimeout(timer);
   }, [client, autoLoad]);
   const { contentTypeCounts, countsState } = useContentTypeCounts(client, autoLoad, query, facetRevision);
+  /** The page of a part counts only its own files. The left bar keeps the counts of the whole list, which is one click away there. */
+  const whole = useRef<{ counts?: typeof contentTypeCounts; state?: CountsState }>({});
+  if (!query.opened) whole.current = { counts: contentTypeCounts, state: countsState };
+  const listCounts = !query.opened ? { counts: contentTypeCounts, state: countsState } : whole.current.counts ? whole.current : {};
   // The threaded view has levels of its own, so its page needs no groups, which take long to make.
   const listed = { ...query, opened: undefined, ...(presentation === "threaded" && { levels: undefined }) };
   const page = useBrowsePage(client, listed, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
@@ -735,6 +751,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     catch (err) { say(errorText(err, "Could not refresh the providers.")); }
     void transfers.refresh();
   }
+  useDownloadNews(jobs, setStatus);
   useRefreshable("resource", transfers.refresh, autoLoad);
   const refresh = useViewRefresh(isBrowseSection(section), setStatus);
   const offline = switches.data?.switches.find(s => s.switch_key === "offline_mode");
@@ -749,7 +766,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts} countsState={countsState}
+  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}

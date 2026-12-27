@@ -9,6 +9,7 @@ import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { shellEntries } from "./placeMenus";
 import type { ViewRefresh } from "./viewRefresh";
+import { KeepPlace } from "./KeepPlace";
 import { JumpButtons } from "./JumpButtons";
 import { isDownloadJob } from "./JobList";
 import { summarizeCrawls } from "./crawlProgress";
@@ -263,7 +264,7 @@ export function AppShell(props: AppShellProps) {
   const jobCount = (state: DurableJobDto["state"]) => queueJobs?.filter(job => job.state === state).length ?? 0;
   const providerDetail = props.providers === null ? (props.providersError ? "Providers unavailable" : "Loading providers")
     : lost.length ? lost.length === 1 ? `No connection to ${lost[0].name}` : `No connection to ${lost.length} providers`
-    : props.providers.length ? `${enabledProviders} of ${props.providers.length} enabled` : "No provider configured";
+    : props.providers.length ? `${props.offlineMode ? "Offline · " : ""}${enabledProviders} of ${props.providers.length} enabled` : "No provider configured";
   const headersText = (count: (n: number) => string) => crawl.total !== null ? `${count(crawl.done)} of ${count(crawl.total)}` : crawl.done ? count(crawl.done) : "";
   const crawlHeaders = headersText(n => n.toLocaleString());
   const crawlState = props.jobsError ? "Crawls unavailable" : props.jobs === null ? "Loading crawls" : !crawl.running ? crawl.waitingForProvider && !props.pauseAll ? "Waiting for the provider" : "Crawls idle"
@@ -424,7 +425,7 @@ export function AppShell(props: AppShellProps) {
       <form className="catalog-search" role="search" onSubmit={e => { e.preventDefault(); search(searchText.trim()); }}>
         <button type="submit" aria-label="Search catalog"><SearchIcon size={18} /></button>
         <input type="search" aria-label="Search" value={searchText} onChange={e => setSearchText(e.target.value)}
-          placeholder="Search files and senders" />
+          placeholder={narrow ? "Search" : "Search files and senders"} />
         <button type="button" className="kbd-chip" aria-label="Search or run a command" onClick={() => setDialog("commands")} title="Command palette (Ctrl+K)"><kbd className="kbd-chip-text">Ctrl K</kbd></button>
       </form>
       {props.topTools}
@@ -432,7 +433,7 @@ export function AppShell(props: AppShellProps) {
         <button type="button" className="status-widget" data-state={providersHealthy ? "ok" : "attention"} onClick={props.onProviders}
           title="Provider settings" aria-label={`Providers: ${providerDetail}`}>
           <span className="status-icon">{providersHealthy ? <CheckCircleIcon /> : <AlertIcon />}</span>
-          <span className="widget-words"><strong>Providers</strong><small>{providerDetail}</small></span></button>
+          <span className="widget-words"><strong>{props.offlineMode ? <><span className="provider-word">Providers</span><span className="provider-offline">Offline</span></> : "Providers"}</strong><small>{providerDetail}</small></span></button>
         <button type="button" className="status-widget crawl-widget" data-state={crawl.running ? "busy" : "idle"} data-measured={crawl.percent !== null || undefined}
           style={crawl.percent === null ? undefined : { "--crawled": crawl.percent + "%" } as CSSProperties} onClick={() => navigate("groups")}
           title={["Open Groups", speedRange, ...crawl.lines].filter(Boolean).join("\n")}
@@ -509,6 +510,7 @@ export function AppShell(props: AppShellProps) {
         {props.onRefreshProviders && !writingMinutes && <button type="button" onClick={props.onRefreshProviders}>Refresh providers</button>}</div>}
       <CrawlSpeedContext.Provider value={speed}>{props.children}</CrawlSpeedContext.Provider>
     </main>
+    <KeepPlace scroller={main} open={inspector} />
     {!covered && <JumpButtons scroller={main} watch={section} />}
     {inspector && !railOpen && <ResizeHandle className="pane-handle" label="Width of the preview pane" orientation="vertical" direction={-1}
       measure={handle => shellRight(handle) - handle.getBoundingClientRect().left} limits={paneLimits} onResize={setPaneWidth} />}
@@ -519,7 +521,7 @@ export function AppShell(props: AppShellProps) {
         onToggle={e => { if (narrow) setSummaryOpen(e.currentTarget.open); }}>
       <summary>Transfer summary</summary>
       <span className="footer-item footer-provider"><span className={"connection-dot" + (providersHealthy ? " ok" : "")} aria-hidden="true" />
-        {[!lost.length && primaryProvider?.name, providerDetail, props.offlineMode && "Offline mode"].filter(Boolean).join(" · ")}</span>
+        {[!lost.length && primaryProvider?.name, providerDetail].filter(Boolean).join(" · ")}</span>
       <a className="footer-item footer-jobs" href="#queue" onClick={e => { e.preventDefault(); navigate("queue"); }}><QueueIcon size={16} />
         {props.jobs ? [...(["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
           .map(state => `${jobCount(state)} ${state}`), props.downloadPace].filter(Boolean).join(" · ") || "Queue idle" : "Queue"}

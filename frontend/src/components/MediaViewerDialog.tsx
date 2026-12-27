@@ -200,7 +200,7 @@ function Viewer(props: MediaViewerDialogProps) {
         <button type="button" className="icon-button" title="Next (→)" aria-label="Next" disabled={loading || (index === sequence.length - 1 && end !== "loop" && !(nextSet && end === "next_set"))}
           onClick={() => step(1, true)}><ChevronRightIcon /></button>
         {isMedia(file) && <><button type="button" className="icon-button" title={playing ? "Stop slideshow" : "Start slideshow"} aria-label={playing ? "Stop slideshow" : "Start slideshow"}
-          aria-pressed={playing} onClick={() => playing ? stop() : setPlaying(true)}><SlideshowIcon /></button>
+          aria-pressed={playing} onClick={() => playing ? stop() : setPlaying(true)}><SlideshowIcon /><span className="wide-label">{playing ? "Stop slideshow" : "Slideshow"}</span></button>
         <PillSelect label="At end" text="At end" value={end} onChange={value => {
           const next = value as EndBehavior;
           stop(); setEnd(next);
@@ -212,11 +212,11 @@ function Viewer(props: MediaViewerDialogProps) {
       <div className="viewer-window-actions">
         {fullscreen.supported && <button type="button" className="icon-button" aria-pressed={fullscreen.active} aria-keyshortcuts="f" onClick={toggleFullscreen}
           title={(fullscreen.active ? "Exit full screen" : "Full screen") + " (F)"} aria-label={fullscreen.active ? "Exit full screen" : "Full screen"}>
-          {fullscreen.active ? <MinimizeIcon /> : <MaximizeIcon />}</button>}
+          {fullscreen.active ? <MinimizeIcon /> : <MaximizeIcon />}<span className="wide-label">{fullscreen.active ? "Exit full screen" : "Full screen"}</span></button>}
         {props.onDockedChange && !fullscreen.active && <button type="button" className="icon-button" aria-keyshortcuts="d" title={(docked ? "Expand" : "Dock in the corner") + " (D)"}
-          aria-label={docked ? "Expand" : "Dock"} aria-pressed={docked} onClick={() => props.onDockedChange?.(!docked)}><DockIcon /></button>}
+          aria-label={docked ? "Expand" : "Dock"} aria-pressed={docked} onClick={() => props.onDockedChange?.(!docked)}><DockIcon /><span className="wide-label">{docked ? "Expand" : "Dock"}</span></button>}
         {props.onDetach && canDetach() && <button type="button" className="icon-button" disabled={detaching} title={detaching ? "Opening window…" : "Open in a separate window"}
-          aria-label={detaching ? "Opening window…" : "Separate window"} onClick={detach}><ExternalIcon /></button>}
+          aria-label={detaching ? "Opening window…" : "Separate window"} onClick={detach}><ExternalIcon /><span className="wide-label">Separate window</span></button>}
         {standalone && <button type="button" onClick={() => standalone.onReturn(state())}>Return to main window</button>}
         <button type="button" className="icon-button" title="Close (Esc)" aria-label="Close" autoFocus onClick={props.onClose}><CloseIcon /></button>
       </div></header>

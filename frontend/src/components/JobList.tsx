@@ -28,13 +28,21 @@ export function jobLabel(job: DurableJobDto) { return isRecrawl(job) ? "Recrawl"
 /** What a job works on: the file, the newsgroup, or else the kind of job. */
 export function jobTitle(job: DurableJobDto): string {
   try {
-    const payload = JSON.parse(job.payload_json) as { dest_rel_path?: unknown; group_name?: unknown };
+    const payload = JSON.parse(job.payload_json) as { dest_rel_path?: unknown; group_name?: unknown; file_id?: unknown };
     const title = payload.dest_rel_path ?? payload.group_name;
     if (typeof title === "string" && title) return title;
+    // Without a name, a number tells one from the others.
+    if (isDownloadJob(job) && typeof payload.file_id === "string") return `${jobLabel(job)} of file ${payload.file_id}`;
   } catch { /* The label is enough. */ }
-  return jobLabel(job);
+  return isDownloadJob(job) ? `${jobLabel(job)} #${job.job_id}` : jobLabel(job);
 }
 export const jobStateLabel = (state: string) => state === "succeeded" ? "Completed" : state.charAt(0).toUpperCase() + state.slice(1);
+
+/** Only a state that is news or needs attention has a colored pill. Most jobs just ended well. */
+export function JobState({ state }: { state: DurableJobDto["state"] }) {
+  return state === "succeeded" ? <span className="job-state muted">{jobStateLabel(state)}</span>
+    : <span className="state-pill" data-state={state}>{jobStateLabel(state)}</span>;
+}
 
 /** What a download job works on, as far as its payload says. */
 export function downloadTarget(job: DurableJobDto): { fileId: DecimalId | null; path: string | null; repair: boolean } {
@@ -51,12 +59,13 @@ export function downloadTarget(job: DurableJobDto): { fileId: DecimalId | null; 
 }
 
 /** Jobs that failed in an older version stored the technical text instead of a sentence. */
-const TECHNICAL_ERROR = /^(internal persistence error|invalid query AST|authentication or authorization denied|unsafe filesystem path|external file conflict)/;
+const TECHNICAL_ERROR = /^(internal persistence error|invalid query AST|invalid download (payload|destination)|authentication or authorization denied|unsafe filesystem path|external file conflict)/i;
 
 /** What happened to a failed job, in words for the user. */
 export function jobFailureText(job: DurableJobDto) {
   if (job.kind === "header_crawl" && job.failure_class === "source_absent") return "This provider does not have the newsgroup, or none of the posts asked for.";
   if (job.last_error && !TECHNICAL_ERROR.test(job.last_error)) return job.last_error;
+  if (/^invalid download/i.test(job.last_error ?? "")) return "The record of this download can't be read. Add the file to the queue again.";
   switch (job.failure_class) {
     case "transient_remote": return "The provider was temporarily unavailable.";
     case "user_or_config_action": return "Check the job settings and provider configuration.";
@@ -137,7 +146,7 @@ function JobRow({ job, client, refresh, status, reconcile, focus, providerOf, of
     <span className="job-kind-icon" aria-hidden="true"><Icon size={18} /></span>
     <div className="job-identity"><strong title={title}>{title}</strong>
       <small title={formatUtc(job.updated_at_utc)}>{about && about + " · "}{relativeAge(job.updated_at_utc)}{job.attempts > 1 && !wait && ` · Attempt ${job.attempts} of ${job.max_attempts}`}</small></div>
-    <span className="state-pill" data-state={job.state}>{jobStateLabel(job.state)}</span>
+    <JobState state={job.state} />
     <div className="job-progress">{!finished && (measured ? <><progress value={job.progress_done} max={total!}
       aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {job.progress_done.toLocaleString()} of {total!.toLocaleString()}{job.kind === "header_crawl" && " headers"}</span></>
       : job.state === "running" && <span className="muted">Starting…</span>)}{found && <span>{found}</span>}

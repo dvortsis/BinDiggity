@@ -10,7 +10,7 @@ import { AUDIO_CODECS, formatMediaValue, isMediaAttribute, MEDIA_LABELS, mediaFi
 import { ignoreKey } from "./interaction";
 import { GROUP_LABELS, groupKeysFor, levelFor, levelInstead, type WithinGroup } from "./grouping";
 import { GroupSort } from "./GroupSort";
-import { allOf, isPinned, isPinnedGroup, partsOf, type OpenedPart } from "./openedPart";
+import { allOf, isOneSender, isPinned, isPinnedGroup, partsOf, type OpenedPart } from "./openedPart";
 import { PAGE_SIZES, UNLIMITED } from "./pageSize";
 import { hasPictures, ListThumbnailChoice, type ListThumbnails } from "./listThumbnails";
 import { PillSelect } from "./PillSelect";
@@ -276,7 +276,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
     {pageSizes.map(size => <option key={size} value={size}>{size.toLocaleString()} per page</option>)}
     <option value={UNLIMITED}>Unlimited</option></PillSelect>;
   const viewOptions = <>
-    {thumbnails && <label className="size-slider">Thumbnail size
+    {thumbnails && <label className="size-slider"><b>Thumbnail size <span>{thumbnailSize} px</span></b>
       <span><ImageIcon size={16} /><input type="range" min="160" max="340" value={thumbnailSize} aria-valuetext={thumbnailSize + " pixels"}
         onChange={e => onThumbnailSize(e.target.valueAsNumber)} /><ImageIcon size={20} /></span></label>}
     {listPictures && <ListThumbnailChoice value={listThumbnails} onChange={onListThumbnails} />}
@@ -300,7 +300,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
     <section popover="auto" id={viewId} className="panel browse-popover" aria-label="View options"><h3>View options</h3>{viewOptions}</section></>}
     <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>
       <button type="button" key={id} aria-label={label} title={label} aria-pressed={presentation === id}
-        onClick={() => onPresentationChange(id)}><Icon /></button>)}</div>
+        onClick={() => onPresentationChange(id)}><Icon /><span className="wide-label">{label}</span></button>)}</div>
     {refreshButton}
     {detailsButton}
     {toolbarToggle}
@@ -341,6 +341,8 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
       onChange={value => update({ scope: { scope: "group", value } }, true)}>
       {groups.map(g => <option value={g.group_id} key={g.group_id}>{g.group_name}</option>)}</PillSelect>}
   </>;
+  /** Every file on the page of a sender is from that sender, so there is nothing to choose. */
+  const oneSender = !!opened?.parts.some(isOneSender);
   const senderFields = (close?: () => void) => <SenderFilter client={client} contentType={ast.content_type} applied={senderFilters.length > 0}
     common={(hierarchy.find(h => h.key === "sender")?.buckets ?? []).flatMap(b => b.value ?? []).slice(0, 8)} onChoose={expr => { chooseSender(expr); close?.(); }} />;
   const ageAndSize = <>
@@ -401,7 +403,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
       {pageSize}{viewOptions}</IconMenu>
     <IconMenu label="Filters" className="filter-popover" icon={<FilterIcon />} count={filterCount} active={chips}>
       {appliedFilters}{scopeControls}{ageAndSize}
-      {senderFields()}
+      {!oneSender && senderFields()}
       {textFilter}</IconMenu>
     <button type="button" className="icon-button" aria-label="Counts" title="Counts by sender, subject and more" aria-expanded={categoriesOpen} onClick={onToggleCategories}><CountsIcon /></button>
     {groupControl && <IconMenu label="Grouping" icon={<LayersIcon />} active={cards || levels.length > 0}>{groupControl}</IconMenu>}
@@ -424,10 +426,10 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
         {textFilter}
       </section>
       {scopeControls}
-      <button type="button" className="pill pill-menu" popoverTarget={senderId} data-active={senderFilters.length > 0 || undefined}><UserIcon size={16} />
+      {!oneSender && <><button type="button" className="pill pill-menu" popoverTarget={senderId} data-active={senderFilters.length > 0 || undefined}><UserIcon size={16} />
         <span className="pill-text">{senderFilters.length ? senderFilters.map(describeSender).join(", ") : "Any sender"}</span><ChevronDownIcon size={16} /></button>
       <section popover="auto" id={senderId} className="panel browse-popover sender-popover" aria-label="Sender">
-        {senderFields(() => document.getElementById(senderId)?.hidePopover?.())}</section>
+        {senderFields(() => document.getElementById(senderId)?.hidePopover?.())}</section></>}
       {ageAndSize}
       <button type="button" className="pill" aria-expanded={categoriesOpen} data-active={categoriesOpen || undefined} onClick={onToggleCategories}><CountsIcon size={16} />Counts</button>
       <div className="toolbar-end">

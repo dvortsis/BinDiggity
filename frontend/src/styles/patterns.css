@@ -79,7 +79,7 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .fact-table :is(th, td) { padding-inline: 0; border: 0; }
 .fact-table th[scope="row"] { color: var(--muted); font-weight: 500; }
 .fact-table td { text-align: end; white-space: nowrap; }
-.data-table .numeric { text-align: end; font-variant-numeric: tabular-nums; }
+.data-table :is(th, td).numeric { text-align: end; font-variant-numeric: tabular-nums; }
 .path { overflow-wrap: anywhere; user-select: all; }
 
 /* ---- Panels ---- */
@@ -186,6 +186,7 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-settings { min-width: 6.75rem; }
 .queue-filters > .segmented-control { min-width: 0; }
 .queue-filters > .toolbar-end { flex-wrap: wrap; }
+@container canvas (width < 80rem) { .groups-view .queue-filters > .toolbar-end { margin-inline-start: 0; } }
 .queue-filters .group-search { flex: 1 1 11rem; max-width: 16rem; margin: 0; }
 @container canvas (width < 48rem) {
   .queue-filters > .segmented-control { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; }
@@ -221,7 +222,7 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-panel-footer > .grow { flex: 1; }
 /* Settings one below the other: what it is and does on the left, its control on the right. */
 .setting-rows { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; border: 0; min-width: 0; }
-.setting-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-4); padding-block: var(--space-3); }
+.setting-row { max-inline-size: 60rem; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-4); padding-block: var(--space-3); }
 .setting-row + .setting-row { border-block-start: 1px solid var(--border-soft); }
 .setting-row:first-child { padding-block-start: var(--space-1); }
 .setting-row > div { flex: 1 1 14rem; min-width: 0; }
@@ -245,6 +246,10 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 @container canvas (width >= 68rem) {
   .group-row-compact { grid-template-columns: minmax(0, 1fr) 22rem 17rem; }
 }
+/* All five figures on one line. */
+@container canvas (width >= 96rem) {
+  .group-row-compact { grid-template-columns: minmax(0, 1fr) 34rem 17rem; }
+}
 .group-row-compact > .group-head { display: contents; }
 .group-row-compact .group-facts { grid-column: 2; justify-content: flex-end; }
 .group-row-compact > .row-actions { position: relative; z-index: 1; grid-column: 3; }
@@ -253,6 +258,7 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-identity { min-width: 0; overflow-wrap: anywhere; }
 .group-facts { display: flex; flex-wrap: wrap; gap: 2px var(--space-4); color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
 .group-facts:empty { display: none; }
+.group-facts > span { white-space: nowrap; }
 .group-facts b { color: var(--text); font-weight: 600; }
 .group-description { margin: 0; font-size: .875rem; }
 .group-search { max-width: 26rem; margin-block-end: var(--space-3); }
@@ -417,6 +423,9 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .download-row[data-dragged] { opacity: .5; }
 .download-row[data-over="before"] { box-shadow: inset 0 3px 0 var(--accent); }
 .download-row[data-over="after"] { box-shadow: inset 0 -3px 0 var(--accent); }
+@container canvas (width < 64rem) {
+  .queue-page .queue-filters > .group-search { margin-inline-start: 0; }
+}
 @container canvas (width < 48rem) {
   .queue-page .queue-filters > .group-search { flex: 1 1 10rem; max-width: none; }
   .queue-page .queue-filters > .segmented-control { flex: 1 1 100%; order: 1; }

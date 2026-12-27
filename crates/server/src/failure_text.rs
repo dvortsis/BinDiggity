@@ -182,6 +182,19 @@ pub(crate) fn response(err: &ContractError) -> String {
     }
 }
 
+/// The message when a list that is kept in the catalog could not be read. No provider had a part
+/// in it, although the text of the error can hold the same words: a job on record that failed at
+/// its provider, for example.
+pub(crate) fn unreadable(err: &ContractError, what: &str) -> String {
+    if is_catalog_busy(err) {
+        return CATALOG_BUSY_TEXT.to_owned();
+    }
+    tracing::warn!(error = %err, what, "the catalog could not be read");
+    format!(
+        "{what} could not be read from the catalog. Try again. If it keeps failing, the application log has the details."
+    )
+}
+
 /// Names the user's own setting that caused this stop, when one did.
 pub(crate) fn own_setting(err: &ContractError) -> Option<&'static str> {
     let ContractError::Persistence(m) = err else {
@@ -261,6 +274,26 @@ mod tests {
         assert_eq!(
             log("disk I/O error"),
             "internal persistence error: disk I/O error"
+        );
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_blamed_on_the_provider() {
+        for detail in [
+            "unknown failure_class TransientRemote",
+            "database unavailable",
+            "disk I/O error",
+        ] {
+            let text = unreadable(&failed(detail), "The list of downloads");
+            assert!(text.starts_with("The list of downloads could not be read"));
+            assert!(
+                !text.contains("provider") && !text.contains(detail),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            unreadable(&failed(CATALOG_BUSY), "The list of jobs"),
+            CATALOG_BUSY_TEXT
         );
     }
 

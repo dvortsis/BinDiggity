@@ -114,15 +114,19 @@ export function groupCrawlState(group: NewsgroupDto, jobs: readonly DurableJobDt
   for (const job of sized) for (const kind of FILE_KINDS) found[kind] = (found[kind] ?? 0) + (Number(outcomeOf(job)?.[kind]) || 0);
 
   const failed = lastFailures(jobs);
-  const reasons = failed.map(job => {
+  // Providers that failed for the same reason share one sentence.
+  const failures = new Map<string, GroupScheduleDto["sources"]>();
+  for (const job of failed) {
     const source = plan?.sources.find(source => source.epoch_id && source.epoch_id === crawlOf(job).epoch_id);
-    return `The last crawl ${source ? names([source], providers) : ""}failed. ${jobFailureText(job)}`;
-  });
+    const reason = jobFailureText(job);
+    failures.set(reason, [...failures.get(reason) ?? [], ...source ? [source] : []]);
+  }
+  const reasons = [...failures].map(([reason, sources]) => `The last ${sources.length > 1 ? "crawls" : "crawl"} ${names(sources, providers)}failed. ${reason}`);
   const used = plan?.sources.filter(source => source.used) ?? [];
   // A new crawl from there is the answer to a failed one.
   const again = new Set([...running, ...queued].map(job => crawlOf(job).epoch_id));
   const streak = used.filter(source => (source.cadence?.error_streak ?? 0) > 0 && !(source.epoch_id && again.has(source.epoch_id)));
-  const problem = group.removal_error ? group.removal_error : reasons.length ? [...new Set(reasons)].join(" ") : streak.length ? `The last crawl ${names(streak, providers)}failed.` : undefined;
+  const problem = group.removal_error ? group.removal_error : reasons.length ? reasons.join(" ") : streak.length ? `The last crawl ${names(streak, providers)}failed.` : undefined;
   const say = (label: string, tone: GroupCrawlState["tone"], text = "", more: Partial<GroupCrawlState> = {}): GroupCrawlState =>
     ({ active: tone === "running" || tone === "queued", label, tone, text, progress, found, problem, failed, back, covered, ...more });
   const quiet = (text: string) => problem ? say("Problem", "failed", text) : say("", undefined, text);
