@@ -181,7 +181,7 @@ export function WorkRows({ works, stop, dismiss, onStatus }: Pick<ReturnType<typ
       <button type="button" onClick={() => void dismiss(id)}>Dismiss</button></>} />;
     return <TrayRow key={id} label={LABELS[kind]} phase="running" done={work.done} total={work.total} note={progress(work)}
       title={stopping ? "Stopping…" : named(kind, label) + "…"}
-      actions={<button type="button" disabled={stopping} {...off(stopping && "It is being stopped")} title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is removed" : "What is done until then stays done"}
+      actions={<button type="button" disabled={stopping} {...off(stopping && "It is being stopped")} title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is deleted" : "What is done until then stays done"}
         onClick={() => void stop(id).catch(err => onStatus(errorText(err, "Could not stop it.")))}>Stop</button>} />;
   })}</>;
 }

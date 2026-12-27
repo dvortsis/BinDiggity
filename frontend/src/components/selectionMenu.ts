@@ -50,6 +50,6 @@ export function selectionEntries({ client, count, fileIds, disabled, ...on }: Se
     "separator",
     { label: "Delete downloaded copies…", icon: TrashIcon, danger: true, disabled, run: on.onDeleteCopies },
     "separator",
-    { label: "Clear the selection", icon: CloseIcon, hint: "Esc", run: on.onClear },
+    { label: "Deselect all", icon: CloseIcon, hint: "Esc", run: on.onClear },
   ];
 }

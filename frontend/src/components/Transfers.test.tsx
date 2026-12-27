@@ -242,7 +242,7 @@ describe("downloads", () => {
     expect(client.enqueueDownload).toHaveBeenLastCalledWith("4", "trips/rome/a_ b.jpg");
   });
 
-  it("resumes or discards an interrupted download, but not a running one", async () => {
+  it("resumes or deletes an interrupted download, but not a running one", async () => {
     const partial = { file_id: "31", dest_rel_path: "show.part1.rar", bytes_done: 5_000_000, byte_size: 9_000_000, updated_at_utc: 5 };
     const client = { enqueueDownload: vi.fn().mockResolvedValue({ jobs: [] }), discardPartialDownload: vi.fn().mockResolvedValue({ discarded: true }) };
     const downloads = { jobs: [], local_copies: [], partials: [partial, { ...partial, file_id: "32", dest_rel_path: "b.rar" }] };
@@ -251,9 +251,9 @@ describe("downloads", () => {
     expect(host.querySelector('[aria-label="Resume download b.rar"]')).toBeNull();
     await click("Resume download show.part1.rar");
     expect(client.enqueueDownload).toHaveBeenCalledWith("31", "show.part1.rar");
-    await click("Discard partial download show.part1.rar");
+    await click("Delete the unfinished download show.part1.rar");
     expect(client.discardPartialDownload).not.toHaveBeenCalled();
-    await click("Confirm Discard");
+    await click("Confirm Delete unfinished file");
     expect(client.discardPartialDownload).toHaveBeenCalledWith("31");
   });
 });

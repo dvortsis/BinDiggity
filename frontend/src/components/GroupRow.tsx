@@ -33,7 +33,7 @@ interface Props {
   children?: ReactNode;
 }
 
-/** One newsgroup: what it is, how far it is read and what it holds, each in its own column. A click on it opens its files. */
+/** One newsgroup: its name on a line of its own, and below it how far it is read, what it holds and its buttons, each in its own column and all on the same bottom line. A click on it opens its files. */
 export function GroupRow({ group, providers, place, state, detail, plan, onBrowse, onRetry, retrying, children }: Props) {
   const carriers = (id: DecimalId) => group.endpoint_ids?.includes(id);
   const names = providers?.filter(p => carriers(p.endpoint_id)).map(p => p.name) ?? [];
@@ -51,9 +51,11 @@ export function GroupRow({ group, providers, place, state, detail, plan, onBrows
           <GroupName name={group.group_name} more={[own, "Click to browse its files"]} /></button>
           : <strong><GroupName name={group.group_name} /></strong>}
         {!group.followed && <span className="badge" title="It is not crawled, and its files are not in Discover">Not followed</span>}</div>
+    </div>
+    {(description || origin) && <div className="group-about">
       {description && <p className="group-description">{description}</p>}
       {origin && <p className="group-origin" title={tip(names.length > 1 ? "Crawled from these accounts" : "Crawled from this account", ...names)}>{origin}</p>}
-    </div>
+    </div>}
     <div className="group-status"><Status {...{ state, detail, onRetry, retrying, plan }} name={group.group_name} total={group.estimated_articles ?? null} /></div>
     <Files group={group} state={state} detail={detail} />
     <div className="row-actions">{children}</div>
@@ -89,6 +91,9 @@ function Meter({ name, value, max, state, share, count, title, spoken, label }: 
     <b className="meter-share" aria-hidden="true">{share}</b><span className="meter-count" aria-hidden="true">{count}</span>
     <span className="visually-hidden">{spoken}</span></div>;
 }
+
+/** The place of a bar that has nothing to show, so that the other lines stay where they are when it comes. */
+const NoMeter = ({ name }: { name: string }) => <div className="meter" data-none="" aria-hidden="true"><span className="meter-name">{name}</span><span className="progress" /><b className="meter-share">–</b></div>;
 
 const outOf = (done: number, total: number | null) => total === null ? shortCount(done) : <>{shortCount(done)} <i>of</i> {shortCount(total)}</>;
 
@@ -126,7 +131,7 @@ function Status({ state, detail, name, total, plan, onRetry, retrying }: {
     progress.total !== null && ["Left", Math.max(0, progress.total - progress.done)], "A crawl reads the newsgroup in parts, one after the other.");
   const pill = label && <span className="state-pill" data-state={tone} title={problem ?? PILL_TIPS[label]}>{label}</span>;
   const plans = text && (brief ? <Tag icon={BRIEF_ICONS[brief.icon]} short={brief.text} full={text} /> : <span>{text}</span>);
-  const whole = <ReachMeter reach={best} name="Newsgroup" total={total} title={reachTip} group={name} reading={tone === "running"} />;
+  const whole = all !== null && <ReachMeter reach={best} name="Newsgroup" total={total} title={reachTip} group={name} reading={tone === "running"} />;
   if (detail === "compact") {
     // One line. The numbers are in the tooltips, and in the other views.
     return <div className="group-line">{pill || plans}{problem ? <><span className="group-more" title={problem}>{problem}</span>{again}</> : whole}</div>;
@@ -136,13 +141,13 @@ function Status({ state, detail, name, total, plan, onRetry, retrying }: {
       {days.length > 0 && detail !== "detailed" && <Tag icon={CalendarIcon} short={`Back to ${best.back || days[0]}`}
         full={`Crawled back to ${days.length === 1 ? days[0] : reach.filter(one => one.back).map(one => `${one.back} at ${one.name}`).join(" and ")}`}
         title={tip("The oldest posts that were read", ...reach.filter(one => one.back).map(one => [one.name, one.back] as const))} />}</p>}
-    <div className="group-meters">
-      {detail === "detailed" && plan && reach.length ? <Sources {...{ plan, reach, total, group: name, reading: tone === "running" }} /> : whole}
-      {progress && <Meter name="This crawl" title={crawlTip || undefined} value={percent ?? undefined} max={100} state={crawlBar(state)} label={`Crawl of ${name}`}
-        share={percent === null ? "" : `${percent}%`} count={progress.done || progress.total ? outOf(progress.done, progress.total) : ""} spoken={read ? `This crawl: ${read}` : ""} />}
-    </div>
     {problem && <p className="group-problem"><AlertIcon size={16} /><span>{problem}</span>
       {again}</p>}
+    <div className="group-meters">
+      {detail === "detailed" && plan && reach.length ? <Sources {...{ plan, reach, total, group: name, reading: tone === "running" }} /> : whole || <NoMeter name="Newsgroup" />}
+      {progress ? <Meter name="This crawl" title={crawlTip || undefined} value={percent ?? undefined} max={100} state={crawlBar(state)} label={`Crawl of ${name}`}
+        share={percent === null ? "" : `${percent}%`} count={progress.done || progress.total ? outOf(progress.done, progress.total) : ""} spoken={read ? `This crawl: ${read}` : ""} /> : <NoMeter name="This crawl" />}
+    </div>
   </>;
 }
 
@@ -156,7 +161,7 @@ function Sources({ plan, reach, total, group, reading }: { plan: GroupScheduleDt
   })}{plan.keep_days !== null && <li><span>Keeps posts for {plural(plan.keep_days, "day")}</span></li>}</ul>;
 }
 
-/** Its files by type, and below them how many the crawls that go on now have added. The icons stand for the types. */
+/** Its files by type, and above them how many the crawls that go on now have added, so that the totals stay on the bottom line. The icons stand for the types. */
 function Files({ group, state, detail }: { group: NewsgroupDto; state: GroupCrawlState; detail: GroupDetail }) {
   const stats = group.catalog_stats;
   if (!stats) return <p className="group-files-none">No files yet</p>;
