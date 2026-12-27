@@ -1,0 +1,6 @@
+2026-12-27T02:02:07.521726Z  INFO bindiggity_server::api: reconciled interrupted download publications finalized=0 abandoned=0 conflicts=0 unsafe_paths=0 residuals_removed=0
+2026-12-27T02:02:07.530546Z  INFO bindiggity_desktop::app: started catalog_ms=37 state_ms=65 ready_ms=65
+2026-12-27T02:02:07.531789Z  INFO bindiggity_server: BinDiggity listening version="0.1.0" address=127.0.0.1:18280
+2026-12-27T02:02:11.359438Z  WARN bindiggity_engine::nntp: the provider cannot be reached endpoint=1 error=connection interrupted
+2026-12-27T02:02:14.972782Z  WARN bindiggity_server::worker: job failed job_id=1 kind=HeaderCrawl class=TransientRemote error=internal persistence error: NNTP crawl error (TransientRemote): connection interrupted
+2026-12-27T02:02:18.815531Z  INFO bindiggity_engine::nntp: the provider can be reached again endpoint=1

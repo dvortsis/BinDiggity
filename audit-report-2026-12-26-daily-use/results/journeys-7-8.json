@@ -1,0 +1,43 @@
+{
+  "started_at": "2026-12-27T02:01:25.5560391Z",
+  "tests": {
+    "j7a_provider_drop_mid_crawl": {
+      "state_during_drop": "succeeded",
+      "error_during_drop": null,
+      "final_state": "succeeded",
+      "recovery_ms": 8.4
+    },
+    "j7b_hard_kill_mid_crawl": {
+      "integrity_after_kill": "ok",
+      "reopen_health_ms": 511.8,
+      "job_state_after_reopen": "queued",
+      "job_error_after_reopen": null
+    },
+    "j8a_backups_small": {
+      "tier_a_status": 200,
+      "tier_a_ms": 2706.7,
+      "tier_b_status": 200,
+      "tier_b_ms": 552.4,
+      "tier_a_restore_status": 200,
+      "tier_a_restore_ms": 6.0,
+      "tier_b_cli_restore_ms": 498.7,
+      "tier_b_cli_exit": 0,
+      "tier_b_cli_output": "Restored catalog revision 19 (45899776 bytes, BLAKE3 b7bcf023d550348035e0463341e39d23725d01cf5d91221340bc47483a4057d0).\r\nThe replaced catalog was kept in backups/replaced-catalog-1798336901-eb84fccb-d879-4195-8069-a245b8eac8f6 under the data root."
+    },
+    "j7c_subst_unmount": {
+      "exited_within_15s": true,
+      "exit_code": 1
+    },
+    "j8b_upgrade_v18_to_v20": {
+      "schema_before": "18",
+      "schema_after": "20",
+      "upgrade_health_ms": 504.6,
+      "integrity_after": "ok",
+      "groups_preserved": 1,
+      "saved_search_create_status": 422,
+      "saved_searches_preserved": 1
+    }
+  },
+  "errors": [],
+  "finished_at": "2026-12-27T02:01:52.6897697Z"
+}

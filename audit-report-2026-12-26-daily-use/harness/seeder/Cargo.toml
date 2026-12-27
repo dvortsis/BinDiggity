@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "bindiggity-audit-seeder"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blake3 = "=1.8.9"
+rocksdb = { version = "=0.25.0", default-features = false, features = ["lz4", "zstd", "multi-threaded-cf", "bindgen-runtime"] }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+uuid = { version = "=1.29.3", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

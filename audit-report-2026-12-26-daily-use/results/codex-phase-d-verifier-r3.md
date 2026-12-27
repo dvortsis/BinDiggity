@@ -1,0 +1,11 @@
+AGREEMENT: NO
+
+1. **`RANKED_FINDINGS.md:9,161–162` — #15 contradicts the frequency rubric.** The rubric assigns occasional diagnostics Frequency 2, while #15 explicitly assigns an “occasional disk-growth check” Frequency 1. Remove diagnostics from the Frequency 2 examples and describe #15 as a rare end-of-run diagnostic check to justify retaining 2.5.
+
+2. **`RANKED_FINDINGS.md:102` — #9 still conflates FTS evidence.** `results/journeys-1-6-100m.json:133–146,770–783` records medians and zero rows in the last sample of each phase. Only `results/deep-probes-100m.json:4–23` establishes `pending: true` and `total_distinct: 4,109,871`. Replace the opening sentence with “The last sample in each phase returned zero rows. The separate 2,767.2 ms deep probe captured zero items, `pending: true`, and a scope upper bound of 4,109,871, with `final_is_exact: false` on the final poll.”
+
+3. **`harness/README.md:47` — Incorrect group-ID verification pointer.** `results/journeys-1-6-100m.json:646–661` contains the epoch ID but no group ID. Direct readers to `journeys.j2_crawl.coverage.providers[].epoch_id` for epoch 19 and `journeys.j6_hide_block_delete.group_remove_plan.plan.group_id` and `.group_name` for group 6 (`:1261–1271`).
+
+4. **`harness/README.md:50–68` — The documented deep-probe procedure cannot sustain the required I/O load.** The foreground simulator blocks indefinitely (`nntp_sim.py:785–789`), and `run_audit.ps1:64–66,90–94` leaves the reused `stop.flag` behind, causing `slow_io.py:197–200` to exit immediately. Specify three separate shells for the simulator, I/O load and Node probe. Omit `--stop-file` or use a fresh, absent flag. Require confirmation that both helpers remain active before launching the probe, then stop them before cleanup.
+
+5. **`TEST_LIMITATIONS.md:11` — The fixture estimate has the wrong denominator.** `harness/nntp_sim.py:401–432` produces three multipart and three single-part logical files per 25-article cycle, not 30,000 of each per cycle. Replace the parenthetical with “3 multipart + 3 single-part files per 25-article cycle, approximately 30,000 of each across 10,000 cycles (estimate).”

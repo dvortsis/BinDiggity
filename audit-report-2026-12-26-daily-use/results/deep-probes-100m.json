@@ -1,0 +1,386 @@
+{
+  "started_at": "2026-12-27T02:38:15.548Z",
+  "probes": {
+    "fts_landscape": {
+      "first_ms": 2767.2,
+      "first_keys": [
+        "hierarchy",
+        "items",
+        "meta",
+        "next_cursor",
+        "pending",
+        "total_distinct",
+        "total_is_exact"
+      ],
+      "first_pending": true,
+      "first_items": 0,
+      "first_total": 4109871,
+      "polls_until_ready": 6,
+      "total_wait_ms": 15075.6,
+      "final_pending": true,
+      "final_items": 0,
+      "final_total": 4109871,
+      "final_is_exact": false
+    },
+    "facets_sample": {
+      "status": 200,
+      "ms": 2234.8,
+      "keys": [
+        "facets",
+        "meta",
+        "pending",
+        "sizes_pending",
+        "total_matching"
+      ],
+      "pending": true,
+      "counts": {
+        "facets": 2,
+        "meta": {
+          "catalog_revision": 78,
+          "policy_generation": 101,
+          "semantic_version": 1
+        },
+        "pending": true,
+        "sizes_pending": false,
+        "total_matching": 0
+      }
+    },
+    "threaded_sample": {
+      "status": 200,
+      "ms": 880.6,
+      "keys": [
+        "branches",
+        "files",
+        "kind",
+        "meta",
+        "next_cursor",
+        "pending",
+        "sizes_pending",
+        "total_distinct",
+        "total_is_exact"
+      ],
+      "pending": true,
+      "branches_len": 50,
+      "leaves_len": null
+    },
+    "playback_avi_66": {
+      "status": 200,
+      "ms": 158.4,
+      "body": {
+        "audio_codec": null,
+        "container": "avi",
+        "converted_to": null,
+        "duration_ms": 3000,
+        "height": 180,
+        "mode": "direct",
+        "original_plays": false,
+        "reason": "This browser cannot play the converted video.",
+        "sizes": [],
+        "status": "unsupported",
+        "transcode_available": false,
+        "transcode_enabled": false,
+        "video_codec": "mjpeg",
+        "width": 320
+      }
+    },
+    "playback_webm_65": {
+      "status": 200,
+      "ms": 68.9,
+      "body": {
+        "audio_codec": null,
+        "container": "matroska,webm",
+        "converted_to": null,
+        "duration_ms": 3000,
+        "height": 180,
+        "mode": "direct",
+        "original_plays": false,
+        "reason": "This browser cannot play the converted video.",
+        "sizes": [],
+        "status": "unsupported",
+        "transcode_available": false,
+        "transcode_enabled": false,
+        "video_codec": "vp9",
+        "width": 320
+      }
+    },
+    "uncached_during_2conn_crawl": {
+      "crawl_enqueue_status": 201,
+      "photo_thumb_median_ms": 61.55,
+      "photo_thumb_worst_ms": 349.7,
+      "photo_thumbs": [
+        {
+          "id": 13,
+          "status": 200,
+          "ms": 349.7
+        },
+        {
+          "id": 14,
+          "status": 200,
+          "ms": 52.7
+        },
+        {
+          "id": 15,
+          "status": 200,
+          "ms": 54.3
+        },
+        {
+          "id": 16,
+          "status": 200,
+          "ms": 58.1
+        },
+        {
+          "id": 17,
+          "status": 200,
+          "ms": 57.7
+        },
+        {
+          "id": 18,
+          "status": 200,
+          "ms": 65.8
+        },
+        {
+          "id": 19,
+          "status": 200,
+          "ms": 81.6
+        },
+        {
+          "id": 20,
+          "status": 200,
+          "ms": 62.1
+        },
+        {
+          "id": 21,
+          "status": 200,
+          "ms": 57.7
+        },
+        {
+          "id": 22,
+          "status": 200,
+          "ms": 61
+        },
+        {
+          "id": 23,
+          "status": 200,
+          "ms": 67.4
+        },
+        {
+          "id": 24,
+          "status": 200,
+          "ms": 71.4
+        }
+      ],
+      "video_thumb_median_ms": 225.35,
+      "video_thumb_worst_ms": 283.1,
+      "video_thumbs": [
+        {
+          "id": 71,
+          "kind": "webm",
+          "status": 200,
+          "ms": 283.1
+        },
+        {
+          "id": 72,
+          "kind": "avi",
+          "status": 200,
+          "ms": 222
+        },
+        {
+          "id": 73,
+          "kind": "webm",
+          "status": 200,
+          "ms": 228.7
+        },
+        {
+          "id": 74,
+          "kind": "avi",
+          "status": 200,
+          "ms": 222
+        },
+        {
+          "id": 75,
+          "kind": "webm",
+          "status": 200,
+          "ms": 235.1
+        },
+        {
+          "id": 76,
+          "kind": "avi",
+          "status": 200,
+          "ms": 216.5
+        }
+      ]
+    },
+    "deep_ui_scroll": {
+      "startRows": 100,
+      "scrollHeight": 6859,
+      "clientHeight": 697,
+      "loadMoreClicks": [],
+      "mutations": 0,
+      "blankFrames": 0,
+      "unexpectedJumps": 0,
+      "maxRafGapMs": 33,
+      "rafGapsOver50": [],
+      "sampleButtons": [
+        "Ctrl K",
+        "Providers2 of 2 enabled",
+        "CrawlCrawls idle",
+        "Local session",
+        "All appearance settings",
+        "Search or run a command",
+        "Keyboard shortcuts",
+        "Sign out",
+        "Home",
+        "Discover",
+        "Groups",
+        "Photos4,113,231",
+        "Videos1,605,661",
+        "Archives2,084,480",
+        "Saved views",
+        "Queue",
+        "Downloads",
+        "Rules",
+        "Settings",
+        "About",
+        "Collapse",
+        "Save search",
+        "Filters",
+        "Add",
+        "Add",
+        "Any sender",
+        "Apply sender",
+        "Counts",
+        "SortDate, newest",
+        "Add another",
+        "snap_0263998.jpg",
+        "snap_0263997.jpg",
+        "gallery_010559.jpg",
+        "gallery_010559.jpg",
+        "gallery_010559.jpg",
+        "gallery_010559.jpg",
+        "snap_0263973.jpg",
+        "snap_0263972.jpg",
+        "gallery_010558.jpg",
+        "gallery_010558.jpg",
+        "gallery_010558.jpg",
+        "gallery_010558.jpg",
+        "snap_0263948.jpg",
+        "snap_0263947.jpg",
+        "gallery_010557.jpg",
+        "gallery_010557.jpg",
+        "gallery_010557.jpg",
+        "gallery_010557.jpg",
+        "snap_0263923.jpg",
+        "snap_0263922.jpg",
+        "gallery_010556.jpg",
+        "gallery_010556.jpg",
+        "gallery_010556.jpg",
+        "gallery_010556.jpg",
+        "snap_0263898.jpg",
+        "snap_0263897.jpg",
+        "gallery_010555.jpg",
+        "gallery_010555.jpg",
+        "gallery_010555.jpg",
+        "gallery_010555.jpg"
+      ],
+      "bodySnippet": "Skip to results\nCtrl K\nProviders\n2 of 2 enabled\nCrawl\nCrawls idle\nLocal session\nHome\nDiscover\nGroups\nPhotos\n4,113,231\nVideos\n1,605,661\nArchives\n2,084,480\nSaved views\nQueue\nDownloads\nRules\nSettings\nAbout\nCollapse\nPhotos\n\nAll photos in the chosen groups.\n\nSave search\n100 per page\n25 per page\n50 per page\n100 per page\n250 per page\n500 per page\n1,000 per page\n2,500 per page\n5,000 per page\nUnlimited\nFilters\nFollowed groups\nFollowed groups\nSingle group\nAll listed groups\nAny sender\nAny age\nAny age\nLast day\nLast 7 days\nLast 30 days\nLast 90 days\nAny size\nAny size\nAt least 10 MB\nAt least 100 MB\nAt least "
+    },
+    "backup_100m": {
+      "tier_a": {
+        "status": 0,
+        "ms": 60008.7
+      },
+      "tier_b": {
+        "status": 0,
+        "ms": 306106.7,
+        "receipt": "TypeError: fetch failed",
+        "wal_before_mb": 465.5,
+        "wal_after_mb": 504.5,
+        "db_mb": 32196.9
+      },
+      "browse_during_backup": {
+        "count": 30,
+        "median_ms": 110.05,
+        "worst_ms": 221.4,
+        "max_wal_mb": 472.5,
+        "samples": [
+          {
+            "status": 200,
+            "ms": 109.8,
+            "wal_mb": 465.5
+          },
+          {
+            "status": 200,
+            "ms": 110.5,
+            "wal_mb": 465.5
+          },
+          {
+            "status": 200,
+            "ms": 110,
+            "wal_mb": 465.5
+          },
+          {
+            "status": 200,
+            "ms": 111.6,
+            "wal_mb": 465.5
+          },
+          {
+            "status": 200,
+            "ms": 108.2,
+            "wal_mb": 465.5
+          },
+          {
+            "status": 200,
+            "ms": 110.2,
+            "wal_mb": 465.5
+          },
+          {
+            "status": 200,
+            "ms": 109.6,
+            "wal_mb": 465.5
+          },
+          {
+            "status": 200,
+            "ms": 109.4,
+            "wal_mb": 467.4
+          },
+          {
+            "status": 200,
+            "ms": 111.3,
+            "wal_mb": 469.2
+          },
+          {
+            "status": 200,
+            "ms": 109.2,
+            "wal_mb": 471.4
+          },
+          {
+            "status": 200,
+            "ms": 111,
+            "wal_mb": 472.5
+          },
+          {
+            "status": 200,
+            "ms": 110.9,
+            "wal_mb": 472.5
+          },
+          {
+            "status": 200,
+            "ms": 111.3,
+            "wal_mb": 472.5
+          },
+          {
+            "status": 200,
+            "ms": 109.4,
+            "wal_mb": 472.5
+          },
+          {
+            "status": 200,
+            "ms": 110,
+            "wal_mb": 472.5
+          }
+        ]
+      }
+    }
+  },
+  "app_log_tail": "2026-12-27T02:38:16.066378Z  INFO bindiggity_server::api: reconciled interrupted download publications finalized=0 abandoned=0 conflicts=0 unsafe_paths=0 residuals_removed=0\n2026-12-27T02:38:16.301111Z  INFO bindiggity_desktop::app: started catalog_ms=426 state_ms=451 ready_ms=682\n2026-12-27T02:38:16.301186Z  INFO bindiggity_server: BinDiggity listening version=\"0.1.0\" address=127.0.0.1:18082\n2026-12-27T02:38:30.762814Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=9773 place=crates\\engine\\src\\catalog\\rejoin.rs:203:31\n2026-12-27T02:38:46.477303Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=6062 place=crates\\engine\\src\\catalog\\crawl_ingest.rs:642:31\n2026-12-27T02:38:59.575937Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=9892 place=crates\\engine\\src\\catalog\\rejoin.rs:203:31\n2026-12-27T02:39:05.361295Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=5766 place=crates\\engine\\src\\catalog\\auto_grouping.rs:599:31\n2026-12-27T02:39:52.717699Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=45765 place=crates\\engine\\src\\storage\\lifecycle.rs:1077:34\n2026-12-27T02:40:20.524297Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=27789 place=crates\\engine\\src\\catalog\\rejoin.rs:203:31\n2026-12-27T02:40:29.021460Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=8497 place=crates\\engine\\src\\catalog\\auto_grouping.rs:599:31\n2026-12-27T02:41:57.122075Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=14055 place=crates\\engine\\src\\catalog\\auto_grouping.rs:599:31\n2026-12-27T02:42:34.368390Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=37246 place=crates\\engine\\src\\catalog\\rejoin.rs:203:31\n2026-12-27T02:42:47.261726Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=12892 place=crates\\engine\\src\\catalog\\auto_grouping.rs:599:31\n2026-12-27T02:43:35.439461Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=12092 place=crates\\engine\\src\\catalog\\auto_grouping.rs:599:31\n2026-12-27T02:44:13.471926Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=38032 place=crates\\engine\\src\\catalog\\rejoin.rs:203:31\n2026-12-27T02:44:27.104354Z  WARN bindiggity_engine::catalog::repository: a write kept all others waiting ms=13632 place=crates\\engine\\src\\catalog\\auto_grouping.rs:599:31\n"
+}
