@@ -42,6 +42,7 @@ entries:
   - crates/engine/src/jobs/tests.rs::many_downloads_change_in_one_step_and_ended_ones_leave_the_list
   - crates/engine/src/jobs/tests.rs::an_upgraded_catalog_goes_on_with_its_old_queue
   - crates/server/tests/download_queue_gate.rs::the_user_decides_what_downloads_and_when
+  - crates/server/tests/download_queue_gate.rs::clearing_keeps_what_is_on_the_disk_and_deleting_does_not
   - frontend/src/components/DownloadQueue.test.tsx::change all that are selected, and only what the filter shows
   - frontend/src/components/DownloadQueue.test.tsx::moves a row by one place, or by dragging it
   gap: The queue is searched by name and filtered by state only, not by preset, priority, failure class or size.

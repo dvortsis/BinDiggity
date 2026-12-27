@@ -5,6 +5,7 @@ import type { ApiClient } from "../api";
 import type { DownloadQueueDto, DurableJobDto, JobState } from "../contracts";
 import { ContextMenuHost } from "./contextMenu";
 import { DownloadQueue } from "./DownloadQueue";
+import type { LocalCopy } from "./JobList";
 import { amountOf, durationText, inSections, leftText, leftToDownload, neighbour, paceText, useDownloadQueue } from "./queueFigures";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,7 +24,9 @@ let root: Root, host: HTMLDivElement;
 const status = vi.fn(), refresh = vi.fn(), setQueue = vi.fn();
 const client = {
   changeDownloads: vi.fn(async (ids: string[]) => ({ changed: ids.length })), moveDownloads: vi.fn(async () => ({ changed: true })), startDownloadNow: vi.fn(async () => ({ changed: true })),
-  clearDownloads: vi.fn(async () => ({ cleared: 2 })), pauseDownloadQueue: vi.fn(async () => queue({ paused: true })), resumeDownloadQueue: vi.fn(async () => queue()),
+  clearDownloads: vi.fn(async (_: string[], ids: string[]) => ({ cleared: ids.length })),
+  deleteDownloads: vi.fn(async ({ job_ids }: { job_ids: string[] }) => ({ changed: 1, total_copies: 2, failed_local_paths: ["downloads/file-9.rar"], cleared: job_ids.length - 1, stopped: false })),
+  pauseDownloadQueue: vi.fn(async () => queue({ paused: true })), resumeDownloadQueue: vi.fn(async () => queue()),
   setDownloadsAtOnce: vi.fn(async () => queue()), setBandwidth: vi.fn(async () => ({})), setJobPriority: vi.fn(async () => ({})),
 };
 beforeEach(() => {
@@ -35,7 +38,7 @@ afterEach(() => { act(() => root.unmount()); host.remove(); vi.clearAllMocks(); 
 
 function show(jobs: DurableJobDto[] | null = some(), figures: DownloadQueueDto | null = queue()) {
   act(() => root.render(<><DownloadQueue client={client as unknown as ApiClient} jobs={jobs} error="" stale={false} figures={{ queue: figures, setQueue, refresh: vi.fn() }}
-    copyOf={() => undefined} refresh={refresh} status={status} /><ContextMenuHost /></>));
+    copyOf={job => job.state === "succeeded" ? { local_copy_id: `c${job.job_id}`, byte_size: 2 * GB } as LocalCopy : undefined} refresh={refresh} status={status} /><ContextMenuHost /></>));
 }
 const named = <T extends Element = HTMLButtonElement>(label: string) => {
   const found = [...document.querySelectorAll<T>("button, select, input")].find(e => e.getAttribute("aria-label") === label || e.textContent === label);
@@ -49,6 +52,9 @@ const choose = (label: string, value: string) => act(async () => {
   select.dispatchEvent(new Event("change", { bubbles: true }));
 });
 const titles = () => [...host.querySelectorAll(".job-row strong")].map(e => e.textContent);
+const EVERY = ["running", "queued", "paused", "succeeded", "failed", "cancelled"];
+const labels = () => [...document.querySelectorAll("[role^='menuitem']")].map(e => e.querySelector(".context-label")!.textContent);
+const choice = (label: string) => act(async () => { [...document.querySelectorAll<HTMLElement>("[role^='menuitem']")].find(e => e.dataset.label === label)!.click(); });
 const row = (id: number) => [...host.querySelectorAll<HTMLElement>(".job-row")].find(e => e.textContent!.includes(`file-${id}.rar`))!;
 
 describe("the order of the queue", () => {
@@ -164,7 +170,7 @@ describe("the controls of the queue", () => {
     show();
     await click("More actions for file-1.rar");
     const entries = () => [...document.querySelectorAll("[role^='menuitem']")].map(e => e.querySelector(".context-label")!.textContent);
-    expect(entries()).toEqual(["Select", "Download now", "Pause", "Cancel", "Details", "Copy name", "Move", "Priority"]);
+    expect(entries()).toEqual(["Select", "Download now", "Pause", "Cancel", "Details", "Copy name", "Move", "Priority", "Clear from list", "Delete…"]);
     await act(async () => { [...document.querySelectorAll<HTMLElement>("[role='menuitem']")].find(e => e.dataset.label === "Move")!.click(); });
     await act(async () => { [...document.querySelectorAll<HTMLElement>("[role='menuitem']")].find(e => e.dataset.label === "Up")!.click(); });
     expect(client.moveDownloads).toHaveBeenLastCalledWith(["1"], { before: "6" });
@@ -182,19 +188,52 @@ describe("the controls of the queue", () => {
     expect(client.changeDownloads).toHaveBeenLastCalledWith(["6", "1", "2"], "pause");
     await click("To the top");
     expect(client.moveDownloads).toHaveBeenLastCalledWith(["6", "1", "2", "3"], "first");
-    await click("Clear selection");
+    await click("Deselect all");
     await click("Failed1");
     expect(titles()).toEqual(["file-4.rar"]);
     await act(async () => { named<HTMLInputElement>("Select all downloads in the list").click(); });
-    await click("Remove from list");
-    expect(client.clearDownloads).toHaveBeenLastCalledWith(["failed", "succeeded", "cancelled"], ["4"]);
+    await click("Clear from list");
+    expect(client.clearDownloads).toHaveBeenLastCalledWith(EVERY, ["4"]);
   });
 
-  it("clear what has finished", async () => {
+  it("clear what has finished without a question, because no file goes", async () => {
     show([...some(), job(9, "succeeded")]);
-    await click("Clear list");
-    expect(client.clearDownloads).toHaveBeenCalledWith(["succeeded"], undefined);
-    expect(status).toHaveBeenCalledWith("Removed 2 downloads from the list. The files stay.");
+    await click("Clear from list");
+    expect(client.clearDownloads).toHaveBeenCalledWith(EVERY, ["9", "5"]);
+    expect(status).toHaveBeenCalledWith("Cleared 2 downloads from the list. The files stay.");
+  });
+
+  it("clear the whole list, and ask when that stops something", async () => {
+    show();
+    await click("Clear or delete all");
+    expect(labels()).toEqual(["Clear the 3 that have ended from the list", "Clear all 8 from the list", "Delete all 8…"]);
+    await choice("Clear the 3 that have ended from the list");
+    expect(client.clearDownloads).toHaveBeenLastCalledWith(EVERY, ["4", "5", "8"]);
+    await click("Clear or delete all");
+    await choice("Clear all 8 from the list");
+    expect(client.clearDownloads).toHaveBeenCalledOnce();
+    const question = document.querySelector("dialog")!;
+    expect(question.textContent).toContain("5 of them have not finished and are stopped. No file is deleted. The 1 GB that are already here stay under Downloads");
+    await act(async () => { [...question.querySelectorAll("button")].find(e => e.textContent === "Clear from list")!.click(); });
+    expect(client.clearDownloads).toHaveBeenLastCalledWith(EVERY, ["1", "2", "3", "4", "5", "6", "7", "8"]);
+  });
+
+  it("delete files only after a question that says which", async () => {
+    show([job(5, "succeeded"), job(9, "succeeded"), job(3, "paused", { progress_done: 400 * MB })]);
+    await click("Clear or delete all");
+    await choice("Delete all 3…");
+    expect(document.querySelector("dialog")!.textContent).toContain(
+      "2 saved files (4 GB) are deleted from the disk. 1 has not finished and is stopped. The 400 MB of unfinished files are deleted too. All of them leave the list.");
+    expect(client.deleteDownloads).not.toHaveBeenCalled();
+    await click("Delete 2 files");
+    expect(client.deleteDownloads).toHaveBeenCalledWith({ job_ids: ["5", "9", "3"] });
+    expect(status).toHaveBeenCalledWith("Deleted 1 saved file. 2 downloads left the list. 1 file could not be deleted. It is protected, in use, or changed by another program.");
+    // The same for one, from its menu, and for the files of a search.
+    await click("More actions for file-5.rar");
+    await choice("Delete…");
+    expect(document.querySelector("dialog")!.textContent).toContain("file-5.rar. The saved file (2 GB) is deleted from the disk. It leaves the list.");
+    await click("Delete 1 file");
+    expect(client.deleteDownloads).toHaveBeenLastCalledWith({ job_ids: ["5"] });
   });
 });
 

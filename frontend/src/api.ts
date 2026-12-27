@@ -35,6 +35,7 @@ import type {
   ContentType,
   DecimalId,
   DecisionEvidenceDto,
+  DownloadDeletionDto,
   DownloadReceiptDto,
   DirectorySearchPageDto,
   DirectorySyncResponseDto,
@@ -673,6 +674,11 @@ export class ApiClient {
   /** Takes ended downloads off the list, all of them or only those named. Files on the disk stay. */
   clearDownloads(states: readonly JobState[], jobIds?: readonly DecimalId[]): Promise<{ cleared: number }> {
     return this.request("POST", "/api/v1/downloads/queue/clear", { states, job_ids: jobIds });
+  }
+
+  /** Deletes the files of these downloads from the disk, and takes the downloads off the list. */
+  deleteDownloads(what: { job_ids?: readonly DecimalId[]; local_copy_ids?: readonly DecimalId[] }): Promise<DownloadDeletionDto | HandedOver> {
+    return this.request("POST", "/api/v1/downloads/delete", { ...what, confirmed: true });
   }
 
   /** Checks whether PAR2 data can complete a file. Fetches a small recovery file if none is cached. */
