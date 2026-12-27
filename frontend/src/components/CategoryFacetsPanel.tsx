@@ -153,7 +153,7 @@ export function CategoryFacetsPanel({ open, ...props }: FacetProps & { open: boo
           {ORDERS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}</PillSelect>
         <input type="search" className="facet-search" aria-label="Find in the counts" placeholder={`Find a ${VALUES[dimension]?.[0] ?? "value"}`} value={draft} onChange={e => setDraft(e.target.value)} />
         </div>
-      <p className="muted">Click a name to see only its files. Hide and Block apply to your whole catalog, also to files that arrive later. Delete removes the files that match now.</p>
+      <p className="muted">Click a name to see only its files. Hide and Block apply to your whole catalog, also to files that arrive later. Delete takes the files that match now out of the catalog.</p>
       <FacetBuckets key={JSON.stringify([request, props.snapshot, revision])} {...props} dimension={dimension}
         request={request} contentType={contentType} scope={props.query.ast.scope}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} onRefresh={() => { refresh(n => n + 1); props.onRefresh(); }} />

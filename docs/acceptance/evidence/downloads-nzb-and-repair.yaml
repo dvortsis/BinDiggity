@@ -131,7 +131,7 @@ entries:
   tests:
   - crates/engine/tests/large_downloads.rs::missing_parts_are_kept_and_only_they_are_fetched_after_a_restart
   - crates/engine/tests/large_downloads.rs::an_outage_stops_early_as_transient_and_discard_frees_the_space
-  - frontend/src/components/Transfers.test.tsx::resumes or discards an interrupted download, but not a running one
+  - frontend/src/components/Transfers.test.tsx::resumes or deletes an interrupted download, but not a running one
   gap: Crashes are simulated by restarting between attempts, not by killing the process at every durable step.
 - id: PRD-007
   status: partial

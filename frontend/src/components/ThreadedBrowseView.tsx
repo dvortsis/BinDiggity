@@ -504,7 +504,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
       onFocus={() => setFocused(id)} onContextMenu={e => openMenu(e, () => [
         ...openEntries(menus.openPart, partOf(row), beside(row)), "separator",
         menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
-        { label: mark === "all" ? `Clear ${files} from the selection` : `Select ${files}`,
+        { label: mark === "all" ? `Deselect ${files}` : `Select ${files}`,
           icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(row, mark !== "all") }, "separator", // The box in the row does the same as the entry above.
         ...rowEntries(e.currentTarget, groupCopies(node.key, node.value, label)).filter(entry => !entry || entry === "separator" || entry.label !== `Select ${files}`)], label)}>
       <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(row, on)} />

@@ -140,9 +140,9 @@ export function TransfersView({ client, mode, tab, setTab, inventory, figures, n
                 client.enqueueDownload(part.file_id, part.dest_rel_path)
                   .then(receipt => { onStatus(downloadStatus(receipt, `Queued ${part.dest_rel_path}.`)); refresh(); }, err => onStatus(errorText(err, "Could not resume the download.")));
               }}><PlayIcon size={16} />Resume</button>
-              <ConfirmButton variant="quiet" ariaLabel={`Discard partial download ${part.dest_rel_path}`} label="Discard" confirmLabel="Discard" target={part.file_id}
-                description={`Delete the ${formatBytes(part.bytes_done)} already downloaded for ${part.dest_rel_path}?`}
-                onConfirm={async () => { await client.discardPartialDownload(part.file_id); onStatus("Partial download discarded."); refresh(); }} />
+              <ConfirmButton variant="quiet" ariaLabel={`Delete the unfinished download ${part.dest_rel_path}`} label="Delete" confirmLabel="Delete unfinished file" target={part.file_id}
+                description={`Delete the unfinished file of ${part.dest_rel_path}? The ${formatBytes(part.bytes_done)} already downloaded are lost.`}
+                onConfirm={async () => { await client.discardPartialDownload(part.file_id); onStatus(`Deleted the unfinished file of ${part.dest_rel_path}.`); refresh(); }} />
             </div>}
           </li>;
         })}</ul></section>}

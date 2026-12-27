@@ -3302,7 +3302,7 @@ async fn discard_partial(State(s): State<Arc<AppState>>, Path(id): Path<String>)
     let discarded =
         FilesystemIntentManager::new(root(&s)?.as_ref(), &s.catalog).discard_partials(id)?;
     if discarded == 0 {
-        return Err(ApiError::Missing("no interrupted download to discard"));
+        return Err(ApiError::Missing("no unfinished download to delete"));
     }
     Ok(json_ok(json!({"file_id":id,"discarded":true})))
 }

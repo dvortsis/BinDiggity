@@ -277,7 +277,7 @@ describe("in the list of files", () => {
     await app();
     for (const box of host.querySelectorAll<HTMLInputElement>("[data-result] input[type=checkbox]")) await act(async () => box.click());
     rightClick(card("1"));
-    expect(labels()).toEqual(expect.arrayContaining(["Download 2 files…", "Hide 2 files", "Clear the selection"]));
+    expect(labels()).toEqual(expect.arrayContaining(["Download 2 files…", "Hide 2 files", "Deselect all"]));
     expect(labels()).not.toContain("Show only");
   });
 

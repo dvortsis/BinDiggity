@@ -234,7 +234,7 @@ function bookmark({ client, onStatus }: MenuServices, target_kind: "file" | "set
   } };
 }
 const selectEntry = (select: Selecting | undefined): MenuAction | undefined => select &&
-  { label: select.selected ? "Clear the selection of this one" : "Select", icon: CheckCircleIcon, disabled: select.disabled, run: select.toggle };
+  { label: select.selected ? "Deselect" : "Select", icon: CheckCircleIcon, disabled: select.disabled, run: select.toggle };
 
 /** Names the click that does the same, so that the menu teaches it. */
 function clickHint<T>(how: T, click: T | undefined, double: T | undefined) {
