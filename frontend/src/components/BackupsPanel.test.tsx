@@ -58,7 +58,7 @@ it("says how large a full backup is and turns the weekly one on (SRL-031)", asyn
   await show({});
   expect(host.textContent).toContain("about 38 GB now, on the same disk");
   expect(host.textContent).toContain("No backups yet.");
-  expect(host.textContent).toContain("Last settings backup: never. Last full backup: never.");
+  expect(Array.from(host.querySelectorAll('dl[aria-label="Last backups"] dd'), value => value.textContent)).toEqual(["Never", "Never"]);
   await act(async () => field("Back up the full catalog every week").click());
   expect(onSwitch).toHaveBeenCalledWith("auto_backup_full", true);
 });

@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { ApiClient } from "../api";
 import type { DirectoryGroupEntryDto, ProviderDto } from "../contracts";
-import { formatHeaderCount } from "./GroupHead";
+import { shortCount } from "./format";
 import { ignoreKey } from "./interaction";
 
 const LEAST_TYPED = 2;
@@ -121,7 +121,7 @@ export function GroupNameInput({ client, providers, value, invalid, describedBy,
         const carriers = providers.filter(p => g.endpoint_ids.includes(p.endpoint_id));
         return <li key={g.group_name} role="option" id={`${id}-${i}`} aria-selected={i === active} onClick={() => pick(g)}>
           <span className="group-suggestion-name">{marked(g.group_name, answer!.words)}{g.description?.trim() && <small>{g.description}</small>}</span>
-          <small>{[g.followed && "Followed", carriers.length < providers.length && `Only on ${carriers.map(p => p.name).join(", ")}`, formatHeaderCount(g.estimated_articles) + " headers"].filter(Boolean).join(" · ")}</small></li>;
+          <small>{[g.followed && "Followed", carriers.length < providers.length && `Only on ${carriers.map(p => p.name).join(", ")}`, shortCount(g.estimated_articles) + " headers"].filter(Boolean).join(" · ")}</small></li>;
       })}</ul> : <p>No match in the lists of your providers. Update the list below, or enter the full name.</p>}
     </div>}
   </div>;

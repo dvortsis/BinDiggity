@@ -45,6 +45,13 @@
   background: conic-gradient(var(--crawl-color) var(--crawled), color-mix(in srgb, var(--chrome-text) 22%, transparent) 0);
   mask: radial-gradient(closest-side, transparent calc(100% - 4.5px), #000 calc(100% - 4px));
 }
+/* A light that goes round while a crawl runs. */
+.crawl-widget[data-measured][data-state="busy"] .crawl-ring::after {
+  content: ""; position: absolute; inset: 0; border-radius: 50%; animation: spin 2.4s linear infinite;
+  background: conic-gradient(transparent 0 78%, color-mix(in srgb, var(--chrome-text) 85%, transparent) 98%, transparent);
+  mask: radial-gradient(closest-side, transparent calc(100% - 4.5px), #000 calc(100% - 4px));
+}
+@media (prefers-reduced-motion: reduce) { .crawl-widget[data-measured][data-state="busy"] .crawl-ring::after { content: none; } }
 .crawl-widget strong > i { margin-inline-start: 8px; color: var(--chrome-muted); font-size: .82rem; font-style: normal; font-weight: 500; }
 /* The text color of the bar makes the line darker on a light bar and lighter on a dark one. */
 .crawl-widget { --crawl-color: color-mix(in oklab, #1fc8b8 72%, var(--chrome-text)); }
@@ -323,8 +330,8 @@
   opacity: 0; transition: opacity .12s;
 }
 .card-actions button {
-  min-height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: rgb(14 17 32 / 78%); color: #fff;
-  font-size: .78rem; font-weight: 650; backdrop-filter: blur(6px);
+  min-height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: rgb(14 17 32 / 84%); color: #fff;
+  font-size: .78rem; font-weight: 650;
 }
 .card-actions button:not(:disabled):hover { background: rgb(14 17 32 / 92%); }
 .card-actions button:has(> .visually-hidden) { width: 32px; padding: 0; }
@@ -443,7 +450,7 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .row-picture > svg { width: 20px; height: 20px; }
 .cell-status { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .data-table .card-actions { position: static; flex-wrap: nowrap; opacity: 1; gap: 2px; }
-.data-table .card-actions button { width: 32px; padding: 0; background: transparent; color: var(--muted); border: 0; backdrop-filter: none; }
+.data-table .card-actions button { width: 32px; padding: 0; background: transparent; color: var(--muted); border: 0; }
 .data-table tr:hover .card-actions button { color: var(--text); }
 /* Columns leave in the order in which they are missed least. The panel of a file has all of them. */
 @container canvas (width < 60rem) { .results-table .col-status { display: none; } }
@@ -587,7 +594,6 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .inspector-drawer fieldset { display: grid; min-width: 0; gap: var(--space-2); border: 1px solid var(--border-soft); border-radius: 12px; }
 .member-list li > button { min-height: 0; padding: 0; border: 0; background: transparent; color: var(--accent-soft-text); font-weight: 600; text-align: start; }
 .member-list li > button:not(:disabled):hover { background: transparent; text-decoration: underline; }
-.inspector-drawer progress { width: 100%; accent-color: var(--accent); }
 
 /* ============ Home ============ */
 .next-step { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px 18px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--surface)); border-radius: 16px; background: var(--accent-soft); }
@@ -634,11 +640,11 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .job-state { font-size: .85rem; white-space: nowrap; }
 .job-kind-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 8px; background: var(--surface-alt); color: var(--muted); }
 .job-row[data-state="running"] .job-kind-icon { background: var(--accent-soft); color: var(--accent-soft-text); }
-.job-identity { display: grid; min-width: 0; }
+.job-identity { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
 .job-identity strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.job-identity small { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.job-identity small { display: flex; color: var(--muted); font-size: .8rem; white-space: pre; }
+.job-identity small > span { overflow: hidden; text-overflow: ellipsis; }
 .job-progress { display: grid; gap: 4px; font-size: .8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.job-progress progress { width: 100%; height: 6px; accent-color: var(--accent); }
 .job-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .job-actions button { min-height: 34px; padding: 0 12px; font-size: .85rem; }
 .job-error > svg { margin-block-start: 2px; }
@@ -823,7 +829,6 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .usage-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
 .usage-card { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border-soft); border-radius: var(--control-radius); }
 .usage-card h3, .usage-card dl { margin: 0; }
-.usage-card progress { inline-size: 100%; }
 .media-filters { display: grid; gap: var(--space-2); min-width: 0; margin: 0; padding: var(--space-2) 0 0; border: 0; border-top: 1px solid var(--border-soft); }
 .media-filters legend { font-weight: 600; padding: 0 var(--space-2) 0 0; }
 .card-evidence { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -840,5 +845,5 @@ main .sort-head:not(:disabled):hover { background: transparent; color: var(--tex
 .connection-notice[data-tone="calm"] { border-color: var(--border-soft); background: var(--surface); }
 .connection-notice[data-tone="calm"] > svg { color: var(--muted); }
 .provider-refresh { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); margin-block-end: var(--space-3); }
-.provider-refresh > small { flex: 1 1 18rem; }
+.provider-refresh > small { flex: 0 1 auto; }
 .connection-notice > p { flex: 1 1 18rem; margin: 0; }

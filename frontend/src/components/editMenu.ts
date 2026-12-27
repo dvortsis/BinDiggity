@@ -42,18 +42,19 @@ export function textFieldEntries(field: Field): MenuEntries {
     field.focus();
     if (!document.execCommand(name, false, value)) throw new Error("The browser did not allow this. Use the keyboard for it.");
   };
+  const locks = locked && "This text cannot be changed", nothing = !picked && "Select some text first", hidden = secret && "Passwords are not copied";
   return [
-    { label: "Undo", hint: "Ctrl+Z", disabled: locked, run: () => { field.focus(); document.execCommand("undo"); } }, "separator",
-    { label: "Cut", hint: "Ctrl+X", disabled: locked || secret || !picked, run: command("cut") },
-    { label: "Copy", hint: "Ctrl+C", disabled: secret || !picked, run: command("copy") },
-    { label: "Paste", hint: "Ctrl+V", disabled: locked, run: async () => {
+    { label: "Undo", hint: "Ctrl+Z", disabled: locked, why: locks, run: () => { field.focus(); document.execCommand("undo"); } }, "separator",
+    { label: "Cut", hint: "Ctrl+X", disabled: locked || secret || !picked, why: locks || hidden || nothing, run: command("cut") },
+    { label: "Copy", hint: "Ctrl+C", disabled: secret || !picked, why: hidden || nothing, run: command("copy") },
+    { label: "Paste", hint: "Ctrl+V", disabled: locked, why: locks, run: async () => {
       let pasted: string;
       try { pasted = await navigator.clipboard.readText(); }
       catch { field.focus(); throw new Error("The browser does not let this page read the clipboard. Press Ctrl+V to paste."); }
       if (pasted) command("insertText", pasted)();
     } },
-    { label: "Delete", disabled: locked || !picked, run: command("delete") }, "separator",
-    { label: "Select all", hint: "Ctrl+A", disabled: !text, run: () => { field.focus(); if (input) input.select(); else document.execCommand("selectAll"); } },
+    { label: "Delete", disabled: locked || !picked, why: locks || nothing, run: command("delete") }, "separator",
+    { label: "Select all", hint: "Ctrl+A", disabled: !text, why: !text && "There is no text", run: () => { field.focus(); if (input) input.select(); else document.execCommand("selectAll"); } },
   ];
 }
 

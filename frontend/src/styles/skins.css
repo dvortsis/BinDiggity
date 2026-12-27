@@ -169,12 +169,8 @@
 :root[data-skin="retro-90s"] :is(.state-pill[data-state="paused"], .tone-warning, .badge-warning) { background: #FFD23F; }
 :root[data-skin="retro-90s"] :is(.state-pill[data-state="succeeded"], .badge-success, .tone-success) { background: #5CFFA0; }
 :root[data-skin="retro-90s"] .state-pill:is([data-state="failed"], [data-state="dead_letter"], [data-state="cancelled"]) { background: #FF8CC6; }
-:root[data-skin="retro-90s"] progress {
-  appearance: none; height: 12px; border: 1px solid var(--neon-edge); border-radius: 999px; background: var(--surface-alt); overflow: hidden;
-}
-:root[data-skin="retro-90s"] progress::-webkit-progress-bar { background: var(--surface-alt); }
-:root[data-skin="retro-90s"] progress::-webkit-progress-value { background: linear-gradient(90deg, #22E4FF, #FF2BD6); border-radius: 999px; }
-:root[data-skin="retro-90s"] progress::-moz-progress-bar { background: linear-gradient(90deg, #22E4FF, #FF2BD6); border-radius: 999px; }
+:root[data-skin="retro-90s"] .progress { height: 10px; box-shadow: inset 0 0 0 1px var(--neon-edge); background: var(--surface-alt); }
+:root[data-skin="retro-90s"] .progress:is([data-state="active"], [data-state="waiting"]) { --bar: linear-gradient(90deg, #22E4FF, #FF2BD6); }
 :root[data-skin="retro-90s"] .status-footer {
   position: relative; border-block-start: 2px solid var(--neon-cyan); box-shadow: 0 -4px 18px rgb(34 228 255 / 22%);
 }
@@ -264,10 +260,8 @@
 :root[data-skin="retro-futuristic"] :is(.state-pill, .badge) { border-radius: 2px; text-transform: uppercase; font-size: .72rem; }
 :root[data-skin="retro-futuristic"] :is(.pill, .view-toggles button) { border-radius: 2px; }
 :root[data-skin="retro-futuristic"] .segmented-control { border: 2px solid var(--border); border-radius: 3px; gap: 2px; padding: 2px; background: var(--surface-alt); }
-:root[data-skin="retro-futuristic"] progress { appearance: none; height: 12px; border: 2px solid var(--border); border-radius: 2px; background: var(--surface-alt); }
-:root[data-skin="retro-futuristic"] progress::-webkit-progress-bar { background: var(--surface-alt); }
-:root[data-skin="retro-futuristic"] progress::-webkit-progress-value { background: repeating-linear-gradient(90deg, var(--accent) 0 8px, transparent 8px 10px); }
-:root[data-skin="retro-futuristic"] progress::-moz-progress-bar { background: repeating-linear-gradient(90deg, var(--accent) 0 8px, transparent 8px 10px); }
+:root[data-skin="retro-futuristic"] .progress { height: 10px; border: 1px solid var(--border); border-radius: 2px; background: var(--surface-alt); }
+:root[data-skin="retro-futuristic"] .progress:is([data-state="active"], [data-state="waiting"], [data-state="stopped"], [data-state="done"]) > .progress-fill { mask: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 8px); }
 :root[data-skin="retro-futuristic"] .status-footer { position: relative; border-block-start: 2px solid #3A4440; }
 :root[data-skin="retro-futuristic"] .footer-item { font-size: .8rem; }
 /* Narrower footers need the whole width for their text. */
@@ -331,10 +325,8 @@
 @supports (backdrop-filter: blur(12px)) {
   :root[data-skin="futuristic"] :is(.panel, .home-card) { backdrop-filter: blur(12px); }
 }
-:root[data-skin="futuristic"] progress { appearance: none; height: 8px; border: 0; border-radius: 999px; background: var(--surface-alt); overflow: hidden; }
-:root[data-skin="futuristic"] progress::-webkit-progress-bar { background: var(--surface-alt); }
-:root[data-skin="futuristic"] progress::-webkit-progress-value { background: linear-gradient(90deg, var(--accent), #2BB7C9); border-radius: 999px; }
-:root[data-skin="futuristic"] progress::-moz-progress-bar { background: linear-gradient(90deg, var(--accent), #2BB7C9); border-radius: 999px; }
+:root[data-skin="futuristic"] .progress { height: 7px; background: color-mix(in srgb, var(--accent) 16%, var(--surface)); }
+:root[data-skin="futuristic"] .progress:is([data-state="active"], [data-state="waiting"]) { --bar: linear-gradient(90deg, var(--accent), #2BB7C9); }
 :root[data-skin="futuristic"] .state-pill::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-inline-end: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 6px currentColor; }
 :root[data-skin="futuristic"] .status-footer { border-block-start: 1px solid transparent; border-image: linear-gradient(90deg, transparent, #B2ADFF, #7FE0F0, transparent) 1; }
 :root[data-skin="futuristic"] :focus-visible { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 24%, transparent); }
@@ -397,13 +389,23 @@
   :root[data-skin] :is(.page-header h1, .panel > h2:first-child, .panel-heading h2)::after { content: none; }
 }
 
-/* ============ The left bar in light colors ============
-   The bar takes the colors of the palette. The top bar keeps those of the skin. */
-:root[data-scheme="light"] .nav-rail {
+/* ============ The bottom bar in light colors ============
+   It belongs to the page, like the left bar and the top bar. */
+:root:is([data-skin="retro-90s"], [data-skin="retro-futuristic"], [data-skin="futuristic"])[data-scheme="light"] {
+  --footer-bg: var(--surface); --footer-text: var(--text); --footer-muted: var(--muted); --footer-border: var(--border-soft);
+}
+:root[data-skin="retro-90s"][data-scheme="light"] .status-footer { border-color: var(--neon-edge); box-shadow: 0 -4px 16px rgb(139 43 226 / 12%); }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-footer .switch-button[aria-pressed="true"] .switch-track { background: var(--accent); box-shadow: none; }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-footer .connection-dot.ok { background: var(--success); box-shadow: none; }
+:root[data-skin="retro-futuristic"][data-scheme="light"] .status-footer { border-color: var(--border); }
+
+/* ============ The left bar and the top bar in light colors ============
+   Both bars take the colors of the palette. */
+:root[data-scheme="light"] :is(.nav-rail, .top-bar) {
   --chrome-bg: var(--surface); --chrome-surface: var(--surface-alt); --chrome-text: var(--text); --chrome-muted: var(--muted);
   --chrome-border: var(--border-soft); --chrome-hover: var(--surface-alt);
 }
-/* Beside a light bar the rounded corner of the page would only be a dark notch below the top bar. */
+/* Between two light bars the rounded corner of the page would only be a notch. */
 :root[data-scheme="light"] main { --canvas-radius: 0px; }
 :root[data-scheme="light"]:is([data-skin="modern"], [data-skin="retro-futuristic"]) .nav-rail { border-inline-end: 1px solid var(--border-soft); }
 :root[data-scheme="light"] .rail-mascot img { filter: drop-shadow(0 6px 10px rgb(20 14 50 / 18%)); }
@@ -423,6 +425,47 @@
   box-shadow: 0 8px 24px rgb(79 69 157 / 14%);
 }
 
+/* The top bar keeps the sign of its skin in light colors: the sun and its grid, the stripes, the glow. Its logo has no white edge, see LOGOS. */
+:root[data-scheme="light"] .top-bar {
+  --search-bg: color-mix(in srgb, var(--surface-alt) 70%, var(--surface)); --search-text: var(--text); --search-muted: var(--muted); --search-border: var(--border);
+}
+:root[data-skin="minimalistic"][data-scheme="light"] .top-bar { --chrome-bg: var(--bg); --search-bg: var(--surface-alt); --search-border: transparent; }
+
+:root[data-skin="retro-90s"][data-scheme="light"] .top-bar {
+  --search-bg: var(--surface); --search-border: var(--neon-edge);
+  background: radial-gradient(90% 160% at 78% 120%, color-mix(in srgb, #FF9BE0 60%, var(--surface)) 0, transparent 60%),
+    linear-gradient(180deg, var(--surface), color-mix(in srgb, #9B5CFF 26%, var(--surface)));
+}
+:root[data-skin="retro-90s"][data-scheme="light"] .top-bar::before {
+  opacity: .8;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 640 110' preserveAspectRatio='xMaxYMax slice'%3E%3Cdefs%3E%3ClinearGradient id='s' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23FFE45C'/%3E%3Cstop offset='.55' stop-color='%23FF8A3D'/%3E%3Cstop offset='1' stop-color='%23FF2BD6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='505' cy='80' r='54' fill='url(%23s)'/%3E%3Cg fill='%23F1E2FF'%3E%3Crect x='440' y='62' width='130' height='3'/%3E%3Crect x='440' y='71' width='130' height='4'/%3E%3Crect x='440' y='80' width='130' height='5'/%3E%3C/g%3E%3Cpath d='M250 88 L320 50 L360 70 L420 30 L470 74 L515 56 L575 26 L640 70 L640 88 Z' fill='%23E2D0FF' stroke='%238B2BE2' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M320 50 L338 88 M420 30 L404 88 M420 30 L446 88 M575 26 L560 88 M575 26 L606 88' stroke='%23A56BFF' stroke-width='1.2' opacity='.8'/%3E%3Crect x='0' y='88' width='640' height='22' fill='%23F6E3FF'/%3E%3Cg stroke='%23FF2BD6' stroke-width='1.2' opacity='.85' fill='none'%3E%3Cpath d='M0 88H640M0 93H640M0 99H640M0 106H640'/%3E%3Cpath d='M320 88 L180 110 M370 88 L300 110 M420 88 L420 110 M470 88 L540 110 M520 88 L660 110 M570 88 L780 110 M270 88 L60 110'/%3E%3C/g%3E%3C/svg%3E");
+}
+:root[data-skin="retro-90s"][data-scheme="light"] .top-bar::after { box-shadow: none; }
+:root[data-skin="retro-90s"][data-scheme="light"] .brand-logo-retro { filter: none; }
+:root[data-skin="retro-90s"][data-scheme="light"] .brand-tagline b { box-shadow: 0 2px 8px rgb(139 43 226 / 22%); }
+:root[data-skin="retro-90s"][data-scheme="light"] .catalog-search { box-shadow: 0 2px 10px rgb(139 43 226 / 16%); }
+:root[data-skin="retro-90s"][data-scheme="light"] .catalog-search .kbd-chip { background: var(--surface-alt); color: var(--text); border-color: var(--border-soft); }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-widget,
+:root[data-skin="retro-90s"][data-scheme="light"] .top-bar > .icon-button, :root[data-skin="retro-90s"][data-scheme="light"] .session-button {
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+}
+:root[data-skin="retro-90s"][data-scheme="light"] .session-button { border-radius: 12px; }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-widget { border-color: var(--neon-edge); box-shadow: 0 2px 10px rgb(139 43 226 / 14%); }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-widget + .status-widget { border-color: #D4149E; box-shadow: 0 2px 10px rgb(212 20 158 / 14%); }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-widget:not(:disabled):hover { background: var(--surface-alt); border-color: var(--accent); }
+:root[data-skin="retro-90s"][data-scheme="light"] .status-widget[data-state="ok"] .status-icon { background: #1f9d55; box-shadow: none; }
+
+:root[data-skin="retro-futuristic"][data-scheme="light"] .top-bar { border-image: repeating-linear-gradient(90deg, #E8A02A 0 18px, var(--border) 18px 22px) 4; }
+:root[data-skin="retro-futuristic"][data-scheme="light"] .top-bar > .icon-button, :root[data-skin="retro-futuristic"][data-scheme="light"] .session-button {
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+}
+:root[data-skin="retro-futuristic"][data-scheme="light"] .status-widget strong { color: var(--accent); }
+
+:root[data-skin="futuristic"][data-scheme="light"] .top-bar {
+  background: radial-gradient(60% 120% at 85% 0, rgb(127 224 240 / 34%), transparent 60%), radial-gradient(50% 120% at 55% 0, rgb(178 173 255 / 34%), transparent 60%),
+    linear-gradient(180deg, var(--surface), color-mix(in srgb, var(--accent) 6%, var(--surface)));
+}
+
 /* Each card carries its own native palette and chrome, independently of the workspace skin. */
 .skin-preview-mini[data-skin] { background: var(--bg); border: 1px solid var(--border); backdrop-filter: none; }
 .skin-preview-mini[data-skin]::before { content: none; }
@@ -435,12 +478,15 @@
 .skin-preview-mini[data-skin="retro-90s"] i { border: 1.5px solid #22E4FF; background: #1B1E55; }
 .skin-preview-mini[data-skin="futuristic"] .mini-rail { background: linear-gradient(180deg, #B2ADFF, #7FE0F0); border: 0; }
 .skin-preview-mini[data-skin="retro-futuristic"] .mini-rail { background: #14181A; border-inline-start: 3px solid #F5BE5A; }
+.skin-gallery[data-scheme="light"] .skin-preview-mini[data-skin="retro-90s"] { border-color: #8B2BE2; background: linear-gradient(180deg, var(--surface), var(--surface-alt)); box-shadow: none; }
+.skin-gallery[data-scheme="light"] .skin-preview-mini[data-skin="retro-90s"] i { background: var(--surface); }
 .skin-gallery[data-scheme="light"] .skin-preview-mini:is([data-skin="retro-90s"], [data-skin="retro-futuristic"]) .mini-rail { background: var(--surface); }
 .skin-preview-mini[data-skin="minimalistic"] .mini-results { gap: 5px; border: 0; }
 .skin-preview-mini[data-skin="minimalistic"] i { background: var(--surface); border-width: 1px 0 0; }
 .skin-preview-mini[data-skin="retro-futuristic"] .mini-header {
-  background: linear-gradient(115deg, #14181A 0 50%, #E8572A 50% 62%, #F5A623 62% 74%, #F5D547 74% 86%, #2EC4B6 86%);
+  background: linear-gradient(115deg, var(--mini-bar, #14181A) 0 50%, #E8572A 50% 62%, #F5A623 62% 74%, #F5D547 74% 86%, #2EC4B6 86%);
 }
+.skin-gallery[data-scheme="light"] .skin-preview-mini[data-skin="retro-futuristic"] { --mini-bar: var(--surface); }
 .skin-preview-mini[data-skin="retro-futuristic"]::before {
   content: ""; position: absolute; inset: 0 0 auto auto; width: 8px; height: 8px;
   background: var(--border); clip-path: polygon(0 0, 100% 0, 100% 100%); pointer-events: none;

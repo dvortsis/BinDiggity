@@ -36,7 +36,7 @@ export function ShortcutReference() {
       <h3>{group}</h3><table className="data-table" aria-label={group}><tbody>{rows.map(([binding, action]) =>
         <tr key={binding}><th scope="row"><kbd>{binding}</kbd></th><td>{action}</td></tr>)}</tbody></table>
     </section>)}</div>
-    <p className="muted">Single keys do nothing while you type in a field. If your browser uses a shortcut itself, press Ctrl+K and pick the command there.</p>
+    <p className="muted">Single keys are off while you type in a field. If the browser takes a shortcut for itself, press <kbd>Ctrl</kbd> <kbd>K</kbd> and pick the command.</p>
   </>;
 }
 export function ShortcutsDialog({ onClose }: { onClose: () => void }) {

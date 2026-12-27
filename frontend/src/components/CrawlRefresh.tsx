@@ -1,8 +1,9 @@
 import { useId, useState } from "react";
 import type { ApiClient } from "../api";
-import type { GroupReadBackDto, GroupScheduleDto, GroupSourceDto, ProviderDto, WorkScheduleResponse } from "../contracts";
+import type { DecimalId, GroupReadBackDto, GroupScheduleDto, GroupSourceDto, ProviderDto, WorkScheduleResponse } from "../contracts";
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatDay, plural } from "./format";
+import { off } from "./tip";
 
 export const MIN_HEADERS = 1_000;
 export const MAX_HEADERS = 10_000_000;
@@ -25,15 +26,6 @@ export function crawledBackTo({ oldest_post_utc, read_back }: GroupSourceDto): s
   return oldest == null ? "" : formatDay(oldest);
 }
 
-/** The same for all providers together. They are named where they differ. */
-export function groupCrawledBackText({ sources }: GroupScheduleDto, providers: readonly ProviderDto[] | null): string {
-  const reached = sources.filter(source => source.used).map(source => ({ day: crawledBackTo(source), name: providers?.find(p => p.endpoint_id === source.endpoint_id)?.name }))
-    .filter(source => source.day);
-  if (!reached.length) return "";
-  const same = reached.every(source => source.day === reached[0].day);
-  return `Crawled back to ${same ? reached[0].day : reached.map(({ day, name }) => name ? `${day} at ${name}` : day).join(" and ")}`;
-}
-
 /** How much of a followed newsgroup has been read at one provider. Empty until a refresh has looked. */
 export function readBackText({ read_back: read, reading_older }: GroupSourceDto, keep_days: number | null): string {
   if (!read) return reading_older ? "Reading older posts" : "";
@@ -49,16 +41,37 @@ const reachedLimit = (read: GroupReadBackDto, keep_days: number | null) =>
 export const olderLeft = ({ read_back: read }: GroupSourceDto, keep_days: number | null) =>
   !!read && read.reached !== "start" && !reachedLimit(read, keep_days);
 
-/** The same for all providers together. */
-export function groupReadBackText({ sources, keep_days }: GroupScheduleDto): string {
-  const looked = sources.filter(source => source.used && (source.read_back || source.reading_older));
-  if (looked.length < 2) return looked.length ? readBackText(looked[0], keep_days) : "";
-  const texts = new Set(looked.map(source => readBackText(source, keep_days)));
-  if (texts.size === 1) return [...texts][0];
-  const reads = looked.flatMap(source => source.read_back ?? []);
-  if (!looked.some(source => olderLeft(source, keep_days) || source.reading_older)) return `Read as far back as you keep posts, at ${looked.length} providers`;
-  const sum = (key: "covered" | "articles") => reads.reduce((total, read) => total + read[key], 0);
-  return `${share(sum("covered"), sum("articles"))} read, at ${looked.length} providers together`;
+/** How far a newsgroup has been read, at one account. */
+export interface SourceReach {
+  endpoint_id: DecimalId;
+  name: string;
+  /** Everything there is, everything up to the limit in its settings, a part, or not looked at yet. */
+  state: "all" | "limit" | "part" | "unknown";
+  covered: number;
+  /** All headers of the newsgroup there. Null until a refresh has looked. */
+  articles: number | null;
+  /** "81.5%", or empty while it is not known. */
+  share: string;
+  /** The day of the oldest posts that were crawled. Empty before the first crawl. */
+  back: string;
+  /** The same in a sentence. Empty before the first look. */
+  text: string;
+}
+
+export function sourceReach(source: GroupSourceDto, keep_days: number | null, name: string): SourceReach {
+  const { read_back: read, endpoint_id } = source;
+  const state = !read ? "unknown" : read.reached === "start" ? "all" : reachedLimit(read, keep_days) ? "limit" : "part";
+  return { endpoint_id, name, state, covered: !read ? 0 : state === "all" ? read.articles : read.covered, articles: read?.articles ?? null,
+    share: !read ? "" : state === "all" ? "100%" : share(read.covered, read.articles), back: crawledBackTo(source), text: readBackText(source, keep_days) };
+}
+
+/** The accounts that a newsgroup is crawled from, the one that has read the most first. Each one numbers the same posts in its own way,
+ *  so their headers are never added up. */
+export function groupReach({ sources, keep_days }: GroupScheduleDto, providers: readonly ProviderDto[] | null): SourceReach[] {
+  const part = (reach: SourceReach) => reach.state === "all" ? 1 : reach.articles ? reach.covered / reach.articles : -1;
+  return sources.filter(source => source.used).map(source =>
+    sourceReach(source, keep_days, providers?.find(p => p.endpoint_id === source.endpoint_id)?.name ?? `Provider ${source.endpoint_id}`))
+    .sort((a, b) => part(b) - part(a));
 }
 
 /** How much each refresh reads, and whether it goes on to older posts, for newsgroups without their own setting. */
@@ -85,16 +98,16 @@ function RefreshForm({ client, data, onSaved }: Parameters<typeof RefreshSetting
     if (valid) void op.run(async () => onSaved(await client.updateCrawlRefresh({ headers_per_refresh: limit, read_older: older })));
   }}>
     <fieldset className="provider-fields" disabled={op.busy}>
-      <label>Headers per refresh<input type="number" min={MIN_HEADERS} max={MAX_HEADERS} step="1" required disabled={unlimited}
+      <label>Headers per refresh<input type="number" min={MIN_HEADERS} max={MAX_HEADERS} step="1" required disabled={unlimited} {...off(unlimited && "Untick “No limit” to enter a number")}
         aria-describedby={hint} aria-invalid={!valid || undefined} value={count} onChange={e => setCount(e.target.value)} /></label>
       <label className="check-row"><input type="checkbox" checked={unlimited} onChange={e => setUnlimited(e.target.checked)} /> No limit</label>
       <label className="check-row"><input type="checkbox" checked={older} onChange={e => setOlder(e.target.checked)} /> Keep reading older posts until the whole newsgroup is covered</label>
       <p id={hint} className="muted">{!valid ? headerProblem
-        : unlimited ? "One crawl follows another until everything is read. A huge newsgroup can fill the drive, so older posts stop when less than 5 GB is free."
-        : `New posts come first, then older ones. Each refresh of a newsgroup can add about ${formatBytes(headers * BYTES_PER_HEADER)} to the catalog.`}</p>
+        : unlimited ? "Reads on until it has everything. A huge newsgroup can fill the drive, so older posts stop when less than 5 GB is free."
+        : `Up to about ${formatBytes(headers * BYTES_PER_HEADER)} more in the catalog for each refresh of a newsgroup.`}</p>
       {data.older_hold === "low_disk" && <p role="status">Older posts wait: less than 5 GB is free on the drive that holds the catalog.</p>}
       {op.error && <p role="alert">{op.error}</p>}
-      {changed && <button className="primary-btn" disabled={!valid}>Save default refresh</button>}
+      {changed && <button className="primary-btn" disabled={!valid} {...off(!valid && headerProblem)}>Save default refresh</button>}
     </fieldset>
   </form>;
 }

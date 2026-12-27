@@ -1,3 +1,4 @@
+import { useSingleOpening } from "./components/interaction";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiClient, ApiError, arrayField, errorText } from "./api";
 import {
@@ -22,6 +23,8 @@ import { isNarrowed } from "./components/Working";
 import type { CountsState } from "./components/format";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { DownloadLocationProvider } from "./components/SavedFiles";
+import { GroupNamesContext } from "./components/GroupName";
+import { Tooltips } from "./components/Tooltips";
 import { ContextMenuHost } from "./components/contextMenu";
 import { openedPath, openedQuery, type OpenedPart, type OpenPart, type Part } from "./components/openedPart";
 import { useBrowserBack } from "./components/browserBack";
@@ -204,8 +207,9 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
 
 export function App({ client: providedClient, autoLoad = true }: AppProps) {
   const client = useMemo(() => providedClient ?? new ApiClient(), [providedClient]);
+  useSingleOpening();
 
-  return <><Session client={client} autoLoad={autoLoad} /><ContextMenuHost /></>;
+  return <><Session client={client} autoLoad={autoLoad} /><ContextMenuHost /><Tooltips /></>;
 }
 
 function authErrorText(err: unknown, fallback: string) {
@@ -458,6 +462,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const downloadPace = useMemo(() => paceText(transfers.summary?.filter(isDownloadJob) ?? [], downloadFigures.queue), [transfers.summary, downloadFigures.queue]);
   const providers = useResource(() => inventoryResponse(client.listProviders(), "providers"), autoLoad);
   const groups = useResource(() => inventoryResponse(client.listGroups(), "groups"), autoLoad);
+  // The same list as long as the names are the same, so that no name is measured again for a new count.
+  const nameList = groups.data?.groups.map(group => group.group_name).join("\n") ?? "";
+  const groupNames = useMemo(() => nameList ? nameList.split("\n") : [], [nameList]);
   const jobs = useMemo(() => withoutRemovedGroups(transfers.summary, groups.data?.groups), [transfers.summary, groups.data]);
   const switches = useResource(() => inventoryResponse(client.listAutomationSwitches(), "switches"), autoLoad);
   const hidden = useResource(() => inventoryResponse(client.listHiddenFiles(), "files"), autoLoad);
@@ -766,7 +773,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
+  return <GroupNamesContext value={groupNames}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
@@ -829,5 +836,5 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
-  </AppShell></ItemMenusProvider></CategoryQuestionProvider></BackgroundWorkProvider></DownloadLocationProvider>;
+  </AppShell></ItemMenusProvider></CategoryQuestionProvider></BackgroundWorkProvider></DownloadLocationProvider></GroupNamesContext>;
 }

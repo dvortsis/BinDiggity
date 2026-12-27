@@ -110,6 +110,12 @@ export function foundText(jobs: readonly DurableJobDto[], ended = false): string
   return findsText(outcomesOf(jobs), { ended, recrawl: allRecrawl(jobs) });
 }
 
+/** The same as counts, for a place that draws them with icons. */
+export function crawlFinds(jobs: readonly DurableJobDto[], ended = false): Pick<CrawlSummary, "finds" | "nothingFound"> {
+  const outcomes = outcomesOf(jobs), recrawl = allRecrawl(jobs), finds = findsIn(outcomes, recrawl);
+  return { finds, nothingFound: finds.length ? "" : nothingText(outcomes, { ended, recrawl }) };
+}
+
 /** What a recrawl found, for one that is known without its job. */
 export function recrawlText(outcome: object, ended: boolean): string {
   return findsText([outcome as Outcome], { ended, recrawl: true });

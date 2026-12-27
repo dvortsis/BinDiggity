@@ -3,16 +3,20 @@ import type { ApiClient } from "../api";
 import type { DecimalId, DurableJobDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { openMenu, type MenuAction } from "./contextMenu";
-import { crawlScope, foundText, isRecrawl } from "./crawlProgress";
+import { crawlFinds, crawlScope, isRecrawl } from "./crawlProgress";
 import { copyText } from "./editMenu";
 import { relativeAge, useOperation } from "./FileDetails";
-import { formatUtc } from "./format";
+import { formatUtc, shortCount } from "./format";
+import { tip, off } from "./tip";
 import { AlertIcon, ChevronDownIcon, ChevronUpIcon, DownloadIcon, GroupsIcon, LayersIcon, PauseIcon, PlayIcon, PreviewIcon, QueueIcon, RefreshIcon } from "./Icons";
 import { useItemMenus } from "./itemMenus";
 import { PillSelect } from "./PillSelect";
 import { rowEntries } from "./rowEntries";
 import { activeJob } from "./useTransfers";
 import { Skeleton } from "./Skeleton";
+import { ProgressBar, progressOf } from "./ProgressBar";
+import { GroupName } from "./GroupName";
+import { FindCounts } from "./CrawlStatus";
 
 export type LocalCopy = Awaited<ReturnType<ApiClient["listDownloads"]>>["local_copies"][number];
 
@@ -123,6 +127,7 @@ function JobRow({ job, client, refresh, status, reconcile, focus, providerOf, of
   const measured = total !== null && Number.isFinite(total) && total > 0 && Number.isFinite(job.progress_done) && job.progress_done >= 0 && job.progress_done <= total;
   const Icon = KIND_ICONS[job.kind] ?? QueueIcon;
   const canRetry = (job.state === "failed" || job.state === "cancelled") && typeof client.retryJob === "function";
+  const again = job.state === "failed" ? "Retry" : "Run again";
   const hasFailure = Boolean(job.failure_class || job.last_error);
   function transition(action: "pauseJob" | "resumeJob" | "cancelJob" | "retryJob") {
     return op.run(async () => {
@@ -137,20 +142,22 @@ function JobRow({ job, client, refresh, status, reconcile, focus, providerOf, of
   const reads = crawlScope(job);
   const provider = job.kind === "header_crawl" ? providerOf?.(job) : undefined;
   const title = ofOneGroup && reads || jobTitle(job);
+  const newsgroup = job.kind === "header_crawl" && title === jobTitle(job);
   const kind = jobLabel(job);
   const about = [title !== kind && !reads && kind, reads !== title && reads, provider].filter(Boolean).join(" · ");
   const finished = job.state === "succeeded" || job.state === "cancelled";
-  const found = foundText([job], finished);
+  const { finds, nothingFound } = crawlFinds([job], finished);
   return <li ref={row} tabIndex={-1} className="job-row" data-state={job.state} data-focused={focus || undefined} onContextMenu={e => openMenu(e, () => [...rowEntries(e.currentTarget),
     hasFailure && { label: "Copy the error message", run: () => copyText(job.last_error ?? jobFailureText(job)) }], title)}>
     <span className="job-kind-icon" aria-hidden="true"><Icon size={18} /></span>
-    <div className="job-identity"><strong title={title}>{title}</strong>
-      <small title={formatUtc(job.updated_at_utc)}>{about && about + " · "}{relativeAge(job.updated_at_utc)}{job.attempts > 1 && !wait && ` · Attempt ${job.attempts} of ${job.max_attempts}`}</small></div>
+    <div className="job-identity"><strong title={newsgroup ? undefined : title}>{newsgroup ? <GroupName name={title} /> : title}</strong>
+      <small title={tip(`${kind} #${id}`, reads && ["Reads", reads], provider && ["Provider", provider], ["Last news", formatUtc(job.updated_at_utc)], job.attempts > 1 && ["Attempt", `${job.attempts} of ${job.max_attempts}`])}>{about && <><span>{about}</span>{" · "}</>}{relativeAge(job.updated_at_utc)}{job.attempts > 1 && !wait && ` · Attempt ${job.attempts} of ${job.max_attempts}`}</small></div>
     <JobState state={job.state} />
-    <div className="job-progress">{!finished && (measured ? <><progress value={job.progress_done} max={total!}
-      aria-label={`Progress for job ${id}`} /><span>{Math.round(job.progress_done / total! * 100)}% · {job.progress_done.toLocaleString()} of {total!.toLocaleString()}{job.kind === "header_crawl" && " headers"}</span></>
-      : job.state === "running" && <span className="muted">Starting…</span>)}{found && <span>{found}</span>}
-      {op.pending ? <span role="status">{op.pending}</span> : wait ? <span className="muted">{wait}</span>
+    <div className="job-progress">{!finished && (measured ? <><ProgressBar value={job.progress_done} max={total!} state={progressOf(job.state)}
+      label={`Progress for job ${id}`} /><span title={tip([job.kind === "header_crawl" ? "Headers read" : "Done", job.progress_done], ["In all", total!], ["Left", total! - job.progress_done])}>{Math.floor(job.progress_done / total! * 100)}% · {shortCount(job.progress_done)} of {shortCount(total!)}{job.kind === "header_crawl" && " headers"}</span></>
+      : job.state === "running" && <span className="muted">Starting…</span>)}{finds.length > 0 ? <span className="find-counts"><span className="visually-hidden">Found: </span><FindCounts finds={finds} /></span> : nothingFound && <span className="muted">{nothingFound}</span>}
+      {op.pending ? <span role="status">{op.pending}</span> : wait ? <span className="muted" title={job.state === "paused" ? wait : undefined}>{job.state === "paused"
+          ? <><span aria-hidden="true">Automatic crawls of it wait too</span><span className="visually-hidden">{wait}</span></> : wait}</span>
         : job.kind === "header_crawl" && job.state === "succeeded" && total === 0 && <span className="muted">Everything was on record already</span>}</div>
     <div className="job-actions">
       {activeJob(job) && <button type="button" aria-label={`Pause job ${id}`} title={job.kind === "header_crawl" ? "Pause this crawl. Resume goes on where it stopped." : undefined} disabled={op.busy} onClick={() => transition("pauseJob")}><PauseIcon size={16} />Pause</button>}
@@ -158,8 +165,8 @@ function JobRow({ job, client, refresh, status, reconcile, focus, providerOf, of
       {(activeJob(job) || job.state === "paused") && <ConfirmButton variant="quiet" ariaLabel={`Cancel job ${id}`} label="Cancel" confirmLabel="Cancel job" busyLabel="Cancelling…" target={id}
         description={`Cancel ${title}? A cancelled job can’t resume.`}
         disabled={op.busy} onConfirm={() => transition("cancelJob")} />}
-      {canRetry && <button type="button" aria-label={`Retry job ${id}`} disabled={op.busy}
-        onClick={() => transition("retryJob")}><RefreshIcon size={16} />Retry</button>}
+      {canRetry && <button type="button" aria-label={`${again} job ${id}`} disabled={op.busy}
+        onClick={() => transition("retryJob")}><RefreshIcon size={16} />{again}</button>}
       <RowToggle title="Job details" label={`Job details for ${title}`} open={open} onToggle={() => setOpen(!open)} />
     </div>
     {hasFailure && <p className="job-error" role="note"><AlertIcon size={16} /> {jobFailureText(job)}</p>}
@@ -247,9 +254,9 @@ export function JobList({ label, jobs, error, stale, busy, focusJob = null, empt
       : <p className="empty-note">{empty}</p>)}
     <ul className="job-list">{visibleJobs.map(job => <JobRow key={job.job_id} {...row} job={job} focus={job.job_id === focusJob} />)}</ul>
     {shown.length > PAGE_SIZE && <nav className="pager" aria-label={`${label} pages`}>
-      <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous page</button>
+      <button type="button" disabled={currentPage === 0} {...off(currentPage === 0 && "This is the first page")} onClick={() => setPage(currentPage - 1)}>Previous page</button>
       <span role="status">Page {currentPage + 1} of {pageCount}</span>
-      <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>Next page</button>
+      <button type="button" disabled={currentPage + 1 >= pageCount} {...off(currentPage + 1 >= pageCount && "This is the last page")} onClick={() => setPage(currentPage + 1)}>Next page</button>
     </nav>}
   </section>;
 }

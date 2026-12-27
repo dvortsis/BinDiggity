@@ -116,11 +116,12 @@ describe("crawls", () => {
 
   it("shows what a crawl has found while it runs, and keeps it afterwards", () => {
     list([crawl("running", { outcome: { headers: 500, photos: 640, videos: 31, parts: 9 } })]);
-    expect(host.querySelector(".job-progress")!.textContent).toBe("50% · 500 of 1,000 headers640 new photos, 31 new videos");
+    expect(host.querySelector(".job-progress")!.textContent).toBe("50% · 500 of 1,000 headersFound: 640 new photos31 new videos");
+    expect(Array.from(host.querySelectorAll<HTMLElement>(".crawl-find"), find => find.title)).toEqual(["640 new photos", "31 new videos"]);
     act(() => root.unmount());
     host.remove();
     list([crawl("succeeded", { recrawl: true, outcome: { headers: 1000, photos: 0, parts: 9, identified: 1 } })]);
-    expect(host.querySelector(".job-progress")!.textContent).toBe("9 missing parts, 1 newly identified file");
+    expect(host.querySelector(".job-progress")!.textContent).toBe("Found: 9 missing parts1 newly identified file");
     expect(host.textContent).toContain("Recrawl of everything · ");
   });
 });

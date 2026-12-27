@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { errorText } from "../api";
 import { openPopover, restoreFocus, MODAL_SELECTOR } from "./interaction";
+import { off } from "./tip";
 
 export interface ConfirmButtonProps {
   label: string;
@@ -13,6 +14,8 @@ export interface ConfirmButtonProps {
   onReview?: () => boolean;
   onConfirm: () => void | Promise<void>;
   disabled?: boolean;
+  /** Why it is off, when that is not only because something runs. */
+  why?: string | false | null;
   busy?: boolean;
   /** "quiet" is for actions repeated on every row. The question itself still looks dangerous. */
   variant?: "danger" | "default" | "quiet";
@@ -24,7 +27,7 @@ export function ConfirmButton(props: ConfirmButtonProps) {
 
 function Confirmation({
   label, ariaLabel, confirmLabel = label, busyLabel, target, description, onReview, onConfirm,
-  disabled, busy, variant = "danger",
+  disabled, why, busy, variant = "danger",
 }: ConfirmButtonProps) {
   const [armed, setArmed] = useState(false);
   const [pending, setPending] = useState(false);
@@ -98,10 +101,10 @@ function Confirmation({
     {armed ? <>
       <span id={id}>{description ?? target}</span>
       <button key="confirm" type="button" className={variant === "default" ? "confirm-default-btn" : "danger-btn"}
-        aria-describedby={id} disabled={disabled || busy || pending} onClick={confirm}>{pending && busyLabel ? <span role="status">{busyLabel}</span> : <><span className="visually-hidden">Confirm </span>{confirmLabel}</>}</button>
+        aria-describedby={id} disabled={disabled || busy || pending} {...off(!busy && !pending && why)} onClick={confirm}>{pending && busyLabel ? <span role="status">{busyLabel}</span> : <><span className="visually-hidden">Confirm </span>{confirmLabel}</>}</button>
       <button key="cancel" type="button" ref={cancelBtn} disabled={pending || busy} onClick={cancel}>Cancel</button>
     </> : <button key="trigger" type="button" ref={triggerBtn} className={variant === "danger" ? "danger-btn" : variant === "quiet" ? "quiet-btn" : "confirm-default-btn"}
-      aria-label={ariaLabel} disabled={disabled || busy || pending} onClick={review}>{label}</button>}
+      aria-label={ariaLabel} disabled={disabled || busy || pending} {...off(!busy && !pending && why)} onClick={review}>{label}</button>}
     {error && <span role="alert">{error}</span>}
   </span>;
 }

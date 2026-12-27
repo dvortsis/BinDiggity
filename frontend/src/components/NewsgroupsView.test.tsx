@@ -507,7 +507,7 @@ it("starts a stopped group and says why a started one waits", async () => {
   expect(host.querySelector(".group-status")!.textContent).toBe("Stopped");
   await press("Start alt.photos");
   expect(start).toHaveBeenCalledWith("7");
-  expect(host.querySelector(".group-status")!.textContent).toBe("WaitingStopped because the disk is almost full.");
+  expect(host.querySelector(".group-status")!.textContent).toBe("WaitingDisk almost fullStopped because the disk is almost full.");
   labelled("Stop alt.photos");
 });
 
@@ -543,7 +543,10 @@ it("joins how far each provider was read, and names the one that failed", async 
   mount(client);
   await settle();
   const status = host.querySelector(".group-status")!;
-  expect(status.textContent).toContain("25% read, at 2 providers together");
+  // Each account numbers the same posts in its own way, so the row shows the one that has read the most.
+  expect(status.querySelector(".meter-share")!.textContent).toBe("42%");
+  expect(status.querySelector(".meter-count")!.textContent).toBe("420 of 1,000");
+  expect(status.querySelector<HTMLElement>(".meter")!.title).toMatch(/Primary\t42%, back to .*\n.*\t8%, back to /);
   expect(status.textContent).toContain("The last crawl from Primary failed");
   const days = [Date.UTC(2023, 5, 5, 12), Date.UTC(2024, 2, 3, 12)].map(time => formatDay(time / 1000));
   expect(status.textContent).toContain(`Crawled back to ${days[0]} at Primary and ${days[1]}`);

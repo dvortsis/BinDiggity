@@ -6,7 +6,7 @@ import { BackupsPanel } from "./BackupsPanel";
 import { CompactPanel } from "./CompactPanel";
 import { ConfirmButton } from "./ConfirmButton";
 import { RefreshIcon } from "./Icons";
-import { RetentionPanel } from "./RetentionPanel";
+import { RetentionPanel, Kept } from "./RetentionPanel";
 import type {
   AutomationSwitchDto,
   NewsgroupDto,
@@ -17,6 +17,7 @@ import type {
 
 import { useResource } from "./WorkspacePanels";
 import { Skeleton } from "./Skeleton";
+import { off } from "./tip";
 
 function isDiagnostics(value: unknown): value is StorageDiagnosticsDto {
   const v = value as Partial<StorageDiagnosticsDto> | null;
@@ -138,7 +139,7 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
         <div className="panel-heading">
           <h2 id="storage-diag-heading">Space used</h2>
           <button type="button" className="icon-button" aria-label="Refresh sizes" title="Refresh" onClick={() => void diagnostics.refresh()}><RefreshIcon size={16} /></button>
-          <button type="button" title="Tidies the database and checks it for damage" disabled={goesOn("check_catalog")}
+          <button type="button" title="Tidies the database and checks it for damage" disabled={goesOn("check_catalog")} {...off(goesOn("check_catalog") && "The check is running")}
             onClick={() => void run("check_catalog", () => client.runMaintenance(), "The check failed")}>{goesOn("check_catalog") ? "Checking the catalog…" : "Check the catalog now"}</button>
         </div>
         <p className="status-banner section-message" aria-live="polite">{messages.check_catalog}</p>
@@ -158,7 +159,7 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
 
       <section className="panel" aria-labelledby="prune-heading">
         <h2 id="prune-heading">Remove old posts now</h2>
-        <p className="panel-lead">Removes posts from the catalog once. Downloads stay, and so do protected, bookmarked and downloaded files.</p>
+        <Kept kinds={["Your saved copies", "Downloaded", "Protected", "Bookmarked"]} />
         <div className="field-row">
           <label>Newsgroup <select value={groupId} onChange={e => { setGroupId(e.target.value); clear(); }}>
             <option value="">All newsgroups</option>{groups.map(g => <option key={g.group_id} value={g.group_id}>{g.group_name}</option>)}
@@ -169,7 +170,7 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
               aria-describedby={daysValid ? undefined : "prune-days-error"} value={olderThanDays}
               onChange={(e) => { setOlderThanDays(e.target.value); clear(); }} />
           </label>
-          <button type="button" disabled={counting || !daysValid} onClick={() => {
+          <button type="button" disabled={counting || !daysValid} {...off(counting ? "They are being counted" : !daysValid && "Enter a whole number of days first")} onClick={() => {
             setMessages(old => ({ ...old, prune: "" }));
             start({ older_than_utc: cutoff, group_id: groupId || null }, days);
           }}>Count old posts</button>

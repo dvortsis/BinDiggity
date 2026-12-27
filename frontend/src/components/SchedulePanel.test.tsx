@@ -60,8 +60,9 @@ it("pauses one provider for the chosen time and resumes it (AID-018)", async () 
 it("says why automatic refresh waits and how connections are used (AID-013, AID-014)", async () => {
   await schedule({ ...workSchedule, scan_hold: "low_disk", prefetch: { ...workSchedule.prefetch, hold: "quiet_hours" } });
   expect(host.textContent).toContain("Stopped because the disk is almost full.");
-  expect(host.textContent).toContain("1 of 20 connections in use. Crawls and downloads use up to 4 for now.");
-  expect(host.textContent).toContain("Loading ahead: waiting for quiet hours to end. You opened 3 of the 4 files it loaded.");
+  expect(host.textContent).toContain("1 of 20 connections in use · up to 4 for crawls and downloads");
+  const ahead = host.querySelector('dl[aria-label="Loading ahead"]')!;
+  expect(Array.from(ahead.querySelectorAll("dd"), value => value.textContent)).toEqual(["Waiting for quiet hours to end", "3 of 4 files loaded ahead"]);
 });
 
 it("saves the default headers per refresh, or no limit", async () => {
@@ -101,13 +102,14 @@ it("saves the playback policy, and not without an engine (MRC-022)", async () =>
   expect(convert().checked).toBe(true);
   const stills = () => host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[2];
   expect(stills().checked).toBe(true);
-  expect(host.textContent).toContain("Uses up to 8 MB of your download allowance for each video shown.");
+  expect(host.textContent).toContain("Uses up to 8 MB of your allowance for each video shown.");
   await act(async () => stills().click());
   expect(saveThumbnails).toHaveBeenCalledWith({ remote_stills: false });
   expect(stills().checked).toBe(false);
   get.mockResolvedValue({ ...playbackSettings, engine_available: false, engine_detail: "Not installed." });
   await act(async () => root.render(<PlaybackPanel key="without" client={client} />));
   expect(convert().disabled).toBe(true);
+  expect(convert().dataset.why).toContain("not installed");
   expect(host.textContent).toContain("Not installed.");
 });
 

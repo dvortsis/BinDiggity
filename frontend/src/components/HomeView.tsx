@@ -8,6 +8,7 @@ import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { BookmarkIcon, CheckCircleIcon, ChevronRightIcon, CompassIcon, DownloadIcon, GroupsIcon,
   LayersIcon, SavedViewsIcon, UploadIcon, ZapIcon } from "./Icons";
 import { Skeleton } from "./Skeleton";
+import { ValueName } from "./GroupName";
 
 type Resource<T> = { data: T | null; error: string; refresh: () => Promise<void> };
 export interface HomeViewProps {
@@ -92,7 +93,7 @@ export function HomeView(props: HomeViewProps) {
         <ul className="activity-list">{recent?.map(job => <li key={job.job_id}>
           <button type="button" onClick={() => props.onViewJob(job)} aria-label={`${jobLabel(job)}: ${jobTitle(job)}, ${jobStateLabel(job.state)}. Show in ${isDownloadJob(job) ? "Queue" : "Groups"}`}>
             <span className="job-kind-icon" aria-hidden="true">{job.kind === "header_crawl" ? <GroupsIcon /> : job.kind === "grouping_refresh" ? <LayersIcon /> : <DownloadIcon />}</span>
-            <span className="activity-text"><strong>{jobTitle(job)}</strong>
+            <span className="activity-text"><strong><ValueName>{jobTitle(job)}</ValueName></strong>
               <small>{jobTitle(job) !== jobLabel(job) && jobLabel(job) + " · "}{relativeAge(job.updated_at_utc)}{job.last_error ? " · " + jobFailureText(job) : ""}</small></span>
             <JobState state={job.state} /></button></li>)}</ul>
       </section>

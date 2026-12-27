@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, errorText, isHandedOver, type ApiClient } from "../api";
 import type { ContentType, DecimalId, FileRowDto, FileSetDto, SetMemberDto, SetRowDto } from "../contracts";
 import { editableTarget, ignoreKey, openPopover } from "./interaction";
@@ -15,6 +15,11 @@ import { DuplicateEvidence, fileSize, MediaFacts, useFileStatuses } from "./File
 import { AlertIcon, CalendarIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CheckCircleIcon, CloseIcon, DatabaseIcon, PreviewIcon,
   FileIcon, GroupsIcon, ImageIcon, LayersIcon, QueueIcon, ShieldIcon, TagIcon, UserIcon, PlayIcon, BookmarkIcon, FolderIcon } from "./Icons";
 import { Skeleton } from "./Skeleton";
+import { ProgressBar } from "./ProgressBar";
+import { GroupName } from "./GroupName";
+import { off } from "./tip";
+
+const UNCHANGED = "Nothing was changed yet";
 
 /** The least width of a picture in the filmstrip, in CSS pixels. A wider pane shows more of them. */
 const FILMSTRIP_PHOTO = 72;
@@ -51,6 +56,8 @@ function Drawer(props: InspectorDrawerProps) {
   const { item } = props;
   const menus = useItemMenus();
   const root = useRef<HTMLElement>(null);
+  // The pane opens first. What it holds follows a moment later.
+  const filled = useDeferredValue(true, false);
   useLayoutEffect(() => {
     const invoker = document.activeElement;
     root.current?.focus();
@@ -77,7 +84,7 @@ function Drawer(props: InspectorDrawerProps) {
         <FileTypeIcon file={item} showIcons={props.showFileTypeIcons !== false} /> : <LayersIcon />}</span>
       <h2 className="grow">{!item ? "Details" : "file_id" in item ? fileName(item) : item.title ?? "Set " + item.set_id}</h2>
       <button type="button" className="icon-button" title="Close (Esc)" onClick={props.onClose}><CloseIcon /><span className="visually-hidden">Close details</span></button></header>
-    {!item ? <p className="empty-note">Select a file or a set to see its details here.</p> : "file_id" in item ?
+    {!item ? <p className="empty-note">Select a file or a set to see its details here.</p> : !filled ? <Skeleton label="Loading details…" rows={6} /> : "file_id" in item ?
       <section key={"file-" + item.file_id} aria-label="File details">
         <FilePreview client={props.client} file={item} showIcons={props.showFileTypeIcons !== false}
           onOpen={() => props.onViewer(item)} onSessionCheck={props.onSessionCheck} />
@@ -92,7 +99,7 @@ function Drawer(props: InspectorDrawerProps) {
         <DuplicateEvidence key={"copies-" + item.file_id} client={props.client} fileId={item.file_id} onOpen={props.onViewer} />
         {item.content_type === "archives" && <ArchiveMembers client={props.client} fileId={item.file_id} />}
       </section> : <SetInspector key={item.set_id} {...props} set={item} />}
-    {(!item || "set_id" in item) && <Grouping key={props.contentType} {...props} />}
+    {filled && (!item || "set_id" in item) && <Grouping key={props.contentType} {...props} />}
   </aside>;
 }
 
@@ -147,7 +154,7 @@ function SetNotes({client, id, title}: {client: ApiClient; id: DecimalId; title:
       await client.createBookmark({ target_kind:"set", target_id:id, label:bookmark?.label ?? title, note:text.trim() });
       await notes.refresh(); setDraft(null);
     }); }}><label>Bookmark note<textarea disabled={op.busy} value={text} onChange={e => setDraft(e.target.value)}/></label>
-      <button disabled={op.busy || !notes.data || draft === null}>Save note</button></form>{op.error && <p role="alert">{op.error}</p>}</>;
+      <button disabled={op.busy || !notes.data || draft === null} {...off(!!notes.data && draft === null && UNCHANGED)}>Save note</button></form>{op.error && <p role="alert">{op.error}</p>}</>;
 }
 
 function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onViewer, onBrowseSet, onInspectSet, onTransfers, onOpenQueue, groupName, showFileTypeIcons, onSessionCheck }:
@@ -288,8 +295,8 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
     {current && <><PreviewFrame>{size => <div className="set-stage" data-preview="" onContextMenu={e => fileMenu(e, current)}>
       <FileStage key={current.file_id} client={client} file={current} showIcons={showFileTypeIcons !== false} size={size} onOpen={() => onViewer(current, ordered, id)} onSessionCheck={onSessionCheck} />
       {ordered.length > 1 && <><span className="slide-position" role="status">{(position + 1).toLocaleString()} of {total.toLocaleString()}</span>
-      <button type="button" className="slide-prev" aria-label="Previous file of the set" title="Previous (←)" aria-disabled={!position} onClick={() => step(position - 1)}><ChevronLeftIcon /></button>
-      <button type="button" className="slide-next" aria-label="Next file of the set" title="Next (→)" aria-disabled={position === ordered.length - 1} onClick={() => step(position + 1)}><ChevronRightIcon /></button></>}</div>}</PreviewFrame>
+      <button type="button" className="slide-prev" aria-label="Previous file of the set" title="Previous (←)" aria-disabled={!position} {...off(!position && "This is the first file")} onClick={() => step(position - 1)}><ChevronLeftIcon /></button>
+      <button type="button" className="slide-next" aria-label="Next file of the set" title="Next (→)" aria-disabled={position === ordered.length - 1} {...off(position === ordered.length - 1 && "This is the last file")} onClick={() => step(position + 1)}><ChevronRightIcon /></button></>}</div>}</PreviewFrame>
       {ordered.length > 1 && <div className="set-filmstrip" role="group" aria-label="Files of the set" style={{ gridTemplateColumns: `repeat(${inStrip}, minmax(0, 1fr))` }}>{ordered.slice(stripStart, stripStart + inStrip).map(m =>
         <button type="button" key={m.membership_id} onContextMenu={e => fileMenu(e, m)} aria-label={"Show " + fileName(m)} title={fileName(m)} aria-pressed={m === current} onClick={() => setShown(m.file_id)}>
           {m.content_type === "photos" ? <PhotoThumbnail file={m} client={client} width={FILMSTRIP_PHOTO} /> :
@@ -299,7 +306,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
     {!current && members !== null && <div className="set-stage set-stage-empty" aria-hidden="true">
       {set.content_type === "videos" ? <PlayIcon /> : set.content_type === "photos" ? <ImageIcon /> : <FolderIcon />}</div>}
     <div className="set-retrieval"><div className="split-button"><ConfirmButton label={"Download set" + (size ? " · " + size : "")}
-      confirmLabel="Download" disabled={busy || !complete || !members?.length} target={JSON.stringify(members?.map(m => m.file_id))}
+      confirmLabel="Download" disabled={busy || !complete || !members?.length} why={!!complete && !members?.length && "This set has no files"} target={JSON.stringify(members?.map(m => m.file_id))}
       variant="default" description={`Download ${plural(members?.length ?? 0, "file")} from ${name}?`}
       onConfirm={async () => {
         if (!members?.length) return;
@@ -312,7 +319,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
       }}/>
       <button type="button" ref={menuTrigger} className="split-toggle" popoverTarget={menuId} aria-label="More download options"><ChevronDownIcon size={16} /></button>
       <div id={menuId} popover="auto" className="panel browse-popover menu-popover" aria-label="Set download options">
-        <button type="button" disabled={busy || !complete || !members?.length} onClick={() => run(async () => {
+        <button type="button" disabled={busy || !complete || !members?.length} {...off(!!complete && !members?.length && "This set has no files")} onClick={() => run(async () => {
           const ids = [...new Set(members!.map(m => m.file_id))];
           const r = await client.exportNzb(ids, incompleteExport === name);
           if (r.xml === null) {
@@ -337,7 +344,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
       {sequenceLocked && <span className="badge">Order locked</span>}
     </div><dl className="set-facts">
       <div><dt><UserIcon size={18} />Sender</dt><dd>{senders.map(senderName).join(", ") || "Unknown"}</dd></div>
-      {groupName && <div><dt><GroupsIcon size={18} />Group</dt><dd>{groupName}</dd></div>}
+      {groupName && <div><dt><GroupsIcon size={18} />Group</dt><dd><GroupName name={groupName} /></dd></div>}
       <div><dt><CalendarIcon size={18} />Age</dt><dd>{newest === null ? "Unknown" : <>{relativeAge(newest)} <span className="muted">({formatUtc(newest)})</span></>}</dd></div>
       <div><dt><FileIcon size={18} />Files</dt><dd>{members ? total.toLocaleString() : "—"}</dd></div>
       <div><dt><DatabaseIcon size={18} />Total size</dt><dd>{size ?? "Unknown"}</dd></div>
@@ -358,7 +365,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
     </div>}
     {set.content_type === "archives" && members?.[0] && <ArchivePasswords client={client} fileId={members[0].file_id} />}
     {set.matching_count != null && <p className="muted">{set.matching_count} of {set.eligible_count} files match your filters</p>}
-    {set.eligible_count != null && set.eligible_count > 0 && <progress value={set.matching_count} max={set.eligible_count} aria-label="Share of files that match your filters" />}
+    {set.eligible_count != null && set.eligible_count > 0 && <ProgressBar value={set.matching_count} max={set.eligible_count} state="done" label="Share of files that match your filters" />}
     <div className="row-inline"><button type="button" onClick={() => onBrowseSet(id)}><FolderIcon size={16} />Show as files</button>
       <button type="button" disabled={busy} onClick={() => run(async () => {
         const existing = (await client.listBookmarks()).bookmarks.some(b => b.target_kind === "set" && b.target_id === id);
@@ -382,19 +389,19 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
         <ol className="member-list">{ordered.map((m, i) => <li className="row-inline" key={m.membership_id}>
           <label><input type="checkbox" checked={split.includes(m.file_id)} onChange={e =>
             setSplit(e.target.checked ? [...split, m.file_id] : split.filter(fid => fid !== m.file_id))} /> {fileName(m)}</label>
-          <button type="button" disabled={!i} aria-label={`Move ${fileName(m)} up`} onClick={() => move(i, -1)}>Up</button>
-          <button type="button" disabled={i === ordered.length - 1} aria-label={`Move ${fileName(m)} down`} onClick={() => move(i, 1)}>Down</button>
+          <button type="button" disabled={!i} {...off(!i && "Already at the top")} aria-label={`Move ${fileName(m)} up`} onClick={() => move(i, -1)}>Up</button>
+          <button type="button" disabled={i === ordered.length - 1} {...off(i === ordered.length - 1 && "Already at the bottom")} aria-label={`Move ${fileName(m)} down`} onClick={() => move(i, 1)}>Down</button>
           <ConfirmButton ariaLabel={`Remove ${fileName(m)} from the set`} label="Remove" variant="quiet" confirmLabel="Remove" target={JSON.stringify([id, m.file_id])}
             description={`Remove ${fileName(m)} from ${name}? The file stays in the catalog.`}
             onConfirm={() => edit(async () => { await client.rejectSetMember(id, m.file_id); refreshMembers(); })} />
         </li>)}</ol>
-        <button type="button" disabled={!draft} onClick={() => setDraft(null)}>Discard order</button>
-        <button type="button" disabled={!draft} onClick={() => edit(async () => {
+        <button type="button" disabled={!draft} {...off(!draft && "The order was not changed")} onClick={() => setDraft(null)}>Discard order</button>
+        <button type="button" disabled={!draft} {...off(!draft && "The order was not changed")} onClick={() => edit(async () => {
           await client.reorderSetMembers(id, ordered.map(m => m.file_id)); onStatus("Saved order for " + name); refreshMembers();
         })}>Save order</button>
         <label>Name of the new set (optional) <input value={splitTitle} onChange={e => setSplitTitle(e.target.value)} /></label>
         <ConfirmButton variant="default" label="Move ticked files to a new set" confirmLabel="Split set" target={JSON.stringify([id, split, splitTitle])}
-          disabled={!split.length} description={`Move ${plural(split.length, "file")} from ${name} to ${splitTitle.trim() || "a new set"}?`}
+          disabled={!split.length} why={!split.length && "Tick files in the list first"} description={`Move ${plural(split.length, "file")} from ${name} to ${splitTitle.trim() || "a new set"}?`}
           onConfirm={() => edit(async () => {
             const r = await client.splitSet(id, split, splitTitle.trim() || undefined);
             onStatus("Created the new set."); refreshMembers(); if (mounted.current) onInspectSet(r.set_id);
@@ -404,7 +411,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
       <legend className="visually-hidden">Name, tag and locks</legend>
       <label>Name <input value={title} onChange={e => setTitle(e.target.value)} /></label>
       <label>Tag <input value={tag} onChange={e => setTag(e.target.value)} /></label>
-      <button type="button" disabled={!titleDirty && !tagDirty} onClick={() => edit(async () => {
+      <button type="button" disabled={!titleDirty && !tagDirty} {...off(!titleDirty && !tagDirty && UNCHANGED)} onClick={() => edit(async () => {
         await client.lockSet(id, { ...(titleDirty && { title: title.trim() || null }),
           ...(tagDirty && { set_tag: tag.trim() || null }) });
         setTitle(null); setTag(null);

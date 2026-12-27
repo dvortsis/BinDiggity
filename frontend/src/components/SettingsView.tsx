@@ -16,6 +16,7 @@ import { StorageBackupPanel } from "./StorageBackupPanel";
 import { DARK_THEMES, LIGHT_THEMES, LIMIT_FIELDS, RESOURCE_PROFILES, ThemeSwatch, humanizeKey, switchLabel } from "./ThemesSettings";
 import { useOperation } from "./FileDetails";
 import { inventoryResponse, ReadStatus, SectionTabs, useResource } from "./WorkspacePanels";
+import { off } from "./tip";
 
 const tabs = ["Appearance", "Browsing", "Providers", "Automation", "Storage", "Shortcuts"] as const;
 export type SettingsTab = typeof tabs[number];
@@ -78,7 +79,7 @@ function ProfileForm({ confirmed, save }: {
     return /^\d+$/.test(limits[key]) && Number.isSafeInteger(value) && value >= min && value <= max;
   });
   const changed = profile !== confirmed.profile_name || (profile === "custom" && LIMIT_FIELDS.some(({key}) => limits[key] !== String(confirmed.effective_limits[key])));
-  return <><p className="panel-lead">How much BinDiggity does at once. Pick what matters most to you now, or set the limits yourself.</p>
+  return <><p className="panel-lead">How much BinDiggity does at once.</p>
     <form onSubmit={e => {
       e.preventDefault();
       if (profile === "custom" && !valid) return;
@@ -100,7 +101,7 @@ function ProfileForm({ confirmed, save }: {
             aria-describedby={id} required value={limits[key]} onChange={e => setLimits({ ...limits, [key]: e.target.value })}/></label>
             <small id={id} className="muted">Allowed range: {min}–{max}</small></div>;
         })}
-        {changed && <button className="primary-btn" disabled={profile === "custom" && !valid}>Apply profile</button>}</fieldset></form>
+        {changed && <button className="primary-btn" disabled={profile === "custom" && !valid} {...off(profile === "custom" && !valid && "A limit is outside of its allowed range")}>Apply profile</button>}</fieldset></form>
     {profile !== "custom" && <dl className="stat-grid" aria-label="Limits now">{LIMIT_FIELDS.map(({key, label}) => <div className="stat-row" key={key}><dt>{label}</dt><dd>{confirmed.effective_limits[key].toLocaleString()}</dd></div>)}</dl>}
     {changed && profile !== "custom" && <p className="muted">These are the limits of the {humanizeKey(confirmed.profile_name).toLowerCase()} profile. They change when you apply.</p>}
     {op.error && <p role="alert">{op.error}</p>}</>;
@@ -110,7 +111,7 @@ function ProfileForm({ confirmed, save }: {
 const SWITCH_EFFECTS: Record<string, string> = {
   offline_mode: "Stops all contact with providers.",
   pause_all: "Pauses all jobs and watch checks.",
-  optional_automation: "Turns everything below on or off together, and automatic refresh and backups too.",
+  optional_automation: "The main switch for everything below, automatic refresh and backups.",
   auto_crawl: "Looks for new posts in the newsgroups you follow.",
   auto_prefetch: "Only when nothing you asked for is waiting.",
   auto_maintenance: "Checks the database and keeps it fast. Runs while no job is running.",
@@ -170,6 +171,15 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch, setT
       switchState={[...rows.values()].map(s => s.switch_key + s.enabled).join()} onSwitchesChanged={() => void switches.refresh()} onGroups={onGroups}/></div></div>;
 }
 
+/** Posts are read in ranges of article numbers. */
+const PROVIDER_COLUMNS = [
+  ["Posts found", "Posts in the catalog that this provider has"],
+  ["Open ranges", "Ranges of article numbers that are not read to their end yet"],
+  ["Ranges with errors", "Ranges that could not be read"],
+  ["Ranges cleaned up", "Ranges whose posts were removed from the catalog"],
+  ["Numbering periods", "One for each newsgroup, and another each time the provider starts to count its posts again"],
+] as const;
+
 type Providers = ReturnType<typeof useResource<{providers: ProviderDto[]}>>;
 function Providers({ client, providers, onProviderCreated, usageRevision }: {
   client: ApiClient; providers: Providers; onProviderCreated?: (id: string) => void; usageRevision?: number;
@@ -185,11 +195,10 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
     <AccountsPanel client={client} revision={JSON.stringify([usageRevision, providers.data?.providers])} />
     {(endpoints.size > 0 || stats.error) && <section className="panel"><div className="panel-heading"><h2>What each provider added</h2>
       <button className="icon-button" aria-label="Refresh activity" title="Refresh" disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} /></button></div>
-      <p className="panel-lead">Posts are read in ranges of article numbers. A range stays open until all of it is read.</p>
       <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
       {!endpoints.size && (stats.data || stats.error) && <p>Statistics unavailable.</p>}
       {!!endpoints.size && <div className="table-scroll"><table className="data-table" aria-label="Provider contribution"><thead><tr>
-        <th scope="col">Provider</th>{["Posts found", "Open ranges", "Ranges with errors", "Ranges cleaned up", "Numbering periods"].map(s => <th key={s} scope="col" className="numeric">{s}</th>)}
+        <th scope="col">Provider</th>{PROVIDER_COLUMNS.map(([name, meaning]) => <th key={name} scope="col" className="numeric" title={meaning}>{name}</th>)}
       </tr></thead><tbody>{[...endpoints.values()].map(p => {
         const s = records.get(p.endpoint_id);
         const values = s && [s.location_count, s.unscanned_or_partial_ranges, s.unresolved_ranges, s.pruned_ranges, s.epoch_count];

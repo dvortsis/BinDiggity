@@ -101,7 +101,7 @@ export function DeleteCategoryDialog({ client, label, target, senders = [], note
       ["Protected files kept", plan.skipped_protected_files], ["Downloaded copies", copies(plan.local_copies_count, plan.local_copies_bytes)],
       ["Sets changed", plan.affected_sets]]} />}
     text={<>This removes the matching files from the catalog, also hidden ones.{note && " " + note}</>}
-    action={<ConfirmButton label="Delete files" target={key} disabled={!!plan && !plan.eligible_files}
+    action={<ConfirmButton label="Delete files" target={key} disabled={!!plan && !plan.eligible_files} why={!!plan && !plan.eligible_files && "No file matches"}
       description={plan ? `Delete ${plural(plan.eligible_files, "file")}?` : `Delete all matching files${shown ? `, about ${shown.toLocaleString()},` : ""} before they are counted?` +
         (kept && ` Files that are ${kept} are kept.`) + (disk ? " Downloaded copies are deleted from disk and cannot be brought back." : "")}
       onConfirm={async () => {

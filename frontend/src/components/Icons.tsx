@@ -80,6 +80,7 @@ export const LayersIcon = icon("m10 2.5 7.5 4-7.5 4-7.5-4z M2.5 10l7.5 4 7.5-4 M
 export const CountsIcon = icon("M3 3v14 M3 5.5h12 M3 10h7.5 M3 14.5h4");
 export const TagIcon = icon("M2.5 3.5v6l8 8 7-7-8-8h-6z M6.5 6.5h.1");
 export const CalendarIcon = icon("M3 4.5h14v12.5H3z M3 8.5h14 M6.5 2.5v4 M13.5 2.5v4");
+export const PointerIcon = icon("M4 3l12.5 5.2-5.3 1.9-2 5.4z M11.3 10.2l4.7 4.8");
 export const ClockIcon = icon("M17.5 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z M10 5.5V10l3 2");
 export const DatabaseIcon = icon("M16 5c0 1.4-2.7 2.5-6 2.5S4 6.4 4 5s2.7-2.5 6-2.5S16 3.6 16 5z M4 5v10c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5V5 M4 10c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5");
 export const CheckCircleIcon = icon("M17.5 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z M6.5 10l2.5 2.5 4.5-5");

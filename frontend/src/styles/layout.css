@@ -301,7 +301,15 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
   .status-footer { flex-wrap: nowrap; }
   .footer-summary { flex-wrap: nowrap; }
 }
-@media (768px <= width < 1000px) { .footer-provider { max-width: 14rem; overflow: hidden; text-overflow: ellipsis; } }
+.footer-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* One line: the provider gives way first, then the downloads. The counts stay whole. */
+@media (min-width: 768px) {
+  .footer-summary { flex: 0 1 auto; }
+  .footer-summary::details-content { display: contents; }
+  .footer-summary > .footer-item { flex: 0 1 auto; min-width: 0; }
+  .footer-summary > .footer-provider { flex-shrink: 4; min-width: 6rem; }
+  .footer-summary > :is(.crawl-finds, .footer-compacting) { flex-shrink: 0; }
+}
 .footer-item { display: inline-flex; vertical-align: middle; align-items: center; gap: 7px; padding-inline: 14px; white-space: nowrap; }
 .footer-provider { padding-inline-start: 0; }
 .footer-item + .footer-item { border-inline-start: 1px solid var(--footer-border); }
@@ -320,7 +328,7 @@ main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-he
 /* Here it stands on a row of its own. */
 @media (768px <= width < 960px) { .crawl-finds.footer-item { padding-inline-start: 0; border: 0; } }
 .footer-switches { display: flex; gap: var(--space-2); }
-.footer-status { flex: 1 1 0; min-width: 0; color: var(--footer-muted); text-align: end; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.footer-status { flex: 1 1 8rem; min-width: 0; color: var(--footer-muted); text-align: end; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Shared section layouts */
 .section-columns {
@@ -370,11 +378,23 @@ a.tip-button:hover { background: var(--surface-alt); }
 @media (width >= 1280px) and (height <= 900px) {
   :root { --header-height: 60px; }
   .page-bar[data-fixed] { padding-block-start: var(--space-3); }
-  .page-bar[data-fixed] .page-heading p { display: none; }
+  .page-heading p { display: none; }
+  .page-bar .page-header { min-height: 40px; margin-block-end: var(--space-1); }
+  .section-tabs [role="tab"] { min-height: 40px; }
   .page-bar[data-fixed] .page-header { min-height: 40px; margin-block-end: var(--space-2); }
   .page-bar[data-fixed] .section-tabs [role="tab"] { min-height: 38px; padding-block: 6px; }
   .page-bar[data-fixed] .query-controls { margin-block: var(--space-2); }
   .status-footer { min-height: 34px; padding-block: 2px; }
+  /* The tabs of a page share the line of its title. Not when a notice or an error stands between them. */
+  .page-header h1 { font-size: 1.5rem; }
+  .page-bar + :is(.workspace-section, .groups-view) > .section-tabs:first-child {
+    width: fit-content;
+    max-width: calc(100% - 18rem);
+    margin-block: calc(-44px - var(--space-1)) 0;
+    margin-inline-start: 14.5rem;
+    border-block-end-color: transparent;
+  }
+  main[data-section="rules"] > .page-bar + .workspace-section > .section-tabs:first-child { max-width: calc(100% - 22rem); margin-inline-start: 18.5rem; }
 }
 
 /* One mascot is enough: while the rail shows it, the logo is only the name. Keep the skins in step with those that hide .rail-mascot. */

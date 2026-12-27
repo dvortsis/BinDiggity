@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useSyncExternalStore, type DialogHTMLAttributes, type MouseEvent } from "react";
+import { useEffect, useCallback, useLayoutEffect, useRef, useSyncExternalStore, type DialogHTMLAttributes, type MouseEvent } from "react";
 
 export function editableTarget(target: EventTarget | null) {
   return target instanceof Element && !!target.closest(
@@ -13,7 +13,7 @@ export function ignoreKey(event: KeyboardEvent, allowRepeat = false) {
 
 /** The open pop-up on top of the page: a menu, or the list of a drop-down that the page draws itself. */
 export function openPopover() {
-  const open = [":popover-open", "select:open"].filter(selector => window.CSS?.supports(`selector(${selector})`));
+  const open = [":popover-open:not(.tooltip)", "select:open"].filter(selector => window.CSS?.supports(`selector(${selector})`));
   return open.length ? document.querySelector(open.join(",")) : null;
 }
 
@@ -118,4 +118,20 @@ export function Modal({ onDismiss, onKeyDown, docked = false, keepTyped = true, 
     event.preventDefault();
     onDismiss();
   }} />;
+}
+
+/** Buttons that open and close something. */
+const OPENERS = "button:is([aria-expanded], [aria-haspopup], [popovertarget]), summary";
+/**
+ * Takes a double click on a button that opens something for one click, so that the second one does not close it again.
+ * Mount it once for the whole window.
+ */
+export function useSingleOpening() {
+  useEffect(() => {
+    const click = (event: globalThis.MouseEvent) => {
+      if (event.detail > 1 && event.target instanceof Element && event.target.closest(OPENERS)) { event.preventDefault(); event.stopPropagation(); }
+    };
+    document.addEventListener("click", click, true);
+    return () => document.removeEventListener("click", click, true);
+  }, []);
 }

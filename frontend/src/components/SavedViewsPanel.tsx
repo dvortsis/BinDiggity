@@ -10,6 +10,7 @@ import { describeSearch, type BrowseQuery } from "./BrowseQueryControls";
 import { filteredAst, watchInput, WatchesPanel } from "./WatchesPanel";
 import { humanizeKey } from "./ThemesSettings";
 import { VIEW_LABELS } from "./views";
+import { off } from "./tip";
 
 type SaveKind = "search" | "collection" | "watch";
 const SAVE_KINDS: Record<SaveKind, string> = {
@@ -56,6 +57,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   const blocked = kind === "watch" && query.ast.set_gate ? "Remove the set filter from the search first. A watch checks single files."
     : kind !== "search" && unnamed ? `Remove the chosen group from the search first. A ${kind} cannot look for it.` : "";
   const saveDisabled = op.busy || !title || !!blocked || (kind === "search" ? !searches.data : kind === "collection" && !scopes.data);
+  const saveWhy = blocked || !title && "Enter a name first";
 
   function load(json: string, phrase?: string | null, layout?: string, threadConfig?: string | null) {
     void op.run(async () => onLoad(readSavedQuery(json), layout === undefined || Object.hasOwn(VIEW_LABELS, layout) ? layout as Presentation | undefined : "grid", threadConfig ?? null, phrase ?? ""));
@@ -79,9 +81,9 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
           <label>Name<input disabled={op.busy} value={name} onChange={e => setName(e.target.value)} /></label>
           <label>Save as<select disabled={op.busy} value={kind} onChange={e => setKind(e.target.value as SaveKind)}>
             <option value="search">Saved search</option><option value="collection">Collection</option>{watching && <option value="watch">Watch</option>}</select></label>
-          {existingId !== undefined ? <ConfirmButton variant="default" label="Replace" target={kind + existingId} disabled={saveDisabled}
+          {existingId !== undefined ? <ConfirmButton variant="default" label="Replace" target={kind + existingId} disabled={saveDisabled} why={saveWhy}
             description={`Replace “${title}” with the current search?`} onConfirm={save} />
-            : <button type="submit" className="primary-btn" disabled={saveDisabled}>Save</button>}
+            : <button type="submit" className="primary-btn" disabled={saveDisabled} {...off(saveWhy)}>Save</button>}
           <small>{blocked || SAVE_KINDS[kind]}{kind === "search" && unnamed && " This leaves out the chosen group."}</small>
         </div>
         {kind === "watch" && <label className="check-row"><input type="checkbox" checked={existing} onChange={e => setExisting(e.target.checked)} />Also list files that match now</label>}
@@ -136,7 +138,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
         }}>
           <label>Name<input autoFocus value={editing.label} onChange={e => setEditing({ ...editing, label: e.target.value })} /></label>
           <label>Note<input value={editing.note ?? ""} onChange={e => setEditing({ ...editing, note: e.target.value })} /></label>
-          <button type="submit" className="primary-btn" disabled={op.busy || !editing.label.trim()}>Save</button>
+          <button type="submit" className="primary-btn" disabled={op.busy || !editing.label.trim()} {...off(!editing.label.trim() && "Enter a name first")}>Save</button>
           <button type="button" onClick={() => setEditing(null)}>Cancel</button></form>}
       </li>)}</ul></section></div>
     <div className="panel-column">

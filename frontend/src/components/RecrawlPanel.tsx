@@ -8,6 +8,8 @@ import { formatUtc } from "./format";
 import { CrawlSize, dayStart, wholeNumber } from "./GroupCrawl";
 import { RefreshIcon } from "./Icons";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
+import { ProgressBar } from "./ProgressBar";
+import { off } from "./tip";
 
 interface Props {
   client: ApiClient;
@@ -116,6 +118,7 @@ export function RecrawlPanel({ client, group, providers, unused, onJobChanged }:
             aria-describedby={problem ? id + "-problem" : undefined} onChange={e => change(() => setTo(e.target.value))} /></label>
         </>}
         <button type="button" className="primary-btn" aria-label={"Start recrawl of " + group.group_name} disabled={op.busy || !!problem || allBusy}
+          {...off(problem, allBusy && "A recrawl from each chosen provider is waiting or running")}
           onClick={start}>Start recrawl</button>
         <button type="button" disabled={op.busy} onClick={() => change(() => setOpen(false))}>Close</button>
       </div>}
@@ -134,7 +137,7 @@ function Coverage({ name, part }: { name: string; part?: ProviderCoverageDto }) 
     : `Last recrawl ${relativeAge(last.updated_at_utc)}${last.state === "succeeded" ? "" : `, ${last.state}`}`, finds].filter(Boolean).join(": ");
   return <>
     {part.listed > 0 ? <>
-      <progress value={part.read + part.removed} max={part.listed} aria-label={`Read from ${name}`} />
+      <ProgressBar value={part.read + part.removed} max={part.listed} state="done" label={`Read from ${name}`} />
       <p><b>{share(part.read, part.listed)}%</b> read: {part.read.toLocaleString()} of {part.listed.toLocaleString()} headers</p>
       {REST.some(([key]) => part[key] > 0) &&
         <p className="muted">{REST.filter(([key]) => part[key] > 0).map(([key, text]) => `${part[key].toLocaleString()} ${text}`).join(", ")}</p>}

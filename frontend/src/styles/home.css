@@ -115,7 +115,7 @@
 .crawl-note { margin-block: var(--space-2) 0; color: var(--muted); }
 .crawl-note > b { white-space: nowrap; color: var(--danger); font-weight: 600; }
 .crawl-bar { display: flex; align-items: center; gap: 10px; min-width: 0; font-variant-numeric: tabular-nums; }
-.crawl-bar > progress { flex: 1; min-width: 0; width: 100%; accent-color: var(--accent); }
+.crawl-bar > .progress { flex: 1; }
 .crawl-bar > span { flex: none; min-width: 2.4rem; text-align: end; font-weight: 650; }
 .crawl-line > .speed-line { display: block; width: 100%; max-width: 136px; height: 34px; margin: 4px 0 0; color: var(--crawl-line); }
 .crawl-line > .speed-line circle { stroke: var(--surface); }

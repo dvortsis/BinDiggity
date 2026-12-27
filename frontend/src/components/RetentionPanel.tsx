@@ -4,6 +4,9 @@ import type { NewsgroupDto, RetentionHold, RetentionPlanDto, RetentionRuleDto } 
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatUtc } from "./format";
 import { ReadStatus, useResource } from "./WorkspacePanels";
+import { GroupName } from "./GroupName";
+import { off } from "./tip";
+import { CheckIcon } from "./Icons";
 
 const REFRESH_MS = 15_000;
 const MAX_DAYS = 36_500;
@@ -25,6 +28,11 @@ function lastRun(rule: RetentionRuleDto): string {
   if (rule.last_run_utc === null) return "Not finished yet";
   const kept = rule.last_kept_files ? `, ${files(rule.last_kept_files)} kept` : "";
   return `Last cleaned ${formatUtc(rule.last_run_utc)}: ${files(rule.last_removed_files)} removed${kept}`;
+}
+
+/** What a removal of old posts leaves alone. */
+export function Kept({ kinds }: { kinds: readonly string[] }) {
+  return <p className="kept"><strong>Always stays:</strong>{kinds.map(kind => <span key={kind} className="tag"><CheckIcon size={14} />{kind}</span>)}</p>;
 }
 
 /** Automatic removal of old posts, by newsgroup. Off until the user confirms a limit. */
@@ -49,11 +57,12 @@ export function RetentionPanel({ client, groups, reusable = 0 }: {
 
   return <section className="panel" aria-labelledby={ids + "title"}>
     <h2 id={ids + "title"}>Remove old posts automatically</h2>
-    <p id={ids + "about"} className="panel-lead">Once a day, posts older than a newsgroup's limit are removed. Downloaded, bookmarked, protected and queued files stay. So do posts without a date, and posts that another newsgroup still keeps.</p>
+    <div id={ids + "about"}><p className="panel-lead">Once a day, posts older than a newsgroup's limit are removed.</p>
+      <Kept kinds={["Downloaded", "Bookmarked", "Protected", "Queued", "Without a date", "Kept by another newsgroup"]} /></div>
     <ReadStatus {...retention} loading={!data && !retention.error} retry={refresh} />
     {data?.hold && (data.rules.length > 0 || preview) && <p role="status">{HOLDS[data.hold]}</p>}
     {data && (data.rules.length ? <ul className="member-list schedule-list">{data.rules.map(rule => <li key={rule.group_id}>
-      <span><strong>{rule.group_name}</strong><small>Keeps {days(rule.keep_days)}. {lastRun(rule)}</small></span>
+      <span><strong><GroupName name={rule.group_name} /></strong><small>Keeps {days(rule.keep_days)}. {lastRun(rule)}</small></span>
       <span className="row-actions">
         <button type="button" disabled={op.busy} aria-label={`Change cleanup of ${rule.group_name}`}
           onClick={() => change(() => { setGroupId(rule.group_id); setKeep(String(rule.keep_days)); })}>Change</button>
@@ -75,7 +84,7 @@ export function RetentionPanel({ client, groups, reusable = 0 }: {
         <label>Keep posts for (days) <input type="number" min={1} max={MAX_DAYS} step={1} disabled={op.busy} value={keep}
           aria-invalid={!valid || undefined} aria-describedby={valid ? undefined : ids + "error"}
           onChange={e => change(() => setKeep(e.target.value))} /></label>
-        {!preview && <button disabled={op.busy || !group || !valid}>Preview</button>}
+        {!preview && <button disabled={op.busy || !group || !valid} {...off(!group ? "Choose a newsgroup first" : !valid && "Enter a whole number of days first")}>Preview</button>}
       </div>
       {!valid && <p id={ids + "error"} role="alert">Enter a whole number from 1 through 36,500 days.</p>}
     </form>

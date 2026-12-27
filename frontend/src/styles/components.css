@@ -271,7 +271,7 @@ button.link-button:not(:disabled):hover { background: transparent; text-decorati
 .app-dialog > p { margin-block: 0 var(--space-3); }
 .app-dialog fieldset { display: grid; gap: var(--space-3); margin: 0 0 var(--space-3); padding: 0; border: 0; }
 .app-dialog legend { padding: 0; font-weight: 600; }
-.preview-dialog::backdrop, .media-viewer::backdrop, .command-palette::backdrop, .app-dialog::backdrop { background: rgb(8 10 20 / 78%); backdrop-filter: blur(3px); }
+.preview-dialog::backdrop, .media-viewer::backdrop, .command-palette::backdrop, .app-dialog::backdrop { background: rgb(8 10 20 / 80%); }
 .preview-dialog header, .media-viewer header { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); }
 .media-viewer { width: min(1200px, 95vw); padding: var(--space-4); }
 .preview-dialog :is(img, video), .media-stage :is(img, video) {
@@ -361,3 +361,55 @@ fieldset { min-width: 0; }
 
 .inventory-row > .badge { flex: none; }
 .inventory-row > .badge + small { margin-inline-start: auto; }
+
+/* ============ Progress ============
+   The bar is drawn here, and the element of the browser lies over it unseen for screen readers. Every state has a pattern of its own,
+   so that none depends on its color. Only work that goes on moves. */
+.progress { --bar: linear-gradient(var(--accent), var(--accent)); position: relative; display: block; min-width: 0; width: 100%; height: 6px; overflow: hidden; border-radius: 999px; background: color-mix(in srgb, var(--text) 13%, var(--surface)); }
+.progress > progress { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }
+.progress-fill { position: absolute; inset: 0 auto 0 0; width: var(--done); min-width: 3px; overflow: hidden; border-radius: inherit; background: var(--bar); transition: width .6s linear; }
+.progress-fill[data-empty] { visibility: hidden; }
+.progress[data-state="active"] > .progress-fill::after {
+  content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgb(255 255 255 / 55%), transparent) no-repeat 0 0 / 60px 100%;
+  background-position: 0 0; width: 60px; animation: progress-sheen 2s linear infinite;
+}
+/* How much there is to do is not known yet. */
+.progress[data-state="active"]:not(:has(> .progress-fill))::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 30%; border-radius: inherit; background: var(--bar); animation: tray 1.6s ease-in-out infinite alternate; }
+.progress[data-state="waiting"] > .progress-fill { opacity: .6; }
+.progress[data-state="paused"] { --bar: repeating-linear-gradient(-45deg, var(--warning) 0 5px, color-mix(in srgb, var(--warning) 45%, var(--surface)) 5px 10px); }
+.progress:is([data-state="stopped"], [data-state="done"]) { --bar: linear-gradient(color-mix(in srgb, var(--accent) 72%, var(--surface)), color-mix(in srgb, var(--accent) 72%, var(--surface))); }
+.progress[data-state="stopped"] > .progress-fill { border-inline-end: 2px solid var(--text); border-start-end-radius: 0; border-end-end-radius: 0; }
+.progress[data-state="stalled"] { --bar: repeating-linear-gradient(90deg, var(--warning) 0 4px, transparent 4px 7px); }
+.progress[data-state="failed"] { --bar: linear-gradient(var(--danger), var(--danger)); }
+.progress[data-away] *::after, .progress[data-away]::after { animation-play-state: paused !important; }
+@keyframes progress-sheen { from { transform: translateX(-60px); } to { transform: translateX(var(--sheen, 480px)); } }
+/* A small sign beside a line of text that something is being fetched. */
+.busy-bars { display: inline-flex; align-items: end; gap: 2px; flex: none; width: 14px; height: 14px; }
+.busy-bars > i { flex: 1; height: 100%; border-radius: 1px; background: currentColor; transform: scaleY(.35); transform-origin: bottom; animation: busy-bars .9s ease-in-out infinite alternate; }
+.busy-bars > i:nth-child(2) { animation-delay: -.6s; }
+.busy-bars > i:nth-child(3) { animation-delay: -.3s; }
+@keyframes busy-bars { to { transform: scaleY(1); } }
+@media (prefers-reduced-motion: reduce) {
+  .progress *::after, .progress::after, .busy-bars > i { animation: none !important; }
+  .progress[data-state="active"] > .progress-fill::after { content: none; }
+  .progress-fill { transition: none; }
+  .busy-bars > i:nth-child(odd) { transform: scaleY(.7); }
+}
+@media (forced-colors: active) {
+  .progress { border: 1px solid CanvasText; }
+  .progress-fill { background: Highlight; forced-color-adjust: none; }
+}
+
+/* ============ Tooltips ============ */
+.tooltip {
+  position: fixed; inset: auto; margin: 0; z-index: 1000; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; width: max-content; max-width: min(28rem, calc(100vw - 16px)); padding: 7px 11px;
+  border: 1px solid var(--border); border-radius: min(var(--control-radius), 10px); background: var(--surface); color: var(--text); box-shadow: 0 6px 22px rgb(0 0 0 / 26%);
+  font: 500 .8125rem/1.4 var(--font-body, inherit); text-align: start; text-transform: none; letter-spacing: normal; white-space: normal; overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+.tooltip > span:first-child:not(.tooltip-row):not(:only-child) { font-weight: 650; }
+.tooltip > span:not(:first-child, .tooltip-row) { color: var(--muted); }
+.tooltip-row { display: grid; grid-template-columns: minmax(0, auto) minmax(0, max-content); justify-content: space-between; gap: var(--space-4); }
+.tooltip-row > span { color: var(--muted); }
+.tooltip-row > b { font-weight: 600; text-align: end; }
+@media (prefers-reduced-motion: no-preference) { .tooltip { animation: tooltip-in .1s ease-out; } }
+@keyframes tooltip-in { from { opacity: 0; } }

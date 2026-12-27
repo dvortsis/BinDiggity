@@ -9,6 +9,9 @@ import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, DockIcon, ExternalIcon, M
 import { editableTarget, ignoreKey, Modal } from "./interaction";
 import { useItemMenus } from "./itemMenus";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
+import { off } from "./tip";
+
+const AT_FIRST = "This is the first file", AT_LAST = "This is the last file";
 
 export const SLIDESHOW_INTERVAL_MS = 4000;
 
@@ -182,9 +185,11 @@ function Viewer(props: MediaViewerDialogProps) {
     }
     props.onUnavailable(id);
   };
+  const atFirst = index === 0 && end !== "loop";
+  const atLast = index === sequence.length - 1 && end !== "loop" && !(nextSet && end === "next_set");
   const fileMenu = (e: React.MouseEvent) => menus.file(e, file, { sequence, setId, opened: true, onUnavailable: unavailable, extra: [
-    sequence.length > 1 && { label: "Next", hint: "→", icon: ChevronRightIcon, disabled: loading || (index === sequence.length - 1 && end !== "loop" && !(nextSet && end === "next_set")), run: () => step(1, true) },
-    sequence.length > 1 && { label: "Previous", hint: "←", icon: ChevronLeftIcon, disabled: loading || (index === 0 && end !== "loop"), run: () => step(-1, true) },
+    sequence.length > 1 && { label: "Next", hint: "→", icon: ChevronRightIcon, disabled: loading || atLast, why: atLast && AT_LAST, run: () => step(1, true) },
+    sequence.length > 1 && { label: "Previous", hint: "←", icon: ChevronLeftIcon, disabled: loading || atFirst, why: atFirst && AT_FIRST, run: () => step(-1, true) },
     fullscreen.supported && { label: fullscreen.active ? "Exit full screen" : "Full screen", hint: "F", icon: fullscreen.active ? MinimizeIcon : MaximizeIcon, run: toggleFullscreen },
     !!props.onDockedChange && !fullscreen.active && { label: docked ? "Expand" : "Dock in the corner", hint: "D", icon: DockIcon, run: () => props.onDockedChange?.(!docked) },
     !!props.onDetach && canDetach() && { label: "Move to a separate window", icon: ExternalIcon, disabled: detaching, run: detach },
@@ -195,9 +200,9 @@ function Viewer(props: MediaViewerDialogProps) {
   const content = <div className="viewer-body" ref={body} data-fullscreen={fullscreen.active || undefined} onContextMenu={fileMenu}>
     <header><h2 id="viewer-title" title={fileName(file)}>{fileName(file)}</h2>
       {(sequence.length > 1 || nextSet) && <div className="viewer-nav">
-        <button type="button" className="icon-button" title="Previous (←)" aria-label="Previous" disabled={loading || (index === 0 && end !== "loop")} onClick={() => step(-1, true)}><ChevronLeftIcon /></button>
+        <button type="button" className="icon-button" title="Previous (←)" aria-label="Previous" disabled={loading || atFirst} {...off(atFirst && AT_FIRST)} onClick={() => step(-1, true)}><ChevronLeftIcon /></button>
         <span aria-live="polite">{index + 1} of {sequence.length}</span>
-        <button type="button" className="icon-button" title="Next (→)" aria-label="Next" disabled={loading || (index === sequence.length - 1 && end !== "loop" && !(nextSet && end === "next_set"))}
+        <button type="button" className="icon-button" title="Next (→)" aria-label="Next" disabled={loading || atLast} {...off(atLast && AT_LAST)}
           onClick={() => step(1, true)}><ChevronRightIcon /></button>
         {isMedia(file) && <><button type="button" className="icon-button" title={playing ? "Stop slideshow" : "Start slideshow"} aria-label={playing ? "Stop slideshow" : "Start slideshow"}
           aria-pressed={playing} onClick={() => playing ? stop() : setPlaying(true)}><SlideshowIcon /><span className="wide-label">{playing ? "Stop slideshow" : "Slideshow"}</span></button>

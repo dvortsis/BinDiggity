@@ -17,6 +17,7 @@ import { useLiveRefresh } from "./liveRefresh";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { Skeleton } from "./Skeleton";
 import { groupingText, Working } from "./Working";
+import { ValueName } from "./GroupName";
 
 const dimensions: Record<FacetDimension, string> = {
   sender: "Sender", subject_pattern: "Subject up to number", subject_start: "Subject, first two words", file_pattern: "File pattern", group_name: "Newsgroup", date_day: "Date", date_month: "Month",
@@ -252,7 +253,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
       {bucket.predicate && <input type="checkbox" aria-label={"Select " + bucket.label} checked={checked.includes(bucket)}
         onChange={e => setChecked(e.target.checked ? [...checked, bucket] : checked.filter(b => b !== bucket))} />}
       {bucket.predicate || (pattern && bucket.value) ? <button type="button" className="link-button" data-menu-label="Show only these" title={bucket.label} aria-label={bucket.label} onClick={() => showOnly(bucket)}>
-        {dimension === "sender" ? senderName(bucket.label) : bucket.label}</button> : <span>{bucket.label}</span>}
+        {dimension === "sender" ? senderName(bucket.label) : <ValueName>{bucket.label}</ValueName>}</button> : <span><ValueName>{bucket.label}</ValueName></span>}
       <span className="item-count">{filesInGroup(bucket.file_count, pending)}</span>
       <span className="item-size">{!pending && totalSize(bucket)}</span>
       {(bucket.predicate || (pattern && bucket.value)) && <CategoryActions {...props} {...(bucket.predicate ? note : {})} predicates={bucket.predicate ? [bucket.predicate] : []} senders={sendersOf([bucket])} label={bucket.label}

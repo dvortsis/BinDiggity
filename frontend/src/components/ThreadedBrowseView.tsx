@@ -27,6 +27,7 @@ import { useBriefly } from "./Skeleton";
 import { groupingText, readingText, useSince, Working, WorkingBar } from "./Working";
 import { appendNodes, branchId, openPages, pathKey, segment, treeRows, updateNodes, type BranchRow, type FileRow, type TreePages, type TreeRow } from "./threadRows";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
+import { off } from "./tip";
 
 const labels: Record<ThreadGroupKey, string> = { group_name: "Group", content_type: "File type", extension: "Extension",
   sender: "Sender", release_set: "Set", subject_pattern: "Subject up to number", subject_start: "Subject, first two words", file_pattern: "File pattern", date_day: "Date", date_month: "Month",
@@ -86,13 +87,13 @@ function Pipeline({ levels, change }: { levels: ThreadLevelSpec[]; change: (leve
         <select aria-label={name + " sort direction"} value={level.direction} onChange={e => update(index, { direction: e.target.value as ThreadLevelSpec["direction"] })}>
           <option value="asc">{sorts[level.sort_by].asc}</option><option value="desc">{sorts[level.sort_by].desc}</option></select>
         <span className="sort-actions">
-          <button type="button" className="icon-button" aria-label={"Move " + name + " up"} disabled={!index} onClick={() => move(index, index - 1)}><ChevronUpIcon size={16} /></button>
-          <button type="button" className="icon-button" aria-label={"Move " + name + " down"} disabled={index === levels.length - 1} onClick={() => move(index, index + 1)}><ChevronDownIcon size={16} /></button>
-          <button type="button" className="icon-button" aria-label={"Remove " + name} disabled={levels.length === 1} onClick={() => change(levels.filter((_, i) => i !== index))}><CloseIcon size={16} /></button>
+          <button type="button" className="icon-button" aria-label={"Move " + name + " up"} disabled={!index} {...off(!index && "Already at the top")} onClick={() => move(index, index - 1)}><ChevronUpIcon size={16} /></button>
+          <button type="button" className="icon-button" aria-label={"Move " + name + " down"} disabled={index === levels.length - 1} {...off(index === levels.length - 1 && "Already at the bottom")} onClick={() => move(index, index + 1)}><ChevronDownIcon size={16} /></button>
+          <button type="button" className="icon-button" aria-label={"Remove " + name} disabled={levels.length === 1} {...off(levels.length === 1 && "At least one level is needed")} onClick={() => change(levels.filter((_, i) => i !== index))}><CloseIcon size={16} /></button>
         </span>
       </li>;
     })}</ol>
-    <div className="level-editor-foot"><select aria-label="Add level" value="" disabled={levels.length >= 6} onChange={e => change([...levels, levelFor(e.target.value as ThreadGroupKey)])}>
+    <div className="level-editor-foot"><select aria-label="Add level" value="" disabled={levels.length >= 6} {...off(levels.length >= 6 && "At most 6 levels")} onChange={e => change([...levels, levelFor(e.target.value as ThreadGroupKey)])}>
       <option value="" disabled>Add a level…</option>{THREAD_GROUP_KEYS.map(key =>
         <option key={key} value={key} disabled={levels.some(l => l.key === key)}>{labels[key]}</option>)}</select>
     <select aria-label="Thread preset" value="" onChange={e => change(presets[Number(e.target.value)][1].map(levelFor))}>
