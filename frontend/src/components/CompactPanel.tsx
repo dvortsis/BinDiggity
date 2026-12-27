@@ -6,6 +6,7 @@ import { formatBytes } from "./format";
 import { useResource } from "./WorkspacePanels";
 import { Skeleton } from "./Skeleton";
 import { ProgressBar } from "./ProgressBar";
+import { off } from "./tip";
 
 const POLL_MS = 1500;
 const PHASES: Record<CompactProgressDto["phase"], string> = {
@@ -83,7 +84,7 @@ export function CompactPanel({ client, freeSpace, onFinished }: {
   return <section className="panel" aria-labelledby="compact-heading"
     onFocus={() => { hadFocus.current = true; }} onBlur={(e) => { if (e.relatedTarget) hadFocus.current = e.currentTarget.contains(e.relatedTarget); }}>
     <h2 id="compact-heading" ref={heading} tabIndex={-1}>Give space back to the disk</h2>
-    <p className="panel-lead">After old posts are removed, the catalog keeps the space for new posts. Compacting gives it back to the disk.</p>
+    <p className="panel-lead">Compacting frees the space that removed posts left inside the catalog.</p>
     {data && !running && <dl className="stat-grid compact-stats" aria-label="Compacting the catalog">
       <dt>Catalog now</dt><dd>{formatBytes(data.plan.catalog_bytes)}</dd>
       <dt>Given back</dt><dd>{formatBytes(data.plan.reclaimable_bytes)}</dd>
@@ -95,11 +96,12 @@ export function CompactPanel({ client, freeSpace, onFinished }: {
       <ProgressBar value={running.percent} label="Compacting the catalog" />
       <small>Crawls, downloads and changes wait. Browsing keeps working.</small>
       <div className="form-actions">
-        <button type="button" disabled={running.cancelling || cancelling || running.phase === "switching"} onClick={() => void cancel()}>Cancel</button>
+        <button type="button" disabled={running.cancelling || cancelling || running.phase === "switching"}
+          {...off(running.cancelling || cancelling ? "It is being cancelled" : running.phase === "switching" && "The last step cannot be interrupted")} onClick={() => void cancel()}>Cancel</button>
       </div>
     </div>}
     {data && !running && <div className="form-actions compact-actions">
-      <ConfirmButton label="Compact catalog" confirmLabel="Compact" variant="default" target="compact" disabled={!!reason}
+      <ConfirmButton label="Compact catalog" confirmLabel="Compact" variant="default" target="compact" disabled={!!reason} why={reason}
         description={`Compact the catalog? Crawls, downloads and changes pause for ${minutes(data.plan.estimated_seconds)}. Browsing keeps working.`}
         onConfirm={async () => { setError(""); setData(await client.startCompact()); }} />
       {reason && <span className="muted">{reason}</span>}

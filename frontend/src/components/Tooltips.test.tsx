@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useSingleOpening } from "./interaction";
 import { ProgressBar, progressOf } from "./ProgressBar";
-import { tip } from "./tip";
+import { off, tip } from "./tip";
 import { Tooltips } from "./Tooltips";
 
 let host: HTMLElement, root: Root;
@@ -92,6 +92,32 @@ it("follows a title that changes or goes away, and says nothing that is there to
   point(button);
   wait(500);
   expect(tooltip()).toBeNull();
+});
+
+it("says why a control is off, until it can be used", async () => {
+  const draw = (disabled: boolean, reason: string | false, title?: string) => act(() => root.render(<><Tooltips />
+    <button type="button" title={title} disabled={disabled} {...off(false, reason)}>Save</button><p>Elsewhere</p></>));
+  const lines = () => Array.from(tooltip()!.children, line => line.textContent);
+  draw(true, "Enter a name first", "Keeps this search");
+  const button = host.querySelector("button")!;
+  expect(button.getAttribute("aria-description")).toBe("Enter a name first");
+  point(button);
+  wait(500);
+  expect(lines()).toEqual(["Keeps this search", "Enter a name first"]);
+  draw(false, false, "Keeps this search");
+  await act(async () => { await Promise.resolve(); });
+  expect(lines()).toEqual(["Keeps this search"]);
+  // Without a reason of its own it waits for something, and nothing is left behind on it afterwards.
+  draw(true, false);
+  await act(async () => { await Promise.resolve(); });
+  point(host.querySelector("p")!);
+  wait(200);
+  point(button);
+  wait(500);
+  expect(lines()).toEqual(["Something is still loading or being saved"]);
+  point(host.querySelector("p")!);
+  wait(200);
+  expect(button.hasAttribute("title")).toBe(false);
 });
 
 it("moves a bar only while work goes on", () => {

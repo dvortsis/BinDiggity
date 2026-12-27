@@ -3,6 +3,7 @@ import type { ApiClient } from "../api";
 import type { DecimalId, NzbDocument, NzbExportDto, NzbExportReportDto, SupplementalProposalDto } from "../contracts";
 import { useOperation } from "./FileDetails";
 import { formatBytes } from "./format";
+import { off } from "./tip";
 
 /** Above this, an NZB is sent and saved as a file instead of being shown as text. */
 const MAX_SHOWN_XML = 1024 * 1024;
@@ -98,7 +99,7 @@ export function SupplementalNzb({ client, jobId, nzb, disabled, onAttached }: {
   const proposal = review && review.nzb === nzb && review.jobId === jobId ? review.proposal : null;
   const empty = typeof nzb === "string" && !nzb.trim();
   return <div className="supplemental-nzb">
-    <button type="button" disabled={disabled || op.busy || empty} onClick={() => op.run(async () => {
+    <button type="button" disabled={disabled || op.busy || empty} {...off(empty && "Choose an NZB file first")} onClick={() => op.run(async () => {
       const found = await client.previewSupplementalNzb(jobId, nzb);
       if (latest.current.nzb === nzb && latest.current.jobId === jobId) setReview({ nzb, jobId, proposal: found });
     })}>Check this NZB</button>

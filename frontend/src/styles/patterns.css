@@ -128,6 +128,17 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 /* A short fact with an icon, quieter than a state. */
 .tag { display: inline-flex; align-items: center; gap: 5px; min-width: 0; color: var(--muted); font-size: .8125rem; white-space: nowrap; }
 .tag > svg { flex: none; }
+/* What is left alone, each with a check. */
+.panel .kept { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--space-3); font-size: .875rem; }
+.kept > strong { font-weight: 600; }
+.kept > .tag { margin: 0; }
+.kept > .tag > svg { color: var(--success); }
+/* Details behind an (i), see Hint. */
+.hint-heading { display: flex; align-items: center; gap: var(--space-1); }
+.hint { display: inline-flex; font-weight: 400; }
+.hint-button { display: grid; place-items: center; width: 28px; height: 28px; min-height: 28px; padding: 0; border-color: transparent; border-radius: 50%; background: transparent; color: var(--muted); }
+.hint-button:not(:disabled):hover { background: var(--surface-alt); color: var(--text); }
+.browse-popover.hint-popover { gap: var(--space-2); padding: var(--space-3) var(--space-4); font-family: var(--font-sans); font-size: .875rem; letter-spacing: normal; text-transform: none; }
 .tag + .tag { margin-inline-start: var(--space-1); }
 /* Your newsgroups. One grid for the whole list, so that states, files and buttons line up from row to row. */
 .group-list > .group-item:is(li) { padding: 0; }
@@ -181,6 +192,8 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-line > .meter > :is(.meter-name, .meter-count) { display: none; }
 .group-line > .meter > :is(.progress, .meter-share) { grid-area: auto; }
 .group-line > .meter:only-child { grid-column: 1 / -1; }
+/* Two and two, and not three and one. */
+@container canvas (44rem <= width < 66rem) { .group-main > .group-files { grid-template-columns: repeat(2, minmax(0, 6.5rem)); } }
 @container canvas (width < 60rem) { .group-files b { font-size: .875rem; } .group-files > li { column-gap: 4px; } }
 @container canvas (width >= 44rem) {
   .group-main { grid-template: auto 1fr / minmax(0, 1fr) minmax(0, 17rem) auto; }
@@ -218,6 +231,27 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .queue-filters > .segmented-control { min-width: 0; }
 .queue-filters > .toolbar-end { flex-wrap: wrap; }
 @container canvas (width < 80rem) { .groups-view .queue-filters > .toolbar-end { margin-inline-start: 0; } }
+/* A short window shows the filters of the groups in one line. */
+@media (width >= 1280px) and (height <= 900px) {
+  .groups-view .queue-filters { margin-block-end: var(--space-1); }
+  @container canvas (width >= 58rem) {
+    .groups-view .queue-filters { flex-wrap: nowrap; gap: var(--space-2); }
+    .groups-view .queue-filters > .segmented-control { flex: none; }
+    .groups-view .queue-filters > .segmented-control button { padding-inline: 8px; }
+    .groups-view .queue-filters > .toolbar-end { flex: 1 1 0; flex-wrap: nowrap; justify-content: flex-end; min-width: 0; margin-inline-start: auto; }
+    .groups-view .queue-filters .group-search { flex: 1 1 6rem; min-width: 5rem; }
+    .groups-view .order-button { width: 36px; padding: 0; }
+    .groups-view .order-button > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  }
+  /* The choice says what it is for, except in "At once". */
+  @container canvas (58rem <= width < 72rem) {
+    .groups-view .queue-filters { gap: 6px; }
+    .groups-view .queue-filters .toolbar-end { gap: 6px; }
+    .groups-view .queue-filters > .segmented-control button { padding-inline: 6px; font-size: .875rem; }
+    .groups-view .queue-filters .tab-count { margin-inline-start: 4px; }
+    .groups-view .queue-filters .pill-select:nth-of-type(-n + 2) > .pill-label { display: none; }
+  }
+}
 .queue-filters .group-search { flex: 1 1 11rem; max-width: 16rem; margin: 0; }
 @container canvas (width < 48rem) {
   .queue-filters > .segmented-control { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; }

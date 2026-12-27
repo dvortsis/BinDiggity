@@ -5,6 +5,7 @@ import { CheckIcon, ChevronRightIcon } from "./Icons";
 import { Modal, restoreFocus } from "./interaction";
 import { linkEntries, selectionEntry, textField, textFieldEntries } from "./editMenu";
 import { rowEntries } from "./rowEntries";
+import { off } from "./tip";
 
 export interface Question {
   title: string;
@@ -21,6 +22,8 @@ export interface MenuAction {
   hint?: string;
   danger?: boolean;
   disabled?: boolean;
+  /** Why it is off. */
+  why?: string | false;
   /** Present for an entry that is on or off. */
   checked?: boolean;
   /** Asks this first, and runs the question's action in place of `run`. */
@@ -281,7 +284,7 @@ function MenuList({ label, entries, at, focusFirst, onChoose, onClose, onLeave }
       return <Fragment key={index}><button type="button" data-index={index} data-label={entry.label} tabIndex={-1}
         role={!nested && entry.checked !== undefined ? "menuitemcheckbox" : "menuitem"} aria-checked={nested ? undefined : entry.checked}
         aria-haspopup={nested ? "menu" : undefined} aria-expanded={nested ? open : undefined}
-        aria-disabled={!nested && entry.disabled || undefined} data-danger={!nested && entry.danger || undefined}
+        aria-disabled={!nested && entry.disabled || undefined} {...off(!nested && entry.disabled && entry.why)} data-danger={!nested && entry.danger || undefined}
         onClick={() => {
           if (nested) openSubmenu(index, true);
           else if (!entry.disabled) onChoose(entry);

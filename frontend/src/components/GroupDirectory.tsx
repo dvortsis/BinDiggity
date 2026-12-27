@@ -7,6 +7,9 @@ import { GroupHead } from "./GroupHead";
 import { GroupNameInput } from "./GroupNameInput";
 import { PillSelect } from "./PillSelect";
 import { Skeleton } from "./Skeleton";
+import { off } from "./tip";
+
+const NO_PROVIDER = "Add a provider first", NOT_CARRIED = "None of your providers in use has this newsgroup";
 
 type DirectoryOptions = Parameters<ApiClient["searchGroupDirectory"]>[0];
 const pageSize = 25;
@@ -97,7 +100,7 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
       <div className="field-row">
         <label>Only names like (optional)<input value={wildmat} onChange={e => setWildmat(e.target.value)} placeholder="alt.binaries.*" /></label>
         <label className="check-row"><input type="checkbox" checked={descriptions} onChange={e => setDescriptions(e.target.checked)} /> Also load descriptions (slower)</label>
-        <button type="button" disabled={op.busy || !providers.length} onClick={() => op.run(async () => {
+        <button type="button" disabled={op.busy || !providers.length} {...off(!providers.length && NO_PROVIDER)} onClick={() => op.run(async () => {
           await client.syncGroupDirectory({ endpoint_id: endpoint, wildmat: wildmat.trim() || undefined, include_descriptions: descriptions });
           setRevision(value => value + 1);
         })}>{op.busy ? "Updating…" : "Update now"}</button>
@@ -109,14 +112,14 @@ export function GroupDirectory({ client, providers, initialProvider, refresh, on
         {page.items.length ? <ul className="member-list" aria-busy={loading}>{page.items.map(g => <li className="group-row group-row-compact" key={g.group_name}>
           <GroupHead group={g} among={names} onBrowse={g.group_id ? () => onBrowse(g.group_id!) : undefined} />
           <div className="row-actions">
-            <button aria-label={(g.followed ? "Start " : "Follow and start ") + g.group_name} disabled={op.busy || !providerFor(g)} onClick={() => act(g, true)}>{g.followed ? "Start" : "Follow and start"}</button>
-            <button type="button" className={g.followed ? "quiet-btn" : undefined} aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy || (!g.group_id && (g.followed || !providerFor(g)))}
+            <button aria-label={(g.followed ? "Start " : "Follow and start ") + g.group_name} disabled={op.busy || !providerFor(g)} {...off(!providerFor(g) && NOT_CARRIED)} onClick={() => act(g, true)}>{g.followed ? "Start" : "Follow and start"}</button>
+            <button type="button" className={g.followed ? "quiet-btn" : undefined} aria-label={(g.followed ? "Unfollow " : "Follow ") + g.group_name} disabled={op.busy || (!g.group_id && (g.followed || !providerFor(g)))} {...off(!g.group_id && !providerFor(g) && NOT_CARRIED)}
               onClick={() => act(g, false)}>{g.followed ? "Unfollow" : "Follow"}</button>
           </div>
         </li>)}</ul> : <p className="empty-note">{page.last_synced_utc == null ? "The names of the newsgroups have not been loaded yet. Press Update now to load them." : "No group matches."}</p>}
-        {page.total > pageSize && <nav className="pager" aria-label="Directory pages"><button disabled={offset === 0} onClick={() => filter({ offset: offset - pageSize })}>Previous</button>
+        {page.total > pageSize && <nav className="pager" aria-label="Directory pages"><button disabled={offset === 0} {...off(offset === 0 && "This is the first page")} onClick={() => filter({ offset: offset - pageSize })}>Previous</button>
           <span>{`${offset + 1}–${offset + page.items.length} of ${page.total.toLocaleString()}`}</span>
-          <button disabled={offset + pageSize >= page.total} onClick={() => filter({ offset: offset + pageSize })}>Next</button></nav>}
+          <button disabled={offset + pageSize >= page.total} {...off(offset + pageSize >= page.total && "This is the last page")} onClick={() => filter({ offset: offset + pageSize })}>Next</button></nav>}
       </>}
   </section></div>;
 }

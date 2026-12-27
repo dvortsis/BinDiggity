@@ -3,6 +3,7 @@ import type { AttributeKey, MediaAttribute, SortKey } from "../contracts";
 import { MarkBox } from "./groupSelection";
 import { ChevronDownIcon, ChevronUpIcon, CloseIcon, PlusIcon } from "./Icons";
 import { isMediaAttribute, MEDIA_LABELS } from "./mediaFields";
+import { off } from "./tip";
 
 interface SortWords { label: string; asc: string; desc: string }
 /** Every attribute the catalog can order by, with the wording of its two directions. Media attributes follow below. */
@@ -79,9 +80,9 @@ export function SortEditor({ keys, mediaFields = [], onChange }: {
           onChange={e => update(index, { direction: e.target.value as SortKey["direction"] })}>
           <option value="asc">{words.asc}</option><option value="desc">{words.desc}</option></select>
         {rows.length > 1 && <span className="sort-actions">
-          <button type="button" className="icon-button" data-control="up" aria-label={`Move ${name} up`} disabled={!index}
+          <button type="button" className="icon-button" data-control="up" aria-label={`Move ${name} up`} disabled={!index} {...off(!index && "Already at the top")}
             onClick={() => move(index, index - 1, "up")}><ChevronUpIcon size={16} /></button>
-          <button type="button" className="icon-button" data-control="down" aria-label={`Move ${name} down`} disabled={index === rows.length - 1}
+          <button type="button" className="icon-button" data-control="down" aria-label={`Move ${name} down`} disabled={index === rows.length - 1} {...off(index === rows.length - 1 && "Already at the bottom")}
             onClick={() => move(index, index + 1, "down")}><ChevronDownIcon size={16} /></button>
           <button type="button" className="icon-button" aria-label={`Remove ${name} from sort`}
             onClick={() => { focusAfter.current = { index: Math.max(0, index - 1), control: "field" }; onChange(rows.filter((_, i) => i !== index)); }}>
@@ -90,6 +91,7 @@ export function SortEditor({ keys, mediaFields = [], onChange }: {
       </li>;
     })}</ol>
     <div className="sort-foot"><button type="button" className="quiet-btn" disabled={rows.length >= MAX_SORT_KEYS || !unused.length}
+      {...off(rows.length >= MAX_SORT_KEYS ? `At most ${MAX_SORT_KEYS} fields` : !unused.length && "Every field is used already")}
       onClick={() => {
         focusAfter.current = { index: rows.length, control: "field" };
         onChange([...rows, { field: unused[0], direction: "asc", null_ordering: unknown === "all" ? "unknown_first" : "unknown_last" }]);

@@ -4,6 +4,7 @@ import type { ContentType, MemberExpr } from "../contracts";
 import { containsText, FilterSyntaxError, MAX_TEXT, parseFilter, readFilter } from "./filterSyntax";
 import { senderName } from "./format";
 import { Working } from "./Working";
+import { off } from "./tip";
 
 const PAUSE_MS = 200;
 const isSender = (sender: string): MemberExpr => ({ node: "leaf", value: { op: "eq", field: "sender", value: sender } });
@@ -65,7 +66,7 @@ export function SenderFilter({ client, contentType, common, applied, onChoose }:
   return <form className="sender-filter" onKeyDown={move} onSubmit={event => { event.preventDefault(); if (text) choose(senderContains(text)); }}>
     <label htmlFor={id}>Part of a name or address</label>
     <div className="sender-search"><input id={id} type="search" maxLength={MAX_TEXT} autoComplete="off" spellCheck={false} value={draft} onChange={event => setDraft(event.target.value)} />
-      <button type="submit" className="primary-btn" disabled={!text}>Find files</button></div>
+      <button type="submit" className="primary-btn" disabled={!text} {...off(!text && "Enter a part of the name or address first")}>Find files</button></div>
     {waiting && !senders.length ? <Working>Looking for senders…</Working>
       : text && !wild && canFind && !waiting && !senders.length && <p className="muted" role="status">{found?.failed ? "Could not look for senders. Find files still works." : `No sender of ${contentType === "unidentified" ? "files" : contentType} contains “${text}”.`}</p>}
     {senders.length > 0 && <div className="sender-choices" role="group" aria-label={text ? "Senders found" : "Senders in this list"} aria-busy={waiting || undefined}>

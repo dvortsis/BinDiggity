@@ -4,6 +4,7 @@ import type { ContentType, DecimalId, NzbDocument, NzbNewsgroup, NzbPreviewDto }
 import { UploadIcon } from "./Icons";
 import { readNzbFile } from "./NzbExchange";
 import { formatBytes } from "./format";
+import { off } from "./tip";
 
 /** The most files one drop or one choice adds. */
 export const MAX_NZB_FILES_AT_ONCE = 20;
@@ -263,7 +264,7 @@ export function NzbIntakePanel({ intake, onBrowse }: { intake: NzbIntake; onBrow
         <small id="nzb-group-help">Leaves out NZB files with posts from other newsgroups.</small>
       </div>
       <div className="form-actions">
-        <button type="button" className="primary-btn" disabled={!ready.length || reading > 0 || importing}
+        <button type="button" className="primary-btn" disabled={!ready.length || reading > 0 || importing} {...off(!ready.length && !reading && !importing && "Nothing in the list can be imported")}
           onClick={() => void intake.importEntries(ready.map(entry => entry.id), groupName)}>
           {ready.length > 1 ? `Import all ${ready.length} NZB files` : "Import NZB"}</button>
         {entries.length > 1 && <button type="button" disabled={importing} onClick={() => remove(entries.map(entry => entry.id))}>Clear list</button>}
@@ -271,7 +272,7 @@ export function NzbIntakePanel({ intake, onBrowse }: { intake: NzbIntake; onBrow
     </>}
     <details className="nzb-paste"><summary>Paste NZB text instead</summary>
       <label className="stacked-label">NZB XML<textarea rows={6} value={pasted} onChange={e => setPasted(e.target.value)} placeholder="<nzb>...</nzb>" /></label>
-      <button type="button" disabled={!pasted.trim()} onClick={() => { intake.addText(pasted); setPasted(""); }}>Add to the list</button>
+      <button type="button" disabled={!pasted.trim()} {...off(!pasted.trim() && "Paste the text of an NZB first")} onClick={() => { intake.addText(pasted); setPasted(""); }}>Add to the list</button>
     </details>
   </section>;
 }

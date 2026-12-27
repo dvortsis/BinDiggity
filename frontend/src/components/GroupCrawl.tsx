@@ -4,6 +4,7 @@ import type { CrawlEstimateDto, DecimalId, NewsgroupDto, ProviderDto } from "../
 import { roughDuration, useCrawlQueue, type CrawlOptions, type FollowResult } from "./crawlQueue";
 import { useOperation } from "./FileDetails";
 import { formatBytes } from "./format";
+import { off } from "./tip";
 
 interface Props {
   client: ApiClient;
@@ -137,6 +138,7 @@ export function GroupCrawl({ client, group, providers, unused, onJobChanged, onS
     <div className="form-actions">
       <button type="button" className="primary-btn" aria-label={(followed ? "Crawl these posts of " : "Follow and crawl ") + group.group_name}
         disabled={!available || op.busy || !!problem || !!job}
+        {...off(!available && "Choose a provider first", !!job && "This crawl was added already", problem)}
         onClick={() => { if ("options" in checked) void enqueue(checked.options); }}>
         {followed ? "Crawl these posts" : "Follow and crawl"}</button>
       {job && <span role="status">Added. <button type="button" className="link-button" onClick={() => onShowJob(job)}>Show this crawl</button></span>}

@@ -6,6 +6,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatUtc } from "./format";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
+import { off } from "./tip";
 
 const REFRESH_MS = 15_000;
 const MAX_KEEP = 100;
@@ -38,11 +39,13 @@ function Keep({ policy, disabled, onSave }: { policy: BackupPolicyDto; disabled:
     <div className="field-row">
       {field("Settings backups to keep", settings, setSettings)}
       {field("Full backups to keep", full, setFull)}
-      {changed && <button disabled={disabled || !valid}>Save</button>}
+      {changed && <button disabled={disabled || !valid} {...off(!valid && `Enter whole numbers from 1 through ${MAX_KEEP} first`)}>Save</button>}
     </div>
     {!valid && <p id={errorId} role="alert">Enter whole numbers from 1 through {MAX_KEEP}.</p>}
   </form>;
 }
+
+const RUNS = "This backup is being made now";
 
 function BackupRow({ receipt, rootPath, busy, onRestore, onDelete }: {
   receipt: BackupReceiptDto; rootPath?: string; busy: boolean; onRestore: () => Promise<void>; onDelete: () => Promise<void>;
@@ -127,7 +130,7 @@ export function BackupsPanel({ client, switches, pendingSwitch, onSwitch, rootPa
 
   const last = (tier: BackupReceiptDto["tier"]) => {
     const newest = data?.receipts.find(r => r.tier === tier);
-    return newest ? formatUtc(newest.created_at_utc) : "never";
+    return newest ? formatUtc(newest.created_at_utc) : "Never";
   };
   const problems = data ? [
     on("auto_backup") && problemText("Daily settings backup", data.status.settings),
@@ -150,10 +153,11 @@ export function BackupsPanel({ client, switches, pendingSwitch, onSwitch, rootPa
       </ul>
       {waiting && <p role="note">No automatic backup is made now, because automatic work is off. Turn it on under Settings, Automation.</p>}
       <div className="form-actions backup-actions">
-        <button type="button" className="primary-btn" disabled={op.busy || goesOn("back_up_settings")} onClick={() => create("tier_a")}>Back up settings now</button>
-        <button type="button" disabled={op.busy || !!running || goesOn("back_up_catalog")} onClick={() => create("tier_b")}>Back up full catalog now</button>
+        <button type="button" className="primary-btn" disabled={op.busy || goesOn("back_up_settings")} {...off(goesOn("back_up_settings") && RUNS)} onClick={() => create("tier_a")}>Back up settings now</button>
+        <button type="button" disabled={op.busy || !!running || goesOn("back_up_catalog")} {...off((!!running || goesOn("back_up_catalog")) && RUNS)} onClick={() => create("tier_b")}>Back up full catalog now</button>
       </div>
-      <p className="panel-lead">Last settings backup: {last("tier_a")}. Last full backup: {last("tier_b")}.</p>
+      <dl className="stat-grid" aria-label="Last backups"><div className="stat-row"><dt>Last settings backup</dt><dd>{last("tier_a")}</dd></div>
+        <div className="stat-row"><dt>Last full backup</dt><dd>{last("tier_b")}</dd></div></dl>
       {running && <p role="status">Backing up the full catalog since {formatUtc(running.started_at_utc)}. You can keep working.</p>}
       {problems.map(text => <p key={text as string} role="note">{text}</p>)}
     </>}
@@ -175,7 +179,7 @@ export function BackupsPanel({ client, switches, pendingSwitch, onSwitch, rootPa
       </div>
       <div className="form-actions"><ConfirmButton variant="default" label="Restore from file" target={text}
         description="Restore these settings? Rules, searches, bookmarks and settings with the same name are replaced. Newer ones stay."
-        disabled={op.busy || !text.trim()} onReview={() => {
+        disabled={op.busy || !text.trim()} why={!text.trim() && "Choose a file or paste its text first"} onReview={() => {
           try { JSON.parse(text); setMessage(""); return true; }
           catch { setMessage("This is not a settings backup, because it is not valid JSON."); return false; }
         }} onConfirm={() => restore(() => client.restoreTierA(text))} /></div>

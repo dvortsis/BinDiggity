@@ -17,7 +17,7 @@ import { RepairPanel } from "./RepairPanel";
 import { rowEntries } from "./rowEntries";
 import { SavedFileActions } from "./SavedFiles";
 import { Skeleton } from "./Skeleton";
-import { tip } from "./tip";
+import { tip, off } from "./tip";
 import { ProgressBar, progressOf } from "./ProgressBar";
 
 const PAGE_SIZE = 50;
@@ -205,10 +205,10 @@ function StateIcon({ state }: { state: JobState }) {
 }
 
 /** The checkbox for all rows. It shows when only some of them are selected. */
-function SelectAll({ checked, some, disabled, onChange }: { checked: boolean; some: boolean; disabled: boolean; onChange: () => void }) {
+function SelectAll({ checked, some, disabled, why, onChange }: { checked: boolean; some: boolean; disabled: boolean; why?: string | false; onChange: () => void }) {
   const box = useRef<HTMLInputElement>(null);
   useEffect(() => { if (box.current) box.current.indeterminate = some && !checked; }, [some, checked]);
-  return <input ref={box} type="checkbox" aria-label="Select all downloads in the list" title="Select all" checked={checked} disabled={disabled} onChange={onChange} />;
+  return <input ref={box} type="checkbox" aria-label="Select all downloads in the list" title="Select all" checked={checked} disabled={disabled} {...off(why)} onChange={onChange} />;
 }
 
 /** The queue: what is being downloaded, what comes next, and what has ended, with everything that can be done about it. */
@@ -332,7 +332,7 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
     <QueueStatus client={client} sections={sections} figures={figures} status={status} />
     <section className="panel" aria-label="Downloads in the queue">
       <div className="queue-filters">
-        <SelectAll checked={shown.length > 0 && selected.length === shown.length} some={selected.length > 0} disabled={!shown.length}
+        <SelectAll checked={shown.length > 0 && selected.length === shown.length} some={selected.length > 0} disabled={!shown.length} why={!shown.length && "Nothing is listed"}
           onChange={() => setChosen(selected.length === shown.length ? new Set() : new Set(shown.map(({ job }) => job.job_id)))} />
         {selected.length ? <div className="toolbar-row queue-selection" role="toolbar" aria-label="Selected downloads">
           <strong>{selected.length.toLocaleString()} selected</strong>
@@ -370,9 +370,9 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
         <DownloadRow key={job.job_id} {...{ job, client, figures, commands, refresh, status }} place={places.get(job.job_id) ?? null} copy={copyOf(job)} queued={sections.queued}
           selected={chosen.has(job.job_id)} onSelect={event => select(job.job_id, event.shiftKey)} focus={job.job_id === focusJob} drag={dragOf(job)} />])}</ul>
       {shown.length > PAGE_SIZE && <nav className="pager" aria-label="Pages of the queue">
-        <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous page</button>
+        <button type="button" disabled={currentPage === 0} {...off(currentPage === 0 && "This is the first page")} onClick={() => setPage(currentPage - 1)}>Previous page</button>
         <span role="status">Page {currentPage + 1} of {pageCount}</span>
-        <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>Next page</button>
+        <button type="button" disabled={currentPage + 1 >= pageCount} {...off(currentPage + 1 >= pageCount && "This is the last page")} onClick={() => setPage(currentPage + 1)}>Next page</button>
       </nav>}
     </section>
   </>;

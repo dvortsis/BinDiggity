@@ -7,7 +7,7 @@ import { crawlFinds, crawlScope, isRecrawl } from "./crawlProgress";
 import { copyText } from "./editMenu";
 import { relativeAge, useOperation } from "./FileDetails";
 import { formatUtc, shortCount } from "./format";
-import { tip } from "./tip";
+import { tip, off } from "./tip";
 import { AlertIcon, ChevronDownIcon, ChevronUpIcon, DownloadIcon, GroupsIcon, LayersIcon, PauseIcon, PlayIcon, PreviewIcon, QueueIcon, RefreshIcon } from "./Icons";
 import { useItemMenus } from "./itemMenus";
 import { PillSelect } from "./PillSelect";
@@ -254,9 +254,9 @@ export function JobList({ label, jobs, error, stale, busy, focusJob = null, empt
       : <p className="empty-note">{empty}</p>)}
     <ul className="job-list">{visibleJobs.map(job => <JobRow key={job.job_id} {...row} job={job} focus={job.job_id === focusJob} />)}</ul>
     {shown.length > PAGE_SIZE && <nav className="pager" aria-label={`${label} pages`}>
-      <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous page</button>
+      <button type="button" disabled={currentPage === 0} {...off(currentPage === 0 && "This is the first page")} onClick={() => setPage(currentPage - 1)}>Previous page</button>
       <span role="status">Page {currentPage + 1} of {pageCount}</span>
-      <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>Next page</button>
+      <button type="button" disabled={currentPage + 1 >= pageCount} {...off(currentPage + 1 >= pageCount && "This is the last page")} onClick={() => setPage(currentPage + 1)}>Next page</button>
     </nav>}
   </section>;
 }

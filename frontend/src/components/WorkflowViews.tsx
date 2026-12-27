@@ -10,6 +10,7 @@ import { NzbExportResult, SupplementalNzb } from "./NzbExchange";
 import { type BrowseGroup, type NzbIntake, NzbIntakePanel, useReadEntries } from "./NzbIntake";
 import { formatBytes, plural } from "./format";
 import { jobStateLabel, jobTitle } from "./JobList";
+import { off } from "./tip";
 
 export function validTargetId(value: string) {
   const digits = value.trim().replace(/^0+/, "");
@@ -105,7 +106,7 @@ export function NzbArchivesView({ client, jobs, intake, selectedFileIds, onTrans
       <section className="panel" aria-labelledby="nzb-export-heading">
         <h2 id="nzb-export-heading">Export as NZB</h2>
         <p className="panel-lead">{selectedFileIds.length ? `${plural(selectedFileIds.length, "file")} selected in Discover.` : "Select files in Discover first. An NZB lists where their posts are."}</p>
-        <button type="button" disabled={selectedFileIds.length === 0 || exportPending} onClick={() => exportSelected(false)}>Export selected files</button>
+        <button type="button" disabled={selectedFileIds.length === 0 || exportPending} {...off(!selectedFileIds.length && "Select files in Discover first")} onClick={() => exportSelected(false)}>Export selected files</button>
         {exported && <NzbExportResult result={exported} busy={exportPending} onAllow={() => exportSelected(true)} />}
       </section>
       <section className="panel" aria-labelledby="nzb-attach-heading">

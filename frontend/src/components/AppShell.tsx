@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { ContentType, DurableJobDto, ProviderDto } from "../contracts";
-import { SKINS, type AppearancePreferences, type SkinId } from "../skins";
+import { resolvePaletteTokens, SKINS, type AppearancePreferences, type SkinId } from "../skins";
 import { ThemeOptions } from "./ThemesSettings";
 import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, RulesIcon, SettingsIcon, SearchIcon,
   PanelLeftIcon, PaletteIcon, LogOutIcon, HomeIcon, ImageIcon, VideoIcon, ArchiveIcon, BellIcon, UserIcon,
@@ -19,12 +19,18 @@ import { lostProviders, outageText } from "./connection";
 import { clearRecentSearches, recentSearches, rememberSearch } from "./recentSearches";
 import { readSearch } from "./filterSyntax";
 import { shortCount, typeCount, typeCountTip, type CountsState } from "./format";
-import { tip } from "./tip";
+import { tip, off } from "./tip";
 import { ResizeHandle } from "./ResizeHandle";
 import { parseSize, useStored } from "./stored";
 import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { editableTarget, ignoreKey, openPopover, useMediaQuery, MODAL_SELECTOR } from "./interaction";
 import { ValueName } from "./GroupName";
+
+/** The logo for each kind of skin. On a dark bar it has a white edge like a sticker. On a light one that edge would only be a thin line around it. */
+const LOGOS = {
+  dark: [["default", "horizontal", 520, 168], ["retro", "retro-horizontal", 520, 174], ["word", "wordmark", 400, 140]],
+  light: [["default", "horizontal-light", 520, 158], ["retro", "retro-horizontal-light", 520, 177], ["word", "wordmark-light", 400, 128]],
+} as const;
 
 export type WorkspaceSection = "home" | "discover" | "groups" | "photos" | "videos" | "archives" | "saved" |
   "queue" | "downloads" | "rules" | "settings" | "about";
@@ -219,6 +225,7 @@ const RESTART_MINUTES = 10;
 
 export function AppShell(props: AppShellProps) {
   const { section, opened, onSectionChange, appearance, onAppearanceChange, onInspectorChange } = props;
+  const light = resolvePaletteTokens(appearance.skin, appearance.palette).scheme === "light";
   // "auto" follows the window width; the toggle records an explicit choice that overrides it.
   const [railPreference, setRailPreference] = useState<"auto" | "expanded" | "collapsed">("auto");
   const [searchText, setSearchText] = useState(props.searchPhrase);
@@ -425,9 +432,8 @@ export function AppShell(props: AppShellProps) {
       <button type="button" className="mobile-nav" ref={mobileButton} aria-label="Open navigation" aria-expanded={railOpen}
         onClick={toggleRail}><PanelLeftIcon /></button>
       <div className="brand" role="img" aria-label="BinDiggity" title="BinDiggity">
-        <img className="brand-logo brand-logo-default" src="/branding/logos/horizontal.webp" alt="" width="520" height="168" />
-        <img className="brand-logo brand-logo-retro" src="/branding/logos/retro-horizontal.webp" alt="" width="520" height="174" />
-        <img className="brand-logo brand-logo-word" src="/branding/logos/wordmark.webp" alt="" width="400" height="140" />
+        {LOGOS[light ? "light" : "dark"].map(([kind, file, width, height]) =>
+          <img key={kind} className={"brand-logo brand-logo-" + kind} src={`/branding/logos/${file}.webp`} alt="" width={width} height={height} />)}
         <span className="brand-tagline" aria-hidden="true"><b>No diggity. Just binaries.</b><i>Dig where others don’t.</i></span>
         <img className="brand-mark" src="/branding/favicons/favicon-192.png" alt="" width="44" height="44" />
       </div>
@@ -497,8 +503,8 @@ export function AppShell(props: AppShellProps) {
             <button type="button" className="icon-button" aria-label={`Back to ${opened.path.filter(place => place.go).at(-1)!.label}`} title="Back (Esc)" onClick={opened.onBack}><ChevronLeftIcon /></button>
             {/* Before the title, so that the buttons stay under the pointer when its length changes. */}
             {opened.steps && <div className="opened-steps" role="group" aria-label="Other groups">{([["Previous", opened.previous, ChevronUpIcon], ["Next", opened.next, ChevronDownIcon]] as const).map(([word, step, Icon]) =>
-              <button type="button" className="icon-button" key={word} aria-label={`${word} group${step ? `: ${step.title}` : ""}`} title={step ? `${word}: ${step.title}` : `No ${word.toLowerCase()} group`}
-                disabled={!step} onClick={step?.go}><Icon /></button>)}</div>}
+              <button type="button" className="icon-button" key={word} aria-label={`${word} group${step ? `: ${step.title}` : ""}`} title={step && `${word}: ${step.title}`}
+                disabled={!step} {...off(!step && `No ${word.toLowerCase()} group`)} onClick={step?.go}><Icon /></button>)}</div>}
             <div className="opened-title"><nav aria-label="Where this belongs"><ol>{opened.path.map(({ label, go }, index) => <li key={index}>
               {go ? <button type="button" className="link-button" title={label} onClick={go}><ValueName>{label}</ValueName></button> : <span title={label}><ValueName>{label}</ValueName></span>}</li>)}</ol></nav>
               <h1 ref={heading} tabIndex={-1} title={opened.title}><ValueName>{opened.title}</ValueName></h1></div>

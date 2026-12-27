@@ -3,6 +3,7 @@ import type { ApiClient } from "../api";
 import type { DecimalId, GroupReadBackDto, GroupScheduleDto, GroupSourceDto, ProviderDto, WorkScheduleResponse } from "../contracts";
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatDay, plural } from "./format";
+import { off } from "./tip";
 
 export const MIN_HEADERS = 1_000;
 export const MAX_HEADERS = 10_000_000;
@@ -97,16 +98,16 @@ function RefreshForm({ client, data, onSaved }: Parameters<typeof RefreshSetting
     if (valid) void op.run(async () => onSaved(await client.updateCrawlRefresh({ headers_per_refresh: limit, read_older: older })));
   }}>
     <fieldset className="provider-fields" disabled={op.busy}>
-      <label>Headers per refresh<input type="number" min={MIN_HEADERS} max={MAX_HEADERS} step="1" required disabled={unlimited}
+      <label>Headers per refresh<input type="number" min={MIN_HEADERS} max={MAX_HEADERS} step="1" required disabled={unlimited} {...off(unlimited && "Untick “No limit” to enter a number")}
         aria-describedby={hint} aria-invalid={!valid || undefined} value={count} onChange={e => setCount(e.target.value)} /></label>
       <label className="check-row"><input type="checkbox" checked={unlimited} onChange={e => setUnlimited(e.target.checked)} /> No limit</label>
       <label className="check-row"><input type="checkbox" checked={older} onChange={e => setOlder(e.target.checked)} /> Keep reading older posts until the whole newsgroup is covered</label>
       <p id={hint} className="muted">{!valid ? headerProblem
-        : unlimited ? "One crawl follows another until everything is read. A huge newsgroup can fill the drive, so older posts stop when less than 5 GB is free."
-        : `New posts come first, then older ones. Each refresh of a newsgroup can add about ${formatBytes(headers * BYTES_PER_HEADER)} to the catalog.`}</p>
+        : unlimited ? "Reads on until it has everything. A huge newsgroup can fill the drive, so older posts stop when less than 5 GB is free."
+        : `Up to about ${formatBytes(headers * BYTES_PER_HEADER)} more in the catalog for each refresh of a newsgroup.`}</p>
       {data.older_hold === "low_disk" && <p role="status">Older posts wait: less than 5 GB is free on the drive that holds the catalog.</p>}
       {op.error && <p role="alert">{op.error}</p>}
-      {changed && <button className="primary-btn" disabled={!valid}>Save default refresh</button>}
+      {changed && <button className="primary-btn" disabled={!valid} {...off(!valid && headerProblem)}>Save default refresh</button>}
     </fieldset>
   </form>;
 }

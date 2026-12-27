@@ -152,7 +152,7 @@ it("maps every runtime branding file to one budgeted, verified manifest entry", 
   const csv = readFileSync(join(root, "docs/assets/branding/runtime-manifest.csv"), "utf8");
   const [header, ...rows] = csv.trimEnd().split(/\r?\n/);
   expect(header).toBe("runtime_path,source_master,width,height,bytes,budget_bytes,sha256,approved_placement");
-  expect(rows).toHaveLength(16);
+  expect(rows).toHaveLength(19);
   const paths = rows.map(row => {
     const [path, master, width, height, bytes, declaredBudget, sha256, ...placement] = row.split(",");
     expect(master).toMatch(/^docs\/assets\/branding\//);
@@ -180,13 +180,14 @@ it("leaves the mascot out of the logo in exactly the skins that show it in the n
   expect(skins(excepted)).toEqual(hidden.sort());
 });
 
-it("gives the left bar light colors in every skin with a light palette", () => {
+it("gives the left bar and the top bar light colors in every skin with a light palette", () => {
   const css = readFileSync(resolve(__dirname, "styles/skins.css"), "utf8");
-  expect(css).toMatch(/^:root\[data-scheme="light"\] \.nav-rail \{\n  --chrome-bg: var\(--surface\);.* --chrome-text: var\(--text\);/m);
+  expect(css).toMatch(/^:root\[data-scheme="light"\] :is\(\.nav-rail, \.top-bar\) \{\n  --chrome-bg: var\(--surface\);.* --chrome-text: var\(--text\);/m);
   // A skin that paints its bar by hand needs a second rule for light colors.
-  const painted = (light: string) => [...css.matchAll(new RegExp(`^:root\\[data-skin="([^"]+)"\\]${light} \\.nav-rail \\{[^}]*background:`, "gm"))].map(rule => rule[1]).sort();
-  expect(painted("")).toEqual(["futuristic", "retro-90s", "retro-futuristic"]);
-  expect(painted('\\[data-scheme="light"\\]')).toEqual(painted(""));
+  const painted = (bar: string, light = "") => [...css.matchAll(new RegExp(`^:root\\[data-skin="([^"]+)"\\]${light} \\.${bar} \\{[^}]*background:`, "gm"))].map(rule => rule[1]).sort();
+  expect(painted("nav-rail")).toEqual(["futuristic", "retro-90s", "retro-futuristic"]);
+  expect(painted("top-bar")).toEqual(["futuristic", "retro-90s"]);
+  for (const bar of ["nav-rail", "top-bar"]) expect(painted(bar, '\\[data-scheme="light"\\]')).toEqual(painted(bar));
 });
 
 it("shows the version that the server has", () => {

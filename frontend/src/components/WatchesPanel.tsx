@@ -8,6 +8,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { formatBytes, formatUtc } from "./format";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
+import { off } from "./tip";
 
 /** The search with its category and its groups as filters, so that it can be kept without them. A group that no filter names is left out. */
 export function filteredAst(query: BrowseQuery): QueryAst {
@@ -88,7 +89,7 @@ export function WatchesPanel({ client, query, revision, onChanged, onOpenFile, o
       <label className="check-row"><input type="checkbox" checked={w.enabled} disabled={op.busy} aria-label={`Watch ${w.name} is on`}
         onChange={e => { const { checked } = e.target; void change(() => client.setWatchEnabled(w.watch_id, checked)); }} />On</label>
       <div className="row-actions"><ConfirmButton label="Use current search" confirmLabel="Replace" ariaLabel={`Use the current search for watch ${w.name}`} variant="quiet" target={`${w.watch_id}/${JSON.stringify(query)}`}
-        disabled={op.busy || !!query.ast.set_gate} description={`Replace the search of “${w.name}” with the current one?`}
+        disabled={op.busy || !!query.ast.set_gate} why={!!query.ast.set_gate && "A watch cannot use a search that filters by set"} description={`Replace the search of “${w.name}” with the current one?`}
         onConfirm={() => change(() => client.updateWatch(w.watch_id, watchInput(query, w.name, w.include_existing)))} />
       <ConfirmButton variant="quiet" label="Delete" ariaLabel={`Delete watch ${w.name}`} target={String(w.watch_id)} disabled={op.busy}
         description={`Delete the watch “${w.name}” and its entries in the inbox?`}
@@ -98,7 +99,7 @@ export function WatchesPanel({ client, query, revision, onChanged, onOpenFile, o
       {(watches.data?.watches.length ?? 0) > 1 && <PillSelect label="Watch" text="Watch" value={watchId ?? ""} onChange={id => setWatchId(id ? Number(id) : undefined)}>
         <option value="">All watches</option>{watches.data?.watches.map(w => <option key={w.watch_id} value={w.watch_id}>{w.name}</option>)}</PillSelect>}
       <label className="check-row"><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} /> Show reviewed</label>
-      <button type="button" disabled={op.busy || !items.some(i => i.state === "new")} onClick={() => change(async () => {
+      <button type="button" disabled={op.busy || !items.some(i => i.state === "new")} {...off(!items.some(i => i.state === "new") && "Nothing new to review")} onClick={() => change(async () => {
         const result = await client.markReviewItems({ watch_id: watchId });
         onStatus(`Marked ${result.reviewed.toLocaleString()} files as reviewed.`);
       })}>Mark all reviewed</button></div>

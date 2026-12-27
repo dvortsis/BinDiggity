@@ -10,6 +10,7 @@ import { humanizeKey, switchLabel } from "./ThemesSettings";
 import type { UndoNotice } from "./UndoToast";
 import { inventoryResponse, ReadStatus, SectionTabs, useResource } from "./WorkspacePanels";
 import { validTargetId } from "./WorkflowViews";
+import { off } from "./tip";
 
 const CONTENT_TYPES: readonly ContentType[] = ["photos", "videos", "archives", "unidentified"];
 const tabs = ["Rules", "Hidden files", "Decision history"] as const;
@@ -117,7 +118,7 @@ function FilePicker({ client, file, onPick }: { client: ApiClient; file: FileRow
   return <div className="file-picker"><div className="field-row"><label>File name<input type="search" value={text} disabled={op.busy}
     onChange={e => { setText(e.target.value); setFound(null); }}
     onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); if (text.trim()) void find(); } }} /></label>
-    <button type="button" disabled={op.busy || !text.trim()} onClick={find}>Find</button></div>
+    <button type="button" disabled={op.busy || !text.trim()} {...off(!text.trim() && "Enter a part of the name first")} onClick={find}>Find</button></div>
     {op.error && <p role="alert">{op.error}</p>}
     <div role="status">{found?.length === 0 && <p className="muted">No file in your groups has this name.</p>}</div>
     {!!found?.length && <ul className="pick-list" aria-label="Files found">{found.map(row => <li key={row.file_id}>
@@ -232,7 +233,7 @@ function RuleCard({ client, rule, entries, changed, name }: {
       {entries.length ? <ul>{entries.map((e, index) => <li key={index}>Except <TargetName client={client} kind={e.target_kind} id={e.target_id} /></li>)}</ul> : <p className="muted">No exceptions.</p>}
       {takesExceptions && <div className="exception-form"><span>Add an exception for one file</span>
         <FilePicker client={client} file={file} onPick={setFile} />
-        <button type="button" aria-label={`Add exception to rule ${rule.rule_id}`} disabled={op.busy || !file} onClick={() => op.run(async () => {
+        <button type="button" aria-label={`Add exception to rule ${rule.rule_id}`} disabled={op.busy || !file} {...off(!file && "Choose a file first")} onClick={() => op.run(async () => {
           await changed(await client.addPolicyException(rule.rule_id, "logical_file", file!.file_id)); setFile(null);
         })}>Add exception</button></div>}
       <dl className="rule-facts"><div><dt>Rule ID</dt><dd>{numericId(rule.rule_id)}</dd></div>{rule.rule_revision > 1 && <div><dt>Changed</dt><dd>{plural(rule.rule_revision - 1, "time")}</dd></div>}

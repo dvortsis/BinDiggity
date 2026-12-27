@@ -13,6 +13,7 @@ import { activeJob } from "./useTransfers";
 import { SectionTabs } from "./WorkspacePanels";
 import { Skeleton } from "./Skeleton";
 import { ProgressBar } from "./ProgressBar";
+import { off } from "./tip";
 
 export type GroupTab = "Settings" | "Crawls" | "Crawl a part";
 
@@ -109,8 +110,8 @@ function Accounts({ client, plan, nameOf, onSchedule, onJobChanged }: {
         // The first crawl of a newsgroup counts as 1, whatever it read.
         (cadence?.last_new_articles ?? 0) > 1 && `${cadence!.last_new_articles!.toLocaleString()} new posts`].filter(Boolean).join(" · ");
       return <li key={endpoint_id} data-off={!source.used || undefined}>
-        {sources.length > 1 ? <label className="check-row"><input type="checkbox" checked={source.used} title={source.used && used.length === 1 ? "It needs at least one account" : undefined}
-          disabled={op.busy || source.used && used.length === 1} onChange={() => void choose(endpoint_id)} />{nameOf(endpoint_id)}</label> : <strong>{nameOf(endpoint_id)}</strong>}
+        {sources.length > 1 ? <label className="check-row"><input type="checkbox" checked={source.used}
+          disabled={op.busy || source.used && used.length === 1} {...off(source.used && used.length === 1 && "It needs at least one account")} onChange={() => void choose(endpoint_id)} />{nameOf(endpoint_id)}</label> : <strong>{nameOf(endpoint_id)}</strong>}
         {read && read.articles > 0 && <ProgressBar value={Math.min(read.covered, read.articles)} max={read.articles} state="done" label={`Read from ${nameOf(endpoint_id)}`} />}
         <p>{facts}</p>
         {(cadence?.error_streak ?? 0) > 0 && <p className="group-problem"><AlertIcon size={16} />The last crawl failed</p>}</li>;
@@ -158,7 +159,7 @@ function GroupSettings({ client, plan, defaults, onSaved, onSettings }: {
         <option value="none">No limit</option><option value="own">Another number…</option></select>}</Setting>
     {limit === "own" && <Setting label="Number of headers" help={valid ? "" : headerProblem} wrong={!valid}>{field => <span className="row-inline">
       <input {...field} type="number" min={MIN_HEADERS} max={MAX_HEADERS} step="1" value={count} onChange={e => setCount(e.target.value)} />
-      {(typing || Number(count) !== saved?.most) && <button className="primary-btn" disabled={!valid}>Save</button>}</span>}</Setting>}
+      {(typing || Number(count) !== saved?.most) && <button className="primary-btn" disabled={!valid} {...off(!valid && headerProblem)}>Save</button>}</span>}</Setting>}
     <Setting label="Older posts" help="What a refresh does once it has the new posts.">{field =>
       <select {...field} value={choiceOf(settings.read_older)} onChange={e => void save({ read_older: ownOf(e.target.value) })}>
         <option value="default">Default ({read_older ? "read them too" : "new posts only"})</option><option value="on">Read them too</option><option value="off">New posts only</option></select>}</Setting>

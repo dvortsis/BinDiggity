@@ -9,6 +9,7 @@ import { CrawlSize, dayStart, wholeNumber } from "./GroupCrawl";
 import { RefreshIcon } from "./Icons";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
 import { ProgressBar } from "./ProgressBar";
+import { off } from "./tip";
 
 interface Props {
   client: ApiClient;
@@ -117,6 +118,7 @@ export function RecrawlPanel({ client, group, providers, unused, onJobChanged }:
             aria-describedby={problem ? id + "-problem" : undefined} onChange={e => change(() => setTo(e.target.value))} /></label>
         </>}
         <button type="button" className="primary-btn" aria-label={"Start recrawl of " + group.group_name} disabled={op.busy || !!problem || allBusy}
+          {...off(problem, allBusy && "A recrawl from each chosen provider is waiting or running")}
           onClick={start}>Start recrawl</button>
         <button type="button" disabled={op.busy} onClick={() => change(() => setOpen(false))}>Close</button>
       </div>}

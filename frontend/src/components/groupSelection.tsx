@@ -3,6 +3,7 @@ import type { ApiClient } from "../api";
 import type { ContentType, DecimalId, GroupHeadingDto, QueryResponse, ThreadPathSegment } from "../contracts";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
 import { segments } from "./grouping";
+import { off } from "./tip";
 
 /** How much of a group is selected. */
 export type Mark = "all" | "some" | "none";
@@ -94,10 +95,10 @@ export async function filesOfBranch(client: ApiClient, query: BrowseQuery, type:
 }
 
 /** A checkbox for several files at once. */
-export function MarkBox({ mark, label, title = label, disabled, onChange }: {
-  mark: Mark; label: string; title?: string; disabled?: boolean; onChange: (on: boolean) => void;
+export function MarkBox({ mark, label, title = label, disabled, why, onChange }: {
+  mark: Mark; label: string; title?: string; disabled?: boolean; /** Why it is off. */ why?: string | false; onChange: (on: boolean) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => { if (input.current) input.current.indeterminate = mark === "some"; }, [mark]);
-  return <input type="checkbox" ref={input} aria-label={label} title={title} disabled={disabled} checked={mark === "all"} onChange={e => onChange(e.target.checked)} />;
+  return <input type="checkbox" ref={input} aria-label={label} title={title} disabled={disabled} {...off(why)} checked={mark === "all"} onChange={e => onChange(e.target.checked)} />;
 }

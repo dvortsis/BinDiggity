@@ -5,6 +5,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { useOperation } from "./FileDetails";
 import { Modal } from "./interaction";
 import { inventoryResponse, ReadStatus, useResource } from "./WorkspacePanels";
+import { off } from "./tip";
 
 export const PRIORITIES = [[1, "High"], [0, "Normal"], [-1, "Low"]] as const;
 /** The server plans at most this many files at once. */
@@ -54,6 +55,7 @@ export function PresetDownloadDialog({ client, fileIds, onClose, onQueued, onMan
           <td><span className={"badge tone-" + PLAN_STATES[i.state][1]}>{PLAN_STATES[i.state][0]}</span></td></tr>)}</tbody></table></div></>}
     <div className="dialog-actions"><button type="button" disabled={op.busy} onClick={onClose}>Cancel</button>
       <button type="button" className="primary-btn" disabled={op.busy || !ready.length || !plan || plan.preset !== presetId}
+      {...off(presets.data?.presets.length === 0 && "Create a preset first", tooMany && "Too many files are selected", !!plan && !ready.length && "No file can be downloaded with this preset")}
       onClick={() => op.run(async () => {
         try {
           const receipt = await client.downloadWithPreset(plan!.preset, ready.map(({ file_id, dest_rel_path }) => ({ file_id, dest_rel_path })));
@@ -90,7 +92,7 @@ function PresetForm({ initial, tokens, save, cancel }: {
       <option value="reject">Leave the file out</option><option value="rename">Add a number to the name</option></select></label>
     <label>Priority<select value={draft.priority} onChange={e => change({ priority: Number(e.target.value) })}>
       {PRIORITIES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-    <div className="form-actions"><button type="submit" className="primary-btn" disabled={!draft.name.trim()}>Save preset</button>
+    <div className="form-actions"><button type="submit" className="primary-btn" disabled={!draft.name.trim()} {...off(!draft.name.trim() && "Enter a name first")}>Save preset</button>
       {cancel && <button type="button" onClick={cancel}>Cancel</button>}</div>
   </fieldset>{op.error && <p role="alert">{op.error}</p>}</form>;
 }

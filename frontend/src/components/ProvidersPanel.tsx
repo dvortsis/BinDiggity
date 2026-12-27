@@ -6,6 +6,8 @@ import { ConnectionReport, useStoppableTest } from "./ConnectionTest";
 import { refreshedText } from "./connection";
 import { PlusIcon, RefreshIcon } from "./Icons";
 import { restoreFocus } from "./interaction";
+import { off } from "./tip";
+import { Hint } from "./Hint";
 
 interface Props {
   client: ApiClient;
@@ -164,7 +166,8 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
     {providers.some(p => p.role !== "disabled") && typeof client.refreshProviders === "function" && <div className="provider-refresh">
       <button type="button" disabled={busy} aria-describedby="provider-refresh-hint"
         onClick={() => change(async () => refreshedText(await client.refreshProviders()))}><RefreshIcon size={16} />Refresh providers</button>
-      <small id="provider-refresh-hint" className="muted">If crawls or downloads seem stuck, this opens new connections, restarts running jobs and queues jobs again that failed because of a provider. Finished work is kept.</small></div>}
+      <small id="provider-refresh-hint" className="muted">For crawls or downloads that seem stuck. Finished work is kept.</small>
+      <Hint about="refreshing providers" lines={["Opens new connections", "Starts running jobs again", "Queues jobs again that failed because of a provider"]} /></div>}
     {providers.some(p => p.credentials_locked) &&
       <p role="alert">Stored sign-in details are locked. Edit the affected providers and enter the user name and password again.</p>}
     {providers.length > 0 && <div className="provider-table"><table className="data-table" aria-label="Configured providers">
@@ -214,9 +217,9 @@ export function ProvidersPanel({ client, providers, onChanged, onCreated }: Prop
           <label>Encryption<select name="tls_mode" defaultValue={editing?.tls_mode ?? "implicit_tls"}>
             <option value="implicit_tls">TLS (port 563)</option><option value="starttls">STARTTLS (port 119)</option></select></label>
           <label>User name<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="username" autoComplete="off"
-            autoCapitalize="none" spellCheck={false} placeholder={editing?.has_credentials ? "Unchanged" : undefined} disabled={clearCredentials} /></label>
+            autoCapitalize="none" spellCheck={false} placeholder={editing?.has_credentials ? "Unchanged" : undefined} disabled={clearCredentials} {...off(clearCredentials && "They will be removed when you save")} /></label>
           <label>Password<input aria-invalid={fieldErrors.credentials} aria-describedby={fieldErrors.credentials ? "provider-credentials-error" : undefined} name="password" type="password" autoComplete="new-password"
-            placeholder={editing?.has_credentials ? "Unchanged" : undefined} disabled={clearCredentials} /></label>
+            placeholder={editing?.has_credentials ? "Unchanged" : undefined} disabled={clearCredentials} {...off(clearCredentials && "They will be removed when you save")} /></label>
           {fieldErrors.credentials && <small className="field-wide" role="alert" id="provider-credentials-error">Enter both a user name and a password.</small>}
           {(editing?.has_credentials || editing?.credentials_locked) && <label className="check-row field-wide"><input type="checkbox" name="clear_credentials" checked={clearCredentials}
             onChange={e => setClearCredentials(e.target.checked)} /> Remove the stored user name and password</label>}

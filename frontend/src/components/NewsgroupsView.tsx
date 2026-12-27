@@ -15,6 +15,7 @@ import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { useOperation } from "./FileDetails";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 import { GroupName } from "./GroupName";
+import { off, tip } from "./tip";
 
 interface Props {
   onGroupRemoved?: () => void;
@@ -240,7 +241,7 @@ export function NewsgroupsView({ client, providers, groups: listed, jobs, error,
             <PillSelect label="How much each group shows" text="View" value={detail} onChange={value => setDetail(value as GroupDetail)}>{Object.entries(GROUP_DETAIL).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</PillSelect>
             {schedule && followed.length > 1 && <PillSelect label="Groups crawled at once" text="At once" value={schedule.schedule.groups_at_once} onChange={value => void crawlAtOnce(Number(value))}>
               {[...new Set([...AT_ONCE, schedule.schedule.groups_at_once])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n}</option>)}</PillSelect>}
-            {followed.length > 1 && <button type="button" title={places.size ? "Groups are crawled from top to bottom" : "Groups take turns until you put them in order"} onClick={() => setOrdering(true)}><SortIcon size={16} />Set order…</button>}
+            {followed.length > 1 && <button type="button" className="order-button" title={tip("Set the crawl order", places.size ? "Groups are crawled from top to bottom" : "Groups take turns until you put them in order")} onClick={() => setOrdering(true)}><SortIcon size={16} /><span>Set order…</span></button>}
           </div></div>}
       {scheduleError && <ReadStatus error={scheduleError} retry={() => void refreshSchedule()} loading={false} stale={!!schedule} pending={readingSchedule} />}
       {(failure || op.error || orderError) && <p role="alert">{failure || op.error || orderError}</p>}
@@ -258,7 +259,7 @@ export function NewsgroupsView({ client, providers, groups: listed, jobs, error,
             { label: "Crawls", icon: ClockIcon, checked: shown?.tab === "Crawls", run: () => setOpen({ name: g.group_name, tab: "Crawls" }) },
             active.length > 0 && { label: "Crawl a part…", icon: CalendarIcon, checked: shown?.tab === "Crawl a part", run: () => setOpen({ name: g.group_name, tab: "Crawl a part" }) },
             "separator",
-            g.followed && followed.length > 1 && { label: "Crawl first", icon: ArrowUpIcon, disabled: place === 0,
+            g.followed && followed.length > 1 && { label: "Crawl first", icon: ArrowUpIcon, disabled: place === 0, why: "It is the first one already",
               run: () => reorder([g, ...followed.filter(other => other !== g)].map(other => other.group_id)) },
             "separator",
             { label: g.followed ? "Unfollow" : "Follow", icon: g.followed ? CloseIcon : undefined, run: () => toggleFollow(g) },
@@ -324,6 +325,6 @@ function CrawlOrder({ groups, onOrder }: { groups: NewsgroupDto[]; onOrder: (ids
     <span className="row-actions">{([["first", "to the top", 0], ["up", "up", index - 1], ["down", "down", index + 1]] as const).map(([key, label, to]) =>
       <button key={key} type="button" className={key === "first" ? "quiet-btn" : "icon-button"} aria-label={`Move ${g.group_name} ${label}`} title={`Move ${label}`}
         data-move={key}
-        disabled={key === "down" ? index === groups.length - 1 : index === 0} onClick={() => { pressed.current = { group: g.group_id, button: key }; move(g.group_id, to); }}>
+        disabled={key === "down" ? index === groups.length - 1 : index === 0} {...off(key === "down" ? index === groups.length - 1 && "Already at the bottom" : index === 0 && "Already at the top")} onClick={() => { pressed.current = { group: g.group_id, button: key }; move(g.group_id, to); }}>
         {key === "first" ? "To the top" : key === "up" ? <ArrowUpIcon size={16} /> : <ArrowDownIcon size={16} />}</button>)}</span></li>)}</ol>;
 }

@@ -9,5 +9,14 @@ export function tip(...lines: readonly TipLine[]): string | undefined {
     : [line[0] + SPLIT + (typeof line[1] === "number" ? line[1].toLocaleString() : line[1])]).join("\n") || undefined;
 }
 
+/**
+ * Why a control is off, for its tooltip and for screen readers: `<button disabled={!text} {...off(!text && "Enter a name first")}>`.
+ * The first reason that applies counts. Without one, the tooltip of a control that is off says that something is still loading or being saved.
+ */
+export function off(...reasons: readonly (string | false | null | undefined)[]) {
+  const why = reasons.find(Boolean);
+  return why ? { "data-why": why, "aria-description": why } : {};
+}
+
 /** The lines of a `title`, with the value apart where there is one. */
 export const tipLines = (title: string) => title.split("\n").map(line => line.split(SPLIT) as [string, string?]);

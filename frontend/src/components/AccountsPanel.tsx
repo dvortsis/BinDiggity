@@ -77,11 +77,11 @@ function ProviderTests({ client, usage }: { client: ApiClient; usage: ProviderUs
     {connection && <ConnectionReport report={connection.report} name={usage.name}
       summary={connection.group_name ? `Group used: ${connection.group_name}.` : ""} />}
     <details><summary>Speed test</summary><div className="provider-fields">
-      <p>Downloads known articles from {usage.name} and discards them. It uses up to the amount below of your account data. It never runs by itself.</p>
+      <p>Downloads known articles from {usage.name} and discards them. It uses up to the amount below of your account data.</p>
       <label>Data limit (MB)<input type="number" min="1" step="1" value={megabytes} onChange={e => setMegabytes(e.target.value)} /></label>
       <label>Time limit (seconds)<input type="number" min="1" step="1" value={seconds} onChange={e => setSeconds(e.target.value)} /></label>
       <label>Connections<input type="number" min="1" step="1" value={connections} onChange={e => setConnections(e.target.value)} /></label>
-      <ConfirmButton label="Test speed" confirmLabel="Start speed test" variant="default" disabled={test.busy || !valid} target={JSON.stringify([id, limits])}
+      <ConfirmButton label="Test speed" confirmLabel="Start speed test" variant="default" disabled={test.busy || !valid} why={!valid && "Enter whole numbers from 1"} target={JSON.stringify([id, limits])}
         description={`Download up to ${formatBytes(limits.max_bytes)} from ${usage.name}?` +
           (fill ? " This is a backup account, which often has a paid allowance." : "")}
         onConfirm={() => test.start(async signal => {
@@ -141,7 +141,7 @@ function BandwidthForm({ policy, save }: { policy: BandwidthPolicyDto; save: (po
   }}><fieldset className="provider-fields" disabled={op.busy}>
     <div className="field"><label>Speed limit (MB per second)<input type="number" min="0.001" step="any" placeholder="No limit" value={cap} aria-describedby={noteId}
       onChange={e => setCap(e.target.value)} /></label>
-    <small id={noteId} className="muted">Shared by every account and all work. Changes apply at once.</small></div>
+    <small id={noteId} className="muted">For all accounts and all work together.</small></div>
     <label>Until (optional)<input type="datetime-local" value={until} onChange={e => setUntil(e.target.value)} /></label>
     {until && <label>After that (MB per second)<input type="number" min="0.001" step="any" placeholder="No limit" value={then} onChange={e => setThen(e.target.value)} /></label>}
     <button type="submit">Save speed limit</button></fieldset>
@@ -162,7 +162,7 @@ export function AccountsPanel({ client, revision }: { client: ApiClient; revisio
   if (!supported) return null;
   return <><section className="panel"><div className="panel-heading"><h2>Data usage</h2>
     <button type="button" className="icon-button" aria-label="Refresh usage" title="Refresh" disabled={usage.pending} onClick={usage.refresh}><RefreshIcon size={16} /></button></div>
-    <p className="panel-lead">Counts the bytes this app received, including retries. Use by other apps, and how your provider bills, can differ.</p>
+    <p className="panel-lead">What this app received, retries included. Your provider may count differently.</p>
     <ReadStatus {...usage} loading={!usage.data && !usage.error} retry={usage.refresh} />
     {usage.data?.providers?.length === 0 && <p>Add a provider to measure its usage.</p>}
     <ul className="usage-list">{usage.data?.providers?.map(row => <UsageCard key={row.endpoint_id} client={client} usage={row}

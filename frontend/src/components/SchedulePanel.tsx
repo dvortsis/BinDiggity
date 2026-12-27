@@ -3,8 +3,11 @@ import type { ApiClient } from "../api";
 import type { PauseDto, PauseScope, PrefetchHold, ProviderDto, QuietHoursDto, WorkScheduleResponse } from "../contracts";
 import { RefreshSettings } from "./CrawlRefresh";
 import { useOperation } from "./FileDetails";
+import { plural } from "./format";
 import { SCAN_HOLDS } from "./groupCrawlState";
 import { ReadStatus, useResource } from "./WorkspacePanels";
+import { off } from "./tip";
+import { Hint } from "./Hint";
 
 const REFRESH_MS = 15_000;
 
@@ -83,7 +86,7 @@ function QuietHours({ saved, fixed, busy, save }: {
     <fieldset className="provider-fields" disabled={busy}>
       <label className="check-row"><input type="checkbox" checked={draft.enabled} aria-describedby={hint}
         onChange={e => setDraft({ ...draft, enabled: e.target.checked })}/> Keep quiet hours</label>
-      <p id={hint} className="muted">No automatic refresh, loading ahead or new video thumbnails in this period. What you open yourself still loads.</p>
+      <p id={hint} className="muted">Holds refreshes, loading ahead and new video thumbnails. What you open still loads.</p>
       {draft.enabled && <>
         <label>From<input type="time" required value={start} onChange={e => setStart(e.target.value)}/></label>
         <label>To<input type="time" required value={end} onChange={e => setEnd(e.target.value)}/></label>
@@ -93,9 +96,11 @@ function QuietHours({ saved, fixed, busy, save }: {
           onChange={e => setDraft({ ...draft, hold_queue: e.target.checked })}/> Also hold queued downloads and crawls</label>
         {startMinute !== null && startMinute === endMinute && <p role="alert">Choose different start and end times.</p>}
       </>}
-      {changed && <button className="primary-btn" disabled={!valid}>Save quiet hours</button>}
+      {changed && <button className="primary-btn" disabled={!valid} {...off(!valid && "Choose different start and end times")}>Save quiet hours</button>}
     </fieldset></form>;
 }
+
+const sentence = (text: string) => text[0].toUpperCase() + text.slice(1);
 
 /** The default refresh, quiet hours and every pause level except newsgroups and single jobs, which have their own pages. */
 export function SchedulePanel({ client, providers, refreshSwitch, switchState, onSwitchesChanged, onGroups }: {
@@ -124,16 +129,17 @@ export function SchedulePanel({ client, providers, refreshSwitch, switchState, o
   if (!data) return <section className="panel"><h2>Schedule</h2>{status}</section>;
   const { quiet_hours, fixed_connections, pause_all_until_utc, optional, providers: pausedProviders } = data.schedule;
   const names = new Map(providers.map(p => [p.endpoint_id, p.name]));
+  const loadedAhead = data.prefetch.used + data.prefetch.unused;
   const allPaused = data.scan_hold === "pause_all" ? { until_utc: pause_all_until_utc } : null;
   return <>
-    <section className="panel"><h2>Default refresh</h2>
-      <p className="muted">For every newsgroup that you follow, unless it has its own settings. Change those, or the crawl order, under <button type="button" className="link-button" onClick={onGroups}>Groups</button>.</p>
+    <section className="panel"><h2 className="hint-heading">Default refresh<Hint about="refreshes" lines={["New posts come first, then older ones", "Refreshes go on when this window is closed", "Those missed while BinDiggity was off run once"]} /></h2>
+      <p className="muted">For newsgroups without their own settings. Those, and the crawl order, are under <button type="button" className="link-button" onClick={onGroups}>Groups</button>.</p>
       {/* The switch below says it already when only that is off. */}
       {data.scan_hold && data.scan_hold !== "switched_off" && <p role="status">{SCAN_HOLDS[data.scan_hold]}</p>}
       {refreshSwitch && <ul className="member-list">{refreshSwitch}</ul>}
       <RefreshSettings client={client} data={data} onSaved={setData} />
-      <p className="muted">Refreshes run while BinDiggity runs, also when this window is closed. Those missed while it was off run once.</p>
-      <p className="muted">Loading ahead: {data.prefetch.hold ? PREFETCH_HOLDS[data.prefetch.hold] : "ready"}. {data.prefetch.used + data.prefetch.unused > 0 && `You opened ${data.prefetch.used.toLocaleString()} of the ${(data.prefetch.used + data.prefetch.unused).toLocaleString()} files it loaded.`}</p>
+      <dl className="stat-grid" aria-label="Loading ahead"><div className="stat-row"><dt>Loading ahead</dt><dd>{data.prefetch.hold ? sentence(PREFETCH_HOLDS[data.prefetch.hold]) : "Ready"}</dd></div>
+        {loadedAhead > 0 && <div className="stat-row"><dt>Opened by you</dt><dd>{data.prefetch.used.toLocaleString()} of {plural(loadedAhead, "file")} loaded ahead</dd></div>}</dl>
     </section>
     <section className="panel"><h2>Pause</h2>{status}
       {op.error && <p role="alert">{op.error}</p>}
@@ -145,7 +151,7 @@ export function SchedulePanel({ client, providers, refreshSwitch, switchState, o
         {data.connections.map(({ endpoint_id, load }) => {
           const name = names.get(endpoint_id) ?? `Provider ${endpoint_id}`;
           return <li key={endpoint_id}><span><strong>{name}</strong>
-            <small>{load.active} of {load.hard_cap} connections in use. Crawls and downloads use up to {load.active_limit} for now.</small></span>
+            <small>{load.active} of {load.hard_cap} connections in use · up to {load.active_limit} for crawls and downloads</small></span>
             {control(name, { scope: "provider", id: endpoint_id }, pausedProviders[endpoint_id])}</li>;
         })}
       </ul>

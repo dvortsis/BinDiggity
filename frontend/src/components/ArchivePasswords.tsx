@@ -3,6 +3,7 @@ import { errorText, type ApiClient } from "../api";
 import type { ArchivePasswordDto, DecimalId, FilePasswordsDto } from "../contracts";
 import { ConfirmButton } from "./ConfirmButton";
 import { inventoryResponse } from "./WorkspacePanels";
+import { off } from "./tip";
 
 const COPIED_MS = 2000;
 
@@ -107,7 +108,7 @@ function Passwords({ client, fileId, encrypted, id }: { client: ApiClient; fileI
       }
     }}>
       <label>Password<input type="text" autoFocus autoComplete="off" spellCheck={false} maxLength={256} value={draft} onChange={e => setDraft(e.target.value)} /></label>
-      <button type="submit" className="primary-btn" disabled={busy || !draft.trim()}>Add</button>
+      <button type="submit" className="primary-btn" disabled={busy || !draft.trim()} {...off(!draft.trim() && "Enter a password first")}>Add</button>
       <button type="button" onClick={() => { setDraft(""); setAdding(false); requestAnimationFrame(() => addButton.current?.focus()); }}>Cancel</button>
     </form> : <div className="form-actions">
       <button type="button" ref={addButton} disabled={busy || !known} onClick={() => setAdding(true)}>Add password</button>

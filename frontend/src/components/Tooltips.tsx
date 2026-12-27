@@ -8,12 +8,21 @@ const LEAVE_MS = 140;
 const GAP = 8, EDGE = 8;
 /** A wider element shows its tooltip at the pointer instead of its middle. */
 const WIDE = 320;
+/** Controls that are off, also those in a group that is off. */
+const OFF = ":is(button, input, select, textarea):disabled, [aria-disabled='true']";
+/** Everything with something to say. */
+const TIPPED = `:is([title], ${OFF})`;
+/** What is left when a control names no reason of its own. */
+const BUSY = "Something is still loading or being saved";
 const MOVES = new Set(["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
 
 const cutOff = (element: Element) => {
   if (!element.clientWidth || (element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 3)) return false;
   return getComputedStyle(element).overflow !== "visible";
 };
+/** What the tooltip of an element says: its title, and why it is off when it is. */
+const says = (element: Element, title: string | null) =>
+  [title, element.matches(OFF) && (element.getAttribute("data-why") ?? BUSY)].filter(Boolean).join("\n");
 /** A tooltip that only repeats what can be read in full says nothing. */
 function repeats(element: HTMLElement, text: string) {
   const said = (element instanceof HTMLSelectElement ? element.selectedOptions[0]?.text : element.innerText ?? element.textContent)?.trim();
@@ -46,7 +55,7 @@ function fill(box: HTMLElement, text: string) {
 }
 
 /**
- * Draws every `title` of the page as a tooltip in the style of the skin, for the pointer and for the keyboard. Escape closes it,
+ * Draws every `title` of the page as a tooltip in the style of the skin, and why a control is off (see `off`), for the pointer and for the keyboard. Escape closes it,
  * the pointer can rest on it, and it stays inside the window. Mount it once for the whole window.
  *
  * It works outside of React, because a tooltip that moves with the pointer must not draw the page again.
@@ -54,18 +63,20 @@ function fill(box: HTMLElement, text: string) {
 export function Tooltips() {
   useEffect(() => {
     /** The element whose title is held here, so that the browser does not draw it too. */
-    let held: { element: HTMLElement; text: string; described: boolean } | null = null;
+    let held: { element: HTMLElement; title: string | null; described: boolean } | null = null;
     let box: HTMLElement | null = null;
     let timer = 0, leaving = 0, closedAt = -Infinity, movedAt = -Infinity, pointerX: number | null = null;
-    // A new text of the same element, such as a count that grows.
+    // A new text of the same element, such as a count that grows, or a button that can be used again.
     const changes = new MutationObserver(() => {
       if (!held) return;
-      const text = held.element.getAttribute("title");
-      if (text === "") return;
-      held.text = text ?? "";
-      if (text === null) { release(); return; }
-      held.element.setAttribute("title", "");
-      if (box) { fill(box, text); place(); }
+      const title = held.element.getAttribute("title");
+      if (title !== "") {
+        held.title = title;
+        held.element.setAttribute("title", "");
+      }
+      const text = says(held.element, held.title);
+      if (!text) release();
+      else if (box) { fill(box, text); place(); }
     });
     const gone = () => { if (held && !held.element.isConnected) release(); };
     let watching = 0;
@@ -83,7 +94,7 @@ export function Tooltips() {
       window.clearTimeout(leaving);
       close();
       changes.disconnect();
-      if (held) { if (held.text) held.element.setAttribute("title", held.text); else held.element.removeAttribute("title"); }
+      if (held) { if (held.title) held.element.setAttribute("title", held.title); else held.element.removeAttribute("title"); }
       held = null;
     }
     function place() {
@@ -97,8 +108,10 @@ export function Tooltips() {
       box.style.top = Math.max(EDGE, top) + "px";
     }
     function open() {
-      if (!held?.element.isConnected || repeats(held.element, held.text)) return;
-      box = draw(held.text);
+      if (!held?.element.isConnected) return;
+      const text = says(held.element, held.title);
+      if (!text || repeats(held.element, text)) return;
+      box = draw(text);
       // Everything outside an open dialog is out of reach.
       (held.element.closest("dialog[open]") ?? document.fullscreenElement ?? document.body).append(box);
       box.showPopover?.();
@@ -113,13 +126,13 @@ export function Tooltips() {
       window.clearTimeout(leaving);
       if (held?.element === element) return;
       release();
-      const text = element.getAttribute("title");
-      if (!text) return;
+      const title = element.getAttribute("title");
+      if (!says(element, title)) return;
       pointerX = x;
-      held = { element, text, described: false };
+      held = { element, title, described: false };
       // Empty and not removed: a parent with a title would be next, and a title that the page takes away is noticed.
       element.setAttribute("title", "");
-      changes.observe(element, { attributes: true, attributeFilter: ["title"] });
+      changes.observe(element, { attributes: true, attributeFilter: ["title", "data-why", "disabled", "aria-disabled"] });
       timer = window.setTimeout(open, performance.now() - closedAt < WARM_MS ? AGAIN_MS : DELAY_MS);
     }
     function leave() {
@@ -131,15 +144,15 @@ export function Tooltips() {
       if (event.pointerType === "touch" || !(event.target instanceof Element)) return;
       if (box?.contains(event.target)) { window.clearTimeout(leaving); return; }
       if (held?.element.contains(event.target)) {
-        const inner = event.target.closest<HTMLElement>("[title]");
+        const inner = event.target.closest<HTMLElement>(TIPPED);
         if (!inner || inner === held.element || !held.element.contains(inner)) { window.clearTimeout(leaving); return; }
       }
-      const element = event.target.closest<HTMLElement>("[title]:not([title=''], iframe)");
+      const element = event.target.closest<HTMLElement>(TIPPED + ":not([title=''], iframe)");
       if (element) hold(element, event.clientX); else leave();
     };
     const focused = (event: FocusEvent) => {
       if (performance.now() - movedAt > 200 || !(event.target instanceof HTMLElement)) return;
-      const element = event.target.closest<HTMLElement>("[title]") ?? event.target.querySelector<HTMLElement>("[title]");
+      const element = event.target.closest<HTMLElement>(TIPPED) ?? event.target.querySelector<HTMLElement>("[title]");
       if (element && !element.matches("main")) hold(element, null); else release();
     };
     const key = (event: KeyboardEvent) => {

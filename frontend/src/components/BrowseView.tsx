@@ -35,6 +35,7 @@ import { groupingText, isNarrowed, readingText, useSince, Working, WorkingBar } 
 import { SearchInstead } from "./SearchInstead";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { ValueName } from "./GroupName";
+import { off } from "./tip";
 
 export { useBrowsePage };
 export type { BrowsePage, BrowseQuery };
@@ -186,6 +187,9 @@ function SetMosaic({ set, sample, client, showIcons, width }: { set: SetRowDto; 
   </div>;
 }
 
+/** Why the actions on a list are off after it failed to load. */
+const NOT_READ = "The list could not be read. Refresh it first.";
+
 export function BrowseView(props: BrowseViewProps) {
   const undo = useUndoNotice();
   const [levels, setLevels] = useState(props.threadLevels ?? DEFAULT_THREAD_LEVELS);
@@ -307,6 +311,7 @@ function Results(props: BrowseViewProps & {
   const latestTurn = useRef(new Map<string, number>());
   /** The selection may still change without the user, so nothing may act on it. */
   const unready = selecting.size > 0 || (presentation !== "threaded" && ((page.loading && !page.refreshing) || !!page.error || !page.result));
+  const unreadyWhy = presentation !== "threaded" && !!page.error && NOT_READ;
   const [active, setActive] = useState<string | null>(null);
   const [notice, setNotice] = useState<UndoNotice | null>(null);
   const bulkMenu = useId();
@@ -743,7 +748,7 @@ function Results(props: BrowseViewProps & {
           {!onboarding && <button type="button" className="primary-btn" onClick={props.onFollowGroup}>Follow a group</button>}<button type="button" onClick={props.onImportNzb}>Import NZB</button>
         </>}</div></div> :
       result && <div className="results-list" data-outgoing={outgoing ? "" : undefined} inert={!!outgoing}><div className="result-count">
-        {presentation !== "details" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} onChange={selectPage} />}
+        {presentation !== "details" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} why={!page.loading && !items.length && "Nothing is listed"} onChange={selectPage} />}
         {result.headings?.length ? <>{!result.pending && <span><strong>{countLabel(result)}</strong> {result.total_distinct === 1 ? noun[0] : noun[1]} in {plural(result.total_groups ?? 0, "group")}</span>}
           <span className="group-folds"><button type="button" className="link-button" onClick={() => page.folds?.setAll(true)}>Close all groups</button>
           <button type="button" className="link-button" onClick={() => page.folds?.setAll(false)}>Open all groups</button></span></> :
@@ -754,7 +759,7 @@ function Results(props: BrowseViewProps & {
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>
           <thead><tr>{COLUMNS.map(column => <ColumnHead key={column.id} column={column} grouped={!!query.levels?.length} sort={query.ast.sort_keys[0]}
             onSort={key => props.onQueryChange({ ...query, ast: { ...query.ast, sort_keys: [key] } })}>
-            {column.id === "select" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
+            {column.id === "select" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} why={!page.loading && !items.length && "Nothing is listed"} onChange={selectPage} />}</ColumnHead>)}</tr></thead>
           <LongList key={props.rows} kind={"details/" + props.rows} table items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned} /></table></div> :
         <LongList kind={[presentation, query.ast.projection].join("/")} items={entries} isWide={isHeading} itemKey={entryKey} render={renderEntry} pinned={pinned}
           className={"items-" + presentation} style={{ "--thumbnail-size": props.size + "px" } as CSSProperties} />}
@@ -764,12 +769,13 @@ function Results(props: BrowseViewProps & {
       <span role="status">{page.moreError ?? `${items.length.toLocaleString()}${total ? ` of ${total}` : ""} loaded`}{page.loadingMore && " · Loading more…"}</span>
       {page.more && <LoadMore auto={!page.moreError} onLoad={page.more}>{page.moreError ? "Try again" : "Load more"}</LoadMore>}</div>}
     {presentation !== "threaded" && result && page.more === undefined && (page.previous || page.next) && <nav className="pagination" aria-label="Pages">
-      <button type="button" disabled={page.loading || !!page.error || !page.previous} onClick={() => page.previous?.()}><ChevronLeftIcon size={16} />Previous page</button>
+      <button type="button" disabled={page.loading || !!page.error || !page.previous} {...off(!!page.error && NOT_READ, !page.loading && !page.previous && "This is the first page")} onClick={() => page.previous?.()}><ChevronLeftIcon size={16} />Previous page</button>
       <span>Page {page.pageNumber ?? 1}</span>
-      <button type="button" disabled={page.loading || !!page.error || !page.next} onClick={() => page.next?.()}>Next page<ChevronRightIcon size={16} /></button></nav>}
+      <button type="button" disabled={page.loading || !!page.error || !page.next} {...off(!!page.error && NOT_READ, !page.loading && !page.next && "This is the last page")} onClick={() => page.next?.()}>Next page<ChevronRightIcon size={16} /></button></nav>}
     {(totalSelected > 0 || selecting.size > 0 || manifest) && <section aria-label="Bulk selection" className="bulk-bar">
       {manifest ? <div className="bulk-question"><p role="status">{describeManifest(manifest)}</p>
         <button type="button" className={manifest.kind === "delete_local_copy" ? "danger-btn" : "primary-btn"} disabled={busy || manifest.count <= leftOut(manifest)}
+          {...off(manifest.count <= leftOut(manifest) && "All of these files are hidden or blocked")}
           onClick={() => run(() => execute(manifest))}>{manifest.kind === "delete_local_copy" ? "Delete copies" : "Start download"}</button>
         <button type="button" disabled={busy} onClick={() => props.onManifest(null)}>Cancel</button></div> : <>
       <button type="button" className="icon-button" aria-label="Clear selection" title="Clear selection (Esc)"
@@ -777,12 +783,12 @@ function Results(props: BrowseViewProps & {
       <strong className="bulk-count">{totalSelected.toLocaleString()} selected</strong>
       {selecting.size > 0 && <span className="muted" role="status">Selecting…</span>}
       {checking && <><span className="muted" role="status">Checking the files…</span><button type="button" className="quiet-btn" onClick={dropQuestion}>Cancel</button></>}
-      <button type="button" className="primary-btn" disabled={busy || unready || checking} onClick={() => void aside(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
-      {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || unready}
+      <button type="button" className="primary-btn" disabled={busy || unready || checking} {...off(unreadyWhy)} onClick={() => void aside(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
+      {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || unready} {...off(unreadyWhy)}
         aria-label="Download with preset…" title="Download with a preset" onClick={() => setPresetFiles([...selected])}>With preset…</button>}
-      {menus.collect && <button type="button" disabled={busy || unready} title="Put the selected files together in a set" onClick={collectSelected}><LayersIcon size={16} />Put in a set…</button>}
-      <button type="button" disabled={busy || unready} onClick={exportSelected}>Export NZB</button>
-      <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || unready}><MoreIcon size={18} /></button>
+      {menus.collect && <button type="button" disabled={busy || unready} {...off(unreadyWhy)} title="Put the selected files together in a set" onClick={collectSelected}><LayersIcon size={16} />Put in a set…</button>}
+      <button type="button" disabled={busy || unready} {...off(unreadyWhy)} onClick={exportSelected}>Export NZB</button>
+      <button type="button" className="icon-button" popoverTarget={bulkMenu} aria-label="More actions" title="More actions" disabled={busy || unready} {...off(unreadyWhy)}><MoreIcon size={18} /></button>
       <div popover="auto" id={bulkMenu} className="panel browse-popover menu-popover" aria-label="More actions">
         {selectionProjection === "sets" && <button type="button" popoverTarget={bulkMenu} popoverTargetAction="hide"
           onClick={() => void aside(() => freeze("download_entire_set"))}>Download whole sets, without the filters…</button>}
@@ -792,7 +798,7 @@ function Results(props: BrowseViewProps & {
           onClick={() => void aside(() => freeze("delete_local_copy"))}>Delete downloaded copies…</button>
       </div>
       {selectionProjection === "sets" && !singletons.length && selected.length >= 2 && <ConfirmButton label="Merge sets…" confirmLabel="merge" variant="default"
-        target={JSON.stringify(selected)} disabled={busy || page.loading || !!page.error}
+        target={JSON.stringify(selected)} disabled={busy || page.loading || !!page.error} why={!!page.error && NOT_READ}
         description={`Merge ${plural(selected.length, "set")} into “${setTitle(selected[0])}”? The others stop being separate sets.`}
         onConfirm={() => run(async () => {
           const r = await client.mergeSets(selected[0], selected.slice(1));
