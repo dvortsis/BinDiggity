@@ -168,8 +168,6 @@
   border: 1px solid var(--control-border, var(--border)); border-radius: var(--control-radius); background: var(--surface);
 }
 .icon-menu .pill-select > .pill-value + svg { grid-area: 2 / 2; margin-inline-end: 10px; }
-.sender-filter { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
-.sender-filter input { width: 100%; }
 /* Below this width the icons have a row of their own under the search. */
 @media (width < 1024px) {
   .app-shell[data-toolbar-collapsed] { grid-template-rows: auto minmax(0, 1fr) auto; }
@@ -220,6 +218,13 @@
 /* In a small window the title scrolls away, so the bar ends higher. */
 @media (width < 768px), (height < 640px) {
   .new-rows, .new-rows[data-rows] { inset-block-start: calc(var(--page-bar-height, 0px) - var(--page-title-height, 0px) - var(--canvas-padding) + 8px); }
+}
+/* A line along the top edge while something is read or counted. */
+.working-bar { position: sticky; inset-block-start: var(--page-bar-height, 0px); z-index: 3; height: 0; animation: come-in .2s .3s backwards; pointer-events: none; }
+.working-bar > i { position: absolute; inset: 0 0 auto; height: 3px; overflow: hidden; background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.working-bar > i::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 30%; background: var(--accent); animation: tray 1.6s ease-in-out infinite alternate; }
+@media (width < 768px), (height < 640px) {
+  .working-bar { inset-block-start: calc(var(--page-bar-height, 0px) - var(--page-title-height, 0px) - var(--canvas-padding)); }
 }
 .new-rows button { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding-inline: 14px; border-radius: 999px; box-shadow: 0 4px 16px rgb(10 14 30 / 30%); font-weight: 600; }
 /* The rows of the last list, until the first ones of the new list are here. A quick answer shows none of this. */

@@ -321,6 +321,12 @@ export class ApiClient {
     }, signal);
   }
 
+  /** Senders whose name or address contains the text, for someone who is typing it. */
+  async findSenders(containing: string, content_type: ContentType, signal?: AbortSignal): Promise<string[]> {
+    const { senders } = await this.request<{ senders: string[] }>("GET", "/api/v1/senders?" + new URLSearchParams({ containing, content_type }), undefined, signal);
+    return senders;
+  }
+
   /** Files under the headings of their groups. */
   queryGrouped(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; cursor?: string | null },
     options: GroupedListOptions, signal?: AbortSignal): Promise<QueryResponse> {

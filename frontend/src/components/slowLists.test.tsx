@@ -6,9 +6,10 @@ import { buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type FileRowDto, type Grou
   type ThreadBranchNodeDto, type ThreadNodesResponse } from "../contracts";
 import { takeTurns } from "../turns";
 import type { BrowseQuery } from "./BrowseQueryControls";
+import { BrowseView } from "./BrowseView";
+import { typeCount } from "./format";
 import { useBrowsePage, type BrowsePage } from "./browseCatalog";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
-import { NEWEST_ONLY } from "./format";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 
 const meta = { semantic_version: 1, catalog_revision: 17, policy_generation: 4 };
@@ -65,12 +66,12 @@ it("shows the branches of the newest files until all files are counted", async (
   const row = () => host.querySelector('[role="treeitem"]')?.textContent;
   expect(row()).toContain("3+ files");
   expect(row()).not.toContain("5 KB");
-  expect(host.textContent).toContain(NEWEST_ONLY);
+  expect(host.textContent).toContain("Counts with a + go up");
   read.mockResolvedValue(nodes([branch(4000)]));
   await pass(3000);
   expect(row()).toContain((4000).toLocaleString() + " files");
   expect(row()).toContain("5 KB");
-  expect(host.textContent).not.toContain(NEWEST_ONLY);
+  expect(host.textContent).not.toContain("Counts with a + go up");
   // Branches of the newest files never take the place of complete ones.
   read.mockResolvedValue(nodes([branch(3)], { pending: true, total_is_exact: false }));
   await act(async () => root.render(<ThreadedBrowseView client={client} query={query} threadLevels={DEFAULT_THREAD_LEVELS.slice(1, 2)} selected={new Set()} known={new Map()} catalogTick={1}
@@ -86,7 +87,7 @@ it("shows counts of the newest files until all files are counted", async () => {
   await act(async () => root.render(<CategoryFacetsPanel open client={client} query={query} onQueryChange={vi.fn()} onRefresh={vi.fn()} />));
   await pass(300);
   expect(host.querySelector(".facet-list")?.textContent).toContain("3+ files");
-  expect(host.querySelector(".facet-total")?.textContent).toContain("Counting the rest");
+  expect(host.querySelector(".facet-total")?.textContent).toContain("Counts with a + go up");
   read.mockResolvedValue(facets(4000, false));
   await pass(3000);
   expect(host.querySelector(".facet-list")?.textContent).toContain((4000).toLocaleString() + " files");
@@ -115,4 +116,53 @@ it("gives a free connection to a list before pictures, and never uses more than 
   ends.get("p3")!(); ends.get("l2")!();
   await Promise.all(all);
   expect(order).toEqual(["p1", "p2", "l1", "p3", "l2"]);
+});
+
+it("keeps looking while nothing is found yet, and only then says that nothing matches", async () => {
+  const nothing = () => undefined, search = { ...query, levels: undefined, phrase: "poster" };
+  const empty = (extra: Partial<QueryResponse> = {}) => list(0, { items: [], headings: undefined, total_distinct: 1_003_003, ...extra });
+  vi.spyOn(client, "queryCatalog").mockResolvedValue(empty());
+  const show = (page: Partial<BrowsePage>) => act(async () => root.render(<BrowseView client={client} query={search} page={{ result: null, loading: true, error: null, ...page } as BrowsePage} presentation="details" groups={[]} providerCount={1}
+    showFileTypeIcons inspectorOpen={false} onQueryChange={nothing} onPresentationChange={nothing} onToggleInspector={nothing}
+    onSaveSearch={nothing} onActiveItem={nothing} onInspect={nothing} onInspectSet={nothing} onPreview={nothing} onRefresh={nothing} onStatus={nothing}
+    onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} onExportNzb={nothing} />));
+  await show({});
+  expect(host.textContent).toContain("Searching for “poster”…");
+  expect(host.querySelector(".working-time")).toBeNull();
+  await pass(4000);
+  expect(host.querySelector(".working-time")?.textContent).toBe("4 s");
+  // The time goes on when an empty answer arrives that is not the last word.
+  await show({ loading: false, result: empty({ pending: true, total_is_exact: false }) });
+  await pass(2000);
+  expect(host.querySelector(".working-time")?.textContent).toBe("6 s");
+  expect(host.textContent).not.toContain("No matching results");
+  // The size of the newsgroups is no result of a search.
+  await show({ loading: false, result: { ...empty({ pending: true, total_is_exact: false }), items: [file] } });
+  expect(host.querySelector(".result-count")?.textContent).toContain("Counting all matches…");
+  expect(host.textContent).not.toContain("1,003,003");
+  await show({ loading: false, result: empty({ total_distinct: 0 }) });
+  expect(host.textContent).toContain("No matching results");
+  expect(host.querySelector(".working-bar")).toBeNull();
+  expect([...host.querySelectorAll(".search-instead button")].map(b => b.textContent)).toEqual(["Senders", "File names", "Subjects"]);
+});
+
+it("says how the tree is being read until it is complete", async () => {
+  let answer!: (value: ThreadNodesResponse) => void;
+  const read = vi.spyOn(client, "queryThreadNodes").mockReturnValue(new Promise(done => { answer = done; }));
+  await act(async () => root.render(<ThreadedBrowseView client={client} query={query} onQueryChange={vi.fn()} threadLevels={DEFAULT_THREAD_LEVELS.slice(1, 2)} selected={new Set()} known={new Map()}
+    onToggle={vi.fn()} onSelectBranch={vi.fn()} onPreview={vi.fn()} onInspect={vi.fn()} onInspectSet={vi.fn()} onRefresh={vi.fn()} />));
+  await pass(5000);
+  expect(host.querySelector(".facet-total")?.textContent).toBe("Grouping the files…5 s");
+  read.mockResolvedValue(nodes([branch(4000)]));
+  await act(async () => answer(nodes([branch(3)], { pending: true, total_is_exact: false })));
+  expect(host.querySelector(".facet-total")?.textContent).toContain("more groups follow.5 s");
+  expect(host.querySelector(".working-bar")).not.toBeNull();
+  await pass(3000);
+  expect(host.querySelector(".facet-total")?.textContent).toBe("1 sender");
+  expect(host.querySelector(".working-bar")).toBeNull();
+});
+
+it("shows no zero on a tab while its files are still counted", () => {
+  expect([typeCount(0, "newest"), typeCount(2100, "newest"), typeCount(2100, "about"), typeCount(0), typeCount(undefined), typeCount(7, "none")])
+    .toEqual(["…", (2100).toLocaleString() + "+", "~" + (2100).toLocaleString(), "0", null, "…"]);
 });

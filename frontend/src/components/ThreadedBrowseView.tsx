@@ -19,9 +19,11 @@ import { joinMarks, knownMark, MarkBox, markOf, partlyLoaded, restOf, type Known
 import { groupCopies, patternFact, useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { askAgain } from "../turns";
-import { filesInGroup, formatDay, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
+import { filesInGroup, formatDay, plural, senderName, totalSize } from "./format";
 import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon } from "./Icons";
+import { SearchInstead } from "./SearchInstead";
 import { useBriefly } from "./Skeleton";
+import { groupingText, readingText, useSince, Working, WorkingBar } from "./Working";
 import { appendNodes, branchId, openPages, pathKey, segment, treeRows, updateNodes, type BranchRow, type FileRow, type TreePages, type TreeRow } from "./threadRows";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 
@@ -98,7 +100,7 @@ function Pipeline({ levels, change }: { levels: ThreadLevelSpec[]; change: (leve
 }
 
 interface ThreadProps {
-  client: ApiClient; query: BrowseQuery; threadLevels?: ThreadLevelSpec[]; onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
+  client: ApiClient; query: BrowseQuery; onQueryChange?: (query: BrowseQuery) => void; threadLevels?: ThreadLevelSpec[]; onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
   selected: ReadonlySet<DecimalId>; onToggle: (id: DecimalId) => void;
   /** The files of branches that were selected or cleared as a whole, by path. */
   known: KnownGroups;
@@ -530,8 +532,13 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   }
   const data = pages["[]"]?.data, [one, many] = data?.kind === "files" ? ["file", "files"] : VALUES[request.levels[0]?.key as keyof typeof VALUES] ?? ["group", "groups"];
   const growing = Object.entries(pages).some(([key, { data }]) => data?.pending && data.branches.length > 0 && (key === "[]" || places.has(key)));
+  const failed = !!pages["[]"]?.error;
+  const doing = failed ? null : !data ? readingText(props.query, true) : growing ? groupingText(props.query) : null;
+  const since = useSince(JSON.stringify(request), !!doing);
   return <div className="results-list" data-outgoing={outgoing || undefined}>
-    <p className="facet-total" role={growing ? "status" : undefined}>{growing ? NEWEST_ONLY : data && rowsOf(data) ? plural(Math.max(data.total_distinct, rowsOf(data)), one, many) : "\u00a0"}</p>
+    {doing && <WorkingBar />}
+    <p className="facet-total">{doing ? <Working since={since}>{doing}</Working> : data && rowsOf(data) ? plural(Math.max(data.total_distinct, rowsOf(data)), one, many) : "\u00a0"}</p>
     <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>
-      <LongList kind="threaded" items={rows} itemKey={row => row.id} render={renderRow} pinned={places.get(active ?? "") ?? -1} onNear={near} /></div></div>;
+      <LongList kind="threaded" items={rows} itemKey={row => row.id} render={renderRow} pinned={places.get(active ?? "") ?? -1} onNear={near} /></div>
+    {props.onQueryChange && data && !data.pending && !rowsOf(data) && <SearchInstead query={props.query} onQueryChange={props.onQueryChange} />}</div>;
 }

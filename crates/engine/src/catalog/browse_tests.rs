@@ -1470,3 +1470,33 @@ fn lists_open_with_more_than_a_thousand_block_rules() {
             .is_empty()
     );
 }
+
+#[test]
+fn senders_are_found_by_a_part_of_their_name() {
+    let (fx, _, _) = catalog(40);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "INSERT INTO senders(normalized_sender) VALUES
+           ('alice <alice@posts.invalid>'),('malice <m@posts.invalid>'),('élodie <e@posts.invalid>'),
+           ('100% alibi <x@posts.invalid>'),('gone alice <g@posts.invalid>');
+         UPDATE files SET normalized_sender='malice <m@posts.invalid>' WHERE file_id=1;
+         UPDATE files SET normalized_sender='alice <alice@posts.invalid>' WHERE file_id=2;
+         UPDATE files SET normalized_sender='élodie <e@posts.invalid>',content_type='videos' WHERE file_id=3;",
+    );
+    let find = |text: &str, ty, limit| cat.senders_containing(text, ty, limit).unwrap();
+    let photos = Some(ContentType::Photos);
+    // Capital letters don't matter, and names that begin with the text come first.
+    assert_eq!(
+        find(" ALIce ", photos, 9),
+        ["alice <alice@posts.invalid>", "malice <m@posts.invalid>"]
+    );
+    assert_eq!(find("alice", photos, 1), ["alice <alice@posts.invalid>"]);
+    assert_eq!(find("alice", None, 9).len(), 3);
+    assert_eq!(find("Élo", photos, 9), Vec::<String>::new());
+    assert_eq!(find("Élo", Some(ContentType::Videos), 9).len(), 1);
+    // Nothing in the text is a wildcard.
+    assert_eq!(find("0% a", None, 9), ["100% alibi <x@posts.invalid>"]);
+    assert_eq!(find("%", None, 9).len(), 1);
+    assert!(find("  ", None, 9).is_empty());
+}

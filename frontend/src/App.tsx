@@ -16,6 +16,9 @@ import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./compon
 import { useViews } from "./components/views";
 import { announceReconnected, refreshedText, STREAM_RESTART_MS } from "./components/connection";
 import { useRefreshable, useViewRefresh } from "./components/viewRefresh";
+import { addCondition, readSearch } from "./components/filterSyntax";
+import { isNarrowed } from "./components/Working";
+import type { CountsState } from "./components/format";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { DownloadLocationProvider } from "./components/SavedFiles";
 import { ContextMenuHost } from "./components/contextMenu";
@@ -131,7 +134,7 @@ function withoutContentType(expr: MemberExpr | null): MemberExpr | null {
 }
 
 function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: BrowseQuery, revision: number) {
-  const [counts, setCounts] = useState<Partial<Record<ContentType, number>>>();
+  const [known, setKnown] = useState<{ request: string; counts?: Partial<Record<ContentType, number>>; state?: CountsState }>();
   const { scope, member_selector, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs } = query.ast;
   const selector = withoutContentType(member_selector), branchFilter = withoutContentType(query.branch);
   const within = segments(query.within);
@@ -155,11 +158,13 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
           const type = bucket.value;
           if (type === "photos" || type === "videos" || type === "archives" || type === "unidentified") next[type] = bucket.file_count;
         }
-        setCounts(next);
-      } else if (!result.pending) setCounts(undefined);
+        const state = !result.pending ? undefined : isNarrowed(query) ? "newest" : "about";
+        // Counts of a part must not take the place of complete ones.
+        setKnown(old => state && old?.request === request && old.counts && !old.state ? old : { request, counts: next, state });
+      } else if (!result.pending) setKnown({ request });
       return result.pending ? "soon" : true;
     } catch {
-      if (!signal?.aborted) setCounts(undefined);
+      if (!signal?.aborted) setKnown({ request });
       return true;
     }
   }, autoLoad && typeof client.queryFacets === "function");
@@ -170,7 +175,9 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
     return () => stop.abort();
   }, [client, request, now]);
   useEffect(refresh, [revision, refresh]);
-  return counts;
+  // The numbers of another search say nothing about this one.
+  if (known?.request === request) return { contentTypeCounts: known.counts, countsState: known.state };
+  return { contentTypeCounts: undefined, countsState: known && "none" as const };
 }
 
 export function App({ client: providedClient, autoLoad = true }: AppProps) {
@@ -374,7 +381,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const timer = window.setTimeout(() => void readAbout(client).catch(() => { /* The page reads it again. */ }), 2000);
     return () => window.clearTimeout(timer);
   }, [client, autoLoad]);
-  const contentTypeCounts = useContentTypeCounts(client, autoLoad, query, facetRevision);
+  const { contentTypeCounts, countsState } = useContentTypeCounts(client, autoLoad, query, facetRevision);
   // The threaded view has levels of its own, so its page needs no groups, which take long to make.
   const listed = presentation === "threaded" ? { ...query, levels: undefined } : query;
   const page = useBrowsePage(client, listed, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
@@ -654,12 +661,15 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
+  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={navigate} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts} countsState={countsState}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
     onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections()} refreshNote={refreshNote} sessionMode={sessionMode}
-    transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
+    transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={text => {
+      const { phrase, filter } = readSearch(text);
+      changeQuery({ ...query, phrase, branch: null, ast: filter ? { ...query.ast, member_selector: addCondition(query.ast.member_selector, filter) } : query.ast });
+    }} onSignOut={signOut}
     signingOut={signingOut} statusMessage={status} refresh={refresh} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
@@ -681,7 +691,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
-    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, refresh }} catalogTick={facetRevision}
+    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, countsState, refresh }} catalogTick={facetRevision}
       showContentTabs={section === "discover"} viewControlsSlot={viewControlsSlot}
       toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
       onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={choosePresentation} groups={groups.data?.groups ?? []}

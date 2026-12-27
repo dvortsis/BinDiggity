@@ -16,7 +16,8 @@ import { speedText, useCrawlSpeed } from "./crawlSpeed";
 import { CrawlFinds, SpeedLine } from "./CrawlStatus";
 import { lostProviders, outageText } from "./connection";
 import { clearRecentSearches, recentSearches, rememberSearch } from "./recentSearches";
-import { compactCount } from "./format";
+import { readSearch } from "./filterSyntax";
+import { compactCount, typeCount, type CountsState } from "./format";
 import { ResizeHandle } from "./ResizeHandle";
 import { parseSize, useStored } from "./stored";
 import { ShortcutsDialog, useSingleCharacterShortcuts } from "./ShortcutsDialog";
@@ -67,6 +68,7 @@ export interface AppShellProps {
   /** Unreviewed files found by watches. */
   reviewCount?: number | null;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
+  countsState?: CountsState;
   offlineMode?: boolean;
   pauseAll?: boolean;
   switchPending: boolean;
@@ -334,6 +336,8 @@ export function AppShell(props: AppShellProps) {
     rememberSearch(literal);
     if (!browsing) navigate("discover");
     props.onSearch(literal);
+    // It is a filter now, with a chip of its own. Left here, a changed text would be added to it.
+    if (readSearch(literal).filter) setSearchText("");
   }
   const recent = dialog === "commands" || dialog === "search" ? recentSearches() : [];
   const recentCommands: PaletteCommand[] = recent.map(text => ({ label: `Search again for “${text}”`, kind: "Recent search", icon: SearchIcon, run: () => search(text) }));
@@ -371,12 +375,13 @@ export function AppShell(props: AppShellProps) {
     const library = LIBRARY_SECTIONS[s.id];
     const count = library ? props.contentTypeCounts?.[library] :
       s.id === "queue" ? activeJobs : s.id === "rules" ? props.hiddenCount : s.id === "saved" ? props.reviewCount ?? null : null;
-    const showCount = appearance.showItemCounts && count != null && (!!library || count > 0);
+    const shown = library ? typeCount(props.contentTypeCounts?.[library], props.countsState) : count ? count.toLocaleString() : null;
+    const showCount = appearance.showItemCounts && shown !== null;
     return <button key={s.id} type="button" aria-label={s.label} aria-description={showCount
-        ? count + (library ? " matching files" : s.id === "rules" ? " hidden files" : " active or queued jobs") : undefined}
+        ? shown === "…" ? "Counting files" : shown + (library ? " matching files" : s.id === "rules" ? " hidden files" : " active or queued jobs") : undefined}
       aria-current={section === s.id ? "page" : undefined} title={s.shortcut ? `${s.label} (${s.shortcut})` : s.label}
       aria-keyshortcuts={s.shortcut} onClick={() => navigate(s.id)}><s.icon /><span className="rail-label">{s.label}</span>
-      {showCount && <span className="rail-count" data-attention={!library || undefined}>{count.toLocaleString()}</span>}</button>;
+      {showCount && <span className="rail-count" data-attention={!library || undefined}>{shown}</span>}</button>;
   }
   return <div className="app-shell" data-rail-collapsed={collapsed} data-rail-open={railOpen} data-inspector-open={inspector}
     data-inspector-overlay={inspectorOverlay} data-toolbar-collapsed={collapsedBar || undefined}
@@ -397,7 +402,7 @@ export function AppShell(props: AppShellProps) {
       <form className="catalog-search" role="search" onSubmit={e => { e.preventDefault(); search(searchText.trim()); }}>
         <button type="submit" aria-label="Search catalog"><SearchIcon size={18} /></button>
         <input type="search" aria-label="Search" value={searchText} onChange={e => setSearchText(e.target.value)}
-          placeholder="Search file names and subjects" />
+          placeholder="Search files and senders" />
         <button type="button" className="kbd-chip" aria-label="Search or run a command" onClick={() => setDialog("commands")} title="Command palette (Ctrl+K)"><kbd className="kbd-chip-text">Ctrl K</kbd></button>
       </form>
       {props.topTools}
