@@ -176,3 +176,28 @@ export function readFilter(expr: MemberExpr): TextFilter | null {
   const text = write(exclude ? expr.value : expr, 0);
   return text === null || !field ? null : { exclude, field, text };
 }
+
+/** Letters that always fit into one condition. */
+export const MAX_TEXT = 200;
+/** The condition that a field contains exactly this text, whatever characters it has. Up to `MAX_TEXT` letters. */
+export function containsText(field: TextField, text: string): MemberExpr {
+  return condition(field, [...text.trim()].map(escaped).join(""), false);
+}
+
+/** Adds a condition to those of a search. */
+export function addCondition(selector: MemberExpr | null, expr: MemberExpr): MemberExpr {
+  const parts = selector?.node === "and" ? selector.value : selector ? [selector] : [];
+  const all = [...parts.filter(part => JSON.stringify(part) !== JSON.stringify(expr)), expr];
+  // A list of its own keeps a single "and" filter in one piece.
+  return all.length === 1 && expr.node !== "and" ? expr : { node: "and", value: all };
+}
+
+const NAMES_A_FIELD = new RegExp(`(^|[\\s(])-?(${textFields.join("|")}):\\S`, "i");
+/** What is typed into the search at the top. With a field in it, such as `sender:alice`, it is a filter, and otherwise words. */
+export function readSearch(text: string): { phrase: string; filter: MemberExpr | null } {
+  if (NAMES_A_FIELD.test(text) && text.length <= MAX_FILTER_LENGTH) {
+    try { return { phrase: "", filter: parseFilter({ exclude: false, field: "filename", text }) }; }
+    catch (error) { if (!(error instanceof FilterSyntaxError)) throw error; }
+  }
+  return { phrase: text, filter: null };
+}

@@ -25,6 +25,7 @@ function isDiagnostics(value: unknown): value is StorageDiagnosticsDto {
 
 const count = (n: number | null | undefined) => n?.toLocaleString() ?? "Unknown";
 const FORECAST_ARTICLES = 1_000_000;
+const MEASURE_AGAIN_MS = 1500;
 
 function FactTable({ label, rows }: { label: string; rows: [string, string][] }) {
   return <table className="data-table fact-table" aria-label={label}><tbody>
@@ -37,12 +38,21 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
   switches: ReturnType<typeof useResource<{ switches: AutomationSwitchDto[] }>>;
   pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
 }) {
-  const diagnostics = useResource(async () => {
-    const result = await client.getStorageDiagnostics();
+  const read = async (follow: boolean) => {
+    const result = await client.getStorageDiagnostics(follow);
     if (!isDiagnostics(result)) throw new Error("Diagnostics unavailable.");
     return result;
-  });
+  };
+  const diagnostics = useResource(() => read(false));
   const diag = diagnostics.data;
+  const { setData: setSizes } = diagnostics;
+  // Folders and the catalog take longer to measure. Their sizes follow.
+  useEffect(() => {
+    if (!diag?.measuring) return;
+    let left = false;
+    const timer = window.setTimeout(() => void read(true).then(sizes => { if (!left) setSizes(sizes); }, () => { if (!left) setSizes({ ...diag, measuring: false }); }), MEASURE_AGAIN_MS);
+    return () => { left = true; window.clearTimeout(timer); };
+  }, [diag, client, setSizes]);
   const freeInside = diag ? diag.sqlite_freelist_count * diag.sqlite_page_size : null;
   const worthCompacting = freeInside !== null && freeInside > 2 ** 30 && freeInside >= diag!.catalog_db_bytes / 5;
   const { works, oldPosts } = useBackground();
@@ -89,15 +99,17 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
   const daysValid = olderThanDays.trim() !== "" && Number.isInteger(days) && days >= 0 && days <= 36_500 &&
     Number.isSafeInteger(cutoff) && Number.isFinite(new Date(cutoff * 1000).getTime());
 
+  /** A figure that takes longer to find out. */
+  const later = (value: number | undefined, text: (value: number) => string) => value !== undefined ? text(value) : diag?.measuring ? "Measuring…" : "Unknown";
   const summary: [string, string][] = diag ? [
     ["Free on this disk", `${formatBytes(diag.volume_free_bytes)} of ${formatBytes(diag.volume_total_bytes)}`],
     ["Catalog", formatBytes(diag.catalog_db_bytes + diag.catalog_wal_bytes)],
-    ["Downloads", formatBytes(diag.downloads_bytes)],
-    ["Cache", formatBytes(diag.cache_dir_bytes)],
-    ["Backups", formatBytes(diag.backups_bytes)],
-    ["Posts in the catalog", count(diag.article_count)],
-    ["Files in the catalog", count(diag.file_count)],
-    [`Space for ${FORECAST_ARTICLES.toLocaleString()} more posts`, Number.isFinite(diag.estimated_bytes_per_article) ? "About " + formatBytes(diag.estimated_bytes_per_article * FORECAST_ARTICLES) : "Unknown"],
+    ["Downloads", later(diag.downloads_bytes, formatBytes)],
+    ["Cache", later(diag.cache_dir_bytes, formatBytes)],
+    ["Backups", later(diag.backups_bytes, formatBytes)],
+    ["Posts in the catalog", later(diag.article_count, count)],
+    ["Files in the catalog", later(diag.file_count, count)],
+    [`Space for ${FORECAST_ARTICLES.toLocaleString()} more posts`, later(diag.estimated_bytes_per_article, each => "About " + formatBytes(each * FORECAST_ARTICLES))],
   ] : [];
   const rows: [string, string][] = diag ? [
     ["Catalog file", formatBytes(diag.catalog_db_bytes)],
@@ -108,10 +120,10 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
     ["SQLite pages", `${count(diag.sqlite_page_count)} of ${count(diag.sqlite_page_size)} B`],
     ["Free SQLite pages", count(diag.sqlite_freelist_count)],
     ["Media memory cache", formatBytes(diag.media_memory_cache_bytes)],
-    ["Staging", formatBytes(diag.staging_bytes)],
-    ["Scratch", formatBytes(diag.scratch_bytes)],
-    ["Logs", formatBytes(diag.logs_bytes)],
-    ["Per article", formatBytes(diag.estimated_bytes_per_article)],
+    ["Staging", later(diag.staging_bytes, formatBytes)],
+    ["Scratch", later(diag.scratch_bytes, formatBytes)],
+    ["Logs", later(diag.logs_bytes, formatBytes)],
+    ["Per article", later(diag.estimated_bytes_per_article, formatBytes)],
     ["Folder ID", diag.root_uuid],
   ] : [];
 

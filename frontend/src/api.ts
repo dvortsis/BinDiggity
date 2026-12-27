@@ -46,7 +46,6 @@ import type {
   GroupedListOptions,
   FileRowDto,
   GroupRemovalOutcomeDto,
-  GroupRemovalUnderWayDto,
   GroupRemovalPlanDto,
   JobKind,
   LocalCopyDto,
@@ -321,6 +320,12 @@ export class ApiClient {
     }, signal);
   }
 
+  /** Senders whose name or address contains the text, for someone who is typing it. */
+  async findSenders(containing: string, content_type: ContentType, signal?: AbortSignal): Promise<string[]> {
+    const { senders } = await this.request<{ senders: string[] }>("GET", "/api/v1/senders?" + new URLSearchParams({ containing, content_type }), undefined, signal);
+    return senders;
+  }
+
   /** Files under the headings of their groups. */
   queryGrouped(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; cursor?: string | null },
     options: GroupedListOptions, signal?: AbortSignal): Promise<QueryResponse> {
@@ -542,7 +547,7 @@ export class ApiClient {
   }
 
   removeGroup(groupId: DecimalId, options: { confirmed: boolean; delete_local_copies: boolean; override_protections?: boolean }):
-    Promise<GroupRemovalOutcomeDto | GroupRemovalUnderWayDto> {
+    Promise<GroupRemovalOutcomeDto | HandedOver> {
     return this.request("DELETE", `/api/v1/groups/${encodeURIComponent(groupId)}`, options);
   }
 
@@ -960,8 +965,9 @@ export class ApiClient {
 
   // ---- Phase 5: storage & backups ----
 
-  getStorageDiagnostics(): Promise<StorageDiagnosticsDto> {
-    return this.request("GET", "/api/v1/storage/diagnostics");
+  /** With `follow`, it hears of the measurement that goes on, and starts no other. */
+  getStorageDiagnostics(follow = false): Promise<StorageDiagnosticsDto> {
+    return this.request("GET", "/api/v1/storage/diagnostics" + (follow ? "?follow=true" : ""));
   }
 
   planPrune(criteria: PruneCriteria, signal?: AbortSignal): Promise<PrunePlanDto> {
@@ -1005,7 +1011,7 @@ export class ApiClient {
     return this.request("GET", "/api/v1/backups");
   }
 
-  createBackup(tier: BackupTier): Promise<{ receipt: BackupReceiptDto }> {
+  createBackup(tier: BackupTier): Promise<{ receipt: BackupReceiptDto } | HandedOver> {
     return this.request("POST", "/api/v1/backups", { tier });
   }
 

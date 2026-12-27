@@ -201,6 +201,67 @@ fn every_sort_and_scope_pages_like_a_full_sort() {
     fx.cleanup();
 }
 
+/// An index finds a sender's files, which must be all that reading the newsgroup finds.
+#[test]
+fn a_filter_by_sender_finds_what_reading_everything_finds() {
+    use AttributeKey::{Extension, Sender};
+    let (fx, groups, _) = catalog(4_000);
+    let cat = &fx.catalog;
+    // This one is known only from an NZB, so no crawl has listed its sender.
+    let nzb = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+        <file poster="Only In Nzb &lt;nzb@test.invalid&gt;" date="1700000000" subject="&quot;nzb only.jpg&quot; yEnc (1/1)">
+        <groups><group>alt.test.one</group></groups>
+        <segments><segment bytes="10" number="1">nzb-only@test.invalid</segment></segments></file></nzb>"#;
+    crate::nzb::import_nzb_into_catalog(cat, nzb.as_bytes(), None).unwrap();
+    let known: Vec<String> = cat
+        .with_reader(|db| {
+            db.prepare("SELECT normalized_sender FROM senders ORDER BY sender_id LIMIT 3")
+                .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+                .map_err(super::repository::persistence)
+        })
+        .unwrap();
+    let eq = |field, value: &str| {
+        let value = value.to_owned();
+        MemberExpr::Leaf(FieldPredicate::Eq { field, value })
+    };
+    let like = |value: &str| {
+        let (field, value) = (Sender, value.to_owned());
+        MemberExpr::Leaf(FieldPredicate::Matches { field, value })
+    };
+    let part = known[1].split('@').next().unwrap().to_uppercase();
+    let png = || eq(Extension, "png");
+    let filters = [
+        (eq(Sender, &known[0]), true),
+        (eq(Sender, "nobody"), false),
+        (like(&part), true),
+        (like("only in nzb"), true),
+        (like("no%such_one"), false),
+        (like("*@*"), true),
+        (
+            MemberExpr::Or(vec![eq(Sender, &known[0]), like(&part)]),
+            true,
+        ),
+        (MemberExpr::Or(vec![eq(Sender, &known[0]), png()]), true),
+        (MemberExpr::And(vec![png(), eq(Sender, &known[0])]), true),
+        (MemberExpr::Not(Box::new(eq(Sender, &known[0]))), true),
+    ];
+    for scope in [
+        QueryScope::Group(groups[0]),
+        QueryScope::VirtualGroups(groups.clone()),
+    ] {
+        for (filter, any) in &filters {
+            let mut ast = ast(scope.clone(), sorts()[2].clone(), 700);
+            ast.member_selector = Some(filter.clone());
+            let all = expected(cat, &ast, None);
+            assert_eq!(!all.is_empty(), *any, "{filter:?}");
+            assert_eq!(all_pages(cat, &ast, None), all, "{filter:?}");
+            let (_, summary) = cat.browse_summary(request(&ast, None), NOW).unwrap();
+            assert_eq!(summary.total, all.len() as u64, "{filter:?}");
+        }
+    }
+    fx.cleanup();
+}
+
 #[test]
 fn filters_search_and_hide_rules_apply_to_the_walk() {
     let (fx, groups, _) = catalog(400);
@@ -1469,4 +1530,34 @@ fn lists_open_with_more_than_a_thousand_block_rules() {
             .items
             .is_empty()
     );
+}
+
+#[test]
+fn senders_are_found_by_a_part_of_their_name() {
+    let (fx, _, _) = catalog(40);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "INSERT INTO senders(normalized_sender) VALUES
+           ('alice <alice@posts.invalid>'),('malice <m@posts.invalid>'),('élodie <e@posts.invalid>'),
+           ('100% alibi <x@posts.invalid>'),('gone alice <g@posts.invalid>');
+         UPDATE files SET normalized_sender='malice <m@posts.invalid>' WHERE file_id=1;
+         UPDATE files SET normalized_sender='alice <alice@posts.invalid>' WHERE file_id=2;
+         UPDATE files SET normalized_sender='élodie <e@posts.invalid>',content_type='videos' WHERE file_id=3;",
+    );
+    let find = |text: &str, ty, limit| cat.senders_containing(text, ty, limit).unwrap();
+    let photos = Some(ContentType::Photos);
+    // Capital letters don't matter, and names that begin with the text come first.
+    assert_eq!(
+        find(" ALIce ", photos, 9),
+        ["alice <alice@posts.invalid>", "malice <m@posts.invalid>"]
+    );
+    assert_eq!(find("alice", photos, 1), ["alice <alice@posts.invalid>"]);
+    assert_eq!(find("alice", None, 9).len(), 3);
+    assert_eq!(find("Élo", photos, 9), Vec::<String>::new());
+    assert_eq!(find("Élo", Some(ContentType::Videos), 9).len(), 1);
+    // Nothing in the text is a wildcard.
+    assert_eq!(find("0% a", None, 9), ["100% alibi <x@posts.invalid>"]);
+    assert_eq!(find("%", None, 9).len(), 1);
+    assert!(find("  ", None, 9).is_empty());
 }

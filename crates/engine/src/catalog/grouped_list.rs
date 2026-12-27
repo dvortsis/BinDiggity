@@ -34,7 +34,7 @@ const MAX_FILES: usize = 10_000_000;
 /// A list that takes longer shows its newest files first, and the caller asks again.
 const LIST_WAIT: AggregateWait = AggregateWait {
     small: Duration::from_secs(2),
-    large: Duration::from_millis(700),
+    large: Duration::from_millis(150),
 };
 #[cfg(test)]
 thread_local! {
@@ -814,13 +814,31 @@ impl SqliteCatalog {
                         complete,
                     })
                 })?;
-                Some(Found {
-                    list: look.list.clone(),
-                    exact: false,
-                    partial: !look.complete,
-                    files: size.files,
-                    sizes_pending: look.complete && !look.list.sizes.is_complete(),
-                })
+                // The whole list may be there by now. Then nobody has to see it replace a part.
+                match self
+                    .aggregates
+                    .snapshot::<GroupedList>(&key, meta.catalog_revision)
+                {
+                    Some(found) => Some(Found {
+                        sizes_pending: self.sizes_pending(
+                            &spec,
+                            &meta,
+                            &key,
+                            &found.value.sizes,
+                        )?,
+                        exact: true,
+                        partial: false,
+                        files: 0,
+                        list: found.value,
+                    }),
+                    None => Some(Found {
+                        list: look.list.clone(),
+                        exact: false,
+                        partial: !look.complete,
+                        files: size.files,
+                        sizes_pending: look.complete && !look.list.sizes.is_complete(),
+                    }),
+                }
             }
             None => None,
         };

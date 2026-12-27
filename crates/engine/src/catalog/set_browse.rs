@@ -8,8 +8,8 @@ use super::{
     SqliteCatalog,
     aggregate::Rank,
     browse::{
-        AggregateWait, Cursor, FileBrowseRequest, PopulationSpec, PopulationSummary, ScopeSize,
-        file_rows, matches,
+        AggregateWait, Cursor, FileBrowseRequest, PopulationSpec, PopulationSummary, SMALL,
+        ScopeSize, file_rows, matches,
     },
     grouped::Grouping,
     read::{BrowseSetItem, browse_set_item, sql_args},
@@ -193,7 +193,7 @@ impl Plan {
 
 /// The cheapest table to lead the scan for the list of sets.
 fn list_drive(db: &Connection, search: Option<&str>, files: u64) -> Result<Drive, ContractError> {
-    if matches(db, search)?.is_some() {
+    if matches(db, search, SMALL)?.is_some() {
         return Ok(Drive::Search);
     }
     let members: i64 = db

@@ -23,7 +23,7 @@ export interface CrawlSummary {
   lines: string[];
 }
 
-function groupName(job: DurableJobDto): string {
+export function groupName(job: DurableJobDto): string {
   try {
     const { group_name } = JSON.parse(job.payload_json) as { group_name?: unknown };
     if (typeof group_name === "string" && group_name) return group_name;
@@ -142,4 +142,40 @@ export function summarizeCrawls(jobs: readonly DurableJobDto[] | null, nowUtc?: 
       ? `${share(job.progress_done, job.progress_total!)}%, ${job.progress_done.toLocaleString()} of ${job.progress_total!.toLocaleString()} headers`
       : job.progress_done ? `${job.progress_done.toLocaleString()} headers` : "starting", quietMinutes(job, nowUtc) > 0 && `no news for ${quietMinutes(job, nowUtc)} min`, foundText([job])].filter(Boolean).join(", ")),
   };
+}
+
+export const DAY_SECS = 86_400;
+export interface CrawlDay {
+  /** Crawls that ended in the last 24 hours, and how many of them failed. */
+  ended: number;
+  failed: number;
+  /** What they read and found together. */
+  headers: number;
+  finds: CrawlFind[];
+  /** The last crawl that ended, however long ago. */
+  last: DurableJobDto | null;
+}
+
+/** What the crawls that ended in the last 24 hours did. */
+export function crawlDay(jobs: readonly DurableJobDto[], nowUtc: number): CrawlDay {
+  const over = jobs.filter(job => job.kind === "header_crawl" && (job.state === "succeeded" || job.state === "failed" || job.state === "cancelled"));
+  const recent = over.filter(job => job.updated_at_utc > nowUtc - DAY_SECS);
+  return {
+    ended: recent.length, failed: recent.filter(job => job.state === "failed").length,
+    headers: recent.reduce((sum, job) => sum + headersRead(job), 0),
+    finds: findsIn(outcomesOf(recent), false),
+    last: over.reduce<DurableJobDto | null>((last, job) => !last || job.updated_at_utc > last.updated_at_utc ? job : last, null),
+  };
+}
+
+/** The running crawls of each newsgroup together, whatever their provider. */
+export function runningByGroup(jobs: readonly DurableJobDto[]): { name: string; jobs: DurableJobDto[] }[] {
+  const groups = new Map<string, DurableJobDto[]>();
+  for (const job of jobs) {
+    if (job.kind !== "header_crawl" || job.state !== "running") continue;
+    const name = groupName(job);
+    groups.set(name, [...groups.get(name) ?? [], job]);
+  }
+  // By name, so that no row changes its place while the numbers grow.
+  return [...groups].map(([name, jobs]) => ({ name, jobs })).sort((a, b) => a.name.localeCompare(b.name));
 }

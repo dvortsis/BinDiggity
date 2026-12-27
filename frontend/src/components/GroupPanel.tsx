@@ -13,7 +13,7 @@ import { activeJob } from "./useTransfers";
 import { SectionTabs } from "./WorkspacePanels";
 import { Skeleton } from "./Skeleton";
 
-export type GroupTab = "Settings" | "Crawls" | "Crawl more";
+export type GroupTab = "Settings" | "Crawls" | "Crawl a part";
 
 interface Props {
   client: ApiClient;
@@ -53,7 +53,7 @@ export function GroupPanel({ client, group, providers, schedule, scheduleError, 
   const unused = plan?.sources.filter(source => !source.used).map(source => source.endpoint_id) ?? [];
   const open = crawls.filter(job => activeJob(job) || job.state === "paused").length;
   return <div className="group-panel" role="region" aria-label={`Settings of ${group.group_name}`}>
-    <SectionTabs label={`About ${group.group_name}`} value={tab} tabs={providers.length ? ["Settings", "Crawls", "Crawl more"] : ["Settings", "Crawls"]} change={onTab}
+    <SectionTabs label={`About ${group.group_name}`} value={tab} tabs={providers.length ? ["Settings", "Crawls", "Crawl a part"] : ["Settings", "Crawls"]} change={onTab}
       labels={{ Crawls: <>Crawls{open > 0 && <span className="tab-count">{open}</span>}</> }}>
       {tab === "Settings" && <>
         {plan ? <div className="group-columns">
@@ -76,8 +76,8 @@ export function GroupPanel({ client, group, providers, schedule, scheduleError, 
         <RecentJobs jobs={crawls} most={RECENT} ofOneGroup {...{ client, focusJob, providerOf }} refresh={onJobChanged} status={onStatus} reconcile={reconcileJob} />
         {crawls.length > RECENT && <p className="muted">These are the {RECENT} newest of {crawls.length.toLocaleString()}. <button type="button" className="link-button" onClick={onAllCrawls}>Show all crawls</button></p>}
       </> : <p className="empty-note">This newsgroup has not been crawled yet.</p>)}
-      {tab === "Crawl more" && <div className="group-columns">
-        <section aria-labelledby={id + "crawl"}><h3 id={id + "crawl"}>Crawl a part of it</h3>
+      {tab === "Crawl a part" && <div className="group-columns">
+        <section aria-labelledby={id + "crawl"}><h3 id={id + "crawl"}>Crawl only some posts</h3>
           <GroupCrawl key={unused.join()} {...{ client, group, providers, unused, refresh, onJobChanged }} onShowJob={job => onTab("Crawls", job)} /></section>
         <RecrawlPanel key={unused.join() + "again"} {...{ client, group, providers, unused, onJobChanged }} /></div>}
     </SectionTabs>

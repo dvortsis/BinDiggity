@@ -33,11 +33,34 @@ async fn work_waits_for_the_connection_and_goes_on_without_help() {
         assert!(job["state"] == "queued" && job["attempts"] == 0, "{job}");
     }
     assert!(f.is_reported_lost(0).await);
+    // The list says why the crawl does not begin. An earlier attempt had read 6 of 10 headers.
+    let crawl = jobs.last().unwrap();
+    let listed = f.client.get("/api/v1/jobs").await.json();
+    let mut listed = listed["jobs"].as_array().unwrap().iter();
+    let listed = listed.find(|job| job["job_id"] == **crawl).unwrap();
+    assert_eq!(listed["waits"], json!({"for": "provider"}), "{listed}");
+    rusqlite::Connection::open(f.catalog_file())
+        .unwrap()
+        .execute(
+            "UPDATE durable_jobs SET progress_done=6,progress_total=10 WHERE job_id=?1",
+            [crawl],
+        )
+        .unwrap();
 
     f.providers[0].link.restore();
     for id in &jobs {
         f.succeeds(id, BY_ITSELF).await;
     }
+    // By now another crawl has read the rest, so the job is done with its 6.
+    let job = f.job(crawl).await;
+    let progress = (&job["progress_done"], &job["progress_total"]);
+    assert_eq!(progress, (&json!(6), &json!(6)), "{job}");
+    // One that finds nothing left to read says so.
+    let idle = f.start_crawl(0).await;
+    f.succeeds(&idle, SOON).await;
+    let job = f.job(&idle).await;
+    let progress = (&job["progress_done"], &job["progress_total"]);
+    assert_eq!(progress, (&json!(0), &json!(0)), "{job}");
     assert!(!f.is_reported_lost(0).await);
 }
 

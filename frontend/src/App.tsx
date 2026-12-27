@@ -16,6 +16,9 @@ import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./compon
 import { useViews } from "./components/views";
 import { announceReconnected, refreshedText, STREAM_RESTART_MS } from "./components/connection";
 import { useRefreshable, useViewRefresh } from "./components/viewRefresh";
+import { addCondition, readSearch } from "./components/filterSyntax";
+import { isNarrowed } from "./components/Working";
+import type { CountsState } from "./components/format";
 import { useClickActions, type FileClick, type SetClick } from "./components/clickActions";
 import { DownloadLocationProvider } from "./components/SavedFiles";
 import { ContextMenuHost } from "./components/contextMenu";
@@ -30,6 +33,7 @@ import { DetachedViewer } from "./viewer/DetachedViewer";
 import { takeOverPane, viewerIdFromLocation, type ViewerState } from "./viewer/handoff";
 import { useDetachedWindows } from "./viewer/useDetachedWindows";
 import { NewsgroupsView } from "./components/NewsgroupsView";
+import { withoutRemovedGroups } from "./components/groupCrawlState";
 import { NzbDropTarget } from "./components/NzbDropTarget";
 import { useNzbIntake } from "./components/NzbIntake";
 import { RulesReviewView } from "./components/RulesReviewView";
@@ -149,9 +153,7 @@ function withoutContentType(expr: MemberExpr | null): MemberExpr | null {
 }
 
 function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: BrowseQuery, revision: number) {
-  const [counts, setCounts] = useState<Partial<Record<ContentType, number>>>();
-  /** What the counts are of. They stay while those of another list are read. */
-  const [counted, setCounted] = useState<string>();
+  const [known, setKnown] = useState<{ request: string; counts?: Partial<Record<ContentType, number>>; state?: CountsState }>();
   const { scope, member_selector, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs } = query.ast;
   const selector = withoutContentType(member_selector), branchFilter = withoutContentType(query.branch);
   const within = segments(query.within);
@@ -175,12 +177,13 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
           const type = bucket.value;
           if (type === "photos" || type === "videos" || type === "archives" || type === "unidentified") next[type] = bucket.file_count;
         }
-        setCounts(next);
-        if (!result.pending) setCounted(request);
-      } else if (!result.pending) setCounts(undefined);
+        const state = !result.pending ? undefined : isNarrowed(query) ? "newest" : "about";
+        // Counts of a part must not take the place of complete ones.
+        setKnown(old => state && old?.request === request && old.counts && !old.state ? old : { request, counts: next, state });
+      } else if (!result.pending) setKnown({ request });
       return result.pending ? "soon" : true;
     } catch {
-      if (!signal?.aborted) setCounts(undefined);
+      if (!signal?.aborted) setKnown({ request });
       return true;
     }
   }, autoLoad && typeof client.queryFacets === "function");
@@ -191,7 +194,9 @@ function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: Brows
     return () => stop.abort();
   }, [client, request, now]);
   useEffect(refresh, [revision, refresh]);
-  return { contentTypeCounts: counts, countsAreCurrent: counted === request };
+  // The numbers of another search say nothing about this one.
+  if (known?.request === request) return { contentTypeCounts: known.counts, countsState: known.state };
+  return { contentTypeCounts: undefined, countsState: known && "none" as const };
 }
 
 export function App({ client: providedClient, autoLoad = true }: AppProps) {
@@ -395,7 +400,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const timer = window.setTimeout(() => void readAbout(client).catch(() => { /* The page reads it again. */ }), 2000);
     return () => window.clearTimeout(timer);
   }, [client, autoLoad]);
-  const { contentTypeCounts, countsAreCurrent } = useContentTypeCounts(client, autoLoad, query, facetRevision);
+  const { contentTypeCounts, countsState } = useContentTypeCounts(client, autoLoad, query, facetRevision);
   // The threaded view has levels of its own, so its page needs no groups, which take long to make.
   const listed = { ...query, opened: undefined, ...(presentation === "threaded" && { levels: undefined }) };
   const page = useBrowsePage(client, listed, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
@@ -437,6 +442,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const downloadPace = useMemo(() => paceText(transfers.summary?.filter(isDownloadJob) ?? [], downloadFigures.queue), [transfers.summary, downloadFigures.queue]);
   const providers = useResource(() => inventoryResponse(client.listProviders(), "providers"), autoLoad);
   const groups = useResource(() => inventoryResponse(client.listGroups(), "groups"), autoLoad);
+  const jobs = useMemo(() => withoutRemovedGroups(transfers.summary, groups.data?.groups), [transfers.summary, groups.data]);
   const switches = useResource(() => inventoryResponse(client.listAutomationSwitches(), "switches"), autoLoad);
   const hidden = useResource(() => inventoryResponse(client.listHiddenFiles(), "files"), autoLoad);
   const watches = useResource(() => inventoryResponse(client.listWatches(), "watches"), autoLoad && typeof client.listWatches === "function");
@@ -611,12 +617,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const typed = useRef<OpenedPart>(undefined);
   useEffect(() => {
     // The branch holds none of the files of the type that was shown, so its page begins with the type it has most of.
-    if (!mixed || !countsAreCurrent || !contentTypeCounts || typed.current === query.opened) return;
+    if (!mixed || countsState || !contentTypeCounts || typed.current === query.opened) return;
     typed.current = query.opened;
     if (contentTypeCounts[type]) return;
     const [most, count] = (Object.entries(contentTypeCounts) as [ContentType, number][]).reduce((a, b) => b[1] > a[1] ? b : a);
     if (count) { setQuery(now => now.opened?.mixed ? { ...now, ast: { ...now.ast, content_type: most } } : now); borrowPresentation(most, presentation); }
-  }, [mixed, countsAreCurrent, contentTypeCounts, type, query.opened, presentation]);
+  }, [mixed, countsState, contentTypeCounts, type, query.opened, presentation]);
   function browseScope(scope: QueryScope, type = query.ast.content_type) {
     changeQuery({ ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null, levels: query.levels });
     borrowPresentation(type);
@@ -743,12 +749,15 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts}
-    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={transfers.summary} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
+  return <DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={contentTypeCounts} countsState={countsState}
+    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
     onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections()} refreshNote={refreshNote} sessionMode={sessionMode}
-    transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={phrase => changeQuery({ ...query, phrase, branch: null })} onSignOut={signOut}
+    transfersStale={!!jobsError} compacting={compacting} searchPhrase={query.phrase} onSearch={text => {
+      const { phrase, filter } = readSearch(text);
+      changeQuery({ ...query, phrase, branch: null, ast: filter ? { ...query.ast, member_selector: addCondition(query.ast.member_selector, filter) } : query.ast });
+    }} onSignOut={signOut}
     signingOut={signingOut} statusMessage={status} refresh={refresh} resultMessage={browsing ? resultStatus : ""} inspectorOpen={inspectorOpen} onInspectorChange={setInspectorOpen}
     pageAside={browsing ? <div className="page-tools" ref={setViewControlsSlot} /> : undefined}
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
@@ -767,10 +776,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer} onSessionCheck={checkMediaSession}
       onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} setStart={setStart} onTransfers={viewJob} onViewCrawl={viewCrawl} onOpenQueue={() => showTransfers("Queue")}
       groupName={query.ast.scope.scope === "group" ? groups.data?.groups.find(g => g.group_id === (query.ast.scope as {value: string}).value)?.group_name : undefined} />}>
-    {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={transfers.summary} jobsError={jobsError}
+    {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
-    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, refresh }} catalogTick={facetRevision}
+    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, countsState, refresh }} catalogTick={facetRevision}
       showContentTabs={section === "discover" || mixed} onBack={() => backTo(opened.length - 1)} viewControlsSlot={viewControlsSlot}
       toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
       onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={view => query.opened ? borrowPresentation(type, view) : choosePresentation(view)} groups={groups.data?.groups ?? []}
@@ -783,7 +792,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         if (scope.scope === "group") setGroupDraft(groups.data?.groups.find(g => g.group_id === scope.value)?.group_name ?? "");
       }} onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} onExportNzb={exportNzb} onManagePresets={() => showTransfers("Presets")}
       initialSelection={selected} onSelectionChange={(_, ids) => setSelection({ snapshot, ids })} />}
-    {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null} jobs={transfers.summary} onSettings={settings}
+    {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null} jobs={jobs} onSettings={settings}
       error={[groups.error, providers.error].filter(Boolean).join(" ")} refresh={() => { void groups.refresh(); void providers.refresh(); }}
       initialGroup={groupDraft} initialProvider={groupProvider} onStatus={setStatus} onUndoNotice={onUndoNotice} onJobChanged={transfers.refresh} onBrowse={id => browseScope({ scope: "group", value: id })} onProviders={beginProviderSetup}
       jobsError={transfers.jobsError} jobsStale={transfers.jobsStale} jobsBusy={transfers.busy} reconcileJob={transfers.reconcileJob} focusJob={focusJob} />}

@@ -1,14 +1,14 @@
-//! Removes newsgroups in the background. A huge one takes a while, so the request gets its answer
-//! after a moment in any case, and a removal that the end of the application interrupted goes on
-//! after the next start.
+//! Removes newsgroups in the background. A huge one takes a while, and a removal that the end of
+//! the application interrupted goes on after the next start. Meanwhile no list of newsgroups has
+//! it, and the list of long work shows how far it is.
 
 use crate::api::{
-    ApiResult, AppState, evict_files, files_changed, invalid, json_ok, json_with_status, root,
+    ApiError, ApiResult, AppState, evict_files, files_changed, invalid, json_ok, root,
 };
+use crate::work::{self, Kind, Soon, Work};
 use crate::worker::Removal;
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use bindiggity_contracts::{ContractError, GroupId};
 use bindiggity_engine::catalog::GroupRemovalDbOutcome;
 use bindiggity_engine::jobs::group_crawl::GroupRemovalChoice;
@@ -17,11 +17,6 @@ use bindiggity_engine::policies::CheckedCopies;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
-
-/// How long a request waits for the end of the removal. A browser has few connections, and those
-/// that wait keep it from asking for anything else.
-const ANSWER_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5_000 });
 
 #[derive(Deserialize)]
 pub(crate) struct RemoveGroupRequest {
@@ -42,38 +37,51 @@ pub(crate) async fn remove_group(
     if req.delete_local_copies {
         root(&s)?;
     }
+    let (name, _) = s.catalog.group_epochs(id)?;
     let removal = (s.jobs_runner.begin_removal(id))
         .ok_or_else(|| invalid("this newsgroup is already being removed"))?;
     let choice = GroupRemovalChoice {
         delete_local_copies: req.delete_local_copies,
         override_protections: req.override_protections,
     };
-    let state = s.clone();
-    let task = tokio::task::spawn_blocking(move || run(&state, removal, choice));
-    let Ok(done) = tokio::time::timeout(ANSWER_WITHIN, task).await else {
-        return Ok(json_with_status(
-            StatusCode::ACCEPTED,
-            json!({ "removing": true }),
-        ));
-    };
-    // This answer says what went wrong, so the list need not.
-    s.jobs_runner.removal_errors().remove(&id);
-    let outcome = done
-        .map_err(|err| ContractError::Persistence(format!("group removal task failed: {err}")))??;
-    Ok(json_ok(json!(outcome)))
+    let job = move |s: &Arc<AppState>, work: &Work| Ok(json!(run(s, removal, choice, work)?));
+    match work::finish_soon(&s, Kind::RemoveGroup, Some(name), job).await {
+        Soon::Done(done) => {
+            // This answer says what went wrong, so the list need not.
+            s.jobs_runner.removal_errors().remove(&id);
+            Ok(json_ok(done?))
+        }
+        Soon::Later(work) => Ok(work::accepted(work)),
+    }
+}
+
+/// Refuses a newsgroup that is being removed, because the end of the removal would take away
+/// what is changed now.
+pub(crate) fn check_stays(s: &AppState, name: &str) -> Result<(), ApiError> {
+    let removing = s.jobs_runner.removing().clone();
+    for id in removing {
+        // It may be gone by now.
+        if (s.catalog.group_epochs(id)).is_ok_and(|(being_removed, _)| being_removed == name) {
+            return Err(ApiError::Unavailable(
+                "This newsgroup is still being removed. Add it again when that has ended.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn run(
     s: &AppState,
     removal: Removal,
     choice: GroupRemovalChoice,
+    work: &Work,
 ) -> Result<GroupRemovalDbOutcome, ContractError> {
     let id = removal.group_id();
     s.events.publish("groups_updated", json!({"group_id":id}));
     let store = ScheduleStore(&s.catalog);
     let result = store
         .note_removal(id, Some(choice))
-        .and_then(|()| remove(s, id, choice));
+        .and_then(|()| remove(s, id, choice, work));
     if result.is_err() && s.jobs_runner.is_closing() {
         // The note stays, and the next start goes on.
         return result;
@@ -84,6 +92,9 @@ fn run(
             "{} downloaded files could not be deleted, so the newsgroup is still here. Remove it again to try once more.",
             outcome.failed_local_paths.len()
         )),
+        Err(_) if work.is_stopped() => {
+            Some("Its removal was stopped. Remove it again to go on.".into())
+        }
         Err(err) => {
             tracing::warn!(group_id = %id, error = %err, "unable to remove a newsgroup");
             Some("It was not removed completely. Remove it again to go on.".into())
@@ -105,9 +116,19 @@ fn remove(
     s: &AppState,
     id: GroupId,
     choice: GroupRemovalChoice,
+    work: &Work,
 ) -> Result<GroupRemovalDbOutcome, ContractError> {
     let evict = |ids: &[_]| evict_files(s, ids);
-    let (files, articles, sets) = s.jobs_runner.remove_group_in_steps(id, evict)?;
+    let total = s.catalog.group_file_count(id)?;
+    let mut done = 0;
+    work.report(s, done, Some(total));
+    let removed = |ids: &[_]| {
+        evict(ids);
+        done += ids.len() as u64;
+        work.report(s, done.min(total), Some(total));
+    };
+    let is_stopped = || work.is_stopped();
+    let (files, articles, sets) = (s.jobs_runner).remove_group_in_steps(id, removed, is_stopped)?;
     let storage = choice
         .delete_local_copies
         .then(|| {
@@ -119,9 +140,10 @@ fn remove(
     let storage = match &storage {
         Some(root) => {
             let copies = s.catalog.group_copies(id)?;
-            let checked = CheckedCopies::check(root, copies, || s.jobs_runner.is_closing());
-            if s.jobs_runner.is_closing() {
-                return Err(ContractError::Persistence("the application ends".into()));
+            let ends = || s.jobs_runner.is_closing() || work.is_stopped();
+            let checked = CheckedCopies::check(root, copies, ends);
+            if ends() {
+                return Err(ContractError::Persistence("the removal was stopped".into()));
             }
             Some((root.as_ref(), checked))
         }
@@ -147,36 +169,47 @@ fn remove(
 
 /// Goes on with the removals that the end of the application interrupted.
 pub(crate) fn resume(s: &Arc<AppState>) {
-    let s = s.clone();
-    tokio::task::spawn_blocking(move || {
-        let pending = match ScheduleStore(&s.catalog).load_removals() {
-            Ok(pending) => pending,
-            Err(err) => {
-                tracing::warn!(error = %err, "unable to read the unfinished removals");
-                return;
-            }
+    let pending = match ScheduleStore(&s.catalog).load_removals() {
+        Ok(pending) => pending,
+        Err(err) => {
+            tracing::warn!(error = %err, "unable to read the unfinished removals");
+            return;
+        }
+    };
+    for (id, choice) in pending {
+        let name = match s.catalog.has_newsgroup(id) {
+            Ok(true) => s.catalog.group_epochs(id).map(|(name, _)| Some(name)),
+            Ok(false) => Ok(None),
+            Err(err) => Err(err),
         };
-        for (id, choice) in pending {
-            let known = s.catalog.has_newsgroup(id);
-            if let Err(err) = known {
-                // The note stays, and the next start looks again.
-                tracing::warn!(group_id = %id, error = %err, "unable to go on with a removal");
-            } else if matches!(known, Ok(false)) {
-                // It ended just before the application did.
+        match name {
+            Ok(Some(name)) => {
+                if let Some(removal) = s.jobs_runner.begin_removal(id) {
+                    let job = move |s: &Arc<AppState>, work: &Work| {
+                        Ok(json!(run(s, removal, choice, work)?))
+                    };
+                    work::start_listed(s, Kind::RemoveGroup, Some(name), job);
+                }
+            }
+            // It ended just before the application did.
+            Ok(None) => {
                 let _ = ScheduleStore(&s.catalog).note_removal(id, None);
-            } else if let Some(removal) = s.jobs_runner.begin_removal(id) {
-                // It has logged what went wrong, and the list shows it.
-                let _ = run(&s, removal, choice);
+            }
+            // The note stays, and the next start looks again.
+            Err(err) => {
+                tracing::warn!(group_id = %id, error = %err, "unable to go on with a removal");
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{AuthManager, DeploymentMode, EventBus, MediaRegistry};
+    use axum::http::StatusCode;
     use bindiggity_engine::catalog::SqliteCatalog;
+    use std::time::Duration;
 
     fn fixture() -> (Arc<AppState>, GroupId, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("bd-removal-{}", uuid::Uuid::new_v4()));
@@ -206,13 +239,26 @@ mod tests {
         false
     }
 
+    async fn body(answer: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        serde_json::from_slice(&bytes.unwrap()).unwrap()
+    }
+
     #[tokio::test]
-    async fn a_long_removal_is_answered_before_its_end() {
+    async fn a_newsgroup_leaves_every_list_as_soon_as_its_removal_begins() {
         let (s, group, dir) = fixture();
         let request = || {
             let body = json!({"confirmed": true, "delete_local_copies": false});
             Json(serde_json::from_value(body).unwrap())
         };
+        let listed = async || {
+            let answer = crate::api::groups_handler(State(s.clone())).await;
+            body(answer.ok().unwrap()).await["groups"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(listed().await, 1);
         // Stands for a removal that has to wait for other work.
         let runner = s.jobs_runner.clone();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -223,14 +269,23 @@ mod tests {
             let _ = released.recv();
         });
         is_locked.recv().unwrap();
+        s.works.answer_within(Duration::from_millis(100));
         let answer = remove_group(State(s.clone()), Path(group), request()).await;
-        assert!(answer.is_ok_and(|answer| answer.status() == StatusCode::ACCEPTED));
-        assert!(s.jobs_runner.removing().contains(&group));
+        let answer = answer.ok().unwrap();
+        assert_eq!(answer.status(), StatusCode::ACCEPTED);
+        let work = &body(answer).await["work"];
+        assert_eq!(work["kind"], "remove_group");
+        assert_eq!(work["label"], "alt.binaries.test");
+        assert_eq!(listed().await, 0);
         let again = remove_group(State(s.clone()), Path(group), request()).await;
         assert!(again.is_err(), "one removal at a time");
+        assert!(check_stays(&s, "alt.binaries.test").is_err());
+        assert!(check_stays(&s, "alt.binaries.example").is_ok());
         release.send(()).unwrap();
         other.join().unwrap();
         assert!(gone(&s).await);
+        assert!(check_stays(&s, "alt.binaries.test").is_ok());
+        assert!(s.works.have_ended(Duration::from_secs(10)).await);
         drop(s);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -248,6 +303,7 @@ mod tests {
         store.note_removal(GroupId(99), Some(choice)).unwrap();
         resume(&s);
         assert!(gone(&s).await);
+        assert!(s.works.have_ended(Duration::from_secs(10)).await);
         assert!(s.jobs_runner.removal_errors().is_empty());
         drop(s);
         let _ = std::fs::remove_dir_all(dir);

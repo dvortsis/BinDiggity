@@ -15,6 +15,7 @@ use crate::jobs::crawl::{ParsedSubject, classify_subject};
 use bindiggity_contracts::{ContentType, ContractError, EpochId};
 use rusqlite::{Connection, OptionalExtension, Statement, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 macro_rules! match_multipart {
     ($key:literal) => {
@@ -640,6 +641,7 @@ impl SqliteCatalog {
         }
         self.let_checkpoint_catch_up();
         let mut handle = self.lock_after_others()?;
+        let began = Instant::now();
         let header_bytes: u64 = candidates
             .iter()
             .map(|r| {
@@ -710,6 +712,7 @@ impl SqliteCatalog {
         }
         let segments_now = last_segment()?;
         tx.commit().map_err(persistence)?;
+        self.crawl_pace.took(candidates.len(), began.elapsed());
         self.posted_sizes.grew(segments, segments_now, grown);
         Ok((counts, found))
     }

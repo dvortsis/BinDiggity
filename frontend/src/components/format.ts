@@ -2,8 +2,17 @@ import type { TotalSizeDto } from "../contracts";
 
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
 
-/** What a grouped list, tree or count says until all files are counted. */
-export const NEWEST_ONLY = "Counts with a + are from the newest files. Counting the rest…";
+/**
+ * How far the files of the content types are counted: not at all, only the newest ones, or about right because hidden and
+ * cross-posted files count too. Nothing means that the numbers are exact.
+ */
+export type CountsState = "none" | "newest" | "about";
+/** The number for a tab or a menu, or null when there is none to show. */
+export function typeCount(files: number | undefined, state?: CountsState): string | null {
+  if (state === "none" || (state === "newest" && !files)) return "…";
+  if (files === undefined) return null;
+  return (state === "about" && files ? "~" : "") + files.toLocaleString() + (state === "newest" ? "+" : "");
+}
 
 /** The files of a group: "12 files", or "12+ files" while only the newest ones are counted. */
 export function filesInGroup(files: number, pending?: boolean): string {

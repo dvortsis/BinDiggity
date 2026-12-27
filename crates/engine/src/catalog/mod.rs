@@ -38,12 +38,14 @@ pub mod maintenance;
 mod media_fields_tests;
 pub(crate) mod message_index;
 pub(crate) mod numbering;
+mod pace;
 mod posted_size;
 pub mod published_cut;
 mod read;
 mod rejoin;
 mod repository;
 mod retention;
+mod senders;
 mod set_browse;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -83,4 +85,5 @@ pub(crate) use retention::RETENTION_KEY;
 pub use retention::{
     GroupRetention, RetentionCursor, RetentionPlan, RetentionRule, RetentionStep, StepLimit,
 };
+pub use senders::MAX_SENDERS;
 pub use set_browse::SetBrowsePage;

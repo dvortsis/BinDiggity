@@ -173,7 +173,6 @@
 :root[data-skin="retro-90s"] progress::-webkit-progress-bar { background: var(--surface-alt); }
 :root[data-skin="retro-90s"] progress::-webkit-progress-value { background: linear-gradient(90deg, #22E4FF, #FF2BD6); border-radius: 999px; }
 :root[data-skin="retro-90s"] progress::-moz-progress-bar { background: linear-gradient(90deg, #22E4FF, #FF2BD6); border-radius: 999px; }
-:root[data-skin="retro-90s"] .home-hero { border: 2px solid var(--neon-pink); box-shadow: 0 0 26px rgb(255 43 214 / 35%); }
 :root[data-skin="retro-90s"] .status-footer {
   position: relative; border-block-start: 2px solid var(--neon-cyan); box-shadow: 0 -4px 18px rgb(34 228 255 / 22%);
 }
@@ -382,7 +381,6 @@
   background: transparent; color: var(--text); border-color: var(--text); box-shadow: none;
 }
 :root[data-skin="minimalistic"] .inspector-drawer { margin: 0; border-radius: 0; box-shadow: none; border-inline-start: 1px solid var(--border-soft); }
-:root[data-skin="minimalistic"] .home-hero { border-radius: 0; box-shadow: none; }
 :root[data-skin="minimalistic"] .status-footer { border-color: var(--border-soft); }
 :root[data-skin="minimalistic"] .app-shell > main { background: var(--bg); }
 
@@ -397,6 +395,32 @@
   :root[data-skin] :is(.page-header h1, .panel > h2:first-child, .panel-heading h2)::after { content: none; }
 }
 
+/* ============ The left bar in light colors ============
+   The bar takes the colors of the palette. The top bar keeps those of the skin. */
+:root[data-scheme="light"] .nav-rail {
+  --chrome-bg: var(--surface); --chrome-surface: var(--surface-alt); --chrome-text: var(--text); --chrome-muted: var(--muted);
+  --chrome-border: var(--border-soft); --chrome-hover: var(--surface-alt);
+}
+/* Beside a light bar the rounded corner of the page would only be a dark notch below the top bar. */
+:root[data-scheme="light"] main { --canvas-radius: 0px; }
+:root[data-scheme="light"]:is([data-skin="modern"], [data-skin="retro-futuristic"]) .nav-rail { border-inline-end: 1px solid var(--border-soft); }
+:root[data-scheme="light"] .rail-mascot img { filter: drop-shadow(0 6px 10px rgb(20 14 50 / 18%)); }
+:root[data-skin="retro-90s"][data-scheme="light"] .nav-rail {
+  --rail-active-bg: var(--accent); --rail-active-text: var(--accent-text); --rail-active-shadow: 0 0 16px color-mix(in srgb, var(--accent) 40%, transparent);
+  border-color: var(--neon-edge); background: linear-gradient(180deg, var(--surface), var(--surface-alt)); box-shadow: 0 8px 20px rgb(139 43 226 / 16%);
+}
+:root[data-skin="retro-90s"][data-scheme="light"] .rail-count[data-attention] { background: var(--accent); color: var(--accent-text); box-shadow: none; }
+:root[data-skin="retro-90s"][data-scheme="light"] [aria-current="page"] > .rail-count[data-attention] { background: var(--accent-text); color: var(--accent); }
+:root[data-skin="retro-futuristic"][data-scheme="light"] .nav-rail {
+  --rail-active-bg: var(--accent); --rail-active-text: var(--accent-text);
+  border-inline-end: 2px solid var(--border); background: repeating-linear-gradient(0deg, transparent 0 3px, rgb(32 43 39 / 3%) 3px 4px), var(--chrome-bg);
+}
+:root[data-skin="retro-futuristic"][data-scheme="light"] .rail-group + .rail-group { border-color: var(--border); }
+:root[data-skin="futuristic"][data-scheme="light"] .nav-rail {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--surface)); background: linear-gradient(180deg, var(--surface), color-mix(in srgb, var(--accent) 6%, var(--surface)));
+  box-shadow: 0 8px 24px rgb(79 69 157 / 14%);
+}
+
 /* Each card carries its own native palette and chrome, independently of the workspace skin. */
 .skin-preview-mini[data-skin] { background: var(--bg); border: 1px solid var(--border); backdrop-filter: none; }
 .skin-preview-mini[data-skin]::before { content: none; }
@@ -409,6 +433,7 @@
 .skin-preview-mini[data-skin="retro-90s"] i { border: 1.5px solid #22E4FF; background: #1B1E55; }
 .skin-preview-mini[data-skin="futuristic"] .mini-rail { background: linear-gradient(180deg, #B2ADFF, #7FE0F0); border: 0; }
 .skin-preview-mini[data-skin="retro-futuristic"] .mini-rail { background: #14181A; border-inline-start: 3px solid #F5BE5A; }
+.skin-gallery[data-scheme="light"] .skin-preview-mini:is([data-skin="retro-90s"], [data-skin="retro-futuristic"]) .mini-rail { background: var(--surface); }
 .skin-preview-mini[data-skin="minimalistic"] .mini-results { gap: 5px; border: 0; }
 .skin-preview-mini[data-skin="minimalistic"] i { background: var(--surface); border-width: 1px 0 0; }
 .skin-preview-mini[data-skin="retro-futuristic"] .mini-header {

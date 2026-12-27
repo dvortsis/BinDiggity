@@ -41,9 +41,12 @@ pub(crate) enum Kind {
     DeleteFiles,
     DeleteCopies,
     DeleteBlockedCopies,
+    RemoveGroup,
     QueueDownloads,
     Prune,
     CheckCatalog,
+    BackUpSettings,
+    BackUpCatalog,
 }
 
 impl Kind {
@@ -82,7 +85,7 @@ pub(crate) struct Work {
     label: String,
     started_at_utc: i64,
     asker: Asker,
-    stopping: AtomicBool,
+    stopping: Arc<AtomicBool>,
     /// Its request was answered, so the list shows it.
     listed: AtomicBool,
     progress: Mutex<Progress>,
@@ -112,6 +115,11 @@ impl Work {
     /// Long work asks this between its steps.
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
+    }
+
+    /// The same for work that is not given the whole of this.
+    pub(crate) fn stop_signal(&self) -> &Arc<AtomicBool> {
+        &self.stopping
     }
 
     /// Reads the catalog in a way that a stop ends at once. Nothing may be written in it.
@@ -220,7 +228,7 @@ impl Works {
             label: label.chars().take(MAX_LABEL_CHARS).collect(),
             started_at_utc: now(),
             asker: Asker::new(Wants::List),
-            stopping: AtomicBool::new(false),
+            stopping: Arc::default(),
             listed: AtomicBool::new(false),
             progress: Mutex::new(Progress {
                 phase: Phase::Running,

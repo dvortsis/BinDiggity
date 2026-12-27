@@ -3,7 +3,7 @@ import { errorText, isHandedOver, type ApiClient } from "../api";
 import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { QueryControls, clearBrowseFilters, titleCase, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
-import { countLabel, policyKey, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
+import { countLabel, policyKey, totalLabel, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
 import { downloadStatus, QUEUING, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { loadInView } from "./inView";
@@ -21,7 +21,7 @@ import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoI
 import { refreshEntry, type ViewRefresh } from "./viewRefresh";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
-import { filesInGroup, formatBytes, formatDay, formatUtc, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
+import { filesInGroup, formatBytes, formatDay, formatUtc, plural, senderName, totalSize, type CountsState } from "./format";
 import { headingPart, headingRow, openedPath, openEntries, partsAround } from "./openedPart";
 import { suggestedName } from "./SetDialog";
 import { CategoryFacetsPanel } from "./CategoryFacetsPanel";
@@ -31,6 +31,8 @@ import type { StartExport } from "./nzbExport";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
 import { editableTarget, ignoreKey, openPopover, MODAL_SELECTOR } from "./interaction";
 import { Skeleton, useBriefly } from "./Skeleton";
+import { groupingText, isNarrowed, readingText, useSince, Working, WorkingBar } from "./Working";
+import { SearchInstead } from "./SearchInstead";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 
 export { useBrowsePage };
@@ -51,6 +53,7 @@ export interface BrowseViewProps {
   /** Changes when the catalog does. */
   catalogTick?: number;
   contentTypeCounts?: Partial<Record<ContentType, number>>;
+  countsState?: CountsState;
   threadLevels?: ThreadLevelSpec[];
   onThreadLevelsChange?: (levels: ThreadLevelSpec[]) => void;
   onUndoNotice?: (notice: UndoNotice) => void;
@@ -210,6 +213,7 @@ export function BrowseView(props: BrowseViewProps) {
   useEffect(() => {
     if (merged.current?.key === snapshot) merged.current = null;
   }, [snapshot]);
+  const since = useSince(JSON.stringify(query), page.loading || !!page.result?.pending);
   const panel = { id: "browse-content-panel", tabIndex: 0, ...(showContentTabs && !props.toolbar?.collapsed
     ? { role: "tabpanel", "aria-labelledby": "tab-" + query.ast.content_type }
     : { role: "region", "aria-label": titleCase(query.ast.content_type) + " results" }) };
@@ -222,7 +226,7 @@ export function BrowseView(props: BrowseViewProps) {
     <div {...panel}>
       <CategoryFacetsPanel {...props} open={categoriesOpen} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
       {/* The tree reads itself again when rules change, without starting anew. */}
-      <Results key={(props.presentation === "threaded" ? "" : snapshot) + selectionScope} {...props} allTypes={allTypes} onAllTypesChange={setAllTypes}
+      <Results key={(props.presentation === "threaded" ? "" : snapshot) + selectionScope} {...props} since={since} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
         onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice}
         onSelectionChange={(projection, ids) => { 
@@ -245,6 +249,8 @@ function Results(props: BrowseViewProps & {
   size: number;
   /** The pictures in the rows of the list view. */
   rows: ListThumbnails;
+  /** When the list began to be read. */
+  since?: number;
   manifest: FrozenManifest | null;
   onManifest: (manifest: FrozenManifest | null) => void;
   allTypes: boolean;
@@ -695,25 +701,33 @@ function Results(props: BrowseViewProps & {
   const first = ((page.pageNumber ?? 1) - 1) * query.ast.page_size + 1;
   // A count from before the last files arrived can be smaller than what is shown.
   const last = result?.items.length ? first + result.items.length - 1 : 0;
+  // What the server found so far can grow, and an empty list is only empty when all of it was searched.
+  const searching = presentation !== "threaded" && !page.error && !outgoing && ((page.loading && !page.refreshing) || (!!result && !entries.length && !!result.pending));
+  const doing = presentation === "threaded" || page.error ? null : searching ? readingText(query, isGrouped(query))
+    : page.refreshing ? "Reading the list again…" : !result?.pending || outgoing ? null
+    : result.headings?.length ? groupingText(query) : isNarrowed(query) ? "Counting all matches…" : "Counting…";
+  const total = result && totalLabel({ ...result, total_distinct: Math.max(result.total_distinct, last) }, query);
   const selectedOnPage = items.filter(isSelected).length;
   const pageMark = !selectedOnPage ? "none" : selectedOnPage === items.length ? "all" : "some";
   const setTitle = (id: DecimalId) => items.map(row => rowId(row) === id && rowName(row)).find(Boolean) || "Set " + id;
   return <div className="browse-results" aria-busy={page.loading} ref={list}>
+    {doing && <WorkingBar />}
     <div className="new-rows" data-rows={presentation === "details" || undefined} role="status">{waiting && presentation !== "threaded" && <button type="button" className="primary-btn" onClick={() => {
       list.current?.closest("main")?.scrollTo({ top: 0 }); waiting.show();
     }}><ChevronUpIcon size={16} />{waiting.count === null ? "Show new files" : waiting.count === Infinity ? "New " + noun[1] : plural(waiting.count, "new " + noun[0])}</button>}</div>
     {(error || selectError || asideError) && <p role="alert">{error || selectError || asideError}</p>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
       onSelectBranch={(path, count, shown, on) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
-      snapshot={policyKey(result?.meta)} /> : page.loading && !page.refreshing && !outgoing ? <WaitingRows rows={presentation === "details"} label="Loading catalog." /> : page.error ? <div className="browse-state">
-      <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="540" />
+      snapshot={policyKey(result?.meta)} /> : searching ? <><div className="result-count"><Working since={props.since}>{doing}</Working></div><WaitingRows rows={presentation === "details"} label="" /></> : page.error ? <div className="browse-state">
+      <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="470" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
       result && !entries.length ? <div className="browse-state">
         <img src={`/branding/illustrations/${hasConstraints ? "07-no-results" : onboarding ? "01-onboarding-welcome" : "06-empty-state"}.webp`}
-          alt="" width="720" height="540" />
+          alt="" width="720" height={hasConstraints ? 582 : onboarding ? 449 : 463} />
         <h2>{hasConstraints ? "No matching results" : query.opened ? "Nothing here any more" : onboarding ? "Connect your first provider" : "No catalog results"}</h2>
         <p>{hasConstraints ? "Try a different search or remove a filter." : query.opened ? "These files are no longer in the list." : onboarding
           ? "Add a Usenet provider, then follow a group to start indexing." : "Follow a group and crawl it, or import an NZB."}</p>
+        <SearchInstead query={query} onQueryChange={props.onQueryChange} />
         <div className="row-inline">
         {query.ast.scope.scope === "group" && !query.opened && <button onClick={props.onFollowGroup}>Crawl now in Groups</button>}
         {onboarding && <button className="primary-btn" onClick={props.onProviders}>Add provider</button>}
@@ -722,11 +736,11 @@ function Results(props: BrowseViewProps & {
         </>}</div></div> :
       result && <div className="results-list" data-outgoing={outgoing ? "" : undefined} inert={!!outgoing}><div className="result-count">
         {presentation !== "details" && <MarkBox mark={pageMark} label="Select all shown" disabled={busy || !items.length} onChange={selectPage} />}
-        {result.headings?.length ? <><span><strong>{countLabel(result)}</strong> {result.total_distinct === 1 ? noun[0] : noun[1]}{!result.pending && ` in ${plural(result.total_groups ?? 0, "group")}`}</span>
+        {result.headings?.length ? <>{!result.pending && <span><strong>{countLabel(result)}</strong> {result.total_distinct === 1 ? noun[0] : noun[1]} in {plural(result.total_groups ?? 0, "group")}</span>}
           <span className="group-folds"><button type="button" className="link-button" onClick={() => page.folds?.setAll(true)}>Close all groups</button>
           <button type="button" className="link-button" onClick={() => page.folds?.setAll(false)}>Open all groups</button></span></> :
-        <span><strong>{result.items.length ? `${first.toLocaleString()}–${last.toLocaleString()}` : "0"}</strong> of {countLabel({ ...result, total_distinct: Math.max(result.total_distinct, last) })} {result.total_distinct === 1 ? noun[0] : noun[1]}</span>}
-        {result.pending && <span role="status">{result.headings?.length ? NEWEST_ONLY : "Counting…"}</span>}</div>
+        <span><strong>{result.items.length ? `${first.toLocaleString()}–${last.toLocaleString()}` : "0"}</strong>{total && ` of ${total}`} {total && result.total_distinct === 1 ? noun[0] : noun[1]}</span>}
+        {doing && <Working since={props.since}>{doing}</Working>}</div>
       {presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
         <table className="data-table results-table" data-thumbnails={props.rows === "none" ? undefined : props.rows} aria-label="Browse results" aria-rowcount={entries.length + 1}>
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>
@@ -739,7 +753,7 @@ function Results(props: BrowseViewProps & {
       </div>}
     {presentation !== "threaded" && result && !page.moreError && (page.more || page.loadingMore) && <WaitingRows rows={presentation === "details"} />}
     {presentation !== "threaded" && result && page.more !== undefined && (page.more || page.moreError) && <div className="pagination" role="group" aria-label="More results">
-      <span role="status">{page.moreError ?? `${items.length.toLocaleString()} of ${countLabel(result)} loaded`}{page.loadingMore && " · Loading more…"}</span>
+      <span role="status">{page.moreError ?? `${items.length.toLocaleString()}${total ? ` of ${total}` : ""} loaded`}{page.loadingMore && " · Loading more…"}</span>
       {page.more && <LoadMore auto={!page.moreError} onLoad={page.more}>{page.moreError ? "Try again" : "Load more"}</LoadMore>}</div>}
     {presentation !== "threaded" && result && page.more === undefined && (page.previous || page.next) && <nav className="pagination" aria-label="Pages">
       <button type="button" disabled={page.loading || !!page.error || !page.previous} onClick={() => page.previous?.()}><ChevronLeftIcon size={16} />Previous page</button>

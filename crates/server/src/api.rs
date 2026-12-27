@@ -18,7 +18,7 @@ use bindiggity_contracts::{
 };
 use bindiggity_engine::catalog::{
     AggregateWait, Asker, BrowseSetItem, CatalogFileRow, CatalogReadRepository,
-    DirectorySearchQuery, FileBrowseRequest, PopulationSummary, ProviderDeleteOutcome,
+    DirectorySearchQuery, FileBrowseRequest, MAX_SENDERS, PopulationSummary, ProviderDeleteOutcome,
     ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, Wants, facets::FacetQueryRequest,
     grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
 };
@@ -69,6 +69,7 @@ pub struct AppState {
     pub(crate) compact: crate::compact_api::CompactState,
     /// What goes on in the background because it can take long.
     pub works: crate::work::Works,
+    pub(crate) storage_sizes: crate::storage_sizes::StorageSizes,
     /// Present where the browser runs on the computer that has the files.
     pub(crate) file_opener: std::sync::OnceLock<Arc<dyn crate::saved_files_api::FileOpener>>,
     /// Unknown for a program built without its Git history.
@@ -126,6 +127,7 @@ impl AppState {
             backups: Default::default(),
             compact: Default::default(),
             works: Default::default(),
+            storage_sizes: Default::default(),
             file_opener: Default::default(),
             build: Default::default(),
         }))
@@ -435,6 +437,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/query/matches", post(query_matches))
         .route("/api/v1/query/facets", post(query_facets))
         .route("/api/v1/query/grouped", post(query_grouped))
+        .route("/api/v1/senders", get(senders))
         .route("/api/v1/query/grouped/files", post(query_grouped_files))
         .route("/api/v1/query/thread-nodes", post(thread_nodes))
         .route("/api/v1/sets", post(create_set))
@@ -517,7 +520,10 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/virtual-scopes/{id}/mark-reviewed",
             post(review_scope),
         )
-        .route("/api/v1/storage/diagnostics", get(diagnostics))
+        .route(
+            "/api/v1/storage/diagnostics",
+            get(crate::storage_sizes::diagnostics),
+        )
         .route("/api/v1/storage/prune/plan", post(plan_prune))
         .route("/api/v1/storage/prune/execute", post(execute_prune))
         .route("/api/v1/storage/maintenance", post(maintenance))
@@ -897,6 +903,9 @@ fn browse_page(state: &AppState, req: FileBrowseRequest<'_>) -> Response {
 /// How long a request for pending counts waits for them. A browser has six connections at most,
 /// so a longer wait would hold up the rest of the page.
 const SUMMARY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// After this long, the facets come from the newest files, and the page asks again.
+const FACETS_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The counts of a file query whose page was returned before they were ready.
 async fn query_summary(
@@ -1891,6 +1900,7 @@ async fn create_group(
     State(state): State<Arc<AppState>>,
     Json(req): Json<GroupCreateRequest>,
 ) -> ApiResult {
+    crate::group_removal::check_stays(&state, req.group_name.trim())?;
     let _guard = state.providers.read().map_err(|_| provider_lock_error())?;
     let (group_id, epoch_id) =
         state
@@ -1911,18 +1921,21 @@ pub(crate) async fn off_the_runtime(
         .map_err(|err| ContractError::Persistence(format!("request task failed: {err}")))?
 }
 
-async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
+pub(crate) async fn groups_handler(State(s): State<Arc<AppState>>) -> ApiResult {
     off_the_runtime(move || {
         let removing = s.jobs_runner.removing().clone();
         let errors = s.jobs_runner.removal_errors().clone();
-        let mut groups = json!(s.catalog.list_newsgroups_enriched()?);
-        for group in groups.as_array_mut().into_iter().flatten() {
-            let id = serde_json::from_value(group["group_id"].clone());
-            if let Ok(id) = id {
-                group["removing"] = json!(removing.contains(&id));
-                group["removal_error"] = json!(errors.get(&id));
-            }
-        }
+        // One that is being removed is gone for whoever removed it, however long the rest takes.
+        let groups = s.catalog.list_newsgroups_enriched()?.into_iter();
+        let groups = groups.filter(|group| !removing.contains(&group.group_id));
+        let groups: Vec<_> = groups
+            .map(|group| {
+                let error = errors.get(&group.group_id);
+                let mut group = json!(group);
+                group["removal_error"] = json!(error);
+                group
+            })
+            .collect();
         Ok(json_ok(json!({ "groups": groups })))
     })
     .await
@@ -1935,7 +1948,19 @@ async fn group_directory(
     State(s): State<Arc<AppState>>,
     Query(query): Query<DirectorySearchQuery>,
 ) -> ApiResult {
-    off_the_runtime(move || Ok(json_ok(json!(s.catalog.search_group_directory(&query)?)))).await
+    off_the_runtime(move || {
+        let removing = s.jobs_runner.removing().clone();
+        let mut page = s.catalog.search_group_directory(&query)?;
+        for group in &mut page.items {
+            // A provider still has it, but it is not one of the user's any more.
+            if group.group_id.is_some_and(|id| removing.contains(&id)) {
+                (group.group_id, group.followed) = (None, false);
+                group.catalog_stats = None;
+            }
+        }
+        Ok(json_ok(json!(page)))
+    })
+    .await
 }
 #[derive(Deserialize)]
 struct SyncDirectoryRequest {
@@ -2097,6 +2122,20 @@ async fn jobs_list_handler(State(state): State<Arc<AppState>>, headers: HeaderMa
             "unable to list jobs",
         );
     };
+    let mut waits = state.jobs_runner.crawl_waits().unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "unable to tell what the crawls wait for");
+        Default::default()
+    });
+    let jobs: Vec<_> = (jobs.into_iter())
+        .map(|job| {
+            let wait = waits.remove(&job.job_id);
+            let mut job = json!(job);
+            if let Some(wait) = wait {
+                job["waits"] = json!(wait);
+            }
+            job
+        })
+        .collect();
     // The page tells from it how long ago a running crawl last got something.
     json_ok(json!({
         "jobs": jobs,
@@ -2848,7 +2887,24 @@ async fn query_facets(
     State(s): State<Arc<AppState>>,
     Json(req): Json<FacetQueryRequest>,
 ) -> ApiResult {
-    off_the_runtime(move || Ok(json_ok(json!(s.catalog.browse_facets(&req, SUMMARY_WAIT)?)))).await
+    off_the_runtime(move || Ok(json_ok(json!(s.catalog.browse_facets(&req, FACETS_WAIT)?)))).await
+}
+
+#[derive(Deserialize)]
+struct SenderQuery {
+    containing: String,
+    content_type: Option<ContentType>,
+}
+
+/// Names for someone who is typing one.
+async fn senders(State(s): State<Arc<AppState>>, Query(query): Query<SenderQuery>) -> ApiResult {
+    off_the_runtime(move || {
+        let found =
+            s.catalog
+                .senders_containing(&query.containing, query.content_type, MAX_SENDERS)?;
+        Ok(json_ok(json!({ "senders": found })))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -3430,15 +3486,6 @@ async fn save_bookmark(
     ))
 }
 
-async fn diagnostics(State(s): State<Arc<AppState>>) -> ApiResult {
-    let stats = s.media_coordinator.cache_stats();
-    Ok(json_ok(json!(lifecycle::collect_storage_diagnostics(
-        root(&s)?.as_ref(),
-        &s.catalog,
-        stats.payload_bytes + stats.thumbnail_bytes
-    )?)))
-}
-
 #[derive(Deserialize)]
 struct PruneRequest {
     older_than_utc: Option<i64>,
@@ -3477,16 +3524,13 @@ async fn execute_prune(State(s): State<Arc<AppState>>, Json(req): Json<PruneRequ
 
 async fn maintenance(State(s): State<Arc<AppState>>) -> ApiResult {
     let check = |s: &Arc<AppState>, work: &Work| {
-        let root = root(s)?;
         let catalog = &s.catalog;
-        let disk_bytes = || -> Result<u64, ContractError> {
-            let stats = lifecycle::collect_storage_diagnostics(&root, catalog, 0)?;
-            Ok(stats.catalog_db_bytes + stats.catalog_wal_bytes + stats.catalog_shm_bytes)
-        };
-        let before = disk_bytes()?;
+        let before = lifecycle::catalog_disk_bytes(catalog);
         catalog.run_maintenance()?;
         work.reading(|| catalog.quick_check())?;
-        Ok(json!({"freed_bytes":before.saturating_sub(disk_bytes()?),"integrity_ok":true}))
+        Ok(
+            json!({"freed_bytes":before.saturating_sub(lifecycle::catalog_disk_bytes(catalog)),"integrity_ok":true}),
+        )
     };
     work::run(&s, StatusCode::OK, Kind::CheckCatalog, None, check).await
 }

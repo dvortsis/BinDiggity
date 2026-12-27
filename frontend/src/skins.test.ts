@@ -180,6 +180,15 @@ it("leaves the mascot out of the logo in exactly the skins that show it in the n
   expect(skins(excepted)).toEqual(hidden.sort());
 });
 
+it("gives the left bar light colors in every skin with a light palette", () => {
+  const css = readFileSync(resolve(__dirname, "styles/skins.css"), "utf8");
+  expect(css).toMatch(/^:root\[data-scheme="light"\] \.nav-rail \{\n  --chrome-bg: var\(--surface\);.* --chrome-text: var\(--text\);/m);
+  // A skin that paints its bar by hand needs a second rule for light colors.
+  const painted = (light: string) => [...css.matchAll(new RegExp(`^:root\\[data-skin="([^"]+)"\\]${light} \\.nav-rail \\{[^}]*background:`, "gm"))].map(rule => rule[1]).sort();
+  expect(painted("")).toEqual(["futuristic", "retro-90s", "retro-futuristic"]);
+  expect(painted('\\[data-scheme="light"\\]')).toEqual(painted(""));
+});
+
 it("shows the version that the server has", () => {
   const root = resolve(__dirname, "../..");
   const server = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version = "(.+)"$/m)![1];

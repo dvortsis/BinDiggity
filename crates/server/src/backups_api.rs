@@ -2,7 +2,9 @@
 
 use crate::api::{ApiError, ApiResult, AppState, decimal_id, invalid, json_ok, root, sync_policy};
 use crate::automation::{daily_switch, jobs_running, now};
+use crate::work::{self, Kind, Work};
 use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bindiggity_contracts::ContractError;
@@ -11,7 +13,7 @@ use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::storage::backup_upkeep::{
     self, BackupKind, BackupPolicy, BackupProblem, BackupStatus,
 };
-use bindiggity_engine::storage::lifecycle::{self, BackupOrigin, BackupReceiptRow};
+use bindiggity_engine::storage::lifecycle::{self, BackupOrigin, BackupReceiptRow, CopyProgress};
 use bindiggity_engine::storage::{PrivateRootManager, lifecycle::TierARestoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -76,6 +78,8 @@ fn back_up_full(
     state: &AppState,
     root: &PrivateRootManager,
     origin: BackupOrigin,
+    stop: &Arc<AtomicBool>,
+    copied: &dyn Fn(CopyProgress),
 ) -> Result<BackupReceiptRow, ContractError> {
     let needed = lifecycle::full_backup_space(&state.catalog)?;
     if state.catalog.volume_free_bytes()? < needed {
@@ -105,8 +109,7 @@ fn back_up_full(
         });
         Turn(&state.backups)
     };
-    let (receipt, _) =
-        lifecycle::back_up_catalog(root, &state.catalog, origin, &state.backups.stop)?;
+    let (receipt, _) = lifecycle::back_up_catalog(root, &state.catalog, origin, stop, copied)?;
     announce(state, &receipt);
     Ok(receipt)
 }
@@ -189,7 +192,13 @@ pub fn back_up_catalog(state: &AppState, now: i64) -> Result<(), ContractError> 
     if let Some(problem) = obstacle(jobs_running(state)?, free, needed) {
         return BackupStatus::record(&state.catalog, kind, now, Err(problem));
     }
-    let made = back_up_full(state, &root, BackupOrigin::Auto);
+    let made = back_up_full(
+        state,
+        &root,
+        BackupOrigin::Auto,
+        &state.backups.stop,
+        &|_| {},
+    );
     finish(state, &root, kind, now, made)
 }
 
@@ -272,20 +281,27 @@ struct CreateRequest {
 }
 
 async fn create(State(s): State<Arc<AppState>>, Json(req): Json<CreateRequest>) -> ApiResult {
-    let full = match req.tier.as_str() {
-        "tier_a" => false,
-        "tier_b" => true,
+    let kind = match req.tier.as_str() {
+        "tier_a" => Kind::BackUpSettings,
+        "tier_b" => Kind::BackUpCatalog,
         _ => return Err(invalid("unknown backup tier").into()),
     };
     let root = root(&s)?;
-    let receipt = off_thread(move || {
-        if full {
-            return Ok(back_up_full(&s, &root, BackupOrigin::Manual)?);
-        }
-        Ok(lifecycle::create_tier_a_backup(&root, &s.catalog)?.0)
-    })
-    .await?;
-    Ok(json_ok(json!({"receipt":receipt})))
+    let back_up = move |s: &Arc<AppState>, work: &Work| {
+        let receipt = if kind == Kind::BackUpCatalog {
+            back_up_full(
+                s,
+                &root,
+                BackupOrigin::Manual,
+                work.stop_signal(),
+                &|copied| work.report(s, copied.bytes, copied.total),
+            )?
+        } else {
+            lifecycle::create_tier_a_backup(&root, &s.catalog)?.0
+        };
+        Ok(json!({ "receipt": receipt }))
+    };
+    work::run(&s, StatusCode::OK, kind, None, back_up).await
 }
 
 async fn update_policy(

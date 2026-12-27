@@ -552,26 +552,27 @@ impl JobRunner {
     ) -> Result<usize, ContractError> {
         Ok(self.group_jobs(group_id, group_name, epoch_ids)?.len())
     }
-    /// Take the ordinary files out of a huge group in short steps, so downloads and other
-    /// writes go on in between. `remove_group` then decides on what is left. Returns the
+    /// Stop collecting a group and take the ordinary files out of it, in short steps if it is
+    /// large, so downloads and other writes go on in between. `remove_group` then decides on what is left. Returns the
     /// number of files, articles and sets removed.
     pub(crate) fn remove_group_in_steps(
         &self,
         id: GroupId,
         mut removed: impl FnMut(&[FileId]),
+        is_stopped: impl Fn() -> bool,
     ) -> Result<(usize, usize, usize), ContractError> {
         const MOST: u32 = 20_000;
         // A step holds up everything that is written, so it is kept to a fraction of a second.
         let mut size = 2_000;
-        if !self.catalog.group_removal_needs_steps(id)? {
-            return Ok((0, 0, 0));
-        }
         let crawls = {
             let _claims = self.lock_claims();
             let _guard = self.transition();
             self.catalog.begin_group_removal(id)?
         };
         self.signal_committed_cancellations(&crawls);
+        if !self.catalog.group_removal_needs_steps(id)? {
+            return Ok((0, 0, 0));
+        }
         let mut totals = (0, 0, 0);
         let mut cursor = Default::default();
         loop {
@@ -579,6 +580,9 @@ impl JobRunner {
                 return Err(ContractError::Persistence(
                     "the application is closing".into(),
                 ));
+            }
+            if is_stopped() {
+                return Err(ContractError::Persistence("the removal was stopped".into()));
             }
             let started = Instant::now();
             let step = {
@@ -1250,6 +1254,8 @@ impl JobRunner {
         };
         let (profile, limits) = Coordinator(&self.catalog).get_profile()?;
         let (before, recrawl) = (req.outcome, req.recrawl);
+        // An attempt plans only what is left, but the job is about all of it.
+        let done_before = job.progress_done.max(0);
         let outcome = move |progress: &CrawlProgress| {
             let mut found = before.found;
             found += progress.found;
@@ -1283,10 +1289,15 @@ impl JobRunner {
                 if last_written.replace(progress) == Some(progress) {
                     continue;
                 }
-                let done = i64::try_from(progress.done).unwrap_or(i64::MAX);
-                let total = i64::try_from(progress.total).unwrap_or(i64::MAX);
+                let all = |n| {
+                    i64::try_from(n)
+                        .unwrap_or(i64::MAX)
+                        .saturating_add(done_before)
+                };
+                let (done, total) = (all(progress.done), all(progress.total));
                 let outcome = outcome(&progress);
-                let restart = done > 0 && !std::mem::replace(&mut restarted, done > 0);
+                let moved = progress.done > 0;
+                let restart = moved && !std::mem::replace(&mut restarted, moved);
                 let publish = progress.inserted > last_inserted
                     && last_catalog_emit.elapsed() >= Duration::from_secs(5);
                 let db = catalog.clone();
@@ -1441,7 +1452,7 @@ impl JobRunner {
             }
             Err(err) => {
                 let class = failure_text::classify(&err);
-                tracing::warn!(job_id = %id, kind = ?job.kind, class = ?class, error = %err, "job failed");
+                tracing::warn!(job_id = %id, kind = ?job.kind, class = ?class, error = %failure_text::for_log(&err), "job failed");
                 transient = class == FailureClass::TransientRemote;
                 if transient {
                     // Not the job's fault, and it passes. During an outage the job waits for

@@ -5,8 +5,10 @@ use crate::api::{ApiError, AppState, json_ok};
 use crate::worker::JobRunner;
 use axum::extract::State;
 use axum::response::Response;
-use bindiggity_contracts::{JobId, ProviderEndpointId};
+use bindiggity_contracts::{ContractError, JobId, ProviderEndpointId};
 use bindiggity_engine::jobs::coordinator::Coordinator;
+use bindiggity_engine::jobs::schedule::{OpenScan, ScheduleStore};
+use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -50,6 +52,23 @@ pub(crate) struct HeldNow {
     /// Providers whose crawls wait.
     pub providers: HashSet<ProviderEndpointId>,
     pub jobs: Vec<JobId>,
+}
+
+/// Why a crawl is still in the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "for")]
+pub(crate) enum CrawlWait {
+    /// Its provider cannot be reached, or failed a moment ago.
+    Provider,
+    /// Another crawl reads the same newsgroup.
+    Crawl {
+        job_id: JobId,
+    },
+    /// So many newsgroups are being crawled as may be at once.
+    Turn,
+    Paused,
+    Offline,
+    QuietHours,
 }
 
 impl NetworkWaits {
@@ -126,6 +145,50 @@ impl JobRunner {
                 .chain(waits.parked.keys().copied())
                 .collect(),
         }
+    }
+
+    /// What each crawl waits for that is in the queue.
+    pub(crate) fn crawl_waits(&self) -> Result<HashMap<JobId, CrawlWait>, ContractError> {
+        let store = ScheduleStore(&self.catalog);
+        let scans = store.open_scans()?;
+        let queued: Vec<_> = (scans.iter())
+            .filter(|scan| !scan.running && !scan.paused)
+            .collect();
+        if queued.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let coordinator = Coordinator(&self.catalog);
+        let schedule = store.load()?;
+        let everything = if coordinator.is_paused_all()? {
+            Some(CrawlWait::Paused)
+        } else if coordinator.is_offline()? {
+            Some(CrawlWait::Offline)
+        } else if schedule.holds_queue(crate::automation::now()) {
+            Some(CrawlWait::QuietHours)
+        } else {
+            None
+        };
+        let held = self.held_now();
+        let reason = |scan: &OpenScan| {
+            let of_group = |other: &&OpenScan| other.running && other.group_id == scan.group_id;
+            if let Some(reason) = everything {
+                return reason;
+            }
+            if held.jobs.contains(&scan.job_id)
+                || (scan.endpoint_id).is_some_and(|id| held.providers.contains(&id))
+            {
+                return CrawlWait::Provider;
+            }
+            match scans.iter().find(of_group) {
+                Some(other) => CrawlWait::Crawl {
+                    job_id: other.job_id,
+                },
+                None => CrawlWait::Turn,
+            }
+        };
+        Ok((queued.into_iter())
+            .map(|scan| (scan.job_id, reason(scan)))
+            .collect())
     }
 
     /// Whether an outage explains why a job failed that began at `start`. If it goes on, the job

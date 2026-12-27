@@ -374,7 +374,11 @@ pub fn choose(
         return Playback::Unsupported(UNKNOWN_PICTURE);
     }
     if !plays("vp9") {
-        return Playback::Unsupported("This browser cannot play the converted video.");
+        return Playback::Unsupported(if codecs.is_empty() {
+            "It is not known which formats this browser can play."
+        } else {
+            "This browser cannot play VP9, the format that videos are converted to."
+        });
     }
     let copied = audio.is_some_and(|codec| plays(codec) && WEBM_AUDIO.contains(&codec));
     // A smaller size is for a slow connection, so its sound becomes smaller too.

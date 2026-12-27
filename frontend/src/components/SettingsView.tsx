@@ -26,7 +26,7 @@ interface AppearanceProps {
 function Appearance({ appearance, onAppearanceChange: change }: AppearanceProps) {
   const scheme = resolvePaletteTokens(appearance.skin, appearance.palette).scheme;
   return <div className="settings-stack"><section className="panel"><h2>Skin</h2>
-    <div className="skin-gallery">{SKINS.map(skin => {
+    <div className="skin-gallery" data-scheme={scheme}>{SKINS.map(skin => {
       const t = skin[scheme];
       const style = { "--surface": t.surface, "--surface-alt": t.surfaceAlt, "--border": t.border, "--accent": t.accent, "--bg": t.bg } as CSSProperties;
       return <button className="skin-card" key={skin.id} aria-pressed={appearance.skin === skin.id} onClick={() => change({ skin: skin.id })}>

@@ -1666,6 +1666,18 @@ describe("keyboard-first workspace", () => {
     expect(document.activeElement).toBe(first);
   });
 
+  it("makes a filter of a search that names a field, and leaves the search box empty", async () => {
+    const {root} = await setupPhase5Workspace();
+    const search = byLabel<HTMLInputElement>(root, "Search");
+    setFieldValue(search, "sender:poster"); act(() => search.form!.requestSubmit()); await flushAsync();
+    expect(root.textContent).toContain("Sender contains poster");
+    expect(search.value).toBe("");
+    setFieldValue(search, "harbour view"); act(() => search.form!.requestSubmit()); await flushAsync();
+    expect(root.textContent).toContain("“harbour view”");
+    expect(root.textContent).toContain("Sender contains poster");
+    expect(search.value).toBe("harbour view");
+  });
+
   it("returns to the same place in the results, and starts another list at its top", async () => {
     const {root} = await setupPhase5Workspace();
     const main = root.querySelector<HTMLElement>("#main-results")!;
@@ -1689,7 +1701,7 @@ describe("reversible and confirmed workspace actions", () => {
     expect(trigger.getAttribute("popovertarget")).toBe(filters.id);
     setFieldValue(byLabel<HTMLSelectElement>(filters, "Filter field"), "sender");
     setFieldValue(fieldLabelled(filters, "Contains"), "Alice");
-    await clickAndFlush(button(filters, "Add"));
+    await clickAndFlush(button(filters, "Include"));
     const ast = () => (lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast;
     expect(ast().member_selector).toEqual({node: "leaf", value: {op: "matches", field: "sender", value: "alice"}});
     await clickAndFlush(byLabel(root, "Remove Sender contains alice"));
@@ -1703,7 +1715,7 @@ describe("reversible and confirmed workspace actions", () => {
     const chips = () => [...root.querySelectorAll(".chip-pair")].map(chip => chip.textContent!.trim());
     const matches = (field: string, value: string) => ({node: "leaf", value: {op: "matches", field, value}});
     setFieldValue(fieldLabelled(filters, "Contains"), "beach day");
-    await clickAndFlush(button(filters, "Add"));
+    await clickAndFlush(button(filters, "Include"));
     const both = {node: "and", value: [matches("filename", "beach"), matches("filename", "day")]};
     // Alone, the two words still make one filter and one chip.
     expect(selector()).toEqual({node: "and", value: [both]});
@@ -1711,7 +1723,7 @@ describe("reversible and confirmed workspace actions", () => {
 
     setFieldValue(byLabel<HTMLSelectElement>(filters, "Exclude filter field"), "subject");
     setFieldValue(fieldLabelled(filters, "Does not contain"), "party OR \"(1/3)\"");
-    await clickAndFlush(byLabel(filters, "Add exclusion"));
+    await clickAndFlush(button(filters, "Exclude"));
     const known = {node: "not", value: {node: "leaf", value: {op: "is_unknown", field: "subject"}}};
     expect(selector()).toEqual({node: "and", value: [both, {node: "not", value: {node: "or", value: [
       {node: "and", value: [known, matches("subject", "party")]}, {node: "and", value: [known, matches("subject", "(1/3)")]}]}}]});
@@ -1724,7 +1736,7 @@ describe("reversible and confirmed workspace actions", () => {
     const filters = byLabel(root, "Filters");
     for (const text of ["beach", "lake"]) {
       setFieldValue(fieldLabelled(filters, "Contains"), text);
-      await clickAndFlush(button(filters, "Add"));
+      await clickAndFlush(button(filters, "Include"));
     }
     await clickAndFlush(byLabel(root, "Change Filename contains beach"));
     expect(fieldLabelled(filters, "Contains").value).toBe("beach");
@@ -1732,7 +1744,7 @@ describe("reversible and confirmed workspace actions", () => {
     await clickAndFlush(button(filters, "Update"));
     expect((lastCall(calls, "POST", "/api/v1/query").body as {ast: QueryAst}).ast.member_selector).toEqual({node: "and", value: ["be?ch", "lake"]
       .map(value => ({node: "leaf", value: {op: "matches", field: "filename", value}}))});
-    expect(button(filters, "Add")).toBeTruthy();
+    expect(button(filters, "Include")).toBeTruthy();
   });
 
   it("explains a filter that it cannot read, and sends nothing", async () => {
@@ -1740,7 +1752,7 @@ describe("reversible and confirmed workspace actions", () => {
     const filters = byLabel(root, "Filters");
     const before = calls.length;
     setFieldValue(fieldLabelled(filters, "Contains"), "(beach");
-    await clickAndFlush(button(filters, "Add"));
+    await clickAndFlush(button(filters, "Include"));
     expect(filters.querySelector("[role=alert]")!.textContent).toContain("A bracket is not closed");
     expect(calls.length).toBe(before);
     expect(fieldLabelled(filters, "Contains").value).toBe("(beach");
@@ -2001,10 +2013,10 @@ describe("provider and newsgroup configuration", () => {
     await flushAsync();
     const view = await openSection(root, "Groups");
     await clickAndFlush(button(view, "Settings"));
-    await clickAndFlush(button(view, "Crawl more"));
-    await clickAndFlush(button(view, "Crawl now"));
+    await clickAndFlush(button(view, "Crawl a part"));
+    await clickAndFlush(button(view, "Crawl these posts"));
     expect(view.textContent).toContain("Retry crawl");
-    await clickAndFlush(button(view, "Crawl now"));
+    await clickAndFlush(button(view, "Crawl these posts"));
     expect(view.textContent).toContain("Show this crawl");
     const posts = requests.mock.calls.filter(([, init]) => init.method === "POST");
     expect(posts.filter(([url]) => url.endsWith("/groups"))).toHaveLength(1);
@@ -2075,7 +2087,7 @@ describe("provider and newsgroup configuration", () => {
     await openSection(root, "Groups");
     await clickAndFlush(Array.from(view.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(tab => tab.textContent === "Find groups")!);
     setFieldValue(input(view, "group"), "alt.test");
-    await clickAndFlush(button(view, "Follow"));
+    await clickAndFlush(button(view, "Only follow"));
     await clickAndFlush(button(view, "Start"));
     const bodyFor = (path: string) => JSON.parse(String(fetchMock.mock.calls.find(([url, init]) =>
       url === path && init.method === "POST")![1].body));

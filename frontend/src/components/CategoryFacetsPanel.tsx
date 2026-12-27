@@ -10,12 +10,13 @@ import { useOperation } from "./FileDetails";
 import { filesOfBranch } from "./groupSelection";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
 import { askAgain } from "../turns";
-import { filesInGroup, NEWEST_ONLY, plural, senderName, totalSize } from "./format";
+import { filesInGroup, plural, senderName, totalSize } from "./format";
 import { groupValueLabel, segments, withinGroup } from "./grouping";
 import { patternFact } from "./itemMenus";
 import { useLiveRefresh } from "./liveRefresh";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { Skeleton } from "./Skeleton";
+import { groupingText, Working } from "./Working";
 
 const dimensions: Record<FacetDimension, string> = {
   sender: "Sender", subject_pattern: "Subject up to number", subject_start: "Subject, first two words", file_pattern: "File pattern", group_name: "Newsgroup", date_day: "Date", date_month: "Month",
@@ -237,7 +238,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   const note = subjects ? { policyScopeNote: "The rule goes by the text, so it covers every subject that contains it." } : {};
   return <>
     {error ? <p role="alert">{error} <button onClick={() => retry(n => n + 1)}>Retry</button></p>
-      : !buckets ? <Skeleton label="Counting…" rows={6} /> : !buckets.length && <p>Nothing to count here.</p>}
+      : !buckets ? <><p className="facet-total"><Working>Counting…</Working></p><Skeleton label="" rows={6} /></> : !buckets.length && <p>Nothing to count here.</p>}
     {!!checked.length && <div className="category-bar" role="group" aria-label="Selected categories">
       <strong>{checked.length} selected</strong>{(dimension !== "content_type" || checked.length === 1) &&
         <button title={limitToFilters ? "Narrow the current branch" : "Replace the current branch with the selected categories"} onClick={() => filter(checked, true)}>Filter selected</button>}
@@ -246,7 +247,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
         <label className="check-label"><input type="checkbox" checked={limitToFilters} onChange={e => setLimitToFilters(e.target.checked)} />
           Only files that also match my filters</label>}
     </div>}
-    {!!buckets?.length && <p className="facet-total" role={pending ? "status" : undefined}>{pending ? NEWEST_ONLY : plural(Math.max(total, buckets.length), one, many)}</p>}
+    {!!buckets?.length && <p className="facet-total">{pending ? <Working>{groupingText(query)}</Working> : plural(Math.max(total, buckets.length), one, many)}</p>}
     <ul className="facet-list">{buckets?.map(bucket => <li key={JSON.stringify(bucket.value)} style={{ "--share": bucket.file_count / most } as CSSProperties}>
       {bucket.predicate && <input type="checkbox" aria-label={"Select " + bucket.label} checked={checked.includes(bucket)}
         onChange={e => setChecked(e.target.checked ? [...checked, bucket] : checked.filter(b => b !== bucket))} />}

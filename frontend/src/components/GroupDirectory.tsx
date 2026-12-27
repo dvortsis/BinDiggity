@@ -129,13 +129,21 @@ function AddByName({ client, providers, initialProvider, refresh, onJobChanged, 
   const provider = providers.find(p => p.endpoint_id === chosenProvider) ?? providers[0];
   const [added, setAdded] = useState<NewsgroupDto | null>(null);
   const [started, setStarted] = useState(false);
+  async function begin(group: NewsgroupDto) {
+    await client.startGroup(group.group_id);
+    setStarted(true);
+    onJobChanged();
+  }
   return <section className="panel" aria-labelledby={id}><h2 id={id}>Add a group by name</h2>
     {!providers.length ? <p>Add a provider before you follow a newsgroup. <button type="button" onClick={onProviders}>Provider settings</button></p>
       : <form aria-label="Add and follow a group" onSubmit={e => {
         e.preventDefault();
+        const start = ((e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null)?.value !== "follow";
         void op.run(async () => {
           const { group } = await client.createGroup({ endpoint_id: provider.endpoint_id, group_name: name.trim(), followed: true });
+          // It is there from now on, whatever happens to its start.
           setAdded(group); setStarted(false); setName(""); refresh();
+          if (start) await begin(group);
         });
       }}><fieldset className="field-row" disabled={op.busy}>
         <label>Provider<select name="provider" value={provider.endpoint_id} onChange={e => setChosenProvider(e.target.value)}>{providers.map(p => <option key={p.endpoint_id} value={p.endpoint_id}>{p.name}</option>)}</select></label>
@@ -143,11 +151,10 @@ function AddByName({ client, providers, initialProvider, refresh, onJobChanged, 
           onInvalid={setNameError} onChange={next => { setName(next); setNameError(""); }}
           onPick={group => { if (!group.endpoint_ids.includes(provider.endpoint_id)) setChosenProvider(group.endpoint_ids.find(id => providers.some(p => p.endpoint_id === id))); }} />
         {nameError && <p id={id + "-error"} role="alert">{nameError}</p>}
-        <button className="primary-btn">Follow</button></fieldset></form>}
+        <button className="primary-btn">{op.busy ? "Adding…" : "Follow and start"}</button>
+        <button value="follow">Only follow</button></fieldset></form>}
     {added && <p role="status">{started ? "Crawling" : "Following"} {added.group_name}. <span className="row-inline">
-      {!started && <button type="button" aria-label={"Start " + added.group_name} disabled={op.busy} onClick={() => op.run(async () => {
-        await client.startGroup(added.group_id); setStarted(true); onJobChanged();
-      })}>Start</button>}
+      {!started && <button type="button" aria-label={"Start " + added.group_name} disabled={op.busy} onClick={() => op.run(() => begin(added))}>Start</button>}
       <button type="button" onClick={() => onBrowse(added.group_id)}>Browse {added.group_name}</button></span></p>}
     {op.error && <p role="alert">{op.error}</p>}
   </section>;

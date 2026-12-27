@@ -7,6 +7,7 @@ import type { BrowseQuery } from "./BrowseQueryControls";
 import { appendHeadings, closeGroup, groupedOptions, isGrouped, NO_FOLDS, recount, toggleFold, type Folds } from "./grouping";
 import { useLiveRefresh } from "./liveRefresh";
 import { UNLIMITED } from "./pageSize";
+import { isNarrowed } from "./Working";
 
 export interface BrowsePage {
   result: QueryResponse | null;
@@ -42,8 +43,9 @@ export type Place = "top" | { row: string | null };
 
 export function rowKey(row: QueryResponse["items"][number]) { return "file_id" in row ? "file:" + row.file_id : "set:" + row.set_id; }
 
-function showing(result: QueryResponse) {
-  return `Showing ${result.items.length.toLocaleString()} of ${countLabel(result)} results.`;
+function showing(result: QueryResponse, query: BrowseQuery) {
+  const total = totalLabel(result, query);
+  return `Showing ${result.items.length.toLocaleString()}${total ? " of " + total : ""} results.`;
 }
 
 /** A crawl can move a file while the list is read, so a later part can repeat a row. */
@@ -189,7 +191,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     if (returned.current === [identity, cursor].join("/") && revision === readRevision.current) {
       setTail({ loading: false, error: null });
       setWaiting(0);
-      if (list.current) latest.current.onStatus(showing(list.current.result));
+      if (list.current) latest.current.onStatus(showing(list.current.result, latest.current.query));
       refreshNow();
       return;
     }
@@ -213,8 +215,8 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
         let result = await firstPageRetries(() => request(cursor), cursor === null, () => active);
         // A selective filter over a huge newsgroup can examine many files before the first match.
-        for (let turn = 0; active && isEmpty(result) && result.next_cursor; turn++) {
-          if (result.pending && grouped) await askAgain(turn);
+        for (let turn = 0; active && isEmpty(result) && (result.next_cursor || (grouped && result.pending)); turn++) {
+          if (result.pending && (grouped || !result.next_cursor)) await askAgain(turn);
           if (!active) return;
           latest.current.onStatus(grouped ? "Still grouping the files…" : "Still searching…");
           result = await request(result.next_cursor);
@@ -229,7 +231,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         if (!active) return;
         setRead({ identity, cursor, result, loading: false, error: null });
         latest.current.onStatus(recovery.current === identity ? "Catalog updated. Reloaded page 1." :
-          showing(result));
+          showing(result, latest.current.query));
         recovery.current = null;
         // A grouped list comes with its counts, also when it is read again.
         const counted = grouped ? result : await count(result);
@@ -309,7 +311,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       if (position.current !== started) return;
       const grown = appendPage(list.current!.result, next);
       setRead(prev => prev.result?.next_cursor === from ? { ...prev, result: { ...prev.result, items: grown.items, headings: grown.headings, next_cursor: grown.next_cursor } } : prev);
-      onStatus(showing(grown));
+      onStatus(showing(grown, query));
       setTail({ loading: false, error: null });
     } catch (err) {
       if (position.current !== started) return;
@@ -349,6 +351,11 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
 /** Changes when rows that are already shown may have to go. A crawl only adds files and does not change it. */
 export function policyKey(meta: QueryPublicationMeta | undefined) {
   return meta && [meta.semantic_version, meta.policy_generation].join("/");
+}
+
+/** The same, or null while a search or filter is still being counted: the size of the newsgroups says nothing about it. */
+export function totalLabel(result: { total_distinct: number } & CountState, query: BrowseQuery): string | null {
+  return result.pending && result.total_is_exact === false && isNarrowed(query) ? null : countLabel(result);
 }
 
 /** The total as far as it is known: "1,234", "about 1,234" or "up to 1,234". */
