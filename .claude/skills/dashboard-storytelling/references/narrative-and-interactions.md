@@ -76,7 +76,7 @@ Keep these consistent across peer visuals — or label any intentional exception
 
 ### Global vs. local filters
 - **Global filters** (date range, business unit, region, product family, cohort) govern broad dashboard context — make scope unmistakable and place them at top/shell level.
-- **Local filters** affect only one section or visual — place them directly adjacent to what they govern so they never masquerade as global.
+- **Local filters** affect only one section or visual — place them directly adjacent to what they govern so they never masquerade as global. Local drill-through scopes never mutate global navigation or rail counts; distinguish them explicitly from global filter changes.
 - **Defaults:** reflect the normal decision context; avoid defaults that silently hide problems or produce empty views.
 - **Filter count:** expose only dimensions users repeatedly need; too many filters turn a dashboard into an intimidating query builder.
 - **Active state & reset:** clearly show which filters are active, which visuals are affected, whether a filter came from a control or a visual click, and provide a visible Reset/Clear path.
@@ -100,7 +100,7 @@ Specify one explicit behavior per trigger and target pair — **never leave link
 | **Cross-highlight** | **Remains intact (full context retained)** | Separately computed matching subset emphasized within whole (recompute subset rates and distinct entity sets independently) | Comparative context against the whole matters |
 | **Highlight-only** | Remains intact | Visual emphasis only; zero analytical recalculation | Quick orientation without altering totals/scales |
 | **Drill-down** | Changes granularity inside same view | Year→quarter→month, region→market→facility | Hierarchical exploration in place |
-| **Drill-through** | Dedicated detail view scoped to selection | Navigates with preserved context + clear back path | Summary-to-record/entity investigation |
+| **Drill-through** | Dedicated detail view scoped to selection | Navigates with preserved context, clear back path, and isolated local scope (global nav totals stay bound to global scope) | Summary-to-record/entity investigation |
 | **Parameter change** | Analytical definition changes | Metric/scenario/threshold recalculates across scope | Scenario/metric switching |
 | **Navigation / external action** | Separate view or external task | Clearly labeled destination | Next task differs materially |
 

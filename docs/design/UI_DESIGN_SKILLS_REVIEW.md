@@ -1,6 +1,6 @@
 # What became of the 21 proposed rules
 
-`UI_DESIGN_SKILLS_PROPOSED_UPDATES.md` proposes 21 rules for the UI design skills. All 21 are now in the skills, in `.agents/skills/` and as the same text in `.claude/skills/`. Each was then compared with the running app on 2026-12-27, with simulated newsgroups in a Linux build, not in the Windows app. "PR 96" is the visual review of the day before, see `ui-review-2026-12-26/REVIEW.md`.
+`UI_DESIGN_SKILLS_PROPOSED_UPDATES.md` proposes 21 rules for the UI design skills. All 21 are in the skills since the sync of the global library (PR 97), which also brought the new skill `theming-and-skins`. Each was compared with the running app on 2026-12-27, with simulated newsgroups in a Linux build, not in the Windows app. "PR 96" is the visual review of the day before, see `ui-review-2026-12-26/REVIEW.md`.
 
 | # | Rule | In the app |
 |---:|---|---|
@@ -51,4 +51,7 @@ Everything else that was measured (22 more actions) took 24 to 104 before and 24
 
 1. **Dark top bar in light colors.** Kept in four skins as the sign of the skin. The other way is a light top bar with a second version of each logo and scene.
 2. **Delete on read-only rules.** Rule 18 says never to show Delete there. The app keeps it on rules that delete downloads, because it is the only way to clear such a rule away. The switch and the exceptions are gone, and a lock says "Read-only".
-3. **The global skills library.** The skills here are copies. The library they come from needs the same 21 rules, or a later sync brings back the old text. `.skill-sync.json` is unchanged, so that a sync notices the difference.
+
+## Not done
+
+- `theming-and-skins` asks for the saved colors before the first picture of the page. The short "Checking session" page still uses the default colors.

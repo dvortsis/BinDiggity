@@ -50,18 +50,16 @@ Use relative font sizes and unitless line heights where appropriate. Let heading
 - Use `text-wrap: balance` on concise headings and `text-wrap: pretty` on body paragraphs **where browser support fits** to reduce widows and awkward wrapping.
 - Avoid uppercase paragraphs and novelty typography that slows scanning.
 - Handle long unbreakable values (URLs, IDs, hashes) with deliberate wrapping or accessible expansion — never clip silently.
-- Verify legibility at `200%` zoom, user font scaling, and `320px` narrow widths.
-- **Hierarchical / dot-delimited identifier shortening:** In dense single-line rows, tables, and compact headers where wrapping breaks scan rhythm, never wrap multi-segment dotted identifiers (e.g., `com.example.analytics.reports`). Shorten leading segments progressively as width tightens while keeping the final distinguishing segment readable:
+- **Hierarchical / dot-delimited identifier shortening:** In dense single-line rows, tables, and compact headers where wrapping breaks scan rhythm, avoid wrapping multi-segment dotted identifiers (e.g., `com.example.analytics.reports`). Shorten leading segments progressively for presentation only while keeping the final distinguishing segment readable:
   1. Full identifier: `com.example.analytics.reports`
   2. Abbreviate oldest/prefix segments to initials: `c.e.analytics.reports`
-  3. Abbreviate further segments if needed: `c.e.a.reports`
+  3. Abbreviate further leading segments if needed: `c.e.a.reports`
   4. Apply middle-ellipsis only if the final segment itself exceeds available width.
-  - Always expose the full identifier in a keyboard-accessible tooltip (`hover` + `focus-visible`) and detail view.
-  - Define an explicit collision rule: when two shortened identifiers in the same visible list render identically (e.g., `com.alpha.service.events` and `com.beta.service.events` both becoming `c.s.events`), keep the shortest differentiating prefix segment intact or append a concise disambiguator so no two distinct items appear identical.
-  - Apply the same shortening helper everywhere that identifier class appears across the product.
-- **Cross-surface number & rounding parity:** Use one shared formatting rule for comparable counts across sibling live surfaces (rows, column headers, summary strips, and status bars). If a row displays `+161.1K` while a footer shows `161,112`, either align both to the same rounding precision or document the intentional variant explicitly and expose the exact unrounded integer in a tooltip and detail view on every compact figure.
+  - **Collision handling:** When two shortened identifiers in the same visible comparison set render identically (e.g., `com.alpha.service.events` and `com.archive.service.events` both shortening to `c.a.s.events`), restore the shortest differentiating prefix segment (`c.alpha.s.events` vs. `c.archive.s.events`) or append a concise disambiguator so no two distinct items appear identical; recompute when visible scope or width changes.
+  - **Preservation & accessible recovery:** Apply shortening to presentation only (preserve original identifiers for copy, navigation, and filtering where authorized). Expose the full identifier in an accessible detail view or keyboard-accessible tooltip without introducing spurious tab stops on every static table cell solely to host a tooltip. Reuse one shared shortening helper for that identifier class product-wide.
+- **Cross-surface number & rounding parity:** Render comparable counts across sibling live surfaces (rows, column headers, summary strips, status bars) through one shared formatting contract rather than independently rounded strings. When a compact surface intentionally differs from an exact surface (e.g., `+161.1K` in a row vs. `161,112` in a footer), document the intentional precision variant explicitly and expose the exact unrounded figure via tooltip or detail view where authorized and available (deferring analytical chart precision contracts to `analytics-chart-selection`).
+- Verify legibility at `200%` zoom, user font scaling, and `320px` narrow widths.
 
 ## Review checklist
 
-Verify font precedence (preserved vs intentionally changed), actual loaded font & optical sizing, approved sourcing, fallback metrics/CLS, multilingual coverage, scale clarity, line-height, measure, tracking, tabular numerals, wrapping, overflow recovery, and zoom legibility.
-- Verify progressive prefix shortening + collision disambiguation on long dotted identifiers (with full value accessible), and cross-surface rounding parity between rows, totals, and status bars.
+Verify font precedence (preserved vs intentionally changed), actual loaded font & optical sizing, approved sourcing, fallback metrics/CLS, multilingual coverage, scale clarity, line-height, measure, tracking, tabular numerals, wrapping, overflow recovery, progressive prefix shortening with collision disambiguation on long dotted identifiers (preserving originals and accessible recovery), cross-surface rounding parity between rows, totals, and status bars, and zoom legibility.
