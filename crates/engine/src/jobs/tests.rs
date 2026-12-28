@@ -1626,6 +1626,80 @@ async fn oversized_crawls_are_refused_before_reading_and_scans_skip_a_huge_backl
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Every form in which an .nzb file is posted, with the name that it gets.
+#[test]
+fn nzb_files_are_recognised_however_their_subject_names_them() {
+    use super::crawl::classify_subject;
+    const SIZE: Option<u64> = Some(40_000);
+    for (subject, name) in [
+        (r#""Title.nzb" yEnc (1/1)"#, "Title.nzb"),
+        (r#""MY TITLE.NZB" yEnc (1/3)"#, "MY TITLE.NZB"),
+        (
+            r#"[1/5] - "Title.mkv.nzb" yEnc (1/3) 12345"#,
+            "Title.mkv.nzb",
+        ),
+        (r#""Title.nzb (more text)" yEnc (1/1)"#, "Title.nzb"),
+        ("=?UTF-8?B?IlTDrXRsZS5uemIiIHlFbmMgKDEvMSk=?=", "Títle.nzb"),
+        ("Title.nzb", "Title.nzb"),
+        ("Title.nzb(1/1)", "Title.nzb"),
+        ("(Title.nzb) (1/1)", "Title.nzb"),
+        ("[My Title.Nzb] yEnc (1/1)", "My Title.Nzb"),
+        ("<Title.nzb> (1/1)", "Title.nzb"),
+        ("Here: Title.nzb; (1/1)", "Title.nzb"),
+        ("Title.nzb. (1/1)", "Title.nzb"),
+        ("Title.nzb_yEnc_(1/1)", "Title.nzb"),
+        ("&quot;My Title.nzb&quot; yEnc (1/1)", "My Title.nzb"),
+        ("“My Title.nzb” yEnc (1/1)", "My Title.nzb"),
+        ("«Títle.nzb» yEnc (1/1)", "Títle.nzb"),
+        // Posted under the subject of the file that it leads to.
+        (
+            r#"[1/2] - "film.mov" yEnc (~/9) - "film.nzb" (1/1) 9.9 MB yEnc"#,
+            "film.nzb",
+        ),
+        (r#"Re: "Title.nzb" yEnc (1/1)"#, "Title.nzb"),
+    ] {
+        let parsed = classify_subject(subject, SIZE);
+        assert_eq!(parsed.content_type, ContentType::Nzb, "{subject}");
+        assert_eq!(parsed.filename.as_deref(), Some(name), "{subject}");
+    }
+    // The file is called nothing but `.nzb`. Its subject has to tell it from the others.
+    for subject in [
+        r#"(A title) [1/9] - ".nzb" yEnc (1/2)"#,
+        r#"".NZB" yEnc (1/1)"#,
+        ".nzb - 12 May 34 - A-Title 5 (1/1)",
+    ] {
+        let parsed = classify_subject(subject, SIZE);
+        assert_eq!(parsed.content_type, ContentType::Nzb, "{subject}");
+        assert_eq!(parsed.filename, None, "{subject}");
+    }
+    for (subject, kind) in [
+        (r#""Title.nzb.gz" yEnc (1/1)"#, ContentType::Archives),
+        (
+            r#""Title .nzb.vol0+1.par2" yEnc (1/1)"#,
+            ContentType::Archives,
+        ),
+        ("(Title.nzb.rar) (1/1)", ContentType::Unidentified),
+        (r#"Title.nzb "photo.jpg" (1/1)"#, ContentType::Photos),
+        (r#""Title nzb" yEnc (1/1)"#, ContentType::Unidentified),
+        ("What is a .nzb file?", ContentType::Unidentified),
+        ("Title.nzbx (1/1)", ContentType::Unidentified),
+    ] {
+        assert_eq!(
+            classify_subject(subject, SIZE).content_type,
+            kind,
+            "{subject}"
+        );
+    }
+    // An .nzb file is often as small as a reply. One that only quotes it is smaller still.
+    let reply = r#"Re: Trains [1/1] "trains.nzb" yEnc (1/1)"#;
+    for (bytes, kind) in [
+        (2_900, ContentType::Unidentified),
+        (5_800, ContentType::Nzb),
+    ] {
+        assert_eq!(classify_subject(reply, Some(bytes)).content_type, kind);
+    }
+}
+
 #[tokio::test]
 async fn text_replies_and_introductions_are_not_listed_as_photos() {
     use bindiggity_nntp_sim::{SimArticle, SimGroup};

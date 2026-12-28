@@ -1041,7 +1041,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
     let mut settings: Vec<SettingEntry> = select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','crawl_read_back','crawl_numbering_checked','crawl_group_bounds','catalog_rejoin_early_parts','catalog_grouping_rules','catalog_compact_speed','catalog_post_counts') ORDER BY key",
+             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','crawl_read_back','crawl_numbering_checked','crawl_group_bounds','catalog_rejoin_early_parts','catalog_nzb_names','catalog_grouping_rules','catalog_compact_speed','catalog_post_counts') ORDER BY key",
             &[],
         )?;
     settings.extend(unchanged_settings(&settings));
@@ -1459,6 +1459,7 @@ pub fn restore_tier_a_bundle(
                 | crate::jobs::group_crawl::GROUP_CRAWL_KEY
                 | crate::jobs::group_crawl::REMOVALS_KEY
                 | crate::catalog::REJOIN_KEY
+                | crate::catalog::NZB_NAMES_KEY
                 | crate::catalog::GROUPING_RULES_KEY
         ) {
             continue;
@@ -2004,6 +2005,7 @@ mod tests {
         assert!(!bundle_json.contains("download_history"));
         assert!(!bundle_json.contains(crate::catalog::RETENTION_KEY));
         assert!(!bundle_json.contains(crate::catalog::REJOIN_KEY));
+        assert!(!bundle_json.contains(crate::catalog::NZB_NAMES_KEY));
         assert!(!bundle_json.contains(crate::catalog::GROUPING_RULES_KEY));
 
         // Restore into an unrelated catalog where file 3 does not exist.
