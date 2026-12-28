@@ -333,10 +333,7 @@ fn a_repair_file_names_files_that_were_all_posted_under_names_of_their_own() {
     };
     // One volume before the list is found, one after it, and one never.
     db.record_content_checks(&[volume(1)], DAY, 0).unwrap();
-    assert_eq!(
-        files(&db)[0],
-        format!("archives {}.bin.rar rar 1", random(1))
-    );
+    assert_eq!(files(&db)[0], format!("archives {}.rar rar 1", random(1)));
     let mut list = contents(Format::Par2, Some("Trip to Oslo"), Volume::Whole);
     list.protects = (1..=3)
         .map(|n| Protected {

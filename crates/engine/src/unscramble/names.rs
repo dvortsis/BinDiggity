@@ -221,7 +221,19 @@ pub fn better_name(format: Format, clues: &Clues<'_>) -> Option<(String, NameSou
         return Some((name, NameSource::Contents));
     }
     // A random name with the right ending can at least be opened.
-    let name = with_ending(posted.as_deref()?, format);
+    let posted_name = posted.as_deref()?;
+    let base = match posted_name.rsplit_once('.') {
+        // A made-up ending goes. A number stays, because it tells the volumes apart.
+        Some((base, ending))
+            if !has_ending(posted_name, format)
+                && ending.len() <= 5
+                && ending.contains(|c: char| c.is_ascii_alphabetic()) =>
+        {
+            base
+        }
+        _ => posted_name,
+    };
+    let name = with_ending(base, format);
     Some((name, NameSource::Ending)).filter(|(name, _)| differs(name))
 }
 
@@ -305,5 +317,24 @@ mod tests {
         clues.posted = None;
         clues.title = None;
         assert_eq!(name(&clues), None);
+    }
+
+    #[test]
+    fn a_made_up_ending_goes_and_a_number_stays() {
+        let random = "3f2a9c0b7de14f6a8b1c2d3e4f5a6b7c";
+        for (ending, wanted) in [
+            (".bin", ".rar"),
+            (".part03.x1", ".part03.rar"),
+            (".001", ".001.rar"),
+        ] {
+            let posted = format!("{random}{ending}");
+            let clues = Clues {
+                posted: Some(&posted),
+                ..Default::default()
+            };
+            let (name, source) = better_name(Format::Rar, &clues).unwrap();
+            assert_eq!(name, format!("{random}{wanted}"));
+            assert_eq!(source, NameSource::Ending);
+        }
     }
 }

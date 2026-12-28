@@ -75,13 +75,13 @@ it("changes the switch, the daily limit and what is checked", async () => {
 it("says in words what a check has brought", () => {
   const result = (changes: Partial<CheckResultDto>) => checkResult(changes);
   expect(result({ checked: 1, nzb: 1, named: 1 })).toBe("Found 1 NZB file, with 1 real name.");
-  expect(result({ checked: 1, archives: 1 })).toBe("Found 1 archive. No real name was in there.");
+  expect(result({ checked: 1, archives: 1 })).toBe("Found 1 archive. No new name was in there.");
   expect(result({ checked: 1, pieces: 1 })).toBe("Checked 1 file and found no NZB file or archive. It is a piece of a larger upload, which only its NZB can put together.");
   expect(result({ checked: 9, pieces: 7, missing: 1, failed: 1 })).toBe("Checked 9 files and found no NZB file or archive. 7 are pieces of larger uploads, which only their NZB can put together. "
     + "1 is no longer at the provider. 1 could not be checked, because the provider could not be reached.");
   const facts: ContentFactsDto = { found: "nzb", renamed: true, posted_name: null, source: "contents", checked_at_utc: 1,
     details: { title: "Trip to Oslo", category: "Travel", has_password: true, files: 12, bytes: 3_000_000 } };
-  expect(contentRows(facts)).toEqual([["Posted as", "A post without a file name"], ["Name comes from", "What is in the file"], ["NZB category", "Travel"], ["NZB lists", "12 files, 3 MB"],
+  expect(contentRows(facts)).toEqual([["Posted as", "A post without a file name"], ["Name comes from", "The contents of the post"], ["NZB category", "Travel"], ["NZB lists", "12 files, 3 MB"],
     ["Password", "The NZB has one for its archive"]]);
   expect(contentRows(null)).toEqual([]);
   expect(daysLeft(state({ waiting_bytes: 3_000_000_000 }))).toBe(0);

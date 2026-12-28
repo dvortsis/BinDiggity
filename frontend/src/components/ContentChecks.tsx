@@ -110,19 +110,19 @@ export function ContentChecksSettings({ client, item, off, onSwitch, onJobs }: {
   return <section className="panel" aria-label="Scrambled files"><h2>Scrambled files</h2>
     <p className="panel-lead">Finds NZB files and archives among files with random names. It reads the first post of each, waits while you download, and keeps connections free during a crawl.</p>
     {checks.error && <p role="alert">{checks.error} <button type="button" onClick={() => void checks.refresh()}>Retry</button></p>}
-    <div className="setting-rows">
-      {item && <div className="setting-row"><div><label htmlFor="identify-switch">Identify scrambled files in the background</label>
-        <p id="identify-switch-help">Files that you already have on disk are read there, without a download.</p></div>
-        <input id="identify-switch" type="checkbox" checked={item.enabled} disabled={off} aria-describedby="identify-switch-help" onChange={e => onSwitch(item.switch_key, e.target.checked)} /></div>}
-      <div className="setting-row"><div><label htmlFor="identify-limit">Download at most</label>
-        <p id="identify-limit-help">Files that you check from their menu don’t wait for this limit.</p></div>
-        <select id="identify-limit" aria-describedby="identify-limit-help" disabled={!settings || op.busy} value={settings ? String(settings.daily_bytes ?? "") : String(5 * GB)}
-          onChange={e => save({ daily_bytes: e.target.value ? Number(e.target.value) : null })}>
-          {limits.map(bytes => <option key={bytes} value={bytes}>{formatBytes(bytes)} a day</option>)}<option value="">No limit</option></select></div>
-      <div className="setting-row"><div><label htmlFor="identify-thorough">Also check larger files of an unknown type</label>
-        <p id="identify-thorough-help">These come last. Most are pieces of larger uploads, so this finds little and downloads a lot.</p></div>
-        <input id="identify-thorough" type="checkbox" aria-describedby="identify-thorough-help" disabled={!settings || op.busy} checked={settings?.thorough ?? false} onChange={e => save({ thorough: e.target.checked })} /></div>
-    </div>
+    <ul className="member-list">
+      {item && <li className="setting"><input id="identify-switch" type="checkbox" checked={item.enabled} disabled={off} aria-describedby="identify-switch-help" onChange={e => onSwitch(item.switch_key, e.target.checked)} />
+        <label htmlFor="identify-switch">Identify scrambled files in the background</label>
+        <small id="identify-switch-help">Files that you already have on disk are read there, without a download.</small></li>}
+      <li className="setting"><input id="identify-thorough" type="checkbox" aria-describedby="identify-thorough-help" disabled={!settings || op.busy} checked={settings?.thorough ?? false} onChange={e => save({ thorough: e.target.checked })} />
+        <label htmlFor="identify-thorough">Also check larger files of an unknown type</label>
+        <small id="identify-thorough-help">These come last. Most are pieces of larger uploads, so this finds little and downloads a lot.</small></li>
+    </ul>
+    <div className="setting-rows"><div className="setting-row"><div><label htmlFor="identify-limit">Download at most</label>
+      <p id="identify-limit-help">Files that you check from their menu don’t wait for this limit.</p></div>
+      <select id="identify-limit" aria-describedby="identify-limit-help" disabled={!settings || op.busy} value={settings ? String(settings.daily_bytes ?? "") : String(5 * GB)}
+        onChange={e => save({ daily_bytes: e.target.value ? Number(e.target.value) : null })}>
+        {limits.map(bytes => <option key={bytes} value={bytes}>{formatBytes(bytes)} a day</option>)}<option value="">No limit</option></select></div></div>
     {op.error && <p role="alert">{op.error}</p>}
     {onJobs && <p className="panel-footer muted">Progress and finds are under <button type="button" className="link-button" onClick={onJobs}>Jobs</button>.</p>}</section>;
 }
@@ -138,7 +138,7 @@ export function checkResult(result: Partial<CheckResultDto>): string {
     return count > 0 && (n("checked") === 1 ? alone : `${count.toLocaleString()} ${count === 1 ? one : several}`);
   };
   return [
-    found.length ? `Found ${found.join(", ")}${n("named") ? `, with ${plural(n("named"), "real name")}` : ". No real name was in there"}.`
+    found.length ? `Found ${found.join(", ")}${n("named") ? `, with ${plural(n("named"), "real name")}` : ". No new name was in there"}.`
       : `Checked ${plural(n("checked"), "file")} and found no NZB file or archive.`,
     say("pieces", "It is a piece of a larger upload, which only its NZB can put together.", "is a piece of a larger upload, which only its NZB can put together.",
       "are pieces of larger uploads, which only their NZB can put together."),
@@ -156,7 +156,7 @@ export const canIdentify = (client: ApiClient, file: Pick<FileRowDto, "content_t
   typeof client.identifyFiles === "function" && ["unidentified", "nzb", "archives"].includes(file.content_type);
 
 const SOURCES: Record<string, string> = {
-  repair: "The repair files of its post", post: "The post itself", contents: "What is in the file", ending: "The posted name, with the right ending",
+  repair: "The repair files of its post", post: "The post itself", contents: "The contents of the post", ending: "The posted name, with the right ending",
 };
 const LOOKED: Record<string, string> = {
   piece: "A piece of a larger upload", photo: "A photo", video: "A video", other: "Neither an NZB nor an archive", missing: "The provider no longer has it", unreadable: "Its post is damaged",

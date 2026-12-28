@@ -927,7 +927,7 @@ fn sqlite_catalog_enforces_runtime_version_and_mandatory_pragmas() {
     }
     assert_eq!(
         count(&fx.catalog, "SELECT count(*) FROM automation_switches"),
-        11
+        12
     );
     let meta = fx.catalog.current_publication_meta().unwrap();
     assert_eq!(meta.semantic_version, CURRENT_SEMANTIC_VERSION);
