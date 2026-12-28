@@ -1,6 +1,8 @@
 //! The download queue: its controls, and the figures that show whether it moves (CFW-015).
 
-use crate::api::{ApiError, ApiResult, AppState, decimal_id, evict_files, invalid, json_ok, root};
+use crate::api::{
+    ApiError, ApiResult, AppState, decimal_id, evict_files, file_id, invalid, json_ok, root,
+};
 use crate::automation::{jobs_changed, now};
 use crate::work::{self, Kind, Work};
 use crate::worker::{DownloadRequest, JobRunner};
@@ -48,6 +50,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/downloads/queue/start", post(start_now))
         .route("/api/v1/downloads/queue/change", post(change))
         .route("/api/v1/downloads/queue/clear", post(clear))
+        .route("/api/v1/downloads/partials/clear", post(clear_partials))
         .route("/api/v1/downloads/delete", post(delete))
 }
 
@@ -321,8 +324,21 @@ impl JobRunner {
         root: &PrivateRootManager,
         ids: &[JobId],
         copy_ids: &[i64],
+        partial_files: &[FileId],
     ) -> Result<serde_json::Value, ApiError> {
         let store = JobStore(&s.catalog);
+        let intents = FilesystemIntentManager::new(root, &s.catalog);
+        let mut partials_deleted = 0;
+        for &file in partial_files {
+            if work.is_stopped() {
+                break;
+            }
+            // One that a download works on again by now stays.
+            partials_deleted += usize::from(intents.discard_parts(file)? > 0);
+        }
+        if partials_deleted > 0 {
+            intents.sweep_orphaned_stages()?;
+        }
         let chosen: HashSet<JobId> = ids.iter().copied().collect();
         let (jobs, others): (Vec<_>, Vec<_>) = store
             .list()?
@@ -343,7 +359,7 @@ impl JobRunner {
             })
             .filter_map(|job| request(job).map(|request| request.file_id))
             .collect();
-        let partials: HashSet<FileId> = FilesystemIntentManager::new(root, &s.catalog)
+        let partials: HashSet<FileId> = intents
             .list_partials()?
             .iter()
             .map(|partial| partial.file_id)
@@ -358,7 +374,9 @@ impl JobRunner {
         let mut saved: HashMap<JobId, i64> = HashMap::new();
         for job in &jobs {
             if work.is_stopped() {
-                return Ok(json!({"changed": 0, "cleared": 0, "stopped": true}));
+                return Ok(json!({
+                    "changed": 0, "cleared": 0, "partials": partials_deleted, "stopped": true,
+                }));
             }
             let Some(request) = (job.kind == JobKind::FileDownload)
                 .then(|| request(job))
@@ -421,7 +439,7 @@ impl JobRunner {
         Ok(json!({
             "changed": result.deleted_file_ids.len(), "total_copies": all,
             "failed_local_paths": result.failed_local_paths, "cleared": cleared,
-            "stopped": stopped,
+            "partials": partials_deleted, "stopped": stopped,
         }))
     }
 }
@@ -667,6 +685,30 @@ async fn clear(State(s): State<Arc<AppState>>, Json(req): Json<ClearRequest>) ->
     Ok(json_ok(json!({"cleared": cleared})))
 }
 
+fn file_ids(texts: &[String]) -> Result<Vec<FileId>, ContractError> {
+    texts.iter().map(|text| file_id(text)).collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearPartialsRequest {
+    file_ids: Vec<String>,
+}
+
+/// Takes interrupted downloads off the list. Their parts stay on the disk.
+async fn clear_partials(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<ClearPartialsRequest>,
+) -> ApiResult {
+    let files = file_ids(&req.file_ids)?;
+    let cleared =
+        FilesystemIntentManager::new(root(&s)?.as_ref(), &s.catalog).clear_partials(&files)?;
+    if cleared > 0 {
+        jobs_changed(&s);
+    }
+    Ok(json_ok(json!({"cleared": cleared})))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeleteRequest {
@@ -676,6 +718,9 @@ struct DeleteRequest {
     /// Files of the downloads folder.
     #[serde(default)]
     local_copy_ids: Vec<String>,
+    /// Files whose interrupted downloads are deleted.
+    #[serde(default)]
+    partial_file_ids: Vec<String>,
     confirmed: bool,
 }
 
@@ -689,14 +734,15 @@ async fn delete(State(s): State<Arc<AppState>>, Json(req): Json<DeleteRequest>) 
     let copies = (req.local_copy_ids.iter())
         .map(|id| decimal_id(id))
         .collect::<Result<Vec<i64>, _>>()?;
-    if ids.is_empty() && copies.is_empty() {
+    let partials = file_ids(&req.partial_file_ids)?;
+    if ids.is_empty() && copies.is_empty() && partials.is_empty() {
         return Err(invalid("name what to delete").into());
     }
     let root = root(&s)?;
     let job = move |s: &Arc<AppState>, work: &Work| {
         let runner = &s.jobs_runner;
         runner.stop_downloads(&ids)?;
-        runner.delete_downloads(s, work, &root, &ids, &copies)
+        runner.delete_downloads(s, work, &root, &ids, &copies, &partials)
     };
     work::run(&s, StatusCode::OK, Kind::DeleteDownloads, None, job).await
 }

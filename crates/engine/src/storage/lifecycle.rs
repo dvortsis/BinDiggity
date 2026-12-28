@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const BACKUPS_DIR: &str = "backups";
 const TIER_A_FORMAT_VERSION: u32 = 1;
-const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 23;
+const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 24;
 /// From this version on, NZB files have a type of their own.
 const NZB_TYPE_SCHEMA_VERSION: i64 = 22;
 const BACKUP_PAGES_PER_STEP: i32 = 256;
@@ -1627,7 +1627,7 @@ mod tests {
         let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_b");
         assert_eq!(receipt.rel_path, rel_path);
-        assert_eq!(receipt.schema_version, 23);
+        assert_eq!(receipt.schema_version, 24);
         assert!(rel_path.starts_with("catalog-tier-b-") && rel_path.ends_with(".sqlite"));
 
         let backups = root.path().join("backups");
@@ -1975,7 +1975,7 @@ mod tests {
 
         let value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
         assert_eq!(value["format_version"], 1);
-        assert_eq!(value["schema_version"], 23);
+        assert_eq!(value["schema_version"], 24);
         let endpoint = &value["provider_endpoints"][0];
         assert_eq!(endpoint["host"], "127.0.0.1");
         let mut keys: Vec<_> = endpoint.as_object().unwrap().keys().cloned().collect();

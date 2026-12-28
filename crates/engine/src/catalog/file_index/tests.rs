@@ -534,9 +534,12 @@ fn copy_to_older(cat: &SqliteCatalog, dir: &std::path::Path, version: i64) {
     let reader = cat.checkout_reader().unwrap();
     for table in tables {
         older.execute(&format!("DELETE FROM {table}"), []).unwrap();
-        let mut read = reader.prepare(&format!("SELECT * FROM {table}")).unwrap();
-        let columns: Vec<&str> = read.column_names().collect();
-        let columns = columns.join(",");
+        // Later migrations may have added columns.
+        let columns = older.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = columns.column_names().collect::<Vec<_>>().join(",");
+        let mut read = reader
+            .prepare(&format!("SELECT {columns} FROM {table}"))
+            .unwrap();
         let marks = vec!["?"; read.column_count()].join(",");
         let mut put = older
             .prepare(&format!("INSERT INTO {table}({columns}) VALUES({marks})"))
@@ -560,7 +563,7 @@ fn a_catalog_of_the_version_before_keeps_its_lists() {
     let cat = SqliteCatalog::open(&dir).unwrap();
     assert_eq!(
         count(&cat, "SELECT max(version) FROM schema_migrations"),
-        23
+        24
     );
     let files = count(&fx.catalog, "SELECT count(*) FROM files");
     assert_eq!(count(&cat, "SELECT count(*) FROM files"), files);
