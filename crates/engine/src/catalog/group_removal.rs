@@ -1,5 +1,6 @@
 use super::{
     LocalCopyRow, SqliteCatalog, StepLimit,
+    file_index::{note_files, note_staged},
     repository::{persistence, publication},
 };
 use crate::policies::{bump_catalog_revision, bump_policy_generation, evaluate_permissions};
@@ -289,6 +290,10 @@ fn delete_projection(tx: &Connection, group: Option<GroupId>) -> rusqlite::Resul
     let Some(group) = group.map(GroupId::get) else {
         return Ok(false);
     };
+    note_staged(
+        tx,
+        &format!("SELECT file_id FROM file_groups WHERE group_id={group}"),
+    )?;
     let others = tx.execute("DELETE FROM file_groups WHERE group_id=?1", [group])?;
     tx.execute("DELETE FROM group_file_counts WHERE group_id=?1", [group])?;
     Ok(others > 0)
@@ -296,7 +301,7 @@ fn delete_projection(tx: &Connection, group: Option<GroupId>) -> rusqlite::Resul
 
 /// Files that stay but lost their last location are in the newsgroups that an NZB named again.
 fn restore_nzb_groups(tx: &Connection) -> rusqlite::Result<()> {
-    let added: Vec<(i64, i64)> = tx
+    let added: Vec<(i64, i64, i64)> = tx
         .prepare(
             "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
              SELECT ng.group_id,
@@ -307,15 +312,16 @@ fn restore_nzb_groups(tx: &Connection) -> rusqlite::Result<()> {
              WHERE NOT EXISTS (SELECT 1 FROM file_groups g WHERE g.file_id=n.file_id AND g.group_id=ng.group_id)
                AND NOT EXISTS (SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id=s.article_id
                     WHERE s.file_id=n.file_id)
-             RETURNING group_id,kind",
+             RETURNING group_id,kind,file_id",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for key in added {
+    note_files(tx, added.iter().map(|&(_, _, file)| file))?;
+    for (group, kind, _) in added {
         tx.execute(
             "INSERT INTO group_file_counts(group_id,kind,file_count) VALUES(?,?,1)
              ON CONFLICT(group_id,kind) DO UPDATE SET file_count=file_count+1",
-            key,
+            [group, kind],
         )?;
     }
     Ok(())
@@ -328,6 +334,7 @@ fn apply_removal(
     locations: bool,
 ) -> Result<AppliedRemoval, ContractError> {
     let _off = super::repository::WithoutTriggers::new(tx).map_err(persistence)?;
+    note_staged(tx, "SELECT file_id FROM removal_files").map_err(persistence)?;
     let others = delete_projection(tx, group).map_err(persistence)?;
     tx.execute("DELETE FROM removal_sets WHERE EXISTS(SELECT 1 FROM set_members m WHERE m.set_id=removal_sets.set_id AND file_id NOT IN (SELECT file_id FROM removal_files))",[]).map_err(persistence)?;
     stage_policy_targets(tx)?;

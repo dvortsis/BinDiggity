@@ -3,6 +3,7 @@ use super::{
     aggregate::{Held, Key, Rank},
     asker::Asker,
     browse::{Cursor, PopulationSpec, Sample, ScopeSize},
+    file_index::FileIndex,
     grouped::{Bucket, BucketOrder, Grouping, Population, sort_buckets},
     posted_size::{SizeProgress, Sizer},
     read::content_type,
@@ -214,6 +215,22 @@ fn branches(
     mut sizer: Sizer<'_>,
 ) -> Result<Branches, ContractError> {
     let (_, mut results) = pop.tally(db, &source, &[level.key.into()], Some(&mut sizer))?;
+    Ok(Branches::new(
+        results.pop().unwrap_or_default(),
+        level,
+        sizer.progress,
+    ))
+}
+
+/// The branches of all files of the population.
+fn all_branches(
+    db: &Connection,
+    index: &FileIndex,
+    spec: &PopulationSpec,
+    level: &ThreadLevelSpec,
+    mut sizer: Sizer<'_>,
+) -> Result<Branches, ContractError> {
+    let (_, mut results) = spec.tally(db, index, &[level.key.into()], Some(&mut sizer))?;
     Ok(Branches::new(
         results.pop().unwrap_or_default(),
         level,
@@ -526,8 +543,7 @@ impl SqliteCatalog {
         let (kind, total_distinct, nodes, files) =
             if let Some(level) = req.levels.get(req.path.len()) {
                 let sizer = Sizer::patient(&tx, &self.posted_sizes)?;
-                let source = spec.cheapest(&tx)?;
-                let buckets = branches(&tx, source, level, sizer)?.buckets;
+                let buckets = all_branches(&tx, &self.file_index, &spec, level, sizer)?.buckets;
                 let nodes = branch_nodes(level.key, &buckets, limit, offset);
                 ("branches", buckets.len() as u64, nodes, vec![])
             } else {
@@ -589,7 +605,15 @@ impl SqliteCatalog {
             let after_first = cursor.is_some();
             let (after, shown) = cursor.map_or((None, 0), |c| (c.after, c.rows));
             let skip = if after.is_some() { 0 } else { shown };
-            let page = spec.page(&tx, &size, &req.leaf_sort_keys, after, skip, limit as usize)?;
+            let page = spec.page(
+                &tx,
+                &self.file_index,
+                &size,
+                &req.leaf_sort_keys,
+                after,
+                skip,
+                limit as usize,
+            )?;
             let (mut pop, source) = spec.among(&page.ids)?;
             let mut files = leaves(&tx, &mut pop, &source, req, None)?;
             let rank: std::collections::HashMap<_, _> = page
@@ -654,7 +678,8 @@ impl SqliteCatalog {
                 };
                 let level = level.clone();
                 let (owned, sizes) = (spec.clone(), Arc::clone(&self.posted_sizes));
-                let wait = self.aggregates.patience(&key, wait);
+                let index = Arc::clone(&self.file_index);
+                let wait = self.aggregates.patience(&key, index.patience(wait));
                 let mut asker = Asker::current();
                 if counted {
                     // Only their sizes are still added up.
@@ -663,7 +688,7 @@ impl SqliteCatalog {
                 Asker::during(asker, || {
                     (self.aggregates).get(key, rank, meta.clone(), wait, move |db| {
                         let sizer = Sizer::hurried(db, &sizes)?;
-                        branches(db, owned.cheapest(db)?, &level, sizer)
+                        all_branches(db, &index, &owned, &level, sizer)
                     })
                 })?
             }

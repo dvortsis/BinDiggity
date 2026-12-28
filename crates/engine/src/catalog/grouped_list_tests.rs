@@ -575,6 +575,71 @@ fn sizes_sort_by_size_and_months_can_be_opened_as_a_filter() {
 }
 
 #[test]
+fn a_list_from_the_index_is_the_same_as_from_the_tables() {
+    use ThreadGroupKey::*;
+    let (fx, groups, _) = catalog(400);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET known_bytes=NULL WHERE file_id%4=1;
+         INSERT INTO sets(set_id,title,content_type,set_tag,created_revision) VALUES
+            (1,'One','photos','blue',1),(2,NULL,'photos','red',1),(3,'One','photos',NULL,1);
+         INSERT OR IGNORE INTO set_members(set_id,file_id,ordinal,origin)
+            SELECT 1+file_id%3,file_id,900-file_id,'inferred' FROM files WHERE file_id%2=0;
+         INSERT OR IGNORE INTO set_members(set_id,file_id,ordinal,origin)
+            SELECT 1+file_id%2,file_id,file_id,'inferred' FROM files WHERE file_id%5=0;
+         INSERT INTO policy_rules(axis,target_kind,target_id)
+            SELECT 'hide','membership',membership_id FROM set_members WHERE file_id=30 AND set_id=1;",
+    );
+    let levels: &[&[ThreadGroupKey]] = &[
+        &[],
+        &[Sender],
+        &[ReleaseSet],
+        &[SubjectPattern, GroupName],
+        &[GroupName, Sender],
+        &[SetTag, ReleaseSet],
+        &[ReleaseSet, Extension],
+        &[DateDay, SizeBucket],
+        &[FilePattern, SubjectStart],
+        &[Completeness, AgeBucket],
+    ];
+    for stored in [false, true] {
+        while stored && !cat.file_index_step().unwrap().finished {}
+        for (at, keys) in levels.iter().enumerate() {
+            let sorts = [
+                vec![],
+                sorted(AttributeKey::PostDateUtc, SortDirection::Desc),
+                sorted(AttributeKey::SizeBytes, SortDirection::Asc),
+            ];
+            for (sort, scope) in sorts.iter().zip([
+                QueryScope::Group(groups[0]),
+                QueryScope::FollowedGroups,
+                QueryScope::VirtualGroups(vec![groups[1], groups[2]]),
+            ]) {
+                let ast = ast(scope, sort.clone(), 50);
+                let mut options = by(keys);
+                options.evaluated_at_utc_secs = 1_700_090_000;
+                let reader = cat.checkout_reader().unwrap();
+                let db = &reader.unchecked_transaction().unwrap();
+                let (mut spec, ..) = cat.browse_spec(db, &request(&ast)).unwrap();
+                limit(&mut spec, &options);
+                let sizer = || Sizer::patient(db, &cat.posted_sizes).unwrap();
+                let tables = spec.cheapest(db).unwrap();
+                let expected = build(db, tables, &options.levels, sort, sizer()).unwrap();
+                let index = &cat.file_index;
+                let found = build_all(db, index, &spec, &options.levels, sort, sizer()).unwrap();
+                let case = format!("levels {at}, sorted {sort:?}, stored {stored}");
+                assert!(!found.ids.is_empty(), "{case}");
+                assert_eq!(found.ids, expected.ids, "{case}");
+                assert_eq!(found.outer, expected.outer, "{case}");
+                assert_eq!(found.inner, expected.inner, "{case}");
+                assert_eq!(found.sections, expected.sections, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn sizes_of_files_that_only_the_posts_tell_are_added_and_marked() {
     let (fx, _, _) = catalog(300);
     let cat = &fx.catalog;

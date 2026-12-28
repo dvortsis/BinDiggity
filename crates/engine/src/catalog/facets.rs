@@ -2,6 +2,7 @@ use super::{
     SqliteCatalog,
     aggregate::{Held, Rank},
     browse::{Look, PopulationSpec, ScopeSize},
+    file_index::FileIndex,
     grouped::{Bucket, BucketOrder, Grouping, sort_buckets},
     posted_size::{SizeProgress, Sizer},
     repository::{persistence, publication},
@@ -269,13 +270,13 @@ impl FacetQueryRequest {
             .collect()
     }
 
-    /// Counts all files, or only the newest ones when `newest` is set.
+    /// Counts all files, or only the newest ones without the index of files.
     fn compute(
         &self,
         db: &Connection,
         spec: &PopulationSpec,
         mut sizer: Sizer<'_>,
-        newest: bool,
+        index: Option<&FileIndex>,
     ) -> Result<Counts, ContractError> {
         let mut total = 0;
         let mut found: Vec<Vec<Bucket>> = self.dimensions.iter().map(|_| Vec::new()).collect();
@@ -284,13 +285,14 @@ impl FacetQueryRequest {
                 .iter()
                 .map(|&i| self.dimensions[i].into())
                 .collect();
-            let (mut pop, source) = if newest {
-                scan.among(&scan.newest(db)?.0)?
-            } else {
-                scan.cheapest(db)?
-            };
             let sized = (!self.without_sizes).then_some(&mut sizer);
-            let (matching, results) = pop.tally(db, &source, &keys, sized)?;
+            let (matching, results) = match index {
+                Some(index) => scan.tally(db, index, &keys, sized)?,
+                None => {
+                    let (mut pop, source) = scan.among(&scan.newest(db)?.0)?;
+                    pop.tally(db, &source, &keys, sized)?
+                }
+            };
             if position == 0 {
                 total = matching;
             }
@@ -434,7 +436,8 @@ impl SqliteCatalog {
         let meta = publication(&tx).map_err(persistence)?;
         check_path(&req.within)?;
         let sizer = Sizer::patient(&tx, &self.posted_sizes)?;
-        let counts = req.compute(&tx, &req.spec(inline_predicate_rules), sizer, false)?;
+        let index = Some(&*self.file_index);
+        let counts = req.compute(&tx, &req.spec(inline_predicate_rules), sizer, index)?;
         Ok(FacetQueryResponse {
             meta,
             total_matching: counts.total,
@@ -483,13 +486,14 @@ impl SqliteCatalog {
         let key = spec.key("facets", &detail, meta.policy_generation);
         let (owned, population) = (req.clone(), spec.clone());
         let sizes = Arc::clone(&self.posted_sizes);
-        let wait = self.aggregates.patience(&key, wait);
+        let index = Arc::clone(&self.file_index);
+        let wait = self.aggregates.patience(&key, index.patience(wait));
         let rank = Rank::Beside;
         let found = self
             .aggregates
             .get(key, rank, meta.clone(), wait, move |db| {
                 let sizer = Sizer::hurried(db, &sizes)?;
-                owned.compute(db, &population, sizer, false)
+                owned.compute(db, &population, sizer, Some(&index))
             })?;
         Ok(match found {
             Some(found) => FacetQueryResponse {
@@ -512,7 +516,7 @@ impl SqliteCatalog {
                     None => {
                         let look = self.first_look(&key, |db| {
                             let sizer = Sizer::brief(db, &self.posted_sizes);
-                            let list = req.compute(db, &spec, sizer, true)?;
+                            let list = req.compute(db, &spec, sizer, None)?;
                             // Said to be incomplete, because each dimension can have its own files.
                             Ok(Look {
                                 list,

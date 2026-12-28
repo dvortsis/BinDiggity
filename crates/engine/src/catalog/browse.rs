@@ -7,8 +7,10 @@
 use super::{
     HierarchyBucket, SqliteCatalog,
     aggregate::{Held, Key, Rank},
-    grouped::{Grouping, Newsgroups, Population},
+    file_index::{FileIndex, IndexedList},
+    grouped::{Bucket, Grouping, Newsgroups, Population},
     interface::CatalogFileRow,
+    posted_size::Sizer,
     read::file_row,
     repository::{persistence, publication},
 };
@@ -27,6 +29,8 @@ const MAX_MATCH_IDS: usize = 1_000;
 pub(super) const SMALL: u64 = 20_000;
 /// Up to this size, sorting the whole population is as fast as walking an index.
 const SORT_AT_ONCE: u64 = 1_000;
+/// So many files are read one by one rather than from the index of files.
+const QUICK_TO_READ: usize = 200;
 #[cfg(test)]
 thread_local! {
     /// Take the walk even for small populations.
@@ -43,6 +47,8 @@ const MOST_SENDERS: usize = 1_000;
 /// A selective filter can reject most rows. After this long the page is returned
 /// as it is, with a cursor that continues at the last row examined.
 const WALK_BUDGET: Duration = Duration::from_millis(1500);
+/// The same when the index of files can find the rest.
+const SHORT_WALK: Duration = Duration::from_millis(250);
 /// Limit for sorts that no index supports.
 const SORT_BUDGET: Duration = Duration::from_secs(30);
 /// A first look at a long list has so many files, or as many as are found in this time.
@@ -637,7 +643,10 @@ fn literal(phrase: &str) -> String {
 }
 
 /// Every file that the search finds in the whole catalog, in order. `None` if there are too many.
-fn found_files(db: &Connection, phrase: &str) -> Result<Option<Vec<i64>>, ContractError> {
+pub(super) fn found_files(
+    db: &Connection,
+    phrase: &str,
+) -> Result<Option<Vec<i64>>, ContractError> {
     let mut found: Vec<i64> = db
         .prepare_cached("SELECT rowid FROM files_fts WHERE files_fts MATCH ?1 LIMIT ?2")
         .and_then(|mut q| {
@@ -912,7 +921,15 @@ impl PopulationSpec {
             if left.is_zero() {
                 break;
             }
-            let page = self.walk(db, &size, &walk, search.as_deref(), after, LOOK_STEP, left)?;
+            let page = self.walk(
+                db,
+                &size,
+                &walk,
+                search.as_deref(),
+                after.as_ref(),
+                LOOK_STEP,
+                left,
+            )?;
             files.extend(page.ids);
             after = page.next;
             if after.is_none() {
@@ -995,9 +1012,50 @@ impl PopulationSpec {
         .map_err(persistence)
     }
 
+    /// Whether the tables give this population sooner than the index of files, which has to go
+    /// through all of them.
+    fn is_tiny(&self, db: &Connection) -> Result<bool, ContractError> {
+        if ScopeSize::of(db, self)?.is_none_or(|size| size.files <= SORT_AT_ONCE) {
+            return Ok(true);
+        }
+        Ok((self.few(db)?).is_some_and(|files| files.len() <= QUICK_TO_READ))
+    }
+
+    /// The population in the index of files, unless there is a quicker way to all of it.
+    pub fn listed<'a>(
+        &self,
+        db: &'a Connection,
+        index: &'a FileIndex,
+    ) -> Result<Option<IndexedList<'a>>, ContractError> {
+        // Tests have small catalogs, and are to use the index all the same.
+        if !cfg!(test) && self.is_tiny(db)? {
+            return Ok(None);
+        }
+        self.indexed(db, index, true)
+    }
+
+    /// Counts the files and puts them into groups by each key.
+    pub fn tally(
+        &self,
+        db: &Connection,
+        index: &FileIndex,
+        keys: &[Grouping],
+        mut sizer: Option<&mut Sizer<'_>>,
+    ) -> Result<(u64, Vec<Vec<Bucket>>), ContractError> {
+        if let Some(list) = self.listed(db, index)?
+            && let Some(found) = list.tally(keys, sizer.as_deref_mut())?
+        {
+            return Ok(found);
+        }
+        let (mut pop, source) = self.cheapest(db)?;
+        pop.tally(db, &source, keys, sizer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn page(
         &self,
         db: &Connection,
+        index: &FileIndex,
         size: &ScopeSize,
         sort: &[SortKey],
         after: Option<Position>,
@@ -1008,12 +1066,29 @@ impl PopulationSpec {
         let small = if FORCE_WALK.get() { 0 } else { SORT_AT_ONCE };
         #[cfg(not(test))]
         let small = SORT_AT_ONCE;
+        let after = after.as_ref();
+        let indexed = || -> Result<Option<IdPage>, ContractError> {
+            if small == 0 || !IndexedList::sorts_by(sort) {
+                return Ok(None);
+            }
+            match self.indexed(db, index, false)? {
+                Some(list) => list.page(sort, after, skip, limit),
+                None => Ok(None),
+            }
+        };
         if small > 0
             && size.files > small
             && let Some(files) = self.few(db)?
         {
+            // Even these are some reads for each file, and the index is mostly in memory.
+            if files.len() > QUICK_TO_READ
+                && index.is_ready()
+                && let Some(page) = indexed()?
+            {
+                return Ok(page);
+            }
             let source = self.among(&files)?;
-            return self.sorted(db, source, sort, after.as_ref(), skip, limit);
+            return self.sorted(db, source, sort, after, skip, limit);
         }
         let drive = if size.files <= small {
             Drive::Scope
@@ -1024,11 +1099,23 @@ impl PopulationSpec {
         {
             let search = self.searched(db)?;
             let search = search.as_deref();
+            // A filter that few files pass makes the walk long, and then the index is faster.
+            if small > 0 && index.is_ready() && IndexedList::sorts_by(sort) {
+                let page = self.walk(db, size, &walk, search, after, limit, SHORT_WALK)?;
+                if page.ids.len() >= limit || page.next.is_none() {
+                    return Ok(page);
+                }
+                if let Some(page) = indexed()? {
+                    return Ok(page);
+                }
+            }
             return self.walk(db, size, &walk, search, after, limit, WALK_BUDGET);
+        } else if let Some(page) = indexed()? {
+            return Ok(page);
         } else {
             size.drive(db, None)?
         };
-        self.sorted(db, self.build(drive)?, sort, after.as_ref(), skip, limit)
+        self.sorted(db, self.build(drive)?, sort, after, skip, limit)
     }
 
     /// What the search found, for [`Self::walk`]. It is looked up in memory, because asking the
@@ -1047,11 +1134,12 @@ impl PopulationSpec {
         size: &ScopeSize,
         walk: &Walk,
         search: Option<&[i64]>,
-        mut after: Option<Position>,
+        after: Option<&Position>,
         limit: usize,
         budget: Duration,
     ) -> Result<IdPage, ContractError> {
         let started = Instant::now();
+        let mut after = after.cloned();
         let (pop, source) = if search.is_some() {
             let rest = Self {
                 search_phrase: None,
@@ -1297,7 +1385,15 @@ impl SqliteCatalog {
             Some(Cursor { after: Some(p), .. }) => (Some(p), 0),
             _ => (None, shown),
         };
-        let page = spec.page(&tx, &size, &req.ast.sort_keys, after, skip, limit)?;
+        let page = spec.page(
+            &tx,
+            &self.file_index,
+            &size,
+            &req.ast.sort_keys,
+            after,
+            skip,
+            limit,
+        )?;
         let items = file_rows(&tx, &page.ids)?;
         let rows = shown + items.len() as u64;
         let next_cursor = page.next.map(|p| Cursor::format(&meta, &p, rows));
@@ -1454,11 +1550,11 @@ impl SqliteCatalog {
             (Rank::Beside, wait.large)
         };
         let cache_key = spec.key("files", &format!("{keys:?}"), meta.policy_generation);
-        let wanted = keys.to_vec();
+        let (wanted, index) = (keys.to_vec(), Arc::clone(&self.file_index));
         let found = self
             .aggregates
             .get(cache_key, rank, meta.clone(), wait, move |db| {
-                spec.summarize(db, &wanted)
+                spec.summarize(db, &index, &wanted)
             })?;
         Ok(match found {
             Some(found) => PopulationSummary {
@@ -1482,10 +1578,14 @@ impl SqliteCatalog {
 }
 
 impl PopulationSpec {
-    fn summarize(&self, db: &Connection, keys: &[AttributeKey]) -> Result<Summary, ContractError> {
+    fn summarize(
+        &self,
+        db: &Connection,
+        index: &FileIndex,
+        keys: &[AttributeKey],
+    ) -> Result<Summary, ContractError> {
         let groupings: Vec<_> = keys.iter().map(|&k| Grouping::Attribute(k)).collect();
-        let (mut pop, source) = self.cheapest(db)?;
-        let (total, buckets) = pop.tally(db, &source, &groupings, None)?;
+        let (total, buckets) = self.tally(db, index, &groupings, None)?;
         let hierarchy = buckets
             .into_iter()
             .map(|mut buckets| {
