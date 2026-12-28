@@ -10,7 +10,7 @@ use super::{
     read_names, stores_names,
 };
 use crate::catalog::{
-    browse::{IdPage, PopulationSpec, Position, SMALL, ScopeSize},
+    browse::{IdPage, PopulationSpec, Position, SMALL, ScopeSize, common},
     grouped::{Bucket, Grouping, MAX_DISTINCT, NamedNewsgroups, Newsgroups, Tally, calendar_key},
     list_jobs,
     posted_size::Sizer,
@@ -52,7 +52,8 @@ struct Plan {
     names: HashMap<i64, String>,
     newsgroups: NamedNewsgroups,
     complete_only: bool,
-    /// What the search found, in order.
+    /// The only files that can belong to the list, in order: what the search found, and those of
+    /// a sender or a set.
     found: Option<Vec<i64>>,
     /// Files that were hidden or blocked one by one, in order.
     hidden: Vec<i64>,
@@ -283,6 +284,17 @@ impl Plan {
             },
             None => None,
         };
+        // Blocks without any file of the wanted senders need not be read.
+        let found = match (found, spec.few(db)?) {
+            (found, None) => found,
+            (found, Some(mut few)) => {
+                few.sort_unstable();
+                Some(match found {
+                    Some(found) => common(few, &found),
+                    None => few,
+                })
+            }
+        };
         let scope = match &spec.scope {
             QueryScope::FollowedGroups => {
                 all(db, "SELECT group_id FROM newsgroups WHERE followed=1", [])?
@@ -417,12 +429,19 @@ fn check_wanted(db: &Connection) -> Result<(), ContractError> {
 }
 
 /// While this exists, the background work on the index does not pause.
-struct Waiting<'a>(&'a FileIndex);
+pub(in crate::catalog) struct Waiting<'a>(&'a FileIndex);
 
 impl<'a> Waiting<'a> {
     fn new(index: &'a FileIndex) -> Self {
         index.waiting.fetch_add(1, Ordering::Relaxed);
         Self(index)
+    }
+}
+
+impl FileIndex {
+    /// Has the background work go on without pauses, for as long as this is kept.
+    pub(in crate::catalog) fn hurry(&self) -> Waiting<'_> {
+        Waiting::new(self)
     }
 }
 
@@ -1050,6 +1069,18 @@ impl IndexedList<'_> {
             buckets.push(found.buckets(self.db, key, (self.plan.now, self.plan.offset))?);
         }
         Ok(Some((total, buckets)))
+    }
+
+    /// All files, in no particular order, unless there are more than `most`.
+    pub fn up_to(&self, most: usize) -> Result<Option<Vec<i64>>, ContractError> {
+        let mut ids = Vec::new();
+        self.views(Columns::FIRST, |view| {
+            if ids.len() <= most {
+                ids.extend(view.at.iter().map(|&at| view.file(at)));
+            }
+            Ok(())
+        })?;
+        Ok((ids.len() <= most).then_some(ids))
     }
 
     /// Whether [`Self::page`] can sort like this.
