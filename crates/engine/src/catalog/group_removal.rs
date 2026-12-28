@@ -339,8 +339,8 @@ fn apply_removal(
     tx.execute("DELETE FROM removal_sets WHERE EXISTS(SELECT 1 FROM set_members m WHERE m.set_id=removal_sets.set_id AND file_id NOT IN (SELECT file_id FROM removal_files))",[]).map_err(persistence)?;
     stage_policy_targets(tx)?;
     if locations || group.is_some() {
-        tx.execute_batch("INSERT INTO removal_targets SELECT 'source_observation',location_id FROM removal_locations;
-            DELETE FROM article_locations WHERE location_id IN(SELECT location_id FROM removal_locations);").map_err(persistence)?;
+        tx.execute_batch("INSERT INTO removal_targets SELECT 'source_observation',location_id FROM removal_locations;").map_err(persistence)?;
+        super::post_counts::delete_staged(tx)?;
     }
     if let Some(id) = group {
         super::repository::preserve_group_epoch_floors(tx)?;

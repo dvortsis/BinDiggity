@@ -1,4 +1,4 @@
-import { useId, useState, type CSSProperties } from "react";
+import { useEffect, useId, useState, type CSSProperties } from "react";
 import type { ApiClient } from "../api";
 import type { AutomationSwitchDto, EffectiveLimitsDto, NewsgroupDto, ProfileSettingsDto, ProviderDto, ProviderStatsDto, ResourceProfile } from "../contracts";
 import { defaultAppearancePreferences, FONT_SCALES, resolvePaletteTokens, SKINS, type AppearancePreferences, type FontScale } from "../skins";
@@ -171,6 +171,8 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch, setT
       switchState={[...rows.values()].map(s => s.switch_key + s.enabled).join()} onSwitchesChanged={() => void switches.refresh()} onGroups={onGroups}/></div></div>;
 }
 
+/** While the posts are counted for the first time, the page asks this often how far that is. */
+const COUNTING_MS = 3_000;
 /** Posts are read in ranges of article numbers. */
 const PROVIDER_COLUMNS = [
   ["Posts found", "Posts in the catalog that this provider has"],
@@ -185,6 +187,14 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
   client: ApiClient; providers: Providers; onProviderCreated?: (id: string) => void; usageRevision?: number;
 }) {
   const stats = useResource(() => inventoryResponse(client.listProviderStats(), "providers"));
+  const { refresh } = stats;
+  const counting = stats.data?.counting;
+  useEffect(() => {
+    if (!counting) return;
+    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, COUNTING_MS);
+    return () => clearInterval(timer);
+  }, [!counting, refresh]);
+  const posts = counting && `Counting, ${Math.floor(100 * counting.done / counting.total)}%`;
   const records = new Map(stats.data?.providers.map(row => [row.endpoint_id, row]));
   const endpoints = new Map<string, ProviderDto | ProviderStatsDto>(records);
   for (const provider of providers.data?.providers ?? []) endpoints.set(provider.endpoint_id, provider);
@@ -194,7 +204,7 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
     }}/>
     <AccountsPanel client={client} revision={JSON.stringify([usageRevision, providers.data?.providers])} />
     {(endpoints.size > 0 || stats.error) && <section className="panel"><div className="panel-heading"><h2>What each provider added</h2>
-      <button className="icon-button" aria-label="Refresh activity" title="Refresh" disabled={stats.pending} onClick={stats.refresh}><RefreshIcon size={16} /></button></div>
+      <button className="icon-button" aria-label="Refresh activity" title="Refresh" disabled={stats.pending && !counting} onClick={stats.refresh}><RefreshIcon size={16} /></button></div>
       <ReadStatus {...stats} loading={!stats.data && !stats.error} retry={stats.refresh} />
       {!endpoints.size && (stats.data || stats.error) && <p>Statistics unavailable.</p>}
       {!!endpoints.size && <div className="table-scroll"><table className="data-table" aria-label="Provider contribution"><thead><tr>
@@ -203,7 +213,7 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
         const s = records.get(p.endpoint_id);
         const values = s && [s.location_count, s.unscanned_or_partial_ranges, s.unresolved_ranges, s.pruned_ranges, s.epoch_count];
         return <tr key={p.endpoint_id}><th scope="row">{p.name}</th>
-          {values?.some(Number.isFinite) ? values.map((v,i) => <td key={i} className="numeric">{Number.isFinite(v) ? v.toLocaleString() : "Unknown"}</td>) :
+          {values?.some(Number.isFinite) ? values.map((v,i) => <td key={i} className="numeric">{Number.isFinite(v) ? v?.toLocaleString() : i === 0 && posts || "Unknown"}</td>) :
             <td colSpan={5}>Statistics unavailable.</td>}</tr>;
       })}</tbody></table></div>}</section>}</>;
 }

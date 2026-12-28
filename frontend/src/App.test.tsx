@@ -833,12 +833,14 @@ async function setupPhase5Workspace() {
         return Response.json(profile);
       }
       if (url === "/api/v1/providers/stats") {
+        const counted = calls.filter(call => call.url === url).length > 1;
         return Response.json({
           providers: [{
             endpoint_id: "1", name: "Primary Feed", host: "news.example.test", port: 563, role: "primary",
-            max_connections: 20, epoch_count: 2, location_count: 12345, unscanned_or_partial_ranges: 1,
+            max_connections: 20, epoch_count: 2, location_count: counted ? 12345 : null, unscanned_or_partial_ranges: 1,
             unresolved_ranges: 0, pruned_ranges: 4,
           }],
+          counting: counted ? null : { done: 4399, total: 10000 },
         });
       }
       if (url.startsWith("/api/v1/decision-evidence")) {
@@ -1168,8 +1170,10 @@ describe("Phase 5 complete-product workspace", () => {
     expect(document.documentElement.dataset.density).toBe("compact");
 
     await clickAndFlush(button(settings, "Providers"));
-    expect([...byLabel(settings, "Provider contribution").querySelectorAll("tbody tr > *")].map(cell => cell.textContent))
-      .toEqual(["Primary Feed", "12,345", "1", "0", "4", "2"]);
+    const contribution = () => [...byLabel(settings, "Provider contribution").querySelectorAll("tbody tr > *")].map(cell => cell.textContent);
+    expect(contribution()).toEqual(["Primary Feed", "Counting, 43%", "1", "0", "4", "2"]);
+    await clickAndFlush(byLabel<HTMLButtonElement>(settings, "Refresh activity"));
+    expect(contribution()).toEqual(["Primary Feed", "12,345", "1", "0", "4", "2"]);
     await openSection(root, "Rules", "Decision history");
     expect(settings.textContent).toContain("Switched to download profile");
     await openSection(root, "Settings", "Automation");

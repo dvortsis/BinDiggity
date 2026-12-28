@@ -1,4 +1,5 @@
-//! Keeps the index of files up to date in the background, so that long lists open quickly.
+//! Keeps the index of files and the count of posts up to date in the background, so that long
+//! lists and the statistics of the providers open quickly.
 
 use crate::api::AppState;
 use crate::failure_text::is_catalog_busy;
@@ -41,13 +42,21 @@ pub(crate) fn spawn(
 fn run(state: &AppState, stopping: &AtomicBool) -> Result<(), ContractError> {
     let began = Instant::now();
     let mut first = None;
-    // "Pause all" holds this too, but not while someone looks at a list that needs it.
+    // "Pause all" holds this too, but not while someone looks at a page that needs it.
     while !stopping.load(Ordering::Acquire)
         && !state.catalog.is_compacting()
         && (state.catalog.is_file_index_awaited()
+            || state.catalog.is_post_count_awaited()
             || !Coordinator(&state.catalog).is_paused_all()?)
     {
         let started = Instant::now();
+        if state.catalog.is_post_count_awaited() && !state.catalog.is_file_index_awaited() {
+            // Someone looks at how far this is, and the index has time.
+            if !state.catalog.count_posts_step()? {
+                std::thread::sleep(started.elapsed() / 2);
+                continue;
+            }
+        }
         let step = state.catalog.file_index_step()?;
         let step_time = started.elapsed();
         let before = *first.get_or_insert(step.stored);
@@ -59,7 +68,11 @@ fn run(state: &AppState, stopping: &AtomicBool) -> Result<(), ContractError> {
                     "the index of files is complete"
                 );
             }
-            break;
+            if state.catalog.count_posts_step()? {
+                break;
+            }
+            std::thread::sleep(started.elapsed());
+            continue;
         }
         if !state.catalog.is_file_index_awaited() {
             // Crawls and downloads get at least as much time as this takes.

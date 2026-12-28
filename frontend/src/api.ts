@@ -75,7 +75,7 @@ import type {
   Presentation,
   ProfileSettingsDto,
   ProviderDto,
-  ProviderStatsDto,
+  ProviderStatsResponse,
   PruneCriteria,
   RetentionPlanDto,
   RetentionResponse,
@@ -1140,7 +1140,7 @@ export class ApiClient {
     });
   }
 
-  listProviderStats(): Promise<{ providers: ProviderStatsDto[] }> {
+  listProviderStats(): Promise<ProviderStatsResponse> {
     return this.request("GET", "/api/v1/providers/stats");
   }
 

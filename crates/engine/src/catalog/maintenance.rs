@@ -6,6 +6,7 @@ use super::super::query::{PopulationMode, QueryInputs, grouped_population};
 use super::super::watches::with_time_limit;
 use super::SqliteCatalog;
 use super::group_removal::remove_eligible_files;
+use super::post_counts::PostCountProgress;
 use super::repository::{persistence, publication};
 use bindiggity_contracts::{
     ContractError, GroupId, ProviderEndpointId, QueryAst, QueryPublicationMeta,
@@ -60,10 +61,18 @@ pub struct ProviderContributionRow {
     pub role: String,
     pub max_connections: u32,
     pub epoch_count: i64,
-    pub location_count: i64,
+    /// Absent while the posts are counted for the first time.
+    pub location_count: Option<i64>,
     pub unscanned_or_partial_ranges: i64,
     pub unresolved_ranges: i64,
     pub pruned_ranges: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProviderContributions {
+    pub providers: Vec<ProviderContributionRow>,
+    /// Set while the posts are counted for the first time.
+    pub counting: Option<PostCountProgress>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,74 +768,73 @@ impl SqliteCatalog {
         self.read_scope(scope_id)
     }
 
-    pub fn provider_contribution_stats(
-        &self,
-    ) -> Result<Vec<ProviderContributionRow>, ContractError> {
+    /// What the catalog has from each provider.
+    pub fn provider_contribution_stats(&self) -> Result<ProviderContributions, ContractError> {
         let handle = self.checkout_reader()?;
-        let mut stmt = handle
+        let db = handle.unchecked_transaction().map_err(persistence)?;
+        let (posts, counting) = match self.post_counts(&db)? {
+            Ok(posts) => (Some(posts), None),
+            Err(progress) => (None, Some(progress)),
+        };
+        let mut providers = db
             .prepare(
-                "SELECT p.endpoint_id,p.name,p.host,p.port,p.role,p.max_connections,
-                    (SELECT count(*) FROM numbering_epochs e WHERE e.endpoint_id=p.endpoint_id),
-                    (SELECT count(*) FROM article_locations l
-                        JOIN numbering_epochs e ON e.epoch_id=l.epoch_id
-                        WHERE e.endpoint_id=p.endpoint_id),
-                    (SELECT count(*) FROM crawl_ranges r
-                        JOIN numbering_epochs e ON e.epoch_id=r.epoch_id
-                        WHERE e.endpoint_id=p.endpoint_id AND r.state IN ('unscanned','partial')),
-                    (SELECT count(*) FROM crawl_ranges r
-                        JOIN numbering_epochs e ON e.epoch_id=r.epoch_id
-                        WHERE e.endpoint_id=p.endpoint_id AND r.state='unresolved'),
-                    (SELECT count(*) FROM crawl_ranges r
-                        JOIN numbering_epochs e ON e.epoch_id=r.epoch_id
-                        WHERE e.endpoint_id=p.endpoint_id AND r.state='pruned')
-                 FROM provider_endpoints p ORDER BY p.endpoint_id",
+                "SELECT endpoint_id,name,host,port,role,max_connections
+                 FROM provider_endpoints ORDER BY endpoint_id",
             )
-            .map_err(persistence)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    [
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?,
-                        r.get::<_, i64>(10)?,
-                    ],
-                ))
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok(ProviderContributionRow {
+                        endpoint_id: ProviderEndpointId::new(r.get(0)?)
+                            .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, 0))?,
+                        name: r.get(1)?,
+                        host: r.get(2)?,
+                        port: r.get(3)?,
+                        role: r.get(4)?,
+                        max_connections: r.get(5)?,
+                        epoch_count: 0,
+                        location_count: posts.as_ref().map(|_| 0),
+                        unscanned_or_partial_ranges: 0,
+                        unresolved_ranges: 0,
+                        pruned_ranges: 0,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(persistence)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, name, host, port, role, max_connections, counts) = row.map_err(persistence)?;
-            let [
-                epoch_count,
-                location_count,
-                unscanned_or_partial_ranges,
-                unresolved_ranges,
-                pruned_ranges,
-            ]: [i64; 5] = counts;
-            out.push(ProviderContributionRow {
-                endpoint_id: ProviderEndpointId::new(id)
-                    .ok_or_else(|| persistence("invalid endpoint_id"))?,
-                name,
-                host,
-                port: u16::try_from(port).map_err(persistence)?,
-                role,
-                max_connections: u32::try_from(max_connections).map_err(persistence)?,
-                epoch_count,
-                location_count,
-                unscanned_or_partial_ranges,
-                unresolved_ranges,
-                pruned_ranges,
-            });
+        let epochs: Vec<(i64, i64)> = db
+            .prepare("SELECT epoch_id,endpoint_id FROM numbering_epochs")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(persistence)?;
+        let mut ranges = db
+            .prepare("SELECT state,count(*) FROM crawl_ranges WHERE epoch_id=?1 GROUP BY state")
+            .map_err(persistence)?;
+        for (epoch, endpoint) in epochs {
+            let Some(row) = (providers.iter_mut()).find(|p| p.endpoint_id.get() == endpoint) else {
+                continue;
+            };
+            row.epoch_count += 1;
+            if let (Some(count), Some(posts)) = (&mut row.location_count, &posts) {
+                *count += posts.of(epoch);
+            }
+            let mut states = ranges.query([epoch]).map_err(persistence)?;
+            while let Some(state) = states.next().map_err(persistence)? {
+                let count: i64 = state.get(1).map_err(persistence)?;
+                match state.get_ref(0).and_then(|s| Ok(s.as_str()?)) {
+                    Ok("unscanned" | "partial") => row.unscanned_or_partial_ranges += count,
+                    Ok("unresolved") => row.unresolved_ranges += count,
+                    Ok("pruned") => row.pruned_ranges += count,
+                    Ok(_) => {}
+                    Err(err) => return Err(persistence(err)),
+                }
+            }
         }
-        Ok(out)
+        Ok(ProviderContributions {
+            providers,
+            counting,
+        })
     }
 
     /// Dry run of [`Self::execute_prune`]; counts are computed by the same SQL and never mutate.
@@ -1220,7 +1228,7 @@ mod tests {
                 (1,1,10,'processed',1),(1,11,20,'unscanned',1),(1,21,30,'partial',1),
                 (1,31,40,'unresolved',1),(1,41,50,'pruned',1);",
         );
-        let stats = cat.provider_contribution_stats().unwrap();
+        let stats = cat.provider_contribution_stats().unwrap().providers;
         assert_eq!(stats.len(), 1);
         let s = &stats[0];
         assert_eq!(s.endpoint_id.get(), 1);
@@ -1234,7 +1242,7 @@ mod tests {
                 s.unresolved_ranges,
                 s.pruned_ranges
             ),
-            (1, 1, 2, 1, 1)
+            (1, Some(1), 2, 1, 1)
         );
     }
 

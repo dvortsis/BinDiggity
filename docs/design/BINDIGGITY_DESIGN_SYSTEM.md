@@ -107,7 +107,7 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `testProviderDraft` | `POST /providers/test` | Test the entered provider settings before saving. Nothing is stored. |
 | `updateProvider` | `PUT /providers/{endpointId}` | Edit Provider, replace/clear credentials, change host/port/TLS or role. Review exact changes before saving. |
 | `deleteProvider` | `DELETE /providers/{endpointId}` | Confirm Remove provider. Report `deleted` or `disabled_in_use`, then refresh. |
-| `listProviderStats` | `GET /providers/stats` | Providers → Contribution → Refresh Activity. |
+| `listProviderStats` | `GET /providers/stats` | Providers → Contribution → Refresh Activity. While `counting` is set, the posts are counted for the first time and `location_count` is absent. |
 | `listJobs` | `GET /jobs` | Queue (downloads), Groups → All crawls (everything else) and footer counts. |
 | `enqueueJob` | `POST /jobs` | Groups → Settings → Crawl a part uses `header_crawl`. Sets → Queue Grouping Job uses `grouping_refresh`. |
 | `pauseJob` | `POST /jobs/{jobId}/pause` | Pause queued/running job; reconcile `changed` and returned `job`. |
