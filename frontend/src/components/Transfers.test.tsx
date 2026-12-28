@@ -245,7 +245,7 @@ describe("downloads", () => {
 
   it("deletes several saved files after one question", async () => {
     const copy = (id: string) => ({ local_copy_id: id, file_id: id, managed_rel_path: `downloads/${id}.rar`, byte_size: 1_000_000_000, state: "finalized", verified_at_utc: 1, blake3_hex: "", openable: true });
-    const deleteDownloads = vi.fn(async () => ({ changed: 2, total_copies: 2, failed_local_paths: [], cleared: 0, stopped: false }));
+    const deleteDownloads = vi.fn(async () => ({ changed: 2, total_copies: 2, failed_local_paths: [], cleared: 0, partials: 0, stopped: false }));
     HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
     HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) { this.open = false; };
     const inventory = view({ deleteDownloads }, "downloads", { downloads: { jobs: [], local_copies: ["1", "2", "3"].map(copy), partials: [] } });
@@ -265,19 +265,57 @@ describe("downloads", () => {
     act(() => menuRoot.unmount());
   });
 
-  it("resumes or deletes an interrupted download, but not a running one", async () => {
-    const partial = { file_id: "31", dest_rel_path: "show.part1.rar", bytes_done: 5_000_000, byte_size: 9_000_000, updated_at_utc: 5 };
-    const client = { enqueueDownload: vi.fn().mockResolvedValue({ jobs: [] }), discardPartialDownload: vi.fn().mockResolvedValue({ discarded: true }) };
-    const downloads = { jobs: [], local_copies: [], partials: [partial, { ...partial, file_id: "32", dest_rel_path: "b.rar" }] };
-    view(client, "downloads", { downloads, jobs: [job({ state: "running", payload_json: JSON.stringify({ file_id: "32" }) })] });
+  const partial = (id: string, name: string) => ({ file_id: id, dest_rel_path: name, bytes_done: 5_000_000, byte_size: 9_000_000, updated_at_utc: 5 });
+  const interrupted = () => {
+    const client = {
+      enqueueDownload: vi.fn().mockResolvedValue({ jobs: [] }), clearPartialDownloads: vi.fn(async (ids: readonly string[]) => ({ cleared: ids.length })),
+      deleteDownloads: vi.fn(async (what: { partial_file_ids?: readonly string[] }) => ({ changed: 0, total_copies: 0, failed_local_paths: [], cleared: 0, partials: what.partial_file_ids!.length, stopped: false })),
+    };
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) { this.open = false; };
+    const downloads = { jobs: [], local_copies: [], partials: [partial("31", "show.part1.rar"), partial("32", "b.rar"), partial("33", "c.rar"), partial("34", "d.rar")] };
+    const inventory = view(client, "downloads", { downloads, jobs: [job({ state: "running", payload_json: JSON.stringify({ file_id: "32" }) })] });
+    const menus = host.appendChild(document.createElement("div")), menuRoot = createRoot(menus);
+    act(() => menuRoot.render(<ContextMenuHost />));
+    return { client, inventory, menus, done: () => act(() => menuRoot.unmount()) };
+  };
+
+  it("resumes, clears or deletes an interrupted download, but not a running one", async () => {
+    const { client, menus, done } = interrupted();
     expect(host.textContent).toContain("5 MB of 9 MB");
     expect(host.querySelector('[aria-label="Resume download b.rar"]')).toBeNull();
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Select b.rar"]')!.disabled).toBe(true);
     await click("Resume download show.part1.rar");
     expect(client.enqueueDownload).toHaveBeenCalledWith("31", "show.part1.rar");
+    await click("Clear show.part1.rar from the list");
+    expect(client.clearPartialDownloads).toHaveBeenCalledWith(["31"]);
+    expect(status).toHaveBeenLastCalledWith("Cleared 1 interrupted download from the list. No file was deleted.");
     await click("Delete the unfinished download show.part1.rar");
-    expect(client.discardPartialDownload).not.toHaveBeenCalled();
-    await click("Confirm Delete unfinished file");
-    expect(client.discardPartialDownload).toHaveBeenCalledWith("31");
+    expect(client.deleteDownloads).not.toHaveBeenCalled();
+    expect(menus.querySelector("dialog")!.textContent).toContain("Delete this unfinished file?show.part1.rar. The 5 MB already downloaded are deleted from the disk.");
+    await click("Delete 1 file");
+    expect(client.deleteDownloads).toHaveBeenCalledWith({ partial_file_ids: ["31"] });
+    expect(status).toHaveBeenLastCalledWith("Deleted 1 unfinished file.");
+    done();
+  });
+
+  it("clears or deletes all or the selected interrupted downloads, without the running one", async () => {
+    const { client, inventory, done } = interrupted();
+    expect(host.querySelector(".copy-selection .muted")!.textContent).toBe("3 files, 15 MB");
+    await click("Clear all");
+    expect(client.clearPartialDownloads).toHaveBeenLastCalledWith(["31", "33", "34"]);
+    expect(inventory.refresh).toHaveBeenCalled();
+    await click("Resume all");
+    expect(client.enqueueDownload.mock.calls.map(call => call[0])).toEqual(["31", "33", "34"]);
+    expect(status).toHaveBeenLastCalledWith("Queued 3 downloads.");
+    await act(async () => { host.querySelector<HTMLInputElement>("[aria-label='Select all interrupted downloads']")!.click(); });
+    await act(async () => { host.querySelector<HTMLInputElement>("[aria-label='Select c.rar']")!.click(); });
+    expect(host.querySelector(".copy-selection strong")!.textContent).toBe("2 selected");
+    await click("Delete…");
+    await click("Delete 2 files");
+    expect(client.deleteDownloads).toHaveBeenCalledWith({ partial_file_ids: ["31", "34"] });
+    expect(host.querySelector(".copy-selection strong")).toBeNull();
+    done();
   });
 });
 

@@ -1447,7 +1447,10 @@ async fn downloads_list_handler(
     };
     let partials = match state.media_coordinator.storage_root() {
         Some(root) => match FilesystemIntentManager::new(&root, &state.catalog).list_partials() {
-            Ok(partials) => partials,
+            Ok(mut partials) => {
+                partials.retain(|partial| !partial.cleared);
+                partials
+            }
             Err(err) => {
                 return unreadable_response(&err, "downloads_error", "The list of downloads");
             }

@@ -36,6 +36,8 @@ Authoritative data/storage design: [USENET_BROWSER_MASTER_PLAN_v21.md](specifica
 
 **[`0023_file_index.sql`](../migrations/0023_file_index.sql)** adds a compact copy of what lists read about each file (`file_index`), by columns, in blocks of 8,192 neighbouring file IDs with one part for each file type. Threaded view, grouped lists, filters and counts are made from it, so they no longer read four tables at random places of the drive for every file. The migration itself only makes three empty tables and their triggers. The application fills them in short background steps, and lists stay right while blocks are missing, because those are read from the tables. `file_index_changes` names the files that changed since their block was stored. Triggers note them, and code that writes with triggers off (crawls, joining split files, removing files) must call `note_files` or `note_staged`. Everything in these tables is derived: with another `FORMAT` in `catalog/file_index` all of it is made anew.
 
+**[`0024_cleared_partials.sql`](../migrations/0024_cleared_partials.sql)** adds to `download_partials` the mark of an interrupted download that the user took off the list (`cleared`). Its parts stay on the disk, and the mark goes away when a download goes on from them.
+
 ## Cold RocksDB Schema
 
 Ten data column families plus `default` ([`cf.rs`](../crates/cold-store/src/cf.rs), [`codec.rs`](../crates/cold-store/src/codec.rs)).

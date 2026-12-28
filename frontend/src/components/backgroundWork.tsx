@@ -55,6 +55,7 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
       parts.push(`Deleted ${outOf(n("changed"), n("total_copies"), "downloaded copy", "downloaded copies")}.`, failed); break;
     case "delete_downloads": {
       const kept = n("failed_local_paths");
+      if (n("partials")) parts.push(`Deleted ${plural(n("partials"), "unfinished file")}. `);
       parts.push(n("total_copies") > 0 && `Deleted ${outOf(n("changed"), n("total_copies"), "saved file")}.`,
         n("cleared") > n("changed") && ` ${n("total_copies") > 0 ? `${plural(n("cleared"), "download")} left the list` : `Deleted ${plural(n("cleared"), "download")}`}.`,
         kept > 0 && ` ${plural(kept, "file")} could not be deleted. ${kept === 1 ? "It is" : "They are"} protected, in use, or changed by another program.`); break;

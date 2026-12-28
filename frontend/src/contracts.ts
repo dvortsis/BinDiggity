@@ -679,6 +679,8 @@ export interface DownloadDeletionDto {
   failed_local_paths: string[];
   /** Downloads that left the queue. */
   cleared: number;
+  /** Interrupted downloads whose parts were deleted by themselves. */
+  partials: number;
   stopped: boolean;
 }
 

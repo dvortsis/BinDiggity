@@ -971,7 +971,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 21] = [
+        let migrations: [(i64, &str, &str); 22] = [
             (
                 1,
                 "0001_init",
@@ -1077,8 +1077,13 @@ impl SqliteCatalog {
                 "0023_file_index",
                 include_str!("../../../../migrations/0023_file_index.sql"),
             ),
+            (
+                24,
+                "0024_cleared_partials",
+                include_str!("../../../../migrations/0024_cleared_partials.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 23;
+        const MAX_SCHEMA_VERSION: i64 = 24;
         /// The last migration that rewrites large tables. Later ones need almost no space or time.
         const LAST_LARGE_MIGRATION: i64 = 14;
         if current_version > MAX_SCHEMA_VERSION {

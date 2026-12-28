@@ -43,6 +43,7 @@ entries:
   - crates/engine/src/jobs/tests.rs::an_upgraded_catalog_goes_on_with_its_old_queue
   - crates/server/tests/download_queue_gate.rs::the_user_decides_what_downloads_and_when
   - crates/server/tests/download_queue_gate.rs::clearing_keeps_what_is_on_the_disk_and_deleting_does_not
+  - crates/server/tests/download_queue_gate.rs::an_interrupted_download_leaves_the_list_with_or_without_its_parts
   - frontend/src/components/DownloadQueue.test.tsx::change all that are selected, and only what the filter shows
   - frontend/src/components/DownloadQueue.test.tsx::moves a row by one place, or by dragging it
   gap: The queue is searched by name and filtered by state only, not by preset, priority, failure class or size.
@@ -131,7 +132,7 @@ entries:
   tests:
   - crates/engine/tests/large_downloads.rs::missing_parts_are_kept_and_only_they_are_fetched_after_a_restart
   - crates/engine/tests/large_downloads.rs::an_outage_stops_early_as_transient_and_discard_frees_the_space
-  - frontend/src/components/Transfers.test.tsx::resumes or deletes an interrupted download, but not a running one
+  - frontend/src/components/Transfers.test.tsx::resumes, clears or deletes an interrupted download, but not a running one
   gap: Crashes are simulated by restarting between attempts, not by killing the process at every durable step.
 - id: PRD-007
   status: partial

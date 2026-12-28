@@ -725,7 +725,7 @@ export class ApiClient {
   }
 
   /** Deletes the files of these downloads from the disk, and takes the downloads off the list. */
-  deleteDownloads(what: { job_ids?: readonly DecimalId[]; local_copy_ids?: readonly DecimalId[] }): Promise<DownloadDeletionDto | HandedOver> {
+  deleteDownloads(what: { job_ids?: readonly DecimalId[]; local_copy_ids?: readonly DecimalId[]; partial_file_ids?: readonly DecimalId[] }): Promise<DownloadDeletionDto | HandedOver> {
     return this.request("POST", "/api/v1/downloads/delete", { ...what, confirmed: true });
   }
 
@@ -738,8 +738,9 @@ export class ApiClient {
     return this.untilDone(() => this.request("POST", "/api/v1/downloads", { file_id: fileId, repair: true }));
   }
 
-  discardPartialDownload(fileId: DecimalId): Promise<{ file_id: DecimalId; discarded: boolean }> {
-    return this.request("DELETE", `/api/v1/downloads/partials/${encodeURIComponent(fileId)}`);
+  /** Takes the interrupted downloads of these files off the list. Their parts stay on the disk. */
+  clearPartialDownloads(fileIds: readonly DecimalId[]): Promise<{ cleared: number }> {
+    return this.request("POST", "/api/v1/downloads/partials/clear", { file_ids: fileIds });
   }
 
   enqueueManifestDownload(manifestId: DecimalId): Promise<DownloadReceiptDto | HandedOver> {

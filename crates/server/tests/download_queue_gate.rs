@@ -304,3 +304,60 @@ async fn clearing_keeps_what_is_on_the_disk_and_deleting_does_not() {
     let nothing = json!({"confirmed": true});
     assert_eq!(f.client.post(path, nothing).await.status, 400);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_download_leaves_the_list_with_or_without_its_parts() {
+    let f = Fixture::start("queue_partials", &[6]).await;
+    let crawl = f.start_crawl(0).await;
+    f.succeeds(&crawl, SOON).await;
+    limit_speed(&f, Some(128 * 1024)).await;
+    queue(&f, "at-once", json!({"downloads": 1})).await;
+    let everything = json!(["running", "queued", "paused"]);
+    let mut files = Vec::new();
+    for n in 1..=3 {
+        let id = f.start_download(&format!("photo-{n}.jpg")).await;
+        gets_going(&f, &id).await;
+        queue(&f, "clear", json!({"states": everything})).await;
+        let newest = downloads(&f).await["partials"][0]["file_id"].clone();
+        assert!(!files.contains(&newest));
+        files.push(newest);
+    }
+    let stages = f
+        .catalog_file()
+        .parent()
+        .unwrap()
+        .join("../downloads/.inflight");
+    let on_disk = || std::fs::read_dir(&stages).unwrap().count();
+    assert_eq!(on_disk(), 3);
+
+    // Off the list, but not off the disk.
+    let clear = "/api/v1/downloads/partials/clear";
+    let reply = f.client.post(clear, json!({"file_ids": files[..2]})).await;
+    assert_eq!(reply.json(), json!({"cleared": 2}));
+    let left = downloads(&f).await["partials"].clone();
+    assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+    assert_eq!(left[0]["file_id"], files[2]);
+    assert_eq!(on_disk(), 3);
+
+    // Downloading one again goes on from its parts, and it is listed again.
+    let again = f.start_download("photo-1.jpg").await;
+    gets_going(&f, &again).await;
+    queue(&f, "clear", json!({"states": everything})).await;
+    let listed = downloads(&f).await["partials"].clone();
+    let listed: Vec<_> = (listed.as_array().unwrap().iter())
+        .map(|partial| partial["file_id"].clone())
+        .collect();
+    assert!(listed.contains(&files[0]) && !listed.contains(&files[1]));
+    assert_eq!(on_disk(), 3);
+
+    // Deleting takes those that are listed and those that are not.
+    let delete = "/api/v1/downloads/delete";
+    let request = json!({"partial_file_ids": files, "confirmed": true});
+    let reply = f.client.post(delete, request).await.json();
+    assert_eq!(
+        (&reply["partials"], &reply["changed"]),
+        (&json!(3), &json!(0))
+    );
+    assert_eq!(downloads(&f).await["partials"], json!([]));
+    assert_eq!(on_disk(), 0);
+}

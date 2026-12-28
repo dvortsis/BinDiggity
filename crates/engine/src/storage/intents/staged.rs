@@ -75,6 +75,8 @@ pub struct PartialSummary {
     pub bytes_done: u64,
     pub byte_size: Option<u64>,
     pub updated_at_utc: i64,
+    /// The user took it off the list. Its parts are still there.
+    pub cleared: bool,
 }
 
 pub struct StagedFile {
@@ -297,7 +299,7 @@ impl FilesystemIntentManager<'_> {
         let reader = self.catalog.checkout_reader()?;
         let mut stmt = reader
             .prepare(
-                "SELECT o.file_id,o.dest_rel_path,p.file_size,p.updated_at_utc,
+                "SELECT o.file_id,o.dest_rel_path,p.file_size,p.updated_at_utc,p.cleared,
                         (SELECT COALESCE(SUM(e.range_end-e.range_start),0)
                          FROM download_partial_extents e WHERE e.op_id=p.op_id)
                  FROM download_partials p JOIN filesystem_operations o ON o.op_id=p.op_id
@@ -313,12 +315,37 @@ impl FilesystemIntentManager<'_> {
                     .map(offset_from_sql)
                     .transpose()?,
                 updated_at_utc: r.get(3)?,
-                bytes_done: offset_from_sql(r.get(4)?)?,
+                cleared: r.get(4)?,
+                bytes_done: offset_from_sql(r.get(5)?)?,
             })
         })
         .map_err(persist)?
         .collect::<rusqlite::Result<_>>()
         .map_err(persist)
+    }
+
+    /// Takes the interrupted downloads of these files off the list, and returns how many. Their
+    /// parts stay, so that downloading a file again goes on from them.
+    pub fn clear_partials(&self, files: &[FileId]) -> Result<usize, ContractError> {
+        let mut handle = self.catalog.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persist)?;
+        let mut cleared = 0;
+        {
+            let mut clear = tx
+                .prepare(
+                    "UPDATE download_partials AS p SET cleared=1 WHERE cleared=0 AND EXISTS
+                       (SELECT 1 FROM filesystem_operations o WHERE o.op_id=p.op_id AND o.file_id=? AND o.state='staging')",
+                )
+                .map_err(persist)?;
+            for file in files {
+                cleared += clear.execute([file.get()]).map_err(persist)?;
+            }
+        }
+        tx.commit().map_err(persist)?;
+        Ok(cleared)
     }
 
     pub fn create_scratch(&self) -> Result<Scratch, ContractError> {
@@ -348,7 +375,10 @@ impl FilesystemIntentManager<'_> {
                 continue;
             }
             match self.reopen(&op, dest.unwrap_or(&op.dest)) {
-                Ok(Some(stage)) => return Ok(Some(stage)),
+                Ok(Some(stage)) => {
+                    self.list_again(&op.id)?;
+                    return Ok(Some(stage));
+                }
                 // Lost or replaced on disk: retire the record and start again.
                 Ok(None) | Err(ContractError::UnsafePathRedirection(_)) => {
                     self.state(&op, "abandoned")?;
@@ -619,6 +649,19 @@ impl FilesystemIntentManager<'_> {
         Ok(op.id)
     }
 
+    /// An interrupted download that goes on is on the list, also after the user cleared it.
+    fn list_again(&self, id: &str) -> Result<(), ContractError> {
+        self.catalog
+            .lock()?
+            .conn
+            .execute(
+                "UPDATE download_partials SET cleared=0 WHERE op_id=? AND cleared=1",
+                [id],
+            )
+            .map(drop)
+            .map_err(persist)
+    }
+
     fn forget_partial(&self, id: &str) -> Result<(), ContractError> {
         self.catalog
             .lock()?
@@ -638,6 +681,13 @@ impl FilesystemIntentManager<'_> {
 
     /// Deletes every interrupted stage of `file` that no running job holds.
     pub fn discard_partials(&self, file: FileId) -> Result<usize, ContractError> {
+        let removed = self.discard_parts(file)?;
+        self.sweep_orphaned_stages()?;
+        Ok(removed)
+    }
+
+    /// Like `discard_partials`, for one of many files. The caller sweeps once after the last one.
+    pub fn discard_parts(&self, file: FileId) -> Result<usize, ContractError> {
         let _serial = self
             .root
             .intents
@@ -651,7 +701,6 @@ impl FilesystemIntentManager<'_> {
                 removed += 1;
             }
         }
-        self.sweep_orphans()?;
         Ok(removed)
     }
 
