@@ -1,0 +1,247 @@
+{
+  "ts": "2026-12-27T23:00:45.704Z",
+  "first_use_and_security": {
+    "home_heading": "Discover",
+    "first_use_text_excerpt": "Skip to results\nCtrl K\nProviders\nNo provider configured\nCrawl\nCrawls idle\nLocal session\nHome\nDiscover\nGroups\nPhotos\n0\nVideos\n0\nArchives\n0\nNZB\n0\nSaved views\nQueue\nDownloads\nRules\nSettings\nAbout\nCollapse\nDiscover\nConnect your first provider\n\nAdd a Usenet provider, then follow a group to start indexing.\n\nAdd provider\nImport NZB\nNo provider configured\nQueue idle\nOffline mode\nPause all\nShowing 0 of 0 results.",
+    "outbound_browser_requests": [],
+    "security_headers": {
+      "csp": "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; frame-src https://ko-fi.com; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      "xfo": "DENY",
+      "xcto": "nosniff",
+      "referrer": "no-referrer",
+      "cache": "no-store",
+      "setCookie": null
+    },
+    "unauth_groups_status": 401,
+    "bad_origin_bootstrap_status": 403,
+    "reused_nonce_status": 401,
+    "reused_nonce_body": "{\"error\":\"bootstrap_consumed\",\"message\":\"one-time bootstrap nonce already consumed\"}",
+    "about_links": [
+      {
+        "text": "Skip to results",
+        "href": "http://127.0.0.1:18301/#main-results"
+      },
+      {
+        "text": "Source code\n(opens in your browser)",
+        "href": "https://github.com/dvortsis/BinDiggity"
+      },
+      {
+        "text": "Latest changes\n(opens in your browser)",
+        "href": "https://github.com/dvortsis/BinDiggity/commits/main"
+      },
+      {
+        "text": "Installation guide\n(opens in your browser)",
+        "href": "https://github.com/dvortsis/BinDiggity/blob/main/docs/INSTALL.md"
+      },
+      {
+        "text": "Report a problem\n(opens in your browser)",
+        "href": "https://github.com/dvortsis/BinDiggity/issues"
+      },
+      {
+        "text": "GNU General Public License\n(opens in your browser)",
+        "href": "https://github.com/dvortsis/BinDiggity/blob/main/LICENSE"
+      },
+      {
+        "text": "Queue idle",
+        "href": "http://127.0.0.1:18301/#queue"
+      }
+    ],
+    "tcp_listeners": "{\"LocalAddress\":\"127.0.0.1\",\"LocalPort\":18301}",
+    "nonce_leaked_in_logs": false
+  },
+  "accuracy": {
+    "dbTotal": 612,
+    "dbByType": {
+      "archives": 59,
+      "nzb": 130,
+      "photos": 214,
+      "unidentified": 99,
+      "videos": 110
+    },
+    "apiByType": {
+      "photos": {
+        "status": 200,
+        "total_distinct": 214
+      },
+      "videos": {
+        "status": 200,
+        "total_distinct": 110
+      },
+      "archives": {
+        "status": 200,
+        "total_distinct": 59
+      },
+      "nzb": {
+        "status": 200,
+        "total_distinct": 130
+      },
+      "unidentified": {
+        "status": 200,
+        "total_distinct": 99
+      }
+    },
+    "groups_count": 6,
+    "storage_diag_status": 200
+  },
+  "hostile_and_errors": {
+    "hostile_nzb_import_status": 200,
+    "hostile_nzb_import_data": {
+      "imported_articles": 4,
+      "imported_files": 4,
+      "meta": {
+        "catalog_revision": 12,
+        "policy_generation": 1,
+        "semantic_version": 1
+      },
+      "newsgroup": {
+        "followed": true,
+        "group_id": "2",
+        "group_name": "alt.binaries.test.photos"
+      },
+      "skipped_duplicates": 0,
+      "stored_passwords": 0
+    },
+    "malformed_nzb": {
+      "status": 400,
+      "data": {
+        "error": "invalid_request",
+        "message": "malformed NZB: truncated document"
+      }
+    },
+    "empty_nzb": {
+      "status": 400,
+      "data": {
+        "error": "invalid_request",
+        "message": "malformed NZB: truncated document"
+      }
+    },
+    "xss_triggered": false,
+    "provider_secret_add_status": 200,
+    "provider_secret_leaked_in_logs": false,
+    "csrf_leaked_in_logs": false
+  },
+  "accessibility": {
+    "a11yAudit": {
+      "imgsNoAlt": 0,
+      "btnsNoNameCount": 0,
+      "btnsNoNameSample": [],
+      "landmarks": {
+        "header": true,
+        "nav": 2,
+        "main": 1,
+        "footer": true,
+        "skipLink": true,
+        "h1Count": 1
+      },
+      "smallTargetsCount": 201,
+      "smallTargetsSample": [
+        {
+          "tag": "INPUT",
+          "text": "Select all shown",
+          "w": 18,
+          "h": 18
+        },
+        {
+          "tag": "INPUT",
+          "text": "Select file photo_064_sample_0",
+          "w": 18,
+          "h": 18
+        },
+        {
+          "tag": "BUTTON",
+          "text": "photo_064_sample_0.jpg",
+          "w": 170,
+          "h": 21
+        },
+        {
+          "tag": "INPUT",
+          "text": "Select file photo_063_sample_3",
+          "w": 18,
+          "h": 18
+        },
+        {
+          "tag": "BUTTON",
+          "text": "photo_063_sample_3.jpg",
+          "w": 169,
+          "h": 21
+        },
+        {
+          "tag": "INPUT",
+          "text": "Select file photo_062_sample_2",
+          "w": 18,
+          "h": 18
+        },
+        {
+          "tag": "BUTTON",
+          "text": "photo_062_sample_2.jpg",
+          "w": 169,
+          "h": 21
+        },
+        {
+          "tag": "INPUT",
+          "text": "Select file photo_061_sample_1",
+          "w": 18,
+          "h": 18
+        },
+        {
+          "tag": "BUTTON",
+          "text": "photo_061_sample_1.jpg",
+          "w": 165,
+          "h": 21
+        },
+        {
+          "tag": "INPUT",
+          "text": "Select file photo_060_sample_0",
+          "w": 18,
+          "h": 18
+        },
+        {
+          "tag": "BUTTON",
+          "text": "photo_060_sample_0.jpg",
+          "w": 169,
+          "h": 21
+        },
+        {
+          "tag": "INPUT",
+          "text": "Select file photo_059_sample_3",
+          "w": 18,
+          "h": 18
+        },
+        {
+          "tag": "BUTTON",
+          "text": "photo_059_sample_3.jpg",
+          "w": 169,
+          "h": 21
+        },
+        {
+          "tag": "INPUT",
+          "text": "Select file photo_058_sample_2",
+          "w": 18,
+          "h": 18
+        },
+        {
+          "tag": "BUTTON",
+          "text": "photo_058_sample_2.jpg",
+          "w": 169,
+          "h": 21
+        }
+      ],
+      "overflow1440": false
+    },
+    "zoom200": {
+      "scrollWidth": 720,
+      "innerWidth": 720,
+      "overflow": false,
+      "bodyScrollWidth": 720
+    },
+    "reflow320": {
+      "scrollWidth": 320,
+      "innerWidth": 320,
+      "overflow": false
+    },
+    "reducedMotion": {
+      "matches": true,
+      "animatedCount": 0
+    }
+  }
+}

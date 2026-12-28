@@ -1,0 +1,1063 @@
+{
+  "label": "slow",
+  "reps": 3,
+  "ts": "2026-12-27T23:37:41.380Z",
+  "disk_before": {
+    "ts": 1798414661381,
+    "iso": "2026-12-27T23:37:41.381Z",
+    "catalog_db_bytes": 36065505280,
+    "catalog_wal_bytes": 1492305232,
+    "catalog_shm_bytes": 2916352,
+    "message_index_bytes": 2562593545,
+    "logs_bytes": 0,
+    "downloads_bytes": 0,
+    "cache_bytes": 0,
+    "backups_bytes": 0,
+    "staging_bytes": 0
+  },
+  "startup_health_ms": 1239.77,
+  "massive_group_id": "1",
+  "idle_api": {
+    "photos_default_p1": {
+      "n": 3,
+      "median_ms": 32.18,
+      "p95_ms": 32.21,
+      "worst_ms": 32.21,
+      "samples_ms": [
+        31.3,
+        32.18,
+        32.21
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "videos_default_p1": {
+      "n": 3,
+      "median_ms": 32.7,
+      "p95_ms": 281.47,
+      "worst_ms": 281.47,
+      "samples_ms": [
+        281.47,
+        32.7,
+        31.91
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 2020060,
+      "items": 100
+    },
+    "archives_default_p1": {
+      "n": 3,
+      "median_ms": 32.59,
+      "p95_ms": 33.06,
+      "worst_ms": 33.06,
+      "samples_ms": [
+        31.89,
+        33.06,
+        32.59
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 2519998,
+      "items": 100
+    },
+    "nzb_default_p1": {
+      "n": 3,
+      "median_ms": 32.01,
+      "p95_ms": 32.29,
+      "worst_ms": 32.29,
+      "samples_ms": [
+        31.48,
+        32.01,
+        32.29
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3020052,
+      "items": 100
+    },
+    "massive_group_photos_p1": {
+      "n": 3,
+      "median_ms": 31.75,
+      "p95_ms": 32.31,
+      "worst_ms": 32.31,
+      "samples_ms": [
+        31.41,
+        32.31,
+        31.75
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": 100
+    },
+    "massive_group_videos_p1": {
+      "n": 3,
+      "median_ms": 32.87,
+      "p95_ms": 32.98,
+      "worst_ms": 32.98,
+      "samples_ms": [
+        32.98,
+        32.87,
+        32.02
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 1499997,
+      "items": 100
+    },
+    "massive_group_archives_p1": {
+      "n": 3,
+      "median_ms": 33.15,
+      "p95_ms": 33.64,
+      "worst_ms": 33.64,
+      "samples_ms": [
+        33.64,
+        33.15,
+        31.5
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 1999996,
+      "items": 100
+    },
+    "sort_size_desc": {
+      "n": 3,
+      "median_ms": 32.58,
+      "p95_ms": 33.81,
+      "worst_ms": 33.81,
+      "samples_ms": [
+        32.58,
+        33.81,
+        31.71
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "sort_filename_asc": {
+      "n": 3,
+      "median_ms": 32.38,
+      "p95_ms": 32.52,
+      "worst_ms": 32.52,
+      "samples_ms": [
+        32.52,
+        32.38,
+        31.57
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "sort_sender_asc": {
+      "n": 3,
+      "median_ms": 31.94,
+      "p95_ms": 32.97,
+      "worst_ms": 32.97,
+      "samples_ms": [
+        32.97,
+        31.87,
+        31.94
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "filter_sender_eq": {
+      "n": 3,
+      "median_ms": 33,
+      "p95_ms": 77.86,
+      "worst_ms": 77.86,
+      "samples_ms": [
+        77.86,
+        32.36,
+        33
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "filter_sender_contains": {
+      "n": 3,
+      "median_ms": 331.2,
+      "p95_ms": 546.96,
+      "worst_ms": 546.96,
+      "samples_ms": [
+        546.96,
+        325.9,
+        331.2
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "filter_ext_jpg": {
+      "n": 3,
+      "median_ms": 32.28,
+      "p95_ms": 33.39,
+      "worst_ms": 33.39,
+      "samples_ms": [
+        32.28,
+        33.39,
+        31.39
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "search_common_landscape": {
+      "n": 3,
+      "median_ms": 250.32,
+      "p95_ms": 389.25,
+      "worst_ms": 389.25,
+      "samples_ms": [
+        389.25,
+        250.32,
+        190.38
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "search_rare_token": {
+      "n": 3,
+      "median_ms": 30.98,
+      "p95_ms": 32.03,
+      "worst_ms": 32.03,
+      "samples_ms": [
+        30.98,
+        30.65,
+        32.03
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 1
+    },
+    "summary_photos": {
+      "n": 3,
+      "median_ms": 2007.12,
+      "p95_ms": 2009.48,
+      "worst_ms": 2009.48,
+      "samples_ms": [
+        2009.48,
+        2007.12,
+        2003.14
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": null
+    },
+    "facets_photos": {
+      "n": 3,
+      "median_ms": 542.53,
+      "p95_ms": 554.5,
+      "worst_ms": 554.5,
+      "samples_ms": [
+        554.5,
+        542.53,
+        62.93
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 0,
+      "items": 2
+    },
+    "grouped_sender_photos": {
+      "n": 3,
+      "median_ms": 65.65,
+      "p95_ms": 427.29,
+      "worst_ms": 427.29,
+      "samples_ms": [
+        427.29,
+        65.65,
+        65.26
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "grouped_subject_photos": {
+      "n": 3,
+      "median_ms": 64.71,
+      "p95_ms": 406.59,
+      "worst_ms": 406.59,
+      "samples_ms": [
+        406.59,
+        64.71,
+        63.47
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "grouped_date_photos": {
+      "n": 3,
+      "median_ms": 65.23,
+      "p95_ms": 391.19,
+      "worst_ms": 391.19,
+      "samples_ms": [
+        391.19,
+        63.77,
+        65.23
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "thread_nodes_videos": {
+      "n": 3,
+      "median_ms": 31.71,
+      "p95_ms": 33,
+      "worst_ms": 33,
+      "samples_ms": [
+        31.71,
+        31.54,
+        33
+      ],
+      "status": 200,
+      "pending": false,
+      "total": 3,
+      "items": 3
+    },
+    "sets_projection_photos": {
+      "n": 3,
+      "median_ms": 2008.72,
+      "p95_ms": 2014.68,
+      "worst_ms": 2014.68,
+      "samples_ms": [
+        2008.72,
+        2008.22,
+        2014.68
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 0
+    },
+    "list_groups": {
+      "n": 3,
+      "median_ms": 1.48,
+      "p95_ms": 1.55,
+      "worst_ms": 1.55,
+      "samples_ms": [
+        1.55,
+        1.45,
+        1.48
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": 7
+    },
+    "list_jobs": {
+      "n": 3,
+      "median_ms": 1.76,
+      "p95_ms": 1.83,
+      "worst_ms": 1.83,
+      "samples_ms": [
+        1.76,
+        1.83,
+        1.65
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "download_queue": {
+      "n": 3,
+      "median_ms": 1.33,
+      "p95_ms": 1.47,
+      "worst_ms": 1.47,
+      "samples_ms": [
+        1.23,
+        1.47,
+        1.33
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "storage_diagnostics": {
+      "n": 3,
+      "median_ms": 813.93,
+      "p95_ms": 856.64,
+      "worst_ms": 856.64,
+      "samples_ms": [
+        809.31,
+        856.64,
+        813.93
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "preview_thumbnail_cold": {
+      "n": 3,
+      "median_ms": 1.87,
+      "p95_ms": 126.41,
+      "worst_ms": 126.41,
+      "samples_ms": [
+        126.41,
+        1.62,
+        1.87
+      ],
+      "status": 503,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "delete_many_manifest_100": {
+      "n": 3,
+      "median_ms": 323.1,
+      "p95_ms": 723.35,
+      "worst_ms": 723.35,
+      "samples_ms": [
+        323.1,
+        723.35,
+        16.96
+      ],
+      "status": 201,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "delete_many_plan_sender": {
+      "n": 3,
+      "median_ms": 103.42,
+      "p95_ms": 138.49,
+      "worst_ms": 138.49,
+      "samples_ms": [
+        138.49,
+        103.42,
+        71.47
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "queue_enqueue": {
+      "n": 3,
+      "median_ms": 7.66,
+      "p95_ms": 265.69,
+      "worst_ms": 265.69,
+      "samples_ms": [
+        265.69,
+        7.66,
+        5.66
+      ],
+      "status": 201
+    },
+    "queue_reorder": {
+      "n": 3,
+      "median_ms": 7.75,
+      "p95_ms": 826.57,
+      "worst_ms": 826.57,
+      "samples_ms": [
+        826.57,
+        7.75,
+        6.4
+      ],
+      "status": 200
+    },
+    "queue_cancel": {
+      "n": 3,
+      "median_ms": 662.52,
+      "p95_ms": 2433.15,
+      "worst_ms": 2433.15,
+      "samples_ms": [
+        662.52,
+        29.34,
+        2433.15
+      ],
+      "status": 200
+    }
+  },
+  "idle_ui": {
+    "first_screen_ms": 34.34,
+    "cls": 0.4705,
+    "long_tasks_count": 4,
+    "max_long_task_ms": 89,
+    "freezes_over_200ms": 0,
+    "view_switches": {
+      "Gallery": {
+        "clicked": true,
+        "react_ms": 36.82
+      },
+      "Details": {
+        "clicked": true,
+        "react_ms": 46.58
+      },
+      "Threaded": {
+        "clicked": true,
+        "react_ms": 32.48
+      },
+      "Grid": {
+        "clicked": true,
+        "react_ms": 51.77
+      }
+    },
+    "scroll_metrics": {
+      "scrollHeight": 6945,
+      "frames": 26,
+      "maxGapMs": 16.8,
+      "freezesOver200ms": 0
+    }
+  },
+  "idle_proc": {
+    "ws_mb": 226.06,
+    "priv_mb": 214.21,
+    "handles": 371,
+    "threads": 41,
+    "cpu_s": 96.67,
+    "tcp_conns": 13
+  },
+  "crawl_job_id": "33",
+  "crawl_api": {
+    "photos_default_p1": {
+      "n": 3,
+      "median_ms": 3.55,
+      "p95_ms": 3.63,
+      "worst_ms": 3.63,
+      "samples_ms": [
+        3.63,
+        3.55,
+        3.06
+      ],
+      "status": 200,
+      "pending": false,
+      "total": 6599789,
+      "items": 100
+    },
+    "videos_default_p1": {
+      "n": 3,
+      "median_ms": 32.29,
+      "p95_ms": 32.95,
+      "worst_ms": 32.95,
+      "samples_ms": [
+        32.29,
+        32.06,
+        32.95
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 2020060,
+      "items": 100
+    },
+    "archives_default_p1": {
+      "n": 3,
+      "median_ms": 31.68,
+      "p95_ms": 31.96,
+      "worst_ms": 31.96,
+      "samples_ms": [
+        31.29,
+        31.96,
+        31.68
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 2519998,
+      "items": 100
+    },
+    "nzb_default_p1": {
+      "n": 3,
+      "median_ms": 31.97,
+      "p95_ms": 32.2,
+      "worst_ms": 32.2,
+      "samples_ms": [
+        31.95,
+        31.97,
+        32.2
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3020052,
+      "items": 100
+    },
+    "massive_group_photos_p1": {
+      "n": 3,
+      "median_ms": 32.73,
+      "p95_ms": 33.41,
+      "worst_ms": 33.41,
+      "samples_ms": [
+        32.61,
+        33.41,
+        32.73
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": 100
+    },
+    "massive_group_videos_p1": {
+      "n": 3,
+      "median_ms": 32.57,
+      "p95_ms": 32.76,
+      "worst_ms": 32.76,
+      "samples_ms": [
+        32.76,
+        32.57,
+        32.4
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 1499997,
+      "items": 100
+    },
+    "massive_group_archives_p1": {
+      "n": 3,
+      "median_ms": 32.12,
+      "p95_ms": 32.71,
+      "worst_ms": 32.71,
+      "samples_ms": [
+        32.12,
+        31.76,
+        32.71
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 1999996,
+      "items": 100
+    },
+    "sort_size_desc": {
+      "n": 3,
+      "median_ms": 3.29,
+      "p95_ms": 3.94,
+      "worst_ms": 3.94,
+      "samples_ms": [
+        3.94,
+        3.05,
+        3.29
+      ],
+      "status": 200,
+      "pending": false,
+      "total": 6599789,
+      "items": 100
+    },
+    "sort_filename_asc": {
+      "n": 3,
+      "median_ms": 3,
+      "p95_ms": 3.6,
+      "worst_ms": 3.6,
+      "samples_ms": [
+        3.6,
+        3,
+        2.87
+      ],
+      "status": 200,
+      "pending": false,
+      "total": 6599789,
+      "items": 100
+    },
+    "sort_sender_asc": {
+      "n": 3,
+      "median_ms": 3.21,
+      "p95_ms": 5.28,
+      "worst_ms": 5.28,
+      "samples_ms": [
+        5.28,
+        3.21,
+        3.18
+      ],
+      "status": 200,
+      "pending": false,
+      "total": 6599789,
+      "items": 100
+    },
+    "filter_sender_eq": {
+      "n": 3,
+      "median_ms": 32.26,
+      "p95_ms": 80.46,
+      "worst_ms": 80.46,
+      "samples_ms": [
+        80.46,
+        32.26,
+        32.09
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "filter_sender_contains": {
+      "n": 3,
+      "median_ms": 328.49,
+      "p95_ms": 374.85,
+      "worst_ms": 374.85,
+      "samples_ms": [
+        326.82,
+        374.85,
+        328.49
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "filter_ext_jpg": {
+      "n": 3,
+      "median_ms": 31.84,
+      "p95_ms": 31.96,
+      "worst_ms": 31.96,
+      "samples_ms": [
+        31.53,
+        31.96,
+        31.84
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "search_common_landscape": {
+      "n": 3,
+      "median_ms": 188.5,
+      "p95_ms": 204.21,
+      "worst_ms": 204.21,
+      "samples_ms": [
+        186.11,
+        204.21,
+        188.5
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "search_rare_token": {
+      "n": 3,
+      "median_ms": 31.7,
+      "p95_ms": 33.39,
+      "worst_ms": 33.39,
+      "samples_ms": [
+        31.7,
+        30.87,
+        33.39
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 1
+    },
+    "summary_photos": {
+      "n": 3,
+      "median_ms": 1.43,
+      "p95_ms": 2.32,
+      "worst_ms": 2.32,
+      "samples_ms": [
+        2.32,
+        1.43,
+        1.34
+      ],
+      "status": 200,
+      "pending": false,
+      "total": 6599789,
+      "items": null
+    },
+    "facets_photos": {
+      "n": 3,
+      "median_ms": 63.14,
+      "p95_ms": 521.96,
+      "worst_ms": 521.96,
+      "samples_ms": [
+        521.96,
+        61.53,
+        63.14
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 0,
+      "items": 2
+    },
+    "grouped_sender_photos": {
+      "n": 3,
+      "median_ms": 65.7,
+      "p95_ms": 66.45,
+      "worst_ms": 66.45,
+      "samples_ms": [
+        65.7,
+        64.69,
+        66.45
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "grouped_subject_photos": {
+      "n": 3,
+      "median_ms": 64.34,
+      "p95_ms": 64.55,
+      "worst_ms": 64.55,
+      "samples_ms": [
+        64.55,
+        64.34,
+        64.28
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "grouped_date_photos": {
+      "n": 3,
+      "median_ms": 63.48,
+      "p95_ms": 65.39,
+      "worst_ms": 65.39,
+      "samples_ms": [
+        65.39,
+        63.48,
+        63.48
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 6599789,
+      "items": 100
+    },
+    "thread_nodes_videos": {
+      "n": 3,
+      "median_ms": 31.43,
+      "p95_ms": 33.06,
+      "worst_ms": 33.06,
+      "samples_ms": [
+        33.06,
+        31.1,
+        31.43
+      ],
+      "status": 200,
+      "pending": false,
+      "total": 3,
+      "items": 3
+    },
+    "sets_projection_photos": {
+      "n": 3,
+      "median_ms": 32.76,
+      "p95_ms": 62.55,
+      "worst_ms": 62.55,
+      "samples_ms": [
+        62.55,
+        32.76,
+        31.59
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 7035647,
+      "items": 100
+    },
+    "list_groups": {
+      "n": 3,
+      "median_ms": 1.32,
+      "p95_ms": 1.55,
+      "worst_ms": 1.55,
+      "samples_ms": [
+        1.28,
+        1.55,
+        1.32
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": 7
+    },
+    "list_jobs": {
+      "n": 3,
+      "median_ms": 1.47,
+      "p95_ms": 1.54,
+      "worst_ms": 1.54,
+      "samples_ms": [
+        1.41,
+        1.54,
+        1.47
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "download_queue": {
+      "n": 3,
+      "median_ms": 1.01,
+      "p95_ms": 1.06,
+      "worst_ms": 1.06,
+      "samples_ms": [
+        1.06,
+        0.95,
+        1.01
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "storage_diagnostics": {
+      "n": 3,
+      "median_ms": 198.9,
+      "p95_ms": 211.75,
+      "worst_ms": 211.75,
+      "samples_ms": [
+        151.67,
+        198.9,
+        211.75
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "preview_thumbnail_cold": {
+      "n": 3,
+      "median_ms": 1.41,
+      "p95_ms": 1.74,
+      "worst_ms": 1.74,
+      "samples_ms": [
+        1.74,
+        1.41,
+        1.37
+      ],
+      "status": 503,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "delete_many_manifest_100": {
+      "n": 3,
+      "median_ms": 713.74,
+      "p95_ms": 4494.31,
+      "worst_ms": 4494.31,
+      "samples_ms": [
+        4494.31,
+        713.74,
+        56.59
+      ],
+      "status": 201,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "delete_many_plan_sender": {
+      "n": 3,
+      "median_ms": 68.99,
+      "p95_ms": 71.38,
+      "worst_ms": 71.38,
+      "samples_ms": [
+        71.38,
+        68.99,
+        63.91
+      ],
+      "status": 200,
+      "pending": null,
+      "total": null,
+      "items": null
+    },
+    "queue_enqueue": {
+      "n": 3,
+      "median_ms": 46.96,
+      "p95_ms": 70.94,
+      "worst_ms": 70.94,
+      "samples_ms": [
+        33.06,
+        70.94,
+        46.96
+      ],
+      "status": 201
+    },
+    "queue_reorder": {
+      "n": 3,
+      "median_ms": 48.52,
+      "p95_ms": 54.2,
+      "worst_ms": 54.2,
+      "samples_ms": [
+        48.52,
+        54.2,
+        46.75
+      ],
+      "status": 200
+    },
+    "queue_cancel": {
+      "n": 3,
+      "median_ms": 134.38,
+      "p95_ms": 184.71,
+      "worst_ms": 184.71,
+      "samples_ms": [
+        184.71,
+        131.82,
+        134.38
+      ],
+      "status": 200
+    }
+  },
+  "crawl_ui": {
+    "first_screen_ms": 32.05,
+    "cls": 0.4895,
+    "long_tasks_count": 0,
+    "max_long_task_ms": 0,
+    "freezes_over_200ms": 0,
+    "view_switches": {
+      "Gallery": {
+        "clicked": true,
+        "react_ms": 28.66
+      },
+      "Details": {
+        "clicked": true,
+        "react_ms": 31.3
+      },
+      "Threaded": {
+        "clicked": true,
+        "react_ms": 37.96
+      },
+      "Grid": {
+        "clicked": true,
+        "react_ms": 31.87
+      }
+    },
+    "scroll_metrics": {
+      "scrollHeight": 6945,
+      "frames": 26,
+      "maxGapMs": 16.8,
+      "freezesOver200ms": 0
+    }
+  },
+  "crawl_proc": {
+    "ws_mb": 192.54,
+    "priv_mb": 181.43,
+    "handles": 387,
+    "threads": 42,
+    "cpu_s": 143.89,
+    "tcp_conns": 15
+  },
+  "disk_after": {
+    "ts": 1798414741869,
+    "iso": "2026-12-27T23:39:01.869Z",
+    "catalog_db_bytes": 36081528832,
+    "catalog_wal_bytes": 549566832,
+    "catalog_shm_bytes": 2949120,
+    "message_index_bytes": 2562593545,
+    "logs_bytes": 0,
+    "downloads_bytes": 0,
+    "cache_bytes": 0,
+    "backups_bytes": 0,
+    "staging_bytes": 0
+  },
+  "graceful_stop": {
+    "exited": true,
+    "ms": 23.622300000002724
+  },
+  "reopen_health_ms": 538.84
+}

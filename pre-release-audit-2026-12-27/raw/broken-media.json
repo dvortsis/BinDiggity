@@ -1,0 +1,42 @@
+{
+  "ts": "2026-12-27T23:01:35.321Z",
+  "crafted_files": [
+    "bad.jpg",
+    "bad.png",
+    "garbage.jpg",
+    "loop_bait.rar",
+    "truncated.zip"
+  ],
+  "worker_tests": {
+    "bad.jpg": {
+      "exit": 1,
+      "timed_out": false,
+      "ms": 250.15,
+      "stderr": "media worker: worker requires AppContainer and Job Object\n"
+    },
+    "bad.png": {
+      "exit": 1,
+      "timed_out": false,
+      "ms": 12.21,
+      "stderr": "media worker: worker requires AppContainer and Job Object\n"
+    },
+    "garbage.jpg": {
+      "exit": 1,
+      "timed_out": false,
+      "ms": 12.75,
+      "stderr": "media worker: worker requires AppContainer and Job Object\n"
+    },
+    "loop_bait.rar": {
+      "exit": 1,
+      "timed_out": false,
+      "ms": 11.91,
+      "stderr": "media worker: worker requires AppContainer and Job Object\n"
+    },
+    "truncated.zip": {
+      "exit": 1,
+      "timed_out": false,
+      "ms": 11.47,
+      "stderr": "media worker: worker requires AppContainer and Job Object\n"
+    }
+  }
+}

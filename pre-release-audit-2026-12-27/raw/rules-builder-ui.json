@@ -1,0 +1,62 @@
+{
+  "ts": "2026-12-27T23:09:45.802Z",
+  "rules_page_snapshot": {
+    "heading": "Rules & review",
+    "hasBuilder": true,
+    "buttons": [
+      "Ctrl K",
+      "Providers\n2 of 2 enabled",
+      "Crawl\nWaiting for the provider",
+      "Local session",
+      "All appearance settings",
+      "Search or run a command",
+      "Keyboard shortcuts",
+      "Sign out",
+      "Home",
+      "Discover",
+      "Groups",
+      "Photos\n214",
+      "Videos\n110",
+      "Archives\n0",
+      "NZB\n0",
+      "Saved views",
+      "Queue",
+      "Downloads",
+      "Rules",
+      "Settings",
+      "About",
+      "Collapse",
+      "Rules",
+      "Hidden files",
+      "Decision history",
+      "New rule",
+      "Edit",
+      "Turn off",
+      "Delete",
+      "Edit"
+    ],
+    "orRuleText": true,
+    "beforeunloadAttached": false
+  },
+  "builder_ui": {
+    "openedNew": "New rule",
+    "paletteClicked": "Sender",
+    "saveAttempt": {
+      "found": true,
+      "label": "Create rule",
+      "disabled": false,
+      "described": null,
+      "alertsAfter": []
+    },
+    "touchCheck": {
+      "overflow390": false,
+      "gripTouchAction": "none",
+      "paletteTouchAction": "auto"
+    },
+    "draftKeptAfterNav": true,
+    "exRuleId": 2,
+    "exRule_exceptions_before_edit": 1,
+    "orRule_id": 1,
+    "authBadNonceText": "Skip to results\nCtrl K\nProviders\nNo connection to sim-primary\nCrawl\nWaiting for the provider\nLocal session\nHome\nDiscover\nGroups\nPhotos\n214\nVideos\n110\nArchives\n0\nNZB\n0\nSaved views\nQueue\nDownloads\nRules\nSettings\nAbout\nCollapse\nRules & review\n\nNo connection to sim-primary since 4:09 PM. Crawls and downloads wait, and go on by themselves when it is back.\n\nTry now\nRules\nHidden files\nDecision history\nNew rule\n\nUndone\n\nRule\n\nDrag a part into the rule, or click it to add it at the end.\n\nPost\nSender\nSubject\nNewsgroup\nPosted\nFile\nFile name\nExtension\nType\nSize\nCompleteness\nPhoto and video\nGroups\nAll of t"
+  }
+}

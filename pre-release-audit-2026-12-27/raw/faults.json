@@ -1,0 +1,110 @@
+{
+  "ts": "2026-12-27T16:00:46.2986564-07:00",
+  "tests": {
+    "wrong_password": {
+      "ok": true,
+      "integrity": "ok",
+      "response": {
+        "credentials": "entered",
+        "report": {
+          "capabilities": [],
+          "compressed": false,
+          "ok": false,
+          "stages": [
+            {
+              "detail": "A connection is free. The limit is 1.",
+              "elapsed_ms": 0,
+              "failure_class": null,
+              "stage": "local_limits",
+              "status": "passed"
+            },
+            {
+              "detail": "Found 1 address.",
+              "elapsed_ms": 0,
+              "failure_class": null,
+              "stage": "dns",
+              "status": "passed"
+            },
+            {
+              "detail": "Port 55307 answered.",
+              "elapsed_ms": 1,
+              "failure_class": null,
+              "stage": "connect",
+              "status": "passed"
+            },
+            {
+              "detail": "The certificate is valid for this host.",
+              "elapsed_ms": 77,
+              "failure_class": null,
+              "stage": "tls",
+              "status": "passed"
+            },
+            {
+              "detail": "The provider refused the sign-in (NNTP status 481).",
+              "elapsed_ms": 4,
+              "failure_class": "user_or_config_action",
+              "stage": "sign_in",
+              "status": "failed"
+            }
+          ]
+        }
+      }
+    },
+    "crawl_drop_and_kill": {
+      "ok": true,
+      "job_count_after": 4,
+      "job_states": [
+        {
+          "last_error": null,
+          "id": "1",
+          "kind": "header_crawl",
+          "state": "running"
+        },
+        {
+          "last_error": null,
+          "id": "2",
+          "kind": "header_crawl",
+          "state": "running"
+        },
+        {
+          "last_error": null,
+          "id": "3",
+          "kind": "header_crawl",
+          "state": "running"
+        },
+        {
+          "last_error": null,
+          "id": "4",
+          "kind": "header_crawl",
+          "state": "queued"
+        }
+      ],
+      "integrity": "ok",
+      "stuck_running_after_restart": 3
+    },
+    "download_kill_recover": {
+      "ok": true,
+      "jobs": [
+        {
+          "last_error": null,
+          "id": "4",
+          "state": "succeeded"
+        }
+      ],
+      "integrity": "ok",
+      "local_copies": 1
+    },
+    "backup_kill_recover": {
+      "receipts": 1,
+      "ok": true,
+      "leftover_tmp_after_restart": 0,
+      "integrity": "ok"
+    },
+    "unplugged_drive_subst": {
+      "ok": true,
+      "exit_code": 1,
+      "integrity_after": "ok",
+      "exited_within_15s": true
+    }
+  }
+}

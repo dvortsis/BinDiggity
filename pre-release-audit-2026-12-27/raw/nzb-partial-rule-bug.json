@@ -1,0 +1,33 @@
+{
+  "schema_after": 22,
+  "rules_before": [
+    [
+      1,
+      "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}}"
+    ],
+    [
+      2,
+      "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}"
+    ],
+    [
+      3,
+      "{\"node\": \"leaf\", \"value\": {\"op\": \"contains\", \"field\": \"content_type\", \"value\": \"arch\"}}"
+    ]
+  ],
+  "rules_after": [
+    [
+      1,
+      "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}"
+    ],
+    [
+      2,
+      "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}"
+    ],
+    [
+      3,
+      "{\"node\": \"leaf\", \"value\": {\"op\": \"contains\", \"field\": \"content_type\", \"value\": \"arch\"}}"
+    ]
+  ],
+  "partial_arch_rule_migrated": true,
+  "_note": "Script check bug: Rule 1's 'archives' matched substring 'arch'; Rule 3 (contains:'arch') stayed unmigrated in rules_after above."
+}

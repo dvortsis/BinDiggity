@@ -1,0 +1,93 @@
+{
+  "ts": "2026-12-27T23:04:43.232Z",
+  "hash_password_ok": true,
+  "docker_login_throttle": [
+    {
+      "attempt": 1,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 2,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 3,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 4,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 5,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 6,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 7,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 8,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 9,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 10,
+      "status": 401,
+      "error": "invalid_credentials",
+      "message": "invalid credentials"
+    },
+    {
+      "attempt": 11,
+      "status": 429,
+      "error": "login_throttled",
+      "message": "too many failed login attempts; try again in a minute"
+    },
+    {
+      "attempt": 12,
+      "status": 429,
+      "error": "login_throttled",
+      "message": "too many failed login attempts; try again in a minute"
+    }
+  ],
+  "docker_valid_during_throttle_status": 429,
+  "docker_cookie_header": null,
+  "weak_hash_rejected": true,
+  "weak_hash_error": "bindiggity-app exited early (1): Error: \"invalid admin password hash\"\n",
+  "delete_kill_recover": {
+    "integrity": "ok",
+    "groups_after": [
+      "alt.binaries.test.archives",
+      "alt.binaries.test.massive",
+      "alt.binaries.test.mixed",
+      "alt.binaries.test.nzbs",
+      "alt.binaries.test.photos",
+      "alt.binaries.test.videos"
+    ]
+  }
+}

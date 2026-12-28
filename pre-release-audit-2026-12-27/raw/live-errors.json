@@ -1,0 +1,148 @@
+{
+  "ts": "2026-12-27T23:10:08.646Z",
+  "errors": {
+    "offline_mode_download": {
+      "status": 503,
+      "data": {
+        "error": "media_unavailable",
+        "message": "Offline mode is on, so nothing was requested from your provider. Turn it off in Settings, then try again."
+      }
+    },
+    "offline_mode_thumb": {
+      "status": 503,
+      "data": {
+        "error": "media_unavailable",
+        "message": "Offline mode is on, so nothing was requested from your provider. Turn it off in Settings, then try again."
+      }
+    },
+    "no_provider_enabled_download": {
+      "enqueue_status": 503,
+      "enqueue_data": {
+        "error": "downloads_unavailable",
+        "message": "download storage and providers are required"
+      },
+      "job_errors": [
+        {
+          "id": "1",
+          "kind": "header_crawl",
+          "state": "running",
+          "last_error": null
+        },
+        {
+          "id": "2",
+          "kind": "header_crawl",
+          "state": "running",
+          "last_error": null
+        },
+        {
+          "id": "3",
+          "kind": "header_crawl",
+          "state": "queued",
+          "last_error": "Your provider could not be reached or stopped answering. Finished work is kept, and this is tried again by itself."
+        }
+      ]
+    },
+    "playback_no_codecs": {
+      "status": 200,
+      "data": {
+        "audio_codec": null,
+        "container": "avi",
+        "converted_to": null,
+        "duration_ms": 3000,
+        "height": 180,
+        "mode": "direct",
+        "original_plays": false,
+        "reason": "This browser cannot play VP9, the format that videos are converted to.",
+        "sizes": [],
+        "status": "unsupported",
+        "transcode_available": false,
+        "transcode_enabled": false,
+        "video_codec": "mjpeg",
+        "width": 320
+      }
+    },
+    "playback_no_vp9": {
+      "status": 200,
+      "data": {
+        "audio_codec": null,
+        "container": "avi",
+        "converted_to": null,
+        "duration_ms": 3000,
+        "height": 180,
+        "mode": "direct",
+        "original_plays": false,
+        "reason": "This browser cannot play VP9, the format that videos are converted to.",
+        "sizes": [],
+        "status": "unsupported",
+        "transcode_available": false,
+        "transcode_enabled": false,
+        "video_codec": "mjpeg",
+        "width": 320
+      }
+    },
+    "nzb_group_mismatch": {
+      "status": 400,
+      "data": {
+        "error": "invalid_request",
+        "message": "target group differs from the groups declared in the NZB"
+      }
+    },
+    "invalid_group_name": {
+      "status": 400,
+      "data": {
+        "error": "invalid_request",
+        "message": "invalid newsgroup name"
+      }
+    },
+    "bad_rule_json": {
+      "status": 400,
+      "data": {
+        "error": "invalid_request",
+        "message": "predicate JSON: key must be a string at line 1 column 2"
+      }
+    },
+    "bad_query_version": {
+      "status": 400,
+      "data": {
+        "error": "invalid_request",
+        "message": "invalid version, projection or page size"
+      }
+    },
+    "invalid_file_id": {
+      "status": 400,
+      "data": "Invalid URL: invalid digit found in string"
+    },
+    "missing_file_id": {
+      "status": 404,
+      "data": {
+        "error": "not_found",
+        "message": "file unavailable"
+      }
+    },
+    "missing_csrf": {
+      "status": 403,
+      "data": {
+        "error": "missing_csrf",
+        "message": "X-CSRF-Token header required"
+      }
+    },
+    "missing_backup_restore": {
+      "status": 404,
+      "data": {
+        "error": "not_found",
+        "message": "this backup no longer exists"
+      }
+    },
+    "bad_supplemental_nzb": {
+      "status": 404,
+      "data": {
+        "error": "not_found",
+        "message": "unknown job"
+      }
+    },
+    "bad_resource_profile": {
+      "status": 422,
+      "data": "Failed to deserialize the JSON body into the target type: missing field `profile_name` at line 1 column 33"
+    }
+  }
+}

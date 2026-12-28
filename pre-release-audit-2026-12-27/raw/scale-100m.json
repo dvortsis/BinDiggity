@@ -1,0 +1,198 @@
+{
+  "label": "100m",
+  "ts": "2026-12-27T23:42:09.487Z",
+  "explains": {
+    "files_massive_date_desc": {
+      "plan": [
+        "4 | 0 | 222 | SEARCH file_groups USING COVERING INDEX idx_file_groups_date (group_id=? AND kind=?)",
+        "27 | 0 | 0 | USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+      ],
+      "ro_sqlite_ms": 0.19,
+      "error": null
+    },
+    "files_deep_offset_100k": {
+      "plan": [
+        "7 | 0 | 222 | SEARCH file_groups USING COVERING INDEX idx_file_groups_date (group_id=? AND kind=?)",
+        "29 | 0 | 0 | USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+      ],
+      "ro_sqlite_ms": 21.63,
+      "error": null
+    },
+    "count_all_photos": {
+      "plan": [
+        "3 | 0 | 228 | SEARCH files USING COVERING INDEX idx_files_type_id (content_type=?)"
+      ],
+      "ro_sqlite_ms": 308.64,
+      "error": null
+    },
+    "count_group_file_counts": {
+      "plan": [
+        "3 | 0 | 47 | SCAN group_file_counts"
+      ],
+      "ro_sqlite_ms": 0.03,
+      "error": null
+    },
+    "filter_sender_eq_photos": {
+      "plan": [
+        "4 | 0 | 241 | SEARCH files USING INDEX idx_files_type_id (content_type=?)"
+      ],
+      "ro_sqlite_ms": 390.57,
+      "error": null
+    },
+    "filter_sender_like_unid": {
+      "plan": [
+        "4 | 0 | 241 | SEARCH files USING INDEX idx_files_type_id (content_type=?)"
+      ],
+      "ro_sqlite_ms": 9.28,
+      "error": null
+    },
+    "fts_common_landscape": {
+      "plan": [
+        "3 | 0 | 156 | SCAN files_fts VIRTUAL TABLE INDEX 0:M3"
+      ],
+      "ro_sqlite_ms": 0.94,
+      "error": null
+    },
+    "sort_size_desc_photos": {
+      "plan": [
+        "5 | 0 | 241 | SEARCH files USING INDEX idx_files_type_id (content_type=?)",
+        "20 | 0 | 0 | USE TEMP B-TREE FOR ORDER BY"
+      ],
+      "ro_sqlite_ms": 5040.21,
+      "error": null
+    },
+    "sort_filename_asc_photos": {
+      "plan": [
+        "5 | 0 | 241 | SEARCH files USING INDEX idx_files_type_id (content_type=?)",
+        "20 | 0 | 0 | USE TEMP B-TREE FOR ORDER BY"
+      ],
+      "ro_sqlite_ms": 4435.32,
+      "error": null
+    },
+    "_counts": {
+      "posts": null
+    }
+  },
+  "api": {
+    "browse_massive_p1": {
+      "n": 3,
+      "median_ms": 33.68,
+      "p95_ms": 33.88,
+      "worst_ms": 33.88,
+      "samples_ms": [
+        33.68,
+        33.88,
+        32.54
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": 100
+    },
+    "browse_unlimited_400": {
+      "n": 3,
+      "median_ms": 34.21,
+      "p95_ms": 35.28,
+      "worst_ms": 35.28,
+      "samples_ms": [
+        33.84,
+        35.28,
+        34.21
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": 400
+    },
+    "browse_5000": {
+      "n": 3,
+      "median_ms": 87.13,
+      "p95_ms": 97.32,
+      "worst_ms": 97.32,
+      "samples_ms": [
+        87.13,
+        97.32,
+        83.9
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": 5000
+    },
+    "summary_massive": {
+      "n": 3,
+      "median_ms": 2009.91,
+      "p95_ms": 2013.78,
+      "worst_ms": 2013.78,
+      "samples_ms": [
+        2005.99,
+        2013.78,
+        2009.91
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": null
+    },
+    "facets_massive": {
+      "n": 3,
+      "median_ms": 64.04,
+      "p95_ms": 368.86,
+      "worst_ms": 368.86,
+      "samples_ms": [
+        368.86,
+        64.04,
+        61.36
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 0,
+      "items": 2
+    },
+    "grouped_sender_massive": {
+      "n": 3,
+      "median_ms": 69.27,
+      "p95_ms": 207.53,
+      "worst_ms": 207.53,
+      "samples_ms": [
+        207.53,
+        69.27,
+        66.05
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": 100
+    },
+    "sort_size_massive": {
+      "n": 3,
+      "median_ms": 32.54,
+      "p95_ms": 32.72,
+      "worst_ms": 32.72,
+      "samples_ms": [
+        32.23,
+        32.72,
+        32.54
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": 100
+    },
+    "search_common_massive": {
+      "n": 3,
+      "median_ms": 96,
+      "p95_ms": 125.77,
+      "worst_ms": 125.77,
+      "samples_ms": [
+        125.77,
+        96,
+        94.87
+      ],
+      "status": 200,
+      "pending": true,
+      "total": 3509993,
+      "items": 100
+    }
+  }
+}

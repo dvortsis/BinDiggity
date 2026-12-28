@@ -1,0 +1,82 @@
+{
+  "actual_duration_min": 244.45,
+  "started_at": "2026-12-28T00:01:45.271Z",
+  "finished_at": "2026-12-28T04:06:09.551Z",
+  "samples_count": 227,
+  "server_log_bytes": 62537,
+  "totals": {
+    "totalBrowse": 679,
+    "totalSearch": 679,
+    "totalThumbs": 679,
+    "totalCrawls": 47,
+    "totalDownloads": 76,
+    "totalCleaned": 15,
+    "errors": 1
+  },
+  "memory_ws_mb": {
+    "start": 177.31,
+    "after_15m": 226.2,
+    "min": 176.78,
+    "median": 237.26,
+    "max": 242.58,
+    "end": 237.64
+  },
+  "memory_priv_mb": {
+    "start": 158.72,
+    "after_15m": 203.77,
+    "min": 158.28,
+    "median": 215.87,
+    "max": 222.18,
+    "end": 216.04
+  },
+  "handles": {
+    "start": 316,
+    "after_15m": 468,
+    "max": 482,
+    "end": 482
+  },
+  "tcp_conns": {
+    "start": 11,
+    "median": 5,
+    "max": 11,
+    "end": 9
+  },
+  "wal_mb": {
+    "start": 726.1,
+    "median": 512.0,
+    "max": 2816.4,
+    "end": 512.0
+  },
+  "db_bytes": {
+    "start": 36082847744,
+    "end": 36911828992
+  },
+  "message_index_bytes": {
+    "start": 2562663082,
+    "end": 2562695415
+  },
+  "downloads_bytes_end": 49152,
+  "cache_bytes_end": 0,
+  "sampled_points": 17,
+  "quick_check_in_script": "ETIMEDOUT at 600s (default 2MB SQLite cache on 36+ GB DB); reran with 512MB cache",
+  "quick_check": "ok",
+  "quick_check_elapsed_s": 1258.47,
+  "cpu_seconds": {
+    "start": 5.47,
+    "end": 12999.45,
+    "avg_pct_one_core": 88.6
+  },
+  "threads": {
+    "start": 39,
+    "max": 45,
+    "end": 36
+  },
+  "first_counted_error_at_min": 3.81,
+  "server_log_counts": {
+    "error_lines": 0,
+    "warn_incomplete_file_requests": 340,
+    "warn_overlapping_parts_jobs": 2,
+    "warn_slow_read_30s": 1,
+    "note": "soak_test.mjs did not count thumbnail failures in totals.errors; 340 request warnings match ~half of 679 thumbnail checks; 76 accepted download requests produced 23 download jobs (21 succeeded, 2 failed, 8 KB files)."
+  }
+}

@@ -1,0 +1,648 @@
+[
+  {
+    "elapsed_min": 0.04,
+    "iso": "2026-12-28T00:01:45.271Z",
+    "proc": {
+      "ws_mb": 177.31,
+      "priv_mb": 158.72,
+      "handles": 316,
+      "threads": 39,
+      "cpu_s": 5.47,
+      "tcp_conns": 11
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798416109613,
+      "iso": "2026-12-28T00:01:49.613Z",
+      "catalog_db_bytes": 36082847744,
+      "catalog_wal_bytes": 761408992,
+      "catalog_shm_bytes": 1507328,
+      "message_index_bytes": 2562663082,
+      "logs_bytes": 0,
+      "downloads_bytes": 8192,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 1,
+      "totalSearch": 1,
+      "totalThumbs": 1,
+      "totalCrawls": 1,
+      "totalDownloads": 1,
+      "totalCleaned": 0,
+      "errors": 0
+    }
+  },
+  {
+    "elapsed_min": 15.63,
+    "iso": "2026-12-28T00:17:20.707Z",
+    "proc": {
+      "ws_mb": 226.2,
+      "priv_mb": 203.77,
+      "handles": 468,
+      "threads": 37,
+      "cpu_s": 729.25,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798417042780,
+      "iso": "2026-12-28T00:17:22.780Z",
+      "catalog_db_bytes": 36188258304,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562666835,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 43,
+      "totalSearch": 43,
+      "totalThumbs": 43,
+      "totalCrawls": 4,
+      "totalDownloads": 5,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 31.64,
+    "iso": "2026-12-28T00:33:21.213Z",
+    "proc": {
+      "ws_mb": 231.83,
+      "priv_mb": 208.61,
+      "handles": 466,
+      "threads": 36,
+      "cpu_s": 1554.33,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798418003358,
+      "iso": "2026-12-28T00:33:23.358Z",
+      "catalog_db_bytes": 36287537152,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562671450,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 88,
+      "totalSearch": 88,
+      "totalThumbs": 88,
+      "totalCrawls": 7,
+      "totalDownloads": 10,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 46.78,
+    "iso": "2026-12-28T00:48:29.478Z",
+    "proc": {
+      "ws_mb": 233.88,
+      "priv_mb": 210.52,
+      "handles": 463,
+      "threads": 34,
+      "cpu_s": 2396.08,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798418912319,
+      "iso": "2026-12-28T00:48:32.319Z",
+      "catalog_db_bytes": 36362067968,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562672316,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 130,
+      "totalSearch": 130,
+      "totalThumbs": 130,
+      "totalCrawls": 10,
+      "totalDownloads": 15,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 61.84,
+    "iso": "2026-12-28T01:03:32.967Z",
+    "proc": {
+      "ws_mb": 235.62,
+      "priv_mb": 214.71,
+      "handles": 469,
+      "threads": 38,
+      "cpu_s": 3215.12,
+      "tcp_conns": 9
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798419816200,
+      "iso": "2026-12-28T01:03:36.200Z",
+      "catalog_db_bytes": 36425506816,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562674048,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 172,
+      "totalSearch": 172,
+      "totalThumbs": 172,
+      "totalCrawls": 12,
+      "totalDownloads": 20,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 77.04,
+    "iso": "2026-12-28T01:18:44.760Z",
+    "proc": {
+      "ws_mb": 238.2,
+      "priv_mb": 215.92,
+      "handles": 473,
+      "threads": 38,
+      "cpu_s": 4044,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798420726652,
+      "iso": "2026-12-28T01:18:46.652Z",
+      "catalog_db_bytes": 36484292608,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562674914,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 214,
+      "totalSearch": 214,
+      "totalThumbs": 214,
+      "totalCrawls": 15,
+      "totalDownloads": 24,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 93.04,
+    "iso": "2026-12-28T01:34:44.772Z",
+    "proc": {
+      "ws_mb": 233.07,
+      "priv_mb": 212.1,
+      "handles": 472,
+      "threads": 36,
+      "cpu_s": 4930.22,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798421686675,
+      "iso": "2026-12-28T01:34:46.675Z",
+      "catalog_db_bytes": 36542189568,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562676646,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 259,
+      "totalSearch": 259,
+      "totalThumbs": 259,
+      "totalCrawls": 18,
+      "totalDownloads": 29,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 108.11,
+    "iso": "2026-12-28T01:49:49.394Z",
+    "proc": {
+      "ws_mb": 236.35,
+      "priv_mb": 215.61,
+      "handles": 472,
+      "threads": 36,
+      "cpu_s": 5746.09,
+      "tcp_conns": 7
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798422594070,
+      "iso": "2026-12-28T01:49:54.070Z",
+      "catalog_db_bytes": 36590845952,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562680397,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 301,
+      "totalSearch": 301,
+      "totalThumbs": 301,
+      "totalCrawls": 21,
+      "totalDownloads": 34,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 123.37,
+    "iso": "2026-12-28T02:05:05.088Z",
+    "proc": {
+      "ws_mb": 238.35,
+      "priv_mb": 216,
+      "handles": 477,
+      "threads": 38,
+      "cpu_s": 6573.25,
+      "tcp_conns": 9
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798423508110,
+      "iso": "2026-12-28T02:05:08.110Z",
+      "catalog_db_bytes": 36636135424,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562682129,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 343,
+      "totalSearch": 343,
+      "totalThumbs": 343,
+      "totalCrawls": 24,
+      "totalDownloads": 39,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 138.65,
+    "iso": "2026-12-28T02:20:21.374Z",
+    "proc": {
+      "ws_mb": 236.38,
+      "priv_mb": 215.6,
+      "handles": 474,
+      "threads": 36,
+      "cpu_s": 7415.48,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798424424300,
+      "iso": "2026-12-28T02:20:24.300Z",
+      "catalog_db_bytes": 36677709824,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562682995,
+      "logs_bytes": 0,
+      "downloads_bytes": 32768,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 385,
+      "totalSearch": 385,
+      "totalThumbs": 385,
+      "totalCrawls": 27,
+      "totalDownloads": 43,
+      "totalCleaned": 0,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 153.86,
+    "iso": "2026-12-28T02:35:34.008Z",
+    "proc": {
+      "ws_mb": 236.67,
+      "priv_mb": 216.12,
+      "handles": 474,
+      "threads": 36,
+      "cpu_s": 8232.05,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798425336509,
+      "iso": "2026-12-28T02:35:36.509Z",
+      "catalog_db_bytes": 36712955904,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562684727,
+      "logs_bytes": 0,
+      "downloads_bytes": 49152,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 427,
+      "totalSearch": 427,
+      "totalThumbs": 427,
+      "totalCrawls": 30,
+      "totalDownloads": 48,
+      "totalCleaned": 1,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 168.96,
+    "iso": "2026-12-28T02:50:40.498Z",
+    "proc": {
+      "ws_mb": 239.02,
+      "priv_mb": 217.66,
+      "handles": 477,
+      "threads": 36,
+      "cpu_s": 9044.75,
+      "tcp_conns": 7
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798426242369,
+      "iso": "2026-12-28T02:50:42.369Z",
+      "catalog_db_bytes": 36747321344,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562685593,
+      "logs_bytes": 0,
+      "downloads_bytes": 40960,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 469,
+      "totalSearch": 469,
+      "totalThumbs": 469,
+      "totalCrawls": 33,
+      "totalDownloads": 53,
+      "totalCleaned": 4,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 184,
+    "iso": "2026-12-28T03:05:42.470Z",
+    "proc": {
+      "ws_mb": 238.39,
+      "priv_mb": 218.31,
+      "handles": 482,
+      "threads": 38,
+      "cpu_s": 9807.02,
+      "tcp_conns": 9
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798427145043,
+      "iso": "2026-12-28T03:05:45.043Z",
+      "catalog_db_bytes": 36781723648,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562690213,
+      "logs_bytes": 0,
+      "downloads_bytes": 40960,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 511,
+      "totalSearch": 511,
+      "totalThumbs": 511,
+      "totalCrawls": 36,
+      "totalDownloads": 57,
+      "totalCleaned": 6,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 199.21,
+    "iso": "2026-12-28T03:20:54.964Z",
+    "proc": {
+      "ws_mb": 242.11,
+      "priv_mb": 220.57,
+      "handles": 478,
+      "threads": 36,
+      "cpu_s": 10609.3,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798428058044,
+      "iso": "2026-12-28T03:20:58.044Z",
+      "catalog_db_bytes": 36813627392,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562691080,
+      "logs_bytes": 0,
+      "downloads_bytes": 49152,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 553,
+      "totalSearch": 553,
+      "totalThumbs": 553,
+      "totalCrawls": 39,
+      "totalDownloads": 62,
+      "totalCleaned": 8,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 214.43,
+    "iso": "2026-12-28T03:36:08.331Z",
+    "proc": {
+      "ws_mb": 236.81,
+      "priv_mb": 215.94,
+      "handles": 478,
+      "threads": 36,
+      "cpu_s": 11413.83,
+      "tcp_conns": 5
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798428972199,
+      "iso": "2026-12-28T03:36:12.199Z",
+      "catalog_db_bytes": 36846333952,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562692814,
+      "logs_bytes": 0,
+      "downloads_bytes": 40960,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 595,
+      "totalSearch": 595,
+      "totalThumbs": 595,
+      "totalCrawls": 42,
+      "totalDownloads": 67,
+      "totalCleaned": 11,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 229.47,
+    "iso": "2026-12-28T03:51:10.866Z",
+    "proc": {
+      "ws_mb": 240.64,
+      "priv_mb": 219.08,
+      "handles": 481,
+      "threads": 38,
+      "cpu_s": 12209.97,
+      "tcp_conns": 7
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798429872993,
+      "iso": "2026-12-28T03:51:12.993Z",
+      "catalog_db_bytes": 36878041088,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562693681,
+      "logs_bytes": 0,
+      "downloads_bytes": 40960,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 637,
+      "totalSearch": 637,
+      "totalThumbs": 637,
+      "totalCrawls": 44,
+      "totalDownloads": 71,
+      "totalCleaned": 13,
+      "errors": 1
+    }
+  },
+  {
+    "elapsed_min": 244.45,
+    "iso": "2026-12-28T04:06:09.551Z",
+    "proc": {
+      "ws_mb": 237.64,
+      "priv_mb": 216.04,
+      "handles": 482,
+      "threads": 36,
+      "cpu_s": 12999.45,
+      "tcp_conns": 9
+    },
+    "worker": {
+      "count": 0,
+      "ws_mb": 0
+    },
+    "disk": {
+      "ts": 1798430771476,
+      "iso": "2026-12-28T04:06:11.476Z",
+      "catalog_db_bytes": 36911828992,
+      "catalog_wal_bytes": 536870912,
+      "catalog_shm_bytes": 6225920,
+      "message_index_bytes": 2562695415,
+      "logs_bytes": 0,
+      "downloads_bytes": 49152,
+      "cache_bytes": 0,
+      "backups_bytes": 0,
+      "staging_bytes": 0
+    },
+    "totals": {
+      "totalBrowse": 679,
+      "totalSearch": 679,
+      "totalThumbs": 679,
+      "totalCrawls": 47,
+      "totalDownloads": 76,
+      "totalCleaned": 15,
+      "errors": 1
+    }
+  }
+]

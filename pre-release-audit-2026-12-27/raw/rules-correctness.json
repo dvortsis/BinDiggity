@@ -1,0 +1,188 @@
+{
+  "ts": "2026-12-27T23:09:44.635Z",
+  "cases": {
+    "case1_hide": {
+      "create_status": 200,
+      "visible_in_browse": false,
+      "export_nzb": {
+        "status": 200,
+        "ok": true
+      },
+      "get_file": {
+        "status": 403,
+        "ok": false
+      }
+    },
+    "case2_block_no_autodel": {
+      "create_status": 200,
+      "visible_in_browse": false,
+      "export_nzb": {
+        "status": 403,
+        "ok": false
+      },
+      "get_file": {
+        "status": 403,
+        "ok": false
+      }
+    },
+    "case3_hide_block_protect": {
+      "visible_in_browse": false,
+      "export_nzb": {
+        "status": 403,
+        "ok": false
+      },
+      "purge_metadata_status": 403,
+      "purge_metadata_body": {
+        "error": "forbidden",
+        "message": "authentication or authorization denied: file 2 is protected from purge"
+      }
+    },
+    "case4_block_predicate_with_exception": {
+      "rule_id": 1,
+      "visible_in_browse": true,
+      "export_nzb": {
+        "status": 200,
+        "ok": true
+      }
+    },
+    "case5_live_count_vs_exception": {
+      "plan_count_status": 200,
+      "plan_count_data": {
+        "affected_files": 1,
+        "local_copies_bytes": 0,
+        "local_copies_count": 0,
+        "protected_copies": 0
+      },
+      "raw_sql_match": 1,
+      "note": "RuleBuilder sends predicates WITHOUT draft.exceptions and with hardcoded action:'hide'"
+    },
+    "case6_source_observation_in_set": {
+      "create_status": 200,
+      "set_id": "1",
+      "file_id": "198",
+      "location_id": "258",
+      "visible_in_browse": false,
+      "still_in_eligible_members": true
+    },
+    "case7_auto_delete_alone": {
+      "create_status": 200,
+      "create_body": {
+        "meta": {
+          "catalog_revision": 11,
+          "policy_generation": 17,
+          "semantic_version": 1
+        },
+        "rule": {
+          "axis": "auto_delete",
+          "enabled": true,
+          "predicate_json": null,
+          "rule_id": 1,
+          "rule_revision": 1,
+          "target_id": 3,
+          "target_kind": "logical_file"
+        }
+      },
+      "visible_in_browse": true,
+      "get_file_ok": true
+    },
+    "case8_single_rule_flat_depth": {
+      "payload_bytes": 71273,
+      "save_status": 400,
+      "save_body": {
+        "error": "invalid_request",
+        "message": "predicate rule exceeds 64 KiB"
+      },
+      "query_after_status": 200,
+      "query_after_body": {
+        "items": 25
+      }
+    },
+    "case9_structural_hide_with_exception": {
+      "rule_id": 1,
+      "exception_add_status": 200,
+      "exception_add_body": {
+        "exception": {
+          "created_at_utc": 1798412986,
+          "exception_id": 1,
+          "rule_id": 1,
+          "target_id": 1,
+          "target_kind": "real_set"
+        },
+        "meta": {
+          "catalog_revision": 11,
+          "policy_generation": 20,
+          "semantic_version": 1
+        }
+      }
+    },
+    "case10_or_archives_nzb": {
+      "save_status": 200,
+      "archives_items_visible": 0,
+      "nzb_items_visible": 0
+    },
+    "case11_block_keeps_local_copy_when_switch_off": {
+      "download_status": 201,
+      "copies_before": 0,
+      "copies_after": 0
+    },
+    "case12_switches_default": {
+      "switches": [
+        {
+          "enabled": false,
+          "switch_key": "auto_backup",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": true,
+          "switch_key": "auto_backup_cleanup",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": false,
+          "switch_key": "auto_backup_full",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": true,
+          "switch_key": "auto_crawl",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": false,
+          "switch_key": "auto_delete_on_block",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": false,
+          "switch_key": "auto_extract",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": false,
+          "switch_key": "auto_maintenance",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": true,
+          "switch_key": "auto_prefetch",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": false,
+          "switch_key": "offline_mode",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": true,
+          "switch_key": "optional_automation",
+          "updated_at_utc": 1798412223
+        },
+        {
+          "enabled": false,
+          "switch_key": "pause_all",
+          "updated_at_utc": 1798412223
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "dir": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-prerelease-audit\\io-load",
+  "workers": 10,
+  "worker_mb": 128,
+  "probe_mb": 128,
+  "read_ratio": 0.3,
+  "fsync_every": 1,
+  "sleep_ms": 0.0,
+  "baseline": {
+    "rand_read_p50_ms": 0.006,
+    "rand_read_p95_ms": 0.018,
+    "rand_read_max_ms": 0.046,
+    "write_fsync_p50_ms": 1.157,
+    "write_fsync_p95_ms": 1.322,
+    "write_fsync_max_ms": 1.508
+  },
+  "stressed": {
+    "rand_read_p50_ms": 0.006,
+    "rand_read_p95_ms": 0.021,
+    "rand_read_max_ms": 0.054,
+    "write_fsync_p50_ms": 4.556,
+    "write_fsync_p95_ms": 7.015,
+    "write_fsync_max_ms": 7.92
+  }
+}

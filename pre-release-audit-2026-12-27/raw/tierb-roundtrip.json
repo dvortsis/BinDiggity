@@ -1,0 +1,23 @@
+{
+  "receipt": {
+    "blake3_hex": "346bd52215d7ac5923026d5140fd489d5cdb6075dd55cb83457204a7ee2d91e3",
+    "byte_size": 18067456,
+    "created_at_utc": 1798413039,
+    "file_present": true,
+    "origin": "manual",
+    "receipt_id": 1,
+    "rel_path": "catalog-tier-b-1798413039-37b247f5.sqlite",
+    "schema_version": 22,
+    "tier": "tier_b"
+  },
+  "backup_file": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-prerelease-audit\\roots\\work-tierb-roundtrip\\backups\\catalog-tier-b-1798413039-37b247f5.sqlite",
+  "restore": {
+    "ok": true,
+    "returncode": 0,
+    "ms": 156.4,
+    "stdout": "Restored catalog revision 17 (18067456 bytes, BLAKE3 346bd52215d7ac5923026d5140fd489d5cdb6075dd55cb83457204a7ee2d91e3).\nThe replaced catalog was kept in backups/replaced-catalog-1798413057-ba1a387c-a731-413a-8d7b-156afdfd40ae under the data root.",
+    "stderr": "",
+    "integrity": "ok",
+    "files": 9386
+  }
+}

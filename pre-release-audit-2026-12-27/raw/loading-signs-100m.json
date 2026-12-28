@@ -1,0 +1,461 @@
+{
+  "ts": "2026-12-27T23:34:50.025Z",
+  "checks": {
+    "abort_replaced_load": {
+      "first_outcome": "AbortError",
+      "second": {
+        "status": 200,
+        "ms": 250.93
+      }
+    },
+    "ui_search_loading_trace": {
+      "found": true,
+      "samples": [
+        {
+          "t": 2,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 165,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 319,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 475,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 628,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 782,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 937,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 1093,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 1248,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 1403,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 1559,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 1715,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 1870,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 2025,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 2181,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 2337,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 2495,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 2651,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 2804,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 2961,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 3118,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 3271,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 3426,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 3581,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 3737,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 3889,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 4050,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 4205,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 4359,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        },
+        {
+          "t": 4514,
+          "skel": 0,
+          "ariaBusy": 0,
+          "working": "",
+          "plusCounts": [],
+          "approxCounts": [
+            "~6.6M",
+            "~2M",
+            "~2.5M",
+            "~3M",
+            "~6.6M"
+          ]
+        }
+      ]
+    },
+    "after_settle": {
+      "skeletons_stuck": 0,
+      "aria_busy_stuck": 0,
+      "working_elements": [
+        "Counting…\n11 s",
+        "11 s"
+      ],
+      "tray_rows": []
+    },
+    "delayed_counts_api": {
+      "summary": {
+        "status": 200,
+        "ms": 2017.77,
+        "pending": true,
+        "total_distinct": 6586989,
+        "total_is_exact": false
+      },
+      "facets": {
+        "status": 200,
+        "ms": 1913.73,
+        "pending": true,
+        "total_matching": 0
+      }
+    }
+  }
+}

@@ -1,0 +1,478 @@
+{
+  "ts": "2026-12-27T22:59:18.663Z",
+  "upgrades": {
+    "v18": {
+      "name": "v18",
+      "startup_health_ms": 408.73,
+      "before": {
+        "ver": 18,
+        "nzbInArch": 1552,
+        "nzbInNzb": 0,
+        "totalFiles": 9386,
+        "totalArts": 50000,
+        "rules": [
+          [
+            1,
+            "hide",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}}",
+            1
+          ],
+          [
+            2,
+            "protect",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+            1
+          ]
+        ]
+      },
+      "after": {
+        "ver": 22,
+        "nzbInArch": 0,
+        "nzbInNzb": 1552,
+        "totalFiles": 9386,
+        "totalArts": 50000,
+        "rules": [
+          [
+            1,
+            "hide",
+            "predicate",
+            "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}",
+            1
+          ],
+          [
+            2,
+            "protect",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+            1
+          ]
+        ]
+      },
+      "nzb_migration": {
+        "finished": true,
+        "elapsed_ms": 4102.44,
+        "remaining": 0
+      },
+      "integrity": "ok",
+      "groups_count": 6,
+      "group_file_counts_by_kind": [
+        [
+          0,
+          3295
+        ],
+        [
+          1,
+          1059
+        ],
+        [
+          2,
+          1248
+        ],
+        [
+          3,
+          2232
+        ],
+        [
+          4,
+          1552
+        ]
+      ],
+      "actual_files_by_type": [
+        [
+          "archives",
+          1248
+        ],
+        [
+          "nzb",
+          1552
+        ],
+        [
+          "photos",
+          3295
+        ],
+        [
+          "unidentified",
+          2232
+        ],
+        [
+          "videos",
+          1059
+        ]
+      ],
+      "api_nzb_status": 422,
+      "api_nzb_total": null,
+      "api_nzb_items": null,
+      "api_policies_after": [
+        {
+          "axis": "hide",
+          "enabled": true,
+          "predicate_json": "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}",
+          "rule_id": 1,
+          "rule_revision": 1,
+          "target_id": null,
+          "target_kind": "predicate"
+        },
+        {
+          "axis": "protect",
+          "enabled": true,
+          "predicate_json": "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+          "rule_id": 2,
+          "rule_revision": 1,
+          "target_id": null,
+          "target_kind": "predicate"
+        }
+      ]
+    },
+    "v20": {
+      "name": "v20",
+      "startup_health_ms": 306.27,
+      "before": {
+        "ver": 20,
+        "nzbInArch": 1552,
+        "nzbInNzb": 0,
+        "totalFiles": 9386,
+        "totalArts": 50000,
+        "rules": [
+          [
+            1,
+            "hide",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}}",
+            1
+          ],
+          [
+            2,
+            "protect",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+            1
+          ]
+        ]
+      },
+      "after": {
+        "ver": 22,
+        "nzbInArch": 0,
+        "nzbInNzb": 1552,
+        "totalFiles": 9386,
+        "totalArts": 50000,
+        "rules": [
+          [
+            1,
+            "hide",
+            "predicate",
+            "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}",
+            1
+          ],
+          [
+            2,
+            "protect",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+            1
+          ]
+        ]
+      },
+      "nzb_migration": {
+        "finished": true,
+        "elapsed_ms": 6281.76,
+        "remaining": 0
+      },
+      "integrity": "ok",
+      "groups_count": 6,
+      "group_file_counts_by_kind": [
+        [
+          0,
+          3295
+        ],
+        [
+          1,
+          1059
+        ],
+        [
+          2,
+          1248
+        ],
+        [
+          3,
+          2232
+        ],
+        [
+          4,
+          1552
+        ]
+      ],
+      "actual_files_by_type": [
+        [
+          "archives",
+          1248
+        ],
+        [
+          "nzb",
+          1552
+        ],
+        [
+          "photos",
+          3295
+        ],
+        [
+          "unidentified",
+          2232
+        ],
+        [
+          "videos",
+          1059
+        ]
+      ],
+      "api_nzb_status": 422,
+      "api_nzb_total": null,
+      "api_nzb_items": null,
+      "api_policies_after": [
+        {
+          "axis": "hide",
+          "enabled": true,
+          "predicate_json": "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}",
+          "rule_id": 1,
+          "rule_revision": 1,
+          "target_id": null,
+          "target_kind": "predicate"
+        },
+        {
+          "axis": "protect",
+          "enabled": true,
+          "predicate_json": "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+          "rule_id": 2,
+          "rule_revision": 1,
+          "target_id": null,
+          "target_kind": "predicate"
+        }
+      ]
+    },
+    "v21-large": {
+      "name": "v21-large",
+      "startup_health_ms": 199.06,
+      "before": {
+        "ver": 21,
+        "nzbInArch": 150052,
+        "nzbInNzb": 0,
+        "totalFiles": 925136,
+        "totalArts": 5000000,
+        "rules": [
+          [
+            1,
+            "hide",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}}",
+            1
+          ],
+          [
+            2,
+            "protect",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+            1
+          ]
+        ]
+      },
+      "after": {
+        "ver": 22,
+        "nzbInArch": 19793,
+        "nzbInNzb": 130259,
+        "totalFiles": 925136,
+        "totalArts": 5000000,
+        "rules": [
+          [
+            1,
+            "hide",
+            "predicate",
+            "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}",
+            1
+          ],
+          [
+            2,
+            "protect",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+            1
+          ]
+        ]
+      },
+      "nzb_migration": {
+        "finished": false,
+        "elapsed_ms": 300608.09,
+        "remaining": 20217
+      },
+      "integrity": "ok",
+      "groups_count": 6,
+      "group_file_counts_by_kind": [
+        [
+          0,
+          325045
+        ],
+        [
+          1,
+          100059
+        ],
+        [
+          2,
+          130895
+        ],
+        [
+          3,
+          224982
+        ],
+        [
+          4,
+          144155
+        ]
+      ],
+      "actual_files_by_type": [
+        [
+          "archives",
+          130895
+        ],
+        [
+          "nzb",
+          144155
+        ],
+        [
+          "photos",
+          325045
+        ],
+        [
+          "unidentified",
+          224982
+        ],
+        [
+          "videos",
+          100059
+        ]
+      ],
+      "api_nzb_status": 422,
+      "api_nzb_total": null,
+      "api_nzb_items": null,
+      "api_policies_after": [
+        {
+          "axis": "hide",
+          "enabled": true,
+          "predicate_json": "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}",
+          "rule_id": 1,
+          "rule_revision": 1,
+          "target_id": null,
+          "target_kind": "predicate"
+        },
+        {
+          "axis": "protect",
+          "enabled": true,
+          "predicate_json": "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+          "rule_id": 2,
+          "rule_revision": 1,
+          "target_id": null,
+          "target_kind": "predicate"
+        }
+      ]
+    }
+  },
+  "interrupted_and_restore": {
+    "before": {
+      "ver": 21,
+      "nzbInArch": 150052,
+      "nzbInNzb": 0,
+      "totalFiles": 925136,
+      "totalArts": 5000000,
+      "rules": [
+        [
+          1,
+          "hide",
+          "predicate",
+          "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}}",
+          1
+        ],
+        [
+          2,
+          "protect",
+          "predicate",
+          "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+          1
+        ]
+      ]
+    },
+    "midCheck": {
+      "integrity": "ok",
+      "state": {
+        "ver": 22,
+        "nzbInArch": 149852,
+        "nzbInNzb": 200,
+        "totalFiles": 925136,
+        "totalArts": 5000000,
+        "rules": [
+          [
+            1,
+            "hide",
+            "predicate",
+            "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}",
+            1
+          ],
+          [
+            2,
+            "protect",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+            1
+          ]
+        ]
+      }
+    },
+    "afterRecovery": {
+      "nzb_migration": {
+        "finished": false,
+        "elapsed_ms": 180302.77,
+        "remaining": 56037
+      },
+      "after": {
+        "ver": 22,
+        "nzbInArch": 56037,
+        "nzbInNzb": 94015,
+        "totalFiles": 925136,
+        "totalArts": 5000000,
+        "rules": [
+          [
+            1,
+            "hide",
+            "predicate",
+            "{\"node\":\"or\",\"value\":[{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"archives\"}},{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"content_type\",\"value\":\"nzb\"}}]}",
+            1
+          ],
+          [
+            2,
+            "protect",
+            "predicate",
+            "{\"node\":\"leaf\",\"value\":{\"op\":\"eq\",\"field\":\"extension\",\"value\":\"nzb\"}}",
+            1
+          ]
+        ]
+      },
+      "integrity": "ok"
+    },
+    "backupReceipt": {
+      "status": 202,
+      "ms": 2012.85,
+      "data": {
+        "work": {
+          "done": 730857472,
+          "error": null,
+          "id": "1",
+          "kind": "back_up_catalog",
+          "label": "",
+          "result": null,
+          "started_at_utc": 1798413011,
+          "state": "running",
+          "stopping": false,
+          "total": 1764495360
+        }
+      }
+    },
+    "restoreResult": null
+  }
+}

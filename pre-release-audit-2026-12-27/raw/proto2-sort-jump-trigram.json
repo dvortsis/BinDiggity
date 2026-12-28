@@ -1,0 +1,97 @@
+{
+  "src_db": "C:\\Users\\dvort\\AppData\\Local\\Temp\\bindiggity-prerelease-audit\\roots\\root-100m\\catalog\\catalog.db",
+  "base_db_bytes": 36082335744,
+  "senders_table_rows": 5000,
+  "build_sec": {
+    "proto_fg_size": 23.25,
+    "proto_fg_name": 37.49,
+    "proto_fts_trigram_1m": 17.4
+  },
+  "size_method": "dbstat_or_page_count_delta",
+  "size_overhead": {
+    "proto_fg_size_bytes": 324190208,
+    "proto_fg_size_pct": 0.9,
+    "proto_fg_name_bytes": 700796928,
+    "proto_fg_name_pct": 1.94,
+    "proto_fts_trigram_1m_bytes": 390582272
+  },
+  "benchmarks": {
+    "sort_size_small_group_before": {
+      "n": 3,
+      "median_ms": 2501.318,
+      "p95_ms": 2591.361,
+      "worst_ms": 2591.361,
+      "samples_ms": [
+        2591.361,
+        2501.318,
+        2494.911
+      ]
+    },
+    "sort_size_small_group_after": {
+      "n": 3,
+      "median_ms": 0.071,
+      "p95_ms": 1.109,
+      "worst_ms": 1.109,
+      "samples_ms": [
+        1.109,
+        0.071,
+        0.048
+      ]
+    },
+    "jump_letter_m_massive_before": {
+      "n": 3,
+      "median_ms": 0.085,
+      "p95_ms": 0.276,
+      "worst_ms": 0.276,
+      "samples_ms": [
+        0.276,
+        0.085,
+        0.075
+      ]
+    },
+    "jump_letter_m_massive_after": {
+      "n": 3,
+      "median_ms": 0.086,
+      "p95_ms": 0.911,
+      "worst_ms": 0.911,
+      "samples_ms": [
+        0.911,
+        0.086,
+        0.053
+      ]
+    },
+    "jump_to_date_existing_idx": {
+      "n": 3,
+      "median_ms": 0.086,
+      "p95_ms": 0.182,
+      "worst_ms": 0.182,
+      "samples_ms": [
+        0.182,
+        0.086,
+        0.074
+      ]
+    },
+    "substring_instr_1m": {
+      "n": 3,
+      "median_ms": 264.139,
+      "p95_ms": 4952.093,
+      "worst_ms": 4952.093,
+      "samples_ms": [
+        4952.093,
+        263.605,
+        264.139
+      ]
+    },
+    "substring_trigram_1m": {
+      "n": 3,
+      "median_ms": 0.176,
+      "p95_ms": 14.008,
+      "worst_ms": 14.008,
+      "samples_ms": [
+        14.008,
+        0.176,
+        0.085
+      ]
+    }
+  }
+}
