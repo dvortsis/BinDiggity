@@ -9,7 +9,7 @@ use super::schedule::{
 };
 use super::{JobStore, persistence};
 use bindiggity_contracts::{ContractError, GroupId, JobId, ProviderEndpointId};
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -202,52 +202,20 @@ impl JobStore<'_> {
         groups_at_once: usize,
         held: &[JobId],
     ) -> Result<Vec<JobId>, ContractError> {
-        let order = ScheduleStore(self.0).load_group_crawls()?.order;
         let reader = self.0.checkout_reader()?;
-        let mut stmt = reader
-            .prepare(
-                "SELECT job_id, priority, state='running',
-                        CAST(json_extract(payload_json,'$.group_id') AS INTEGER)
-                 FROM durable_jobs WHERE state IN ('queued','running') AND kind='header_crawl'
-                 ORDER BY job_id",
-            )
-            .map_err(persistence)?;
-        let crawls: Vec<(JobId, i64, bool, Option<GroupId>)> = stmt
-            .query_map([], |r| {
-                let group = r.get::<_, Option<i64>>(3)?.map(GroupId);
-                Ok((JobId(r.get(0)?), r.get(1)?, r.get(2)?, group))
-            })
-            .and_then(|rows| rows.collect())
-            .map_err(persistence)?;
-        let running = crawls.iter().filter(|crawl| crawl.2);
-        let mut groups: BTreeSet<_> = running.map(|crawl| crawl.3).collect();
-        let mut waiting: Vec<_> = crawls
-            .into_iter()
-            .filter(|(id, _, running, _)| !running && !held.contains(id))
-            .collect();
-        // The order in which they are claimed.
-        waiting.sort_by_key(|&(id, priority, _, group)| {
-            let rank = group.map_or(usize::MAX, |group| rank(&order, group));
-            (std::cmp::Reverse(priority), rank, id)
-        });
-        let mut without = Vec::new();
-        for (id, _, _, group) in waiting {
-            if groups.len() >= groups_at_once || !groups.insert(group) {
-                without.push(id);
-            }
-        }
+        let (_, without) = first_in_order(&reader, held, Some(groups_at_once))?;
         Ok(without)
     }
 }
 
-/// Of the crawls that wait with this priority, the one whose newsgroup comes first.
+/// Select the next crawl and report those outside the parallelism limit. Claims use the
+/// writer transaction so that new arrivals and reorders cannot bypass the slot check.
 pub(super) fn first_in_order(
-    tx: &Transaction<'_>,
-    picked: i64,
-    priority: i64,
-    busy: &[JobId],
-) -> Result<i64, ContractError> {
-    let saved: Option<String> = tx
+    conn: &Connection,
+    held: &[JobId],
+    places: Option<usize>,
+) -> Result<(Option<JobId>, Vec<JobId>), ContractError> {
+    let saved: Option<String> = conn
         .query_row(
             "SELECT effective_value_json FROM settings WHERE key=?1",
             [GROUP_CRAWL_KEY],
@@ -255,36 +223,47 @@ pub(super) fn first_in_order(
         )
         .optional()
         .map_err(persistence)?;
-    let order = match saved {
-        Some(json) => {
-            serde_json::from_str::<GroupCrawls>(&json)
-                .map_err(persistence)?
-                .order
+    let crawls = saved
+        .as_deref()
+        .map(serde_json::from_str::<GroupCrawls>)
+        .transpose()
+        .map_err(persistence)?
+        .unwrap_or_default();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT job_id, state='running', CAST(json_extract(payload_json,'$.group_id') AS INTEGER)
+             FROM durable_jobs WHERE state IN ('queued','running') AND kind='header_crawl'
+             ORDER BY {}",
+            super::queue::QUEUE_ORDER
+        ))
+        .map_err(persistence)?;
+    let mut groups = BTreeSet::new();
+    let mut waiting = Vec::new();
+    let mut rows = stmt.query([]).map_err(persistence)?;
+    while let Some(row) = rows.next().map_err(persistence)? {
+        let id = JobId(row.get(0).map_err(persistence)?);
+        let group = row
+            .get::<_, Option<i64>>(2)
+            .map_err(persistence)?
+            .map(GroupId);
+        if row.get::<_, bool>(1).map_err(persistence)? {
+            groups.insert(group);
+        } else if !held.contains(&id) {
+            waiting.push((id, group));
         }
-        None => return Ok(picked),
-    };
-    if order.is_empty() {
-        return Ok(picked);
     }
-    let mut stmt = tx
-        .prepare(
-            "SELECT job_id, CAST(json_extract(payload_json,'$.group_id') AS INTEGER)
-             FROM durable_jobs
-             WHERE state='queued' AND kind='header_crawl' AND priority=?1 ORDER BY job_id",
-        )
-        .map_err(persistence)?;
-    let waiting = stmt
-        .query_map([priority], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
-        })
-        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-        .map_err(persistence)?;
-    Ok(waiting
-        .into_iter()
-        .filter(|(job, _)| busy.iter().all(|id| id.get() != *job))
-        // The first of equals, which is the oldest.
-        .min_by_key(|(_, group)| group.map_or(usize::MAX, |id| rank(&order, GroupId(id))))
-        .map_or(picked, |(job, _)| job))
+    // Stable: within a group and among unlisted groups keep priority, queue rank and job ID.
+    waiting.sort_by_cached_key(|&(_, group)| group.map_or(usize::MAX, |g| crawls.rank(g)));
+    let mut first = None;
+    let mut without = Vec::new();
+    for (id, group) in waiting {
+        if places.is_some_and(|limit| groups.len() >= limit || !groups.insert(group)) {
+            without.push(id);
+        } else {
+            first.get_or_insert(id);
+        }
+    }
+    Ok((first, without))
 }
 
 #[cfg(test)]
@@ -382,6 +361,58 @@ mod tests {
         assert_eq!(without, [second, third]);
         let without = store.crawls_without_a_place(1, &[]).unwrap();
         assert_eq!(without, [second, third, other]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ranked_crawls_get_the_next_free_place_before_higher_priority_jobs() {
+        use crate::jobs::JobKind::HeaderCrawl;
+        let dir = std::env::temp_dir().join(format!("bd-ranked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::catalog::SqliteCatalog::open(&dir).unwrap();
+        let store = JobStore(&db);
+        let groups = ["alt.test", "alt.test.two"].map(|name| {
+            db.ensure_provider_group_epoch("p", "news.example.net", 563, name)
+                .unwrap()
+                .1
+        });
+        assert_eq!(groups, [A, B]);
+        let add = |group: GroupId, priority| {
+            let payload = serde_json::json!({"group_id":group,"group_name":"alt.test"});
+            store
+                .enqueue_with_priority(HeaderCrawl, &payload.to_string(), None, 1, priority)
+                .unwrap()
+        };
+        let b = add(B, 10);
+        let a = add(A, 0);
+        assert_eq!(store.crawls_without_a_place(1, &[]).unwrap(), [a]);
+        ScheduleStore(&db)
+            .save_group_crawls(&GroupCrawls {
+                order: vec![A, B],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.crawls_without_a_place(1, &[]).unwrap(), [b]);
+        assert!(store.crawls_without_a_place(1, &[a]).unwrap().is_empty());
+        let claim = |places, held: &[JobId]| {
+            store
+                .claim_with_crawl_limit(&[HeaderCrawl], held, places)
+                .unwrap()
+                .map(|j| j.job_id)
+        };
+        assert_eq!(claim(1, &[]), Some(a));
+        let next = add(A, -1);
+        assert_eq!(claim(1, &[]), None);
+        assert!(store.complete(a).unwrap());
+        assert_eq!(claim(1, &[]), Some(next));
+        assert_eq!(claim(2, &[]), Some(b));
+        assert!(store.complete(next).unwrap());
+        assert!(store.complete(b).unwrap());
+        let b = add(B, 10);
+        let a = add(A, 0);
+        assert_eq!(claim(1, &[a]), Some(b));
+        assert_eq!(store.claim_next().unwrap().unwrap().job_id, a);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

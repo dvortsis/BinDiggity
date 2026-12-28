@@ -386,7 +386,7 @@ impl<'a> JobStore<'a> {
     }
 
     pub fn claim_next(&self) -> Result<Option<DurableJob>, ContractError> {
-        self.claim_next_matching(None, &[])
+        self.claim_next_matching(None, &[], None)
     }
 
     pub fn claim_next_of_kind(&self, kind: JobKind) -> Result<Option<DurableJob>, ContractError> {
@@ -410,13 +410,27 @@ impl<'a> JobStore<'a> {
         if kinds.is_empty() {
             return Ok(None);
         }
-        self.claim_next_matching(Some(kinds), busy)
+        self.claim_next_matching(Some(kinds), busy, None)
+    }
+
+    /// Apply the worker's group limit in the same transaction as the claim.
+    pub fn claim_with_crawl_limit(
+        &self,
+        kinds: &[JobKind],
+        busy: &[JobId],
+        places: usize,
+    ) -> Result<Option<DurableJob>, ContractError> {
+        if kinds.is_empty() {
+            return Ok(None);
+        }
+        self.claim_next_matching(Some(kinds), busy, Some(places))
     }
 
     fn claim_next_matching(
         &self,
         kinds: Option<&[JobKind]>,
         busy: &[JobId],
+        places: Option<usize>,
     ) -> Result<Option<DurableJob>, ContractError> {
         let mut handle = self.0.lock()?;
         let tx = handle
@@ -428,8 +442,7 @@ impl<'a> JobStore<'a> {
             .iter()
             .map(|kind| kind.as_str())
             .collect();
-        let mut sql =
-            String::from("SELECT job_id,kind,priority FROM durable_jobs WHERE state='queued'");
+        let mut sql = String::from("SELECT job_id FROM durable_jobs WHERE state='queued'");
         names.sort_unstable();
         names.dedup();
         if !names.is_empty() {
@@ -442,19 +455,23 @@ impl<'a> JobStore<'a> {
             let ids: Vec<_> = busy.iter().map(|id| id.get().to_string()).collect();
             sql.push_str(&format!(" AND job_id NOT IN ({})", ids.join(",")));
         }
+        // Only the first eligible crawl competes against other kinds on its own priority.
+        if kinds.is_none_or(|k| k.contains(&JobKind::HeaderCrawl)) {
+            let (first, _) = group_crawl::first_in_order(&tx, busy, places)?;
+            sql.push_str(" AND (kind != 'header_crawl'");
+            if let Some(id) = first {
+                sql.push_str(&format!(" OR job_id = {}", id.get()));
+            }
+            sql.push(')');
+        }
         sql.push_str(&format!(" ORDER BY {} LIMIT 1", queue::QUEUE_ORDER));
-        let next: Option<(i64, String, i64)> = tx
-            .query_row(&sql, rusqlite::params_from_iter(names), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
+        let next: Option<i64> = tx
+            .query_row(&sql, rusqlite::params_from_iter(names), |row| row.get(0))
             .optional()
             .map_err(persistence)?;
-        let Some((mut job_id, kind, priority)) = next else {
+        let Some(job_id) = next else {
             return Ok(None);
         };
-        if kind == JobKind::HeaderCrawl.as_str() {
-            job_id = group_crawl::first_in_order(&tx, job_id, priority, busy)?;
-        }
         tx.execute(
             "UPDATE durable_jobs
              SET state='running', attempts=attempts+1, failure_class=NULL, last_error=NULL,

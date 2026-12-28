@@ -1516,7 +1516,10 @@ describe("keyboard-first workspace", () => {
   it("navigates by Alt+number and palette, changes skins, and dismisses with Escape", async () => {
     stubDialog();
     const {root} = await setupPhase5Workspace();
-    for (const [i, label] of ["Home", "Discover", "Groups", "Saved views", "Queue", "Downloads", "Rules", "Settings"].entries()) {
+    const operations = root.querySelectorAll("nav .rail-group")[1];
+    expect([...operations.querySelectorAll("button")].map(button => button.getAttribute("aria-label")))
+      .toEqual(["Groups", "Queue", "Downloads", "Jobs"]);
+    for (const [i, label] of ["Home", "Discover", "Saved views", "Groups", "Queue", "Downloads", "Rules", "Settings"].entries()) {
       keypress(String(i + 1), document, {altKey: true});
       await flushAsync();
       expect(root.querySelector('nav [aria-current="page"]')?.getAttribute("aria-label")).toBe(label);

@@ -126,7 +126,7 @@ function auditControls(scope: Element) {
   }
 }
 
-const sections = ["Home", "Discover", "Groups", "Saved views", "Queue", "Downloads", "Rules", "Settings"];
+const sections = ["Home", "Discover", "Saved views", "Groups", "Queue", "Downloads", "Rules", "Settings"];
 const librarySections = ["Photos", "Videos", "Archives", "NZB"];
 const pageTitles: Record<string, string> = { Rules: "Rules & review" };
 const subtabs: Record<string, string[]> = {

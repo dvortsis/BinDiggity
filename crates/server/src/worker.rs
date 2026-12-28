@@ -891,9 +891,6 @@ impl JobRunner {
             if !quiet && !coordinator.is_offline()? {
                 if providers > 0 {
                     runnable_kinds.push(JobKind::HeaderCrawl);
-                    let places = schedule.groups_at_once;
-                    let waiting = JobStore(&catalog).crawls_without_a_place(places, &busy)?;
-                    busy.extend(waiting);
                 }
                 let queue = JobStore(&catalog).queue_settings()?;
                 let profile = coordinator.get_profile()?.1;
@@ -905,7 +902,11 @@ impl JobRunner {
                     runnable_kinds.push(JobKind::FileDownload);
                 }
             }
-            let claimed = JobStore(&catalog).claim_next_excluding(&runnable_kinds, &busy)?;
+            let claimed = JobStore(&catalog).claim_with_crawl_limit(
+                &runnable_kinds,
+                &busy,
+                schedule.groups_at_once,
+            )?;
             // Before the lock is free, or `hold` would find nothing to wait for.
             if let Some(job) = &claimed {
                 runner.active().insert(job.job_id, job.kind);

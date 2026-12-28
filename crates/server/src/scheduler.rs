@@ -578,7 +578,9 @@ impl Scheduler {
                 reading_older.insert(turn.group_id);
             }
         }
-        turns.sort_by_key(|turn| (turn.kind, turn.rank, turn.since));
+        // A manual Start goes first. Otherwise explicit order wins even when the
+        // earlier group is continuing history and a later one has new posts.
+        turns.sort_by_key(|turn| (turn.kind != Due::Started, turn.rank, turn.kind, turn.since));
         let mut queued = 0;
         for turn in turns {
             let group_id = turn.group_id;
@@ -1144,7 +1146,7 @@ mod tests {
             f.pass(seconds);
             assert_eq!(f.open(), [(group, true)], "turn {turn}");
         }
-        // With an order the first one goes on, and the other reads its new posts in between.
+        // With an order the first one goes on while it has work due.
         f.change_groups(|crawls| crawls.order = vec![f.group, two]);
         f.finish_reading(Reached::More, 10);
         f.pass(10);
@@ -1452,6 +1454,24 @@ mod tests {
         f.pass(100_015);
         assert!(!f.started());
         assert_eq!(f.scans().len(), 3);
+    }
+
+    #[test]
+    fn ranked_history_keeps_the_free_place_unless_someone_starts_another_group() {
+        let f = fixture();
+        f.set_limit(None);
+        f.set_places(1);
+        let two = f.follow("alt.binaries.two");
+        f.change_groups(|crawls| crawls.order = vec![f.group, two]);
+        f.pass(0);
+        assert_eq!(f.open(), [(f.group, true)]);
+        f.finish_reading(Reached::More, 1);
+        f.pass(1);
+        assert_eq!(f.open(), [(f.group, true)]);
+        f.finish_reading(Reached::More, 2);
+        f.change_groups(|crawls| crawls.start(two, [f.endpoint].into()));
+        f.pass(2);
+        assert_eq!(f.open(), [(two, false)]);
     }
 
     #[test]
