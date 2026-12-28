@@ -130,7 +130,8 @@ impl Plan {
         let key = self
             .files
             .key("set-list", &detail, self.meta.policy_generation);
-        let (ast, inputs) = self.sets();
+        let (ast, _) = self.sets();
+        let rules = self.files.rules.clone();
         let (search, branch) = (self.search_phrase.clone(), self.branch.clone());
         let files = self.size.files;
         let list = catalog
@@ -144,7 +145,9 @@ impl Plan {
                         branch: branch.as_ref(),
                         set_ids_only: true,
                         drive,
-                        ..inputs
+                        inline_predicate_rules: Some(rules.clone()),
+                        unbounded: true,
+                        ..Default::default()
                     },
                 )?;
                 db.prepare(&compiled.sql)

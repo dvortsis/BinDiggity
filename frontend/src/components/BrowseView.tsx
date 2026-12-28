@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { errorText, isHandedOver, type ApiClient } from "../api";
-import type { ActionKind, AttributeKey, ContentType, DecimalId, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
+import type { ActionKind, AttributeKey, ContentType, DecimalId, FacetDimension, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { QueryControls, clearBrowseFilters, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
 import { countLabel, policyKey, totalLabel, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
@@ -31,6 +31,7 @@ import type { StartExport } from "./nzbExport";
 import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
 import { editableTarget, ignoreKey, openPopover, MODAL_SELECTOR } from "./interaction";
 import { Skeleton, useBriefly } from "./Skeleton";
+import { isHeld, ListJobNote, useJobOnPage, useListJob } from "./listJobs";
 import { groupingText, isNarrowed, readingText, useSince, Working, WorkingBar } from "./Working";
 import { SearchInstead } from "./SearchInstead";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
@@ -84,10 +85,14 @@ export interface BrowseViewProps {
   viewControlsSlot?: HTMLElement | null;
   /** Where the tabs and filters go, and whether they are icon menus. Without it they stand above the results. */
   toolbar?: ToolbarPlace;
+  /** Opens the page like this, for a job that made such a list. Another object starts anew. */
+  start?: ListStart;
   onSelectionChange?: (projection: "sets" | "files", ids: readonly DecimalId[]) => void;
   /** Leaves the page of a part of a list. */
   onBack?: () => void;
 }
+
+export interface ListStart { allTypes?: boolean; counts?: FacetDimension }
 
 /** Names a query for its selection, which another page size or grouping does not change. */
 export function selectionQueryKey({ levels: _, opened: __, ...query }: BrowseQuery) {
@@ -194,12 +199,18 @@ export function BrowseView(props: BrowseViewProps) {
   const undo = useUndoNotice();
   const [levels, setLevels] = useState(props.threadLevels ?? DEFAULT_THREAD_LEVELS);
   useEffect(() => { if (props.threadLevels) setLevels(props.threadLevels); }, [props.threadLevels]);
-  const [allTypes, setAllTypes] = useState(false);
+  const { start } = props;
+  const [allTypes, setAllTypes] = useState(!!start?.allTypes);
   const [{ size, collapse, rows }, setView] = useState(savedView);
   useEffect(() => {
     try { localStorage.setItem(VIEW_KEY, JSON.stringify({ size, collapse, rows })); } catch { /* Storage may be disabled. */ }
   }, [size, collapse, rows]);
-  const [categoriesOpen, setCategoriesOpen] = useState(false);
+  const [categoriesOpen, setCategoriesOpen] = useState(!!start?.counts);
+  const started = useRef(start);
+  if (started.current !== start) {
+    started.current = start;
+    if (start) { setAllTypes(!!start.allTypes); if (start.counts) setCategoriesOpen(true); }
+  }
   const [manifest, setManifest] = useState<FrozenManifest | null>(null);
   const merged = useRef<{ key: string; id: DecimalId } | null>(null);
   const { query, page, showContentTabs = true } = props;
@@ -232,7 +243,7 @@ export function BrowseView(props: BrowseViewProps) {
       categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
       collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />}
     <div {...panel}>
-      <CategoryFacetsPanel {...props} open={categoriesOpen} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
+      <CategoryFacetsPanel {...props} open={categoriesOpen} startDimension={start?.counts} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
       {/* The tree reads itself again when rules change, without starting anew. */}
       <Results key={(props.presentation === "threaded" ? "" : snapshot) + selectionScope} {...props} since={since} allTypes={allTypes} onAllTypesChange={setAllTypes}
         threadLevels={levels} onThreadLevelsChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }}
@@ -716,7 +727,10 @@ function Results(props: BrowseViewProps & {
   const last = result?.items.length ? first + result.items.length - 1 : 0;
   // What the server found so far can grow, and an empty list is only empty when all of it was searched.
   const searching = presentation !== "threaded" && !page.error && !outgoing && ((page.loading && !page.refreshing) || (!!result && !entries.length && !!result.pending));
-  const doing = presentation === "threaded" || page.error ? null : searching ? readingText(query, isGrouped(query))
+  const job = useListJob(presentation === "threaded" ? undefined : page.job);
+  useJobOnPage(JSON.stringify(query), presentation === "threaded" ? undefined : page.job);
+  const note = <ListJobNote id={job?.id} onAgain={page.retry} />;
+  const doing = presentation === "threaded" || page.error || isHeld(job) ? null : searching ? readingText(query, isGrouped(query))
     : page.refreshing ? "Reading the list again…" : !result?.pending || outgoing ? null
     : result.headings?.length ? groupingText(query) : isNarrowed(query) ? "Counting all matches…" : "Counting…";
   const total = result && totalLabel({ ...result, total_distinct: Math.max(result.total_distinct, last) }, query);
@@ -731,7 +745,7 @@ function Results(props: BrowseViewProps & {
     {(error || selectError || asideError) && <p role="alert">{error || selectError || asideError}</p>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
       onSelectBranch={(path, count, shown, on) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
-      snapshot={policyKey(result?.meta)} /> : searching ? <><div className="result-count"><Working since={props.since}>{doing}</Working></div><WaitingRows rows={presentation === "details"} label="" /></> : page.error ? <div className="browse-state">
+      snapshot={policyKey(result?.meta)} /> : searching ? <>{doing && <div className="result-count"><Working since={props.since}>{doing}</Working></div>}{note}{job?.state !== "cancelled" && <WaitingRows rows={presentation === "details"} label="" />}</> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="470" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
       result && !entries.length ? <div className="browse-state">
@@ -754,6 +768,7 @@ function Results(props: BrowseViewProps & {
           <button type="button" className="link-button" onClick={() => page.folds?.setAll(false)}>Open all groups</button></span></> :
         <span><strong>{result.items.length ? `${first.toLocaleString()}–${last.toLocaleString()}` : "0"}</strong>{total && ` of ${total}`} {total && result.total_distinct === 1 ? noun[0] : noun[1]}</span>}
         {doing && <Working since={props.since}>{doing}</Working>}</div>
+      {note}
       {!drawn ? <WaitingRows rows={presentation === "details"} label="" /> : presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
         <table className="data-table results-table" data-thumbnails={props.rows === "none" ? undefined : props.rows} aria-label="Browse results" aria-rowcount={entries.length + 1}>
           <colgroup>{COLUMNS.map(column => <col key={column.id} className={"col-" + column.id} />)}</colgroup>

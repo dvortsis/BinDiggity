@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { errorText, type ApiClient, type CategoryDeleteRequest } from "../api";
 import { MEDIA_GROUP_KEYS } from "../contracts";
-import type { ContentType, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope, ThreadPathSegment, ThreadSortBy } from "../contracts";
+import type { ContentType, DecimalId, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope, ThreadPathSegment, ThreadSortBy } from "../contracts";
 import { PillSelect } from "./PillSelect";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
 import { CategoryQuestionDialog, rulePayload, undoRules, useCategoryQuestions, type CategoryQuestion, type RuleTarget } from "./CategoryDialogs";
@@ -14,6 +14,7 @@ import { filesInGroup, plural, senderName, totalSize } from "./format";
 import { groupValueLabel, segments, withinGroup } from "./grouping";
 import { patternFact } from "./itemMenus";
 import { useLiveRefresh } from "./liveRefresh";
+import { isHeld, ListJobNote, useJobOnPage, useListJob } from "./listJobs";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { Skeleton } from "./Skeleton";
 import { groupingText, Working } from "./Working";
@@ -127,8 +128,9 @@ interface FacetProps {
   onStatus?: (message: string) => void; snapshot?: string; catalogTick?: number;
 }
 
-export function CategoryFacetsPanel({ open, ...props }: FacetProps & { open: boolean }) {
-  const [dimension, setDimension] = useState<FacetDimension>("sender");
+export function CategoryFacetsPanel({ open, startDimension, ...props }: FacetProps & { open: boolean; startDimension?: FacetDimension }) {
+  const [dimension, setDimension] = useState<FacetDimension>(startDimension ?? "sender");
+  useEffect(() => { if (startDimension) setDimension(startDimension); }, [startDimension]);
   const [order, setOrder] = useState<typeof ORDERS[number]["id"]>("most");
   const [draft, setDraft] = useState("");
   const [containing, setContaining] = useState("");
@@ -177,11 +179,13 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   const [error, setError] = useState("");
   const [attempt, retry] = useState(0);
   const reading = useRef<AbortSignal>(undefined);
-  const read = (count: number, signal = reading.current) => client.queryFacets({ ...JSON.parse(request), limit: count }, signal);
+  const read = (count: number, signal = reading.current, opens = false) => client.queryFacets({ ...JSON.parse(request), limit: count, opens }, signal);
+  const [job, setJob] = useState<DecimalId>();
   function show(result: FacetQueryResponse) {
     const next = named(result, dimension);
     setBuckets(next);
     setPending(!!result.pending);
+    setJob(result.pending ? result.job_id : undefined);
     setTotal(result.facets.find(group => group.dimension === dimension)?.total_values ?? next.length);
     setChecked(old => old.flatMap(bucket => next.find(b => b.value === bucket.value) ?? []));
   }
@@ -191,8 +195,9 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
     const signal = reading.current = stop.signal;
     setError("");
     const wait = async () => {
-      let result = await read(limit, signal);
+      let result = await read(limit, signal, true);
       for (let turn = 0; active && result.pending && !result.facets.length; turn++) {
+        setJob(result.job_id);
         await askAgain(turn);
         if (active) result = await read(limit, signal);
       }
@@ -236,10 +241,13 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   const sendersOf = (rows: FacetBucketDto[]) => dimension === "sender" ? rows.flatMap(row => row.value ?? []) : [];
   const most = Math.max(1, ...(buckets ?? []).map(bucket => bucket.file_count));
   const [one, many] = VALUES[dimension] ?? ["value", "values"];
+  const making = useListJob(job), held = isHeld(making);
+  useJobOnPage(request, job);
   const note = subjects ? { policyScopeNote: "The rule goes by the text, so it covers every subject that contains it." } : {};
   return <>
     {error ? <p role="alert">{error} <button onClick={() => retry(n => n + 1)}>Retry</button></p>
-      : !buckets ? <><p className="facet-total"><Working>Counting…</Working></p><Skeleton label="" rows={6} /></> : !buckets.length && <p>Nothing to count here.</p>}
+      : !buckets ? <>{!held && <p className="facet-total"><Working>Counting…</Working></p>}{making?.state !== "cancelled" && <Skeleton label="" rows={6} />}</> : !buckets.length && <p>Nothing to count here.</p>}
+    {!error && <ListJobNote id={making?.id} onAgain={() => retry(n => n + 1)} />}
     {!!checked.length && <div className="category-bar" role="group" aria-label="Selected categories">
       <strong>{checked.length} selected</strong>{(dimension !== "content_type" || checked.length === 1) &&
         <button title={limitToFilters ? "Narrow the current branch" : "Replace the current branch with the selected categories"} onClick={() => filter(checked, true)}>Filter selected</button>}
@@ -248,7 +256,7 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
         <label className="check-label"><input type="checkbox" checked={limitToFilters} onChange={e => setLimitToFilters(e.target.checked)} />
           Only files that also match my filters</label>}
     </div>}
-    {!!buckets?.length && <p className="facet-total">{pending ? <Working>{groupingText(query)}</Working> : plural(Math.max(total, buckets.length), one, many)}</p>}
+    {!!buckets?.length && <p className="facet-total">{pending && held ? "\u00a0" : pending ? <Working>{groupingText(query)}</Working> : plural(Math.max(total, buckets.length), one, many)}</p>}
     <ul className="facet-list">{buckets?.map(bucket => <li key={JSON.stringify(bucket.value)} style={{ "--share": bucket.file_count / most } as CSSProperties}>
       {bucket.predicate && <input type="checkbox" aria-label={"Select " + bucket.label} checked={checked.includes(bucket)}
         onChange={e => setChecked(e.target.checked ? [...checked, bucket] : checked.filter(b => b !== bucket))} />}

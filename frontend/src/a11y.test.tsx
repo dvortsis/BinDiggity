@@ -158,7 +158,8 @@ async function sectionPage(label: string) {
 }
 
 describe("PRD-011 / AID-037 workspace accessibility", () => {
-  it.each(sections)("names the controls in %s and its tabs", async section => {
+  // Jobs has no shortcut of its own.
+  it.each([...sections, "Jobs"])("names the controls in %s and its tabs", async section => {
     await mount();
     const main = await sectionPage(section);
     auditControls(host);

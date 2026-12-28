@@ -662,6 +662,30 @@ button.rule-joint:not(:disabled):hover { border-color: var(--accent); color: var
 }
 @container canvas (48rem <= width < 64rem) { .queue-figures > dl { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
+/* Lists that are being made and other long work: rows like those of the downloads, without a box to select them. */
+.job-list.work-list { grid-template-columns: 44px minmax(0, 1.4fr) minmax(12rem, 1fr) auto; }
+.work-list > .download-row > .job-error { grid-column: 2 / -1; }
+.work-list button svg, .list-job-note button svg { flex: none; }
+.jobs-page .setting-rows + .work-list { margin-block-start: var(--space-4); }
+.jobs-page .empty-note { margin-block-start: var(--space-4); }
+.jobs-page .setting-row > select { width: 25rem; }
+
+/* Above a list that is still being made: how far it is, or what it waits for. */
+.list-job-note { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2) var(--space-3); margin-block: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-soft); border-radius: var(--control-radius); background: var(--surface); animation: come-in .2s backwards; }
+.list-job-note > .job-progress { min-width: 0; max-width: 46rem; }
+.list-job-note > .job-progress > strong { color: var(--text); font-size: .9375rem; overflow-wrap: anywhere; }
+.list-job-note > [role="alert"] { grid-column: 1 / -1; margin: 0; }
+.list-job-note[data-state="running"] > .job-kind-icon { background: var(--accent-soft); color: var(--accent-soft-text); }
+@container canvas (width < 48rem) {
+  .job-list.work-list { grid-template-columns: 44px minmax(0, 1fr); }
+  .work-list > .download-row > .job-identity { grid-column: 2; }
+  .work-list > .download-row > .job-progress { justify-content: stretch; }
+  .list-job-note { grid-template-columns: 36px minmax(0, 1fr); }
+  .list-job-note > .job-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-start; }
+  .jobs-page .setting-row > select { width: 100%; }
+}
+
 /* Says what is being read or counted, and for how long. It comes a moment later, because most answers are there sooner. */
 .working { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--muted); font-size: .875rem; animation: come-in .2s .3s backwards; }
 .working-ring { flex: none; width: 14px; height: 14px; border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent); border-inline-end-color: var(--accent); border-radius: 50%; animation: spin 1.1s linear infinite; }

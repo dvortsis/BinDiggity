@@ -1,5 +1,5 @@
 import type { ApiClient } from "../api";
-import { MEDIA_GROUP_KEYS, type ContentType, type DecimalId, type GroupHeadingDto, type GroupedListOptions, type MediaGroupKey, type QueryResponse,
+import { MEDIA_GROUP_KEYS, type AttributeKey, type ContentType, type DecimalId, type GroupHeadingDto, type GroupedListOptions, type MediaGroupKey, type QueryResponse,
   type ThreadGroupKey, type ThreadLevelSpec, type ThreadPathSegment, type ThreadSortBy } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { formatDay, senderName } from "./format";
@@ -51,9 +51,14 @@ export function levelInstead(old: ThreadLevelSpec | undefined, key: ThreadGroupK
   return old && orderOf(old) !== orderOf(levelFor(old.key)) ? { ...level, sort_by: old.sort_by, direction: old.direction } : level;
 }
 
-/** Whether the list comes from the server in groups, or limited to some. */
+/** The orders in which the catalog keeps the files of a type. In any other one it has to put them first, which can take long. */
+const KEPT_ORDERS: readonly AttributeKey[] = ["size_bytes", "filename", "subject", "sender", "extension"];
+export function isKeptOrder({ sort_keys: [first, ...rest], content_type }: BrowseQuery["ast"]): boolean {
+  return !first || (!rest.length && (first.field === "post_date_utc" || (content_type !== "unidentified" && KEPT_ORDERS.includes(first.field))));
+}
+/** Whether the server makes the whole list before it gives a part of it: in groups, limited to some, or in an order of its own. */
 export function isGrouped({ ast, levels, within }: BrowseQuery): boolean {
-  return ast.projection === "files" && !!(levels?.length || within?.length);
+  return ast.projection === "files" && !!(levels?.length || within?.length || !isKeptOrder(ast));
 }
 export const segments = (within: readonly WithinGroup[] | undefined): ThreadPathSegment[] => (within ?? []).map(({ key, value, set_id }) => ({ key, value, set_id }));
 

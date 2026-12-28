@@ -14,6 +14,7 @@ mod failure_text;
 mod group_removal;
 mod grouping;
 mod library_api;
+mod list_jobs_api;
 mod passwords_api;
 mod playback_api;
 pub mod range;
@@ -285,6 +286,7 @@ async fn serve(
     let retention = retention::spawn(state.clone(), stopping.clone());
     let rejoin = rejoin::spawn(state.clone(), stopping.clone());
     let grouping = grouping::spawn(state.clone(), stopping.clone());
+    let list_jobs = tokio::spawn(list_jobs_api::report(state.clone(), stopping.clone()));
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async {
@@ -330,7 +332,7 @@ async fn serve(
     {
         tracing::warn!("scheduler did not stop within 2 s; exiting anyway");
     }
-    let daily_work = async { tokio::join!(automation, retention, rejoin, grouping) };
+    let daily_work = async { tokio::join!(automation, retention, rejoin, grouping, list_jobs) };
     if tokio::time::timeout(std::time::Duration::from_secs(5), daily_work)
         .await
         .is_err()

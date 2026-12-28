@@ -28,6 +28,9 @@ import type {
   CacheStatsDto,
   HandedOver,
   WorkDto,
+  ListJobsDto,
+  ListRequest,
+  WhenAnotherStarts,
   CategoryDeleteOutcomeDto,
   CategoryDeletePlanDto,
   CategoryPolicyPlanDto,
@@ -276,6 +279,33 @@ export class ApiClient {
     return this.request("DELETE", `/api/v1/work/${encodeURIComponent(id)}`);
   }
 
+  /** The long lists that the server makes, which go on when their page is left. */
+  getListJobs(): Promise<ListJobsDto> {
+    return this.request("GET", "/api/v1/list-jobs");
+  }
+
+  /** What opens the list of a job again. */
+  getListRequest(id: DecimalId): Promise<{ request: ListRequest | ThreadNodesRequest | FacetQueryRequest }> {
+    return this.request("GET", `/api/v1/list-jobs/${encodeURIComponent(id)}`);
+  }
+
+  runListJobNow(id: DecimalId): Promise<ListJobsDto> {
+    return this.request("POST", `/api/v1/list-jobs/${encodeURIComponent(id)}/run-now`, {});
+  }
+
+  cancelListJob(id: DecimalId): Promise<ListJobsDto> {
+    return this.request("POST", `/api/v1/list-jobs/${encodeURIComponent(id)}/cancel`, {});
+  }
+
+  /** Takes one job that has ended off the list, or all of them. */
+  clearListJobs(id?: DecimalId): Promise<ListJobsDto> {
+    return id === undefined ? this.request("POST", "/api/v1/list-jobs/clear", {}) : this.request("DELETE", `/api/v1/list-jobs/${encodeURIComponent(id)}`);
+  }
+
+  setWhenAnotherListStarts(when_another_starts: WhenAnotherStarts): Promise<ListJobsDto> {
+    return this.request("PUT", "/api/v1/list-jobs/setting", { when_another_starts });
+  }
+
   /** For what can take long in a large newsgroup, see `loadList`. */
   private requestList<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
     return loadList(() => this.request<T>("POST", path, body, signal), signal);
@@ -308,26 +338,34 @@ export class ApiClient {
   }
 
   // The server stops a query when its request is aborted. Abort one as soon as something else takes its place.
+  /**
+   * `opens` says whether the user has just opened this list, or the page only asks again for one that it shows. A long list
+   * then goes on as a job when its page is left. Without it, the server drops what nobody waits for. This holds for groups,
+   * branches and counts, too.
+   */
   queryCatalog(payload: {
     ast: QueryAst;
     search_phrase?: string | null;
     branch?: MemberExpr | null;
     cursor?: string | null;
+    opens?: boolean;
   }, signal?: AbortSignal): Promise<QueryResponse> {
     return this.requestList("/api/v1/query", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
       cursor: payload.cursor ?? null,
+      opens: payload.opens,
     }, signal);
   }
 
   /** Counts for a page that came back with `pending` set. The server waits up to two seconds for them. */
-  queryCatalogSummary(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }, signal?: AbortSignal): Promise<QuerySummary> {
+  queryCatalogSummary(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; opens?: boolean }, signal?: AbortSignal): Promise<QuerySummary> {
     return this.requestList("/api/v1/query/summary", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
+      opens: payload.opens,
     }, signal);
   }
 
@@ -338,7 +376,7 @@ export class ApiClient {
   }
 
   /** Files under the headings of their groups. */
-  queryGrouped(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; cursor?: string | null },
+  queryGrouped(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; cursor?: string | null; opens?: boolean },
     options: GroupedListOptions, signal?: AbortSignal): Promise<QueryResponse> {
     return this.requestList("/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null }, ...options }, signal);
   }
@@ -370,11 +408,11 @@ export class ApiClient {
     return this.request("POST", `/api/v1/selections/${encodeURIComponent(manifestId)}/execute`, options);
   }
 
-  queryFacets(req: FacetQueryRequest, signal?: AbortSignal): Promise<FacetQueryResponse> {
+  queryFacets(req: FacetQueryRequest & { opens?: boolean }, signal?: AbortSignal): Promise<FacetQueryResponse> {
     return this.requestList("/api/v1/query/facets", req, signal);
   }
 
-  queryThreadNodes(req: ThreadNodesRequest, signal?: AbortSignal): Promise<ThreadNodesResponse> {
+  queryThreadNodes(req: ThreadNodesRequest & { opens?: boolean }, signal?: AbortSignal): Promise<ThreadNodesResponse> {
     return this.requestList("/api/v1/query/thread-nodes", req, signal);
   }
 
