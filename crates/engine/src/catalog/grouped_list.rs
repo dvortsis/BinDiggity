@@ -208,6 +208,7 @@ fn joins_singles(key: ThreadGroupKey) -> bool {
 
 /// The groups of one level while the files are read.
 struct Level {
+    senders: HashMap<String, (String, Option<String>)>,
     key: ThreadGroupKey,
     /// By a digest of parent and value. Most values occur once, and those of a level that
     /// joins such groups are not worth holding.
@@ -219,6 +220,7 @@ impl Level {
     fn new(key: ThreadGroupKey) -> Self {
         Self {
             key,
+            senders: Default::default(),
             found: HashMap::new(),
             groups: Vec::new(),
         }
@@ -226,6 +228,18 @@ impl Level {
 
     /// The number of a group, which is new if no file had it before.
     fn place(&mut self, parent: u32, value: Option<&str>, set: Option<i64>) -> u32 {
+        let sender = if self.key == ThreadGroupKey::Sender
+            && let Some(raw) = value
+        {
+            if !self.senders.contains_key(raw) {
+                self.senders
+                    .insert(raw.to_owned(), super::senders::identity(raw));
+            }
+            self.senders.get(raw)
+        } else {
+            None
+        };
+        let value = sender.map(|(key, _)| key.as_str()).or(value);
         let mut hash = blake3::Hasher::new();
         hash.update(&parent.to_le_bytes());
         match set {
@@ -238,14 +252,26 @@ impl Level {
         let mut digest = [0; 16];
         digest.copy_from_slice(&hash.finalize().as_bytes()[..16]);
         let groups = &mut self.groups;
-        *self.found.entry(digest).or_insert_with(|| {
+        let index = *self.found.entry(digest).or_insert_with(|| {
             groups.push(Group {
                 parent,
                 set,
                 ..Group::default()
             });
             groups.len() as u32 - 1
-        })
+        });
+        // Indexed lists call place once per distinct code and parent. Capture
+        // all aliases here, before the per-file tally or singleton folding.
+        if let Some((key, label)) = sender {
+            // Choose only among names seen under this parent.
+            let value = &mut groups[index as usize].value;
+            match (value.as_deref(), label.as_deref()) {
+                (None, name) => *value = Some(name.unwrap_or(key).into()),
+                (Some(old), Some(name)) if old == key || name < old => *value = Some(name.into()),
+                _ => {}
+            }
+        }
+        index
     }
 
     /// Adds a file to a group that has this value.

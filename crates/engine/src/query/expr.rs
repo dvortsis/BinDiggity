@@ -143,6 +143,16 @@ impl Compiler {
     fn predicate(&mut self, p: &FieldPredicate) -> String {
         use FieldPredicate::*;
         match p {
+            Eq {
+                field: AttributeKey::Sender,
+                value,
+            } => {
+                let bound = self.text(&crate::catalog::senders::key(value));
+                format!(
+                    "(sender_key({}) = {bound})",
+                    text_scalar(AttributeKey::Sender)
+                )
+            }
             Eq { field, value } | NoneInCollection { field, value } | Contains { field, value } => {
                 let bound = self.text(value);
                 let comparison = |col: &str| {
@@ -250,6 +260,27 @@ impl Compiler {
 
     /// The files that have one of these values.
     fn equal(&mut self, column: &str, values: &[&String]) -> String {
+        if column == "normalized_sender" {
+            // Policy predicates also cover files without a crawl or NZB sender record.
+            // Seek to the next distinct spelling in each covering index range.
+            let keys = values
+                .iter()
+                .map(|v| self.text(&crate::catalog::senders::key(v)))
+                .collect::<Vec<_>>()
+                .join(",");
+            return format!("SELECT file_id FROM files WHERE content_type<>'unidentified'
+                AND (content_type,normalized_sender) IN (
+                    WITH RECURSIVE names(kind,name) AS (
+                        VALUES ('photos',''),('videos',''),('archives',''),('nzb','')
+                        UNION ALL
+                        SELECT kind,(SELECT normalized_sender FROM files INDEXED BY idx_files_browse_sender
+                          WHERE content_type<>'unidentified' AND content_type=names.kind
+                          AND normalized_sender>names.name ORDER BY normalized_sender LIMIT 1)
+                        FROM names WHERE name IS NOT NULL)
+                    SELECT kind,name FROM names WHERE sender_key(name) IN ({keys}))
+                UNION ALL SELECT file_id FROM files WHERE content_type='unidentified'
+                AND sender_key(normalized_sender) IN ({keys})");
+        }
         let values: Vec<_> = values.iter().map(|value| self.text(value)).collect();
         let values = values.join(",");
         // The indexes leave the unidentified files out, so those are read one by one.

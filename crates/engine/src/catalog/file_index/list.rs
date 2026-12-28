@@ -523,6 +523,12 @@ impl IndexedList<'_> {
             }
             let coded = self.coded(&view, *key)?;
             let fits: Vec<bool> = match &coded.values {
+                Values::Texts(texts) if *key == Grouping::Attribute(AttributeKey::Sender) => {
+                    let wanted = value.as_deref().map(crate::catalog::senders::key);
+                    (0..texts.count())
+                        .map(|i| Some(crate::catalog::senders::key(texts.text(i))) == wanted)
+                        .collect()
+                }
                 Values::Texts(texts) => (0..texts.count())
                     .map(|place| Some(texts.text(place)) == value.as_deref())
                     .collect(),
@@ -694,8 +700,17 @@ impl IndexedList<'_> {
             NameTest::Matches(text) => Some(Pattern::parse(text)?),
             _ => None,
         };
+        let sender = match test {
+            NameTest::Equals(value) if field == AttributeKey::Sender => {
+                Some(crate::catalog::senders::key(value))
+            }
+            _ => None,
+        };
         let fits = |text: &str| match (test, &pattern) {
-            (NameTest::Equals(value), _) => text == value,
+            (NameTest::Equals(value), _) => match &sender {
+                Some(key) => crate::catalog::senders::key(text) == *key,
+                None => text == value,
+            },
             (NameTest::Contains(value), _) => text.contains(value.as_str()),
             (_, Some(pattern)) => pattern.matches(text),
             _ => false,
@@ -1014,6 +1029,7 @@ impl IndexedList<'_> {
             columns = columns.with(Columns::POSTED);
         }
         let mut total = 0;
+        let mut names = crate::catalog::senders::Names::default();
         let mut found: Vec<Groups> = keys.iter().map(|_| Groups::default()).collect();
         self.views(columns, |view| {
             total += view.at.len() as u64;
@@ -1038,7 +1054,13 @@ impl IndexedList<'_> {
                     } else {
                         places[code as usize].get_or_insert_with(|| match &coded.values {
                             Values::Texts(texts) => {
-                                vec![found.place(Some(texts.text(code as usize)))]
+                                let raw = texts.text(code as usize);
+                                let text = if key == Grouping::Attribute(AttributeKey::Sender) {
+                                    names.observe(raw)
+                                } else {
+                                    raw
+                                };
+                                vec![found.place(Some(text))]
                             }
                             Values::Own(values) => vec![found.place(Some(&values[code as usize]))],
                             Values::Lists(lists) => {
@@ -1068,7 +1090,13 @@ impl IndexedList<'_> {
         })?;
         let mut buckets = Vec::new();
         for (&key, found) in keys.iter().zip(found) {
-            buckets.push(found.buckets(self.db, key, (self.plan.now, self.plan.offset))?);
+            let mut level = found.buckets(self.db, key, (self.plan.now, self.plan.offset))?;
+            if key == Grouping::Attribute(AttributeKey::Sender) {
+                for bucket in &mut level {
+                    bucket.label = names.label(&bucket.label).to_owned();
+                }
+            }
+            buckets.push(level);
         }
         Ok(Some((total, buckets)))
     }

@@ -172,6 +172,7 @@ impl Position {
 }
 
 /// `revision:policy:position:rows` or, from before keyset paging, `revision:policy:rows`.
+#[derive(Clone)]
 pub(super) struct Cursor {
     pub revision: i64,
     pub policy: i64,
@@ -747,10 +748,24 @@ impl PopulationSpec {
     }
 
     fn up_to(&self, db: &Connection, most: u64) -> Result<Option<Vec<i64>>, ContractError> {
+        // Files in a set need not have a crawl or NZB sender dictionary entry.
+        if matches!(self.scope, QueryScope::Set(_)) {
+            return Ok(None);
+        }
         for (key, value, set) in &self.path {
             let found = match (key, value, set) {
                 (Grouping::Attribute(AttributeKey::Sender), Some(sender), _) => {
-                    self.few_of_senders(db, std::slice::from_ref(sender), most)?
+                    self.few_of_senders(db, &super::senders::variants(db, sender)?, most)?
+                }
+                (Grouping::Attribute(AttributeKey::Extension), Some(ext), _) => {
+                    match self.content_type {
+                        Some(ty) if ty != ContentType::Unidentified => some_ids(
+                            db,
+                            "SELECT file_id FROM files INDEXED BY idx_files_browse_ext
+                             WHERE content_type=?1 AND content_type<>'unidentified' AND extension=?3 LIMIT ?2",
+                            vec![super::content_type_name(ty).to_owned().into(),ext.clone().into()],most)?,
+                        _=>None,
+                    }
                 }
                 (Grouping::ReleaseSet, _, Some(set)) => some_ids(
                     db,
@@ -790,7 +805,7 @@ impl PopulationSpec {
         const SENDER: AttributeKey = AttributeKey::Sender;
         match filter {
             MemberExpr::Leaf(Eq { field, value }) if *field == SENDER => {
-                Ok(Some(vec![value.clone()]))
+                Ok(Some(super::senders::variants(db, value)?))
             }
             MemberExpr::Leaf(Matches { field, value }) if *field == SENDER => {
                 self.senders_like(db, value)
@@ -1244,6 +1259,7 @@ impl PopulationSpec {
                     chunk,
                 )
                 .map_err(persistence)?;
+            super::list_jobs::read(next.len() as u64);
             let exhausted = next.len() < chunk;
             let last = next.last().cloned();
             if let Some(Candidates { files, .. }) = candidates {

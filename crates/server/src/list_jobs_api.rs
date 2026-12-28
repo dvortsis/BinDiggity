@@ -145,6 +145,9 @@ pub(crate) fn threaded(request: &ThreadNodesRequest, opens: bool) -> Listing {
         return made;
     };
     made.about["path"] = json!(request.path);
+    if request.path.len() == request.levels.len() {
+        made.about["sort"] = json!(request.leaf_sort_keys);
+    }
     let inside = |depth: usize| match depth {
         0 => made.tree.clone(),
         _ => json!([made.tree, request.path[..depth]]).to_string(),

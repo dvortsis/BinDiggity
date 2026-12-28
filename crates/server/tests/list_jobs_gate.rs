@@ -157,6 +157,23 @@ async fn what_is_inside_an_opened_newsgroup_is_a_job_too() {
     let id = found[0]["id"].as_str().unwrap();
     let again = ok(client.get(&format!("/api/v1/list-jobs/{id}")).await).await;
     assert_eq!(again["request"]["path"], request["path"]);
+
+    let sender = &complete(client, request.clone()).await["branches"][0];
+    request["path"].as_array_mut().unwrap().push(json!({
+        "key":"sender", "value":sender["value"], "set_id":null
+    }));
+    request["opens"] = json!(true);
+    let first = ok(client.post(path, request.clone()).await).await;
+    if first["pending"] == true && first["files"] == json!([]) {
+        assert!(first["job_id"].is_string());
+    }
+    request["opens"] = json!(false);
+    let page = complete(client, request.clone()).await;
+    assert!(!page["files"].as_array().unwrap().is_empty());
+    let found = jobs(client).await;
+    assert_eq!(found[0]["about"]["path"], request["path"]);
+    assert_eq!(found[0]["about"]["sort"], request["leaf_sort_keys"]);
+    assert_eq!(found[0]["state"], "done");
 }
 
 #[tokio::test(flavor = "multi_thread")]

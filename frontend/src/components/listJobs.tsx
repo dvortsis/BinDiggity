@@ -114,7 +114,10 @@ export function jobTitle({ about }: Pick<ListJobDto, "about">): string {
     case "sets": return `${type} in sets`;
     case "grouped": return `${type}, grouped by ${levels}`;
     // One level is made at a time. Those inside a branch are made when the user opens it.
-    case "threaded": { const depth = about.path?.length ?? 0; return `${type}, threaded by ${inWords((about.levels ?? []).slice(depth, depth + 1).map(level => keyLabel(level.key)))}`; }
+    case "threaded": {
+      const next = about.levels?.[about.path?.length ?? 0];
+      return next ? `${type}, threaded by ${inWords([keyLabel(next.key)])}` : type;
+    }
     case "counts": return `${type}, counted by ${inWords((about.dimensions ?? []).map(keyLabel))}`;
     default: return `${type}, sorted by ${inWords((about.sort?.length ? about.sort : [DEFAULT_SORT]).map(sortLabel))}`;
   }

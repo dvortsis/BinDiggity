@@ -298,3 +298,14 @@ it("counts the jobs beside its place in the left bar, and opens a list as it was
   expect(query).toMatchObject({ search_phrase: "harbour", ast: { content_type: "archives", hide_known_incomplete: true } });
   expect(options).toMatchObject({ levels: [level("sender")] });
 });
+
+it("shows the file type and full path for a threaded leaf in Jobs", async () => {
+  const leaf = { ...inside, levels: inside.levels!.slice(0, 1) };
+  await screen();
+  await put(job("7", { about: leaf, state: "running" }));
+  const row = host.querySelector(".job-row")!;
+  expect(row.textContent).toContain("Archives");
+  expect(row.textContent).toContain("alt.binaries.example");
+  expect(row.textContent).not.toContain("threaded by");
+  expect(jobName(job("7", { about: leaf }))).toBe("Archives in alt.binaries.example");
+});

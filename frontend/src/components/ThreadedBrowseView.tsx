@@ -148,7 +148,7 @@ const LIVE_ROWS = 2000;
 /** The most rows that the server gives at once. */
 const MOST_ROWS = 5000;
 interface Tree { pages: TreePages; expanded: Set<string>; stamp?: string }
-/** The list of a branch with fewer files is there in a moment, and is no job. */
+/** Small intermediate levels skip the queue. Leaves always report their file load. */
 const LONG_BRANCH = 20_000;
 /** Trees that are kept after the reader left them, such as the one from before a filter. */
 const KEPT_TREES = 6;
@@ -223,7 +223,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const reopened = useRef(new Set(Object.entries(start.known?.pages ?? {}).flatMap(([key, { data }]) => data?.pending ? [key] : [])));
   /** Whether a level takes long enough to be a job of its own. */
   function isLong(path: ThreadPathSegment[]) {
-    if (!path.length) return true;
+    if (!path.length || path.length === request.levels.length) return true;
     const above = path.slice(0, -1), key = pathKey(path);
     const node = store.current[pathKey(above)]?.data?.branches.find(node => branchId(above, node) === key);
     return !node || node.file_count > LONG_BRANCH;
@@ -231,7 +231,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const read = (path: ThreadPathSegment[], cursor: string | null, page_size = request.page_size, opens = false) =>
     client.queryThreadNodes({ ...request, page_size, path, cursor, ...(isLong(path) && { opens }) }, reading.current).then(next => {
       const key = pathKey(path), job = next.pending ? next.job_id : undefined;
-      if (!cursor && mounted.current) setJobs(jobs => jobs[key] === job ? jobs : { ...jobs, [key]: job });
+      if (mounted.current) setJobs(jobs => jobs[key] === job ? jobs : { ...jobs, [key]: job });
       return next;
     });
   /** Hide and block rules can take away anything that is shown. */
@@ -243,14 +243,20 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     inFlight.current.add(key);
     put(pages => ({ ...pages, [key]: { data: pages[key]?.data, loading: true } }));
     try {
-      let next = await read(path, cursor, undefined, !cursor);
-      // Counting a huge newsgroup takes long. Meanwhile the server names the branches of its newest files.
-      for (let turn = 0; next.pending && next.kind === "branches" && !next.branches.length; turn++) {
+      let next = await read(path, cursor, undefined, !cursor || path.length === request.levels.length);
+      // A queued leaf has no rows yet. Poll its original cursor, keeping the same job.
+      for (let turn = 0; next.pending && !rowsOf(next) && !next.next_cursor; turn++) {
         await askAgain(turn);
         if (active !== generation.current) return;
+        if (next.kind === "files" && jobStore.find(next.job_id)?.state === "cancelled") {
+          put(pages => ({ ...pages, [key]: { data: pages[key]?.data, error: "File load cancelled." } }));
+          return;
+        }
+        if (next.kind === "files" && !next.job_id && turn >= 5) throw new Error("File list is still unavailable. Please retry.");
         next = await read(path, cursor);
       }
       if (active !== generation.current) return;
+      if (cursor && next.next_cursor === cursor) throw new Error("File list did not advance. Please retry.");
       if (rulesChanged(next)) { void renew(); return; }
       snapshot.current = String(next.meta.policy_generation);
       if (cursor) refused.current = 0;
@@ -259,7 +265,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
         if (cursor && shown?.next_cursor !== cursor) return { ...pages, [key]: { data: shown } }; // Another part ends the list now.
         return { ...pages, [key]: { data: cursor && shown ? appendNodes(shown, next) : next } };
       });
-      if (next.sizes_pending || (next.pending && next.kind === "branches")) refresh();
+      if (next.sizes_pending || next.pending || next.total_is_exact === false) refresh();
       // Branches that were open before a filter changed are open again.
       for (const node of next.branches) {
         const inside = branchId(path, node);

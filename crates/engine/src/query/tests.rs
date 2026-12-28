@@ -82,6 +82,7 @@ fn observation<'a>(
 
 fn load(cat: &OracleCatalog) -> (Connection, QueryInputs<'static>) {
     let db = Connection::open_in_memory().unwrap();
+    crate::catalog::senders::register(&db).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     db.execute_batch(include_str!("../../../../migrations/0001_init.sql"))
         .unwrap();

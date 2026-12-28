@@ -1059,3 +1059,29 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
     assert_eq!(exact.total_matching, scanned.total_matching);
     fx.cleanup();
 }
+
+#[test]
+fn sender_names_and_alias_totals_stay_with_their_parent() {
+    let mut level = Level::new(ThreadGroupKey::Sender);
+    for (parent, raw) in [
+        (0, "alice@example.com"),
+        (1, "Alice <ALICE@EXAMPLE.COM>"),
+        (0, "alice@example.com (Zed)"),
+        (1, "<alice@example.com>"),
+    ] {
+        level.put(parent, Some(raw), None, (Size::of(Some(10), None), Some(9)));
+    }
+    level.join_singles();
+    assert_eq!(level.groups.len(), 2);
+    for (group, label) in level
+        .groups
+        .iter()
+        .zip(["zed <alice@example.com>", "alice <alice@example.com>"])
+    {
+        assert_eq!(group.value.as_deref(), Some(label));
+        assert_eq!(
+            (group.files, group.size.total(), group.latest),
+            (2, 20, Some(9))
+        );
+    }
+}

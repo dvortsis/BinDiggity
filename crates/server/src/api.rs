@@ -3045,7 +3045,9 @@ async fn thread_nodes(
         request: req,
     }): Json<Opens<ThreadNodesRequest>>,
 ) -> ApiResult {
-    let listing = opens.map(|opens| list_jobs_api::threaded(&req, opens));
+    let listing = opens
+        .or_else(|| (req.path.len() == req.levels.len()).then_some(true))
+        .map(|opens| list_jobs_api::threaded(&req, opens));
     Ok(json_ok(list_jobs_api::with_job(listing, || {
         Ok(json!(
             s.catalog

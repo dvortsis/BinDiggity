@@ -546,6 +546,101 @@ fn leaves(
         .map_err(persistence)
 }
 
+impl Held for ThreadNodesResponse {
+    fn held_bytes(&self) -> usize {
+        self.files
+            .iter()
+            .map(|f| {
+                size_of::<ThreadFileItem>()
+                    + [
+                        &f.display_filename,
+                        &f.extension,
+                        &f.normalized_sender,
+                        &f.normalized_subject,
+                        &f.set_title,
+                    ]
+                    .iter()
+                    .filter_map(|v| v.as_ref())
+                    .map(String::len)
+                    .sum::<usize>()
+                    + f.group_names.iter().map(String::len).sum::<usize>()
+            })
+            .sum()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn leaf_page(
+    db: &Connection,
+    index: &FileIndex,
+    size: &ScopeSize,
+    spec: &PopulationSpec,
+    req: &ThreadNodesRequest,
+    cursor: Option<Cursor>,
+    meta: &QueryPublicationMeta,
+    around: Option<&BranchLook>,
+) -> Result<ThreadNodesResponse, ContractError> {
+    let limit = req.limit();
+    let (after, shown) = cursor.map_or((None, 0), |c| (c.after, c.rows));
+    let skip = if after.is_some() { 0 } else { shown };
+    let seen = match around.as_ref().and_then(|look| look.1.as_ref()) {
+        Some(all) if is_newest_first(&req.leaf_sort_keys) && !spec.is_tiny(db)? => {
+            Some(spec.sample_within(db, all)?).filter(|seen| !seen.files.is_empty())
+        }
+        _ => None,
+    };
+    let mut page = match seen {
+        Some(seen) => seen.page(db, limit as usize)?,
+        None => spec.page(
+            db,
+            index,
+            size,
+            &req.leaf_sort_keys,
+            after,
+            skip,
+            limit as usize,
+        )?,
+    };
+    // A budget-limited walk may have inspected only nonmatching rows. Keep
+    // its position in this job instead of sending an empty page to the tree.
+    while page.ids.is_empty() && page.next.is_some() {
+        let previous = page.next.take();
+        page = spec.page(
+            db,
+            index,
+            size,
+            &req.leaf_sort_keys,
+            previous.clone(),
+            0,
+            limit as usize,
+        )?;
+        if page.next == previous {
+            return Err(persistence("threaded file cursor did not advance"));
+        }
+    }
+    let (mut pop, source) = spec.among(&page.ids)?;
+    let mut files = leaves(db, &mut pop, &source, req, None)?;
+    let rank: std::collections::HashMap<_, _> = page
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i))
+        .collect();
+    files.sort_by_key(|f| rank.get(&f.file_id.get()).copied());
+    let rows = shown.saturating_add(files.len() as u64);
+    Ok(ThreadNodesResponse {
+        next_cursor: page.next.map(|p| Cursor::format(meta, &p, rows)),
+        meta: meta.clone(),
+        total_distinct: rows,
+        kind: "files".into(),
+        branches: vec![],
+        files,
+        pending: false,
+        sizes_pending: false,
+        total_is_exact: true,
+    })
+}
+
 impl SqliteCatalog {
     /// Evaluate one level at the current revision, however long that takes.
     pub fn query_thread_nodes(
@@ -599,9 +694,11 @@ impl SqliteCatalog {
         wait: AggregateWait,
     ) -> Result<ThreadNodesResponse, ContractError> {
         req.validate()?;
-        if matches!(req.scope, QueryScope::Set(_))
-            || (req.path.len() == req.levels.len() && leaf_order(req).starts_with("m.ordinal"))
-        {
+        let leaf = req.path.len() == req.levels.len();
+        let listed = leaf && Asker::current().is_some_and(|a| a.listing().is_some());
+        let bounded = matches!(req.scope, QueryScope::Set(_))
+            || (leaf && leaf_order(req).starts_with("m.ordinal"));
+        if bounded && !listed {
             // Bounded by one release set.
             let rules = self.with_reader(crate::policies::inline_rules)?;
             return self.query_thread_nodes(req, &rules);
@@ -610,8 +707,11 @@ impl SqliteCatalog {
         let tx = reader.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
         let spec = req.spec(&crate::policies::inline_rules(&tx)?);
-        let size =
-            ScopeSize::of(&tx, &spec)?.ok_or_else(|| persistence("newsgroup scope has no size"))?;
+        let size = ScopeSize::of(&tx, &spec)?;
+        let required_size = || {
+            size.as_ref()
+                .ok_or_else(|| persistence("newsgroup scope has no size"))
+        };
         let limit = req.limit();
         // The branch was found in a first look at the branches beside it, while the list of them
         // is still being made. That look knows some of the files, too.
@@ -634,58 +734,121 @@ impl SqliteCatalog {
             if let Some(c) = &cursor {
                 c.check(&meta)?;
             }
-            let after_first = cursor.is_some();
-            let (after, shown) = cursor.map_or((None, 0), |c| (c.after, c.rows));
-            let skip = if after.is_some() { 0 } else { shown };
-            let seen = match around.as_ref().and_then(|look| look.1.as_ref()) {
-                Some(all) if is_newest_first(&req.leaf_sort_keys) && !spec.is_tiny(&tx)? => {
-                    Some(spec.sample_within(&tx, all)?).filter(|seen| !seen.files.is_empty())
-                }
-                _ => None,
-            };
-            let page = match seen {
-                Some(seen) => seen.page(&tx, limit as usize)?,
-                None => spec.page(
+            let window = bounded.then(|| offset(self, req, &meta)).transpose()?;
+            let mut answer = if listed {
+                tx.commit().map_err(persistence)?;
+                drop(reader);
+                let key = spec.key(
+                    "thread-files",
+                    &format!("{:?}/{:?}/{limit}", req.leaf_sort_keys, req.cursor),
+                    meta.policy_generation,
+                );
+                let index = Arc::clone(&self.file_index);
+                let (owned, request) = (spec.clone(), req.clone());
+                let patience = if size
+                    .as_ref()
+                    .is_none_or(|s| s.files <= super::browse::SMALL)
+                {
+                    wait.small.min(std::time::Duration::from_millis(100))
+                } else {
+                    wait.large
+                };
+                let generation = meta.policy_generation;
+                let found =
+                    self.aggregates
+                        .get(key, Rank::List, meta.clone(), patience, move |db| {
+                            let current = publication(db).map_err(persistence)?;
+                            if current.policy_generation != generation {
+                                return Err(ContractError::StaleRevision);
+                            }
+                            if let Some(c) = &cursor {
+                                c.check(&current)?;
+                            }
+                            if let Some(offset) = window {
+                                let (mut pop, source) = owned.cheapest(db)?;
+                                let total = pop.count(db, &source)?;
+                                let files =
+                                    leaves(db, &mut pop, &source, &request, Some((limit, offset)))?;
+                                super::list_jobs::read(files.len() as u64);
+                                let end = offset.saturating_add(limit);
+                                return Ok(ThreadNodesResponse {
+                                    next_cursor: ((end as u64) < total).then(|| {
+                                        format!(
+                                            "{}:{}:{end}",
+                                            current.catalog_revision, current.policy_generation
+                                        )
+                                    }),
+                                    meta: current,
+                                    total_distinct: total,
+                                    kind: "files".into(),
+                                    branches: vec![],
+                                    files,
+                                    pending: false,
+                                    sizes_pending: false,
+                                    total_is_exact: true,
+                                });
+                            }
+                            let size = ScopeSize::of(db, &owned)?
+                                .ok_or_else(|| persistence("missing scope"))?;
+                            leaf_page(
+                                db,
+                                &index,
+                                &size,
+                                &owned,
+                                &request,
+                                cursor.clone(),
+                                &current,
+                                around.as_deref(),
+                            )
+                        })?;
+                let Some(found) = found else {
+                    return Ok(ThreadNodesResponse {
+                        meta,
+                        total_distinct: size.as_ref().map_or(0, |s| s.files),
+                        next_cursor: None,
+                        kind: "files".into(),
+                        branches: vec![],
+                        files: vec![],
+                        pending: true,
+                        sizes_pending: false,
+                        total_is_exact: false,
+                    });
+                };
+                (*found.value).clone()
+            } else {
+                let answer = leaf_page(
                     &tx,
                     &self.file_index,
-                    &size,
-                    &req.leaf_sort_keys,
-                    after,
-                    skip,
-                    limit as usize,
-                )?,
+                    required_size()?,
+                    &spec,
+                    req,
+                    cursor,
+                    &meta,
+                    around.as_deref(),
+                )?;
+                tx.commit().map_err(persistence)?;
+                drop(reader);
+                answer
             };
-            let (mut pop, source) = spec.among(&page.ids)?;
-            let mut files = leaves(&tx, &mut pop, &source, req, None)?;
-            let rank: std::collections::HashMap<_, _> = page
-                .ids
-                .iter()
-                .enumerate()
-                .map(|(i, &id)| (id, i))
-                .collect();
-            files.sort_by_key(|f| rank.get(&f.file_id.get()).copied());
-            let rows = shown + files.len() as u64;
-            // Whoever reads on knows the total.
-            let wait = if after_first {
-                AggregateWait::NONE
-            } else {
-                wait
-            };
-            let summary = self.summary(&tx, spec, &size, &meta, &[], wait)?;
-            return Ok(ThreadNodesResponse {
-                next_cursor: page.next.map(|p| Cursor::format(&meta, &p, rows)),
-                meta,
-                total_distinct: summary.total,
-                kind: "files".into(),
-                branches: vec![],
-                files,
-                pending: summary.pending,
-                sizes_pending: false,
-                total_is_exact: summary.total_is_exact,
-            });
+            // An exhausted first page already gives the exact count, even for one file.
+            if !bounded && answer.next_cursor.is_some() {
+                let wait = if req.cursor.is_some() || listed {
+                    AggregateWait::NONE
+                } else {
+                    wait
+                };
+                let summary = self
+                    .with_reader(|db| self.summary(db, spec, required_size()?, &meta, &[], wait))?;
+                answer.total_distinct = summary.total;
+                answer.total_is_exact = summary.total_is_exact;
+                // A count beside a delivered page is not a pending file job.
+                answer.pending = !listed && summary.pending;
+            }
+            return Ok(answer);
         };
         tx.commit().map_err(persistence)?;
         drop(reader);
+        let size = required_size()?;
         let key = branches_key(&spec, level, meta.policy_generation);
         let cursor = req
             .cursor

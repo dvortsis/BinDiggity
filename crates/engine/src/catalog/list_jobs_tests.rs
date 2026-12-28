@@ -474,3 +474,52 @@ fn a_job_does_not_wait_for_the_numbers_on_its_page() {
     assert!(part(53, Rank::Small, None, LONG), "waits for nothing");
     assert_eq!(states(cat), [(1, Running)]);
 }
+
+#[test]
+fn a_single_nzb_leaf_can_be_cancelled_and_reopened() {
+    use crate::catalog::{AggregateWait, browse_tests::sql, threaded::ThreadNodesRequest};
+    let (fx, _, _) = catalog(1200);
+    let cat = &fx.catalog;
+    cat.show_quick_list_jobs();
+    sql(
+        cat,
+        "UPDATE files SET extension='nzb',content_type='nzb',display_filename='single.nzb' WHERE file_id=1;",
+    );
+    let req:ThreadNodesRequest=serde_json::from_value(serde_json::json!({
+        "scope":{"scope":"followed_groups"},"content_type":"nzb","hide_known_incomplete":false,
+        "evaluated_at_utc_secs":0,"timezone_offset_secs":0,"levels":[{"key":"extension","sort_by":"count","direction":"desc"}],
+        "path":[{"key":"extension","value":"nzb"}],"leaf_sort_keys":[]
+    })).unwrap();
+    let read = |opens, wait| {
+        let asker = Asker::default().asking_for(listing(2, opens));
+        let page =
+            Asker::during(Some(asker.clone()), || cat.browse_thread_nodes(&req, wait)).unwrap();
+        (page, asker.job())
+    };
+    let end = open(cat, 1);
+    let (pending, job) = read(true, AggregateWait::NONE);
+    assert!(pending.pending && pending.files.is_empty());
+    let job = job.unwrap();
+    assert_eq!(job, id(cat, 2));
+    assert!(cat.cancel_list_job(job));
+    assert_eq!(read(false, AggregateWait::NONE).1, Some(job));
+    drop(end);
+    let wait = AggregateWait {
+        small: LONG,
+        large: LONG,
+    };
+    let mut page = read(true, wait).0;
+    let start = Instant::now();
+    while page.pending {
+        assert!(start.elapsed() < LONG);
+        page = read(false, wait).0;
+    }
+    assert_eq!(page.total_distinct, 1);
+    assert_eq!(
+        page.files[0].display_filename.as_deref(),
+        Some("single.nzb")
+    );
+    assert!(page.next_cursor.is_none() && page.total_is_exact);
+    assert!(!read(false, AggregateWait::NONE).0.pending);
+    fx.cleanup();
+}

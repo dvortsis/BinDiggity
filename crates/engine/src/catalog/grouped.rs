@@ -399,6 +399,7 @@ fn month_bounds(timestamp: i64, offset: i32) -> (i64, i64) {
 
 pub(super) fn register_functions(db: &Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
+    super::senders::register(db)?;
     super::threaded::register_name_patterns(db)?;
     // Gives a file's number back. The database calls it as it reads the file, which is long
     // before the first row arrives when it has to sort them.
@@ -515,6 +516,13 @@ impl Population {
         set_id: Option<SetId>,
     ) -> String {
         let test = match key {
+            Grouping::Attribute(AttributeKey::Sender) => {
+                let expr = self.key_expression(key);
+                format!(
+                    "sender_key({expr}) IS {}",
+                    self.bind(value.as_deref().map(super::senders::key))
+                )
+            }
             Grouping::ReleaseSet => match set_id {
                 Some(id) => format!(
                     "EXISTS (SELECT 1 FROM visible_members m WHERE m.file_id=f.file_id AND m.set_id={})",
@@ -577,6 +585,7 @@ impl Population {
             .transpose()?;
         // Release sets are keyed by ID; every other grouping by its text.
         type Identity = (Option<i64>, Option<Box<str>>);
+        let mut names = super::senders::Names::default();
         let mut tallies: Vec<HashMap<Identity, Tally>> =
             keys.iter().map(|_| HashMap::new()).collect();
         while let Some(row) = rows.next().map_err(persistence)? {
@@ -622,6 +631,9 @@ impl Population {
                             add(tally.entry((None, Some(value.into()))).or_default());
                         }
                     }
+                    Grouping::Attribute(AttributeKey::Sender) => add(tally
+                        .entry((None, value.map(|raw| names.observe(raw).into())))
+                        .or_default()),
                     _ => add(tally.entry((None, value.map(Into::into))).or_default()),
                 }
                 if tally.len() > MAX_DISTINCT {
@@ -639,7 +651,11 @@ impl Population {
                     .into_iter()
                     .map(|((set, value), tally)| {
                         let clock = (self.now, self.offset);
-                        Bucket::new(key, value.map(Into::into), set, tally, clock)
+                        let mut bucket = Bucket::new(key, value.map(Into::into), set, tally, clock);
+                        if key == Grouping::Attribute(AttributeKey::Sender) {
+                            bucket.label = names.label(&bucket.label).to_owned();
+                        }
+                        bucket
                     })
                     .collect()
             })

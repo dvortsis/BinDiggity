@@ -370,3 +370,16 @@ it("sorts groups at all levels or at one, and keeps that order when the attribut
   expect(levelInstead(all[0], "extension")).toEqual({ key: "extension", sort_by: "count", direction: "desc" });
   expect(levelInstead(levelFor("group_name"), "sender")).toEqual(levelFor("sender"));
 });
+
+it("opens a single NZB as a job and polls the pending file page until it arrives", async () => {
+  const rootPage = branches("extension", "nzb");
+  rootPage.branches[0].file_count = 1;
+  const read = vi.spyOn(client, "queryThreadNodes").mockResolvedValueOnce(rootPage)
+    .mockResolvedValueOnce({ ...leaves, files: [], pending: true, job_id: "17" })
+    .mockResolvedValueOnce({ ...leaves, files: [{ ...leaves.files[0], display_filename: "single.nzb" }] });
+  await render(<ThreadedBrowseView {...threadProps()} threadLevels={[{ ...DEFAULT_THREAD_LEVELS[0], key: "extension" }]} />);
+  await click("Expand nzb");
+  await act(async () => { await new Promise(done => setTimeout(done, 500)); });
+  expect(read.mock.calls.map(([r]) => r.opens)).toEqual([true, true, false]);
+  expect(items().map(row => row.getAttribute("aria-label"))).toContain("single.nzb");
+});

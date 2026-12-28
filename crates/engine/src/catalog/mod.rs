@@ -52,7 +52,7 @@ mod read;
 mod rejoin;
 mod repository;
 mod retention;
-mod senders;
+pub(crate) mod senders;
 mod set_browse;
 #[cfg(test)]
 pub(crate) mod test_support;

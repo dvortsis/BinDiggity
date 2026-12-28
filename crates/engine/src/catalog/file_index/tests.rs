@@ -704,3 +704,76 @@ fn storing_does_not_count_as_a_change_of_the_catalog() {
     store_all(&fx.catalog);
     assert_eq!(fx.catalog.current_publication_meta().unwrap(), before);
 }
+
+#[test]
+fn sender_branches_and_filters_agree_across_existing_spellings() {
+    use crate::catalog::threaded::*;
+    let (fx, _, _) = catalog(40);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        r#"UPDATE files SET content_type='videos' WHERE file_id NOT IN (1,2,6,7,18,19,35);
+       UPDATE files SET known_bytes=file_id,post_date_utc=file_id,normalized_sender=CASE file_id
+       WHEN 1 THEN 'Alice <alice@example.com>' WHEN 2 THEN 'alice@example.com (Alice)'
+       WHEN 18 THEN '"Alice" <ALICE@EXAMPLE.COM>' WHEN 19 THEN '<alice@example.com>'
+       WHEN 35 THEN 'alice@example.com' WHEN 6 THEN 'Bob <bob@example.com>' ELSE 'anon poster' END;
+       INSERT OR IGNORE INTO senders(normalized_sender) SELECT normalized_sender FROM files;"#,
+    );
+    store_all(cat);
+    let sender = Grouping::Attribute(AttributeKey::Sender);
+    let mut spec = PopulationSpec {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    };
+    let check = |spec: &PopulationSpec, expected| {
+        let db = cat.checkout_reader().unwrap();
+        let (mut pop, source) = spec.build(crate::query::Drive::Scope).unwrap();
+        let table = pop.tally(&db, &source, &[sender], None).unwrap();
+        let index = spec.indexed(&db, &cat.file_index, false).unwrap().unwrap();
+        let indexed = index.tally(&[sender], None).unwrap().unwrap();
+        for (count, levels) in [table, indexed] {
+            assert_eq!(count, expected);
+            assert_eq!(levels[0].len(), if expected == 7 { 3 } else { 1 });
+            let alice = levels[0]
+                .iter()
+                .find(|b| b.value.as_deref() == Some("alice@example.com"))
+                .unwrap();
+            assert_eq!(alice.label, "alice <alice@example.com>");
+            assert_eq!((alice.files, alice.bytes, alice.latest), (5, 75, Some(35)));
+        }
+    };
+    check(&spec, 7);
+    spec.path
+        .push((sender, Some("alice@example.com".into()), None));
+    check(&spec, 5);
+    spec.path.clear();
+    spec.selector = Some(eq(AttributeKey::Sender, "Alice <ALICE@example.com>"));
+    check(&spec, 5);
+    let req:ThreadNodesRequest=serde_json::from_value(serde_json::json!({
+        "scope":{"scope":"followed_groups"},"content_type":"photos","hide_known_incomplete":false,
+        "evaluated_at_utc_secs":0,"timezone_offset_secs":0,"levels":[{"key":"sender","sort_by":"count","direction":"desc"}],
+        "path":[{"key":"sender","value":"alice@example.com"}],"leaf_sort_keys":[]
+    })).unwrap();
+    let page = cat.query_thread_nodes(&req, &[]).unwrap();
+    assert_eq!(
+        page.files
+            .iter()
+            .map(|f| f.file_id.get())
+            .collect::<Vec<_>>(),
+        [1, 2, 18, 19, 35]
+    );
+    assert_eq!(
+        cat.senders_containing("alice", Some(ContentType::Photos), 50)
+            .unwrap(),
+        ["alice <alice@example.com>"]
+    );
+    fx.cleanup();
+}
