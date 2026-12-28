@@ -12,6 +12,7 @@ use super::{
 use crate::catalog::{
     browse::{IdPage, PopulationSpec, Position, SMALL, ScopeSize},
     grouped::{Bucket, Grouping, MAX_DISTINCT, NamedNewsgroups, Newsgroups, Tally, calendar_key},
+    list_jobs,
     posted_size::Sizer,
     repository::persistence,
 };
@@ -465,10 +466,12 @@ impl IndexedList<'_> {
                     kind,
                 })?;
                 if !view.at.is_empty() {
+                    list_jobs::read(view.at.len() as u64);
                     each(&view)?;
                 }
             }
         }
+        list_jobs::arrange();
         Ok(())
     }
 

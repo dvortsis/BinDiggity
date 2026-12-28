@@ -1,7 +1,7 @@
 //! A compact copy of what lists need to know about each file.
 //!
 //! Grouping, counting and sorting used to read a row of `files` and of three more tables for
-//! every file, at random places of the drive. With millions of files that took hours. This
+//! every file, at random places of the drive. With millions of files that took many minutes. This
 //! index has the same facts by columns, in blocks of files with neighbouring IDs, and a part of
 //! each block for each type of file. A list of all photos reads about 20 bytes for each photo,
 //! one after the other, and nothing of the other files. Most of that stays in memory.

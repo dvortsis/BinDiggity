@@ -4,6 +4,7 @@ import { ApiClient, ApiError, arrayField, errorText } from "./api";
 import {
   buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type BookmarkDto, type WorkDto, type CompactEndedDto, type ContentType,
   type DecimalId, type FacetQueryRequest, type FileRowDto, type MemberExpr, type Presentation, type QueryScope, type SetRowDto, type ThreadLevelSpec, type WatchNoticeDto,
+  type ListJobDto, type ListJobsDto,
 } from "./contracts";
 import { compactResult } from "./components/CompactPanel";
 import { type AppearancePreferences, applyAppearanceToDocument, loadAppearancePreferences, saveAppearancePreferences } from "./skins";
@@ -11,7 +12,7 @@ import { AppShell, type OpenedHead, isBrowseSection, LIBRARY_SECTIONS, WORKSPACE
 import { AboutView, readAbout } from "./components/AboutView";
 import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
-import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery } from "./components/BrowseView";
+import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery, type ListStart } from "./components/BrowseView";
 import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { useViews } from "./components/views";
@@ -29,7 +30,10 @@ import { ContextMenuHost } from "./components/contextMenu";
 import { openedPath, openedQuery, type OpenedPart, type OpenPart, type Part } from "./components/openedPart";
 import { useBrowserBack } from "./components/browserBack";
 import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
-import { segments } from "./components/grouping";
+import { groupValueLabel, isKeptOrder, segments } from "./components/grouping";
+import { JobsView } from "./components/JobsView";
+import { jobTitle, ListJobsProvider, useListJobStore } from "./components/listJobs";
+import { DEFAULT_SORT } from "./components/SortEditor";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
 import { MediaViewerDialog, savedEnd } from "./components/MediaViewerDialog";
 import { fileName } from "./components/FileDetails";
@@ -424,9 +428,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const whole = useRef<{ counts?: typeof contentTypeCounts; state?: CountsState }>({});
   if (!query.opened) whole.current = { counts: contentTypeCounts, state: countsState };
   const listCounts = !query.opened ? { counts: contentTypeCounts, state: countsState } : whole.current.counts ? whole.current : {};
-  // The threaded view has levels of its own, so its page needs no groups, which take long to make.
-  const listed = { ...query, opened: undefined, ...(presentation === "threaded" && { levels: undefined }) };
-  const page = useBrowsePage(client, listed, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded");
+  // The threaded view has levels of its own, so its page needs no groups and no special order, which take long to make.
+  const listed = { ...query, opened: undefined, ...(presentation === "threaded" && { levels: undefined, ast: isKeptOrder(query.ast) ? query.ast : { ...query.ast, sort_keys: [DEFAULT_SORT] } }) };
+  const page = useBrowsePage(client, listed, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded", presentation !== "threaded");
   const { refresh: refreshPage } = page;
   const markCatalogUpdated = useCallback(() => {
     refreshPage?.();
@@ -458,6 +462,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const { put: putWork, remove: removeWork, refresh: refreshWork } = background;
   const services = useMemo(() => ({ works: background.works, oldPosts }), [background.works, oldPosts]);
   const liveUpdates = autoLoad && typeof EventSource !== "undefined";
+  const listJobs = useListJobStore(client, autoLoad, liveUpdates);
+  const { store: jobStore, refresh: refreshListJobs } = listJobs;
+  useEffect(() => { jobStore.onReady = job => setStatus(`${jobTitle(job)}: the list is ready. Open it from Jobs.`); }, [jobStore]);
   function groupingFinished() {
     if (liveUpdates) markCatalogUpdated();
     else { setFacetRevision(revision => revision + 1); page.retry(); }
@@ -524,6 +531,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     });
     events.addEventListener("work_updated", event => putWork(eventData(event) as WorkDto));
     events.addEventListener("work_removed", event => removeWork((eventData(event) as { id?: DecimalId }).id));
+    events.addEventListener("list_jobs_updated", event => jobStore.put(eventData(event) as ListJobsDto));
     events.addEventListener("connection_updated", event => {
       void refreshProviders();
       if ((eventData(event) as { regained?: boolean }).regained) announceReconnected();
@@ -531,6 +539,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const readAll = () => {
       watchesChanged(); setUsageRevision(n => n + 1); setCompacting(null);
       refreshWork().catch(() => { /* The next report shows it. */ });
+      refreshListJobs().catch(() => { /* The next report shows them. */ });
       refreshJobs(); void refreshGroups(); void refreshSwitches(); void refreshProviders(); markCatalogUpdated();
     };
     events.addEventListener("resync_required", readAll);
@@ -552,7 +561,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       void client.getAuthStatus().then(status => { if (!status.authenticated) onExpired(); else again(); }).catch(again);
     });
     return () => { window.clearTimeout(restart); events.close(); };
-  }, [liveUpdates, streamRestarts, client, refreshGroups, refreshSwitches, refreshProviders, refreshWatches, markCatalogUpdated, putWork, removeWork, refreshWork, onExpired]);
+  }, [liveUpdates, streamRestarts, client, refreshGroups, refreshSwitches, refreshProviders, refreshWatches, markCatalogUpdated, putWork, removeWork, refreshWork, jobStore, refreshListJobs, onExpired]);
 
   const scope = query.ast.scope;
   useEffect(() => {
@@ -601,6 +610,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     // The page of a part keeps the view that it was opened in, which changes no default.
     if (next.ast.content_type !== query.ast.content_type) borrowPresentation(next.ast.content_type, next.opened && presentation);
     setQuery(next);
+    setListStart(undefined);
   }
   /** The parts beside each opened one, and what the preview pane showed before. */
   const beside = useRef(new WeakMap<OpenedPart, { siblings: readonly Part[]; item: InspectorItem | null; inspectorOpen: boolean; row?: string }>());
@@ -657,6 +667,26 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     borrowPresentation(type);
     const target = isBrowseSection(section) ? section : "discover";
     leave(target); setSection(target);
+  }
+  /** How the page of a list begins, when a job opens it. */
+  const [listStart, setListStart] = useState<ListStart>();
+  /** Shows the list of a job on its page, as it was when the job began. */
+  async function openListJob(job: ListJobDto) {
+    const version = ++jumpRequest.current;
+    const { request } = await client.getListRequest(job.id);
+    if (version !== jumpRequest.current || !mounted.current) return;
+    const { view, content_type } = job.about, type = content_type ?? query.ast.content_type;
+    const within = (request.within ?? []).map(part => ({ ...part, label: groupValueLabel(part.key, part.value, part.value ?? "Unknown") }));
+    const next: BrowseQuery = "ast" in request ? { ast: { ...request.ast, page_size: pageSize }, phrase: request.search_phrase ?? "", branch: request.branch, levels: request.levels, within }
+      : { ast: { ...buildDefaultQueryAst(type), scope: request.scope, member_selector: request.member_selector ?? null, hide_known_incomplete: !!request.hide_known_incomplete, evaluated_at_utc_secs: request.evaluated_at_utc_secs,
+        timezone_offset_secs: request.timezone_offset_secs, page_size: pageSize, ...("leaf_sort_keys" in request && { sort_keys: request.leaf_sort_keys }) },
+        phrase: request.search_phrase ?? "", branch: null, levels: query.levels, within };
+    if (view === "threaded" && "levels" in request) threadPreferences.onThreadLevelsChange(request.levels!);
+    changeQuery(next);
+    setListStart({ allTypes: view === "threaded" && !content_type, counts: view === "counts" ? job.about.dimensions?.[0] : undefined });
+    borrowPresentation(type, view === "threaded" ? "threaded" : view !== "counts" && views[type] === "threaded" ? "details" : undefined);
+    const library = (Object.keys(LIBRARY_SECTIONS) as WorkspaceSection[]).find(id => LIBRARY_SECTIONS[id] === content_type) ?? "discover";
+    leave(library); setSection(library);
   }
   function catalogChanged() {
     setFacetRevision(revision => revision + 1);
@@ -774,14 +804,16 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const inspectedItem = item && "set_id" in item && !("file_id" in item) ?
     page.result?.items.find(r => "set_id" in r && r.set_id === item.set_id) ?? item : item;
   const browsing = isBrowseSection(section);
+  const jobServices = useMemo(() => ({ ...listJobs, groupName: (id: DecimalId) => groups.data?.groups.find(group => group.group_id === id)?.group_name,
+    onShowAll: () => navigateTo.current("jobs") }), [listJobs, groups.data]);
   const jobsError = "jobsError" in transfers && typeof transfers.jobsError === "string" ? transfers.jobsError : transfers.errors;
   const menuServices = { ...actions, clicks, onOpenPart: openPart, onExportNzb: exportNzb, onBuildRule: buildRule, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
     uncover();
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <GroupNamesContext value={groupNames}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><RuleStartProvider value={buildRule}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
-    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
+  return <GroupNamesContext value={groupNames}><ListJobsProvider value={jobServices}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><RuleStartProvider value={buildRule}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
+    providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} listJobs={listJobs.active} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
     onProviders={() => settings("Providers")} onReconnect={() => void client.reconnectProviders().catch(err => setStatus(errorText(err, "Could not try again.")))} onRefreshProviders={() => void refreshConnections()} refreshNote={refreshNote} sessionMode={sessionMode}
@@ -795,7 +827,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     scrollKey={browsing ? selectionQueryKey(query) + JSON.stringify(query.levels ?? []) + "/" + (page.pageNumber ?? 1) + "/" + opened.length : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
     tray={<Tray>{questions.rows}
       {!(section === "settings" && settingsTab === "Storage") && <OldPostRow {...oldPosts} onOpen={() => settings("Storage")} />}
-      <NzbExportTray {...nzbExport} /><WorkRows {...background} onStatus={setStatus} /></Tray>}
+      <NzbExportTray {...nzbExport} />{section !== "jobs" && <WorkRows {...background} onStatus={setStatus} />}</Tray>}
     overlays={<>
       {viewer && <MediaViewerDialog {...actions} {...viewer} sets={page.result?.items.filter((r): r is SetRowDto => "set_id" in r)}
         docked={viewerDocked} onDockedChange={setViewerDocked} onDetach={detach}
@@ -811,7 +843,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
     {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, countsState, refresh }} catalogTick={facetRevision}
-      showContentTabs={section === "discover" || mixed} onBack={() => backTo(opened.length - 1)} viewControlsSlot={viewControlsSlot}
+      showContentTabs={section === "discover" || mixed} start={listStart} onBack={() => backTo(opened.length - 1)} viewControlsSlot={viewControlsSlot}
       toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
       onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={view => query.opened ? borrowPresentation(type, view) : choosePresentation(view)} groups={groups.data?.groups ?? []}
       providerCount={providers.data?.providers.filter(p => p.role !== "disabled").length ?? null} showFileTypeIcons={appearance.showFileTypeIcons}
@@ -837,11 +869,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} figures={downloadFigures} nzbIntake={nzbIntake} focusJob={focusJob}
       selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
+    {section === "jobs" && <JobsView work={background} onOpen={openListJob} onStatus={setStatus} />}
     {section === "rules" && <RulesReviewView key={ruleStart?.key} client={client} start={ruleStart?.start} desk={ruleDesk} onReturn={() => navigate("rules")} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
     {section === "about" && <AboutView client={client} />}
     {section === "settings" && <SettingsView onGroups={() => navigate("groups")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} views={views} onViewsChange={next => { borrowPresentation(query.ast.content_type); saveViews(next); }} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
-  </AppShell></ItemMenusProvider></CategoryQuestionProvider></RuleStartProvider></BackgroundWorkProvider></DownloadLocationProvider></GroupNamesContext>;
+  </AppShell></ItemMenusProvider></CategoryQuestionProvider></RuleStartProvider></BackgroundWorkProvider></DownloadLocationProvider></ListJobsProvider></GroupNamesContext>;
 }

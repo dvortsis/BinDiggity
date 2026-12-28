@@ -4,6 +4,7 @@ import { contentTypes } from "./BrowseQueryControls";
 import { DEFAULT_CLICKS, FILE_CLICKS, SET_CLICKS, type ClickActions } from "./clickActions";
 import { DEFAULT_VIEWS, VIEW_LABELS, type DefaultViews } from "./views";
 import { off } from "./tip";
+import { WhenAnotherStartsSetting } from "./listJobs";
 
 const ROWS = [
   { key: "file", label: "Click on a file", options: FILE_CLICKS },
@@ -23,6 +24,10 @@ export function BrowsingSettings({ clicks, onChange, views, onViewsChange }: {
       <select value={views[type]} onChange={e => onViewsChange({ ...views, [type]: e.target.value as Presentation })}>
         {Object.entries(VIEW_LABELS).map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>)}</div>
     <div className="form-actions"><button type="button" disabled={sameViews} {...off(sameViews && "These are the standard views already")} onClick={() => onViewsChange(DEFAULT_VIEWS)}>Reset views</button></div>
+  </section>
+  <section className="panel"><h2>Long lists</h2>
+    <p className="panel-lead">Sorting, grouping or counting a large newsgroup is a job. Jobs, in the left bar, shows them all.</p>
+    <div className="setting-rows"><WhenAnotherStartsSetting /></div>
   </section>
   <section className="panel"><h2>Clicks</h2>
     <p className="panel-lead">For results. Enter does the same as a click.</p>

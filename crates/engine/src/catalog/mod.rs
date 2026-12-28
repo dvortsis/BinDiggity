@@ -33,6 +33,7 @@ pub mod hybrid_removal;
 mod ingest;
 pub mod interface;
 pub mod lazy_singleton;
+pub mod list_jobs;
 pub mod lookup_tickets;
 pub mod maintenance;
 #[cfg(test)]

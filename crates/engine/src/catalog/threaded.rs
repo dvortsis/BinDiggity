@@ -1,6 +1,7 @@
 use super::{
     AggregateWait, SqliteCatalog,
     aggregate::{Held, Key, Rank},
+    asker::Asker,
     browse::{Cursor, PopulationSpec, Sample, ScopeSize},
     file_index::FileIndex,
     grouped::{Bucket, BucketOrder, Grouping, Population, sort_buckets},
@@ -656,6 +657,8 @@ impl SqliteCatalog {
             c.revision == meta.catalog_revision
                 || self.thread_revisions_allow(c.revision, meta.catalog_revision)
         };
+        // The newsgroups are known at once. Of everything else the newest files come first.
+        let counted = level.key == ThreadGroupKey::GroupName && spec.whole_scope();
         let found = match &cursor {
             Some(c) if c.policy != meta.policy_generation || c.revision > meta.catalog_revision => {
                 return Err(ContractError::StaleRevision);
@@ -677,11 +680,17 @@ impl SqliteCatalog {
                 let (owned, sizes) = (spec.clone(), Arc::clone(&self.posted_sizes));
                 let index = Arc::clone(&self.file_index);
                 let wait = self.aggregates.patience(&key, index.patience(wait));
-                self.aggregates
-                    .get(key, rank, meta.clone(), wait, move |db| {
+                let mut asker = Asker::current();
+                if counted {
+                    // Only their sizes are still added up.
+                    asker = asker.map(Asker::having_the_list);
+                }
+                Asker::during(asker, || {
+                    (self.aggregates).get(key, rank, meta.clone(), wait, move |db| {
                         let sizer = Sizer::hurried(db, &sizes)?;
                         all_branches(db, &index, &owned, &level, sizer)
-                    })?
+                    })
+                })?
             }
         };
         // Whoever begins to read gets a list from before the change for a while. As long as that
@@ -695,8 +704,6 @@ impl SqliteCatalog {
         let offset = cursor
             .as_ref()
             .map_or(0, |c| c.rows.min(i64::MAX as u64) as i64);
-        // The newsgroups are known at once. Of everything else the newest files come first.
-        let counted = level.key == ThreadGroupKey::GroupName && spec.whole_scope();
         let end = offset.saturating_add(limit);
         let look = match &found {
             None if !counted => Some(self.look_at_branches(&key, &spec, level, end as usize)?),

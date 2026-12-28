@@ -24,6 +24,7 @@ import { filesInGroup, formatDay, plural, senderName, totalSize } from "./format
 import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon, MoreIcon } from "./Icons";
 import { SearchInstead } from "./SearchInstead";
 import { useBriefly } from "./Skeleton";
+import { isHeld, ListJobNote, useJobOnPage, useListJob } from "./listJobs";
 import { groupingText, readingText, useSince, Working, WorkingBar } from "./Working";
 import { appendNodes, branchId, openPages, pathKey, segment, treeRows, updateNodes, type BranchRow, type FileRow, type TreePages, type TreeRow } from "./threadRows";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
@@ -210,8 +211,16 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     treesOf(client).latest = { shape, scope, tree };
   }, [client, identity, shape, scope, ownPages, expanded]);
 
-  const read = (path: ThreadPathSegment[], cursor: string | null, page_size = request.page_size) =>
-    client.queryThreadNodes({ ...request, page_size, path, cursor }, reading.current);
+  const [job, setJob] = useState<DecimalId>();
+  const mounted = useRef(true);
+  /** The tree was left before it was complete, so the next request opens it again. */
+  const reopened = useRef(!!start.known?.pages["[]"]?.data?.pending);
+  const read = (path: ThreadPathSegment[], cursor: string | null, page_size = request.page_size, opens = false) =>
+    // Only the first level can be a job of its own.
+    client.queryThreadNodes({ ...request, page_size, path, cursor, ...(!path.length && { opens }) }, reading.current).then(next => {
+      if (!path.length && !cursor && mounted.current) setJob(next.pending ? next.job_id : undefined);
+      return next;
+    });
   /** Hide and block rules can take away anything that is shown. */
   const rulesChanged = (next: ThreadNodesResponse) => !!snapshot.current && snapshot.current !== String(next.meta.policy_generation);
 
@@ -221,7 +230,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     inFlight.current.add(key);
     put(pages => ({ ...pages, [key]: { data: pages[key]?.data, loading: true } }));
     try {
-      let next = await read(path, cursor);
+      let next = await read(path, cursor, undefined, !cursor);
       // Counting a huge newsgroup takes long. Meanwhile the server names the branches of its newest files.
       for (let turn = 0; next.pending && next.kind === "branches" && !next.branches.length; turn++) {
         await askAgain(turn);
@@ -278,7 +287,9 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     const first = !all && endless && atTop();
     // While the branches are still being counted, asking for more than there are makes the server look at more files.
     const wanted = rowsOf(before) + (before.pending && !before.next_cursor ? request.page_size ?? 0 : 0);
-    const next = await read(path, null, first ? request.page_size : Math.min(most, Math.max(request.page_size ?? 0, wanted)));
+    const opens = !path.length && reopened.current;
+    if (opens) reopened.current = false;
+    const next = await read(path, null, first ? request.page_size : Math.min(most, Math.max(request.page_size ?? 0, wanted)), opens);
     if (active !== generation.current) return false;
     if (rulesChanged(next)) { void renew(); return false; }
     snapshot.current = String(next.meta.policy_generation);
@@ -338,11 +349,12 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   useEffect(() => {
     const stop = new AbortController();
     reading.current = stop.signal;
+    mounted.current = true;
     if (start.known) {
       refresh();
       for (const id of start.known.expanded) if (!start.known.pages[id]) void load(JSON.parse(id) as ThreadPathSegment[]);
     } else void load([]);
-    return () => { stop.abort(); generation.current++; inFlight.current.clear(); };
+    return () => { stop.abort(); mounted.current = false; generation.current++; inFlight.current.clear(); };
     // The parent keys the tree by the complete request.
   }, [client]);
 
@@ -545,11 +557,15 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const data = pages["[]"]?.data, [one, many] = data?.kind === "files" ? ["file", "files"] : VALUES[request.levels[0]?.key as keyof typeof VALUES] ?? ["group", "groups"];
   const growing = Object.entries(pages).some(([key, { data }]) => data?.pending && data.branches.length > 0 && (key === "[]" || places.has(key)));
   const failed = !!pages["[]"]?.error;
-  const doing = failed ? null : !data ? readingText(props.query, true) : growing ? groupingText(props.query) : null;
+  const making = useListJob(job);
+  useJobOnPage(identity, job);
+  const again = () => { reopened.current = true; if (data) refreshNow(); else { generation.current++; inFlight.current.clear(); void load([]); } };
+  const doing = failed || isHeld(making) ? null : !data ? readingText(props.query, true) : growing ? groupingText(props.query) : null;
   const since = useSince(JSON.stringify(request), !!doing);
   return <div className="results-list" data-outgoing={outgoing || undefined}>
     {doing && <WorkingBar />}
     <p className="facet-total">{doing ? <Working since={since}>{doing}</Working> : data && rowsOf(data) ? plural(Math.max(data.total_distinct, rowsOf(data)), one, many) : "\u00a0"}</p>
+    <ListJobNote id={making?.id} onAgain={again} />
     <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>
       <LongList kind="threaded" items={rows} itemKey={row => row.id} render={renderRow} pinned={places.get(active ?? "") ?? -1} onNear={near} /></div>
     {props.onQueryChange && data && !data.pending && !rowsOf(data) && <SearchInstead query={props.query} onQueryChange={props.onQueryChange} />}</div>;

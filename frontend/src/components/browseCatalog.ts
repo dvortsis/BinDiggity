@@ -34,6 +34,8 @@ export interface BrowsePage {
   waiting?: { count: number | null; show: () => void } | null;
   /** Opens and closes the groups of a grouped list. */
   folds?: { toggle: (path: string[], close: boolean) => void; setAll: (closed: boolean) => void; closed: boolean };
+  /** The job of the server that makes the list, until the list is complete. */
+  job?: DecimalId;
   /** The view says here where the reader is in the list. */
   place?: { current: (() => Place) | null };
 }
@@ -111,9 +113,9 @@ async function firstPageRetries<T>(read: () => Promise<T>, firstPage: boolean, s
   }
 }
 
-/** One page of the list that a query describes, in groups or without. */
-function readPage(client: ApiClient, query: BrowseQuery, cursor: string | null, folds: Folds, page_size: number, signal?: AbortSignal): Promise<QueryResponse> {
-  const payload = { ast: { ...query.ast, page_size }, search_phrase: query.phrase, branch: query.branch, cursor };
+/** One page of the list that a query describes, in groups or without. `opens` is as for `queryCatalog`. */
+function readPage(client: ApiClient, query: BrowseQuery, cursor: string | null, folds: Folds, page_size: number, signal?: AbortSignal, opens?: boolean): Promise<QueryResponse> {
+  const payload = { ast: { ...query.ast, page_size }, search_phrase: query.phrase, branch: query.branch, cursor, ...(opens !== undefined && { opens }) };
   return isGrouped(query) ? client.queryGrouped(payload, groupedOptions(query, folds), signal) : client.queryCatalog(payload, signal);
 }
 
@@ -127,7 +129,8 @@ const sameShape = (a: BrowseQuery, b: BrowseQuery) => a.ast.content_type === b.a
   JSON.stringify(a.ast.scope) === JSON.stringify(b.ast.scope);
 
 // Keep one owner of the catalog page so the shell, inspector and viewer see the same publication.
-export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (message: string) => void, autoLoad = true, live = true): BrowsePage {
+// Without `jobs`, a long list is dropped when nobody waits for it, because the page shows something else.
+export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (message: string) => void, autoLoad = true, live = true, jobs = true): BrowsePage {
   const identity = JSON.stringify(query);
   const [page, setPage] = useState<PageState>({ identity, history: [null], index: 0 });
   const sameQuery = page.identity === identity;
@@ -139,6 +142,12 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
   const list = useRef<{ identity: string; result: QueryResponse } | null>(null);
   list.current = read.result && { identity: read.identity, result: read.result };
   const [waiting, setWaiting] = useState<number | null>(0);
+  const [job, setJob] = useState<{ identity: string; id: DecimalId } | null>(null);
+  const noteJob = (result: QueryResponse) => setJob(result.pending && result.job_id !== undefined ? { identity, id: result.job_id } : null);
+  /** Whether a job may make the list, and if so, whether this request is the one that opens it. */
+  const asJob = (opens: boolean) => jobs && (isGrouped(query) || query.ast.projection === "sets") ? opens : undefined;
+  /** The list came back before it was complete, so the next request opens it again. */
+  const reopened = useRef(false);
   const place = useRef<(() => Place) | null>(null);
   const recovery = useRef<string | null>(null);
   const latest = useRef({ query, onStatus });
@@ -192,10 +201,12 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       setTail({ loading: false, error: null });
       setWaiting(0);
       if (list.current) latest.current.onStatus(showing(list.current.result, latest.current.query));
+      reopened.current = !!list.current?.result.pending;
       refreshNow();
       return;
     }
     returned.current = null;
+    reopened.current = false;
     readRevision.current = revision;
     let active = true;
     const signal = reading.current;
@@ -204,8 +215,12 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     const wanted = unlimited && list.current?.identity === identity ? entries(list.current.result) : 0;
     // The files of a group that was opened come first, and the rows below it move down.
     const grouped = isGrouped(latest.current.query);
-    const request = (token: string | null) => readPage(client, latest.current.query, token, latestFolds.current,
-      grouped && wanted && token === null ? Math.min(LIVE_ROWS, wanted + UNLIMITED) : ast.page_size, signal);
+    const request = async (token: string | null, opens = false) => {
+      const result = await readPage(client, latest.current.query, token, latestFolds.current,
+        grouped && wanted && token === null ? Math.min(LIVE_ROWS, wanted + UNLIMITED) : ast.page_size, signal, asJob(opens));
+      if (active && token === null) noteJob(result);
+      return result;
+    };
     setTail({ loading: false, error: null });
     setWaiting(0);
     if (!sameQuery) setPage({ identity, history: [null], index: 0 });
@@ -213,7 +228,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     async function load() {
       try {
         if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
-        let result = await firstPageRetries(() => request(cursor), cursor === null, () => active);
+        let result = await firstPageRetries(() => request(cursor, cursor === null), cursor === null, () => active);
         // A selective filter over a huge newsgroup can examine many files before the first match.
         for (let turn = 0; active && isEmpty(result) && (result.next_cursor || (grouped && result.pending)); turn++) {
           if (result.pending && (grouped || !result.next_cursor)) await askAgain(turn);
@@ -257,9 +272,10 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
           if (turn) await askAgain(turn);
           if (!active) break;
           const { total_distinct, total_is_exact, pending, hierarchy } =
-            await client.queryCatalogSummary({ ast, search_phrase: phrase, branch }, signal);
+            await client.queryCatalogSummary({ ast, search_phrase: phrase, branch, ...(asJob(false) !== undefined && { opens: false }) }, signal);
           const counted = { total_distinct, total_is_exact, pending, hierarchy };
           current = { ...result, ...counted };
+          if (active && !pending) setJob(null);
           // Keep the rows that were read into the list meanwhile.
           if (active && !pending) setRead(prev => prev.identity === identity && prev.result ? { ...prev, result: { ...prev.result, ...counted } } : prev);
         } catch { break; } // The page stays usable with its approximate count.
@@ -277,10 +293,13 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     const started = position.current;
     const { ast } = query;
     const page_size = unlimited ? Math.min(LIVE_ROWS, Math.max(UNLIMITED, entries(list.current.result))) : ast.page_size;
+    const opens = reopened.current;
+    reopened.current = false;
     try {
-      const fresh = await readPage(client, query, cursor, folds, page_size, reading.current);
+      const fresh = await readPage(client, query, cursor, folds, page_size, reading.current, asJob(opens));
       const shown = list.current?.result;
       if (position.current !== started || !shown) return true;
+      noteJob(fresh);
       // Hide or block rules can remove any row, also those that are not read again here.
       if (fresh.meta.policy_generation !== shown.meta.policy_generation) { retry(); return true; }
       if (isEmpty(fresh) && fresh.next_cursor) return fresh.pending ? "soon" : false; // The server has not found the first match yet.
@@ -302,11 +321,11 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     const started = position.current, signal = reading.current;
     setTail({ loading: true, error: null });
     try {
-      let next = await readPage(client, query, from, folds, query.ast.page_size, signal);
+      let next = await readPage(client, query, from, folds, query.ast.page_size, signal, asJob(false));
       // The server makes the grouped list anew when it no longer has it.
       for (let turn = 0; isEmpty(next) && next.pending && position.current === started; turn++) {
         await askAgain(turn);
-        next = await readPage(client, query, from, folds, query.ast.page_size, signal);
+        next = await readPage(client, query, from, folds, query.ast.page_size, signal, asJob(false));
       }
       if (position.current !== started) return;
       const grown = appendPage(list.current!.result, next);
@@ -321,9 +340,10 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       else setTail({ loading: false, error: errorText(err, "Could not load more results.") });
     }
   }
+  const jobId = job?.identity === identity ? job.id : undefined;
   const before = outgoing.current && sameShape(outgoing.current.query, query) ? outgoing.current.result : null;
   if (read.identity !== identity) return { result: null, outgoing: before, pageNumber: 1, loading: true, error: null, previous: null, next: null, retry, refresh, place };
-  const view = { refresh, place, folds: { closed: folds.closed,
+  const view = { refresh, place, job: jobId, folds: { closed: folds.closed,
       toggle: (path: string[], close: boolean) => {
         changeFolds(toggleFold(folds, path));
         if (close) setRead(prev => prev.identity === identity && prev.result ? { ...prev, result: closeGroup(prev.result, path) } : prev);
