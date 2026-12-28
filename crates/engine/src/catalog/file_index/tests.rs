@@ -277,6 +277,14 @@ fn compare(cat: &SqliteCatalog, groups: &[GroupId], when: &str) {
             }
         }
         assert_eq!(paged, expected, "{case}, sorted {sort:?}");
+        let mut every = expected.clone();
+        every.sort_unstable();
+        let mut found = list.up_to(every.len()).unwrap().expect(&case);
+        found.sort_unstable();
+        assert_eq!(found, every, "{case}");
+        if let Some(less) = expected.len().checked_sub(1) {
+            assert_eq!(list.up_to(less).unwrap(), None, "{case}");
+        }
         let skipped = list.page(sort, None, 5, 7).unwrap().unwrap().ids;
         let some: Vec<i64> = expected.iter().skip(5).take(7).copied().collect();
         assert_eq!(skipped, some, "{case}, sorted {sort:?}");
@@ -323,6 +331,92 @@ fn store_all(cat: &SqliteCatalog) {
         }
     }
     panic!("the index is never finished");
+}
+
+/// Lists that a short walk doesn't fill go on with the index, whatever their order is.
+#[test]
+fn a_page_in_any_order_is_the_same_from_the_index() {
+    use AttributeKey::{Extension, Filename, PostDateUtc, Sender, SizeBytes, Subject};
+    let (fx, _, _) = catalog(3_000);
+    let cat = &fx.catalog;
+    store_all(cat);
+    assert!(cat.file_index.is_ready());
+    let key = |field, direction, null_ordering| SortKey {
+        field,
+        direction,
+        null_ordering,
+    };
+    let mut sorts = sorts();
+    for field in [Filename, Subject, Sender, Extension] {
+        sorts.push(vec![key(
+            field,
+            SortDirection::Asc,
+            NullOrdering::UnknownLast,
+        )]);
+        sorts.push(vec![key(
+            field,
+            SortDirection::Desc,
+            NullOrdering::UnknownFirst,
+        )]);
+    }
+    sorts.push(vec![
+        key(Extension, SortDirection::Desc, NullOrdering::UnknownLast),
+        key(PostDateUtc, SortDirection::Asc, NullOrdering::UnknownFirst),
+    ]);
+    let spec = PopulationSpec {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        selector: Some(leaf(FieldPredicate::LteI64 {
+            field: SizeBytes,
+            value: 1,
+        })),
+        hide_known_incomplete: false,
+        search_phrase: None,
+        rules: Vec::new(),
+        now: 1_700_090_000,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: Vec::new(),
+    };
+    let reader = cat.checkout_reader().unwrap();
+    let tx = reader.unchecked_transaction().unwrap();
+    let db: &rusqlite::Connection = &tx;
+    let size = crate::catalog::browse::ScopeSize::of(db, &spec)
+        .unwrap()
+        .unwrap();
+    for sort in &sorts {
+        let (pop, source) = spec.cheapest(db).unwrap();
+        let sql = format!(
+            "{} SELECT f.file_id FROM {source} f ORDER BY {}",
+            pop.sql,
+            crate::query::file_order(sort, "f.file_id")
+        );
+        let expected: Vec<i64> = db
+            .prepare(&sql)
+            .unwrap()
+            .query_map(params_from_iter(&pop.args), |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(expected.len() > 300);
+        let (mut after, mut paged) = (None, Vec::new());
+        loop {
+            let page = spec
+                .page(db, &cat.file_index, &size, sort, after, 0, 150)
+                .unwrap();
+            // Nobody has to ask again and again for files that come late in the order.
+            assert!(page.ids.len() == 150 || page.next.is_none(), "{sort:?}");
+            paged.extend(page.ids);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged, expected, "sorted {sort:?}");
+    }
+    drop(tx);
+    drop(reader);
+    fx.cleanup();
 }
 
 const EXPRESSION: &str = r#"{"node":"and","value":[{"node":"leaf","value":{"op":"eq","field":"extension","value":"png"}},{"node":"leaf","value":{"op":"lte_i64","field":"size_bytes","value":2}}]}"#;

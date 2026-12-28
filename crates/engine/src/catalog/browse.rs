@@ -44,11 +44,13 @@ const MAX_SEARCH_CHUNK: usize = 1 << 16;
 const MOST_FOUND: usize = 4_000_000;
 /// A pattern that fits more senders than this is not looked up sender by sender.
 const MOST_SENDERS: usize = 1_000;
+/// Files of the wanted senders that a walk looks up first, so that it only reads these.
+const MANY: u64 = 200_000;
 /// A selective filter can reject most rows. After this long the page is returned
 /// as it is, with a cursor that continues at the last row examined.
 const WALK_BUDGET: Duration = Duration::from_millis(1500);
 /// The same when the index of files can find the rest.
-const SHORT_WALK: Duration = Duration::from_millis(250);
+const SHORT_WALK: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 250 });
 /// Limit for sorts that no index supports.
 const SORT_BUDGET: Duration = Duration::from_secs(30);
 /// A first look at a long list has so many files, or as many as are found in this time.
@@ -680,14 +682,15 @@ pub(super) fn matches(
     Ok((found as u64 <= few).then_some(found as u64))
 }
 
-/// The files that a query finds, unless there are many. The query takes the limit as its second
-/// parameter.
+/// The files that a query finds, unless there are more than `most`. The query takes the limit as
+/// its second parameter.
 fn some_ids(
     db: &Connection,
     sql: &str,
     mut args: Vec<Value>,
+    most: u64,
 ) -> Result<Option<Vec<i64>>, ContractError> {
-    args.insert(1, Value::Integer(SMALL as i64 + 1));
+    args.insert(1, Value::Integer(most as i64 + 1));
     let found: Vec<i64> = db
         .prepare_cached(sql)
         .and_then(|mut q| {
@@ -695,7 +698,20 @@ fn some_ids(
                 .collect()
         })
         .map_err(persistence)?;
-    Ok((found.len() as u64 <= SMALL).then_some(found))
+    Ok((found.len() as u64 <= most).then_some(found))
+}
+
+/// The files, in order, that a walk looks at. It passes over all others without reading them.
+struct Candidates {
+    files: Vec<i64>,
+    /// Whether they are what the search found, so that it need not be asked about each file.
+    searched: bool,
+}
+
+/// What two lists of files in order have in common.
+pub(super) fn common(mut one: Vec<i64>, other: &[i64]) -> Vec<i64> {
+    one.retain(|file| other.binary_search(file).is_ok());
+    one
 }
 
 /// Everything that defines a population, detached from the request.
@@ -726,16 +742,21 @@ impl PopulationSpec {
     /// Files that include all of the population, when its path or its filter says that there
     /// are few. An index finds those of a sender or a set, where a scan would read the whole
     /// newsgroup.
-    fn few(&self, db: &Connection) -> Result<Option<Vec<i64>>, ContractError> {
+    pub fn few(&self, db: &Connection) -> Result<Option<Vec<i64>>, ContractError> {
+        self.up_to(db, SMALL)
+    }
+
+    fn up_to(&self, db: &Connection, most: u64) -> Result<Option<Vec<i64>>, ContractError> {
         for (key, value, set) in &self.path {
             let found = match (key, value, set) {
                 (Grouping::Attribute(AttributeKey::Sender), Some(sender), _) => {
-                    self.few_of_senders(db, std::slice::from_ref(sender))?
+                    self.few_of_senders(db, std::slice::from_ref(sender), most)?
                 }
                 (Grouping::ReleaseSet, _, Some(set)) => some_ids(
                     db,
                     "SELECT file_id FROM set_members WHERE set_id=?1 LIMIT ?2",
                     vec![set.get().into()],
+                    most,
                 )?,
                 _ => None,
             };
@@ -751,7 +772,7 @@ impl PopulationSpec {
         };
         for part in parts {
             if let Some(senders) = self.senders_of(db, part)?
-                && let Some(files) = self.few_of_senders(db, &senders)?
+                && let Some(files) = self.few_of_senders(db, &senders, most)?
             {
                 return Ok(Some(files));
             }
@@ -821,6 +842,7 @@ impl PopulationSpec {
         &self,
         db: &Connection,
         senders: &[String],
+        most: u64,
     ) -> Result<Option<Vec<i64>>, ContractError> {
         use ContentType::*;
         let types = match self.content_type {
@@ -838,6 +860,7 @@ impl PopulationSpec {
                     "SELECT file_id FROM files INDEXED BY idx_files_type_id
                      WHERE content_type=?1 LIMIT ?2",
                     vec![name.into()],
+                    most.min(SMALL),
                 )?
             } else {
                 some_ids(
@@ -846,6 +869,7 @@ impl PopulationSpec {
                      WHERE content_type=?1 AND content_type<>'unidentified'
                        AND normalized_sender IN (SELECT value FROM json_each(?3)) LIMIT ?2",
                     vec![name.into(), senders.clone().into()],
+                    most,
                 )?
             };
             let Some(found) = found else {
@@ -853,7 +877,7 @@ impl PopulationSpec {
             };
             files.extend(found);
         }
-        Ok((files.len() as u64 <= SMALL).then_some(files))
+        Ok((files.len() as u64 <= most).then_some(files))
     }
 
     /// The population, read in the way that costs least.
@@ -894,11 +918,15 @@ impl PopulationSpec {
             complete: true,
             made: Instant::now(),
         };
-        if before.is_none()
-            && let Some(files) = self.few(db)?
+        if let Some(files) = self.few(db)?
             && files.len() <= LOOK_FILES
         {
             return Ok(complete(files));
+        }
+        if let Some(before) = before
+            && before.next.is_none()
+        {
+            return Ok(before.clone());
         }
         let mut files = before.map_or_else(Vec::new, |b| b.files.clone());
         let mut after = before.and_then(|b| b.next.clone());
@@ -914,7 +942,7 @@ impl PopulationSpec {
             nulls_first: false,
         };
         let started = Instant::now();
-        let search = self.searched(db)?;
+        let candidates = self.candidates(db, true)?;
         let most = files.len() + LOOK_FILES;
         while files.len() < most {
             let left = LOOK_BUDGET.saturating_sub(started.elapsed());
@@ -925,7 +953,7 @@ impl PopulationSpec {
                 db,
                 &size,
                 &walk,
-                search.as_deref(),
+                candidates.as_ref(),
                 after.as_ref(),
                 LOOK_STEP,
                 left,
@@ -941,6 +969,23 @@ impl PopulationSpec {
             complete: false,
             ..complete(files)
         })
+    }
+
+    /// Those files of a sample that belong to this population, which must be a part of the one
+    /// that the sample is from.
+    pub fn sample_within(&self, db: &Connection, all: &Sample) -> Result<Sample, ContractError> {
+        let (pop, source) = self.among(&all.files)?;
+        let sql = format!("{} SELECT f.file_id FROM {source} f", pop.sql);
+        let inside: std::collections::HashSet<i64> = db
+            .prepare(&sql)
+            .and_then(|mut q| {
+                q.query_map(params_from_iter(&pop.args), |r| r.get(0))?
+                    .collect()
+            })
+            .map_err(persistence)?;
+        let mut part = all.clone();
+        part.files.retain(|file| inside.contains(file));
+        Ok(part)
     }
 
     /// The population and the name of its final relation.
@@ -1014,7 +1059,7 @@ impl PopulationSpec {
 
     /// Whether the tables give this population sooner than the index of files, which has to go
     /// through all of them.
-    fn is_tiny(&self, db: &Connection) -> Result<bool, ContractError> {
+    pub fn is_tiny(&self, db: &Connection) -> Result<bool, ContractError> {
         if ScopeSize::of(db, self)?.is_none_or(|size| size.files <= SORT_AT_ONCE) {
             return Ok(true);
         }
@@ -1068,11 +1113,21 @@ impl PopulationSpec {
         let small = SORT_AT_ONCE;
         let after = after.as_ref();
         let indexed = || -> Result<Option<IdPage>, ContractError> {
-            if small == 0 || !IndexedList::sorts_by(sort) {
+            if small == 0 {
                 return Ok(None);
             }
-            match self.indexed(db, index, false)? {
-                Some(list) => list.page(sort, after, skip, limit),
+            let Some(list) = self.indexed(db, index, false)? else {
+                return Ok(None);
+            };
+            if IndexedList::sorts_by(sort) {
+                return list.page(sort, after, skip, limit);
+            }
+            // The index tells which files these are, and a few are soon put in any order.
+            match list.up_to(SMALL as usize)? {
+                Some(files) => {
+                    let source = self.among(&files)?;
+                    self.sorted(db, source, sort, after, skip, limit).map(Some)
+                }
                 None => Ok(None),
             }
         };
@@ -1083,6 +1138,7 @@ impl PopulationSpec {
             // Even these are some reads for each file, and the index is mostly in memory.
             if files.len() > QUICK_TO_READ
                 && index.is_ready()
+                && IndexedList::sorts_by(sort)
                 && let Some(page) = indexed()?
             {
                 return Ok(page);
@@ -1097,11 +1153,12 @@ impl PopulationSpec {
         } else if skip == 0
             && let Some(walk) = Walk::new(sort, self.content_type)
         {
-            let search = self.searched(db)?;
-            let search = search.as_deref();
+            // The index is quicker than looking up all files of a busy sender.
+            let candidates = self.candidates(db, !index.is_ready())?;
+            let candidates = candidates.as_ref();
             // A filter that few files pass makes the walk long, and then the index is faster.
-            if small > 0 && index.is_ready() && IndexedList::sorts_by(sort) {
-                let page = self.walk(db, size, &walk, search, after, limit, SHORT_WALK)?;
+            if small > 0 && index.is_ready() {
+                let page = self.walk(db, size, &walk, candidates, after, limit, SHORT_WALK)?;
                 if page.ids.len() >= limit || page.next.is_none() {
                     return Ok(page);
                 }
@@ -1109,7 +1166,9 @@ impl PopulationSpec {
                     return Ok(page);
                 }
             }
-            return self.walk(db, size, &walk, search, after, limit, WALK_BUDGET);
+            // Whoever reads on finds the index ready sooner.
+            let _hurry = (!index.is_ready()).then(|| index.hurry());
+            return self.walk(db, size, &walk, candidates, after, limit, WALK_BUDGET);
         } else if let Some(page) = indexed()? {
             return Ok(page);
         } else {
@@ -1118,13 +1177,29 @@ impl PopulationSpec {
         self.sorted(db, self.build(drive)?, sort, after, skip, limit)
     }
 
-    /// What the search found, for [`Self::walk`]. It is looked up in memory, because asking the
-    /// index about each file would make a word slow that many files have, but not the newest.
-    fn searched(&self, db: &Connection) -> Result<Option<Vec<i64>>, ContractError> {
-        match &self.search_phrase {
-            Some(phrase) => found_files(db, phrase),
-            None => Ok(None),
-        }
+    /// What the search found and, if asked for, what the wanted senders posted, for
+    /// [`Self::walk`]. They are looked up in memory, because asking about each file would make a
+    /// word slow that many files have, but not the newest.
+    fn candidates(
+        &self,
+        db: &Connection,
+        senders: bool,
+    ) -> Result<Option<Candidates>, ContractError> {
+        let found = match &self.search_phrase {
+            Some(phrase) => found_files(db, phrase)?,
+            None => None,
+        };
+        let sent = if senders { self.up_to(db, MANY)? } else { None };
+        let sent = sent.map(|mut files| {
+            files.sort_unstable();
+            files
+        });
+        let searched = found.is_some();
+        let files = match (found, sent) {
+            (Some(found), Some(sent)) => Some(common(sent, &found)),
+            (found, sent) => found.or(sent),
+        };
+        Ok(files.map(|files| Candidates { files, searched }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1133,14 +1208,14 @@ impl PopulationSpec {
         db: &Connection,
         size: &ScopeSize,
         walk: &Walk,
-        search: Option<&[i64]>,
+        candidates: Option<&Candidates>,
         after: Option<&Position>,
         limit: usize,
         budget: Duration,
     ) -> Result<IdPage, ContractError> {
         let started = Instant::now();
         let mut after = after.cloned();
-        let (pop, source) = if search.is_some() {
+        let (pop, source) = if candidates.is_some_and(|c| c.searched) {
             let rest = Self {
                 search_phrase: None,
                 ..self.clone()
@@ -1153,14 +1228,14 @@ impl PopulationSpec {
         let mut filter = db.prepare(&sql).map_err(persistence)?;
         let mut args = pop.args;
         let first = FIRST_CHUNK.max(limit + 1);
-        let (mut chunk, most) = match search {
+        let (mut chunk, most) = match candidates {
             Some(_) => (MAX_CHUNK.max(first), MAX_SEARCH_CHUNK),
             None => (first, MAX_CHUNK),
         };
         let mut part = first;
         let mut found: Vec<Position> = Vec::new();
         loop {
-            let mut candidates = walk
+            let mut next = walk
                 .next(
                     db,
                     &size.partitions,
@@ -1169,12 +1244,12 @@ impl PopulationSpec {
                     chunk,
                 )
                 .map_err(persistence)?;
-            let exhausted = candidates.len() < chunk;
-            let last = candidates.last().cloned();
-            if let Some(files) = search {
-                candidates.retain(|p| files.binary_search(&p.id).is_ok());
+            let exhausted = next.len() < chunk;
+            let last = next.last().cloned();
+            if let Some(Candidates { files, .. }) = candidates {
+                next.retain(|p| files.binary_search(&p.id).is_ok());
             }
-            let mut rest = &candidates[..];
+            let mut rest = &next[..];
             while !rest.is_empty() {
                 let now;
                 (now, rest) = rest.split_at(part.min(rest.len()));
@@ -1319,6 +1394,7 @@ pub(super) struct Look<T> {
 }
 
 /// The newest files of a population.
+#[derive(Clone)]
 pub(super) struct Sample {
     pub files: Vec<i64>,
     /// Where the walk to older files goes on.
@@ -1329,6 +1405,33 @@ pub(super) struct Sample {
 }
 
 impl Sample {
+    /// The first page of the files, newest first. More can come after them.
+    pub fn page(&self, db: &Connection, limit: usize) -> Result<IdPage, ContractError> {
+        if self.files.len() <= limit {
+            return Ok(IdPage {
+                ids: self.files.clone(),
+                next: self.next.clone(),
+            });
+        }
+        let ids = self.files[..limit].to_vec();
+        let next = ids
+            .last()
+            .map(|&id| {
+                db.query_row(
+                    "SELECT post_date_utc FROM files WHERE file_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map(|date| Position {
+                    keys: vec![date],
+                    id,
+                })
+            })
+            .transpose()
+            .map_err(persistence)?;
+        Ok(IdPage { ids, next })
+    }
+
     /// Whether it is time to look at more files for somebody who has seen all of these.
     pub fn may_grow(&self) -> bool {
         self.next.is_some() && self.files.len() < LOOK_MOST && self.made.elapsed() >= LOOK_AGAIN

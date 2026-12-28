@@ -249,6 +249,7 @@ impl SqliteCatalog {
         spec: &PopulationSpec,
         level: &ThreadLevelSpec,
         wanted: usize,
+        around: Option<Arc<BranchLook>>,
     ) -> Result<Arc<BranchLook>, ContractError> {
         let before = self.aggregates.look::<BranchLook>(key);
         if let Some(look) = &before
@@ -258,7 +259,13 @@ impl SqliteCatalog {
         }
         let look = self.with_reader(|db| {
             let db = &db.unchecked_transaction().map_err(persistence)?;
-            let sample = spec.sample(db, before.as_ref().and_then(|b| b.1.as_ref()))?;
+            let around = around.as_ref().and_then(|look| look.1.as_ref());
+            let seen = match (&before, around) {
+                (None, Some(all)) => Some(spec.sample_within(db, all)?),
+                _ => None,
+            };
+            let before = before.as_ref().and_then(|b| b.1.as_ref());
+            let sample = spec.sample(db, before.or(seen.as_ref()))?;
             let sizer = Sizer::brief(db, &self.posted_sizes);
             let list = branches(db, spec.among(&sample.files)?, level, sizer)?;
             Ok(Arc::new((list, Some(sample))))
@@ -266,6 +273,19 @@ impl SqliteCatalog {
         self.aggregates.keep_look(*key, look.clone());
         Ok(look)
     }
+}
+
+/// Identifies the branches of a level.
+fn branches_key(spec: &PopulationSpec, level: &ThreadLevelSpec, policy_generation: i64) -> Key {
+    let detail = format!("{:?}{:?}{:?}", level.key, level.sort_by, level.direction);
+    spec.key("branches", &detail, policy_generation)
+}
+
+/// Whether files in this order are in that of a [`Sample`].
+fn is_newest_first(sort: &[SortKey]) -> bool {
+    matches!(sort, [key] if key.field == AttributeKey::PostDateUtc
+        && key.direction == SortDirection::Desc
+        && key.null_ordering == NullOrdering::UnknownLast)
 }
 
 impl Branches {
@@ -593,6 +613,18 @@ impl SqliteCatalog {
         let size =
             ScopeSize::of(&tx, &spec)?.ok_or_else(|| persistence("newsgroup scope has no size"))?;
         let limit = req.limit();
+        // The branch was found in a first look at the branches beside it, while the list of them
+        // is still being made. That look knows some of the files, too.
+        let around = match (req.path.split_last(), &req.cursor) {
+            (Some((_, path)), None) => {
+                let level = &req.levels[path.len()];
+                let mut around = spec.clone();
+                around.path.pop();
+                let key = branches_key(&around, level, meta.policy_generation);
+                self.aggregates.look::<BranchLook>(&key)
+            }
+            _ => None,
+        };
         let Some(level) = req.levels.get(req.path.len()) else {
             let cursor = req
                 .cursor
@@ -605,15 +637,24 @@ impl SqliteCatalog {
             let after_first = cursor.is_some();
             let (after, shown) = cursor.map_or((None, 0), |c| (c.after, c.rows));
             let skip = if after.is_some() { 0 } else { shown };
-            let page = spec.page(
-                &tx,
-                &self.file_index,
-                &size,
-                &req.leaf_sort_keys,
-                after,
-                skip,
-                limit as usize,
-            )?;
+            let seen = match around.as_ref().and_then(|look| look.1.as_ref()) {
+                Some(all) if is_newest_first(&req.leaf_sort_keys) && !spec.is_tiny(&tx)? => {
+                    Some(spec.sample_within(&tx, all)?).filter(|seen| !seen.files.is_empty())
+                }
+                _ => None,
+            };
+            let page = match seen {
+                Some(seen) => seen.page(&tx, limit as usize)?,
+                None => spec.page(
+                    &tx,
+                    &self.file_index,
+                    &size,
+                    &req.leaf_sort_keys,
+                    after,
+                    skip,
+                    limit as usize,
+                )?,
+            };
             let (mut pop, source) = spec.among(&page.ids)?;
             let mut files = leaves(&tx, &mut pop, &source, req, None)?;
             let rank: std::collections::HashMap<_, _> = page
@@ -645,8 +686,7 @@ impl SqliteCatalog {
         };
         tx.commit().map_err(persistence)?;
         drop(reader);
-        let detail = format!("{:?}{:?}{:?}", level.key, level.sort_by, level.direction);
-        let key = spec.key("branches", &detail, meta.policy_generation);
+        let key = branches_key(&spec, level, meta.policy_generation);
         let cursor = req
             .cursor
             .as_deref()
@@ -706,7 +746,9 @@ impl SqliteCatalog {
             .map_or(0, |c| c.rows.min(i64::MAX as u64) as i64);
         let end = offset.saturating_add(limit);
         let look = match &found {
-            None if !counted => Some(self.look_at_branches(&key, &spec, level, end as usize)?),
+            None if !counted => {
+                Some(self.look_at_branches(&key, &spec, level, end as usize, around)?)
+            }
             _ => None,
         };
         let found = match found {

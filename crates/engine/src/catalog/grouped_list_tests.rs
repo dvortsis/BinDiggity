@@ -821,6 +821,92 @@ fn busy(cat: &SqliteCatalog) -> Vec<std::sync::mpsc::Sender<()>> {
     (0..MAX_WITH_SMALL as u8).map(job).collect()
 }
 
+/// A branch that a first look found shows the files that it was found by at once, and reading on
+/// brings the others.
+#[test]
+fn the_files_of_a_branch_are_there_before_the_list_of_branches_is() {
+    let (fx, _, _) = catalog(3_000);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET normalized_sender='busy@x' WHERE file_id%3>0;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let short = AggregateWait {
+        small: Duration::from_millis(20),
+        large: Duration::from_millis(20),
+    };
+    let mut request = ThreadNodesRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: by(&[ThreadGroupKey::Sender, ThreadGroupKey::Extension]).levels,
+        path: vec![],
+        within: vec![],
+        leaf_sort_keys: sorted(AttributeKey::PostDateUtc, SortDirection::Desc),
+        cursor: None,
+        page_size: Some(1_000),
+    };
+    let others = busy(cat);
+    let mut files = 0;
+    for value in ["busy@x", "png"] {
+        let level = cat.browse_thread_nodes(&request, short).unwrap();
+        assert!(level.pending, "{value} is in a complete list");
+        let mut branches = level.branches.iter();
+        let branch = branches.find(|b| b.value.as_deref() == Some(value));
+        let branch = branch.unwrap();
+        files = branch.file_count;
+        request.path.push(ThreadPathSegment {
+            key: branch.key,
+            value: branch.value.clone(),
+            set_id: None,
+        });
+    }
+    let first = cat.browse_thread_nodes(&request, short).unwrap();
+    assert!(files > 0);
+    assert_eq!(first.files.len() as u64, files);
+    assert!(first.next_cursor.is_some());
+    let read_on = |mut page: ThreadNodesResponse, size| {
+        let mut found: Vec<_> = page.files.iter().map(|f| f.file_id).collect();
+        while page.next_cursor.is_some() {
+            let next = ThreadNodesRequest {
+                cursor: page.next_cursor,
+                page_size: Some(size),
+                ..request.clone()
+            };
+            page = cat.browse_thread_nodes(&next, short).unwrap();
+            found.extend(page.files.iter().map(|f| f.file_id));
+        }
+        found
+    };
+    let whole = read_on(first, 1_000);
+    // A page that ends among the known files goes on there.
+    let small = ThreadNodesRequest {
+        page_size: Some(7),
+        ..request.clone()
+    };
+    let small = cat.browse_thread_nodes(&small, short).unwrap();
+    assert_eq!(small.files.len(), 7);
+    assert_eq!(read_on(small, 90), whole);
+    // Another order can't begin with the newest files.
+    let mut oldest = request.clone();
+    oldest.leaf_sort_keys = sorted(AttributeKey::PostDateUtc, SortDirection::Asc);
+    let oldest = cat.browse_thread_nodes(&oldest, short).unwrap();
+    assert_ne!(oldest.files.len() as u64, files);
+
+    drop(others);
+    cat.aggregates.edited();
+    let all = cat.browse_thread_nodes(&request, NOW).unwrap();
+    let all = read_on(all, 1_000);
+    assert!(all.len() as u64 > files);
+    assert_eq!(whole, all);
+    fx.cleanup();
+}
+
 #[test]
 fn a_list_that_takes_long_shows_its_newest_files_first() {
     let (fx, groups, _) = catalog(300);
