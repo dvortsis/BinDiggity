@@ -437,7 +437,6 @@ export function AppShell(props: AppShellProps) {
       <div className="brand" role="img" aria-label="BinDiggity" title="BinDiggity">
         {LOGOS[light ? "light" : "dark"].map(([kind, file, width, height]) =>
           <img key={kind} className={"brand-logo brand-logo-" + kind} src={`/branding/logos/${file}.webp`} alt="" width={width} height={height} />)}
-        <span className="brand-tagline" aria-hidden="true"><b>No diggity. Just binaries.</b><i>Dig where others don’t.</i></span>
         <img className="brand-mark" src="/branding/favicons/favicon-192.png" alt="" width="44" height="44" />
       </div>
       <form className="catalog-search" role="search" onSubmit={e => { e.preventDefault(); search(searchText.trim()); }}>

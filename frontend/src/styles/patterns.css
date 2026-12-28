@@ -194,10 +194,6 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-files > li[data-none] :is(b, svg) { color: var(--muted); font-weight: 400; opacity: .7; }
 .group-files-none { color: var(--muted); font-size: .8125rem; line-height: 24px; text-align: center; }
 .group-files :is(b, span, small) { white-space: nowrap; }
-.group-reads { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: .8125rem; }
-.group-reads > li { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); }
-.group-reads > li > .meter { flex: 1 0 100%; }
-.group-reads strong { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-weight: 600; }
 .group-line { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-2); min-width: 0; }
 .group-line > .group-more + .link-button { grid-column: 3; }
 .group-line > .meter { grid-template: 24px / minmax(2rem, 1fr) 3.5rem; }
@@ -232,6 +228,25 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 @container canvas (70rem <= width < 86rem) { [data-detail="detailed"] .group-main { grid-template-columns: minmax(19.25rem, 1fr) minmax(28rem, 1.5fr) auto; } }
 @container canvas (width >= 78rem) { .group-main { grid-template-columns: minmax(28rem, 1fr) minmax(28.25rem, 1.4fr) auto; } }
 @container canvas (width >= 86rem) { [data-detail="detailed"] .group-main { grid-template-columns: minmax(32.25rem, 1fr) minmax(28.25rem, 1.4fr) auto; } }
+/* What only the most detailed view shows. The names stand once above each column, and with every value where the columns wrap. */
+.fact-block { container: facts / inline-size; grid-column: 1 / -1; display: grid; gap: var(--space-2); min-width: 0; margin-block-start: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--border-soft); border-radius: var(--control-radius); font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.fact-line { display: grid; gap: 2px var(--space-3); min-width: 0; }
+.fact-line > strong { display: flex; align-items: center; gap: 5px; min-width: 0; font-weight: 600; }
+.fact-line > strong > svg { flex: none; color: var(--muted); }
+.fact-line > strong > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fact-line dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-1) var(--space-3); margin: 0; }
+.fact-line dl > div { min-width: 0; }
+.fact-line dt { color: var(--muted); font-size: .75rem; line-height: 16px; }
+.fact-line dd { margin: 0; line-height: 20px; }
+@container facts (width < 66rem) { .fact-line + .fact-line { padding-block-start: var(--space-2); border-block-start: 1px solid var(--border-soft); } }
+@container facts (width >= 34rem) { .fact-line dl { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@container facts (width >= 66rem) {
+  .fact-line { grid-template-columns: minmax(7rem, 1.6fr) minmax(0, 8fr); align-items: end; }
+  .fact-line dl { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+  .fact-line > strong { line-height: 20px; }
+  .fact-line[data-account] + .fact-line[data-account] dt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .fact-block > .fact-line[data-account] + .fact-line[data-account] { margin-block-start: -4px; }
+}
 /* The most compact view: a line for each newsgroup, in columns from a small tablet on. */
 [data-detail="compact"] .group-main { padding-block: var(--space-1); gap: var(--space-1) var(--space-4); align-items: center; }
 [data-detail="compact"] .group-main > .group-identity { font-size: .9375rem; }

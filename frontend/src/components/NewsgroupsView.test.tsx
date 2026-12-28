@@ -753,13 +753,19 @@ it("shows more or less of each group, and remembers how much", async () => {
   // On the line of the name. Below it come the files, then the progress, then the buttons.
   expect(row().querySelector(".group-name > .group-origin")!.textContent).toBe("Primary");
   expect([...row().children].map(part => part.className.split(" ").at(-1))).toEqual(["group-identity", "group-files-none", "group-status", "row-actions"]);
-  expect(row().querySelector(".group-reads")).toBeNull();
+  expect(row().querySelector(".fact-block")).toBeNull();
   choose("compact");
   expect(row().querySelector(".group-origin, .group-reach")).toBeNull();
   // Its buttons keep their names.
   expect(row().querySelector(".group-settings")!.getAttribute("aria-label")).toBe("Settings of alt.photos");
   choose("detailed");
-  expect(row().querySelector(".group-reads")!.textContent).toContain("PrimaryCrawled back to");
+  // All of the usual row, and below it a line for each account and one for the newsgroup.
+  expect(row().querySelector(".group-name > .group-origin")!.textContent).toBe("Primary");
+  const [account, whole] = [...row().querySelectorAll(".fact-line")];
+  expect(account.querySelector("strong")!.textContent).toBe("Primary");
+  expect(account.textContent).toMatch(/Oldest post read.*2023.*Last crawl/);
+  expect([...whole.querySelectorAll("dt")].map(label => label.textContent)).toEqual(
+    ["Files in all", "New in this crawl", "Refreshes", "Next refresh", "Headers a refresh", "Older posts", "Keeps posts", "This crawl ends"]);
   expect(localStorage.getItem("bindiggity.groupDetail")).toBe("detailed");
 });
 

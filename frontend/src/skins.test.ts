@@ -190,13 +190,12 @@ it("gives the left bar and the top bar light colors in every skin with a light p
   for (const bar of ["nav-rail", "top-bar"]) expect(painted(bar, '\\[data-scheme="light"\\]')).toEqual(painted(bar));
 });
 
-it("fills the whole top bar of '90s Retro, and keeps the search field in its place on Home", () => {
+it("fills the whole top bar of '90s Retro", () => {
   const css = readFileSync(resolve(__dirname, "styles/skins.css"), "utf8");
   const scene = css.match(/^:root\[data-skin="retro-90s"\] \.top-bar::before \{[^}]*\}/m)![0];
   expect(scene).toMatch(/position: absolute; inset: 0;/);
   expect(scene).toMatch(/repeat-x/);
   expect(css).not.toMatch(/data-skin="retro-90s"\][^{]*\.top-bar::before \{[^}]*\bwidth:/);
-  expect(css).toMatch(/:has\(\.home-hero\) \.brand-tagline \{ visibility: hidden; \}/);
 });
 
 it("shows the version that the server has", () => {

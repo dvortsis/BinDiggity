@@ -93,18 +93,6 @@
 :root[data-skin="retro-90s"] .brand-logo-retro { display: block; filter: drop-shadow(0 0 10px rgb(255 43 214 / 35%)); }
 :root[data-skin] [data-rail-collapsed="true"] .top-bar .brand-logo-retro { display: none; }
 @media (width < 768px) { :root[data-skin] .top-bar .brand-logo-retro { display: none; } }
-@media (min-width: 1680px) {
-  :root[data-skin="retro-90s"] .brand-tagline {
-    display: grid; justify-items: start; gap: 4px; flex: none; margin-inline-end: 6px; font-style: italic;
-  }
-  :root[data-skin="retro-90s"] .brand-tagline b {
-    padding: 3px 14px; border-radius: 999px; background: var(--neon-yellow); color: #120C3C; font-weight: 900;
-    box-shadow: 0 0 14px rgb(255 210 63 / 45%);
-  }
-  /* The banner on Home says it already. Its place stays, so that the bar is the same on every page. */
-  :root[data-skin="retro-90s"] .app-shell:has(.home-hero) .brand-tagline { visibility: hidden; }
-  :root[data-skin="retro-90s"] .brand-tagline i { color: var(--chrome-text); text-shadow: 0 0 4px var(--chrome-bg), 0 0 4px var(--chrome-bg), 0 0 6px var(--chrome-bg); font-weight: 700; padding-inline-start: 10px; }
-}
 :root[data-skin="retro-90s"] .catalog-search { border-width: 2px; box-shadow: 0 0 14px rgb(34 228 255 / 35%), inset 0 0 10px rgb(34 228 255 / 12%); }
 :root[data-skin="retro-90s"] .catalog-search .kbd-chip { background: #1C1F5C; color: #F5F6FF; border-color: #4A50B8; }
 :root[data-skin="retro-90s"] .status-widget {
@@ -460,7 +448,6 @@
 }
 :root[data-skin="retro-90s"][data-scheme="light"] .top-bar::after { box-shadow: none; }
 :root[data-skin="retro-90s"][data-scheme="light"] .brand-logo-retro { filter: none; }
-:root[data-skin="retro-90s"][data-scheme="light"] .brand-tagline b { box-shadow: 0 2px 8px rgb(139 43 226 / 22%); }
 :root[data-skin="retro-90s"][data-scheme="light"] .catalog-search { box-shadow: 0 2px 10px rgb(139 43 226 / 16%); }
 :root[data-skin="retro-90s"][data-scheme="light"] .catalog-search .kbd-chip { background: var(--surface-alt); color: var(--text); border-color: var(--border-soft); }
 :root[data-skin="retro-90s"][data-scheme="light"] .status-widget,
