@@ -29,13 +29,13 @@ export interface SpeedTrack {
 export const NO_TRACK: SpeedTrack = { running: new Map(), samples: [] };
 
 /** Takes in the latest list of jobs. Returns the same track when it tells nothing new. */
-export function trackCrawls(track: SpeedTrack, jobs: readonly DurableJobDto[], now: number): SpeedTrack {
+export function trackCrawls(track: SpeedTrack, jobs: readonly DurableJobDto[], now: number, readBy = headersRead): SpeedTrack {
   const running = new Map<string, number>();
   let more = 0;
   for (const job of jobs) {
     const before = track.running.get(job.job_id);
     if (job.kind !== "header_crawl" || (job.state !== "running" && before === undefined)) continue;
-    const read = headersRead(job);
+    const read = readBy(job);
     // A crawl that is seen for the first time may have read these headers before a break.
     more += Math.max(0, read - (before ?? read));
     if (job.state === "running") running.set(job.job_id, read);

@@ -140,7 +140,9 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .hint-button:not(:disabled):hover { background: var(--surface-alt); color: var(--text); }
 .browse-popover.hint-popover { gap: var(--space-2); padding: var(--space-3) var(--space-4); font-family: var(--font-sans); font-size: .875rem; letter-spacing: normal; text-transform: none; }
 .tag + .tag { margin-inline-start: var(--space-1); }
-/* Your newsgroups. The name has the first line. All the rest stands on the bottom line of the row, in columns and lines that keep their place whatever a newsgroup has to show. */
+/* Your newsgroups. The first line has the name and its accounts. Below it the files stand on the left, at every width, and the
+   progress stands beside the buttons on the right. Each row has the same columns and lines, whatever a newsgroup has to show. When space
+   gets short, all rows change together: the bars shrink, the files take two lines, the bars go, and the buttons keep only their icons. */
 .group-list > .group-item:is(li) { padding: 0; }
 .group-main { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1) var(--space-6); align-items: end; padding: var(--space-3); border-radius: var(--control-radius); cursor: pointer; }
 .group-main:hover { background: var(--surface-alt); }
@@ -151,8 +153,9 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-main :is([title], .state-pill) { position: relative; z-index: 1; }
 .group-main .group-open :is([title], .group-text) { position: static; }
 .panel .group-main p { margin: 0; }
-.group-about { min-width: 0; }
-.group-origin { overflow: hidden; color: var(--muted); font-size: .8125rem; line-height: 24px; text-overflow: ellipsis; white-space: nowrap; }
+/* They give way before the name does. */
+.group-main .group-name > :is(.group-origin, .group-description) { flex: 0 10000 auto; min-width: 4rem; margin: 0; overflow: hidden; color: var(--muted); font-size: .8125rem; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+.group-main .group-name { column-gap: var(--space-3); }
 .group-main > .row-actions { position: relative; z-index: 1; }
 .group-status { display: grid; gap: 4px; min-width: 0; font-size: .8125rem; font-variant-numeric: tabular-nums; }
 .group-status .state-pill { justify-self: start; text-transform: none; }
@@ -163,59 +166,86 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-problem > .link-button { position: relative; z-index: 1; }
 /* Two shares below each other: the whole newsgroup, and the crawl of this moment. */
 .group-meters { container: meters / inline-size; display: grid; min-width: 0; }
-.meter { display: grid; grid-template-columns: minmax(0, 1fr) auto 3.25rem; align-items: center; gap: 2px var(--space-2); min-width: 0; min-height: 24px; }
+/* On a phone two lines: the name with its numbers, and the bar with the time that is left. */
+.meter { display: grid; grid-template: 20px 16px / auto minmax(0, 1fr) 6.75rem; align-items: center; gap: 0 var(--space-2); min-width: 0; min-height: 24px; }
+.meter + .meter { margin-block-start: var(--space-1); }
 .meter[data-none] { opacity: .75; }
 .meter[data-none] > .meter-share { color: var(--muted); font-weight: 400; }
-.meter-name, .meter-count { color: var(--muted); white-space: nowrap; }
-.meter > .progress { grid-area: 2 / 1 / auto / -1; }
+.meter-name, .meter-count, .meter-left { color: var(--muted); white-space: nowrap; }
+.meter > .progress { grid-area: 2 / 1 / auto / span 2; }
 .meter-share { grid-area: 1 / 3; display: inline-flex; align-items: center; justify-content: flex-end; gap: 3px; font-weight: 650; white-space: nowrap; }
 .meter-share > svg { color: var(--success); }
 .meter-count { grid-area: 1 / 2; text-align: end; }
 .meter-count > i { font-style: normal; opacity: .8; }
-@container meters (width >= 21rem) {
-  .meter { grid-template-columns: 5.25rem minmax(3rem, 1fr) 3.5rem 7.75rem; }
-  .meter > .progress, .meter-share, .meter-count { grid-area: auto; }
+.meter-left { grid-area: 2 / 3; text-align: end; }
+@container meters (width >= 28rem) {
+  .meter { grid-template: 24px / 4.75rem minmax(4rem, 1fr) 3.5rem 7.25rem 6.75rem; }
+  .meter + .meter { margin-block-start: 0; }
+  .meter > .progress, .meter-share, .meter-count, .meter-left { grid-area: auto; }
 }
-.group-files { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.75rem, 1fr)); align-items: end; gap: 2px 4px; margin: 0; padding: 0; list-style: none; font-size: .8125rem; font-variant-numeric: tabular-nums; }
-/* What is new stands above the total, and its line stays free without it. */
-.group-files > li { display: grid; grid-template: 16px 24px / auto minmax(0, 1fr); align-items: center; justify-self: start; gap: 0 6px; }
+.group-files { display: grid; grid-template-columns: repeat(5, minmax(5.375rem, 8rem)); justify-content: center; align-items: start; gap: 2px 4px; margin: 0; padding: 0; list-style: none; font-size: .8125rem; font-variant-numeric: tabular-nums; }
+/* What is new stands below the total, and its line stays free without it. */
+.group-files > li { display: grid; grid-template: 24px 16px / auto minmax(0, 1fr); align-items: center; justify-self: start; gap: 0 6px; }
 .group-files svg { color: var(--muted); }
 .group-files b { font-size: .9375rem; font-weight: 600; line-height: 24px; }
-.group-files > li > small { grid-area: 1 / 2; line-height: 16px; }
-.group-files > li > :is(svg, b) { grid-row: 2; }
-[data-detail="compact"] .group-files > li { grid-template-rows: 0 24px; }
+.group-files > li > small { grid-area: 2 / 2; line-height: 16px; }
+[data-detail="compact"] .group-files > li { grid-template-rows: 24px 0; }
 .group-files small { color: var(--accent-soft-text); font-size: .75rem; font-weight: 600; }
 .group-files > li[data-none] :is(b, svg) { color: var(--muted); font-weight: 400; opacity: .7; }
-.group-files-none { color: var(--muted); font-size: .8125rem; line-height: 24px; }
+.group-files-none { color: var(--muted); font-size: .8125rem; line-height: 24px; text-align: center; }
 .group-files :is(b, span, small) { white-space: nowrap; }
-.group-reads { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: .8125rem; }
-.group-reads > li { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); }
-.group-reads > li > .meter { flex: 1 0 100%; }
-.group-reads strong { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-weight: 600; }
 .group-line { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-2); min-width: 0; }
 .group-line > .group-more + .link-button { grid-column: 3; }
-.group-line > .meter { grid-template-columns: minmax(2rem, 1fr) 3.5rem; }
-.group-line > .meter > :is(.meter-name, .meter-count) { display: none; }
+.group-line > .meter { grid-template: 24px / minmax(2rem, 1fr) 3.5rem; }
+.group-line > .meter > :is(.meter-name, .meter-count, .meter-left) { display: none; }
 .group-line > .meter > :is(.progress, .meter-share) { grid-area: auto; }
 .group-line > .meter:only-child { grid-column: 1 / -1; }
 /* Three and two, and not four and one. */
 @container canvas (width < 30rem) { .group-files { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@container canvas (44rem <= width < 66rem) { .group-main > .group-files { grid-template-columns: repeat(3, minmax(0, 5.5rem)); } }
 @container canvas (width < 60rem) { .group-files b { font-size: .875rem; } .group-files > li { column-gap: 4px; } }
-@container canvas (width >= 44rem) {
-  .group-main { grid-template: auto 1fr auto / minmax(0, 1fr) minmax(0, 17rem) auto; }
-  .group-main > .group-identity { grid-area: 1 / 1 / auto / -1; }
-  .group-main > .group-about { grid-area: 2 / 1; }
-  .group-main > .group-status { grid-area: 2 / 2 / span 2 / auto; }
-  .group-main > :is(.group-files, .group-files-none) { grid-area: 3 / 1; max-width: 26rem; }
-  .group-main > .row-actions { grid-area: 2 / 3 / span 2 / auto; flex-wrap: nowrap; justify-content: flex-end; }
+@container canvas (width >= 50rem) {
+  .group-main { grid-template: auto auto / minmax(14.75rem, 1fr) minmax(23.75rem, 1.5fr) auto; }
+  .group-main > .group-identity { grid-column: 1 / -1; }
+  .group-main > :is(.group-files, .group-files-none) { align-self: center; }
+  .group-main > .row-actions { flex-wrap: nowrap; justify-content: flex-end; }
 }
-@container canvas (width >= 60rem) { .group-main { grid-template-columns: minmax(0, 1fr) minmax(0, 26rem) auto; } }
-@container canvas (width >= 84rem) {
-  .group-main { grid-template: auto auto / minmax(12rem, 1.1fr) minmax(23rem, 1.5fr) minmax(25rem, 1fr) auto; }
-  .group-main > .group-status { grid-area: 2 / 2; }
-  .group-main > :is(.group-files, .group-files-none) { grid-area: 2 / 3; max-width: none; }
-  .group-main > .row-actions { grid-area: 2 / 4; }
+@container canvas (50rem <= width < 78rem) { .group-main > .group-files { grid-template-columns: repeat(3, minmax(4.5rem, 7rem)); } }
+/* Whole numbers need more room than "4.6M". */
+@container canvas (70rem <= width < 86rem) { [data-detail="detailed"] .group-main > .group-files { grid-template-columns: repeat(3, minmax(6.25rem, 7rem)); } }
+@container canvas (50rem <= width < 70rem) { [data-detail="detailed"] .group-main > .group-files { grid-template-columns: repeat(2, minmax(6.25rem, 8rem)); } }
+@container canvas (50rem <= width < 67rem) {
+  .group-meters .meter { grid-template: 24px / auto 1fr 7.25rem 6.75rem; }
+  .group-meters .meter + .meter { margin-block-start: 0; }
+  .group-meters .meter > .progress { display: none; }
+  .group-meters .meter > :is(.meter-share, .meter-count, .meter-left) { grid-area: auto; }
+}
+@container canvas (50rem <= width < 60rem) {
+  .group-list:not([data-detail="compact"]) :is(.group-toggle, .group-settings) { display: grid; place-items: center; width: 36px; min-width: 36px; padding: 0; }
+  .group-list:not([data-detail="compact"]) :is(.group-toggle, .group-settings) > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@container canvas (50rem <= width < 78rem) { .group-list:not([data-detail="compact"]) .group-files-none { align-content: center; min-height: 82px; } }
+@container canvas (width >= 67rem) { .group-main { grid-template-columns: minmax(16.75rem, 1fr) minmax(28rem, 1.5fr) auto; } }
+@container canvas (70rem <= width < 86rem) { [data-detail="detailed"] .group-main { grid-template-columns: minmax(19.25rem, 1fr) minmax(28rem, 1.5fr) auto; } }
+@container canvas (width >= 78rem) { .group-main { grid-template-columns: minmax(28rem, 1fr) minmax(28.25rem, 1.4fr) auto; } }
+@container canvas (width >= 86rem) { [data-detail="detailed"] .group-main { grid-template-columns: minmax(32.25rem, 1fr) minmax(28.25rem, 1.4fr) auto; } }
+/* What only the most detailed view shows. The names stand once above each column, and with every value where the columns wrap. */
+.fact-block { container: facts / inline-size; grid-column: 1 / -1; display: grid; gap: var(--space-2); min-width: 0; margin-block-start: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--border-soft); border-radius: var(--control-radius); font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.fact-line { display: grid; gap: 2px var(--space-3); min-width: 0; }
+.fact-line > strong { display: flex; align-items: center; gap: 5px; min-width: 0; font-weight: 600; }
+.fact-line > strong > svg { flex: none; color: var(--muted); }
+.fact-line > strong > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fact-line dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-1) var(--space-3); margin: 0; }
+.fact-line dl > div { min-width: 0; }
+.fact-line dt { color: var(--muted); font-size: .75rem; line-height: 16px; }
+.fact-line dd { margin: 0; line-height: 20px; }
+@container facts (width < 66rem) { .fact-line + .fact-line { padding-block-start: var(--space-2); border-block-start: 1px solid var(--border-soft); } }
+@container facts (width >= 34rem) { .fact-line dl { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@container facts (width >= 66rem) {
+  .fact-line { grid-template-columns: minmax(7rem, 1.6fr) minmax(0, 8fr); align-items: end; }
+  .fact-line dl { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+  .fact-line > strong { line-height: 20px; }
+  .fact-line[data-account] + .fact-line[data-account] dt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .fact-block > .fact-line[data-account] + .fact-line[data-account] { margin-block-start: -4px; }
 }
 /* The most compact view: a line for each newsgroup, in columns from a small tablet on. */
 [data-detail="compact"] .group-main { padding-block: var(--space-1); gap: var(--space-1) var(--space-4); align-items: center; }
@@ -224,7 +254,7 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
 .group-more { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 [data-detail="compact"] :is(.group-toggle, .group-settings) { display: grid; place-items: center; width: 36px; min-width: 36px; padding: 0; }
 [data-detail="compact"] :is(.group-toggle, .group-settings) > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-@container canvas (44rem <= width < 60rem) { [data-detail="compact"] .group-main > .group-files { grid-template-columns: repeat(5, minmax(0, 1fr)); max-width: none; } }
+@container canvas (30rem <= width < 60rem) { [data-detail="compact"] .group-main > .group-files { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
 @container canvas (width < 60rem) {
   [data-detail="compact"] .group-main { grid-template: auto auto / minmax(0, 1fr) auto; }
   /* Only what is news. When it refreshes next is in the other views. */
@@ -234,11 +264,12 @@ fieldset.field-row { min-width: 0; margin: 0; padding: 0; border: 0; }
   [data-detail="compact"] .group-main > :is(.group-files, .group-files-none, .group-status) { grid-area: auto / 1 / auto / -1; }
 }
 @container canvas (width >= 60rem) {
-  [data-detail="compact"] .group-main { grid-template: auto / minmax(9rem, 1.2fr) minmax(15rem, 1.1fr) 25rem auto; }
+  [data-detail="compact"] .group-main { grid-template: auto / minmax(9rem, 1.2fr) 25rem minmax(15rem, 1.1fr) auto; }
   [data-detail="compact"] .group-main > * { grid-area: auto; align-self: center; }
   [data-detail="compact"] .group-files, [data-detail="compact"] .group-files-none { display: grid; grid-template-columns: repeat(5, 4.8rem); gap: 4px; }
 }
-.group-toggle { min-width: 6rem; }
+/* Wide enough for "Stopping…", so that nothing moves on a click. */
+.group-toggle { min-width: 7.25rem; }
 /* As wide open as closed, so that a second click lands on it again. */
 .group-settings { min-width: 6.75rem; }
 .queue-filters > .segmented-control { min-width: 0; }

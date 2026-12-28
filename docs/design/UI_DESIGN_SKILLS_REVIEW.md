@@ -6,7 +6,7 @@
 |---:|---|---|
 | 1 | Shortening of names with dots | New. `GroupName` shortens the first parts, keeps similar names apart, and has the full name in its tooltip. |
 | 2 | The same number in the same form | New. Rows, tabs and bars share `shortCount`. The large live figures are exact, which the design system now says. |
-| 3 | A second line never moves the main figure | New. "+14" stands on a line of its own above, and all totals of a row share the bottom line. |
+| 3 | A second line never moves the main figure | New. "+14" stands on a line of its own below the total, and that line stays free without it. |
 | 4 | The page stays still when a pane opens | PR 96. The file in use keeps its height. |
 | 5 | Room in short windows | New. Pages leave out their subtitle there, tabs stand on the line of the title, and the filters of the groups take one line. At 1500×840 everything above and below the list takes 31% of the height on Discover (35% before) and 28% on Groups (47% before). At 1280×720 it is 32% on Groups. |
 | 6 | Focus ring as wide as the text | PR 96. |

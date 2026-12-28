@@ -7,7 +7,7 @@ import { GroupDirectory } from "./GroupDirectory";
 import { GroupPanel, type GroupTab } from "./GroupPanel";
 import { GROUP_DETAIL, GroupRow, type GroupDetail } from "./GroupRow";
 import { GroupRemoval, type RemovalChoice } from "./GroupRemoval";
-import { ArrowDownIcon, ArrowUpIcon, CalendarIcon, ChevronUpIcon, ClockIcon, CloseIcon, CompassIcon, PauseIcon, PlayIcon, RefreshIcon, SlidersIcon, SortIcon, TrashIcon } from "./Icons";
+import { ArrowDownIcon, ArrowUpIcon, CalendarIcon, ChevronUpIcon, ClockIcon, CloseIcon, CompassIcon, PlayIcon, RefreshIcon, SlidersIcon, SortIcon, StopIcon, TrashIcon } from "./Icons";
 import { isDownloadJob, JobList } from "./JobList";
 import { PillSelect } from "./PillSelect";
 import { useStored } from "./stored";
@@ -44,6 +44,7 @@ interface Props {
   onSettings: (tab: "Automation" | "Storage") => void;
 }
 
+const NO_CRAWLS: readonly DurableJobDto[] = [];
 const REFRESH_MS = 15_000;
 const FILES_MS = 5_000;
 const AT_ONCE = [1, 2, 3, 4, 5, 6, 8, 10, 15, 20];
@@ -253,7 +254,7 @@ export function NewsgroupsView({ client, providers, groups: listed, jobs, error,
           const settings = () => setOpen(shown ? null : { name: g.group_name, tab: "Settings" });
           return <li key={g.group_id} className="group-item" data-open={!!shown || undefined} onContextMenu={event => openMenu(event, () => [
             { label: "Browse", icon: CompassIcon, run: () => onBrowse(g.group_id) },
-            (state.active || active.length > 0) && { label: state.active ? "Stop" : "Start", icon: state.active ? PauseIcon : PlayIcon, disabled: toggling.has(g.group_id), run: () => toggle(g, state.active) },
+            (state.active || active.length > 0) && { label: state.active ? "Stop" : "Start", icon: state.active ? StopIcon : PlayIcon, disabled: toggling.has(g.group_id), run: () => toggle(g, state.active) },
             state.failed.length > 0 && { label: "Try the failed crawl again", icon: RefreshIcon, run: () => retry(g) },
             { label: "Settings", icon: SlidersIcon, checked: shown?.tab === "Settings", run: () => setOpen({ name: g.group_name, tab: "Settings" }) },
             { label: "Crawls", icon: ClockIcon, checked: shown?.tab === "Crawls", run: () => setOpen({ name: g.group_name, tab: "Crawls" }) },
@@ -265,11 +266,11 @@ export function NewsgroupsView({ client, providers, groups: listed, jobs, error,
             { label: g.followed ? "Unfollow" : "Follow", icon: g.followed ? CloseIcon : undefined, run: () => toggleFollow(g) },
             { label: "Remove…", icon: TrashIcon, danger: true, run: () => setRemove(g) },
           ], g.group_name)}>
-            <GroupRow group={g} providers={providers} place={place === undefined ? undefined : place + 1} state={state} detail={detail} plan={schedule?.groups.find(plan => plan.group_id === g.group_id)} onBrowse={() => onBrowse(g.group_id)}
+            <GroupRow group={g} providers={providers} place={place === undefined ? undefined : place + 1} state={state} crawls={crawls.get(g.group_id) ?? NO_CRAWLS} detail={detail} plan={schedule?.groups.find(plan => plan.group_id === g.group_id)} onBrowse={() => onBrowse(g.group_id)}
               onRetry={() => void retry(g)} retrying={retrying === g.group_id}>
               {(state.active || active.length > 0) && <button type="button" className="group-toggle" aria-label={(state.active ? "Stop " : g.followed ? "Start " : "Follow and start ") + g.group_name}
                 title={state.active ? "Stops all crawls of this group until you start it again" : "Crawls this group from all of its accounts"} disabled={toggling.has(g.group_id)} onClick={() => void toggle(g, state.active)}>
-                {state.active ? <PauseIcon size={16} /> : <PlayIcon size={16} />}<span>{toggling.get(g.group_id) ?? (state.active ? "Stop" : g.followed ? "Start" : "Follow and start")}</span></button>}
+                {state.active ? <StopIcon size={16} /> : <PlayIcon size={16} />}<span>{toggling.get(g.group_id) ?? (state.active ? "Stop" : g.followed ? "Start" : "Follow and start")}</span></button>}
               <button type="button" className="group-settings" aria-label={`${shown ? "Close settings" : "Settings"} of ${g.group_name}`} aria-expanded={!!shown} title={shown ? "Close" : "Settings"} onClick={settings}>
                 {shown ? <ChevronUpIcon size={16} /> : <SlidersIcon size={16} />}<span>{shown ? "Close" : "Settings"}</span></button>
             </GroupRow>
