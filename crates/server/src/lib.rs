@@ -9,6 +9,7 @@ pub mod backups_api;
 mod category_api;
 pub mod compact_api;
 mod connections;
+mod content_api;
 mod download_queue;
 mod failure_text;
 mod file_index;
@@ -278,6 +279,9 @@ async fn serve(
                 keep_running("prefetch", &stopping, || {
                     let (state, stopping) = (state.clone(), stopping.clone());
                     async move { state.media_coordinator.run_prefetch(&stopping).await }
+                }),
+                keep_running("content checks", &stopping, || {
+                    content_api::run(state.clone(), stopping.clone())
                 }),
             );
         }

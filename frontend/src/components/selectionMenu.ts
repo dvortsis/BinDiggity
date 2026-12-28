@@ -2,7 +2,7 @@ import type { ApiClient } from "../api";
 import type { DecimalId } from "../contracts";
 import type { MenuEntries } from "./contextMenu";
 import { plural } from "./format";
-import { BanIcon, CloseIcon, DownloadIcon, EyeOffIcon, LayersIcon, TrashIcon } from "./Icons";
+import { BanIcon, CloseIcon, DownloadIcon, EyeOffIcon, LayersIcon, SearchIcon, TrashIcon } from "./Icons";
 import type { UndoNotice } from "./UndoToast";
 
 /** Each file gets a rule of its own, which takes the server a moment. */
@@ -19,6 +19,8 @@ export interface SelectionMenuProps {
   onDownload: () => void;
   onPreset?: () => void;
   onCollect?: () => void;
+  /** Looks into the files to find out what they are. */
+  onIdentify?: () => void;
   onExportNzb: () => void;
   onExportCsv?: () => void;
   onDeleteCopies: () => void;
@@ -35,6 +37,7 @@ export function selectionEntries({ client, count, fileIds, disabled, ...on }: Se
     { label: `Download ${what}…`, icon: DownloadIcon, disabled, run: on.onDownload },
     on.onPreset && { label: "Download with a preset…", disabled, run: on.onPreset },
     { label: "Export as NZB", disabled, run: on.onExportNzb },
+    on.onIdentify && { label: "Find out what these are", icon: SearchIcon, disabled, run: on.onIdentify },
     on.onExportCsv && { label: "Export the list as CSV", disabled, run: on.onExportCsv },
     "separator",
     on.onCollect && { label: "Put together in a set…", icon: LayersIcon, disabled, run: on.onCollect },

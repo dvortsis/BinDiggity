@@ -38,6 +38,8 @@ Authoritative data/storage design: [USENET_BROWSER_MASTER_PLAN_v21.md](specifica
 
 **[`0024_cleared_partials.sql`](../migrations/0024_cleared_partials.sql)** adds to `download_partials` the mark of an interrupted download that the user took off the list (`cleared`). Its parts stay on the disk, and the mark goes away when a download goes on from them.
 
+**[`0025_content_checks.sql`](../migrations/0025_content_checks.sql)** holds what is known about files with random names. `content_queue` has the files whose first article will be read, by the stage that says how promising they are, and `content_yield` counts for each stage and newsgroup how many wait, were checked and turned out to be something. `content_checks` has one row for each file that was looked into: what it is, the name it was posted with, where its new name comes from and what an NZB says about itself. It records whether an NZB has a password, but never the password. `content_titles` maps the random name that the volumes of an archive share to its real title, `content_names` holds the names that repair files give for files by the MD5 of their first 16 KiB, and `content_days` counts what was fetched on each day. A renamed file is still found by `posted_name` or `posted_subject` when later parts or cross-posts arrive. The migration makes empty tables and the switch `auto_identify`, which is on; it reads and changes no files.
+
 ## Cold RocksDB Schema
 
 Ten data column families plus `default` ([`cf.rs`](../crates/cold-store/src/cf.rs), [`codec.rs`](../crates/cold-store/src/codec.rs)).

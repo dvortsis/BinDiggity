@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { arrayField, errorText, type ApiClient } from "../api";
 import type { DecimalId, PruneCriteria, PrunePlanDto, WorkDto, WorkKind } from "../contracts";
+import { checkResult } from "./ContentChecks";
 import { formatBytes, plural } from "./format";
 import { off } from "./tip";
 
@@ -28,7 +29,7 @@ export const WORK_LABELS: Record<WorkKind, string> = {
   count_delete: "Counting files", count_block: "Counting files", count_prune: "Counting old posts", count_group: "Counting files",
   delete_files: "Deleting files", delete_copies: "Deleting downloaded copies", delete_downloads: "Deleting downloads", delete_blocked_copies: "Deleting downloads of blocked files",
   remove_group: "Removing",
-  queue_downloads: "Adding downloads to the queue", prune: "Removing old posts", check_catalog: "Checking the catalog",
+  identify_files: "Looking into files", queue_downloads: "Adding downloads to the queue", prune: "Removing old posts", check_catalog: "Checking the catalog",
   back_up_settings: "Backing up the settings", back_up_catalog: "Backing up the full catalog",
 };
 
@@ -70,6 +71,7 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
       parts.push(stopped ? `${label} is only partly removed. Remove it again to go on.` : failed ? `${label} is still here.` : `Removed ${label}.`, failed); break;
     case "prune":
       parts.push(`Removed ${plural(n("deleted_files"), "file")} and ${plural(n("deleted_articles"), "post")} from the catalog.`); break;
+    case "identify_files": parts.push(checkResult(r)); break;
     case "check_catalog":
       parts.push(!stopped && `The catalog is ${r.integrity_ok ? "in order" : "damaged. Restore a backup"}. ${formatBytes(n("freed_bytes"))} freed.`); break;
     case "back_up_settings": case "back_up_catalog": {

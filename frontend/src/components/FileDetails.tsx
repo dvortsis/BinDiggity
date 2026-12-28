@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import { type ApiClient, errorText } from "../api";
-import type { ArchiveEntryDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
+import type { ArchiveEntryDto, ContentFactsDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
+import { contentRows } from "./ContentChecks";
 import { useReconnected } from "./connection";
 import { ConfirmButton } from "./ConfirmButton";
 import { formatBytes, formatUtc } from "./format";
@@ -134,6 +135,13 @@ export function FileMetadata({ client, file }: { client: ApiClient; file: FileRo
     }).catch(() => { /* The folded subject stays. */ });
     return () => { current = false; };
   }, [client, file.file_id]);
+  const [facts, setFacts] = useState<{ id: DecimalId; content: ContentFactsDto | null } | null>(null);
+  useEffect(() => {
+    if (typeof client.getFileContent !== "function") return;
+    let current = true;
+    client.getFileContent(file.file_id).then(({ content }) => { if (current) setFacts({ id: file.file_id, content }); }).catch(() => { /* The other details are enough. */ });
+    return () => { current = false; };
+  }, [client, file.file_id, file.display_filename]);
   const posted = read?.id === file.file_id ? read : null;
   const postedBytes = file.posted_bytes ?? posted?.bytes;
   // The name stands above, and what is as it should be is no news.
@@ -144,6 +152,7 @@ export function FileMetadata({ client, file }: { client: ApiClient; file: FileRo
     ["Type", [sentence(file.content_type), file.extension?.replace(/^\./, "").toUpperCase()].filter(Boolean).join(" · ")],
     ...(file.completeness === "structurally_complete" ? [] : [["Completeness", COMPLETENESS[file.completeness]?.label ?? sentence(file.completeness)]]),
     ...(file.availability === "available" ? [] : [["Availability", sentence(file.availability)]]),
+    ...contentRows(facts?.id === file.file_id ? facts.content : null),
   ];
   const technical = [["Subject", posted?.subject || file.normalized_subject], ["File ID", file.file_id]];
   const list = (facts: readonly (readonly (string | null)[])[]) => <dl className="stat-grid">{facts.map(([key, value]) =>

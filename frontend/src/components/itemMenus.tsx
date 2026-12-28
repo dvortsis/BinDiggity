@@ -4,12 +4,13 @@ import type { ContentType, DecimalId, DownloadLocationDto, FileRowDto, GroupHead
 import { titleCase, type BrowseQuery } from "./BrowseQueryControls";
 import type { FileClick, SetClick, ClickActions } from "./clickActions";
 import { ask, openMenu, type MenuAction, type MenuEntries } from "./contextMenu";
+import { canIdentify, checkResult } from "./ContentChecks";
 import { copyText } from "./editMenu";
 import { downloadStatus, fileName, QUEUING, type FileActionHandlers } from "./FileDetails";
 import { formatDay, plural, senderName } from "./format";
 import { GROUP_LABELS, groupValueLabel, headingLabel, samePath, withinGroup, type WithinGroup } from "./grouping";
 import { BanIcon, BookmarkIcon, CheckCircleIcon, CloseIcon, DownloadIcon, ExternalIcon, EyeOffIcon, FileIcon, FilterIcon, FolderIcon, LayersIcon,
-  PanelRightIcon, PreviewIcon, RulesIcon, ShieldIcon, TrashIcon } from "./Icons";
+  PanelRightIcon, PreviewIcon, RulesIcon, SearchIcon, ShieldIcon, TrashIcon } from "./Icons";
 import { exportWarnings, saveNzb } from "./NzbExchange";
 import type { StartExport } from "./nzbExport";
 import { savedFileEntries, useDownloadLocation } from "./SavedFiles";
@@ -274,6 +275,11 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
     "separator", ...(options.extra ?? []), "separator",
     { label: "Download", icon: DownloadIcon, hint: clickHint("download", clicks?.file, clicks?.file_double), run: () => downloadFile(services, file) },
     typeof client.previewPreset === "function" && { label: "Download with a preset…", run: dialogs.preset },
+    canIdentify(client, file) && { label: "Find out what this is", icon: SearchIcon, run: async () => {
+      onStatus(`Looking into ${name}…`);
+      const result = await client.identifyFiles([id]);
+      if (!isHandedOver(result)) { onStatus(checkResult(result)); onRefresh(); }
+    } },
     { label: "Export as NZB", run: () => exportNzb(services, [id], name) },
     "separator",
     ...filterEntries(services, facts),

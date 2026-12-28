@@ -11,6 +11,10 @@ import type {
   GroupCreatePayload,
   ArchiveEntryDto,
   AutomationSwitchDto,
+  CheckResultDto,
+  ContentChecksDto,
+  ContentCheckSettingsDto,
+  ContentFactsDto,
   PlaybackPlanDto,
   PlaybackPolicyDto,
   PlaybackSeekDto,
@@ -683,6 +687,26 @@ export class ApiClient {
 
   enqueueDownload(fileId: DecimalId, destRelPath?: string): Promise<DownloadReceiptDto> {
     return this.untilDone(() => this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath }));
+  }
+
+  // ---- Files with random names ----
+
+  getContentChecks(): Promise<ContentChecksDto> {
+    return this.request("GET", "/api/v1/content-checks");
+  }
+
+  saveContentCheckSettings(settings: ContentCheckSettingsDto): Promise<ContentChecksDto> {
+    return this.request("PUT", "/api/v1/content-checks/settings", settings);
+  }
+
+  /** Looks into these files now. Many of them go on in the background. */
+  identifyFiles(fileIds: readonly DecimalId[]): Promise<CheckResultDto | HandedOver> {
+    return this.request("POST", "/api/v1/content-checks/files", { file_ids: fileIds });
+  }
+
+  /** What a look into this file has brought, or `null` without one. */
+  getFileContent(fileId: DecimalId): Promise<{ content: ContentFactsDto | null }> {
+    return this.request("GET", `/api/v1/files/${encodeURIComponent(fileId)}/content`);
   }
 
   // ---- The download queue ----

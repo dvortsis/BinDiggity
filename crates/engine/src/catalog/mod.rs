@@ -9,6 +9,8 @@ pub mod compact;
 #[cfg(test)]
 mod compact_tests;
 pub mod containment;
+mod content_checks;
+mod content_results;
 mod crawl_coverage;
 mod crawl_ingest;
 pub mod directory;
@@ -67,6 +69,9 @@ pub use containment::{
     CatalogRuntimeConfig, ContainedCatalogHandle, DEFAULT_MIN_FREE_BYTES, SqliteRuntimeInfo,
     open_contained_catalog, open_contained_read_connection, verify_sqlite_runtime,
 };
+pub(crate) use content_checks::PROGRESS_KEY as CONTENT_SEARCH_KEY;
+pub use content_checks::{Candidate, Search, Stage, StageCounts};
+pub use content_results::{Checked, ContentChanges, ContentFacts, DayCounts, Find, Outcome};
 pub use crawl_coverage::{CrawlOutcome, LastRecrawl, ProviderCoverage};
 pub use file_index::FileIndexStep;
 pub(crate) use group_removal::DELETIONS_KEY;

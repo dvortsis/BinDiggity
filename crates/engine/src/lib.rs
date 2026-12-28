@@ -21,4 +21,5 @@ pub mod repair;
 pub mod retrieval;
 mod settings;
 pub mod storage;
+pub mod unscramble;
 pub mod watches;

@@ -34,6 +34,7 @@ const SWITCH_LABELS: Record<string, string> = {
   auto_backup_cleanup: "Delete old automatic backups",
   auto_maintenance: "Tidy the catalog database every day",
   auto_delete_on_block: "Delete downloads of blocked files",
+  auto_identify: "Identify scrambled files",
   auto_extract: "List the contents of downloaded archives",
 };
 export const switchLabel = (key: string) => SWITCH_LABELS[key] ?? humanizeKey(key);

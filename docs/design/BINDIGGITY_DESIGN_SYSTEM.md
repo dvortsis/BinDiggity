@@ -156,6 +156,8 @@ Paths are relative to `/api/v1`. Braced segments represent encoded parameters. P
 | `listDecisionEvidence` | `GET /decision-evidence?limit={limit}` | Decision history → Refresh Activity, default limit 50. |
 | `getProfileSettings` | `GET /settings/profile` | Automation → Resource Profile and effective limits. |
 | `updateProfileSettings` | `POST /settings/profile` | Apply a preset or save four custom limits. Use returned effective values. |
+| `getContentChecks`, `saveContentCheckSettings` | `GET /content-checks`, `PUT /content-checks/settings` | Scrambled files in Jobs, read again every 3 seconds while the page is visible, and in Settings → Automation. |
+| `identifyFiles`, `getFileContent` | `POST /content-checks/files`, `GET /files/{fileId}/content` | **Find out what this is** for up to 10,000 files, which may go on as background work, and what is known about one file in its details. |
 | `listAutomationSwitches` | `GET /automation/switches` | Automation switches and footer Offline Mode/Pause All. |
 | `setAutomationSwitch` | `POST /automation/switches/{switchKey}` | Send **`{enabled, reason}`**. The key is in the path. Use an accurate action source, or `null` for an omitted reason. Reconcile the returned switch. |
 | `getStorageDiagnostics` | `GET /storage/diagnostics` | Storage → Diagnostics → Refresh Diagnostics. |
@@ -394,6 +396,7 @@ The brand palette contains orange `#FF8A00`, gold `#FFC600`, deep navy `#0B1235`
 | Jobs | `JobList`, `.job-row` | Crawls and set rebuilds in Groups. |
 | Download queue | `DownloadQueue`, `.download-row` | The figures and controls of the queue, and its rows in the order in which they are downloaded. |
 | Jobs screen | `JobsView`, `.work-list` | Long lists that are being made, wait or have ended, and the other long work of the app, in rows like those of the downloads. **Open** shows the list on its page as it was asked for. Downloads stay in Queue and crawls in Groups. |
+| Scrambled files | `ContentChecksPanel`, `ContentChecksSettings` in `ContentChecks.tsx` | On Jobs: one line that says what the checks do or what they wait for, a bar of checked files, what was found, today's share of the daily limit, how long the rest takes at that limit, and the last finds with the name they were posted with. The switch, the limit and larger files are in Settings → Automation. **Find out what this is** in the menu of a file or a selection checks it at once. File details show the posted name and where the new one comes from. |
 | How far a list is | `ListJobNote`, `JobProgress` in `listJobs.tsx` | Above a list that is still being made: percent, files read and the time left, or the name of the list that it waits for, with **Make this one now** and **Cancel**. A percentage shows only when the number of files is known before they are read, which is the case without a filter. Otherwise the files read so far stand alone. The time left comes from the speed so far, after two seconds. It never reaches 100% before the list is there. |
 | Values | `.fact-table`, `.stat-grid` | Label and value in aligned columns with tabular numerals. |
 | Menu bar | `.page-bar`, `.query-controls` | Title, tabs and filters of a results page stay while `main` scrolls. `--page-bar-height` on `main` is their height, for anything that sticks below them. |

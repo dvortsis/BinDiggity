@@ -103,6 +103,8 @@ pub struct SqliteCatalog {
     /// How many file IDs one step takes that joins split files.
     pub(super) rejoin_pace: Pace,
     pub(super) nzb_pace: Pace,
+    /// How many files with one random name can get their real one at a time.
+    pub(super) content_pace: Pace,
     /// How many blocks of files one step stores in the index.
     pub(super) file_index_pace: Pace,
 }
@@ -878,6 +880,7 @@ impl SqliteCatalog {
             grouping_pace: Pace::new(20, 1_000, 20_000),
             rejoin_pace: Pace::new(500, 10_000, 50_000),
             nzb_pace: Pace::new(20, 200, 5_000),
+            content_pace: Pace::new(5, 50, 1_000),
             file_index_pace: Pace::new(1, 4, 64),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
@@ -971,7 +974,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 22] = [
+        let migrations: [(i64, &str, &str); 23] = [
             (
                 1,
                 "0001_init",
@@ -1082,8 +1085,13 @@ impl SqliteCatalog {
                 "0024_cleared_partials",
                 include_str!("../../../../migrations/0024_cleared_partials.sql"),
             ),
+            (
+                25,
+                "0025_content_checks",
+                include_str!("../../../../migrations/0025_content_checks.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 24;
+        const MAX_SCHEMA_VERSION: i64 = 25;
         /// The last migration that rewrites large tables. Later ones need almost no space or time.
         const LAST_LARGE_MIGRATION: i64 = 14;
         if current_version > MAX_SCHEMA_VERSION {

@@ -9,6 +9,7 @@ import { VideoStill } from "./VideoStill";
 import { loadInView } from "./inView";
 import { takeTurns } from "../turns";
 import { hasPictures, isListThumbnails, LIST_THUMBNAILS, type ListThumbnails } from "./listThumbnails";
+import { checkResult } from "./ContentChecks";
 import { ConfirmButton } from "./ConfirmButton";
 import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from "./clickActions";
 import { openMenu, openMenuBelow, usePageMenu } from "./contextMenu";
@@ -443,6 +444,7 @@ function Results(props: BrowseViewProps & {
         onPreset: selectionProjection === "files" && typeof client.previewPreset === "function" ? () => setPresetFiles([...selected]) : undefined,
         onCollect: menus.collect && collectSelected,
         onExportNzb: exportSelected,
+        onIdentify: typeof client.identifyFiles === "function" && ["unidentified", "nzb", "archives"].includes(query.ast.content_type ?? "unidentified") ? () => aside(identifySelected) : undefined,
         onExportCsv: selectionProjection === "files" && typeof client.exportFilesCsv === "function" ? () => aside(exportCsv) : undefined,
         onDeleteCopies: () => aside(() => freeze("delete_local_copy")), onClear: clearSelection,
         onUndoNotice: props.onUndoNotice, onRefresh: props.onRefresh }), plural(totalSelected, "selected item"));
@@ -590,6 +592,12 @@ function Results(props: BrowseViewProps & {
   /** Not with `run`: a large export takes a while, and the bar stays usable meanwhile. */
   function exportSelected() {
     props.onExportNzb(selectionProjection === "files" ? [...selected] : signal => selectedFiles("export_nzb", () => !signal.aborted));
+  }
+  async function identifySelected() {
+    const files = await selectedFiles("download_matching");
+    props.onStatus(`Looking into ${plural(files.length, "file")}…`);
+    const result = await client.identifyFiles(files);
+    if (!isHandedOver(result)) { props.onStatus(checkResult(result)); props.onRefresh(); }
   }
   async function exportCsv() {
     props.onStatus(`Exporting the details of ${plural(selected.length, "file")}…`);

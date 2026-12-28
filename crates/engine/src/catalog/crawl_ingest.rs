@@ -48,6 +48,35 @@ pub(super) const MATCH_MULTIPART_FILENAME: &str =
 pub(super) const MATCH_MULTIPART_SUBJECT: &str =
     match_multipart!("f.display_filename IS NULL AND f.normalized_subject = ?2");
 
+macro_rules! match_renamed {
+    ($key:literal) => {
+        concat!(
+            "SELECT f.file_id FROM content_checks c CROSS JOIN files f ON f.file_id = c.file_id
+WHERE c.",
+            $key,
+            " = ?2 AND c.",
+            $key,
+            " IS NOT NULL AND c.renamed = 1
+  AND f.normalized_sender IS ?3
+  AND f.completeness != 'structurally_complete'
+  AND f.single_part = 0
+  AND EXISTS (
+      SELECT 1
+      FROM file_segments s
+      CROSS JOIN article_locations l ON l.article_id = s.article_id
+      WHERE s.file_id = f.file_id
+        AND l.epoch_id = ?1
+  )
+  AND f.file_id < ?4
+ORDER BY f.file_id DESC
+LIMIT 1"
+        )
+    };
+}
+/// The same for files that were posted under this name and have a better one now.
+const MATCH_RENAMED_FILENAME: &str = match_renamed!("posted_name");
+const MATCH_RENAMED_SUBJECT: &str = match_renamed!("posted_subject");
+
 /// `file_groups` rows for one file and article, as the segment trigger writes them.
 const GROUPS_OF_SEGMENT: &str = "INSERT INTO file_groups(group_id,kind,file_id,post_date_utc)
     SELECT DISTINCT ep.group_id,
@@ -104,6 +133,8 @@ struct Family {
     files: Vec<(i64, HashSet<i64>)>,
     /// Stored files at or above this ID are in `files` already.
     below: Option<i64>,
+    /// The same for files that have another name now.
+    renamed_below: Option<i64>,
 }
 
 /// Named by filename or, without one, by subject. Then the sender.
@@ -130,6 +161,8 @@ pub(super) struct Batch<'a> {
     segment_of: Statement<'a>,
     match_filename: Statement<'a>,
     match_subject: Statement<'a>,
+    match_renamed_filename: Statement<'a>,
+    match_renamed_subject: Statement<'a>,
     parts: Statement<'a>,
     only_article: Statement<'a>,
     find_sender: Statement<'a>,
@@ -174,14 +207,19 @@ impl<'a> Batch<'a> {
                 "SELECT f.file_id,f.content_type='unidentified' AND f.display_filename IS NULL
                         OR f.content_type='unidentified' AND f.display_filename IS ?4
                  FROM file_segments s CROSS JOIN files f ON f.file_id=s.file_id
+                 LEFT JOIN content_checks c ON c.file_id=f.file_id AND c.renamed=1
                  WHERE s.article_id=?1 AND s.variant_id=1 AND s.part_number=?2
                    AND (?3 OR (f.normalized_sender IS ?5 AND CASE
+                        WHEN c.posted_name IS NOT NULL THEN c.posted_name IS ?4
+                        WHEN c.file_id IS NOT NULL THEN f.normalized_subject IS ?6
                         -- Earlier versions left files of an unknown type without a name.
                         WHEN f.display_filename IS NULL THEN f.normalized_subject IS ?6
                         ELSE f.display_filename IS ?4 END))",
             )?,
             match_filename: db.prepare(MATCH_MULTIPART_FILENAME)?,
             match_subject: db.prepare(MATCH_MULTIPART_SUBJECT)?,
+            match_renamed_filename: db.prepare(MATCH_RENAMED_FILENAME)?,
+            match_renamed_subject: db.prepare(MATCH_RENAMED_SUBJECT)?,
             parts: db.prepare(
                 "SELECT part_number FROM file_segments WHERE file_id=? AND variant_id=1",
             )?,
@@ -293,6 +331,7 @@ impl<'a> Batch<'a> {
             let family = Family {
                 files: Vec::new(),
                 below: Some(self.first_new_file),
+                renamed_below: Some(self.first_new_file),
             };
             self.families.insert(key.clone(), family);
         }
@@ -307,18 +346,19 @@ impl<'a> Batch<'a> {
                 }
             }
             checked = family.files.len();
-            let Some(below) = family.below else {
-                return Ok(None);
+            let (query, below) = match (family.below, family.renamed_below) {
+                (Some(_), _) if key.0 => (&mut self.match_filename, &mut family.below),
+                (Some(_), _) => (&mut self.match_subject, &mut family.below),
+                (None, Some(_)) if key.0 => {
+                    (&mut self.match_renamed_filename, &mut family.renamed_below)
+                }
+                (None, Some(_)) => (&mut self.match_renamed_subject, &mut family.renamed_below),
+                (None, None) => return Ok(None),
             };
-            let query = if key.0 {
-                &mut self.match_filename
-            } else {
-                &mut self.match_subject
-            };
-            family.below = query
-                .query_row(params![self.epoch, key.1, key.2, below], |r| r.get(0))
+            *below = query
+                .query_row(params![self.epoch, key.1, key.2, *below], |r| r.get(0))
                 .optional()?;
-            if let Some(file) = family.below {
+            if let Some(file) = *below {
                 let parts: HashSet<i64> = self
                     .parts
                     .query_map([file], |r| r.get(0))?
