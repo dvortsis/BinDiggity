@@ -1,0 +1,52 @@
+.tree-browser {
+  padding: var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--panel-radius);
+  color: var(--text);
+  min-inline-size: 0;
+}
+.tree-browser [role="tree"] { margin-block-start: var(--space-3); }
+
+/* A row: name, count, size, date, then the quiet actions. */
+.quiet-btn {
+  min-height: 32px; padding: 0 10px; border-color: transparent; background: transparent; color: var(--muted); font-size: .875rem; font-weight: 550;
+}
+.quiet-btn:not(:disabled):hover { background: var(--surface-hover, var(--surface-alt)); color: var(--text); border-color: transparent; }
+.quiet-btn[data-danger]:not(:disabled):hover { background: var(--danger-soft); color: var(--danger); }
+/* Selecting a name to copy it leaves the count behind. */
+.item-count { user-select: none; }
+.item-count, .item-size, .item-date { color: var(--muted); font-size: .8125rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tree-line .item-size { min-width: 4.5rem; text-align: end; }
+.tree-line .item-date { min-width: 6.5rem; text-align: end; }
+
+/* Every row of the tree is a row of one list, so that only those near the screen have to be drawn. The upright lines
+   show how deep a row is. */
+.tree-line {
+  --step: 23px;
+  display: flex; align-items: center; gap: var(--space-3); min-height: 40px; padding-inline: calc(4px + var(--level, 0) * var(--step)) 4px;
+  background: repeating-linear-gradient(90deg, transparent 0 11px, var(--border-soft) 11px 12px, transparent 12px var(--step)) 0 0 / calc(var(--level, 0) * var(--step)) 100% no-repeat;
+  border-block-end: 1px solid var(--border-soft); font-size: .9rem;
+}
+.tree-line:hover { background-color: var(--surface-alt); }
+.tree-line:is([aria-selected="true"], [data-selected]) { background-color: var(--accent-soft); }
+.tree-line.skeleton-row:hover { background-color: transparent; }
+.tree-toggle {
+  flex: 1 1 12rem; min-width: 0; min-height: 36px; padding: 0 4px; gap: var(--space-2); justify-content: flex-start;
+  border-color: transparent; background: transparent; color: var(--text); text-align: start; font-weight: 550;
+}
+.tree-toggle > svg { flex: none; color: var(--muted); }
+.tree-toggle > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Beside the name, because the end of the row is far away in a wide window. */
+.tree-toggle > .item-count { flex: none; min-width: 0; padding: 1px 9px; border-radius: 999px; background: var(--surface-alt); color: var(--text); font-weight: 600; line-height: 1.5; }
+.tree-line:hover .tree-toggle > .item-count { background: var(--surface); }
+.tree-toggle:not(:disabled):hover { background: transparent; border-color: transparent; }
+.tree-toggle:not(:disabled):hover > span:not(.item-count) { text-decoration: underline; }
+.tree-line .icon-button { width: 32px; height: 32px; min-height: 32px; border-color: transparent; background: transparent; color: var(--muted); }
+.tree-line .media-tile { flex: none; inline-size: 2.5rem; block-size: 2rem; border-radius: 4px; }
+@container canvas (width < 760px) {
+  .tree-line { flex-wrap: wrap; gap: 0 var(--space-2); padding-block: 4px; }
+  .tree-line .tree-toggle { flex-basis: calc(100% - 7rem); }
+  .tree-line[data-branch] .tree-toggle { flex-basis: calc(100% - 3rem); }
+  .tree-line :is(.item-count, .item-size, .item-date) { min-width: 0; }
+}

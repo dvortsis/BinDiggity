@@ -1,0 +1,135 @@
+/* ============ Home: the banner, drawn by each skin in its own style ============ */
+.home-page { display: grid; gap: var(--space-4); }
+.home-hero {
+  --hero-line: var(--border-soft);
+  position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  column-gap: clamp(24px, 4vw, 72px); min-height: 14rem; padding-inline: clamp(20px, 3vw, 40px); overflow: hidden;
+  border: 1px solid var(--hero-line); border-radius: 16px; color: var(--text);
+  background:
+    radial-gradient(46% 120% at 84% 62%, color-mix(in srgb, var(--accent) 24%, transparent), transparent 72%),
+    radial-gradient(40% 110% at 58% 118%, rgb(184 51 255 / 14%), transparent 70%),
+    linear-gradient(120deg, var(--surface) 30%, color-mix(in srgb, var(--accent) 9%, var(--surface)));
+}
+.hero-copy { padding-block: var(--space-6); }
+.home-hero h2 { margin: 0 0 6px; font-size: clamp(1.5rem, 2.6vw, 2.1rem); font-style: var(--heading-style); font-weight: var(--heading-weight); letter-spacing: -.03em; line-height: 1.15; }
+.home-hero p { margin: 0; max-width: 34rem; color: var(--muted); }
+.hero-actions { margin-top: var(--space-4); }
+/* The figures stand on the lower edge. Their picture has no background of its own. */
+.hero-art { align-self: end; width: auto; height: 13rem; max-width: 100%; margin-block: var(--space-4) 10px; object-fit: contain; filter: drop-shadow(0 10px 12px rgb(20 14 50 / 22%)); }
+@container canvas (width < 48rem) {
+  .home-hero { grid-template-columns: minmax(0, 1fr); justify-items: start; min-height: 0; }
+  .hero-copy { padding-block: var(--space-4) 0; }
+  .hero-art { justify-self: center; height: 10rem; }
+}
+
+/* '90s Retro: a sunset over a neon grid, by day or by night. */
+:root[data-skin="retro-90s"] .home-hero {
+  --hero-line: var(--neon-pink); --sky-top: #0A0B2E; --sky-low: #54157F; --floor: #150A45; --grid-line: rgb(34 228 255 / 60%); --haze: #FF2BD6;
+  border-width: 2px; box-shadow: 0 0 26px rgb(255 43 214 / 35%);
+  background: linear-gradient(180deg, var(--sky-top), var(--sky-low) 72%, var(--haze) 72%, var(--haze) calc(72% + 2px), var(--floor) calc(72% + 2px));
+}
+:root[data-skin="retro-90s"][data-scheme="light"] .home-hero {
+  --sky-top: #E4D9FF; --sky-low: #FFD3EE; --floor: #EADDFF; --grid-line: rgb(163 16 122 / 34%); --haze: #FF6FDC;
+  box-shadow: 0 10px 26px rgb(139 43 226 / 18%);
+}
+/* The sun, cut into stripes, half behind the horizon. */
+:root[data-skin="retro-90s"] .home-hero::before {
+  content: ""; position: absolute; z-index: -1; inset: auto clamp(4rem, 11vw, 13rem) 28% auto; width: 15rem; height: 10.5rem;
+  background: linear-gradient(180deg, #FFE45C, #FF8A3D 45%, #FF2BD6 95%);
+  clip-path: circle(7.5rem at 50% 7.5rem);
+  mask: linear-gradient(180deg, #000 48%, transparent 48% 50%, #000 50% 60%, transparent 60% 63%, #000 63% 72%, transparent 72% 76%, #000 76% 84%, transparent 84% 89%, #000 89%);
+}
+:root[data-skin="retro-90s"] .home-hero::after {
+  content: ""; position: absolute; z-index: -1; inset: 72% -60% -90%; transform: perspective(12rem) rotateX(58deg); transform-origin: 50% 0;
+  background: repeating-linear-gradient(90deg, var(--grid-line) 0 2px, transparent 2px 4rem), repeating-linear-gradient(180deg, var(--grid-line) 0 2px, transparent 2px 2.6rem);
+}
+:root[data-skin="retro-90s"] .home-hero h2 { text-shadow: 0 0 18px color-mix(in srgb, var(--neon-pink) 55%, transparent); }
+:root[data-skin="retro-90s"][data-scheme="light"] .home-hero h2 { text-shadow: none; }
+:root[data-skin="retro-90s"] .home-hero p { color: var(--text); }
+:root[data-skin="retro-90s"] .hero-art { filter: drop-shadow(0 0 14px rgb(34 228 255 / 35%)); }
+
+/* Retro-Futuristic: the front of a cassette deck, with its stripes and a fine raster. */
+:root[data-skin="retro-futuristic"] .home-hero {
+  border: 2px solid var(--border); border-radius: 3px;
+  background: repeating-linear-gradient(0deg, transparent 0 3px, color-mix(in srgb, var(--text) 4%, transparent) 3px 4px), var(--surface);
+}
+:root[data-skin="retro-futuristic"] .home-hero::before {
+  content: ""; position: absolute; z-index: -1; inset: 0 clamp(2rem, 6vw, 8rem) 0 auto; width: 26rem; max-width: 60%;
+  background: linear-gradient(115deg, transparent 0 26%, #E8572A 26% 38%, #F5A623 38% 50%, #F5D547 50% 62%, #2EC4B6 62% 74%, transparent 74%);
+}
+:root[data-skin="retro-futuristic"] .home-hero::after {
+  content: ""; position: absolute; inset: 0 0 auto auto; width: 16px; height: 16px; background: var(--border); clip-path: polygon(0 0, 100% 0, 100% 100%);
+}
+:root[data-skin="retro-futuristic"] .home-hero h2 { font-size: clamp(1.25rem, 2.2vw, 1.75rem); text-transform: uppercase; letter-spacing: .05em; }
+:root[data-skin="retro-futuristic"] .hero-art { filter: drop-shadow(5px 5px 0 color-mix(in srgb, var(--text) 22%, transparent)); }
+
+@container canvas (width < 48rem) {
+  :root[data-skin="retro-90s"] .home-hero::before { inset-inline-end: calc(50% - 7.5rem); transform: scale(.8); transform-origin: 50% 100%; }
+  /* Below the words, never behind them. */
+  :root[data-skin="retro-futuristic"] .home-hero::before { inset: auto auto 0 50%; width: 22rem; max-width: 100%; height: 9.5rem; translate: -50% 0; }
+}
+
+/* Futuristic: tinted glass with a rim of light. */
+:root[data-skin="futuristic"] .home-hero {
+  border-color: transparent; border-radius: var(--panel-radius); box-shadow: var(--card-shadow);
+  background:
+    radial-gradient(44% 120% at 80% 0, rgb(127 224 240 / 34%), transparent 70%) padding-box,
+    radial-gradient(46% 130% at 62% 110%, color-mix(in srgb, var(--accent) 34%, transparent), transparent 70%) padding-box,
+    linear-gradient(120deg, var(--surface), var(--surface-alt)) padding-box,
+    linear-gradient(120deg, color-mix(in srgb, var(--accent) 40%, transparent), var(--accent), #2BB7C9) border-box;
+}
+:root[data-skin="futuristic"][data-scheme="dark"] .home-hero::before {
+  content: ""; position: absolute; inset: 0 0 0 50%; z-index: -1; opacity: .75;
+  background:
+    radial-gradient(circle at 20% 24%, #fff 0 1px, transparent 1.6px) 0 0 / 118px 83px,
+    radial-gradient(circle at 70% 64%, #cfe9ff 0 .8px, transparent 1.4px) 31px 17px / 73px 97px,
+    radial-gradient(circle at 45% 80%, #d9d4ff 0 1.3px, transparent 2px) 9px 40px / 211px 149px;
+  mask: linear-gradient(90deg, transparent, #000 60%);
+}
+:root[data-skin="futuristic"] .hero-art { filter: drop-shadow(0 0 22px color-mix(in srgb, var(--accent) 55%, transparent)); }
+
+/* Minimalistic: words, space and one line. */
+:root[data-skin="minimalistic"] .home-hero {
+  grid-template-columns: minmax(0, 1fr); min-height: 0; padding-inline: 0; border: 0; border-radius: 0; background: none;
+}
+:root[data-skin="minimalistic"] .hero-copy { padding-block: var(--space-4) var(--space-6); }
+:root[data-skin="minimalistic"] .home-hero h2 { font-size: clamp(1.9rem, 3.6vw, 3rem); }
+:root[data-skin="minimalistic"] .hero-art { display: none; }
+
+@media (forced-colors: active) { :root[data-skin][data-scheme] .home-hero::before, :root[data-skin][data-scheme] .home-hero::after { content: none; } }
+
+/* ============ Home: figures of running work ============ */
+.live-panel .panel-heading > h2 { flex: none; }
+.live-panel-state { flex: 1; color: var(--muted); font-size: .9rem; }
+.live-panel { --live-line: color-mix(in oklab, #14A89B 78%, var(--text)); }
+.live-figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: var(--space-4) var(--space-6); margin: 0; }
+.live-figures > div { min-width: 0; }
+@container canvas (width >= 60rem) { .live-figures[data-running] { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.05fr) minmax(0, .65fr) minmax(0, 1.6fr) minmax(0, 1.5fr); } }
+.live-figures dt { color: var(--muted); font-size: .85rem; }
+.live-figures dd { margin: 0; font-size: 1.375rem; font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.live-figures dd > small { color: var(--muted); font-size: .9rem; font-weight: 550; }
+.live-figures .live-bar { margin-block-start: 4px; font-size: .85rem; font-weight: 550; }
+.live-bar { display: flex; align-items: center; gap: 10px; min-width: 0; font-variant-numeric: tabular-nums; }
+.live-bar > .progress { flex: 1; }
+.live-bar > span { flex: none; min-width: 2.4rem; text-align: end; font-weight: 650; }
+.live-line > .speed-line { display: block; width: 100%; max-width: 136px; height: 34px; margin: 4px 0 0; color: var(--live-line); }
+.live-line > .speed-line circle { stroke: var(--surface); }
+.live-line > .speed-line-base { stroke: var(--border-soft); }
+.live-panel .live-count > svg { color: var(--muted); }
+.live-rows { display: grid; margin: var(--space-4) 0 0; padding: 0; border-block-start: 1px solid var(--border-soft); list-style: none; }
+.live-rows > li + li { border-block-start: 1px solid var(--border-soft); }
+.live-rows button {
+  display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(8rem, 1fr) minmax(0, 1.1fr) minmax(0, 1fr); align-items: center; gap: 4px var(--space-6);
+  width: 100%; min-height: 48px; padding: 6px; border: 0; border-radius: 8px; background: transparent; font-weight: 500; text-align: start;
+}
+.live-rows button:not(:disabled):hover { background: var(--surface-alt); }
+.live-rows strong { font-weight: 650; overflow-wrap: anywhere; }
+.live-rows small { color: var(--muted); }
+.live-row-count { font-size: .85rem; font-variant-numeric: tabular-nums; }
+@container canvas (width < 60rem) { .live-rows button { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: 10px; } }
+@container canvas (width < 34rem) {
+  .live-panel-state { order: 1; flex-basis: 100%; }
+  .live-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4) var(--space-3); }
+  .live-figures dd { font-size: 1.15rem; }
+  .live-rows button { grid-template-columns: minmax(0, 1fr); }
+}

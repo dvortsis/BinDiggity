@@ -1,0 +1,406 @@
+/* Workspace shell: full-width header, navigation rail, canvas, optional inspector, status footer. */
+:root {
+  --rail-width: 232px;
+  --rail-collapsed-width: 72px;
+  --drawer-width: clamp(340px, 27vw, 420px);
+  --drawer-margin: 0px;
+}
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.skip-link {
+  position: fixed;
+  inset: var(--space-2) auto auto var(--space-2);
+  transform: translateY(calc(-100% - 1rem));
+  padding: var(--space-2) var(--space-3);
+  background: var(--accent);
+  color: var(--accent-text);
+  z-index: var(--z-skip);
+}
+.skip-link:focus { transform: none; }
+
+.app-shell {
+  --rail-track: var(--rail-width);
+  --drawer-track: 0px;
+  display: grid;
+  height: 100vh;
+  height: 100dvh;
+  grid-template-columns: var(--rail-track) minmax(0, 1fr) var(--drawer-track);
+  grid-template-rows: var(--header-height) minmax(0, 1fr) auto auto;
+  grid-template-areas: "header header header" "rail main inspector" "rail tray tray" "rail footer footer";
+  background: var(--bg);
+}
+.app-shell[data-rail-collapsed="true"] { --rail-track: var(--rail-collapsed-width); }
+.app-shell[data-inspector-open="true"] { --drawer-track: var(--drawer-width); }
+.app-shell[data-inspector-overlay="true"] { --drawer-track: 0px; }
+/* A width that was chosen by hand. The numbers are those of the handle in AppShell.tsx. */
+@media (width >= 768px) {
+  .app-shell[data-pane-sized] { --drawer-width: clamp(300px, var(--pane-width), 100vw - var(--rail-track) - 480px); }
+  .app-shell[data-pane-sized][data-inspector-overlay="true"] { --drawer-width: clamp(300px, var(--pane-width), 100vw - 48px); }
+}
+.app-shell > :is(main, .nav-rail, .inspector-drawer) { overflow: auto; overscroll-behavior: contain; min-width: 0; }
+
+/* Header */
+.top-bar {
+  grid-area: header;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: 0 var(--space-6) 0 0;
+  background: var(--chrome-bg);
+  color: var(--chrome-text);
+  border-block-end: 1px solid var(--chrome-border);
+}
+.top-bar .brand {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--rail-track);
+  height: 100%;
+  padding: 6px 14px;
+}
+.brand-logo { display: block; width: auto; height: 100%; max-width: 100%; max-height: var(--brand-logo-height); object-fit: contain; }
+.brand-logo-retro, .brand-logo-word, .brand-tagline { display: none; }
+.brand-mark { display: none; flex: none; width: 44px; height: 44px; object-fit: contain; }
+[data-rail-collapsed="true"] .top-bar .brand-logo { display: none; }
+[data-rail-collapsed="true"] .top-bar .brand-mark { display: block; }
+
+/* Rail */
+.nav-rail {
+  grid-area: rail;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-3) var(--space-4);
+  background: var(--chrome-bg);
+  color: var(--chrome-text);
+}
+.rail-art {
+  display: grid;
+  place-items: center;
+  padding: var(--space-2) var(--space-2) 0;
+}
+.rail-art img { width: min(100%, 176px); height: auto; filter: drop-shadow(0 8px 14px rgb(0 0 0 / 28%)); }
+.rail-group { display: grid; gap: 4px; }
+.rail-group + .rail-group { padding-block-start: var(--space-3); border-block-start: 1px solid var(--chrome-border); }
+.nav-rail button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 14px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--chrome-text);
+  font-size: .95rem;
+  font-weight: 550;
+  text-align: start;
+  white-space: nowrap;
+}
+.nav-rail button svg { flex: none; }
+.nav-rail button:not(:disabled):hover { background: var(--chrome-hover); }
+.nav-rail button[aria-current="page"] {
+  background: var(--rail-active-bg);
+  color: var(--rail-active-text);
+  font-weight: 700;
+  box-shadow: var(--rail-active-shadow);
+}
+.rail-count {
+  margin-inline-start: auto;
+  color: var(--chrome-muted);
+  font-size: .8rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 22px;
+  text-align: center;
+}
+[aria-current="page"] > .rail-count { color: inherit; }
+/* Only a number that asks for attention stands out. How much the library holds does not. */
+.rail-count[data-attention] { min-width: 22px; padding: 0 7px; border-radius: 999px; background: var(--accent-fill); color: var(--accent-text); font-weight: 700; }
+[aria-current="page"] > .rail-count[data-attention] { background: var(--chrome-bg); color: var(--chrome-text); }
+.nav-rail .rail-collapse { margin-block-start: auto; color: var(--chrome-muted); font-size: .9rem; }
+[data-item-counts="false"] .rail-count { display: none; }
+
+@media (min-width: 768px) {
+  .footer-summary > summary { display: none; }
+  [data-rail-collapsed="true"] .rail-art { display: none; }
+  [data-rail-collapsed="true"] .nav-rail button { justify-content: center; padding: 0; }
+  [data-rail-collapsed="true"] .rail-count:not([data-attention]) { display: none; }
+  /* In the corner of the button, clear of the icon. */
+  [data-rail-collapsed="true"] .rail-count[data-attention] { position: absolute; inset: 0 0 auto auto; min-width: 16px; padding: 0 4px; font-size: .68rem; line-height: 16px; }
+  [data-rail-collapsed="true"] .rail-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+}
+
+/* Canvas */
+.app-shell > main {
+  /* Holds the visually hidden labels of its rows, which otherwise make the whole window scroll. */
+  position: relative;
+  grid-area: main;
+  /* The rounded corner is painted, not clipped: a clipped scroller corner leaks through some compositors. */
+  background:
+    radial-gradient(circle at 100% 100%, var(--bg) calc(var(--canvas-radius) - .5px), var(--chrome-bg) var(--canvas-radius))
+      top left / var(--canvas-radius) var(--canvas-radius) no-repeat,
+    var(--bg);
+  color: var(--text);
+  --canvas-padding: clamp(12px, 1.6vw, 24px);
+  --canvas-margin: clamp(12px, 2vw, 32px);
+  padding: 0 var(--canvas-margin) 40px;
+  /* Toolbars respond to the canvas width, which depends on the rail and a docked inspector. */
+  container: canvas / inline-size;
+}
+.app-shell > main:focus { outline: none; }
+/* The title and the menu bar. On a page of results they stay while the results scroll below them. */
+.page-bar { padding-block-start: var(--canvas-padding); }
+.page-bar[data-fixed] {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 3;
+  margin-inline: calc(-1 * var(--canvas-margin));
+  padding-inline: var(--canvas-margin);
+}
+main[data-scrolled] > .page-bar[data-fixed] {
+  background: radial-gradient(circle at 100% 100%, var(--bg) calc(var(--canvas-radius) - .5px), var(--chrome-bg) var(--canvas-radius))
+      top left / var(--canvas-radius) var(--canvas-radius) no-repeat, var(--bg);
+  border-block-end: 1px solid var(--border-soft);
+  margin-block-end: -1px;
+}
+main:has(> .page-bar[data-fixed]) { scroll-padding-block: calc(var(--page-bar-height, 0px) + var(--space-2)) var(--space-4); }
+/* A small window keeps the tabs and filters, and lets the title scroll away. */
+@media (width < 768px), (height < 640px) {
+  .page-bar[data-fixed] { inset-block-start: calc(-1 * var(--page-title-height, 0px) - var(--canvas-padding)); }
+}
+/* Collapsed, the menus are icons in the bar at the very top. The title stays for screen readers. */
+[data-toolbar-collapsed] .page-bar { position: static; z-index: auto; padding-block-start: var(--canvas-padding); }
+[data-toolbar-collapsed] .page-header:not(:has(.opened-heading)) {
+  position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-6);
+  margin-block-end: var(--space-4);
+}
+.page-heading { min-width: 0; }
+.page-header h1 {
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  margin: 0;
+  font-size: clamp(1.35rem, 1.8vw, 1.65rem);
+  font-weight: var(--heading-weight);
+  font-style: var(--heading-style);
+  letter-spacing: -.025em;
+  line-height: 1.1;
+}
+.page-header h1:focus { outline: none; }
+.page-header h1:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.page-header p { margin: var(--space-1) 0 0; color: var(--muted); font-size: .92rem; }
+/* A part of a list on a page of its own: the way back, where it belongs, and its name. */
+.opened-heading { display: flex; flex: 1 1 18rem; align-items: center; gap: var(--space-3); }
+.opened-heading .icon-button { flex: none; width: 36px; height: 36px; min-height: 36px; }
+.opened-title { min-width: 0; }
+.opened-title ol { display: flex; min-width: 0; margin: 0 0 2px; padding: 0; list-style: none; color: var(--muted); font-size: .85rem; }
+.opened-title li { display: flex; min-width: 0; align-items: center; }
+.opened-title li:first-child { flex: none; }
+.opened-title li:not(:last-child)::after { content: "›"; margin-inline: 6px; }
+.opened-title li > * { overflow: hidden; max-width: 16rem; text-overflow: ellipsis; white-space: nowrap; }
+.opened-title .link-button { min-height: 24px; padding: 0; font-size: inherit; }
+.page-header .opened-title h1 { overflow: hidden; padding-block: 2px; text-overflow: ellipsis; white-space: nowrap; }
+.opened-steps { display: flex; flex: none; gap: 4px; margin-inline-start: calc(-1 * var(--space-2)); }
+
+/* Inspector column */
+.app-shell > .inspector-drawer { grid-area: inspector; }
+.app-shell:not([data-inspector-open="true"]) > .inspector-drawer { display: none; }
+.app-shell[data-inspector-overlay="true"] > .inspector-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(100%, var(--drawer-width));
+  z-index: var(--z-drawer);
+}
+/* Arrows to the top and the bottom of a long page, above its lower right corner. */
+.jump-buttons { grid-area: main; align-self: end; justify-self: end; z-index: 4; display: grid; gap: var(--space-2); margin: 0 24px max(16px, var(--jump-lift, 0px)) 0; }
+.jump-buttons .icon-button {
+  width: 40px; height: 40px; border-radius: 50%; background: var(--surface); color: var(--text);
+  border: 1px solid var(--control-border, var(--border)); box-shadow: 0 6px 18px rgb(10 14 30 / 22%);
+}
+.jump-buttons .icon-button:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.app-shell:has(.undo-toast) .jump-buttons { margin-block-end: max(88px, var(--jump-lift, 0px)); }
+@media (width < 768px) { .jump-buttons { margin-inline-end: 12px; } }
+/* The bar between two areas that changes their sizes. */
+.resize-handle { position: relative; z-index: 2; touch-action: none; user-select: none; -webkit-user-select: none; }
+.resize-handle[aria-orientation="vertical"] { width: 12px; cursor: col-resize; }
+.resize-handle[aria-orientation="horizontal"] { height: 12px; cursor: row-resize; }
+.resize-handle::after {
+  content: ""; position: absolute; inset: 0; margin: auto; border-radius: 2px; background: var(--border);
+  transition: background-color 150ms ease-out;
+}
+.resize-handle[aria-orientation="vertical"]::after { width: 4px; height: 40px; }
+.resize-handle[aria-orientation="horizontal"]::after { width: 40px; height: 4px; }
+.resize-handle:is(:hover, :focus-visible, [data-dragging])::after { background: var(--accent); }
+.resize-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
+.pane-handle { grid-area: inspector; justify-self: start; align-self: stretch; margin-block: 12px; margin-inline-start: 1px; }
+.app-shell[data-inspector-overlay="true"] > .pane-handle {
+  position: fixed; inset: 0 calc(var(--drawer-width) - 13px) 0 auto; margin: 0; z-index: calc(var(--z-drawer) + 1);
+}
+@media (width < 768px) { .pane-handle { display: none; } }
+@media (prefers-reduced-motion: reduce) { .resize-handle::after { transition: none; } }
+.mobile-nav, .rail-backdrop { display: none; }
+.rail-backdrop, .inspector-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-drawer) - 1);
+  background: rgb(8 10 20 / 55%);
+}
+
+/* Work that goes on while the page is used, in rows between the page and the footer. */
+.tray { grid-area: tray; min-width: 0; max-height: min(40vh, 22rem); overflow-y: auto; background: var(--surface); color: var(--text); }
+.tray-row {
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) clamp(14px, 2.2vw, 32px); overflow: hidden; border-block-start: 1px solid var(--accent);
+}
+.tray-text { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
+.tray-row p { margin: 0; }
+.tray-row .tray-note { color: var(--muted); font-size: .9rem; font-variant-numeric: tabular-nums; }
+.tray-note > span { display: block; }
+.tray-bar { position: absolute; inset: 0 auto auto 0; width: 30%; height: 3px; background: var(--accent); }
+.tray-bar[aria-hidden] { animation: tray 1.6s ease-in-out infinite alternate; }
+@keyframes tray { to { transform: translateX(233.4%); } }
+
+/* Footer */
+.status-footer {
+  grid-area: footer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  min-height: 40px;
+  padding: 4px clamp(14px, 2.2vw, 32px);
+  background: var(--footer-bg);
+  color: var(--footer-text);
+  border-block-start: 1px solid var(--footer-border);
+  font-size: .85rem;
+}
+.footer-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; min-width: 0; }
+@media (min-width: 768px) {
+  .status-footer { flex-wrap: nowrap; }
+  .footer-summary { flex-wrap: nowrap; }
+}
+.footer-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* One line: the first fact gives way first, then the others. The counts stay whole. */
+@media (min-width: 768px) {
+  .footer-summary { flex: 0 1 auto; }
+  .footer-summary::details-content { display: contents; }
+  .footer-summary > .footer-item { flex: 0 1 auto; min-width: 0; }
+  .footer-summary > .footer-source { flex-shrink: 4; min-width: 6rem; }
+  .footer-summary > .live-counts { flex-shrink: 0; }
+}
+.footer-item { display: inline-flex; vertical-align: middle; align-items: center; gap: 7px; padding-inline: 14px; white-space: nowrap; }
+.footer-source { padding-inline-start: 0; }
+.footer-item + .footer-item { border-inline-start: 1px solid var(--footer-border); }
+.footer-summary a { color: inherit; text-decoration: none; font-weight: 550; }
+.footer-summary a:hover { text-decoration: underline; }
+.status-footer .switch-button, .status-footer .switch-button[aria-pressed] { color: inherit; white-space: nowrap; flex: none; }
+.status-footer .switch-button[aria-pressed]:disabled, .status-footer .switch-button:disabled { color: var(--footer-muted); background: transparent; border-color: transparent; }
+.live-counts { gap: 14px; font-variant-numeric: tabular-nums; }
+.live-counts-label { color: var(--footer-muted); margin-inline-end: -4px; }
+.live-count { display: inline-flex; align-items: center; gap: 5px; font-weight: 550; }
+.live-count > svg { flex: none; color: var(--footer-muted); }
+@media (768px <= width < 1360px) {
+  .live-counts { gap: 10px; }
+  .live-counts-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+/* Here it stands on a row of its own. */
+@media (768px <= width < 960px) { .live-counts.footer-item { padding-inline-start: 0; border: 0; } }
+.footer-switches { display: flex; gap: var(--space-2); }
+.footer-status { flex: 1 1 8rem; min-width: 0; color: var(--footer-muted); text-align: end; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Shared section layouts */
+.section-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  align-items: start;
+  gap: var(--space-4);
+}
+.section-columns > *, .workspace-section > * { min-width: 0; }
+.workspace-section, .settings-stack { display: grid; gap: var(--space-4); min-width: 0; align-content: start; }
+.inventory-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
+
+/* Short windows keep every rail entry reachable before the picture. */
+@media (height < 960px) {
+  .rail-art img { width: min(100%, 120px); }
+  .nav-rail { gap: var(--space-2); }
+  .nav-rail button { min-height: 40px; }
+}
+@media (height < 880px) {
+  .nav-rail button { min-height: 36px; }
+}
+@media (height < 830px) {
+  .rail-art { display: none; }
+}
+
+/* A wide and short window, such as a laptop with Windows at 150%, gives the space to the results. */
+@media (width >= 1280px) and (height <= 900px) {
+  :root { --header-height: 60px; }
+  .page-bar[data-fixed] { padding-block-start: var(--space-3); }
+  .page-heading p { display: none; }
+  .page-bar .page-header { min-height: 40px; margin-block-end: var(--space-1); }
+  .section-tabs [role="tab"] { min-height: 40px; }
+  .page-bar[data-fixed] .page-header { min-height: 40px; margin-block-end: var(--space-2); }
+  .page-bar[data-fixed] .section-tabs [role="tab"] { min-height: 38px; padding-block: 6px; }
+  .page-bar[data-fixed] .query-controls { margin-block: var(--space-2); }
+  .status-footer { min-height: 34px; padding-block: 2px; }
+  /* The tabs of a page share the line of its title. Not when a notice or an error stands between them. */
+  .page-header h1 { font-size: 1.5rem; }
+  .page-bar + .workspace-section > .section-tabs:first-child {
+    width: fit-content;
+    max-width: calc(100% - var(--page-title-width, 12rem) - 4rem);
+    margin-block: calc(-44px - var(--space-1)) 0;
+    margin-inline-start: calc(var(--page-title-width, 12rem) + 2rem);
+    border-block-end-color: transparent;
+  }
+}
+
+/* While the rail shows a picture, the logo is only the name. Keep the skins in step with those that hide .rail-art. */
+@media (width >= 768px) and (height >= 830px) {
+  :root:not([data-skin="retro-90s"], [data-skin="retro-futuristic"], [data-skin="minimalistic"]) [data-rail-art]:not([data-rail-collapsed="true"]) .brand-logo-default { display: none; }
+  :root:not([data-skin="retro-90s"], [data-skin="retro-futuristic"], [data-skin="minimalistic"]) [data-rail-art]:not([data-rail-collapsed="true"]) .brand-logo-word { display: block; }
+}
+
+/* Responsive behavior */
+@media (width < 768px) {
+  :root { --header-height: 60px; }
+  .app-shell { --rail-track: 0px; grid-template-areas: "header header header" "main main main" "tray tray tray" "footer footer footer"; }
+  .mobile-nav, .rail-backdrop { display: grid; }
+  .top-bar { gap: var(--space-2); padding: 0 var(--space-2); }
+  .top-bar .brand { width: auto; padding: 6px 0; }
+  .top-bar .brand-logo { display: none; }
+  .top-bar .brand-mark { display: block; }
+  .utility-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nav-rail {
+    display: none;
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(var(--rail-width), 86vw);
+    overflow: auto;
+    z-index: var(--z-drawer);
+    box-shadow: 8px 0 32px rgb(0 0 0 / 35%);
+  }
+  [data-rail-open="true"] > .nav-rail { display: flex; }
+  .app-shell > main { background: var(--bg); }
+  .footer-status { text-align: start; }
+}
