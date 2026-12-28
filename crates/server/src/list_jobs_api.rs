@@ -10,8 +10,8 @@ use bindiggity_engine::catalog::{
     Asker, FileBrowseRequest,
     facets::FacetQueryRequest,
     grouped_list::GroupedOptions,
-    list_jobs::{Listing, Switch},
-    threaded::ThreadNodesRequest,
+    list_jobs::{Listing, Switch, Whole},
+    threaded::{ThreadGroupKey, ThreadNodesRequest},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -68,16 +68,22 @@ fn listing(view: &str, limits: Limits<'_>, shape: Value, request: Value, opens: 
     if let (Value::Object(about), Value::Object(shape)) = (&mut about, shape) {
         about.extend(shape);
     }
+    let tree = json!([lane, phrase, limits.filters]).to_string();
     Listing {
         about,
         request,
-        identity: json!([lane, phrase, limits.filters]).to_string(),
+        identity: tree.clone(),
+        tree,
+        above: Vec::new(),
         lane,
         page: json!([limits.scope, limits.content_type]).to_string(),
         opens,
         counts: view == "counts",
-        whole: (!filtered && !within && phrase.is_none())
-            .then(|| (limits.scope.clone(), limits.content_type)),
+        whole: (!filtered && !within && phrase.is_none()).then(|| Whole {
+            scope: limits.scope.clone(),
+            content_type: limits.content_type,
+            newsgroup: None,
+        }),
     }
 }
 
@@ -132,9 +138,29 @@ pub(crate) fn threaded(request: &ThreadNodesRequest, opens: bool) -> Listing {
         within: json!(request.within),
         filters: json!([request.member_selector, request.hide_known_incomplete]),
     };
-    // Only the first level is made, and the ones inside it when somebody opens a branch.
+    // One level is made at a time, and the ones inside it when somebody opens a branch.
     let shape = json!({ "levels": request.levels });
-    listing("threaded", limits, shape, json!(request), opens)
+    let mut made = listing("threaded", limits, shape, json!(request), opens);
+    let Some((last, before)) = request.path.split_last() else {
+        return made;
+    };
+    made.about["path"] = json!(request.path);
+    let inside = |depth: usize| match depth {
+        0 => made.tree.clone(),
+        _ => json!([made.tree, request.path[..depth]]).to_string(),
+    };
+    made.above = (0..request.path.len()).map(inside).collect();
+    made.identity = inside(request.path.len());
+    // The catalog knows how many files a newsgroup has, but not how many there are in it from
+    // one sender, for example.
+    let newsgroup = (before.is_empty() && last.key == ThreadGroupKey::GroupName)
+        .then(|| last.value.clone())
+        .flatten();
+    made.whole = made.whole.filter(|_| newsgroup.is_some());
+    if let Some(whole) = &mut made.whole {
+        whole.newsgroup = newsgroup;
+    }
+    made
 }
 
 pub(crate) fn counts(request: &FacetQueryRequest, opens: bool) -> Listing {

@@ -421,9 +421,13 @@ export interface ListJobDto {
     view: ListView; scope: QueryScope; content_type: ContentType | null; phrase: string | null;
     /** Whether filters apply. */
     filtered: boolean;
-    within: ThreadPathSegment[]; levels?: ThreadLevelSpec[]; sort?: SortKey[]; dimensions?: FacetDimension[];
+    within: ThreadPathSegment[]; levels?: ThreadLevelSpec[];
+    /** The branch of a threaded view that is made. Absent for its first level. */
+    path?: ThreadPathSegment[]; sort?: SortKey[]; dimensions?: FacetDimension[];
   };
   state: ListJobState;
+  /** Percent of the index of files that this list waits for, or null when it does not wait for it. */
+  preparing?: number | null;
   /** Every file is read, and they are being put in order. */
   arranging: boolean;
   /** Files read so far. */

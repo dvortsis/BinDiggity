@@ -3,12 +3,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { ApiClient } from "../api";
-import { buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type ListJobDto, type ListJobsDto, type QueryResponse, type ThreadNodesResponse, type WorkDto } from "../contracts";
+import { buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type ListJobDto, type ListJobsDto, type QueryResponse, type ThreadNodesResponse, type ThreadPathSegment, type WorkDto } from "../contracts";
 import { useBrowsePage, type BrowsePage } from "./browseCatalog";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { isGrouped } from "./grouping";
 import { JobsView } from "./JobsView";
-import { jobPercent, jobScope, jobTitle, ListJobNote, ListJobsProvider, ListJobStore, useJobOnPage, useListJobStore } from "./listJobs";
+import { jobName, jobPercent, jobScope, jobTitle, ListJobNote, ListJobsProvider, ListJobStore, useJobOnPage, useListJobStore } from "./listJobs";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 
 const level = (key: "sender" | "date_day") => ({ key, sort_by: "count", direction: "desc" }) as const;
@@ -51,6 +51,25 @@ it("names what a job makes, and which files it is about", () => {
     .toBe("Photos, sorted by size, then filename");
   expect(jobScope(job("1", { about: { ...about, phrase: "harbour", filtered: true } }), groups)).toBe("alt.binaries.example · “harbour” · with filters");
   expect(jobScope(job("1", { about: { ...about, scope: { scope: "followed_groups" } } }), groups)).toBe("All your groups");
+});
+
+const newsgroup = (value: string) => ({ key: "group_name" as const, value, set_id: null });
+const inside: ListJobDto["about"] = { ...archives, scope: { scope: "followed_groups" }, levels: [{ ...level("sender"), key: "group_name" }, level("sender"), level("date_day")], path: [newsgroup("alt.binaries.example")] };
+
+it("names the branch of a threaded view that a job makes", () => {
+  expect(jobTitle(job("1", { about: inside }))).toBe("Archives, threaded by sender");
+  expect(jobScope(job("1", { about: { ...inside, phrase: "harbour" } }), () => undefined)).toBe("alt.binaries.example · “harbour”");
+  const deeper = { ...inside, path: [...inside.path!, { key: "sender" as const, value: "alice", set_id: null }] };
+  expect(jobName(job("1", { about: deeper }))).toBe("Archives, threaded by date in alt.binaries.example › alice");
+});
+
+it("says how far the index is that a list waits for", async () => {
+  await screen();
+  await put(job("1", { preparing: 43, total: 3_500_000 }), job("2", { about: inside, state: "waiting" }));
+  expect(host.querySelector(".job-row")!.textContent).toContain("43% · Preparing the catalog for fast lists");
+  await show(<ListJobNote id="2" onAgain={again} />);
+  expect(host.textContent).toContain("alt.binaries.example: waiting for “Photos, grouped by sender”");
+  expect(host.textContent).toContain("Preparing the catalog, 43%");
 });
 
 it("never says 100% before the end, because rules can leave files out", () => {
@@ -176,6 +195,73 @@ it("opens the first level of the threaded view as a job, and shows what it does"
   expect(read.mock.calls[0][0]).toMatchObject({ path: [], opens: true });
   await put(job("7", { about: archives, done: 25, total: 100 }));
   expect(host.querySelector(".list-job-note")!.textContent).toContain("25% · 25 of 100 files read");
+});
+
+const node = (value: string, file_count: number): ThreadNodesResponse["branches"][number] => ({ key: "group_name", value, set_id: null, label: value, file_count,
+  total_known_bytes: 0, estimated_bytes: 0, unknown_size_count: 0, latest_post_date_utc: null, predicate: null });
+/** Two newsgroups, of which the first one is long. Its senders are still being counted. */
+function tree(pending = () => true) {
+  const answer: ThreadNodesResponse = { meta, total_distinct: 2, next_cursor: null, kind: "branches", files: [], branches: [node("alt.binaries.example", 8_000_000), node("alt.binaries.test", 90)] };
+  return vi.spyOn(client, "queryThreadNodes").mockImplementation(async ({ path }) => !path.length ? answer
+    : { ...answer, branches: [{ ...node("alice", 40), key: "sender" }], ...(pending() && path[0].value === "alt.binaries.example" && { pending: true, job_id: "7" }) });
+}
+const threaded = (props: { start?: { path: ThreadPathSegment[] } } = {}) => show(<ThreadedBrowseView client={client} query={{ ...query, ast: { ...query.ast, content_type: "archives" } }} threadLevels={inside.levels} selected={new Set()} known={new Map()}
+  onToggle={vi.fn()} onSelectBranch={vi.fn()} onPreview={vi.fn()} onInspect={vi.fn()} onInspectSet={vi.fn()} onRefresh={vi.fn()} {...props} />);
+const asked = (read: ReturnType<typeof tree>, name: string) => read.mock.calls.filter(([{ path }]) => path[0]?.value === name).map(([{ opens }]) => opens);
+
+it("opens a long newsgroup of the threaded view as a job, which goes on with its time while the page is left", async () => {
+  vi.useFakeTimers();
+  let busy = true;
+  const read = tree(() => busy);
+  await threaded();
+  await press("Expand alt.binaries.example");
+  await press("Expand alt.binaries.test");
+  expect(asked(read, "alt.binaries.example")[0]).toBe(true);
+  expect(asked(read, "alt.binaries.test")[0], "ready in a moment").toBeUndefined();
+  const running = { about: inside, worked_secs: 58, done: 25, total: 100 };
+  await put(job("7", running));
+  const note = () => host.querySelector(".list-job-note")?.textContent;
+  expect(note()).toContain("alt.binaries.example25% · 25 of 100 files read");
+
+  await show(null);
+  read.mockClear();
+  await threaded();
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(asked(read, "alt.binaries.example")[0], "it is opened again").toBe(true);
+  expect(note()).toContain("25%");
+  expect(host.querySelector(".working-time")!.textContent).toBe("58 s");
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(asked(read, "alt.binaries.example").slice(1).every(opens => opens === false)).toBe(true);
+
+  // Its end is seen on the page, so nothing else has to tell of it.
+  jobs.store.onReady = again;
+  busy = false;
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  await put(job("7", { ...running, state: "done" }));
+  expect(again).not.toHaveBeenCalled();
+  expect(note()).toBeUndefined();
+  expect(host.querySelector(".working")).toBeNull();
+});
+
+it("starts a cancelled branch again", async () => {
+  vi.useFakeTimers();
+  const read = tree();
+  await threaded();
+  await press("Expand alt.binaries.example");
+  await put(job("7", { about: inside, state: "cancelled" }));
+  expect(host.querySelector(".list-job-note")!.textContent).toContain("“alt.binaries.example” was cancelled");
+  expect(host.querySelector(".working")).toBeNull();
+  read.mockClear();
+  await press("Start again");
+  await act(() => vi.advanceTimersByTimeAsync(3000));
+  expect(asked(read, "alt.binaries.example")[0]).toBe(true);
+});
+
+it("begins with the branch that a job has made", async () => {
+  const read = tree(() => false);
+  await threaded({ start: { path: inside.path! } });
+  expect(asked(read, "alt.binaries.example")).toEqual([true]);
+  expect(button("Collapse alt.binaries.example")).toBeDefined();
 });
 
 it("has the server make a list for every order that the catalog does not keep", () => {

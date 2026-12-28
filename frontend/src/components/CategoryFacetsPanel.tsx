@@ -17,7 +17,7 @@ import { useLiveRefresh } from "./liveRefresh";
 import { isHeld, ListJobNote, useJobOnPage, useListJob } from "./listJobs";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { Skeleton } from "./Skeleton";
-import { groupingText, Working } from "./Working";
+import { groupingText, useJobSince, Working } from "./Working";
 import { ValueName } from "./GroupName";
 
 const dimensions: Record<FacetDimension, string> = {
@@ -243,10 +243,11 @@ function FacetBuckets(props: FacetProps & CategoryContext & { request: string; d
   const [one, many] = VALUES[dimension] ?? ["value", "values"];
   const making = useListJob(job), held = isHeld(making);
   useJobOnPage(request, job);
+  const since = useJobSince(undefined, making);
   const note = subjects ? { policyScopeNote: "The rule goes by the text, so it covers every subject that contains it." } : {};
   return <>
     {error ? <p role="alert">{error} <button onClick={() => retry(n => n + 1)}>Retry</button></p>
-      : !buckets ? <>{!held && <p className="facet-total"><Working>Counting…</Working></p>}{making?.state !== "cancelled" && <Skeleton label="" rows={6} />}</> : !buckets.length && <p>Nothing to count here.</p>}
+      : !buckets ? <>{!held && <p className="facet-total"><Working since={since}>Counting…</Working></p>}{making?.state !== "cancelled" && <Skeleton label="" rows={6} />}</> : !buckets.length && <p>Nothing to count here.</p>}
     {!error && <ListJobNote id={making?.id} onAgain={() => retry(n => n + 1)} />}
     {!!checked.length && <div className="category-bar" role="group" aria-label="Selected categories">
       <strong>{checked.length} selected</strong>{(dimension !== "content_type" || checked.length === 1) &&

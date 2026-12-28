@@ -14,7 +14,6 @@
 //! order (see [`super::list_jobs`]).
 use super::{
     asker::{self, Asker},
-    browse::ScopeSize,
     containment::{CatalogRuntimeConfig, open_contained_read_connection},
     list_jobs::{Job, JobState, KEPT, ListJob, Listing, Progress, Switch, WORTH_SHOWING},
     repository::{persistence, publication},
@@ -36,8 +35,10 @@ type Value = Arc<dyn Any + Send + Sync>;
 pub(super) type Key = [u8; 32];
 
 const MAX_RUNNING: usize = 2;
-/// One place more, so that a small list never waits for large ones.
-const MAX_WITH_SMALL: usize = MAX_RUNNING + 1;
+/// One place more, so that the job which has its turn never waits for the numbers on its page.
+const MAX_WITH_JOB: usize = MAX_RUNNING + 1;
+/// And another one, so that a small list never waits for large ones.
+pub(super) const MAX_WITH_SMALL: usize = MAX_WITH_JOB + 1;
 /// Whoever wants a result that takes long asks for it again within this time.
 const ASKS_AGAIN: Duration = Duration::from_secs(8);
 /// A page that is read again drops its request just before it makes the same one. Work that
@@ -231,6 +232,7 @@ impl State {
         let blocked = mine.rank > Rank::List && beside.is_some();
         let most = match mine.rank {
             Rank::Small => MAX_WITH_SMALL,
+            _ if mine.queues() => MAX_WITH_JOB,
             _ => MAX_RUNNING,
         };
         if all >= most || blocked {
@@ -254,6 +256,7 @@ impl State {
                 && !(r.queues() && job_runs)
                 && match (r.queues(), mine.queues()) {
                     (true, true) => self.turn(r) < self.turn(mine),
+                    (false, true) => false,
                     _ => (r.rank, r.started) < (mine.rank, mine.started),
                 }
         })
@@ -355,9 +358,10 @@ impl State {
         let Some(at) = self.jobs.iter().position(|job| job.id == id) else {
             return;
         };
-        let lane = self.jobs[at].listing.lane.clone();
+        let mine = &self.jobs[at].listing;
+        let (lane, tree) = (mine.lane.clone(), mine.tree.clone());
         let replaced: Vec<u64> = (self.jobs.iter())
-            .filter(|job| job.id != id && job.listing.lane == lane)
+            .filter(|job| job.listing.lane == lane && job.listing.tree != tree)
             .map(|job| job.id)
             .collect();
         for old in replaced {
@@ -383,12 +387,36 @@ impl State {
                 let beside = self.beside(id);
                 let queues = |job: &&Job| {
                     let running = self.running.get(&job.key);
-                    job.id != id && Some(job.id) != beside && running.is_some_and(Running::queues)
+                    (job.id != id && Some(job.id) != beside && job.listing.tree != tree)
+                        && running.is_some_and(Running::queues)
                 };
                 let others: Vec<u64> = self.jobs.iter().filter(queues).map(|j| j.id).collect();
                 for other in others {
                     self.end_job(other, Some(JobState::Cancelled));
                 }
+            }
+        }
+        self.go_before_the_whole(id);
+    }
+
+    /// Whoever opens a branch while its tree is still being made wants the branch first.
+    fn go_before_the_whole(&mut self, id: u64) {
+        let Some(at) = self.jobs.iter().position(|job| job.id == id) else {
+            return;
+        };
+        let above = &self.jobs[at].listing.above;
+        let Some(first) =
+            (self.jobs[..at].iter()).position(|j| above.contains(&j.listing.identity))
+        else {
+            return;
+        };
+        let job = self.jobs.remove(at);
+        self.jobs.insert(first, job);
+        for passed in &self.jobs[first + 1..=at] {
+            if let Some(running) = self.running.get(&passed.key)
+                && running.placed
+            {
+                running.cancel.pause.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -861,10 +889,10 @@ fn run<T: Held + Send + Sync + 'static>(
         let started = Instant::now();
         let tx = db.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
-        if let Some((scope, content_type)) = whole
-            && let Some(size) = ScopeSize::read(&tx, &scope, content_type)?
+        if let Some(whole) = whole
+            && let Some(files) = whole.files(&tx)?
         {
-            progress.expect(size.files);
+            progress.expect(files);
         }
         let value = progress.during(|| compute(&tx))?;
         Ok((value, meta, started.elapsed()))

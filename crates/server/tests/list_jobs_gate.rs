@@ -116,6 +116,50 @@ async fn a_long_list_that_the_user_opens_is_a_job_that_can_be_opened_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_is_inside_an_opened_newsgroup_is_a_job_too() {
+    let fx = fixture().await;
+    let client = &fx.client;
+    let mut request = thread(Some(true), "group_name");
+    let level = |key: &str| json!({"key": key, "sort_by": "count", "direction": "desc"});
+    request["levels"] = json!([level("group_name"), level("extension"), level("sender")]);
+    let first = complete(client, request.clone()).await;
+    let group = &first["branches"][0];
+    assert_eq!(jobs(client).await, Vec::<Value>::new());
+
+    // The page is left at once, and the newsgroup goes on.
+    let newsgroup = json!({"key": group["key"], "value": group["value"], "set_id": null});
+    request["path"] = json!([newsgroup]);
+    let path = "/api/v1/query/thread-nodes";
+    ok(client.post(path, request.clone()).await).await;
+    request["opens"] = json!(false);
+    let inside = complete(client, request.clone()).await;
+    let found = jobs(client).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let job = &found[0];
+    assert_eq!(job["state"], "done");
+    assert_eq!(job["about"]["path"], json!([newsgroup]));
+    assert_eq!(job["total"], group["file_count"], "known beforehand");
+    assert_eq!(job["done"], job["total"]);
+    assert_eq!(job["preparing"], Value::Null);
+
+    // The catalog does not say beforehand how many files are deeper inside.
+    let deeper = &inside["branches"][0];
+    let extension = json!({"key": "extension", "value": deeper["value"], "set_id": null});
+    request["path"] = json!([newsgroup, extension]);
+    request["opens"] = json!(true);
+    ok(client.post(path, request.clone()).await).await;
+    request["opens"] = json!(false);
+    complete(client, request.clone()).await;
+    let found = jobs(client).await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0]["about"]["path"], json!([newsgroup, extension]));
+    assert_eq!(found[0]["total"], Value::Null);
+    let id = found[0]["id"].as_str().unwrap();
+    let again = ok(client.get(&format!("/api/v1/list-jobs/{id}")).await).await;
+    assert_eq!(again["request"]["path"], request["path"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_setting_is_kept_and_the_routes_need_a_session() {
     let fx = signed_in::fixture().await;
     let client = &fx.client;

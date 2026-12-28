@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { errorText, isHandedOver, type ApiClient } from "../api";
-import type { ActionKind, AttributeKey, ContentType, DecimalId, FacetDimension, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec } from "../contracts";
+import type { ActionKind, AttributeKey, ContentType, DecimalId, FacetDimension, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec, ThreadPathSegment } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
 import { QueryControls, clearBrowseFilters, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
 import { countLabel, policyKey, totalLabel, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
@@ -32,7 +32,7 @@ import { UndoToast, useUndoNotice, type UndoNotice } from "./UndoToast";
 import { editableTarget, ignoreKey, openPopover, MODAL_SELECTOR } from "./interaction";
 import { Skeleton, useBriefly } from "./Skeleton";
 import { isHeld, ListJobNote, useJobOnPage, useListJob } from "./listJobs";
-import { groupingText, isNarrowed, readingText, useSince, Working, WorkingBar } from "./Working";
+import { groupingText, isNarrowed, readingText, useJobSince, useSince, Working, WorkingBar } from "./Working";
 import { SearchInstead } from "./SearchInstead";
 import { useSingleCharacterShortcuts } from "./ShortcutsDialog";
 import { ValueName } from "./GroupName";
@@ -92,7 +92,7 @@ export interface BrowseViewProps {
   onBack?: () => void;
 }
 
-export interface ListStart { allTypes?: boolean; counts?: FacetDimension }
+export interface ListStart { allTypes?: boolean; counts?: FacetDimension; /** The branch of the threaded view that is open. */ path?: ThreadPathSegment[] }
 
 /** Names a query for its selection, which another page size or grouping does not change. */
 export function selectionQueryKey({ levels: _, opened: __, ...query }: BrowseQuery) {
@@ -729,6 +729,7 @@ function Results(props: BrowseViewProps & {
   const searching = presentation !== "threaded" && !page.error && !outgoing && ((page.loading && !page.refreshing) || (!!result && !entries.length && !!result.pending));
   const job = useListJob(presentation === "threaded" ? undefined : page.job);
   useJobOnPage(JSON.stringify(query), presentation === "threaded" ? undefined : page.job);
+  const since = useJobSince(props.since, job);
   const note = <ListJobNote id={job?.id} onAgain={page.retry} />;
   const doing = presentation === "threaded" || page.error || isHeld(job) ? null : searching ? readingText(query, isGrouped(query))
     : page.refreshing ? "Reading the list again…" : !result?.pending || outgoing ? null
@@ -745,7 +746,7 @@ function Results(props: BrowseViewProps & {
     {(error || selectError || asideError) && <p role="alert">{error || selectError || asideError}</p>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
       onSelectBranch={(path, count, shown, on) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
-      snapshot={policyKey(result?.meta)} /> : searching ? <>{doing && <div className="result-count"><Working since={props.since}>{doing}</Working></div>}{note}{job?.state !== "cancelled" && <WaitingRows rows={presentation === "details"} label="" />}</> : page.error ? <div className="browse-state">
+      snapshot={policyKey(result?.meta)} /> : searching ? <>{doing && <div className="result-count"><Working since={since}>{doing}</Working></div>}{note}{job?.state !== "cancelled" && <WaitingRows rows={presentation === "details"} label="" />}</> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="470" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
       result && !entries.length ? <div className="browse-state">
@@ -767,7 +768,7 @@ function Results(props: BrowseViewProps & {
           <span className="group-folds"><button type="button" className="link-button" onClick={() => page.folds?.setAll(true)}>Close all groups</button>
           <button type="button" className="link-button" onClick={() => page.folds?.setAll(false)}>Open all groups</button></span></> :
         <span><strong>{result.items.length ? `${first.toLocaleString()}–${last.toLocaleString()}` : "0"}</strong>{total && ` of ${total}`} {total && result.total_distinct === 1 ? noun[0] : noun[1]}</span>}
-        {doing && <Working since={props.since}>{doing}</Working>}</div>
+        {doing && <Working since={since}>{doing}</Working>}</div>
       {note}
       {!drawn ? <WaitingRows rows={presentation === "details"} label="" /> : presentation === "details" ? <div className="table-scroll panel" role="region" aria-label="Browse comparison" tabIndex={0}>
         <table className="data-table results-table" data-thumbnails={props.rows === "none" ? undefined : props.rows} aria-label="Browse results" aria-rowcount={entries.length + 1}>
