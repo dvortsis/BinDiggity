@@ -49,7 +49,7 @@ pub(crate) fn posted_bytes(db: &Connection, file: FileId) -> Result<Option<i64>,
     )
 }
 
-fn look_up(db: &Connection, file: i64, and: &str) -> Result<Option<i64>, ContractError> {
+pub(super) fn look_up(db: &Connection, file: i64, and: &str) -> Result<Option<i64>, ContractError> {
     let found = db
         .prepare_cached(&format!("{POSTED_BYTES} {and}"))
         .and_then(|mut q| {
@@ -156,11 +156,14 @@ pub(super) struct SizeProgress {
     missing: Vec<i64>,
     /// How many lists had been completed when this one was begun.
     fills: u64,
+    /// The background work on the index of files finds the sizes of others. This is how often
+    /// it had found all when the list was made.
+    index: Option<u64>,
 }
 
 impl SizeProgress {
     pub fn is_complete(&self) -> bool {
-        self.missing.is_empty()
+        self.missing.is_empty() && self.index.is_none()
     }
 }
 
@@ -215,8 +218,8 @@ impl<'a> Sizer<'a> {
             seen,
             left: None,
             progress: SizeProgress {
-                missing: Vec::new(),
                 fills,
+                ..SizeProgress::default()
             },
         })
     }
@@ -242,6 +245,16 @@ impl<'a> Sizer<'a> {
             sizer.left = Some(Duration::ZERO);
         }
         Ok(sizer)
+    }
+
+    /// Whether a size that is not in memory would be looked up.
+    pub fn has_time(&self) -> bool {
+        self.left.is_none_or(|left| !left.is_zero())
+    }
+
+    /// Leaves out a size that the index of files will have.
+    pub fn wait_for(&mut self, found: u64) {
+        self.progress.index = Some(found);
     }
 
     pub fn size(&mut self, file: i64) -> Result<Option<i64>, ContractError> {
@@ -315,6 +328,15 @@ impl SqliteCatalog {
     ) -> Result<bool, ContractError> {
         if sizes.is_complete() {
             return Ok(false);
+        }
+        if let Some(found) = sizes.index
+            && self.file_index.sized() > found
+        {
+            self.aggregates.expire(list);
+            return Ok(true);
+        }
+        if sizes.missing.is_empty() {
+            return Ok(true);
         }
         let key = spec.key("posted-sizes", "", meta.policy_generation);
         let (files, shared) = (sizes.missing.clone(), Arc::clone(&self.posted_sizes));

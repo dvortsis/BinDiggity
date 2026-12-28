@@ -316,9 +316,15 @@ impl SqliteCatalog {
                 Some(set_cursor(&meta, last, rows))
             } else {
                 let after = after_file.and_then(|c| c.after);
-                let page = plan
-                    .files
-                    .page(&tx, &plan.size, &req.ast.sort_keys, after, 0, left)?;
+                let page = plan.files.page(
+                    &tx,
+                    &self.file_index,
+                    &plan.size,
+                    &req.ast.sort_keys,
+                    after,
+                    0,
+                    left,
+                )?;
                 let files = file_rows(&tx, &page.ids)?;
                 rows += files.len() as u64;
                 items.extend(files.into_iter().map(BrowseSetItem::Singleton));

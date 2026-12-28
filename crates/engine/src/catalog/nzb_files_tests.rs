@@ -158,7 +158,7 @@ fn an_older_catalog_gets_the_schema_of_a_new_one() {
     let fresh = SqliteCatalog::open(&new.0).unwrap();
     {
         let (db, fresh) = (db.lock().unwrap(), fresh.lock().unwrap());
-        assert_eq!(schema_version(&db.conn), 22);
+        assert_eq!(schema_version(&db.conn), 23);
         assert!(cookie(&db.conn) > earlier);
         assert_eq!(schema(&db.conn).unwrap(), schema(&fresh.conn).unwrap());
         let setting: i64 = (db.conn)

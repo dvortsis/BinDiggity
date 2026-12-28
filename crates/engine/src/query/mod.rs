@@ -323,7 +323,7 @@ pub(crate) enum PopulationMode {
 fn scoped_ctes(
     c: &mut Compiler,
     scope: &QueryScope,
-    content_type: Option<&str>,
+    content_type: Option<ContentType>,
     hide_known_incomplete: bool,
     inputs: &QueryInputs<'_>,
     mode: PopulationMode,
@@ -338,7 +338,7 @@ fn scoped_ctes(
         "+"
     };
     let type_filter = content_type
-        .map(|t| format!("{unindexed}raw.content_type={t}"))
+        .map(|t| format!("{unindexed}raw.content_type={}", c.text(content_name(t))))
         .unwrap_or_else(|| "1".into());
     let honor =
         inputs.resolved_predicate_denials.is_some() || inputs.inline_predicate_rules.is_some();
@@ -346,26 +346,30 @@ fn scoped_ctes(
         "{GROUP_SOURCES}{})",
         exempt(honor, "source_observation", "loc.location_id")
     );
+    // The newsgroups list their files by type, and one with 40 million files can have a
+    // thousand of a type.
+    let kind = content_type.map_or_else(String::new, |t| format!(" AND fg.kind={}", t as u8));
     let leading = match (inputs.drive, scope) {
         (Drive::Ids, _) => " AND raw.file_id IN (SELECT value FROM json_each(?1))".to_owned(),
         (Drive::Scope, _) if inputs.lead_group.is_some() => format!(
             " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg
-            WHERE fg.group_id=(SELECT group_id FROM newsgroups WHERE group_name={}))",
+            WHERE fg.group_id=(SELECT group_id FROM newsgroups WHERE group_name={}){kind})",
             c.text(inputs.lead_group.unwrap_or_default())
         ),
         (Drive::Scope, QueryScope::FollowedGroups) => {
-            " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg
-            WHERE fg.group_id IN (SELECT group_id FROM newsgroups WHERE followed=1))"
-                .to_owned()
+            format!(
+                " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg
+                WHERE fg.group_id IN (SELECT group_id FROM newsgroups WHERE followed=1){kind})"
+            )
         }
         (Drive::Scope, QueryScope::Group(id)) => format!(
-            " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg WHERE fg.group_id={})",
+            " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg WHERE fg.group_id={}{kind})",
             c.integer(id.get())
         ),
         (Drive::Scope, QueryScope::VirtualGroups(ids)) => {
             let ids: Vec<_> = ids.iter().map(|id| c.integer(id.get())).collect();
             format!(
-                " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg WHERE fg.group_id IN ({}))",
+                " AND raw.file_id IN (SELECT fg.file_id FROM file_groups fg WHERE fg.group_id IN ({}){kind})",
                 ids.join(",")
             )
         }
@@ -553,11 +557,10 @@ pub(crate) fn grouped_population(
     if inputs.drive == Drive::Ids {
         c.text("[]");
     }
-    let ty = content_type.map(|t| c.text(content_name(t)));
     let mut sql = scoped_ctes(
         &mut c,
         scope,
-        ty.as_deref(),
+        content_type,
         hide_known_incomplete,
         inputs,
         mode,
@@ -600,7 +603,7 @@ fn compile(
     let mut sql = scoped_ctes(
         &mut c,
         &ast.scope,
-        Some(&ty),
+        Some(ast.content_type),
         ast.hide_known_incomplete,
         inputs,
         PopulationMode::QueryV1,

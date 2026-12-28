@@ -10,6 +10,7 @@ use super::{
     SqliteCatalog,
     aggregate::{Held, Rank},
     browse::{AggregateWait, FileBrowseRequest, Look, PopulationSpec, SMALL, file_rows},
+    file_index::{FileIndex, IndexedFiles},
     grouped::{BucketOrder, Grouping, NamedNewsgroups, Population},
     interface::CatalogFileRow,
     posted_size::{SizeProgress, Sizer},
@@ -102,7 +103,7 @@ pub struct GroupedPage {
     pub sizes_pending: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Group {
     /// The group of the first level that this one is in.
     parent: u32,
@@ -115,7 +116,7 @@ struct Group {
     latest: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Size {
     known: u64,
     /// By the posts of the files whose own size is not known.
@@ -162,6 +163,7 @@ impl Group {
 }
 
 /// Files that follow each other and have the same groups on every level.
+#[derive(Clone, Debug, PartialEq)]
 struct Section {
     outer: u32,
     /// Absent when there is no second level or all of its groups hold one file.
@@ -221,13 +223,8 @@ impl Level {
         }
     }
 
-    fn put(
-        &mut self,
-        parent: u32,
-        value: Option<&str>,
-        set: Option<i64>,
-        file: (Size, Option<i64>),
-    ) -> u32 {
+    /// The number of a group, which is new if no file had it before.
+    fn place(&mut self, parent: u32, value: Option<&str>, set: Option<i64>) -> u32 {
         let mut hash = blake3::Hasher::new();
         hash.update(&parent.to_le_bytes());
         match set {
@@ -240,21 +237,36 @@ impl Level {
         let mut digest = [0; 16];
         digest.copy_from_slice(&hash.finalize().as_bytes()[..16]);
         let groups = &mut self.groups;
-        let index = *self.found.entry(digest).or_insert_with(|| {
+        *self.found.entry(digest).or_insert_with(|| {
             groups.push(Group {
                 parent,
                 set,
                 ..Group::default()
             });
             groups.len() as u32 - 1
-        });
-        let group = &mut groups[index as usize];
+        })
+    }
+
+    /// Adds a file to a group that has this value.
+    fn add(&mut self, index: u32, value: Option<&str>, (size, posted): (Size, Option<i64>)) {
+        let group = &mut self.groups[index as usize];
         group.files += 1;
-        group.size.add(file.0);
-        group.latest = group.latest.max(file.1);
+        group.size.add(size);
+        group.latest = group.latest.max(posted);
         if group.value.is_none() && (group.files > 1 || !joins_singles(self.key)) {
             group.value = value.map(Into::into);
         }
+    }
+
+    fn put(
+        &mut self,
+        parent: u32,
+        value: Option<&str>,
+        set: Option<i64>,
+        file: (Size, Option<i64>),
+    ) -> u32 {
+        let index = self.place(parent, value, set);
+        self.add(index, value, file);
         index
     }
 
@@ -375,6 +387,87 @@ fn number_order(sort: &[SortKey]) -> Option<(&'static str, bool, bool)> {
     }
 }
 
+fn check_count(files: usize) -> Result<(), ContractError> {
+    if files > MAX_FILES {
+        return Err(ContractError::InvalidQuery(
+            "too many files to group; choose one newsgroup or add a filter".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The place of a file in the order of a number, see [`number_order`].
+fn place_by(number: Option<i64>, descending: bool, nulls_first: bool) -> i64 {
+    match number {
+        Some(n) if descending => !n,
+        Some(n) => n,
+        None if nulls_first => i64::MIN,
+        None => i64::MAX,
+    }
+}
+
+/// The list of all files of the population.
+fn build_all(
+    db: &Connection,
+    index: &FileIndex,
+    spec: &PopulationSpec,
+    levels: &[ThreadLevelSpec],
+    sort: &[SortKey],
+    mut sizer: Sizer<'_>,
+) -> Result<GroupedList, ContractError> {
+    if let Some((_, descending, nulls_first)) = number_order(sort)
+        && let Some(list) = spec.listed(db, index)?
+    {
+        let by = sort.first().map(|key| key.field);
+        let mut found: Vec<Level> = levels.iter().map(|l| Level::new(l.key)).collect();
+        let mut files: Vec<Row> = Vec::new();
+        let keys: Vec<Grouping> = levels.iter().map(|l| l.key.into()).collect();
+        let in_sets = levels
+            .last()
+            .is_some_and(|l| l.key == ThreadGroupKey::ReleaseSet);
+        let mut add = |part: IndexedFiles| {
+            check_count(files.len() + part.files.len())?;
+            // The numbers of the groups by their parent and the place of their value here.
+            let mut places: [HashMap<(u32, u32), u32>; MAX_LEVELS] = Default::default();
+            for file in part.files {
+                let mut path = [0u32; MAX_LEVELS];
+                for (at, level) in found.iter_mut().enumerate() {
+                    let parent = if at == 0 { 0 } else { path[at - 1] };
+                    let own = file.groups[at];
+                    let (value, set) = &part.levels[at][own as usize];
+                    let value = value.as_deref();
+                    path[at] = *(places[at].entry((parent, own)))
+                        .or_insert_with(|| level.place(parent, value, *set));
+                    level.add(
+                        path[at],
+                        value,
+                        (Size::of(file.bytes, file.posted), file.date),
+                    );
+                }
+                let number = match by {
+                    Some(AttributeKey::PostDateUtc) => file.date,
+                    Some(AttributeKey::SizeBytes) => file.bytes,
+                    _ => None,
+                };
+                files.push(Row {
+                    outer: path[0],
+                    inner: path[1],
+                    order: match file.ordinal {
+                        Some(ordinal) if in_sets => ordinal,
+                        _ => place_by(number, descending, nulls_first),
+                    },
+                    id: file.id,
+                });
+            }
+            Ok(())
+        };
+        if list.files(&keys, &mut sizer, &mut add)? {
+            return arrange(files, found, levels, sizer.progress);
+        }
+    }
+    build(db, spec.cheapest(db)?, levels, sort, sizer)
+}
+
 fn build(
     db: &Connection,
     (mut pop, source): (Population, String),
@@ -417,11 +510,7 @@ fn build(
         .query(params_from_iter(&pop.args))
         .map_err(persistence)?;
     while let Some(row) = rows.next().map_err(persistence)? {
-        if files.len() >= MAX_FILES {
-            return Err(ContractError::InvalidQuery(
-                "too many files to group; choose one newsgroup or add a filter".into(),
-            ));
-        }
+        check_count(files.len() + 1)?;
         let id = row.get(0).map_err(persistence)?;
         let size = match row.get(1).map_err(persistence)? {
             Some(known) => Size::of(Some(known), None),
@@ -429,12 +518,9 @@ fn build(
         };
         let posted = row.get(2).map_err(persistence)?;
         let sorted: Option<i64> = row.get(3).map_err(persistence)?;
-        let mut order = match (number, sorted) {
-            (None, _) => files.len() as i64,
-            (Some((_, true, _)), Some(n)) => !n,
-            (Some(_), Some(n)) => n,
-            (Some((_, _, true)), None) => i64::MIN,
-            (Some(_), None) => i64::MAX,
+        let mut order = match number {
+            None => files.len() as i64,
+            Some((_, descending, nulls_first)) => place_by(sorted, descending, nulls_first),
         };
         let mut path = [0u32; MAX_LEVELS];
         for (index, level) in found.iter_mut().enumerate() {
@@ -781,6 +867,7 @@ impl SqliteCatalog {
             let _ = group_scalar(key.field);
         }
         let sizes = Arc::clone(&self.posted_sizes);
+        let index = Arc::clone(&self.file_index);
         let (rank, wait) = if size.files <= SMALL {
             (Rank::Small, LIST_WAIT.small)
         } else {
@@ -788,12 +875,12 @@ impl SqliteCatalog {
         };
         #[cfg(test)]
         let wait = wait.max(TEST_WAIT.get());
-        let wait = self.aggregates.patience(&key, wait);
+        let wait = self.aggregates.patience(&key, index.patience(wait));
         let found = self
             .aggregates
             .get(key, rank, meta.clone(), wait, move |db| {
                 let sizer = Sizer::hurried(db, &sizes)?;
-                build(db, owned.cheapest(db)?, &levels, &sort, sizer)
+                build_all(db, &index, &owned, &levels, &sort, sizer)
             })?;
         let found = match found {
             Some(found) => Some(Found {

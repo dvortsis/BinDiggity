@@ -87,6 +87,7 @@ pub struct SqliteCatalog {
     readers_changed: Condvar,
     pub(super) aggregates: super::aggregate::Aggregates,
     pub(super) posted_sizes: Arc<super::posted_size::PostedSizes>,
+    pub(super) file_index: Arc<super::file_index::FileIndex>,
     pub(super) directory: super::directory_list::DirectoryCache,
     /// Held while something writes a second copy of the whole catalog.
     copying: Mutex<()>,
@@ -101,6 +102,8 @@ pub struct SqliteCatalog {
     /// How many file IDs one step takes that joins split files.
     pub(super) rejoin_pace: Pace,
     pub(super) nzb_pace: Pace,
+    /// How many blocks of files one step stores in the index.
+    pub(super) file_index_pace: Pace,
 }
 
 /// A write that keeps the others waiting for this long is worth a line in the log.
@@ -873,6 +876,7 @@ impl SqliteCatalog {
             grouping_pace: Pace::new(20, 1_000, 20_000),
             rejoin_pace: Pace::new(500, 10_000, 50_000),
             nzb_pace: Pace::new(20, 200, 5_000),
+            file_index_pace: Pace::new(1, 4, 64),
             thread_revisions: Mutex::new(Some(thread_revisions)),
             catalog_dir: catalog_dir.to_owned(),
             readers: Mutex::new(Readers {
@@ -886,6 +890,7 @@ impl SqliteCatalog {
             writing: AtomicU8::new(WRITABLE),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
             posted_sizes: Default::default(),
+            file_index: Default::default(),
             directory: Default::default(),
             config,
         })
@@ -961,7 +966,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 20] = [
+        let migrations: [(i64, &str, &str); 21] = [
             (
                 1,
                 "0001_init",
@@ -1062,8 +1067,13 @@ impl SqliteCatalog {
                 "0022_nzb_type",
                 include_str!("../../../../migrations/0022_nzb_type.sql"),
             ),
+            (
+                23,
+                "0023_file_index",
+                include_str!("../../../../migrations/0023_file_index.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 22;
+        const MAX_SCHEMA_VERSION: i64 = 23;
         /// The last migration that rewrites large tables. Later ones need almost no space or time.
         const LAST_LARGE_MIGRATION: i64 = 14;
         if current_version > MAX_SCHEMA_VERSION {
@@ -1274,6 +1284,7 @@ impl SqliteCatalog {
             let (opened, revisions) =
                 Self::open_writer(&self.catalog_dir, &self.config, &self.checkpoints)?;
             *handle = opened;
+            self.file_index.forget();
             *self
                 .thread_revisions
                 .lock()

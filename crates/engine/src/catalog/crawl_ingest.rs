@@ -6,6 +6,7 @@
 //! triggers, which would make SQLite journal every single insert.
 use super::{
     CrawlCandidate, SqliteCatalog, allocate_file_id, content_type_name, file_id_floor,
+    file_index::note_files,
     ingest::{Found, IngestCounts, MAX_INGEST_BATCH, NUMBERING_CONFLICT, estimated_header_bytes},
     message_index::Messages,
     preserve_file_id_floor,
@@ -74,7 +75,7 @@ const LEAVE_NZB_GROUPS: &str = "DELETE FROM file_groups WHERE file_id IN (
         SELECT 1 FROM file_segments s CROSS JOIN article_locations l ON l.article_id=s.article_id
         CROSS JOIN numbering_epochs ep ON ep.epoch_id=l.epoch_id
         WHERE s.file_id=file_groups.file_id AND ep.group_id=file_groups.group_id)
-    RETURNING group_id,kind";
+    RETURNING group_id,kind,file_id";
 
 /// Whether a file of one article was stored before the app could read its part number.
 pub(super) fn is_misread(parsed: &ParsedSubject, stored_subject: &str) -> bool {
@@ -118,6 +119,8 @@ pub(super) struct Batch<'a> {
     group_counts: HashMap<(i64, i64), i64>,
     /// Files that reached another newsgroup.
     joined: HashSet<i64>,
+    /// Files that are no longer in a newsgroup that only an NZB named.
+    left: HashSet<i64>,
     /// Files stored before this batch that got more parts.
     grown: HashSet<i64>,
     found: Found,
@@ -160,6 +163,7 @@ impl<'a> Batch<'a> {
             senders: HashMap::new(),
             families: HashMap::new(),
             group_counts: HashMap::new(),
+            left: HashSet::new(),
             joined: HashSet::new(),
             grown: HashSet::new(),
             found: Found::default(),
@@ -404,13 +408,14 @@ impl<'a> Batch<'a> {
                     .and_then(Iterator::collect)
                     .map_err(persistence)?;
                 self.add_groups(added);
-                let left: Vec<(i64, i64)> = self
+                let left: Vec<(i64, i64, i64)> = self
                     .leave_nzb_groups
-                    .query_map([article], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map([article], added_group)
                     .and_then(Iterator::collect)
                     .map_err(persistence)?;
-                for key in left {
-                    *self.group_counts.entry(key).or_default() -= 1;
+                for (group, kind, file) in left {
+                    *self.group_counts.entry((group, kind)).or_default() -= 1;
+                    self.left.insert(file);
                 }
             }
             // A repeated article belongs to a file already, and so does a cross-post
@@ -553,6 +558,14 @@ impl<'a> Batch<'a> {
                AND file_id<=(SELECT max(cursor_file_id) FROM watches WHERE enabled=1)",
             [self.first_new_file],
         )?;
+        // Lists read the new files from the tables until their block is stored.
+        let changed: HashSet<i64> = (self.joined.iter())
+            .chain(&self.left)
+            .chain(&self.grown)
+            .copied()
+            .filter(|file| *file < self.first_new_file)
+            .collect();
+        note_files(db, changed)?;
         Ok((self.found, self.identified))
     }
 }
@@ -693,7 +706,7 @@ impl SqliteCatalog {
                     counts.ignored += 1;
                 }
             }
-            grown = std::mem::take(&mut batch.grown);
+            grown.clone_from(&batch.grown);
             (found, identified) = batch.finish(&tx).map_err(persistence)?;
         }
         if !identified.is_empty() {

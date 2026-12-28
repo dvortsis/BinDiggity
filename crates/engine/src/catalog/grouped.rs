@@ -9,7 +9,7 @@ use std::{
 
 /// Distinct values held per grouping. Beyond this, values seen once are dropped:
 /// nobody pages through a million branches, and the frequent ones stay exact.
-const MAX_DISTINCT: usize = 1_000_000;
+pub(super) const MAX_DISTINCT: usize = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Grouping {
@@ -187,12 +187,48 @@ pub(super) fn sort_buckets(buckets: &mut [Bucket], order: BucketOrder, descendin
 }
 
 #[derive(Default)]
-struct Tally {
-    files: u64,
+pub(super) struct Tally {
+    pub files: u64,
     bytes: u64,
     estimated: u64,
     unknown_sizes: u64,
     latest: Option<i64>,
+}
+
+impl Tally {
+    /// Counts a file with its own size, or else with the size of its posts.
+    pub fn add(&mut self, bytes: Option<i64>, posted: Option<i64>, date: Option<i64>) {
+        self.files += 1;
+        self.unknown_sizes += u64::from(bytes.or(posted).is_none());
+        self.bytes = self.bytes.saturating_add(bytes.unwrap_or(0) as u64);
+        self.estimated = self.estimated.saturating_add(posted.unwrap_or(0) as u64);
+        self.latest = self.latest.max(date);
+    }
+}
+
+impl Bucket {
+    /// The group of `key` with this value. `clock` is the time and the offset of the request.
+    pub fn new(
+        key: Grouping,
+        value: Option<String>,
+        set: Option<i64>,
+        tally: Tally,
+        (now, offset): (i64, i32),
+    ) -> Self {
+        Self {
+            label: value
+                .clone()
+                .unwrap_or_else(|| key.unknown_label().to_owned()),
+            predicate: key.predicate(value.as_deref(), tally.latest, now, offset),
+            value,
+            set_id: set.map(SetId),
+            files: tally.files,
+            bytes: tally.bytes,
+            estimated: tally.estimated,
+            unknown_sizes: tally.unknown_sizes,
+            latest: tally.latest,
+        }
+    }
 }
 
 type Bounds = (Option<i64>, Option<i64>);
@@ -322,7 +358,7 @@ impl Grouping {
 // March-based Gregorian eras keep leap days at the end of the year. SQLite's
 // built-in calendar returns NULL outside years 0000..9999, which would merge
 // known timestamps with the actionable IsUnknown bucket.
-fn calendar_key(timestamp: i64, offset: i32, month_only: bool) -> String {
+pub(super) fn calendar_key(timestamp: i64, offset: i32, month_only: bool) -> String {
     let days = (i128::from(timestamp) + i128::from(offset)).div_euclid(86_400) as i64 + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days.rem_euclid(146_097);
@@ -540,13 +576,7 @@ impl Population {
                 (Some(sizer), None) => sizer.size(row.get(2).map_err(persistence)?)?,
                 _ => None,
             };
-            let add = |tally: &mut Tally| {
-                tally.files += 1;
-                tally.unknown_sizes += u64::from(bytes.or(posted).is_none());
-                tally.bytes = tally.bytes.saturating_add(bytes.unwrap_or(0) as u64);
-                tally.estimated = tally.estimated.saturating_add(posted.unwrap_or(0) as u64);
-                tally.latest = tally.latest.max(date);
-            };
+            let add = |tally: &mut Tally| tally.add(bytes, posted, date);
             for (index, (key, tally)) in keys.iter().zip(&mut tallies).enumerate() {
                 let value = row
                     .get_ref(index + 3)
@@ -591,26 +621,9 @@ impl Population {
             .map(|(&key, tally)| {
                 tally
                     .into_iter()
-                    .map(|((set_id, value), t)| {
-                        let value: Option<String> = value.map(Into::into);
-                        Bucket {
-                            label: value
-                                .clone()
-                                .unwrap_or_else(|| key.unknown_label().to_owned()),
-                            predicate: key.predicate(
-                                value.as_deref(),
-                                t.latest,
-                                self.now,
-                                self.offset,
-                            ),
-                            value,
-                            set_id: set_id.map(SetId),
-                            files: t.files,
-                            bytes: t.bytes,
-                            estimated: t.estimated,
-                            unknown_sizes: t.unknown_sizes,
-                            latest: t.latest,
-                        }
+                    .map(|((set, value), tally)| {
+                        let clock = (self.now, self.offset);
+                        Bucket::new(key, value.map(Into::into), set, tally, clock)
                     })
                     .collect()
             })
