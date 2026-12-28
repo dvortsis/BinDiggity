@@ -1,3 +1,4 @@
+use super::crawl_ingest::extension_of;
 use super::message_index::Messages;
 use super::repository::{persistence, publication};
 use super::{SqliteCatalog, content_type_name};
@@ -268,7 +269,7 @@ impl BatchCache {
                            post_date_utc,known_bytes,completeness,availability,created_revision)
          VALUES(?,?,?,?,?,?,?,?,'unknown','unknown',?) ON CONFLICT(file_id) DO NOTHING"
     ).and_then(|mut q| q.execute(params![file,content_type_name(r.content_type),r.filename,
-        r.filename.as_deref().and_then(|name| std::path::Path::new(name).extension()?.to_str()).map(str::to_lowercase),
+        extension_of(r.filename.as_deref(),r.content_type),
         norm_subject,r.sender.as_deref().map(str::to_lowercase),r.post_date_utc,r.known_bytes,revision])).map_err(persistence)?;
             if inserted != 0 {
                 tx.prepare_cached("INSERT INTO files_fts(rowid,display_filename,normalized_subject,normalized_sender)

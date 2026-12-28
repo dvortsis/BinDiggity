@@ -217,7 +217,7 @@ fn wants_nzb(expr: &MemberExpr) -> bool {
 pub struct NzbStep {
     /// Files that are now NZB files.
     pub moved: usize,
-    /// Files that stay archives, because the user put them into a set with other archives.
+    /// Files that keep their type, because the user put them into a set with other files.
     pub kept: usize,
     /// The last file that was looked at. The next step goes on after it.
     pub last: i64,

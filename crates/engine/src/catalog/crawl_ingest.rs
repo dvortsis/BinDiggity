@@ -91,10 +91,12 @@ pub(super) struct Identified {
     filename: Option<String>,
 }
 
-fn extension_of(filename: Option<&str>) -> Option<String> {
+/// An NZB file without a name has this extension too, because the type is found by it.
+pub(super) fn extension_of(filename: Option<&str>, kind: ContentType) -> Option<String> {
     filename
         .and_then(|name| std::path::Path::new(name).extension()?.to_str())
         .map(str::to_lowercase)
+        .or_else(|| (kind == ContentType::Nzb).then(|| "nzb".to_owned()))
 }
 
 /// Files that share a name and sender, newest first, loaded as far as needed.
@@ -477,7 +479,7 @@ impl<'a> Batch<'a> {
             None => {
                 let file = allocate_file_id(next_file)?.get();
                 self.found.add_file(c.content_type);
-                let extension = extension_of(c.filename.as_deref());
+                let extension = extension_of(c.filename.as_deref(), c.content_type);
                 self.insert_file
                     .execute(params![
                         file,
@@ -595,7 +597,7 @@ fn identify(db: &Connection, files: &[Identified]) -> rusqlite::Result<u64> {
             file.file,
             content_type_name(file.kind),
             file.filename,
-            extension_of(file.filename.as_deref()),
+            extension_of(file.filename.as_deref(), file.kind),
         ])? as u64;
         renamed.execute([file.file])?;
     }

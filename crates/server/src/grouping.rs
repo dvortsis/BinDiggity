@@ -17,6 +17,8 @@ const RETRY_AFTER_ERROR: Duration = Duration::from_secs(60);
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// Files in one step, which bounds how long a crawl waits for it.
 const STEP_FILES: usize = 5_000;
+/// Subjects that are read again in one step, each from another place on the drive.
+const STEP_SUBJECTS: usize = 500;
 
 pub(crate) fn spawn(
     state: Arc<AppState>,
@@ -58,12 +60,14 @@ struct NzbFiles {
     after: i64,
     moved: usize,
     kept: usize,
+    /// All that counted as archives have been looked at.
+    archives_done: bool,
     finished: bool,
 }
 
-/// Gives the .nzb files that counted as archives before the update their own type. New ones get
-/// it when they arrive, so once it is done nothing is left to find, and the next start ends this
-/// with one short look.
+/// Gives the .nzb files that counted as archives before the update their own type, and then those
+/// whose subjects this version is the first to read as such. New ones get it when they arrive, so
+/// once it is done nothing is left to find, and the next start ends this with two short looks.
 fn move_nzb_files(
     state: &AppState,
     stopping: &AtomicBool,
@@ -79,7 +83,12 @@ fn move_nzb_files(
             break Ok(());
         }
         let started = Instant::now();
-        let step = match state.catalog.nzb_step(files.after, STEP_FILES) {
+        let step = if files.archives_done {
+            state.catalog.nzb_names_step(STEP_SUBJECTS)
+        } else {
+            state.catalog.nzb_step(files.after, STEP_FILES)
+        };
+        let step = match step {
             Ok(step) => step,
             Err(err) => break Err(err),
         };
@@ -89,6 +98,10 @@ fn move_nzb_files(
         files.moved += step.moved;
         files.kept += step.kept;
         unreported |= step.moved > 0;
+        if step.finished && !files.archives_done {
+            files.archives_done = true;
+            continue;
+        }
         if step.finished {
             files.finished = true;
             if files.moved + files.kept > 0 {

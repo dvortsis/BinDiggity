@@ -148,6 +148,8 @@ pub struct ParsedSubject {
 
 /// Overview size, headers included, under which a post may be just text.
 const TEXT_POST_BYTES: u64 = 8 * 1024;
+/// The same for an NZB file, which is often this small. Replies that only quote one stay under it.
+const NZB_TEXT_POST_BYTES: u64 = 4 * 1024;
 /// Overview size under which there is no room for a JPEG picture or a video next
 /// to the article's own headers. PNG and GIF files can be this small.
 const NO_ROOM_BYTES: u64 = 1536;
@@ -177,7 +179,12 @@ fn is_text_post(subject: &str, parsed: &ParsedSubject, bytes: Option<u64>) -> bo
         return true;
     }
     let last_of_many = parsed.total_parts > 1 && parsed.part_number == parsed.total_parts;
-    bytes.is_some_and(|n| n < TEXT_POST_BYTES) && (parsed.part_zero || reply && !last_of_many)
+    let text_bytes = if parsed.content_type == ContentType::Nzb {
+        NZB_TEXT_POST_BYTES
+    } else {
+        TEXT_POST_BYTES
+    };
+    bytes.is_some_and(|n| n < text_bytes) && (parsed.part_zero || reply && !last_of_many)
 }
 
 /// `name` and `7z` of `name.7z.001`, for the archives that are cut into numbered pieces this way.
@@ -225,6 +232,51 @@ fn is_known_binary_ext(token: &str) -> bool {
         || token.rsplit_once('.').is_some_and(|(_, ext)| {
             ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("dat")
         })
+}
+
+/// The `.nzb` file that a subject names in another way than in straight quotes or as a word of its
+/// own, such as `(name.nzb)` or `name.nzb_yEnc`. `name.nzb.gz` is a file of another type.
+fn nzb_in_text(subject: &str) -> Option<String> {
+    const PAIRS: [(&str, &str); 10] = [
+        ("\"", "\""),
+        ("\u{201c}", "\u{201d}"),
+        ("\u{201e}", "\u{201c}"),
+        ("\u{ab}", "\u{bb}"),
+        ("&quot;", "&quot;"),
+        ("`", "`"),
+        ("(", ")"),
+        ("[", "]"),
+        ("<", ">"),
+        ("{", "}"),
+    ];
+    let lower = subject.to_ascii_lowercase();
+    lower.match_indices(".nzb").find_map(|(at, ext)| {
+        let (before, rest) = (&subject[..at], &subject[at + ext.len()..]);
+        let mut next = rest.chars();
+        let ends = match next.next() {
+            Some('.') => !next.next().is_some_and(char::is_alphanumeric),
+            other => !other.is_some_and(char::is_alphanumeric),
+        };
+        let enclosed = PAIRS.iter().find_map(|(open, close)| {
+            rest.trim_start().strip_prefix(close)?;
+            Some(before.rfind(open)? + open.len())
+        });
+        let start = enclosed.unwrap_or_else(|| {
+            let word = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+            word + before[word..].find(char::is_alphanumeric).unwrap_or(0)
+        });
+        let name = subject[start..at + ext.len()].trim();
+        let named = name[..name.len() - ext.len()].contains(char::is_alphanumeric);
+        (ends && named).then(|| name.to_owned())
+    })
+}
+
+/// Whether the whole name of the posted file is `.nzb`, as in `".nzb" yEnc (1/1)`. That says
+/// nothing about which file it is, so the file has no name and is known by its subject.
+fn is_nameless_nzb(subject: &str, counted: bool) -> bool {
+    let subject = subject.to_ascii_lowercase();
+    let mut words = subject.split_whitespace();
+    counted && (subject.contains("\".nzb\"") || words.next() == Some(".nzb"))
 }
 
 /// The last quoted text before `yEnc`, which by convention is the filename, whatever its type.
@@ -336,8 +388,11 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
             name_end = first_q + rel_end + 2;
         }
     }
-    if filename.is_none()
-        && let Some((name, end)) = quoted_before_yenc(subject)
+    // An .nzb file may be posted under the subject of the file that it leads to. Then its own name
+    // comes last.
+    let is_nzb = |name: &str| classify_extension(Some(name)) == ContentType::Nzb;
+    if let Some((name, end)) = quoted_before_yenc(subject)
+        && (filename.is_none() || is_nzb(&name))
     {
         filename = Some(name);
         name_end = end;
@@ -382,8 +437,14 @@ pub fn parse_binary_subject(subject: &str) -> ParsedSubject {
         kept_tokens.push(raw_tok);
     }
 
+    let filename = filename.or_else(|| nzb_in_text(subject));
+
     let base_subject = kept_tokens.join(" ");
-    let content_type = classify_extension(filename.as_deref());
+    let content_type = if filename.is_none() && is_nameless_nzb(subject, marker.is_some()) {
+        ContentType::Nzb
+    } else {
+        classify_extension(filename.as_deref())
+    };
     ParsedSubject {
         part_zero,
         part_before_yenc,
