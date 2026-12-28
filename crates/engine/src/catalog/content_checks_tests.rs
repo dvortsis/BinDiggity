@@ -87,6 +87,8 @@ fn only_files_that_can_be_told_something_about_wait_for_a_look() {
         (format!("\"{}\" yEnc (2/3)", random(16)), 740_000), // 14: its start is missing
         (format!("\"{}.7z.001\" yEnc (1/9)", random(17)), 740_000), // 15: first volume
         ("\"photo.jpg\" yEnc (1/1)".to_owned(), 60_000), // 16: is a photo
+        ("\"104.nzb\" yEnc (1/1)".to_owned(), 30_000),   // 17: an NZB with a number
+        ("\".nzb\" yEnc (1/1)".to_owned(), 30_000),      // 18: an NZB with nothing else
     ];
     let rows: Vec<_> = (1..)
         .zip(&subjects)
@@ -104,6 +106,8 @@ fn only_files_that_can_be_told_something_about_wait_for_a_look() {
         (12, Stage::Small),
         (13, Stage::Large),
         (15, Stage::Volume),
+        (17, Stage::Nzb),
+        (18, Stage::Nzb),
     ];
     assert_eq!(queue(&db), expected);
     assert_eq!(
@@ -116,7 +120,7 @@ fn only_files_that_can_be_told_something_about_wait_for_a_look() {
     assert_eq!(waiting(&db, Stage::Small).waiting, 2);
     assert_eq!(waiting(&db, Stage::Small).waiting_bytes, 800_000);
 
-    assert_eq!(next(&db, &Stage::ALL, 9), [11], "the best first");
+    assert_eq!(next(&db, &Stage::ALL, 9), [18, 17, 11], "the best first");
     assert_eq!(
         next(&db, &[Stage::Small, Stage::Repair], 1),
         [12],
@@ -129,12 +133,12 @@ fn only_files_that_can_be_told_something_about_wait_for_a_look() {
     assert_eq!(first.len(), 1);
 
     // New files follow, and nothing is queued twice.
-    store(&db, &[header(17, &random(20), 50_000)]);
+    store(&db, &[header(19, &random(20), 50_000)]);
     // Those that a crawl may still bring parts for wait until it is through.
     assert!(db.content_search_step(true).unwrap().finished);
-    assert_eq!(queue(&db).len(), 8);
+    assert_eq!(queue(&db).len(), 10);
     search_all(&db);
-    assert_eq!(queue(&db).len(), 9);
+    assert_eq!(queue(&db).len(), 11);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

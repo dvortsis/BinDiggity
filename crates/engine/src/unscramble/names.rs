@@ -113,6 +113,13 @@ pub fn is_scrambled(name: &str) -> bool {
     letters_in_words(stem) * 5 < stem.len() * 2
 }
 
+/// Whether the name of an NZB leaves open what it is for: a random one, or only numbers and
+/// letters without a word, such as `104.nzb`. Its title is better than that.
+pub(crate) fn is_empty_nzb_name(name: &str) -> bool {
+    let stem = stem(name.trim());
+    is_scrambled(name) || stem.is_ascii() && letters_in_words(stem) == 0
+}
+
 /// Where a better name comes from, the surest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameSource {
@@ -178,15 +185,22 @@ fn with_ending(name: &str, format: Format) -> String {
 
 /// A better name than the one in the subject, or `None` if there is none.
 pub fn better_name(format: Format, clues: &Clues<'_>) -> Option<(String, NameSource)> {
-    let posted = clues.posted.and_then(clean_name);
+    // Some files are called nothing but `.nzb`.
+    let posted = (clues.posted)
+        .filter(|name| stem(name.trim()).contains(char::is_alphanumeric))
+        .and_then(clean_name);
     let differs = |name: &String| posted.as_ref() != Some(name);
     if let Some(name) = clues.proven.and_then(clean_name)
         && !is_scrambled(&name)
     {
         return Some((name, NameSource::Repair)).filter(|(name, _)| differs(name));
     }
+    let says_nothing = |name: &str| match format {
+        Format::Nzb => is_empty_nzb_name(name),
+        _ => is_scrambled(name),
+    };
     if let Some(name) = &posted
-        && !is_scrambled(name)
+        && !says_nothing(name)
     {
         let name = with_ending(name, format);
         return Some((name, NameSource::Ending)).filter(|(name, _)| differs(name));
@@ -317,6 +331,26 @@ mod tests {
         clues.posted = None;
         clues.title = None;
         assert_eq!(name(&clues), None);
+    }
+
+    #[test]
+    fn an_nzb_with_a_number_for_a_name_is_called_by_its_title() {
+        let name = |posted, title| {
+            let clues = Clues {
+                posted: Some(posted),
+                title,
+                ..Default::default()
+            };
+            better_name(Format::Nzb, &clues).map(|(name, _)| name)
+        };
+        for posted in [".nzb", "104.nzb", "f104.nzb", "20261228161212.nzb"] {
+            let found = name(posted, Some("Harbour Walk"));
+            assert_eq!(found.as_deref(), Some("Harbour Walk.nzb"), "{posted}");
+            assert_eq!(name(posted, None), None, "{posted}");
+        }
+        for posted in ["harbour.nzb", "Гавань.nzb"] {
+            assert_eq!(name(posted, Some("Another")), None, "{posted}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use super::read::content_type;
 use super::repository::persistence;
 use crate::jobs::crawl::classify_subject;
 use crate::unscramble::contents::Format;
-use crate::unscramble::names::{is_scrambled, stem};
+use crate::unscramble::names::{is_empty_nzb_name, is_scrambled, stem};
 use bindiggity_contracts::{ContentType, ContractError, FileId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -167,7 +167,7 @@ fn is_first_volume(name: &str) -> bool {
 fn stage_of_name(kind: ContentType, name: Option<&str>) -> Option<Stage> {
     let scrambled = name.is_none_or(is_scrambled);
     match kind {
-        ContentType::Nzb if scrambled => Some(Stage::Nzb),
+        ContentType::Nzb if name.is_none_or(is_empty_nzb_name) => Some(Stage::Nzb),
         ContentType::Archives if scrambled => {
             let name = name?;
             if name.to_ascii_lowercase().ends_with(".par2") {
@@ -287,7 +287,8 @@ fn saved_copies(db: &Connection, after: i64) -> rusqlite::Result<(Vec<Entry>, Op
         let name: Option<String> = row.get(2)?;
         let unknown = match kind {
             ContentType::Unidentified => true,
-            ContentType::Nzb | ContentType::Archives => name.as_deref().is_none_or(is_scrambled),
+            ContentType::Nzb => name.as_deref().is_none_or(is_empty_nzb_name),
+            ContentType::Archives => name.as_deref().is_none_or(is_scrambled),
             ContentType::Photos | ContentType::Videos => false,
         };
         if unknown {
