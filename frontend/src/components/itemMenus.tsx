@@ -1,6 +1,6 @@
 import { createContext, useContext, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { isHandedOver } from "../api";
-import type { ContentType, DecimalId, DownloadLocationDto, FileRowDto, GroupHeadingDto, MemberExpr, SavedCopyDto, SetRowDto, ThreadGroupKey } from "../contracts";
+import type { ContentType, DecimalId, DownloadLocationDto, FileRowDto, GroupHeadingDto, MemberExpr, SavedCopyDto, SetRowDto, ThreadDownload, ThreadGroupKey } from "../contracts";
 import { titleCase, type BrowseQuery } from "./BrowseQueryControls";
 import type { FileClick, SetClick, ClickActions } from "./clickActions";
 import { ask, openMenu, type MenuAction, type MenuEntries } from "./contextMenu";
@@ -107,6 +107,7 @@ export interface MenuServices extends FileActionHandlers {
 export type SetTarget = Pick<SetRowDto, "set_id" | "content_type"> & { title?: string | null };
 interface Selecting { selected: boolean; disabled?: boolean; toggle: () => void }
 export interface FileMenuOptions {
+  thread?: ThreadDownload;
   sequence?: readonly FileRowDto[];
   setId?: DecimalId;
   /** The groups that hold it in the list, the closest one first. */
@@ -273,7 +274,7 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
       ...facts.filter(fact => !options.around?.some(part => around(part) === fact.label)).map(fact => ({ label: fact.label, part: { title: factTitle(fact), expr: fact.expr } }))]),
     "separator", ...savedFileEntries(client, services.downloads ?? null, options.saved),
     "separator", ...(options.extra ?? []), "separator",
-    { label: "Download", icon: DownloadIcon, hint: clickHint("download", clicks?.file, clicks?.file_double), run: () => downloadFile(services, file) },
+    { label: "Download", icon: DownloadIcon, hint: clickHint("download", clicks?.file, clicks?.file_double), run: () => downloadFile(services, file, options.thread) },
     typeof client.previewPreset === "function" && { label: "Download with a preset…", run: dialogs.preset },
     canIdentify(client, file) && { label: "Find out what this is", icon: SearchIcon, run: async () => {
       onStatus(`Looking into ${name}…`);
@@ -305,8 +306,8 @@ export function fileEntries(services: MenuServices, file: FileRowDto, options: F
   ];
 }
 
-export async function downloadFile({ client, onStatus }: Pick<MenuServices, "client" | "onStatus">, file: FileRowDto) {
-  onStatus(downloadStatus(await client.enqueueDownload(file.file_id), `Queued ${fileName(file)}.`));
+export async function downloadFile({ client, onStatus }: Pick<MenuServices, "client" | "onStatus">, file: FileRowDto, thread?: ThreadDownload) {
+  onStatus(downloadStatus(await (thread ? client.enqueueDownload(file.file_id, undefined, thread) : client.enqueueDownload(file.file_id)), `Queued ${fileName(file)}.`));
 }
 
 /** Everything that can be done with one set. `lead` is one of its files, as far as the list has read them. */

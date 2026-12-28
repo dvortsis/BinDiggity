@@ -117,6 +117,60 @@ pub(crate) fn automatic_destinations(
         .collect()
 }
 
+/// Limit in UTF-16 units. Budgets depend only on depth, so missing descendants
+/// never change the spelling of a shared parent. Leave room for the private root.
+pub(crate) fn thread_destination(id: FileId, filename: Option<&str>, labels: &[String]) -> String {
+    fn short(text: &str, mut left: usize) -> String {
+        text.chars()
+            .take_while(|c| {
+                if c.len_utf16() > left {
+                    return false;
+                }
+                left -= c.len_utf16();
+                true
+            })
+            .collect()
+    }
+    let mut parts = Vec::new();
+    for label in labels {
+        if matches!(
+            label.trim().to_ascii_lowercase().as_str(),
+            "" | "no set" | "unknown" | "none"
+        ) {
+            continue;
+        }
+        let budget = [32, 24, 18, 14, 12, 10][parts.len()];
+        if let Some(name) =
+            safe_name(&short(label.trim(), budget)).filter(|name| valid_filename(name))
+        {
+            parts.push(name);
+        }
+    }
+    let left = 210
+        - parts
+            .iter()
+            .map(|part| part.encode_utf16().count() + 1)
+            .sum::<usize>();
+    let name = filename
+        .and_then(safe_name)
+        .and_then(|name| {
+            if name.encode_utf16().count() <= left {
+                return Some(name);
+            }
+            let extension = name
+                .rfind('.')
+                .map(|at| &name[at..])
+                .filter(|ext| ext.len() <= 16)
+                .unwrap_or("");
+            let suffix = format!("_{id}{extension}");
+            safe_name(&(short(&name, left - suffix.encode_utf16().count() - 1) + &suffix))
+        })
+        .filter(|name| valid_filename(name))
+        .unwrap_or_else(|| format!("file_{id}.bin"));
+    parts.push(name);
+    parts.join("/")
+}
+
 pub(crate) fn valid_filename(name: &str) -> bool {
     let stem = name
         .split('.')
@@ -145,6 +199,11 @@ pub(crate) fn valid_filename(name: &str) -> bool {
 
 // Create one validated component at a time, anchored to the open parent.
 pub(crate) fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<(), ContractError> {
+    if !path.split('/').all(valid_filename) {
+        return Err(ContractError::InvalidQuery(
+            "invalid download destination".into(),
+        ));
+    }
     let Some((parents, _)) = path.rsplit_once('/') else {
         return Ok(());
     };
@@ -1589,6 +1648,50 @@ impl JobRunner {
 
 #[cfg(test)]
 mod runner_tests {
+    #[test]
+    fn thread_paths_are_safe_and_bounded() {
+        let path = |labels: &[&str], file: &str| {
+            super::thread_destination(
+                super::FileId(7),
+                Some(file),
+                &labels.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            path(&["Ann", "Trip", "Set 4"], "a.jpg"),
+            "Ann/Trip/Set 4/a.jpg"
+        );
+        assert_eq!(
+            path(&["Trip", "No set", "Unknown", ""], "a.jpg"),
+            "Trip/a.jpg"
+        );
+        assert_eq!(path(&["No set"], "a.jpg"), "a.jpg");
+        for name in [
+            "CON",
+            "PRN.txt",
+            "AUX",
+            "NUL",
+            "COM1",
+            "LPT1",
+            "a. ",
+            "..",
+            "../x",
+            "a/b\\c",
+            "bad\nname",
+            ".inflight",
+        ] {
+            let result = path(&[name], name);
+            assert!(
+                result.split('/').all(super::valid_filename) && result.split('/').count() <= 2,
+                "{result}"
+            );
+        }
+        let long = "😀".repeat(200);
+        let result = path(&[long.as_str(); 6], &("a".repeat(255) + ".jpg"));
+        assert!(result.encode_utf16().count() <= 210 && result.ends_with(".jpg"));
+        assert_eq!(result.split('/').count(), 7);
+    }
+
     use super::*;
     use bindiggity_engine::nntp::{Endpoint, Pool};
 

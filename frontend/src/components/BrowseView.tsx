@@ -14,6 +14,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from "./clickActions";
 import { openMenu, openMenuBelow, usePageMenu } from "./contextMenu";
 import { filesOfGroup, headingLabel, isGrouped } from "./grouping";
+import { threadDownload, type ThreadOrigin } from "./threadRows";
 import { filesOfBranch, headingKey, headingMarks, knownGroups, MarkBox, shownFiles } from "./groupSelection";
 import { groupCopies, headingFacts, onlyGroup, useItemMenus } from "./itemMenus";
 import { selectionEntries } from "./selectionMenu";
@@ -107,7 +108,7 @@ const entryKey = (entry: Entry) => isHeading(entry) ? headingRow(entry) : rowKey
 
 /** The server names the files of a group up to this number. */
 const MOST_FILES = 100_000;
-interface FrozenManifest extends SelectionResponse { kind: ActionKind; count: number }
+interface FrozenManifest extends SelectionResponse { thread?: ReturnType<typeof threadDownload>; kind: ActionKind; count: number }
 const NO_IDS: readonly DecimalId[] = [];
 /** The value, when all have the same. */
 function shared(values: readonly (string | null | undefined)[]) { return values.length && values.every(value => value === values[0]) ? values[0] ?? "" : ""; }
@@ -307,6 +308,8 @@ function Results(props: BrowseViewProps & {
     }
     return { items, entries, places: new Map(items.map((row, index) => [row, index])), copies };
   }, [result, props.collapse, statuses, unfolded]);
+  const threadShape = props.threadLevels?.map(level => level.key).join("/");
+  const origins = useMemo(() => new Map<DecimalId, ThreadOrigin>(), [threadShape]);
   const [selected, setSelected] = useState<readonly DecimalId[]>(props.initialSelection);
   const [singletons, setSingletons] = useState<DecimalId[]>([]);
   const totalSelected = selected.length + singletons.length;
@@ -481,7 +484,7 @@ function Results(props: BrowseViewProps & {
     setSelected(old => merge(old, rows, on)); setSingletons(old => merge(old, files, on)); setNotice(null); props.onManifest(null);
   }
   /** Selects or clears a whole group. `shown` holds its files when all of them are in the list, and otherwise the server names them. */
-  function selectGroup(key: string, count: number, shown: readonly DecimalId[] | null, read: () => Promise<DecimalId[]>, on: boolean) {
+  function selectGroup(key: string, count: number, shown: readonly DecimalId[] | null, read: () => Promise<DecimalId[]>, on: boolean, origin?: ThreadOrigin) {
     if (!shown && count > MOST_FILES) {
       props.onStatus(`This group has more than ${MOST_FILES.toLocaleString()} files, which is too many to select at once. Open it and select a part of it.`);
       return;
@@ -490,6 +493,7 @@ function Results(props: BrowseViewProps & {
     const turn = latestTurn.current.get(key) ?? 0;
     latestTurn.current.set(key, turn + 1);
     const apply = (ids: readonly DecimalId[]) => {
+      if (on && origin) for (const id of ids) origins.set(id, origin);
       known.set(key, ids); setSelectError(null);
       setSelected(old => merge(old, ids, on)); setNotice(null); props.onManifest(null);
     };
@@ -562,14 +566,19 @@ function Results(props: BrowseViewProps & {
       title: suggestedName(shared(items.filter((row): row is FileRowDto => "file_id" in row && selected.includes(row.file_id)).map(row => row.subject_title))) });
   }
   /** Fixes the exact files on the server. The question that follows names their number and size. */
-  async function freeze(kind: ActionKind) {
+  async function freeze(kind: ActionKind, branch?: { path: ThreadPathSegment[]; origin: ThreadOrigin }) {
     const mine = ++question.current, current = () => mounted.current && question.current === mine;
     setChecking(true);
     try {
-      const ids = await selectedFiles(kind, current);
+      const ids = branch
+        ? await filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, branch.path)
+        : await selectedFiles(kind, current);
+      if (!ids.length) throw new Error("No files match the selection.");
       if (!current()) return;
       const frozen = await client.createSelection(kind, ids);
-      if (current()) props.onManifest({ ...frozen, kind, count: ids.length });
+      const thread = presentation === "threaded" && props.threadLevels
+        ? threadDownload(query.ast, props.threadLevels, ids, branch ? new Map(ids.map(id => [id, branch.origin])) : origins) : undefined;
+      if (current()) props.onManifest({ ...frozen, kind, count: ids.length, thread });
     } catch (err) { if (current()) throw err; }
     finally { if (current()) setChecking(false); }
   }
@@ -579,7 +588,7 @@ function Results(props: BrowseViewProps & {
       props.onStatus(isHandedOver(outcome) ? "The downloaded copies are being deleted in the background." : `Deleted ${plural(outcome.changed, "local copy", "local copies")}.` + (outcome.failed_local_paths?.length ?
         ` ${outcome.failed_local_paths.length} could not be deleted.` : ""));
     } else {
-      const receipt = await client.enqueueManifestDownload(manifest.manifest_id);
+      const receipt = await (manifest.thread ? client.enqueueManifestDownload(manifest.manifest_id, manifest.thread) : client.enqueueManifestDownload(manifest.manifest_id));
       props.onStatus(isHandedOver(receipt) ? QUEUING : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")}.`));
     }
     props.onManifest(null);
@@ -752,8 +761,13 @@ function Results(props: BrowseViewProps & {
       list.current?.closest("main")?.scrollTo({ top: 0 }); waiting.show();
     }}><ChevronUpIcon size={16} />{waiting.count === null ? "Show new files" : waiting.count === Infinity ? "New " + noun[1] : plural(waiting.count, "new " + noun[0])}</button>}</div>
     {(error || selectError || asideError) && <p role="alert">{error || selectError || asideError}</p>}
-    {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
-      onSelectBranch={(path, count, shown, on) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on)}
+    {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy || checking} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
+      onDownloadBranch={(path, count, origin) => {
+        if (count > MOST_FILES) props.onStatus("This branch is too large to download at once. Open it and choose a smaller branch.");
+        else void aside(() => freeze("download_matching", { path, origin }));
+      }}
+      onLeafOrigin={(id, origin) => origins.set(id, origin)}
+      onSelectBranch={(path, count, shown, on, origin) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on, origin)}
       snapshot={policyKey(result?.meta)} /> : searching ? <>{doing && <div className="result-count"><Working since={since}>{doing}</Working></div>}{note}{job?.state !== "cancelled" && <WaitingRows rows={presentation === "details"} label="" />}</> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="470" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :

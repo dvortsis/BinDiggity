@@ -97,6 +97,7 @@ import type {
   SetMemberDto,
   StorageDiagnosticsDto,
   ThreadNodesRequest,
+  ThreadDownload,
   ThreadNodesResponse,
   VirtualScopeDto,
   AllowancePayload,
@@ -685,8 +686,8 @@ export class ApiClient {
     return this.request("GET", "/api/v1/downloads");
   }
 
-  enqueueDownload(fileId: DecimalId, destRelPath?: string): Promise<DownloadReceiptDto> {
-    return this.untilDone(() => this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath }));
+  enqueueDownload(fileId: DecimalId, destRelPath?: string, thread?: ThreadDownload): Promise<DownloadReceiptDto> {
+    return this.untilDone(() => this.request("POST", "/api/v1/downloads", { file_id: fileId, dest_rel_path: destRelPath, thread }));
   }
 
   // ---- Files with random names ----
@@ -772,8 +773,8 @@ export class ApiClient {
     return this.request("POST", "/api/v1/downloads/partials/clear", { file_ids: fileIds });
   }
 
-  enqueueManifestDownload(manifestId: DecimalId): Promise<DownloadReceiptDto | HandedOver> {
-    return this.request("POST", "/api/v1/downloads", { manifest_id: manifestId });
+  enqueueManifestDownload(manifestId: DecimalId, thread?: ThreadDownload): Promise<DownloadReceiptDto | HandedOver> {
+    return this.request("POST", "/api/v1/downloads", { manifest_id: manifestId, thread });
   }
 
   getCacheStats(): Promise<CacheStatsDto> {

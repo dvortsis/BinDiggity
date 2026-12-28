@@ -25,6 +25,7 @@ pub(super) enum Grouping {
     SubjectPattern,
     SubjectStart,
     FilePattern,
+    SetNumber,
 }
 
 pub(super) struct Population {
@@ -291,6 +292,7 @@ impl Grouping {
             Self::Attribute(AttributeKey::GroupName) => "Unknown / NZB",
             Self::Attribute(AttributeKey::SetTag) => "Untagged / Ungrouped",
             Self::ReleaseSet => "Ungrouped",
+            Self::SetNumber => "No set",
             _ if self.field().is_some_and(AttributeKey::is_media) => "No value read",
             _ => "Unknown",
         }
@@ -503,6 +505,7 @@ impl Population {
             Age | Size | Resolution | Duration => self.range_expression(key),
             SubjectPattern => "subject_pattern(f.normalized_subject,f.display_filename)".into(),
             SubjectStart => "subject_start(f.normalized_subject,f.display_filename)".into(),
+            SetNumber => "set_number(f.normalized_subject,f.display_filename)".into(),
             FilePattern => "file_pattern(f.normalized_subject,f.display_filename)".into(),
         }
     }

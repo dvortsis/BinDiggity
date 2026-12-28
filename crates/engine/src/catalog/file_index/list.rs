@@ -756,10 +756,18 @@ impl IndexedList<'_> {
         view.at.iter().map(|&at| view.file(at)).collect()
     }
 
-    /// The patterns of just these files, for a type whose names are not stored.
-    fn patterns_of<'v>(&self, view: &View<'v>, which: usize) -> Result<Coded<'v>, ContractError> {
-        let names = read_names(self.db, &self.ids(view))?;
-        let found = names.pattern(which);
+    /// Derive only the selected rows. Reuse stored names for dense views.
+    fn patterns_of<'v>(
+        &self,
+        view: &View<'v>,
+        pattern: super::part::NamePattern,
+    ) -> Result<Coded<'v>, ContractError> {
+        let found = if stores_names(view.kind) && view.at.len() >= view.part.len() / 8 {
+            self.names(view)?
+                .pattern(pattern, view.at.iter().map(|&at| at as usize))
+        } else {
+            read_names(self.db, &self.ids(view))?.pattern(pattern, 0..view.at.len())
+        };
         Ok(Coded {
             codes: (0..view.at.len())
                 .map(|row| found.place(row).map_or(NOBODY, |place| place as u32))
@@ -816,7 +824,7 @@ impl IndexedList<'_> {
         let patterns = |which: usize| {
             (part.patterns.as_ref())
                 .map(|patterns| Ok(places(&patterns[which])))
-                .unwrap_or_else(|| self.patterns_of(view, which))
+                .unwrap_or_else(|| self.patterns_of(view, super::part::FUNCTIONS[which]))
         };
         Ok(match key {
             Grouping::Attribute(AttributeKey::ContentType) => Coded {
@@ -832,6 +840,8 @@ impl IndexedList<'_> {
             Grouping::SubjectPattern => patterns(0)?,
             Grouping::SubjectStart => patterns(1)?,
             Grouping::FilePattern => patterns(2)?,
+            // Derive from the selected names without changing persisted pattern blocks.
+            Grouping::SetNumber => self.patterns_of(view, crate::grouping::set_number)?,
             Grouping::Attribute(AttributeKey::GroupName) => {
                 let lists: Vec<Vec<String>> = (part.groups.all.iter())
                     .map(|groups| {

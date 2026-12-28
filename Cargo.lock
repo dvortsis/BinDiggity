@@ -261,6 +261,7 @@ dependencies = [
  "proptest",
  "quick-xml",
  "rcgen",
+ "regex",
  "rusqlite",
  "rust-par2",
  "rustls",

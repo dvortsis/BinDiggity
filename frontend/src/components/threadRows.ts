@@ -1,4 +1,4 @@
-import type { DecimalId, ThreadBranchNodeDto, ThreadFileItemDto, ThreadNodesResponse, ThreadPathSegment } from "../contracts";
+import type { QueryAst, ThreadDownload, ThreadLevelSpec, DecimalId, ThreadBranchNodeDto, ThreadFileItemDto, ThreadNodesResponse, ThreadPathSegment } from "../contracts";
 
 /** What was read of one branch. `loading` says that more of it is on the way. */
 export interface TreePage { data?: ThreadNodesResponse; error?: string; loading?: boolean }
@@ -6,6 +6,21 @@ export type TreePages = Record<string, TreePage>;
 
 export const segment = ({ key, value, set_id }: ThreadBranchNodeDto): ThreadPathSegment => ({ key, value, set_id });
 export const pathKey = (path: readonly ThreadPathSegment[]) => JSON.stringify(path);
+
+export type ThreadOrigin = Pick<ThreadDownload["starts"][number], "at" | "label">;
+
+export function threadDownload(ast: QueryAst, levels: readonly ThreadLevelSpec[], ids: readonly DecimalId[], origins: ReadonlyMap<DecimalId, ThreadOrigin>): ThreadDownload {
+  const starts = new Map<ThreadOrigin, DecimalId[]>();
+  const root = { at: levels.length - 1, label: null };
+  for (const id of ids) {
+    const origin = origins.get(id) ?? root;
+    if (!starts.has(origin)) starts.set(origin, []);
+    starts.get(origin)!.push(id);
+  }
+  const { scope, evaluated_at_utc_secs, timezone_offset_secs } = ast;
+  return { scope, evaluated_at_utc_secs, timezone_offset_secs, levels: levels.map(level => level.key),
+    starts: [...starts].map(([origin, files]) => ({ ...origin, files })) };
+}
 
 interface Place { id: string; level: number; /** The place in its branch, from zero. */ index: number; size: number; parent: BranchRow | null }
 export interface BranchRow extends Place { kind: "branch"; path: ThreadPathSegment[]; node: ThreadBranchNodeDto; open: boolean; /** Only the newest files are counted so far. */ growing: boolean }

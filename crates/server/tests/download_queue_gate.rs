@@ -207,6 +207,52 @@ async fn many_files_are_queued_behind_an_early_answer() {
     assert!(jobs.iter().all(|job| job["state"] == "queued"), "{work}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn threaded_downloads_publish_under_the_chosen_branch() {
+    let f = Fixture::start("threaded_paths", &[3]).await;
+    f.succeeds(&f.start_crawl(0).await, SOON).await;
+    let selection = f
+        .client
+        .post(
+            "/api/v1/selections",
+            json!({
+                "action_kind": "download_matching", "file_ids": ["1","2"]
+            }),
+        )
+        .await
+        .json();
+    let mut thread = json!({
+        "scope":{"scope":"followed_groups"}, "evaluated_at_utc_secs":1700000000,
+        "timezone_offset_secs":0, "levels":["sender","extension","set_number"],
+        "starts":[{"at":0,"label":"A/B","files":["1"]},{"at":1,"label":"jpg","files":["2"]}]
+    });
+    let jobs = f
+        .post(
+            "/api/v1/downloads",
+            json!({"manifest_id":selection["manifest_id"],"thread":thread}),
+        )
+        .await;
+    for job in jobs["jobs"].as_array().unwrap() {
+        f.succeeds(job["job_id"].as_str().unwrap(), SOON).await;
+    }
+    thread["starts"] = json!([{"at":2,"label":"Set 4","files":["3"]}]);
+    let single = f
+        .post("/api/v1/downloads", json!({"file_id":"3","thread":thread}))
+        .await;
+    f.succeeds(single["jobs"][0]["job_id"].as_str().unwrap(), SOON)
+        .await;
+    let root = f.catalog_file().parent().unwrap().join("../downloads");
+    for path in ["A_B/jpg", "jpg", "Set 4"] {
+        assert!(
+            root.join(path)
+                .read_dir()
+                .unwrap()
+                .any(|entry| entry.unwrap().path().is_file()),
+            "{path}"
+        );
+    }
+}
+
 /// The numbers of the downloads in the list.
 async fn listed(f: &Fixture) -> Vec<String> {
     let jobs = f.client.get("/api/v1/jobs").await.json();

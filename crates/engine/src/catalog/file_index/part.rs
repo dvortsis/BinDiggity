@@ -132,9 +132,9 @@ pub(super) struct Part {
     tested: Mutex<HashMap<(bool, NameTest), Arc<Tested>>>,
 }
 
-const FUNCTIONS: [NamePattern; 3] = [subject_pattern, subject_start, file_pattern];
+pub(super) const FUNCTIONS: [NamePattern; 3] = [subject_pattern, subject_start, file_pattern];
 
-type NamePattern = fn(Option<&str>, Option<&str>) -> Option<String>;
+pub(super) type NamePattern = fn(Option<&str>, Option<&str>) -> Option<String>;
 
 fn patterns<'a>(
     names: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)> + Clone,
@@ -153,11 +153,10 @@ fn pattern_of<'a>(
 }
 
 impl Names {
-    /// One of [`Patterns`].
-    pub fn pattern(&self, which: usize) -> Texts {
-        let each = 0..self.subject.index.len();
+    /// Also supports derived patterns that have no persisted column.
+    pub fn pattern(&self, pattern: NamePattern, each: impl Iterator<Item = usize>) -> Texts {
         let each = each.map(|at| (self.subject.get(at), self.filename.get(at)));
-        pattern_of(FUNCTIONS[which], each)
+        pattern_of(pattern, each)
     }
 
     /// What a condition on the subject or else on the filename gives for each file.

@@ -15,6 +15,132 @@ use rusqlite::{Connection, functions::FunctionFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Each selected file has one origin, even when several branches overlap.
+#[derive(Deserialize)]
+pub struct ThreadDownload {
+    pub scope: QueryScope,
+    pub evaluated_at_utc_secs: i64,
+    pub timezone_offset_secs: i32,
+    pub levels: Vec<ThreadGroupKey>,
+    pub starts: Vec<DownloadStart>,
+}
+
+#[derive(Deserialize)]
+pub struct DownloadStart {
+    pub files: Vec<FileId>,
+    pub at: usize,
+    pub label: Option<String>,
+}
+
+impl ThreadDownload {
+    /// Use the same expressions as the tree, restricted to manifest IDs. A multi-valued
+    /// descendant gets one deterministic folder so a file is never queued twice.
+    pub fn folders(
+        &self,
+        catalog: &SqliteCatalog,
+        files: &[FileId],
+    ) -> Result<Vec<Vec<String>>, ContractError> {
+        use std::collections::HashMap;
+        let invalid = || ContractError::InvalidQuery("invalid thread download".into());
+        if !(1..=6).contains(&self.levels.len()) || self.timezone_offset_secs.unsigned_abs() > 86400
+        {
+            return Err(invalid());
+        }
+        let mut starts = HashMap::new();
+        for start in &self.starts {
+            if start.at >= self.levels.len() {
+                return Err(invalid());
+            }
+            for &id in &start.files {
+                if starts.insert(id, start).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        // Manifest creation can exclude hidden or blocked IDs. Only its members are queried.
+        if files.iter().any(|id| !starts.contains_key(id)) {
+            return Err(invalid());
+        }
+        let first = files
+            .iter()
+            .map(|id| starts[id])
+            .map(|s| s.at + 1)
+            .min()
+            .ok_or_else(invalid)?;
+        let keys = &self.levels[first..];
+        let mut paths = HashMap::new();
+        for &id in files {
+            paths.insert(id, starts[&id].label.iter().cloned().collect::<Vec<_>>());
+        }
+        if !keys.is_empty() {
+            catalog.with_reader(|db| {
+                let spec = PopulationSpec {
+                    scope: self.scope.clone(),
+                    content_type: None,
+                    selector: None,
+                    hide_known_incomplete: false,
+                    search_phrase: None,
+                    path: vec![],
+                    rules: crate::policies::inline_rules(db)?,
+                    now: self.evaluated_at_utc_secs,
+                    offset: self.timezone_offset_secs,
+                    mode: PopulationMode::GroupedBrowse,
+                };
+                let ids: Vec<_> = files.iter().map(|id| id.get()).collect();
+                let (mut pop, source) = spec.among(&ids)?;
+                let groups = keys
+                    .contains(&ThreadGroupKey::GroupName)
+                    .then(|| pop.newsgroups.read(db))
+                    .transpose()?;
+                let columns: String = keys
+                    .iter()
+                    .map(|&key| format!(",{}", pop.key_expression(key.into())))
+                    .collect();
+                let sql = format!("{} SELECT f.file_id{columns} FROM {source} f", pop.sql);
+                let mut stmt = db.prepare(&sql).map_err(persistence)?;
+                let mut rows = stmt
+                    .query(params_from_iter(&pop.args))
+                    .map_err(persistence)?;
+                while let Some(row) = rows.next().map_err(persistence)? {
+                    let id = FileId(row.get(0).map_err(persistence)?);
+                    let path = paths.get_mut(&id).ok_or_else(invalid)?;
+                    for (i, key) in keys.iter().enumerate().skip(starts[&id].at + 1 - first) {
+                        let Some(value) =
+                            row.get::<_, Option<String>>(i + 1).map_err(persistence)?
+                        else {
+                            continue;
+                        };
+                        let label = match key {
+                            ThreadGroupKey::ReleaseSet => {
+                                let sets: Vec<(i64, String)> =
+                                    serde_json::from_str(&value).map_err(persistence)?;
+                                sets.into_iter().min().map(|(_, title)| title)
+                            }
+                            ThreadGroupKey::GroupName | ThreadGroupKey::SetTag => {
+                                let mut names: Vec<String> =
+                                    serde_json::from_str(&value).map_err(persistence)?;
+                                if *key == ThreadGroupKey::GroupName
+                                    && let Some(groups) = &groups
+                                {
+                                    names = groups.keep(names);
+                                }
+                                names.into_iter().min()
+                            }
+                            _ => Some(value),
+                        };
+                        path.extend(label);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        files
+            .iter()
+            .map(|id| paths.remove(id).ok_or_else(invalid))
+            .collect()
+    }
+}
+
 /// The largest page a tree level returns, the same as the largest one the interface offers.
 const MAX_PAGE: u32 = 5_000;
 
@@ -29,6 +155,7 @@ pub enum ThreadGroupKey {
     SubjectPattern,
     SubjectStart,
     FilePattern,
+    SetNumber,
     DateDay,
     DateMonth,
     AgeBucket,
@@ -364,6 +491,7 @@ impl From<ThreadGroupKey> for Grouping {
             SubjectPattern => Self::SubjectPattern,
             SubjectStart => Self::SubjectStart,
             FilePattern => Self::FilePattern,
+            SetNumber => Self::SetNumber,
             DateDay => Self::Day,
             DateMonth => Self::Month,
             AgeBucket => Self::Age,
@@ -387,10 +515,11 @@ type NamePattern = fn(Option<&str>, Option<&str>) -> Option<String>;
 
 /// They take the subject and the filename.
 pub(super) fn register_name_patterns(db: &Connection) -> rusqlite::Result<()> {
-    let functions: [(&str, NamePattern); 3] = [
+    let functions: [(&str, NamePattern); 4] = [
         ("subject_pattern", crate::grouping::subject_pattern),
         ("subject_start", crate::grouping::subject_start),
         ("file_pattern", crate::grouping::file_pattern),
+        ("set_number", crate::grouping::set_number),
     ];
     for (name, pattern) in functions {
         db.create_scalar_function(

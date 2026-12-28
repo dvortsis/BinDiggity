@@ -6,7 +6,20 @@ import { buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type ThreadBranchNodeDto, 
 import { BrowseView, useBrowsePage, type BrowseQuery } from "./BrowseView";
 import { UNLIMITED } from "./pageSize";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
-import { appendNodes, treeRows, updateNodes } from "./threadRows";
+import { threadDownload, appendNodes, treeRows, updateNodes } from "./threadRows";
+
+it("keeps each download origin with its files even when branch selections overlap", () => {
+  const levels = (["sender", "subject_pattern", "set_number"] as const).map(key => ({ key, sort_by: "count" as const, direction: "desc" as const }));
+  const sender = { at: 0, label: "Alice" };
+  const origins = new Map<string, { at: number; label: string | null }>([["1", sender], ["2", sender], ["3", { at: 1, label: "Trip" }],
+    ["4", { at: 2, label: "Set 4" }], ["5", { at: 2, label: null }]]);
+  expect(threadDownload(query().ast, levels, [...origins.keys()], origins)).toMatchObject({
+    levels: ["sender", "subject_pattern", "set_number"], starts: [
+      { files: ["1", "2"], at: 0, label: "Alice" }, { files: ["3"], at: 1, label: "Trip" },
+      { files: ["4"], at: 2, label: "Set 4" }, { files: ["5"], at: 2, label: null },
+    ],
+  });
+});
 
 const meta = { semantic_version: 1, catalog_revision: 17, policy_generation: 4 };
 const branch = (value: string, file_count = 3): ThreadBranchNodeDto => ({ key: "sender", value, label: value, set_id: null, file_count,

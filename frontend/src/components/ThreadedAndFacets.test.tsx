@@ -168,6 +168,51 @@ const threadProps = () => ({ client, query, selected: new Set<string>(), known: 
   onInspectSet: vi.fn(), onRefresh: vi.fn(), onThreadLevelsChange: vi.fn() });
 const items = () => Array.from(host.querySelectorAll<HTMLElement>('[role="treeitem"]'));
 
+it("mounts photo loaders only with threaded thumbnails enabled and remembers the choice", async () => {
+  const pref = "bindiggity.threadedThumbnails";
+  localStorage.removeItem(pref);
+  const url = vi.spyOn(client, "thumbnailUrl");
+  const props = threadProps();
+  const photos: ThreadNodesResponse = { ...leaves, files: [{ ...leaves.files[0], content_type: "photos", display_filename: "trip.jpg" }] };
+  vi.spyOn(client, "queryThreadNodes").mockImplementation(async req => req.path.length ? photos : branches("sender", "alice"));
+  const view = <ThreadedBrowseView {...props} threadLevels={DEFAULT_THREAD_LEVELS.slice(1, 2)} />;
+  await render(view);
+  await key(items()[0], "ArrowRight");
+  expect(host.querySelector(".thread-line img.photo-thumbnail")).toBeTruthy();
+  expect(url).toHaveBeenCalled();
+  await check("Thumbnails");
+  expect(host.querySelector(".thread-line :is(img,.media-tile,.thumbnail-placeholder)")).toBeNull();
+  url.mockClear();
+  await render(null);
+  await render(view);
+  if (items().length === 1) await key(items()[0], "ArrowRight");
+  expect(items()).toHaveLength(2);
+  expect(localStorage.getItem(pref)).toBe("false");
+  expect(host.querySelector(".thread-line :is(img,.media-tile,.thumbnail-placeholder)")).toBeNull();
+  expect(url).not.toHaveBeenCalled();
+  await check("Thumbnails");
+  expect(host.querySelector(".thread-line img.photo-thumbnail")).toBeTruthy();
+  expect(url).toHaveBeenCalled();
+  localStorage.removeItem(pref);
+});
+
+it("records the selected branch depth and uses the immediate parent for leaves", async () => {
+  const props = { ...threadProps(), onLeafOrigin: vi.fn() };
+  const levels: ThreadLevelSpec[] = (["sender", "subject_pattern", "set_number"] as const).map(key => ({ key, sort_by: "count", direction: "desc" }));
+  vi.spyOn(client, "queryThreadNodes").mockImplementation(async req => {
+    const n = req.path.length;
+    return n === 3 ? leaves : branches(levels[n].key, ["Alice", "Trip", "Set 4"][n]);
+  });
+  await render(<ThreadedBrowseView {...props} threadLevels={levels} />);
+  for (const [at, label] of ["Alice", "Trip", "Set 4"].entries()) {
+    await key(items()[at], " ");
+    expect(props.onSelectBranch.mock.lastCall?.[4]).toEqual({ at, label });
+    await key(items()[at], "ArrowRight");
+  }
+  await key(items()[3], " ");
+  expect(props.onLeafOrigin).toHaveBeenCalledWith("5", { at: 2, label: "Set 4" });
+});
+
 it("hides, blocks and deletes any level of the tree", async () => {
   const props = { ...threadProps(), onUndoNotice: vi.fn(), onStatus: vi.fn(), query: { ...query, phrase: "sample" } };
   const alice = branchForBucket("sender", "alice")!;

@@ -13,7 +13,7 @@ use crate::query::PopulationMode;
 use bindiggity_contracts::*;
 use rusqlite::{config::DbConfig, params_from_iter, types::Value};
 
-const KEYS: [Grouping; 15] = [
+const KEYS: [Grouping; 16] = [
     Grouping::Attribute(AttributeKey::GroupName),
     Grouping::Attribute(AttributeKey::ContentType),
     Grouping::Attribute(AttributeKey::Extension),
@@ -26,6 +26,7 @@ const KEYS: [Grouping; 15] = [
     Grouping::SubjectPattern,
     Grouping::SubjectStart,
     Grouping::FilePattern,
+    Grouping::SetNumber,
     Grouping::Day,
     Grouping::Month,
     Grouping::Size,
@@ -149,6 +150,8 @@ fn paths() -> Vec<Path> {
         ],
         vec![(Grouping::SubjectPattern, None, None)],
         vec![(Grouping::FilePattern, None, None)],
+        vec![(Grouping::SetNumber, None, None)],
+        vec![(Grouping::SetNumber, Some("Set 3".into()), None)],
     ]
 }
 
@@ -703,6 +706,83 @@ fn storing_does_not_count_as_a_change_of_the_catalog() {
     let before = fx.catalog.current_publication_meta().unwrap();
     store_all(&fx.catalog);
     assert_eq!(fx.catalog.current_publication_meta().unwrap(), before);
+}
+
+#[test]
+fn set_numbers_match_sql_and_drill_down_without_new_columns() {
+    use crate::catalog::threaded::*;
+    let (fx, _, _) = catalog(40);
+    let cat = &fx.catalog;
+    sql(cat, "UPDATE files SET content_type='videos' WHERE file_id NOT IN (1,2,6);
+        UPDATE files SET normalized_subject=CASE file_id WHEN 1 THEN 'trip set_04' WHEN 2 THEN 'trip 04 - 002.jpg' ELSE 'beach' END,
+        display_filename=CASE file_id WHEN 6 THEN 'beach_012.jpg' ELSE 'trip_04_002.jpg' END;");
+    store_all(cat);
+    let mut spec = PopulationSpec {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    };
+    for (path, expected) in [
+        (vec![], 3),
+        (vec![(Grouping::SetNumber, Some("Set 4".into()), None)], 2),
+        (vec![(Grouping::SetNumber, None, None)], 1),
+    ] {
+        spec.path = path;
+        let db = cat.checkout_reader().unwrap();
+        let (mut pop, source) = spec.build(crate::query::Drive::Scope).unwrap();
+        let table = pop
+            .tally(&db, &source, &[Grouping::SetNumber], None)
+            .unwrap();
+        let index = spec.indexed(&db, &cat.file_index, false).unwrap().unwrap();
+        let indexed = index.tally(&[Grouping::SetNumber], None).unwrap().unwrap();
+        for (count, levels) in [table, indexed] {
+            assert_eq!(count, expected);
+            if expected != 2 {
+                assert!(
+                    levels[0]
+                        .iter()
+                        .any(|b| b.value.is_none() && b.label == "No set" && b.files == 1)
+                );
+            }
+            if expected != 1 {
+                assert!(levels[0].iter().any(|b| b.label == "Set 4" && b.files == 2));
+            }
+        }
+    }
+    let mut download = ThreadDownload {
+        scope: QueryScope::FollowedGroups,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: vec![
+            ThreadGroupKey::Sender,
+            ThreadGroupKey::SubjectPattern,
+            ThreadGroupKey::SetNumber,
+        ],
+        starts: vec![DownloadStart {
+            files: vec![FileId(2), FileId(6)],
+            at: 0,
+            label: Some("Ann".into()),
+        }],
+    };
+    let paths = download.folders(cat, &[FileId(2), FileId(6)]).unwrap();
+    assert_eq!(paths[0], ["Ann", "trip", "Set 4"]);
+    assert_eq!(paths[1], ["Ann", "beach"]);
+    for (at, label, expected) in [
+        (1, "trip", vec!["trip", "Set 4"]),
+        (2, "Set 4", vec!["Set 4"]),
+    ] {
+        download.starts[0].at = at;
+        download.starts[0].label = Some(label.into());
+        assert_eq!(download.folders(cat, &[FileId(2)]).unwrap()[0], expected);
+    }
+    fx.cleanup();
 }
 
 #[test]

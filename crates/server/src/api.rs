@@ -20,8 +20,10 @@ use bindiggity_contracts::{
 use bindiggity_engine::catalog::{
     AggregateWait, Asker, BrowseSetItem, CatalogFileRow, CatalogReadRepository,
     DirectorySearchQuery, FileBrowseRequest, MAX_SENDERS, PopulationSummary, ProviderDeleteOutcome,
-    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, Wants, facets::FacetQueryRequest,
-    grouped_list::GroupedOptions, threaded::ThreadNodesRequest,
+    ProviderEndpointInput, ProviderEndpointRow, SqliteCatalog, Wants,
+    facets::FacetQueryRequest,
+    grouped_list::GroupedOptions,
+    threaded::{ThreadDownload, ThreadNodesRequest},
 };
 use bindiggity_engine::grouping::{subject_pattern, subject_title};
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
@@ -1486,7 +1488,14 @@ async fn downloads_list_handler(
 #[serde(untagged, deny_unknown_fields)]
 enum DownloadsRequest {
     File(DownloadRequest),
-    Manifest { manifest_id: ManifestId },
+    ThreadFile {
+        file_id: FileId,
+        thread: ThreadDownload,
+    },
+    Manifest {
+        manifest_id: ManifestId,
+        thread: Option<ThreadDownload>,
+    },
 }
 
 async fn downloads_enqueue_handler(
@@ -1510,9 +1519,20 @@ async fn downloads_enqueue_handler(
             "download storage and providers are required",
         );
     }
-    let requests = match req {
-        DownloadsRequest::File(request) => vec![request],
-        DownloadsRequest::Manifest { manifest_id } => {
+    let (requests, thread) = match req {
+        DownloadsRequest::File(request) => (vec![request], None),
+        DownloadsRequest::ThreadFile { file_id, thread } => (
+            vec![DownloadRequest {
+                file_id,
+                dest_rel_path: None,
+                repair: false,
+            }],
+            Some(thread),
+        ),
+        DownloadsRequest::Manifest {
+            manifest_id,
+            thread,
+        } => {
             let files = match state
                 .catalog
                 .list_selection_manifest_items(manifest_id.get())
@@ -1532,12 +1552,12 @@ async fn downloads_enqueue_handler(
                 dest_rel_path: None,
                 repair: false,
             });
-            requests.collect()
+            (requests.collect(), thread)
         }
     };
     let result = if offline {
         // Without a network they come from the cache, right away.
-        match with_destinations(&state, requests, || true) {
+        match with_destinations(&state, requests, thread, || true) {
             Ok(requests) if requests.iter().any(|request| request.repair) => {
                 Err(invalid("repair is not available in offline mode").into())
             }
@@ -1548,7 +1568,7 @@ async fn downloads_enqueue_handler(
         let queue = move |s: &Arc<AppState>, work: &Work| {
             let total = requests.len() as u64;
             work.report(s, 0, Some(total));
-            let requests = with_destinations(s, requests, || !work.is_stopped())?;
+            let requests = with_destinations(s, requests, thread, || !work.is_stopped())?;
             enqueue_downloads(s, requests, 0, work)
         };
         work::run(
@@ -1568,6 +1588,7 @@ async fn downloads_enqueue_handler(
 fn with_destinations(
     state: &AppState,
     mut requests: Vec<DownloadRequest>,
+    thread: Option<ThreadDownload>,
     go_on: impl Fn() -> bool,
 ) -> Result<Vec<DownloadRequest>, ApiError> {
     let mut automatic = Vec::new();
@@ -1584,7 +1605,23 @@ fn with_destinations(
     }
     // Worked out for all files at once, because files with a common subject share a folder.
     let storage = state.media_coordinator.storage_root();
-    let paths = automatic_destinations(&state.catalog, storage.as_deref(), &automatic)?;
+    let paths = if let Some(thread) = thread {
+        let folders = thread.folders(&state.catalog, &automatic)?;
+        automatic
+            .iter()
+            .zip(folders)
+            .map(|(&id, labels)| {
+                let filename = state.catalog.get_file_display_filename(id)?;
+                Ok(crate::worker::thread_destination(
+                    id,
+                    filename.as_deref(),
+                    &labels,
+                ))
+            })
+            .collect::<Result<Vec<_>, ContractError>>()?
+    } else {
+        automatic_destinations(&state.catalog, storage.as_deref(), &automatic)?
+    };
     let open = (requests.iter_mut()).filter(|request| request.dest_rel_path.is_none());
     for (request, path) in open.zip(paths) {
         request.dest_rel_path = Some(path);

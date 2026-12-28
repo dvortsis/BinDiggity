@@ -203,6 +203,7 @@ fn joins_singles(key: ThreadGroupKey) -> bool {
             | ThreadGroupKey::SubjectPattern
             | ThreadGroupKey::SubjectStart
             | ThreadGroupKey::FilePattern
+            | ThreadGroupKey::SetNumber
     )
 }
 
