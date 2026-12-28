@@ -24,8 +24,8 @@ import { filesInGroup, formatDay, plural, senderName, totalSize } from "./format
 import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, FilterIcon, InfoIcon, LayersIcon, MoreIcon } from "./Icons";
 import { SearchInstead } from "./SearchInstead";
 import { useBriefly } from "./Skeleton";
-import { isHeld, ListJobNote, useJobOnPage, useListJob } from "./listJobs";
-import { groupingText, readingText, useSince, Working, WorkingBar } from "./Working";
+import { isHeld, ListJobNote, useJobsOnPage, useListJobs, useMainJob } from "./listJobs";
+import { groupingText, readingText, useJobSince, useSince, Working, WorkingBar } from "./Working";
 import { appendNodes, branchId, openPages, pathKey, segment, treeRows, updateNodes, type BranchRow, type FileRow, type TreePages, type TreeRow } from "./threadRows";
 import { useUndoNotice, type UndoNotice } from "./UndoToast";
 import { off } from "./tip";
@@ -118,6 +118,8 @@ interface ThreadProps {
   snapshot?: string;
   busy?: boolean; catalogTick?: number; showFileTypeIcons?: boolean;
   allTypes?: boolean; onAllTypesChange?: (allTypes: boolean) => void;
+  /** The branch that the tree begins with. */
+  start?: { path?: ThreadPathSegment[] };
 }
 
 export function ThreadedBrowseView(props: ThreadProps) {
@@ -146,6 +148,8 @@ const LIVE_ROWS = 2000;
 /** The most rows that the server gives at once. */
 const MOST_ROWS = 5000;
 interface Tree { pages: TreePages; expanded: Set<string>; stamp?: string }
+/** The list of a branch with fewer files is there in a moment, and is no job. */
+const LONG_BRANCH = 20_000;
 /** Trees that are kept after the reader left them, such as the one from before a filter. */
 const KEPT_TREES = 6;
 /** The trees of each client by their requests, the latest one last, and what the latest one was grouped by. */
@@ -181,7 +185,8 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
   const pages = outgoing ? start.rows! : ownPages;
   const unsized = useMemo(() => Object.values(pages).flatMap(page => page.data?.files.filter(file => file.known_bytes === null).map(file => file.file_id) ?? []), [pages]);
   const statuses = useFileStatuses(client, unsized);
-  const [expanded, setExpanded] = useState<Set<string>>(start.known?.expanded ?? start.before?.expanded ?? new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set([...start.known?.expanded ?? start.before?.expanded ?? [],
+    ...(props.start?.path ?? []).map((_, at, path) => pathKey(path.slice(0, at + 1)))]));
   const [focused, setFocused] = useState<string>();
   const singleChar = useSingleCharacterShortcuts();
   const menus = useItemMenus();
@@ -211,14 +216,22 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     treesOf(client).latest = { shape, scope, tree };
   }, [client, identity, shape, scope, ownPages, expanded]);
 
-  const [job, setJob] = useState<DecimalId>();
+  /** The jobs of the levels that are being made, by path. Those that are complete have none any more. */
+  const [jobs, setJobs] = useState<Record<string, DecimalId | undefined>>({});
   const mounted = useRef(true);
-  /** The tree was left before it was complete, so the next request opens it again. */
-  const reopened = useRef(!!start.known?.pages["[]"]?.data?.pending);
+  /** The levels that were not complete when the tree was left. The next request opens them again. */
+  const reopened = useRef(new Set(Object.entries(start.known?.pages ?? {}).flatMap(([key, { data }]) => data?.pending ? [key] : [])));
+  /** Whether a level takes long enough to be a job of its own. */
+  function isLong(path: ThreadPathSegment[]) {
+    if (!path.length) return true;
+    const above = path.slice(0, -1), key = pathKey(path);
+    const node = store.current[pathKey(above)]?.data?.branches.find(node => branchId(above, node) === key);
+    return !node || node.file_count > LONG_BRANCH;
+  }
   const read = (path: ThreadPathSegment[], cursor: string | null, page_size = request.page_size, opens = false) =>
-    // Only the first level can be a job of its own.
-    client.queryThreadNodes({ ...request, page_size, path, cursor, ...(!path.length && { opens }) }, reading.current).then(next => {
-      if (!path.length && !cursor && mounted.current) setJob(next.pending ? next.job_id : undefined);
+    client.queryThreadNodes({ ...request, page_size, path, cursor, ...(isLong(path) && { opens }) }, reading.current).then(next => {
+      const key = pathKey(path), job = next.pending ? next.job_id : undefined;
+      if (!cursor && mounted.current) setJobs(jobs => jobs[key] === job ? jobs : { ...jobs, [key]: job });
       return next;
     });
   /** Hide and block rules can take away anything that is shown. */
@@ -287,8 +300,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     const first = !all && endless && atTop();
     // While the branches are still being counted, asking for more than there are makes the server look at more files.
     const wanted = rowsOf(before) + (before.pending && !before.next_cursor ? request.page_size ?? 0 : 0);
-    const opens = !path.length && reopened.current;
-    if (opens) reopened.current = false;
+    const opens = reopened.current.delete(key);
     const next = await read(path, null, first ? request.page_size : Math.min(most, Math.max(request.page_size ?? 0, wanted)), opens);
     if (active !== generation.current) return false;
     if (rulesChanged(next)) { void renew(); return false; }
@@ -352,7 +364,7 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     mounted.current = true;
     if (start.known) {
       refresh();
-      for (const id of start.known.expanded) if (!start.known.pages[id]) void load(JSON.parse(id) as ThreadPathSegment[]);
+      for (const id of opened.current) if (!start.known.pages[id]) void load(JSON.parse(id) as ThreadPathSegment[]);
     } else void load([]);
     return () => { stop.abort(); mounted.current = false; generation.current++; inFlight.current.clear(); };
     // The parent keys the tree by the complete request.
@@ -555,13 +567,22 @@ function ThreadTree(props: ThreadProps & { request: Omit<ThreadNodesRequest, "pa
     return <div key={row.id} {...shared}>No matching files.</div>;
   }
   const data = pages["[]"]?.data, [one, many] = data?.kind === "files" ? ["file", "files"] : VALUES[request.levels[0]?.key as keyof typeof VALUES] ?? ["group", "groups"];
-  const growing = Object.entries(pages).some(([key, { data }]) => data?.pending && data.branches.length > 0 && (key === "[]" || places.has(key)));
+  const shows = (key: string) => key === "[]" || places.has(key);
+  const { store: jobStore } = useListJobs();
+  const making = useMainJob(Object.entries(jobs).flatMap(([key, id]) => id !== undefined && shows(key) ? [id] : []));
+  useJobsOnPage(Object.fromEntries(Object.entries(jobs).filter(([key]) => shows(key)).map(([key, id]) => [identity + key, id])));
+  /** Whether something is read for a level now, and not only later. */
+  const growing = Object.entries(pages).some(([key, { data }]) => shows(key) && (data ? data.pending && data.branches.length > 0 : jobs[key]) && !isHeld(jobStore.find(jobs[key])));
   const failed = !!pages["[]"]?.error;
-  const making = useListJob(job);
-  useJobOnPage(identity, job);
-  const again = () => { reopened.current = true; if (data) refreshNow(); else { generation.current++; inFlight.current.clear(); void load([]); } };
-  const doing = failed || isHeld(making) ? null : !data ? readingText(props.query, true) : growing ? groupingText(props.query) : null;
-  const since = useSince(JSON.stringify(request), !!doing);
+  function again() {
+    for (const [key, id] of Object.entries(jobs)) if (id !== undefined && id === making?.id) reopened.current.add(key);
+    const missing = data ? Object.keys(ownPages).filter(key => shows(key) && !ownPages[key].data) : ["[]"];
+    if (missing.length) { generation.current++; inFlight.current.clear(); }
+    for (const key of missing) void load(JSON.parse(key) as ThreadPathSegment[]);
+    if (data) refreshNow();
+  }
+  const doing = failed ? null : !data ? isHeld(making) ? null : readingText(props.query, true) : growing ? groupingText(props.query) : null;
+  const since = useJobSince(useSince(JSON.stringify(request), !!doing), making);
   return <div className="results-list" data-outgoing={outgoing || undefined}>
     {doing && <WorkingBar />}
     <p className="facet-total">{doing ? <Working since={since}>{doing}</Working> : data && rowsOf(data) ? plural(Math.max(data.total_distinct, rowsOf(data)), one, many) : "\u00a0"}</p>

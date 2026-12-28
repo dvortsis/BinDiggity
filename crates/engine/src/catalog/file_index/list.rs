@@ -391,7 +391,9 @@ impl PopulationSpec {
             if !patient || db.is_autocommit() || small()? {
                 return Ok(None);
             }
-            let (_, since) = waiting.get_or_insert_with(|| (Waiting::new(index), Instant::now()));
+            let (_, preparing, since) = waiting
+                .get_or_insert_with(|| (Waiting::new(index), list_jobs::prepare(), Instant::now()));
+            preparing.reached(blocks.percent_ready());
             // It begins as soon as someone waits, unless something is wrong.
             if !index.is_at_work() && since.elapsed() > AT_WORK {
                 return Ok(None);

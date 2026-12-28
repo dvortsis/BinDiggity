@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::threaded::{ThreadNodesRequest, ThreadNodesResponse};
 use crate::catalog::{
+    aggregate::MAX_WITH_SMALL,
     browse_tests::{NOW, ast, catalog, sql},
     facets::{FacetDimension, FacetQueryRequest},
 };
@@ -817,7 +818,7 @@ fn busy(cat: &SqliteCatalog) -> Vec<std::sync::mpsc::Sender<()>> {
         go
     };
     // As many as may run, with the place that is kept for small lists.
-    (0..3).map(job).collect()
+    (0..MAX_WITH_SMALL as u8).map(job).collect()
 }
 
 #[test]

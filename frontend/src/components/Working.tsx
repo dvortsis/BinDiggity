@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { ListJobDto } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
 
 /** Seconds after which the time is worth showing. */
@@ -30,6 +31,18 @@ export function useSince(key: string, busy: boolean): number | undefined {
   if (!busy) started.current = null;
   else if (started.current?.key !== key) started.current = { key, at: performance.now() };
   return started.current?.at;
+}
+
+/** The same for a list that a job makes. That may have worked on it long before this page was opened. */
+export function useJobSince(since: number | undefined, job: ListJobDto | undefined): number | undefined {
+  const began = useRef<{ id: string; at: number } | null>(null);
+  if (!job) began.current = null;
+  else if (job.state === "running") {
+    const at = performance.now() - job.worked_secs * 1000;
+    // Its time comes in whole seconds, so the earliest answer is the closest one.
+    if (began.current?.id !== job.id || at < began.current.at) began.current = { id: job.id, at };
+  }
+  return began.current ? Math.min(since ?? Infinity, began.current.at) : since;
 }
 
 /** Whether the list leaves out files of its newsgroups, so that their number says nothing about it. */

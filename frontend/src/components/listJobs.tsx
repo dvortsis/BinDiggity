@@ -1,8 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { arrayField, type ApiClient } from "../api";
-import type { DecimalId, ListJobDto, ListJobsDto, WhenAnotherStarts } from "../contracts";
+import type { DecimalId, ListJobDto, ListJobsDto, ThreadPathSegment, WhenAnotherStarts } from "../contracts";
 import { plural, shortCount, TYPE_NAMES } from "./format";
-import { GROUP_LABELS } from "./grouping";
+import { GROUP_LABELS, groupValueLabel } from "./grouping";
 import { BanIcon, ClockIcon, CloseIcon, PauseIcon, QueueIcon, RefreshIcon, ZapIcon } from "./Icons";
 import { useOperation } from "./FileDetails";
 import { ProgressBar } from "./ProgressBar";
@@ -27,6 +27,12 @@ export class ListJobStore {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   get = () => this.now;
   find = (id: DecimalId | undefined) => id === undefined ? undefined : this.now?.jobs.find(job => job.id === id);
+  /** Of these jobs the one that a page has the most to say about. */
+  main(ids: readonly DecimalId[]) {
+    const found = ids.flatMap(id => this.find(id) ?? []);
+    for (const state of ["running", "paused", "waiting", "cancelled"]) { const job = found.find(job => job.state === state); if (job) return job; }
+    return found[0];
+  }
   active = () => this.now?.jobs.reduce((sum, job) => sum + (isActive(job) ? 1 : 0), 0) ?? 0;
 
   put(next: ListJobsDto) {
@@ -74,6 +80,8 @@ export function useJobList(): ListJobsDto | null { const { store } = useListJobs
 /** The job with this id, while the server still knows it. */
 export function useListJob(id: DecimalId | undefined) { const { store } = useListJobs(); return useSyncExternalStore(store.subscribe, () => store.find(id)); }
 
+export function useMainJob(ids: readonly DecimalId[]) { const { store } = useListJobs(); return useSyncExternalStore(store.subscribe, () => store.main(ids)); }
+
 /** The jobs of the server, for the whole app. Live updates go to `store.put`. */
 export function useListJobStore(client: ApiClient, enabled: boolean, live: boolean) {
   const [store] = useState(() => new ListJobStore());
@@ -105,19 +113,26 @@ export function jobTitle({ about }: Pick<ListJobDto, "about">): string {
   switch (about.view) {
     case "sets": return `${type} in sets`;
     case "grouped": return `${type}, grouped by ${levels}`;
-    // The branches inside the first ones are made when the user opens those.
-    case "threaded": return `${type}, threaded by ${inWords((about.levels ?? []).slice(0, 1).map(level => keyLabel(level.key)))}`;
+    // One level is made at a time. Those inside a branch are made when the user opens it.
+    case "threaded": { const depth = about.path?.length ?? 0; return `${type}, threaded by ${inWords((about.levels ?? []).slice(depth, depth + 1).map(level => keyLabel(level.key)))}`; }
     case "counts": return `${type}, counted by ${inWords((about.dimensions ?? []).map(keyLabel))}`;
     default: return `${type}, sorted by ${inWords((about.sort?.length ? about.sort : [DEFAULT_SORT]).map(sortLabel))}`;
   }
 }
+
+const partName = ({ key, value, set_id }: ThreadPathSegment) => groupValueLabel(key, value, value ?? (set_id ? "Set " + set_id : "Unknown"));
+/** The branch that a job makes: "alt.binaries.test › Alice". Null for a whole list. */
+export const jobBranch = ({ about }: Pick<ListJobDto, "about">) => about.path?.length ? about.path.map(partName).join(" › ") : null;
+/** What a job makes, where nothing else tells one branch from another. */
+export const jobName = (job: Pick<ListJobDto, "about">) => { const branch = jobBranch(job); return jobTitle(job) + (branch ? " in " + branch : ""); };
 
 /** Which files it is about: "alt.binaries.test · “harbour” · with filters". */
 export function jobScope({ about }: Pick<ListJobDto, "about">, groupName: (id: DecimalId) => string | undefined): string {
   const { scope, phrase, within, filtered } = about;
   const place = scope.scope === "followed_groups" ? "All your groups" : scope.scope === "group" ? groupName(scope.value) ?? "One newsgroup"
     : scope.scope === "set" ? "One set" : "Several newsgroups";
-  return [place, phrase && `“${phrase}”`, within.length > 0 && "one part of the list", filtered && "with filters"].filter(Boolean).join(" · ");
+  const branch = jobBranch({ about });
+  return [about.path?.[0]?.key !== "group_name" && place, branch, phrase && `“${phrase}”`, within.length > 0 && "one part of the list", filtered && "with filters"].filter(Boolean).join(" · ");
 }
 
 /** Percent of the files that are read. The total can hold files that are left out, so only the end is 100. */
@@ -127,32 +142,36 @@ export function readText({ done, total }: Pick<ListJobDto, "done" | "total">) {
   return total ? `${shortCount(Math.min(done, total))} of ${shortCount(total)} files read` : `${plural(done, "file")} read so far`;
 }
 /** How far a job is, in a few words. */
-const shortProgress = (job: ListJobDto) => job.arranging ? "almost done" : [jobPercent(job) !== null && jobPercent(job) + "%", leftText(job)].filter(Boolean).join(", ");
+const shortProgress = (job: ListJobDto) => typeof job.preparing === "number" ? `Preparing the catalog, ${job.preparing}%` : job.arranging ? "almost done" : [jobPercent(job) !== null && jobPercent(job) + "%", leftText(job)].filter(Boolean).join(", ");
 
 /** The bar and the words under it, for a job that has not ended. */
 export function JobProgress({ job, label }: { job: ListJobDto; label: string }) {
   const percent = jobPercent(job), state = job.state === "running" ? "active" : job.state === "paused" ? "paused" : "waiting";
   if (job.state === "waiting") return <><ProgressBar value={0} state="waiting" label={label} /><span className="progress-line"><span>Not started yet</span></span></>;
+  if (typeof job.preparing === "number") return <><ProgressBar value={job.preparing} state={state} label={label} />
+    <span className="progress-line"><span title="Lists are read from an index that the app makes once, also while no list waits for it. After that they open faster.">{job.state === "paused" && "Paused · "}{job.preparing}% · Preparing the catalog for fast lists</span></span></>;
   return <><ProgressBar value={job.arranging || percent === null ? undefined : percent} state={state} label={label} />
     <span className="progress-line">{job.arranging ? <span>All files read. Putting them in order…</span>
       : <><span>{job.state === "paused" && "Paused · "}{percent !== null && percent + "% · "}{readText(job)}</span>{job.state === "running" && leftText(job) && <span>{leftText(job)}</span>}</>}</span></>;
 }
 
-/** Tells the store which list is on the page. `list` names it, and `id` is its job until the list is complete. */
-export function useJobOnPage(list: string, id: DecimalId | undefined) {
+type ListsOnPage = Record<string, DecimalId | undefined>;
+/** Tells the store which lists are on the page, by their names, each with its job until it is complete. */
+export function useJobsOnPage(lists: ListsOnPage) {
   const { store } = useListJobs();
-  const last = useRef<{ list: string; id: DecimalId } | null>(null);
+  const last = useRef<ListsOnPage>({});
+  // An empty text stands for a list without a job.
+  const now = JSON.stringify(lists, (_, value) => value === undefined ? "" : value);
   useEffect(() => {
-    if (id === undefined) {
-      // The user sees this list, so nothing has to say that it is ready.
-      if (last.current?.list === list) store.markSeen(last.current.id);
-      last.current = null;
-      return;
-    }
-    last.current = { list, id };
-    return store.show(id);
-  }, [store, list, id]);
+    const lists = JSON.parse(now) as ListsOnPage;
+    // The user sees a list that has become complete, so nothing has to say that it is ready.
+    for (const [list, id] of Object.entries(last.current)) if (id && lists[list] === "") store.markSeen(id);
+    last.current = lists;
+    const leave = Object.values(lists).filter(id => id !== undefined && id !== "").map(id => store.show(id!));
+    return () => { for (const one of leave) one(); };
+  }, [store, now]);
 }
+export const useJobOnPage = (list: string, id: DecimalId | undefined) => useJobsOnPage({ [list]: id });
 
 /**
  * What the job of the list on this page does: how far it is, or what it waits for. `onAgain` opens the list again after its
@@ -167,12 +186,13 @@ export function ListJobNote({ id, onAgain }: { id: DecimalId | undefined; onAgai
   const note = (icon: ReactNode, text: ReactNode, actions: ReactNode) => <section className="list-job-note" aria-label="This list" data-state={job.state}>
     <span className="job-kind-icon" aria-hidden="true">{icon}</span><div className="job-progress">{text}</div>
     <div className="job-actions">{actions}{all}</div>{op.error && <p role="alert">{op.error}</p>}</section>;
-  if (job.state === "cancelled") return note(<BanIcon size={18} />, <><strong role="status">This list was cancelled</strong><span>Only its newest files are here.</span></>,
+  const branch = jobBranch(job);
+  if (job.state === "cancelled") return note(<BanIcon size={18} />, <><strong role="status">{branch ? `“${branch}” was cancelled` : "This list was cancelled"}</strong><span>Only its newest files are here.</span></>,
     <button type="button" className="primary-btn" onClick={onAgain}><RefreshIcon size={16} />Start again</button>);
   const stop = <button type="button" disabled={op.busy} onClick={() => void op.run(() => cancel(job.id))}><CloseIcon size={16} />Cancel</button>;
-  if (job.state === "running") return note(<ClockIcon size={18} />, <JobProgress job={job} label="Progress of this list" />, stop);
+  if (job.state === "running") return note(<ClockIcon size={18} />, <>{branch && <strong>{branch}</strong>}<JobProgress job={job} label={branch ? `Progress of ${branch}` : "Progress of this list"} /></>, stop);
   const ahead = jobs?.jobs.filter(isActive) ?? [], first = ahead.find(other => other.state === "running" && other.id !== job.id), place = ahead.indexOf(job);
-  return note(job.state === "paused" ? <PauseIcon size={18} /> : <ClockIcon size={18} />, <><strong role="status">{first ? `Waiting for “${jobTitle(first)}”` : "Waiting for its turn"}</strong>
+  return note(job.state === "paused" ? <PauseIcon size={18} /> : <ClockIcon size={18} />, <><strong role="status">{branch && `${branch}: `}{first ? `${branch ? "waiting" : "Waiting"} for “${jobName(first)}”` : `${branch ? "waiting" : "Waiting"} for its turn`}</strong>
     <span>{[first && shortProgress(first), place > 1 && `${plural(place - 1, "other list", "other lists")} before this one`,
       job.state === "paused" && jobPercent(job) !== null && `${jobPercent(job)}% of this one is done`].filter(Boolean).join(" · ")}</span></>,
     <><button type="button" className="primary-btn" title="The other list goes on after this one" disabled={op.busy} onClick={() => void op.run(() => run(job.id))}><ZapIcon size={16} />Make this one now</button>{stop}</>);

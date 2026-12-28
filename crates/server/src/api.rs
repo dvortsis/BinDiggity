@@ -3028,9 +3028,7 @@ async fn thread_nodes(
         request: req,
     }): Json<Opens<ThreadNodesRequest>>,
 ) -> ApiResult {
-    // What is inside a branch belongs to the page that shows the tree, and goes with it.
-    let listing =
-        (opens.filter(|_| req.path.is_empty())).map(|opens| list_jobs_api::threaded(&req, opens));
+    let listing = opens.map(|opens| list_jobs_api::threaded(&req, opens));
     Ok(json_ok(list_jobs_api::with_job(listing, || {
         Ok(json!(
             s.catalog

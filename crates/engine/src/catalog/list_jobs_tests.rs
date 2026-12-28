@@ -25,6 +25,8 @@ fn listing(name: u8, opens: bool) -> Listing {
         about: json(name),
         request: json(name),
         identity: name.to_string(),
+        tree: name.to_string(),
+        above: Vec::new(),
         lane: name.to_string(),
         page: name.to_string(),
         opens,
@@ -239,6 +241,106 @@ fn another_filter_takes_the_place_of_the_last_one() {
     assert_eq!(states(cat), [(2, Done)]);
 }
 
+/// A list inside list 1, which has the same page.
+fn branch(name: u8) -> Listing {
+    let tree = listing(1, true);
+    Listing {
+        tree: tree.tree,
+        above: vec![tree.identity],
+        lane: tree.lane,
+        page: tree.page,
+        ..listing(name, true)
+    }
+}
+
+#[test]
+fn a_branch_goes_before_its_tree_and_never_cancels_it() {
+    for switch in [Switch::Finish, Switch::Queue, Switch::Cancel] {
+        let (fx, _, _) = catalog(8);
+        let cat = &fx.catalog;
+        cat.set_list_job_switch(switch).unwrap();
+        let one = open(cat, 1);
+        settle(cat, &[(1, Running)]);
+        let (two, wait) = mpsc::channel();
+        assert!(!ask(cat, branch(2), Duration::ZERO, Some(wait)));
+        settle(cat, &[(2, Running), (1, Paused)]);
+        two.send(()).unwrap();
+        settle(cat, &[(1, Running), (2, Done)]);
+        one.send(()).unwrap();
+        settle(cat, &[(1, Done), (2, Done)]);
+        assert_eq!(cat.aggregates.runs(), 2);
+    }
+}
+
+#[test]
+fn branches_of_one_tree_wait_for_each_other_and_for_other_lists() {
+    let (fx, _, _) = catalog(8);
+    let cat = &fx.catalog;
+    let other = open(cat, 9);
+    settle(cat, &[(9, Running)]);
+    let _one = open(cat, 1);
+    let mut ends = Vec::new();
+    for name in [2, 3] {
+        let (end, wait) = mpsc::channel();
+        assert!(!ask(cat, branch(name), Duration::ZERO, Some(wait)));
+        ends.push(end);
+    }
+    settle(
+        cat,
+        &[(9, Running), (2, Waiting), (3, Waiting), (1, Waiting)],
+    );
+    // The next list cancels all others, but not the branch that stands beside it.
+    cat.set_list_job_switch(Switch::Cancel).unwrap();
+    assert!(!ask(cat, branch(3), Duration::ZERO, None));
+    settle(
+        cat,
+        &[(2, Running), (3, Waiting), (1, Waiting), (9, Cancelled)],
+    );
+    drop(other);
+}
+
+#[test]
+fn another_filter_takes_the_place_of_the_branches_too() {
+    let (fx, _, _) = catalog(8);
+    let cat = &fx.catalog;
+    let (_end, wait) = mpsc::channel();
+    assert!(!ask(cat, branch(2), Duration::ZERO, Some(wait)));
+    settle(cat, &[(2, Running)]);
+    let filtered = Listing {
+        lane: branch(2).lane,
+        ..listing(3, true)
+    };
+    assert!(ask(cat, filtered, LONG, None));
+    assert_eq!(states(cat), [(3, Done)]);
+}
+
+#[test]
+fn a_job_tells_how_far_the_index_is_that_it_waits_for() {
+    let progress = Arc::<Progress>::default();
+    let mut job = Job::new(1, [0; 32], listing(1, true), progress.clone());
+    job.become_state(Running);
+    progress.expect(100);
+    progress.during(|| {
+        let waiting = prepare();
+        assert_eq!(job.view().preparing, None);
+        waiting.reached(0);
+        assert_eq!(job.view().preparing, Some(0));
+        waiting.reached(100);
+        assert_eq!(
+            job.view().preparing,
+            Some(99),
+            "it goes on until it is over"
+        );
+        drop(waiting);
+        assert_eq!(job.view().preparing, None);
+        // A minute of waiting and four seconds of reading, in which a tenth was read.
+        progress.prepared.store(60_000, Ordering::Relaxed);
+        job.worked = Duration::from_secs(64);
+        read(10);
+    });
+    assert_eq!(job.view().secs_left, Some(37), "by the speed of reading");
+}
+
 #[test]
 fn the_user_can_run_a_job_now_and_cancel_one() {
     let (fx, _, _) = catalog(8);
@@ -343,4 +445,32 @@ fn the_time_left_comes_from_the_speed_so_far() {
     // Files that came since are read as well.
     progress.during(|| read(760));
     assert_eq!(job.view().secs_left, None);
+}
+
+#[test]
+fn a_job_does_not_wait_for_the_numbers_on_its_page() {
+    let (fx, _, _) = catalog(8);
+    let cat = &fx.catalog;
+    let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
+    let part = |key: u8, rank, end: Option<mpsc::Receiver<()>>, wait| {
+        let made = move |db: &Connection| {
+            if let Some(end) = &end {
+                work_until(db, end)?;
+            }
+            Ok(Number(0))
+        };
+        let part = (cat.aggregates).get([key; 32], rank, meta.clone(), wait, made);
+        part.unwrap().is_some()
+    };
+    // The sizes and the counts take both places, and more sizes wait for one.
+    let mut ends = Vec::new();
+    for (key, rank) in [(50, Rank::List), (51, Rank::Beside), (52, Rank::List)] {
+        let (end, wait) = mpsc::channel();
+        assert!(!part(key, rank, Some(wait), Duration::from_millis(50)));
+        ends.push(end);
+    }
+    let _one = open(cat, 1);
+    settle(cat, &[(1, Running)]);
+    assert!(part(53, Rank::Small, None, LONG), "waits for nothing");
+    assert_eq!(states(cat), [(1, Running)]);
 }

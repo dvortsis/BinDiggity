@@ -32,7 +32,7 @@ import { useBrowserBack } from "./components/browserBack";
 import { downloadFile, ItemMenusProvider, withFilter, type SetTarget } from "./components/itemMenus";
 import { groupValueLabel, isKeptOrder, segments } from "./components/grouping";
 import { JobsView } from "./components/JobsView";
-import { jobTitle, ListJobsProvider, useListJobStore } from "./components/listJobs";
+import { jobName, ListJobsProvider, useListJobStore } from "./components/listJobs";
 import { DEFAULT_SORT } from "./components/SortEditor";
 import { InspectorDrawer, type InspectorItem } from "./components/InspectorDrawer";
 import { MediaViewerDialog, savedEnd } from "./components/MediaViewerDialog";
@@ -464,7 +464,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const liveUpdates = autoLoad && typeof EventSource !== "undefined";
   const listJobs = useListJobStore(client, autoLoad, liveUpdates);
   const { store: jobStore, refresh: refreshListJobs } = listJobs;
-  useEffect(() => { jobStore.onReady = job => setStatus(`${jobTitle(job)}: the list is ready. Open it from Jobs.`); }, [jobStore]);
+  useEffect(() => { jobStore.onReady = job => setStatus(`${jobName(job)}: the list is ready. Open it from Jobs.`); }, [jobStore]);
   function groupingFinished() {
     if (liveUpdates) markCatalogUpdated();
     else { setFacetRevision(revision => revision + 1); page.retry(); }
@@ -588,6 +588,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     jumpRequest.current++;
     setFocusJob(null); if (!viewerDocked) setViewer(null); setRuleStart(null); setGroupDraft(""); setGroupProvider(undefined); setProviderSetup(false);
     if (!isBrowseSection(next)) setInspectorOpen(false);
+    // Whoever comes back later finds the branches as they left them.
+    setListStart(start => start && { ...start, path: undefined });
   }
   function navigate(next: WorkspaceSection) {
     leave(next);
@@ -683,10 +685,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         phrase: request.search_phrase ?? "", branch: null, levels: query.levels, within };
     if (view === "threaded" && "levels" in request) threadPreferences.onThreadLevelsChange(request.levels!);
     changeQuery(next);
-    setListStart({ allTypes: view === "threaded" && !content_type, counts: view === "counts" ? job.about.dimensions?.[0] : undefined });
     borrowPresentation(type, view === "threaded" ? "threaded" : view !== "counts" && views[type] === "threaded" ? "details" : undefined);
     const library = (Object.keys(LIBRARY_SECTIONS) as WorkspaceSection[]).find(id => LIBRARY_SECTIONS[id] === content_type) ?? "discover";
     leave(library); setSection(library);
+    setListStart({ allTypes: view === "threaded" && !content_type, counts: view === "counts" ? job.about.dimensions?.[0] : undefined, path: job.about.path });
   }
   function catalogChanged() {
     setFacetRevision(revision => revision + 1);

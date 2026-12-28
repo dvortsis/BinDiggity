@@ -187,6 +187,13 @@ impl Blocks {
     fn unstored(&self) -> usize {
         self.all.iter().filter(|sign| !sign.is_near()).count()
     }
+
+    /// How much of what a list waits for is stored, in percent.
+    fn percent_ready(&self) -> u64 {
+        let left = self.unstored().saturating_sub(MOST_UNSTORED);
+        let all = self.all.len().saturating_sub(MOST_UNSTORED).max(1);
+        (all.saturating_sub(left) * 100 / all) as u64
+    }
 }
 
 /// One block as a reader needs it.

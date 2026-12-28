@@ -4,8 +4,9 @@
 //! something else meanwhile may still want it. So such a list is a job: it goes on when its page
 //! is left, and [`Switch`] says what becomes of it when the next one is asked for. The work
 //! itself runs in [`super::aggregate`].
-use super::{SqliteCatalog, aggregate::Key};
+use super::{SqliteCatalog, aggregate::Key, browse::ScopeSize};
 use bindiggity_contracts::{ContentType, ContractError, QueryScope};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -51,7 +52,12 @@ pub struct Listing {
     pub identity: String,
     /// What the page needs to open the list again.
     pub request: Value,
-    /// Names the list without its filters. Another filter takes the place of the last one, so
+    /// The tree that the list belongs to, or the list itself. The branches that are open in a
+    /// tree are on screen at once, so they never cancel each other.
+    pub tree: String,
+    /// The lists of the same tree that this one is a branch of, by their identity.
+    pub above: Vec<String>,
+    /// Names the tree without its filters. Another filter takes the place of the last one, so
     /// typing one does not leave a job behind for each letter.
     pub lane: String,
     /// Names the page. The list of a page and the counts beside it do not take each other's place.
@@ -60,9 +66,31 @@ pub struct Listing {
     pub opens: bool,
     /// The list is made of counts, which otherwise only stand beside one.
     pub counts: bool,
-    /// The newsgroups and the type of file, if nothing else limits the list. Then the number
-    /// of its files is known before they are read.
-    pub whole: Option<(QueryScope, Option<ContentType>)>,
+    /// Set if nothing but newsgroups and the type of file limits the list. Then the number of
+    /// its files is known before they are read.
+    pub whole: Option<Whole>,
+}
+
+/// All files of newsgroups.
+#[derive(Clone, Debug)]
+pub struct Whole {
+    pub scope: QueryScope,
+    pub content_type: Option<ContentType>,
+    /// Only the one with this name.
+    pub newsgroup: Option<String>,
+}
+
+impl Whole {
+    pub(super) fn files(&self, db: &Connection) -> Result<Option<u64>, ContractError> {
+        let Some(size) = ScopeSize::read(db, &self.scope, self.content_type)? else {
+            return Ok(None);
+        };
+        let Some(name) = &self.newsgroup else {
+            return Ok(Some(size.files));
+        };
+        let all = size.newsgroups(db)?;
+        Ok(all.into_iter().find(|(n, ..)| n == name).map(|g| g.1))
+    }
 }
 
 impl Listing {
@@ -91,6 +119,11 @@ pub(super) struct Progress {
     /// 0 when it is not known.
     total: AtomicU64,
     arranging: AtomicBool,
+    /// Percent of the index that has to be there before the files are read, and one more. 0 when
+    /// the job does not wait for it.
+    preparing: AtomicU64,
+    /// How long it has waited for that, in milliseconds.
+    prepared: AtomicU64,
 }
 
 impl Progress {
@@ -101,6 +134,8 @@ impl Progress {
     pub fn restart(&self) {
         self.done.store(0, Ordering::Relaxed);
         self.arranging.store(false, Ordering::Relaxed);
+        self.preparing.store(0, Ordering::Relaxed);
+        self.prepared.store(0, Ordering::Relaxed);
     }
 
     /// Runs `work`, whose calls of [`read`] and [`arrange`] count here.
@@ -140,6 +175,32 @@ pub(super) fn expect(files: u64) {
             now.expect(files);
         }
     });
+}
+
+/// The wait for the index of files, which a list is read from. The job shows how far that is.
+pub(super) struct Preparing(Option<(Arc<Progress>, Instant)>);
+
+pub(super) fn prepare() -> Preparing {
+    Preparing(CURRENT.with_borrow(|now| now.clone().map(|now| (now, Instant::now()))))
+}
+
+impl Preparing {
+    pub fn reached(&self, percent: u64) {
+        if let Some((progress, _)) = &self.0 {
+            let percent = percent.min(99) + 1;
+            progress.preparing.store(percent, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        if let Some((progress, since)) = &self.0 {
+            progress.preparing.store(0, Ordering::Relaxed);
+            let waited = since.elapsed().as_millis() as u64;
+            progress.prepared.fetch_add(waited, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Says that all files are read, and are now put in order.
@@ -218,17 +279,26 @@ impl Job {
         let done = self.progress.done.load(Ordering::Relaxed);
         let total = Some(self.progress.total.load(Ordering::Relaxed)).filter(|&t| t > 0);
         let active = matches!(self.state, JobState::Running | JobState::Paused);
+        let preparing = self.progress.preparing.load(Ordering::Relaxed);
+        // The wait for the index says nothing about the speed.
+        let prepared = Duration::from_millis(self.progress.prepared.load(Ordering::Relaxed));
+        let reading = worked.saturating_sub(prepared);
         let secs_left = total
             .filter(|&total| {
-                active && worked >= SPEED_AFTER && done < total && done >= total.div_ceil(50)
+                active
+                    && preparing == 0
+                    && reading >= SPEED_AFTER
+                    && done < total
+                    && done >= total.div_ceil(50)
             })
             .map(|total| {
-                (worked.as_secs_f64() * (total - done) as f64 / done as f64).ceil() as u64
+                (reading.as_secs_f64() * (total - done) as f64 / done as f64).ceil() as u64
             });
         ListJob {
             id: self.id.to_string(),
             about: self.listing.about.clone(),
             state: self.state,
+            preparing: preparing.checked_sub(1).filter(|_| active),
             arranging: active && self.progress.arranging.load(Ordering::Relaxed),
             done,
             total,
@@ -247,6 +317,9 @@ pub struct ListJob {
     pub id: String,
     pub about: Value,
     pub state: JobState,
+    /// Percent of the index of files that is made. The list is read as soon as it is there.
+    /// Absent when the list does not wait for it.
+    pub preparing: Option<u64>,
     /// All files are read, and are now put in order.
     pub arranging: bool,
     /// Files read so far.
