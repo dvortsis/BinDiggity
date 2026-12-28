@@ -242,7 +242,11 @@ async fn clearing_keeps_what_is_on_the_disk_and_deleting_does_not() {
         f.succeeds(id, SOON).await;
     }
     let folder = f.catalog_file().parent().unwrap().join("../downloads");
-    let copies = downloads(&f).await["local_copies"].clone();
+    let inventory = downloads(&f).await;
+    let jobs = inventory["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 4);
+    assert!(jobs.iter().all(|job| job["kind"] == "file_download"));
+    let copies = inventory["local_copies"].clone();
     let copy_of = |name: &str| {
         let copies = copies.as_array().unwrap().iter();
         let copy = (copies.clone())
@@ -301,6 +305,51 @@ async fn clearing_keeps_what_is_on_the_disk_and_deleting_does_not() {
     let request = json!({"local_copy_ids": [copy_of("photo-1.jpg").0], "confirmed": true});
     assert_eq!(f.client.post(path, request).await.json()["changed"], 1);
     assert!(!files[0].exists() && files[3].exists());
+    let clear = "/api/v1/downloads/local-copies/clear";
+    let id = copy_of("photo-4.jpg").0;
+    let request = json!({"local_copy_ids": [id]});
+    let db = rusqlite::Connection::open(f.catalog_file()).unwrap();
+    let file: i64 = db
+        .query_row(
+            "SELECT file_id FROM local_copies WHERE local_copy_id=?",
+            [id.as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let before = std::fs::read(&files[3]).unwrap();
+    assert_eq!(
+        f.client.post(clear, request.clone()).await.json(),
+        json!({"cleared": 1})
+    );
+    assert_eq!(
+        f.client.post(clear, request).await.json(),
+        json!({"cleared": 0})
+    );
+    assert_eq!(std::fs::read(&files[3]).unwrap(), before);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM files WHERE file_id=?", [file], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM local_copies WHERE local_copy_id=?",
+            [id.as_str().unwrap()],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert!(
+        downloads(&f).await["local_copies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["local_copy_id"] == copy_of("photo-3.jpg").0)
+    );
+
     let nothing = json!({"confirmed": true});
     assert_eq!(f.client.post(path, nothing).await.status, 400);
 }

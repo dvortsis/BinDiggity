@@ -335,7 +335,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
         })}><FileIcon size={16} />{incompleteExport === name ? "Export incomplete set as NZB" : "Export set as NZB"}</button>
         <button type="button" onClick={() => onBrowseSet(id)}><FolderIcon size={16} />Show as files</button>
       </div></div>
-      <button className="queue-button" onClick={() => queuedJob ? onTransfers(queuedJob) : onOpenQueue()}><QueueIcon size={16} />{queuedJob ? "Show in Queue" : "Queue"}</button></div>
+      <button className="queue-button" onClick={() => queuedJob ? onTransfers(queuedJob) : onOpenQueue()}><QueueIcon size={16} />{queuedJob ? "Show in Downloads" : "Downloads"}</button></div>
     <SectionTabs label="Set information" value={tab} tabs={["Details","Sequence","Files","Notes"] as const} change={setTab}
       labels={{ Sequence: "Order", Files: members ? `Files (${total.toLocaleString()})` : "Files" }}>
     {tab === "Details" && <><div className="row-inline">

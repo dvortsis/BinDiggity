@@ -287,7 +287,7 @@ it("counts the jobs beside its place in the left bar, and opens a list as it was
   const grouped = vi.spyOn(client, "queryGrouped").mockResolvedValue({ ...page, headings: [], total_groups: 0 } as never);
   await act(async () => root.render(<App client={client} />));
   const nav = host.querySelector('nav[aria-label="Workspace sections"]')!, names = [...nav.querySelectorAll("button")].map(b => b.getAttribute("aria-label"));
-  expect(names.slice(names.indexOf("Queue"), names.indexOf("Rules"))).toEqual(["Queue", "Downloads", "Jobs"]);
+  expect(names.slice(names.indexOf("Downloads"), names.indexOf("Rules"))).toEqual(["Downloads", "Jobs"]);
   expect(button("Jobs")!.textContent).toContain("1");
   await press("Jobs");
   expect(host.querySelector("main h1")!.textContent).toBe("Jobs");

@@ -385,12 +385,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     },
   }), [source, onExpired]);
 
-  const [section, setSection] = useState<WorkspaceSection>("discover");
+  const [section, setSection] = useState<WorkspaceSection>(() => /^#(queue|downloads)$/.test(window.location.hash) ? "downloads" : "discover");
   const [groupDraft, setGroupDraft] = useState("");
   const [groupProvider, setGroupProvider] = useState<DecimalId>();
   const [providerSetup, setProviderSetup] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("Appearance");
-  const [transferTab, setTransferTab] = useState<Exclude<TransferTab, "Queue">>("Local copies");
+  const [transferTab, setTransferTab] = useState<TransferTab>("Downloads");
   const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
   const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
   const [status, setStatus] = useState("");
@@ -469,9 +469,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (liveUpdates) markCatalogUpdated();
     else { setFacetRevision(revision => revision + 1); page.retry(); }
   }
-  const transfers = useTransfers(client, section === "queue" ? "Queue" : section === "downloads" ? transferTab : null,
+  const transfers = useTransfers(client, section === "downloads" ? transferTab : null,
     groupingFinished, autoLoad);
-  const downloadFigures = useDownloadQueue(client, !!transfers.summary?.some(job => isDownloadJob(job) && job.state === "running"), section === "queue");
+  const downloadFigures = useDownloadQueue(client, !!transfers.summary?.some(job => isDownloadJob(job) && job.state === "running"), section === "downloads" && transferTab === "Downloads");
   const downloadPace = useMemo(() => paceText(transfers.summary?.filter(isDownloadJob) ?? [], downloadFigures.queue), [transfers.summary, downloadFigures.queue]);
   const providers = useResource(() => inventoryResponse(client.listProviders(), "providers"), autoLoad);
   const groups = useResource(() => inventoryResponse(client.listGroups(), "groups"), autoLoad);
@@ -592,6 +592,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     setListStart(start => start && { ...start, path: undefined });
   }
   function navigate(next: WorkspaceSection) {
+    if (next === "queue") next = "downloads";
+    if (next === "downloads") setTransferTab("Downloads");
     leave(next);
     const library = LIBRARY_SECTIONS[next];
     if (library && library !== query.ast.content_type) changeQuery({ ...query, branch: null, ast: { ...query.ast, content_type: library } });
@@ -600,10 +602,20 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   function settings(tab: SettingsTab) { setSettingsTab(tab); navigate("settings"); }
   function beginProviderSetup() { settings("Providers"); setProviderSetup(true); }
   function showTransfers(tab: TransferTab) {
-    if (tab === "Queue") navigate("queue");
-    else { setTransferTab(tab); navigate("downloads"); }
+    navigate("downloads");
+    setTransferTab(tab);
   }
-  function viewJob(id: DecimalId) { showTransfers("Queue"); setFocusJob(id); }
+  useEffect(() => {
+    function followHash() {
+      if (/^#(queue|downloads)$/.test(window.location.hash)) navigate("downloads");
+    }
+    window.addEventListener("hashchange", followHash);
+    return () => window.removeEventListener("hashchange", followHash);
+  });
+  function openDownloads() {
+    showTransfers("Downloads");
+  }
+  function viewJob(id: DecimalId) { openDownloads(); setFocusJob(id); }
   /** Crawls and set rebuilds are listed on Groups. */
   function viewCrawl(id: DecimalId) { navigate("groups"); setFocusJob(id); }
   function changeQuery(next: BrowseQuery) {
@@ -839,7 +851,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     </>}
     drawer={<InspectorDrawer {...actions} open={inspectorOpen} item={inspectedItem} contentType={query.ast.content_type}
       showFileTypeIcons={appearance.showFileTypeIcons} onClose={() => setInspectorOpen(false)} onViewer={openViewer} onSessionCheck={checkMediaSession}
-      onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} setStart={setStart} onTransfers={viewJob} onViewCrawl={viewCrawl} onOpenQueue={() => showTransfers("Queue")}
+      onBrowseSet={id => browseScope({ scope: "set", value: id })} onInspectSet={inspectSet} setStart={setStart} onTransfers={viewJob} onViewCrawl={viewCrawl} onOpenQueue={openDownloads}
       groupName={query.ast.scope.scope === "group" ? groups.data?.groups.find(g => g.group_id === (query.ast.scope as {value: string}).value)?.group_name : undefined} />}>
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
@@ -867,8 +879,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       changeQuery({ ast: { ...ast, page_size: savedViewPageSize(ast.page_size, pageSize) }, phrase, branch: null }); borrowPresentation(ast.content_type, layout); navigate("discover");
     }} onJump={jump} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
       onOpenFile={id => void openFile(id)} />}
-    {(section === "queue" || section === "downloads") && <TransfersView client={client} mode={section} tab={section === "queue" ? "Queue" : transferTab}
-      setTab={tab => { if (tab !== "Queue") setTransferTab(tab); }} inventory={transfers} figures={downloadFigures} nzbIntake={nzbIntake} focusJob={focusJob}
+    {section === "downloads" && <TransfersView client={client} tab={transferTab}
+      setTab={tab => { setFocusJob(null); setTransferTab(tab); }} inventory={transfers} figures={downloadFigures} nzbIntake={nzbIntake} focusJob={focusJob}
       selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
     {section === "jobs" && <JobsView work={background} client={client} onOpen={openListJob} onStatus={setStatus} onOpenFile={id => void openFile(id)}

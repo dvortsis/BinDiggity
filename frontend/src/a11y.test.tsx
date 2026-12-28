@@ -126,11 +126,11 @@ function auditControls(scope: Element) {
   }
 }
 
-const sections = ["Home", "Discover", "Saved views", "Groups", "Queue", "Downloads", "Rules", "Settings"];
+const sections = ["Home", "Discover", "Saved views", "Groups", "Downloads", "Rules", "Settings"];
 const librarySections = ["Photos", "Videos", "Archives", "NZB"];
 const pageTitles: Record<string, string> = { Rules: "Rules & review" };
 const subtabs: Record<string, string[]> = {
-  Downloads: ["Local copies", "NZB", "Cache", "Presets", "History"],
+  Downloads: ["Downloads", "NZB", "Cache", "Presets", "History"],
   Rules: ["Rules", "Hidden files", "Decision history"],
   Settings: ["Appearance", "Browsing", "Providers", "Automation", "Storage", "Shortcuts"],
 };

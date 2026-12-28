@@ -227,7 +227,7 @@ export function FileActions({ file, viewer = false, client, onProtect, onStatus,
       if (!finished) onRefresh();
     })}><DownloadIcon size={16} />Download</button>{children}
     {saved && <SavedFileActions client={client} copy={saved} name="the downloaded file" />}
-    {queuedJob && <button type="button" onClick={() => onViewJob(queuedJob)}>Show in Queue</button>}
+    {queuedJob && <button type="button" onClick={() => onViewJob(queuedJob)}>Show in Downloads</button>}
       {finishedCopy && <p className="muted">Already downloaded: {finishedCopy}</p>}</div>
     <details ref={options} className="download-options"><summary>Download to another folder</summary><label>Folder inside your download folder
       <input ref={destinationInput} value={destination} aria-invalid={invalidPath || undefined}

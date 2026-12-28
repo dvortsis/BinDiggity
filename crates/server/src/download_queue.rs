@@ -50,6 +50,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/downloads/queue/start", post(start_now))
         .route("/api/v1/downloads/queue/change", post(change))
         .route("/api/v1/downloads/queue/clear", post(clear))
+        .route(
+            "/api/v1/downloads/local-copies/clear",
+            post(clear_local_copies),
+        )
         .route("/api/v1/downloads/partials/clear", post(clear_partials))
         .route("/api/v1/downloads/delete", post(delete))
 }
@@ -687,6 +691,31 @@ async fn clear(State(s): State<Arc<AppState>>, Json(req): Json<ClearRequest>) ->
 
 fn file_ids(texts: &[String]) -> Result<Vec<FileId>, ContractError> {
     texts.iter().map(|text| file_id(text)).collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearCopiesRequest {
+    local_copy_ids: Vec<String>,
+}
+
+async fn clear_local_copies(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<ClearCopiesRequest>,
+) -> ApiResult {
+    let ids = req
+        .local_copy_ids
+        .iter()
+        .map(|id| decimal_id(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::api::off_the_runtime(move || {
+        let cleared = s.catalog.clear_local_copies(&ids)?;
+        if cleared > 0 {
+            jobs_changed(&s);
+        }
+        Ok(json_ok(json!({"cleared": cleared})))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

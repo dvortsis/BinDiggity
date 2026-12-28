@@ -86,12 +86,12 @@ export function HomeView(props: HomeViewProps) {
     <div className="home-columns">
       <section className="panel">
         <div className="panel-heading"><h2>Recent activity</h2>
-          <button type="button" className="link-button" onClick={() => props.onNavigate("queue")}>Open Queue <ChevronRightIcon size={16} /></button></div>
+          <button type="button" className="link-button" onClick={() => props.onNavigate("downloads")}>Open Downloads <ChevronRightIcon size={16} /></button></div>
         {!recent && !props.jobsError && <Skeleton label="Loading jobs…" rows={6} />}
         {props.jobsError && <p role="alert">{props.jobsError}</p>}
         {recent?.length === 0 && <p className="empty-note">No jobs yet. Crawl a group or queue a download to see activity here.</p>}
         <ul className="activity-list">{recent?.map(job => <li key={job.job_id}>
-          <button type="button" onClick={() => props.onViewJob(job)} aria-label={`${jobLabel(job)}: ${jobTitle(job)}, ${jobStateLabel(job.state)}. Show in ${isDownloadJob(job) ? "Queue" : "Groups"}`}>
+          <button type="button" onClick={() => props.onViewJob(job)} aria-label={`${jobLabel(job)}: ${jobTitle(job)}, ${jobStateLabel(job.state)}. Show in ${isDownloadJob(job) ? "Downloads" : "Groups"}`}>
             <span className="job-kind-icon" aria-hidden="true">{job.kind === "header_crawl" ? <GroupsIcon /> : job.kind === "grouping_refresh" ? <LayersIcon /> : <DownloadIcon />}</span>
             <span className="activity-text"><strong><ValueName>{jobTitle(job)}</ValueName></strong>
               <small>{jobTitle(job) !== jobLabel(job) && jobLabel(job) + " · "}{relativeAge(job.updated_at_utc)}{job.last_error ? " · " + jobFailureText(job) : ""}</small></span>

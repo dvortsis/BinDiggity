@@ -2586,6 +2586,26 @@ impl SqliteCatalog {
         }
     }
 
+    /// Forget only the saved-copy records. Files and catalog posts stay in place.
+    pub fn clear_local_copies(&self, ids: &[i64]) -> Result<usize, ContractError> {
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let mut cleared = 0;
+        {
+            let mut delete = tx
+                .prepare("DELETE FROM local_copies WHERE local_copy_id=?")
+                .map_err(persistence)?;
+            for id in ids {
+                cleared += delete.execute([id]).map_err(persistence)?;
+            }
+        }
+        tx.commit().map_err(persistence)?;
+        Ok(cleared)
+    }
+
     pub fn list_local_copies(&self) -> Result<Vec<LocalCopyRow>, ContractError> {
         let handle = self.checkout_reader()?;
         let mut stmt = handle.prepare(

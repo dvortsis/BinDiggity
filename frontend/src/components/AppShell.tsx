@@ -49,17 +49,16 @@ export const WORKSPACE_SECTIONS: readonly SectionDefinition[] = [
   { id: "nzb", label: "NZB", title: "NZB", subtitle: "All .nzb files that were posted in the chosen groups.", icon: NzbIcon, group: 0 },
   { id: "saved", label: "Saved views", title: "Saved views", subtitle: "Saved searches, bookmarks and watches.", icon: SavedViewsIcon, group: 0, shortcut: "Alt+3" },
   { id: "groups", label: "Groups", title: "Groups", subtitle: "Your newsgroups, what they hold and how their crawls are doing.", icon: GroupsIcon, group: 1, shortcut: "Alt+4" },
-  { id: "queue", label: "Queue", title: "Queue", subtitle: "What is downloading, what comes next, and what has finished.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
-  { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Downloaded files, NZB import and export, and presets.", icon: DownloadIcon, group: 1, shortcut: "Alt+6" },
+  { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Active and saved downloads, NZB import and export, and presets.", icon: DownloadIcon, group: 1, shortcut: "Alt+5" },
   { id: "jobs", label: "Jobs", title: "Jobs", subtitle: "Long lists that are being sorted, grouped or counted, and other long work.", icon: JobsIcon, group: 1 },
-  { id: "rules", label: "Rules", title: "Rules & review", subtitle: "Files you hid, blocked or protected, and the rules that do it.", icon: RulesIcon, group: 2, shortcut: "Alt+7" },
-  { id: "settings", label: "Settings", title: "Settings", subtitle: "Appearance, providers, automation, storage and shortcuts.", icon: SettingsIcon, group: 2, shortcut: "Alt+8" },
+  { id: "rules", label: "Rules", title: "Rules & review", subtitle: "Files you hid, blocked or protected, and the rules that do it.", icon: RulesIcon, group: 2, shortcut: "Alt+6" },
+  { id: "settings", label: "Settings", title: "Settings", subtitle: "Appearance, providers, automation, storage and shortcuts.", icon: SettingsIcon, group: 2, shortcut: "Alt+7" },
   { id: "about", label: "About", title: "About", subtitle: "The version you run, and where to find the project.", icon: InfoIcon, group: 2 },
 ];
 const SHORTCUT_SECTIONS = WORKSPACE_SECTIONS.filter(s => s.shortcut);
 export const LIBRARY_SECTIONS: Partial<Record<WorkspaceSection, ContentType>> = { photos: "photos", videos: "videos", archives: "archives", nzb: "nzb" };
 export function isBrowseSection(section: WorkspaceSection) { return section === "discover" || section in LIBRARY_SECTIONS; }
-export function isTransferSection(section: WorkspaceSection) { return section === "queue" || section === "downloads"; }
+export function isTransferSection(section: WorkspaceSection) { return section === "downloads"; }
 
 /** The head of a page that shows a part of a list. */
 export interface OpenedHead {
@@ -386,7 +385,7 @@ export function AppShell(props: AppShellProps) {
   const recentCommands: PaletteCommand[] = recent.map(text => ({ label: `Search again for “${text}”`, kind: "Recent search", icon: SearchIcon, run: () => search(text) }));
   if (recent.length) recentCommands.push({ label: "Clear recent searches", kind: "Action", icon: CloseIcon, run: clearRecentSearches });
   const commands: PaletteCommand[] = [
-    ...WORKSPACE_SECTIONS.map(s => ({ label: s.label, kind: "Page", icon: s.icon, shortcut: s.shortcut, keywords: [s.title, s.shortcut].filter(Boolean).join(" "), run: () => navigate(s.id) })),
+    ...WORKSPACE_SECTIONS.map(s => ({ label: s.label, kind: "Page", icon: s.icon, shortcut: s.shortcut, keywords: [s.title, s.shortcut, s.id === "downloads" && "queue"].filter(Boolean).join(" "), run: () => navigate(s.id) })),
     { label: "Search files", kind: "Search", icon: SearchIcon, shortcut: "/", run: () => setDialog("search") },
     ...SKINS.map(s => ({ label: s.name + " skin", kind: "Skin", icon: PaletteIcon, keywords: s.id, run: () => onAppearanceChange({ skin: s.id }) })),
     ...(["skin-light", "skin-dark"] as const).map(palette => ({ label: palette === "skin-light" ? "Light colors" : "Dark colors", kind: "Colors", icon: PaletteIcon, keywords: palette + " theme mode", run: () => onAppearanceChange({ palette }) })),
@@ -417,7 +416,7 @@ export function AppShell(props: AppShellProps) {
   function railButton(s: SectionDefinition) {
     const library = LIBRARY_SECTIONS[s.id];
     const count = library ? props.contentTypeCounts?.[library] :
-      s.id === "queue" ? activeJobs : s.id === "jobs" ? props.listJobs ?? 0 : s.id === "rules" ? props.hiddenCount : s.id === "saved" ? props.reviewCount ?? null : null;
+      s.id === "downloads" ? activeJobs : s.id === "jobs" ? props.listJobs ?? 0 : s.id === "rules" ? props.hiddenCount : s.id === "saved" ? props.reviewCount ?? null : null;
     const shown = library ? typeCount(props.contentTypeCounts?.[library], props.countsState) : count ? shortCount(count) : null;
     const exact = library ? typeCountTip(props.contentTypeCounts?.[library], props.countsState)
       : !!count && (s.id === "rules" ? plural(count, "hidden file") : s.id === "saved" ? `${plural(count, "new file")} from your watches` : s.id === "jobs" ? `${plural(count, "list")} running or waiting` : `${plural(count, "download")} running or waiting`);
@@ -543,11 +542,11 @@ export function AppShell(props: AppShellProps) {
       <summary>Transfer summary</summary>
       <span className="footer-item footer-provider" title={[!lost.length && primaryProvider?.name, providerDetail].filter(Boolean).join(" · ")}><span className={"connection-dot" + (providersHealthy ? " ok" : "")} aria-hidden="true" />
         <span className="footer-text">{[!lost.length && primaryProvider?.name, providerDetail].filter(Boolean).join(" · ")}</span></span>
-      <a className="footer-item footer-jobs" href="#queue" data-active={downloading || undefined} title={tip("Downloads", ...(["running", "queued", "paused", "failed"] as const).filter(state => jobCount(state) > 0)
-        .map(state => [state[0].toUpperCase() + state.slice(1), jobCount(state)] as const), props.downloadPace && ["Speed", props.downloadPace], "Click to open the queue")}
-        onClick={e => { e.preventDefault(); navigate("queue"); }}>{downloading ? <span className="busy-bars" aria-hidden="true"><i /><i /><i /></span> : <QueueIcon size={16} />}
-        <span className="footer-text">{props.jobs ? [...(["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
-          .map(state => `${shortCount(jobCount(state))} ${state}`), props.downloadPace].filter(Boolean).join(" · ") || "Queue idle" : "Queue"}
+      <a className="footer-item footer-jobs" href="#downloads" data-active={downloading || undefined} title={tip("Downloads", ...(["running", "queued", "paused", "failed"] as const).filter(state => jobCount(state) > 0)
+        .map(state => [state[0].toUpperCase() + state.slice(1), jobCount(state)] as const), props.downloadPace && ["Speed", props.downloadPace], "Click to open Downloads")}
+        onClick={e => { e.preventDefault(); navigate("downloads"); }}>{downloading ? <span className="busy-bars" aria-hidden="true"><i /><i /><i /></span> : <QueueIcon size={16} />}
+        <span className="footer-text">{props.jobs ? ["Downloads", ...(["running", "queued", "paused"] as const).filter(state => jobCount(state) > 0)
+          .map(state => `${shortCount(jobCount(state))} ${state}`), props.downloadPace].filter(Boolean).join(" · ") : "Downloads"}
         {props.transfersStale && " · Stale"}</span></a>
       {!props.jobsError && <CrawlFinds finds={crawl.finds} empty={crawl.nothingFound} onOpen={() => navigate("groups")} />}
       {props.compacting != null && <span className="footer-item footer-compacting">Compacting catalog {props.compacting}%</span>}

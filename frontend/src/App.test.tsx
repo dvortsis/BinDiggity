@@ -808,6 +808,7 @@ async function setupPhase5Workspace() {
         });
       }
       if (url === "/api/v1/downloads" && method === "POST") return Response.json({ jobs: [] }, { status: 201 });
+      if (url === "/api/v1/downloads/local-copies/clear" && method === "POST") return Response.json({ cleared: 1 });
       if (url === "/api/v1/downloads/71" && method === "DELETE") return Response.json({ deleted: true });
       if ((m = url.match(/^\/api\/v1\/files\/(\d+)\/metadata$/)) && method === "DELETE") {
         return Response.json({ file_id: m[1], meta: META });
@@ -1330,8 +1331,8 @@ describe("Phase 5 complete-product workspace", () => {
     });
 
     // Delete Local Copy requires an explicit confirmation.
-    const inspector = await openSection(root, "Downloads", "Local copies");
-    act(() => button(inspector, "Delete").click());
+    const inspector = await openSection(root, "Downloads", "Downloads");
+    act(() => button(inspector, "Delete…").click());
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
     await clickAndFlush(button(inspector, "Confirm Delete file"));
     expect(lastCall(calls, "DELETE", "/api/v1/downloads/71").csrf).toBe("csrf-p5");
@@ -1513,13 +1514,33 @@ describe("Phase 5 complete-product workspace", () => {
   });
 });
 describe("keyboard-first workspace", () => {
+  it("opens the old queue link on Downloads and clears a saved copy with CSRF", async () => {
+    const { root, calls } = await setupPhase5Workspace();
+    await openSection(root, "Downloads", "Cache");
+    const original = window.location.href;
+    try {
+      window.history.replaceState(null, "", "#queue");
+      await act(async () => { window.dispatchEvent(new HashChangeEvent("hashchange")); });
+      await flushAsync();
+      expect(root.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe("Downloads");
+      await clickAndFlush(byLabel(root, "Clear photos/p1.jpg from the list"));
+      expect(lastCall(calls, "POST", "/api/v1/downloads/local-copies/clear")).toMatchObject({
+        csrf: "csrf-p5", body: { local_copy_ids: ["71"] },
+      });
+      expect(calls.some(call => call.method === "DELETE")).toBe(false);
+    } finally {
+      window.history.replaceState(null, "", original);
+    }
+  });
+
   it("navigates by Alt+number and palette, changes skins, and dismisses with Escape", async () => {
     stubDialog();
     const {root} = await setupPhase5Workspace();
+    expect(root.querySelector(".footer-jobs")?.getAttribute("href")).toBe("#downloads");
     const operations = root.querySelectorAll("nav .rail-group")[1];
     expect([...operations.querySelectorAll("button")].map(button => button.getAttribute("aria-label")))
-      .toEqual(["Groups", "Queue", "Downloads", "Jobs"]);
-    for (const [i, label] of ["Home", "Discover", "Saved views", "Groups", "Queue", "Downloads", "Rules", "Settings"].entries()) {
+      .toEqual(["Groups", "Downloads", "Jobs"]);
+    for (const [i, label] of ["Home", "Discover", "Saved views", "Groups", "Downloads", "Rules", "Settings"].entries()) {
       keypress(String(i + 1), document, {altKey: true});
       await flushAsync();
       expect(root.querySelector('nav [aria-current="page"]')?.getAttribute("aria-label")).toBe(label);
@@ -1842,8 +1863,8 @@ describe("crawls in the top and bottom bars", () => {
     expect(crawl.textContent).not.toContain("photo");
     const footer = root.querySelector("footer")!;
     expect([...footer.querySelectorAll<HTMLElement>(".crawl-find")].map(find => find.title)).toEqual(["640 new photos", "1 new video"]);
-    expect(footer.querySelector(".footer-jobs")!.textContent).toBe("1 running");
-    expect(byLabel(root, "Queue").getAttribute("aria-description")).toBe("1 active or queued jobs");
+    expect(footer.querySelector(".footer-jobs")!.textContent).toBe("Downloads · 1 running");
+    expect(byLabel(root, "Downloads").getAttribute("aria-description")).toBe("1 active or queued jobs");
     for (const open of [crawl, footer.querySelector<HTMLElement>(".crawl-finds")!]) {
       await clickAndFlush(byLabel(root, "Home"));
       await clickAndFlush(open);

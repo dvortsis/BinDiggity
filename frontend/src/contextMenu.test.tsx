@@ -236,7 +236,7 @@ describe("in the list of files", () => {
     const at = (selector: string) => { rightClick(host.querySelector(selector)!); return labels(); };
     expect(at("#browse-content-panel")).toEqual(["Refresh", "Select all shown", "Preview pane", "Choose what a click does…"]);
     expect(at(".query-controls")).toEqual(["Save this search", "Full menu bar"]);
-    expect(at(".nav-rail button[aria-label='Queue']")).toEqual(["Open Queue", "Wide navigation"]);
+    expect(at(".nav-rail button[aria-label='Downloads']")).toEqual(["Open Downloads", "Wide navigation"]);
     expect(at(".brand")).toEqual(["About BinDiggity", "Reload BinDiggity"]);
     expect(at(".status-widget")).toEqual(["Provider settings"]);
     expect(at(".top-bar")).toEqual(["Search files", "Run a command", "Full menu bar", "Keyboard shortcuts"]);

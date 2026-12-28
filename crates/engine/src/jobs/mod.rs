@@ -804,6 +804,10 @@ impl<'a> JobStore<'a> {
         self.list_where("cleared=0")
     }
 
+    pub fn list_downloads(&self) -> Result<Vec<DurableJob>, ContractError> {
+        self.list_where("cleared=0 AND kind='file_download'")
+    }
+
     /// Jobs that wait, run or are paused.
     pub fn list_unfinished(&self) -> Result<Vec<DurableJob>, ContractError> {
         self.list_where("cleared=0 AND state IN ('queued','running','paused')")

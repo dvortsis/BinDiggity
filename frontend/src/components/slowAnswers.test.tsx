@@ -52,6 +52,22 @@ it("never goes back to an older answer that arrives late", async () => {
   expect(host.textContent).toBe("second");
 });
 
+it.each(["jobs", "downloads"])("renders %s first while the other inventory is pending", async first => {
+  const jobs = slowReads<{ jobs: DurableJobDto[] }>();
+  const downloads = slowReads<{ jobs: DurableJobDto[]; local_copies: [] }>();
+  const client = { listJobs: jobs.read, listDownloads: downloads.read } as unknown as ApiClient;
+  function Reader() {
+    const result = useTransfers(client, "Downloads", () => {});
+    return <>{result.jobs && "jobs"}{result.downloads && "downloads"}</>;
+  }
+  await act(async () => root.render(<Reader />));
+  const finish = { jobs: () => jobs.answers[0]({ jobs: [] }), downloads: () => downloads.answers[0]({ jobs: [], local_copies: [] }) };
+  await act(async () => finish[first as keyof typeof finish]());
+  expect(host.textContent).toBe(first);
+  await act(async () => finish[first === "jobs" ? "downloads" : "jobs"]());
+  expect(host.textContent).toBe("jobsdownloads");
+});
+
 it("shows the jobs although a running crawl asks for them again before they arrive", async () => {
   const { answers, read } = slowReads<{ jobs: DurableJobDto[] }>();
   const client = { listJobs: read, listDownloads: () => Promise.resolve({ jobs: [], local_copies: [] }) } as unknown as ApiClient;

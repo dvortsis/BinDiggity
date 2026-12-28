@@ -1430,46 +1430,56 @@ async fn cache_purge_handler(State(state): State<Arc<AppState>>, headers: Header
 async fn downloads_list_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Response {
+) -> ApiResult {
     if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
-        return auth_error_response(err);
+        return Ok(auth_error_response(err));
     }
-    let copies = match state.catalog.list_local_copies() {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|r| {
-                json!({
-                    "local_copy_id": r.local_copy_id.to_string(),
-                    "file_id": r.file_id,
-                    "openable": downloads::opens_directly(&r.managed_rel_path),
-                    "managed_rel_path": r.managed_rel_path,
-                    "blake3_hex": r.blake3_hex,
-                    "byte_size": r.byte_size,
-                    "state": r.state,
-                    "verified_at_utc": r.verified_at_utc,
+    off_the_runtime(move || {
+        let copies = match state.catalog.list_local_copies() {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "local_copy_id": r.local_copy_id.to_string(),
+                        "file_id": r.file_id,
+                        "openable": downloads::opens_directly(&r.managed_rel_path),
+                        "managed_rel_path": r.managed_rel_path,
+                        "blake3_hex": r.blake3_hex,
+                        "byte_size": r.byte_size,
+                        "state": r.state,
+                        "verified_at_utc": r.verified_at_utc,
+                    })
                 })
-            })
-            .collect::<Vec<_>>(),
-        Err(err) => return unreadable_response(&err, "downloads_error", "The list of downloads"),
-    };
-    let partials = match state.media_coordinator.storage_root() {
-        Some(root) => match FilesystemIntentManager::new(&root, &state.catalog).list_partials() {
-            Ok(mut partials) => {
-                partials.retain(|partial| !partial.cleared);
-                partials
-            }
+                .collect::<Vec<_>>(),
             Err(err) => {
-                return unreadable_response(&err, "downloads_error", "The list of downloads");
+                return Ok(unreadable_response(
+                    &err,
+                    "downloads_error",
+                    "The list of downloads",
+                ));
             }
-        },
-        None => Vec::new(),
-    };
-    match JobStore(&state.catalog).list() {
-        Ok(jobs) => json_ok(
-            json!({"local_copies":copies, "partials":partials, "jobs":jobs.into_iter().filter(|j| j.kind == JobKind::FileDownload).collect::<Vec<_>>()}),
-        ),
-        Err(err) => unreadable_response(&err, "downloads_error", "The list of downloads"),
-    }
+        };
+        let partials = match state.media_coordinator.storage_root() {
+            Some(root) => {
+                match FilesystemIntentManager::new(&root, &state.catalog).visible_partials() {
+                    Ok(partials) => partials,
+                    Err(err) => {
+                        return Ok(unreadable_response(
+                            &err,
+                            "downloads_error",
+                            "The list of downloads",
+                        ));
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        Ok(match JobStore(&state.catalog).list_downloads() {
+            Ok(jobs) => json_ok(json!({"local_copies":copies, "partials":partials, "jobs":jobs})),
+            Err(err) => unreadable_response(&err, "downloads_error", "The list of downloads"),
+        })
+    })
+    .await
 }
 
 #[derive(Deserialize)]

@@ -3,7 +3,10 @@ import { ApiError, errorText, type ApiClient } from "../api";
 import type { DurableJobDto } from "../contracts";
 import { inventoryResponse } from "./WorkspacePanels";
 
-export type TransferTab = "Queue" | "Local copies" | "NZB" | "Cache" | "Presets" | "History";
+export type TransferTab = "Downloads" | "Queue" | "Local copies" | "NZB" | "Cache" | "Presets" | "History";
+export function mainTransferTab(tab: TransferTab | null) {
+  return tab === "Downloads" || tab === "Queue" || tab === "Local copies";
+}
 export function activeJob(job: DurableJobDto) { return job.state === "running" || job.state === "queued"; }
 type Downloads = Awaited<ReturnType<ApiClient["listDownloads"]>>;
 type ReadMode = "footer" | "full" | "poll";
@@ -25,87 +28,96 @@ export function useTransfers(client: ApiClient, tab: TransferTab | null, onGroup
   context.current = { tab, onGrouping };
 
   useEffect(() => {
-    let alive = true, inFlight = false, failures = 0;
-    let pending = false, needsFooter = autoLoad;
-    let timer: number | undefined;
-    function resources(mode: ReadMode) {
-      const { tab } = context.current;
+    let alive = true, needsFooter = autoLoad;
+    const channel = () => ({ inFlight: false, pending: false, failures: 0, timer: undefined as number | undefined });
+    const reads = { jobs: channel(), downloads: channel() };
+    type Resource = keyof typeof reads;
+
+    function needed(key: Resource, mode: ReadMode) {
+      if (mode === "full" || mainTransferTab(context.current.tab)) return true;
       const activeDownload = downloadJobs.current.some(activeJob) || snapshot.current.some(j => j.kind === "file_download" && activeJob(j));
-      return {
-        jobs: mode !== "poll" || tab === "Queue" || snapshot.current.some(activeJob) || activeDownload,
-        downloads: mode === "full" || tab === "Local copies" || activeDownload,
-      };
+      return activeDownload || (key === "jobs" && (mode === "footer" || snapshot.current.some(activeJob)));
     }
-    async function read(mode: ReadMode) {
-      window.clearTimeout(timer);
+
+    async function fetchJobs(version: number) {
+      const all = await inventoryResponse(client.listJobs(), "jobs");
+      if (!alive || version !== changes.current) return;
+      const updated = all.jobs;
+      if (updated.some(j => j.kind === "grouping_refresh" && j.state === "succeeded" &&
+        snapshot.current.some(old => old.job_id === j.job_id && old.state !== "succeeded"))) context.current.onGrouping();
+      snapshot.current = updated;
+      setJobs(updated);
+      setJobsAtUtc(all.now_utc ?? null);
+      setWritingSecs(all.writing_secs ?? 0);
+      setJobError("");
+      needsFooter = false;
+    }
+
+    async function fetchDownloads(version: number) {
+      const copies = await inventoryResponse(client.listDownloads(), "jobs", "local_copies");
+      if (!alive || version !== changes.current) return;
+      downloadJobs.current = copies.jobs;
+      setDownloads(copies);
+      setDownloadError("");
+    }
+
+    // Each inventory coalesces refreshes and backs off independently of the other.
+    async function read(key: Resource, mode: ReadMode) {
+      const state = reads[key];
+      window.clearTimeout(state.timer);
+      state.timer = undefined;
       if (!alive) return;
-      if (document.hidden) { if (mode === "full") pending = true; return; }
-      if (inFlight) {
-        // The answer under way still counts. A running crawl asks every second, and on a slow
-        // catalog no answer would ever be shown otherwise.
-        if (mode === "full") pending = true;
+      if (document.hidden || state.inFlight) {
+        if (mode === "full") state.pending = true;
         return;
       }
-      const needed = resources(pending ? "full" : mode);
-      if (!needed.jobs && !needed.downloads) return;
+      if (!state.pending && !needed(key, mode)) return;
       const version = changes.current;
-      pending = false;
-      inFlight = true;
+      state.pending = false;
+      state.inFlight = true;
       setBusy(true);
-      const [all, copies] = await Promise.allSettled([
-        needed.jobs ? Promise.resolve().then(() => inventoryResponse(client.listJobs(), "jobs")) : null,
-        needed.downloads ? Promise.resolve().then(() => inventoryResponse(client.listDownloads(), "jobs", "local_copies")) : null,
-      ]);
-      inFlight = false;
+      try {
+        await (key === "jobs" ? fetchJobs(version) : fetchDownloads(version));
+        state.failures = 0;
+      } catch (err) {
+        if (!alive) return;
+        if (err instanceof ApiError && err.status === 401) {
+          alive = false;
+          setBusy(false);
+          return;
+        }
+        if (version === changes.current) {
+          state.failures++;
+          if (key === "jobs") setJobError(errorText(err, "Job inventory unavailable."));
+          else setDownloadError(errorText(err, "Download inventory unavailable."));
+        }
+      }
       if (!alive) return;
-      setBusy(false);
-      if ([all, copies].some(r => r.status === "rejected" && r.reason instanceof ApiError && r.reason.status === 401)) {
-        alive = false;
-        return;
-      }
-      if (version !== changes.current) pending = true;
-      else {
-        if (all.status === "rejected") {
-          setJobError(errorText(all.reason, "Job inventory unavailable."));
-        } else if (all.value) {
-          const updated = all.value.jobs;
-          if (updated.some(j => j.kind === "grouping_refresh" && j.state === "succeeded" &&
-            snapshot.current.some(old => old.job_id === j.job_id && old.state !== "succeeded"))) context.current.onGrouping();
-          snapshot.current = updated;
-          setJobs(updated);
-          setJobsAtUtc(all.value.now_utc ?? null);
-          setWritingSecs(all.value.writing_secs ?? 0);
-          setJobError("");
-          needsFooter = false;
-        }
-        if (copies.status === "rejected") {
-          setDownloadError(errorText(copies.reason, "Download inventory unavailable."));
-        } else if (copies.value) {
-          downloadJobs.current = copies.value.jobs;
-          setDownloads(copies.value);
-          setDownloadError("");
-        }
-        failures = all.status === "rejected" || copies.status === "rejected" ? failures + 1 : 0;
-      }
+      state.inFlight = false;
+      setBusy(reads.jobs.inFlight || reads.downloads.inFlight);
+      if (version !== changes.current) state.pending = true;
       if (document.hidden) return;
-      if (pending) { void read("full"); return; }
-      const next = resources("poll");
-      if (next.jobs || next.downloads) timer = window.setTimeout(() => void read("poll"), failures > 1 ? 30000 : failures ? 15000 : 5000);
+      if (state.pending) { void read(key, "full"); return; }
+      if (needed(key, "poll")) state.timer = window.setTimeout(() => void read(key, "poll"),
+        state.failures > 1 ? 30000 : state.failures ? 15000 : 5000);
+      // A footer read can discover a download when no copies poll is scheduled.
+      const other = key === "jobs" ? "downloads" : "jobs";
+      if (!reads[other].inFlight && reads[other].timer === undefined && needed(other, "poll")) void read(other, "poll");
     }
-    request.current = mode => void read(mode);
-    if (autoLoad && !context.current.tab) void Promise.resolve().then(() => { if (alive) void read("footer"); });
+    function requestBoth(mode: ReadMode) {
+      void read("jobs", mode);
+      void read("downloads", mode);
+    }
+    request.current = requestBoth;
+    if (autoLoad && !context.current.tab) void Promise.resolve().then(() => requestBoth("footer"));
     function visibility() {
-      window.clearTimeout(timer);
-      if (!document.hidden) {
-        if (pending || context.current.tab) void read("full");
-        else void read(needsFooter ? "footer" : "poll");
-      }
+      requestBoth(context.current.tab ? "full" : needsFooter ? "footer" : "poll");
     }
     document.addEventListener("visibilitychange", visibility);
     return () => {
       alive = false;
       request.current = () => {};
-      window.clearTimeout(timer);
+      for (const state of Object.values(reads)) window.clearTimeout(state.timer);
       document.removeEventListener("visibilitychange", visibility);
     };
   }, [client, autoLoad]);

@@ -296,6 +296,17 @@ impl FilesystemIntentManager<'_> {
 
     /// Every interrupted download, newest first, including those a job is working on.
     pub fn list_partials(&self) -> Result<Vec<PartialSummary>, ContractError> {
+        self.partial_summaries(true)
+    }
+
+    pub fn visible_partials(&self) -> Result<Vec<PartialSummary>, ContractError> {
+        self.partial_summaries(false)
+    }
+
+    fn partial_summaries(
+        &self,
+        include_cleared: bool,
+    ) -> Result<Vec<PartialSummary>, ContractError> {
         let reader = self.catalog.checkout_reader()?;
         let mut stmt = reader
             .prepare(
@@ -303,10 +314,10 @@ impl FilesystemIntentManager<'_> {
                         (SELECT COALESCE(SUM(e.range_end-e.range_start),0)
                          FROM download_partial_extents e WHERE e.op_id=p.op_id)
                  FROM download_partials p JOIN filesystem_operations o ON o.op_id=p.op_id
-                 WHERE o.state='staging' ORDER BY p.updated_at_utc DESC,o.op_id",
+                 WHERE o.state='staging' AND (?1 OR p.cleared=0) ORDER BY p.updated_at_utc DESC,o.op_id",
             )
             .map_err(persist)?;
-        stmt.query_map([], |r| {
+        stmt.query_map([include_cleared], |r| {
             Ok(PartialSummary {
                 file_id: FileId(r.get(0)?),
                 dest_rel_path: r.get(1)?,

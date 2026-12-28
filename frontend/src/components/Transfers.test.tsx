@@ -37,7 +37,7 @@ function job(over: Partial<DurableJobDto>): DurableJobDto {
 function view(client: Partial<ApiClient>, mode: "queue" | "downloads", over: Partial<TransfersInventory> = {}) {
   const inventory = { jobs: [job({})], downloads: { jobs: [], local_copies: [], partials: [] }, summary: null, busy: false, errors: "", jobsError: "",
     downloadsError: "", jobsStale: false, downloadsStale: false, refresh: vi.fn(), reconcileJob: vi.fn(), ...over } as unknown as TransfersInventory;
-  render(<TransfersView client={client as ApiClient} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake}
+  render(<TransfersView client={client as ApiClient} tab={mode === "queue" ? "Queue" : "Local copies"} setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake}
     selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} onBrowseGroup={vi.fn()} focusJob={null} />);
   return inventory;
 }
@@ -131,12 +131,57 @@ describe("downloaded files", () => {
   const copy = (id: string, path: string, openable: boolean) => ({ local_copy_id: id, file_id: "3" + id, managed_rel_path: "downloads/" + path,
     openable, blake3_hex: "00", byte_size: 5, state: "finalized", verified_at_utc: 2 });
   const copies = [copy("1", "photo.jpg", true), copy("2", "setup.exe", false)];
+  it("clears saved rows independently of missing files, without requesting deletion", async () => {
+    const clearLocalCopies = vi.fn(async (ids: readonly string[]) => ({ cleared: ids.length }));
+    const deleteDownloads = vi.fn(), deleteLocalCopy = vi.fn(), purgeFileMetadata = vi.fn();
+    const inventory = view({ clearLocalCopies, deleteDownloads, deleteLocalCopy, purgeFileMetadata }, "downloads", {
+      jobs: [], downloads: { jobs: [], partials: [], local_copies: [...copies, { ...copy("3", "lost.jpg", true), state: "missing" }] },
+    });
+    await click("Clear downloads/lost.jpg from the list");
+    expect(clearLocalCopies).toHaveBeenLastCalledWith(["3"]);
+    const saved = host.querySelector<HTMLElement>('section[aria-label="Saved downloads"]')!;
+    const toggle = saved.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(toggle.textContent).toContain("2 files");
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(saved.querySelector(".copy-list")).toBeNull();
+    await act(async () => toggle.click());
+    await act(async () => saved.querySelector<HTMLButtonElement>(".queue-selection button")!.click());
+    expect(clearLocalCopies).toHaveBeenLastCalledWith(["1", "2"]);
+    await act(async () => saved.querySelector<HTMLInputElement>(".copy-row input")!.click());
+    await click("Clear from list");
+    expect(clearLocalCopies).toHaveBeenLastCalledWith(["1"]);
+    expect(inventory.refresh).toHaveBeenCalledTimes(3);
+    expect(deleteDownloads).not.toHaveBeenCalled();
+    expect(deleteLocalCopy).not.toHaveBeenCalled();
+    expect(purgeFileMetadata).not.toHaveBeenCalled();
+  });
+
+  it("restores and saves expansion independently for each section", async () => {
+    const getItem = vi.fn((key: string) => key === "bindiggity.downloads.active" ? "false" : null);
+    const setItem = vi.fn();
+    vi.stubGlobal("localStorage", { getItem, setItem });
+    try {
+      view({}, "downloads", { jobs: null, downloads: null });
+      const toggles = [...host.querySelectorAll<HTMLButtonElement>(".download-toggle")];
+      expect(toggles.map(toggle => toggle.getAttribute("aria-expanded"))).toEqual(["false", "true", "true"]);
+      await act(async () => toggles[1].click());
+      expect(setItem).toHaveBeenCalledWith("bindiggity.downloads.interrupted", "false");
+      expect(host.querySelectorAll(".transfer-section .skeleton")).toHaveLength(1);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("shows three independent placeholders before the inventories arrive", () => {
+    view({}, "downloads", { jobs: null, downloads: null });
+    expect(host.querySelectorAll(".transfer-section .skeleton")).toHaveLength(3);
+  });
+
   const done = job({ state: "succeeded", failure_class: null, last_error: null, payload_json: JSON.stringify({ file_id: "31", dest_rel_path: "photo.jpg" }) });
   const downloads = { jobs: [done], local_copies: copies, partials: [] };
   async function show(client: Partial<ApiClient>, mode: "queue" | "downloads", opens_files: boolean) {
     const found = { ...client, getDownloadLocation: vi.fn().mockResolvedValue({ folder: "D:\\Data\\downloads", opens_files }) } as unknown as ApiClient;
     const inventory = { jobs: [done], downloads, refresh: vi.fn(), reconcileJob: vi.fn() } as unknown as TransfersInventory;
-    render(<DownloadLocationProvider client={found} enabled><TransfersView client={found} mode={mode} tab="Local copies" setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake}
+    render(<DownloadLocationProvider client={found} enabled><TransfersView client={found} tab={mode === "queue" ? "Queue" : "Local copies"} setTab={vi.fn()} inventory={inventory} nzbIntake={{} as NzbIntake}
       selectedFileIds={[]} onCatalogChanged={vi.fn()} onStatus={status} onBrowseGroup={vi.fn()} focusJob={null} /></DownloadLocationProvider>);
     await act(async () => {});
   }
@@ -251,11 +296,11 @@ describe("downloads", () => {
     const inventory = view({ deleteDownloads }, "downloads", { downloads: { jobs: [], local_copies: ["1", "2", "3"].map(copy), partials: [] } });
     const menus = host.appendChild(document.createElement("div")), menuRoot = createRoot(menus);
     act(() => menuRoot.render(<ContextMenuHost />));
-    expect(host.querySelector(".copy-selection")!.textContent).toBe("3 files, 3 GB");
+    expect(host.querySelector(".copy-selection .muted")!.textContent).toBe("3 files, 3 GB");
     await act(async () => { host.querySelector<HTMLInputElement>("[aria-label='Select all local copies']")!.click(); });
     await act(async () => { host.querySelector<HTMLInputElement>("[aria-label='Select downloads/2.rar']")!.click(); });
     expect(host.querySelector(".copy-selection strong")!.textContent).toBe("2 selected");
-    await click("Delete files…");
+    await click("Delete…");
     expect(deleteDownloads).not.toHaveBeenCalled();
     expect(menus.querySelector("dialog")!.textContent).toContain("Delete 2 files from the disk?That frees 2 GB.");
     await click("Delete 2 files");

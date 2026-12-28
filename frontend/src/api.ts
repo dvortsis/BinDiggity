@@ -762,6 +762,11 @@ export class ApiClient {
     return this.untilDone(() => this.request("POST", "/api/v1/downloads", { file_id: fileId, repair: true }));
   }
 
+  /** Forget saved copies without deleting their files or catalog posts. */
+  clearLocalCopies(localCopyIds: readonly DecimalId[]): Promise<{ cleared: number }> {
+    return this.request("POST", "/api/v1/downloads/local-copies/clear", { local_copy_ids: localCopyIds });
+  }
+
   /** Takes the interrupted downloads of these files off the list. Their parts stay on the disk. */
   clearPartialDownloads(fileIds: readonly DecimalId[]): Promise<{ cleared: number }> {
     return this.request("POST", "/api/v1/downloads/partials/clear", { file_ids: fileIds });

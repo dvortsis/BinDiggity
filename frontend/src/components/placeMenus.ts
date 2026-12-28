@@ -27,7 +27,7 @@ export interface ShellPlaces {
   onAppearance: () => void;
   onProviders: () => void;
   onRefreshProviders?: () => void;
-  onNavigate: (section: "groups" | "queue" | "about") => void;
+  onNavigate: (section: "groups" | "downloads" | "about") => void;
   onClickSettings?: () => void;
 }
 
@@ -48,12 +48,12 @@ export function shellEntries(target: Element, shell: ShellPlaces): MenuEntries {
     return [
       page && !page.current && { label: "Open " + page.label, run: page.open },
       page?.current && !!shell.refresh && refreshEntry(shell.refresh, shell.singleChar),
-      page?.label === "Queue" && pause,
+      page?.label === "Downloads" && pause,
       "separator",
       shell.wideRail !== null && { label: "Wide navigation", checked: shell.wideRail, hint: key("["), run: shell.onToggleRail },
     ];
   }
-  if (at(".status-footer")) return at(".footer-provider") ? providers : at(".footer-jobs") ? [{ label: "Open Queue", run: () => shell.onNavigate("queue") }, pause] : [
+  if (at(".status-footer")) return at(".footer-provider") ? providers : at(".footer-jobs") ? [{ label: "Open Downloads", run: () => shell.onNavigate("downloads") }, pause] : [
     shell.offlineMode !== undefined && { label: "Offline mode", checked: shell.offlineMode, disabled: shell.switchPending, run: () => shell.onSwitch("offline_mode", !shell.offlineMode) },
     pause,
   ];
