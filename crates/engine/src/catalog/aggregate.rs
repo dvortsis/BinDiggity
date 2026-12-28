@@ -8,9 +8,15 @@
 //! For a large newsgroup that takes minutes during a crawl, and the caller asks again and
 //! again meanwhile. So work goes on as long as someone keeps asking for it, and what is
 //! on screen goes before what stands beside it (see [`Rank`]).
+//!
+//! A list that a request describes with a [`Listing`] is a job of the user. It goes on when
+//! nobody asks for it, large ones run one after the other, and the user decides about their
+//! order (see [`super::list_jobs`]).
 use super::{
     asker::{self, Asker},
+    browse::ScopeSize,
     containment::{CatalogRuntimeConfig, open_contained_read_connection},
+    list_jobs::{Job, JobState, KEPT, ListJob, Listing, Progress, Switch, WORTH_SHOWING},
     repository::{persistence, publication},
 };
 use bindiggity_contracts::{ContractError, QueryPublicationMeta};
@@ -37,6 +43,13 @@ const ASKS_AGAIN: Duration = Duration::from_secs(8);
 /// A page that is read again drops its request just before it makes the same one. Work that
 /// everyone left goes on for this long, so that it need not begin again from the start.
 const LEFT_BEHIND: Duration = Duration::from_millis(500);
+/// A paused job keeps its connection and what it has read. The log of the catalog grows as
+/// long as it does, so after this it gives them up and later begins again.
+const PAUSED_AT_MOST: Duration = Duration::from_secs(300);
+/// What more than this many paused jobs have read would take too much memory.
+const MOST_PAUSED: usize = 2;
+/// The oldest of more waiting jobs than this is given up.
+const MOST_JOBS: usize = 30;
 const MAX_ENTRIES: usize = 64;
 /// A list of every file of a large newsgroup takes tens of megabytes. The least
 /// recently used results go first, but the newest always stays.
@@ -89,6 +102,10 @@ struct Cancel {
     now: AtomicBool,
     /// When everyone who waited had left, in milliseconds since `CLOCK`, or 0.
     left: AtomicU64,
+    /// Let another job go first.
+    pause: AtomicBool,
+    /// Give up the connection, and begin again when there is a place.
+    again: AtomicBool,
 }
 
 static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -110,7 +127,12 @@ impl Cancel {
         self.left.store(0, Ordering::Relaxed);
     }
 
+    /// The present attempt has to end.
     fn is_set(&self) -> bool {
+        self.again.load(Ordering::Relaxed) || self.is_final()
+    }
+
+    fn is_final(&self) -> bool {
         let left = self.left.load(Ordering::Relaxed);
         self.now.load(Ordering::Relaxed)
             || (left != 0 && millis() > left + LEFT_BEHIND.as_millis() as u64)
@@ -126,9 +148,19 @@ struct Running {
     asked: Instant,
     /// Holds a connection.
     connected: bool,
+    /// Has a place to work. A paused job has a connection, but no place.
+    placed: bool,
+    job: Option<u64>,
+    progress: Arc<Progress>,
 }
 
-#[derive(Default)]
+impl Running {
+    /// Whether it is one of the jobs, which run one after the other.
+    fn queues(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
 struct State {
     entries: HashMap<Key, Entry>,
     running: HashMap<Key, Running>,
@@ -143,8 +175,38 @@ struct State {
     closed: bool,
     /// First looks at lists that are still being made, the latest one last.
     looks: Vec<(Key, Value)>,
+    /// The jobs that have not ended, in the order in which they run.
+    jobs: Vec<Job>,
+    /// The latest one first.
+    ended: Vec<Job>,
+    last_job: u64,
+    switch: Switch,
+    /// Jobs that end sooner are not listed.
+    listed_after: Duration,
     #[cfg(test)]
     runs: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            running: HashMap::new(),
+            failed: HashMap::new(),
+            clock: 0,
+            edited: 0,
+            connected: 0,
+            closed: false,
+            looks: Vec::new(),
+            jobs: Vec::new(),
+            ended: Vec::new(),
+            last_job: 0,
+            switch: Switch::default(),
+            listed_after: WORTH_SHOWING,
+            #[cfg(test)]
+            runs: 0,
+        }
+    }
 }
 
 impl State {
@@ -154,13 +216,16 @@ impl State {
             return true; // It was cancelled.
         };
         let others = || self.running.iter().filter(|(k, _)| *k != key);
-        let connected = others().filter(|(_, r)| r.connected);
-        let (mut all, mut beside) = (0, None);
-        for (_, job) in connected {
+        let (mut all, mut beside, mut job_runs) = (0, None, false);
+        for (_, other) in others().filter(|(_, r)| r.placed) {
             all += 1;
-            if job.rank > Rank::List {
-                beside = Some(job);
+            job_runs |= other.queues();
+            if other.rank > Rank::List {
+                beside = Some(other);
             }
+        }
+        if mine.queues() && job_runs {
+            return false;
         }
         // Reading for a list and for the numbers beside it at once is enough for a slow drive.
         let blocked = mine.rank > Rank::List && beside.is_some();
@@ -175,7 +240,7 @@ impl State {
             } else if all >= most {
                 // The user has moved on from the oldest one that nobody asks for any more.
                 let left = others()
-                    .filter(|(_, r)| r.connected && r.waiters == 0)
+                    .filter(|(_, r)| r.placed && r.waiters == 0 && r.job.is_none())
                     .filter(|(_, r)| r.asked.elapsed() > ASKS_AGAIN)
                     .min_by_key(|(_, r)| r.started);
                 if let Some((_, job)) = left {
@@ -184,7 +249,167 @@ impl State {
             }
             return false;
         }
-        !others().any(|(_, r)| !r.connected && (r.rank, r.started) < (mine.rank, mine.started))
+        !others().any(|(_, r)| {
+            !r.placed
+                && !(r.queues() && job_runs)
+                && match (r.queues(), mine.queues()) {
+                    (true, true) => self.turn(r) < self.turn(mine),
+                    _ => (r.rank, r.started) < (mine.rank, mine.started),
+                }
+        })
+    }
+
+    /// The place of a job in the order of the jobs.
+    fn turn(&self, running: &Running) -> Option<usize> {
+        self.jobs.iter().position(|job| Some(job.id) == running.job)
+    }
+
+    fn job(&mut self, id: Option<u64>) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|job| Some(job.id) == id)
+    }
+
+    /// Notes that the work with this key has a place, or has lost it.
+    fn place(&mut self, key: &Key, placed: bool, job_is: JobState) {
+        let Some(running) = self.running.get_mut(key) else {
+            return;
+        };
+        running.placed = placed;
+        if placed {
+            running.cancel.pause.store(false, Ordering::Relaxed);
+        }
+        let id = running.job;
+        if let Some(job) = self.job(id) {
+            job.become_state(job_is);
+        }
+    }
+
+    /// Makes the work with this key a job of the user. Returns its number.
+    fn add_job(&mut self, key: Key, listing: Listing) -> Option<u64> {
+        let running = self.running.get_mut(&key)?;
+        self.last_job += 1;
+        let id = self.last_job;
+        running.job = Some(id);
+        let (placed, progress) = (running.placed, running.progress.clone());
+        // The same list from before the rules changed, for example, is of no use any more.
+        let same = |job: &Job| job.listing.identity == listing.identity;
+        let outdated: Vec<u64> = (self.jobs.iter().filter(|job| same(job)))
+            .map(|job| job.id)
+            .collect();
+        self.ended.retain(|job| !same(job));
+        for old in outdated {
+            self.end_job(old, None);
+        }
+        let mut job = Job::new(id, key, listing, progress);
+        if placed {
+            job.become_state(JobState::Running);
+        }
+        self.jobs.push(job);
+        if self.jobs.len() > MOST_JOBS
+            && let Some(oldest) = self.jobs.iter().find(|job| job.state == JobState::Waiting)
+        {
+            self.end_job(oldest.id, None);
+        }
+        Some(id)
+    }
+
+    /// Takes a job out of the queue and stops its work. Without a `state` nothing is left of it.
+    fn end_job(&mut self, id: u64, state: Option<JobState>) -> bool {
+        let Some(at) = self.jobs.iter().position(|job| job.id == id) else {
+            return false;
+        };
+        let mut job = self.jobs.remove(at);
+        if let Some(running) = self.running.get(&job.key)
+            && running.job == Some(id)
+        {
+            running.cancel.stop();
+        }
+        if let Some(state) = state {
+            job.become_state(state);
+            self.keep_ended(job);
+        }
+        true
+    }
+
+    fn keep_ended(&mut self, job: Job) {
+        self.ended.insert(0, job);
+        self.ended.truncate(KEPT);
+    }
+
+    /// Has this job run next, and the one that runs now go on after it.
+    fn put_first(&mut self, id: u64) -> bool {
+        let Some(at) = self.jobs.iter().position(|job| job.id == id) else {
+            return false;
+        };
+        let job = self.jobs.remove(at);
+        self.jobs.insert(0, job);
+        for running in self.running.values() {
+            if running.placed && running.queues() && running.job != Some(id) {
+                running.cancel.pause.store(true, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
+    /// The user opened the list of this job, while others may not have ended.
+    fn opened(&mut self, id: u64) {
+        let Some(at) = self.jobs.iter().position(|job| job.id == id) else {
+            return;
+        };
+        let lane = self.jobs[at].listing.lane.clone();
+        let replaced: Vec<u64> = (self.jobs.iter())
+            .filter(|job| job.id != id && job.listing.lane == lane)
+            .map(|job| job.id)
+            .collect();
+        for old in replaced {
+            self.end_job(old, None);
+        }
+        let running = self.running.values().find(|r| r.job == Some(id));
+        if !running.is_some_and(|r| r.queues() && !r.placed) {
+            return;
+        }
+        match self.switch {
+            Switch::Finish => {}
+            Switch::Queue => {
+                let beside = self.beside(id);
+                self.put_first(beside.unwrap_or(id));
+                if beside.is_some()
+                    && let Some(at) = self.jobs.iter().position(|job| job.id == id)
+                {
+                    let job = self.jobs.remove(at);
+                    self.jobs.insert(1, job);
+                }
+            }
+            Switch::Cancel => {
+                let beside = self.beside(id);
+                let queues = |job: &&Job| {
+                    let running = self.running.get(&job.key);
+                    job.id != id && Some(job.id) != beside && running.is_some_and(Running::queues)
+                };
+                let others: Vec<u64> = self.jobs.iter().filter(queues).map(|j| j.id).collect();
+                for other in others {
+                    self.end_job(other, Some(JobState::Cancelled));
+                }
+            }
+        }
+    }
+
+    /// The job for the other half of the same page, which is the list or the counts beside it.
+    fn beside(&self, id: u64) -> Option<u64> {
+        let mine = self.jobs.iter().find(|job| job.id == id)?;
+        (self.jobs.iter())
+            .find(|job| job.listing.stands_beside(&mine.listing))
+            .map(|job| job.id)
+    }
+
+    /// How many jobs that run before this one are paused as well.
+    fn paused_before(&self, key: &Key) -> usize {
+        let paused = |job: &&Job| job.state == JobState::Paused;
+        (self
+            .jobs
+            .iter()
+            .take_while(|job| job.key != *key)
+            .filter(paused))
+        .count()
     }
 }
 
@@ -236,15 +461,66 @@ impl Aggregates {
         }
     }
 
-    /// Cancels the running jobs and returns once none of them has the catalog open. Results
-    /// that are already cached stay valid.
+    /// The jobs that have not ended in their order, and then the ended ones.
+    pub fn jobs(&self) -> Vec<ListJob> {
+        let state = self.shared.lock();
+        (state
+            .jobs
+            .iter()
+            .filter(|job| job.is_older_than(state.listed_after)))
+        .chain(&state.ended)
+        .map(Job::view)
+        .collect()
+    }
+
+    pub fn show_jobs_after(&self, age: Duration) {
+        self.shared.lock().listed_after = age;
+    }
+
+    pub fn job_request(&self, id: u64) -> Option<serde_json::Value> {
+        let state = self.shared.lock();
+        let job = (state.jobs.iter().chain(&state.ended)).find(|job| job.id == id)?;
+        Some(job.listing.request.clone())
+    }
+
+    pub fn run_now(&self, id: u64) -> bool {
+        let found = self.shared.lock().put_first(id);
+        self.shared.changed.notify_all();
+        found
+    }
+
+    pub fn cancel_job(&self, id: u64) -> bool {
+        let found = self.shared.lock().end_job(id, Some(JobState::Cancelled));
+        self.shared.changed.notify_all();
+        found
+    }
+
+    pub fn clear_jobs(&self, id: Option<u64>) {
+        let mut state = self.shared.lock();
+        state.ended.retain(|job| id.is_some_and(|id| job.id != id));
+    }
+
+    pub fn switch(&self) -> Switch {
+        self.shared.lock().switch
+    }
+
+    pub fn set_switch(&self, switch: Switch) {
+        self.shared.lock().switch = switch;
+    }
+
+    /// Cancels the running work and returns once none of it has the catalog open. Jobs of the
+    /// user begin again afterwards. Results that are already cached stay valid.
     pub fn close(&self) -> Closed<'_> {
         let mut state = self.shared.lock();
         state.closed = true;
         let closed = Closed(&self.shared);
         while state.connected > 0 {
-            for job in state.running.values() {
-                job.cancel.stop();
+            for work in state.running.values() {
+                if work.job.is_none() {
+                    work.cancel.stop();
+                } else if work.connected {
+                    work.cancel.again.store(true, Ordering::Relaxed);
+                }
             }
             state = self
                 .shared
@@ -333,7 +609,7 @@ impl Aggregates {
         rank: Rank,
         meta: QueryPublicationMeta,
         wait: Duration,
-        compute: impl FnOnce(&Connection) -> Result<T, ContractError> + Send + 'static,
+        compute: impl Fn(&Connection) -> Result<T, ContractError> + Send + 'static,
     ) -> Result<Option<Aggregate<T>>, ContractError> {
         let shared = &self.shared;
         let mut state = shared.lock();
@@ -367,9 +643,30 @@ impl Aggregates {
             }
         }
         let asker = Asker::current();
+        // A small list is ready before anyone could do something about it, and one that is only
+        // brought up to date can be seen all the time. So these are no jobs.
+        let listing = (asker.as_ref().and_then(Asker::listing)).filter(|listing| {
+            stale.is_none() && (rank == Rank::List || (rank == Rank::Beside && listing.counts))
+        });
+        let cancelled = |job: &Job| job.key == key && job.state == JobState::Cancelled;
+        if let Some(listing) = listing
+            && let Some(at) = state.ended.iter().position(cancelled)
+        {
+            if !listing.opens {
+                // A page that still shows a part of the list does not bring the job back.
+                note(asker.as_ref(), state.ended[at].id);
+                return Ok(None);
+            }
+            state.ended.remove(at);
+        }
+        let rank = match rank {
+            // These fill a page of their own, like any other list.
+            Rank::Beside if listing.is_some() => Rank::List,
+            rank => rank,
+        };
         let deadline = Instant::now() + wait;
         // A run that was given up is about to end. It brings nothing, so a new one follows it.
-        while stale.is_none() && (state.running.get(&key)).is_some_and(|r| r.cancel.is_set()) {
+        while stale.is_none() && (state.running.get(&key)).is_some_and(|r| r.cancel.is_final()) {
             Asker::check(asker.as_ref())?;
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -396,6 +693,9 @@ impl Aggregates {
                     rank,
                     asked: Instant::now(),
                     connected: false,
+                    placed: false,
+                    job: None,
+                    progress: Arc::default(),
                 },
             );
             #[cfg(test)]
@@ -413,6 +713,16 @@ impl Aggregates {
         }
         if stale.is_some() {
             return Ok(stale);
+        }
+        if let Some(listing) = listing {
+            let known = state.running.get(&key).and_then(|r| r.job);
+            if let Some(id) = known.or_else(|| state.add_job(key, listing.clone())) {
+                if listing.opens {
+                    state.opened(id);
+                }
+                note(asker.as_ref(), id);
+                shared.changed.notify_all();
+            }
         }
         // Another run can take the place of this one before this caller wakes up again.
         let mut joined = None;
@@ -443,7 +753,7 @@ impl Aggregates {
                 if let Some(job) = state.running.get_mut(&key) {
                     job.waiters -= 1;
                     job.asked = Instant::now();
-                    if abandoned.is_err() && job.waiters == 0 {
+                    if abandoned.is_err() && job.waiters == 0 && job.job.is_none() {
                         job.cancel.leave();
                     }
                 }
@@ -461,13 +771,52 @@ impl Aggregates {
     }
 }
 
+/// Tells the request which job it is about.
+fn note(asker: Option<&Asker>, job: u64) {
+    if let Some(asker) = asker {
+        asker.note_job(job);
+    }
+}
+
+/// Whether the work has to end now. A job that lets another one go first waits here.
+fn goes_on(shared: &Shared, key: &Key, cancel: &Cancel) -> bool {
+    if cancel.is_set() {
+        return false;
+    }
+    if !cancel.pause.load(Ordering::Relaxed) {
+        return true;
+    }
+    let since = Instant::now();
+    let mut state = shared.lock();
+    state.place(key, false, JobState::Paused);
+    shared.changed.notify_all();
+    loop {
+        if cancel.is_set() {
+            return false;
+        }
+        if !state.closed && state.may_begin(key) {
+            state.place(key, true, JobState::Running);
+            return true;
+        }
+        if since.elapsed() > PAUSED_AT_MOST || state.paused_before(key) >= MOST_PAUSED {
+            cancel.again.store(true, Ordering::Relaxed);
+            return false;
+        }
+        state = shared
+            .changed
+            .wait_timeout(state, Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
 fn run<T: Held + Send + Sync + 'static>(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     key: Key,
     dir: &std::path::Path,
     config: &CatalogRuntimeConfig,
     cancel: &Arc<Cancel>,
-    compute: impl FnOnce(&Connection) -> Result<T, ContractError>,
+    compute: impl Fn(&Connection) -> Result<T, ContractError>,
 ) {
     struct Connected<'a>(&'a Shared);
     impl Drop for Connected<'_> {
@@ -476,10 +825,10 @@ fn run<T: Held + Send + Sync + 'static>(
             self.0.changed.notify_all();
         }
     }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let attempt = || {
         // Queue behind the running jobs without holding a connection.
         let mut state = shared.lock();
-        while !cancel.is_set() {
+        while !cancel.is_final() {
             if state.may_begin(&key) && !state.closed {
                 break;
             }
@@ -489,28 +838,75 @@ fn run<T: Held + Send + Sync + 'static>(
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        if cancel.is_set() {
+        if cancel.is_final() {
             return Err(persistence("superseded"));
         }
-        if let Some(job) = state.running.get_mut(&key) {
-            job.connected = true;
+        cancel.again.store(false, Ordering::Relaxed);
+        state.place(&key, true, JobState::Running);
+        let mut progress = Arc::default();
+        if let Some(work) = state.running.get_mut(&key) {
+            work.connected = true;
+            progress = work.progress.clone();
         }
+        let whole = (state.jobs.iter().find(|job| job.key == key))
+            .and_then(|job| job.listing.whole.clone());
         state.connected += 1;
         drop(state);
         // Declared before the connection, so it is dropped after it.
         let _connected = Connected(shared);
         let mut db = open_contained_read_connection(dir, config)?;
-        let flag = cancel.clone();
-        db.progress_handler(CANCEL_CHECK_OPS, Some(move || flag.is_set()))
+        let (own, flag) = (shared.clone(), cancel.clone());
+        db.progress_handler(CANCEL_CHECK_OPS, Some(move || !goes_on(&own, &key, &flag)))
             .map_err(persistence)?;
         let started = Instant::now();
         let tx = db.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
-        let value = compute(&tx)?;
+        if let Some((scope, content_type)) = whole
+            && let Some(size) = ScopeSize::read(&tx, &scope, content_type)?
+        {
+            progress.expect(size.files);
+        }
+        let value = progress.during(|| compute(&tx))?;
         Ok((value, meta, started.elapsed()))
-    }));
+    };
+    let result = loop {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&attempt));
+        if !matches!(result, Ok(Err(_))) || cancel.is_final() {
+            break result;
+        }
+        if !cancel.again.load(Ordering::Relaxed) {
+            break result;
+        }
+        let mut state = shared.lock();
+        state.place(&key, false, JobState::Waiting);
+        if let Some(work) = state.running.get_mut(&key) {
+            work.connected = false;
+        }
+        drop(state);
+        shared.changed.notify_all();
+    };
     let mut state = shared.lock();
-    let started = state.running.remove(&key).map_or(0, |r| r.started);
+    let running = state.running.remove(&key);
+    let started = running.as_ref().map_or(0, |r| r.started);
+    // One that was cancelled is no longer among them.
+    let job = running.and_then(|r| state.jobs.iter().position(|job| Some(job.id) == r.job));
+    if let Some(at) = job {
+        let mut job = state.jobs.remove(at);
+        match &result {
+            Ok(Ok(_)) => job.become_state(JobState::Done),
+            failed => {
+                job.become_state(JobState::Failed);
+                job.error = match failed {
+                    Ok(Err(ContractError::InvalidQuery(why))) => Some(why.clone()),
+                    _ => None,
+                };
+            }
+        }
+        // Most lists are there in a moment, and nobody has to hear of those.
+        if job.is_older_than(state.listed_after) && !cancel.is_final() {
+            state.keep_ended(job);
+        }
+    }
     state.clock += 1;
     let used = state.clock;
     match result {

@@ -3,13 +3,13 @@
 //! Someone who switches to another list leaves the request for the last one behind. Its query
 //! would go on for seconds, and keep one of the few read connections and the disk from the list
 //! that they want to see now.
-use super::repository::persistence;
+use super::{list_jobs::Listing, repository::persistence};
 use bindiggity_contracts::ContractError;
 use std::{
     cell::RefCell,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -26,6 +26,10 @@ thread_local! {
 pub struct Asker {
     left: Arc<AtomicBool>,
     wants: Wants,
+    /// The list that is asked for, if it may go on as a job.
+    listing: Option<Arc<Listing>>,
+    /// The number of that job, or 0.
+    job: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +53,36 @@ impl Asker {
 
     pub fn wants(&self) -> Wants {
         self.wants
+    }
+
+    /// The same one, who asks for a list that goes on as a job when it takes long.
+    pub fn asking_for(self, listing: Listing) -> Self {
+        Self {
+            listing: Some(Arc::new(listing)),
+            ..self
+        }
+    }
+
+    /// The same one, whose page has its list already. What is still made for it is no job, and
+    /// ends when they leave.
+    pub(super) fn having_the_list(self) -> Self {
+        Self {
+            listing: None,
+            ..self
+        }
+    }
+
+    pub(super) fn listing(&self) -> Option<&Listing> {
+        self.listing.as_deref()
+    }
+
+    pub(super) fn note_job(&self, id: u64) {
+        self.job.store(id, Ordering::Relaxed);
+    }
+
+    /// The job that makes the list, if the list was not there at once.
+    pub fn job(&self) -> Option<u64> {
+        Some(self.job.load(Ordering::Relaxed)).filter(|&id| id > 0)
     }
 
     /// Nobody waits any more. What is read for this asker stops with an error.

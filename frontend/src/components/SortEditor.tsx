@@ -28,8 +28,8 @@ function wordsFor(field: AttributeKey): SortWords {
 export const MAX_SORT_KEYS = 5;
 export const DEFAULT_SORT: SortKey = { field: "post_date_utc", direction: "desc", null_ordering: "unknown_last" };
 
-const labelOf = (key: SortKey) => wordsFor(key.field).label;
-const describeKey = (key: SortKey) => `${labelOf(key)}, ${wordsFor(key.field)[key.direction].toLowerCase()}`;
+export const sortLabel = (key: SortKey) => wordsFor(key.field).label;
+const describeKey = (key: SortKey) => `${sortLabel(key)}, ${wordsFor(key.field)[key.direction].toLowerCase()}`;
 
 /** Text for the toolbar button. Later keys are counted, so the button keeps its width. */
 export function sortSummary(keys: readonly SortKey[]) {
@@ -38,7 +38,7 @@ export function sortSummary(keys: readonly SortKey[]) {
 }
 export function sortDescription(keys: readonly SortKey[]) {
   return "Sort by " + (keys.length ? keys : [DEFAULT_SORT])
-    .map(key => `${labelOf(key)}, ${key.direction === "asc" ? "ascending" : "descending"}`).join(", then ");
+    .map(key => `${sortLabel(key)}, ${key.direction === "asc" ? "ascending" : "descending"}`).join(", then ");
 }
 
 export function SortEditor({ keys, mediaFields = [], onChange }: {
@@ -68,7 +68,7 @@ export function SortEditor({ keys, mediaFields = [], onChange }: {
   }
   return <div className="sort-editor">
     <ol ref={list} aria-label="Sort order">{rows.map((key, index) => {
-      const name = labelOf(key);
+      const name = sortLabel(key);
       const words = wordsFor(key.field);
       return <li key={key.field}>
         <span className="sort-position">{index ? "Then by" : "Sort by"}</span>

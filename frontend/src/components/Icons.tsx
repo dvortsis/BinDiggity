@@ -73,6 +73,7 @@ export const HomeIcon = icon("M2.5 9.5 10 3l7.5 6.5 M4.5 8v9h4v-5h3v5h4V8");
 export const CompassIcon = icon("M17.5 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z m-4.5-3-1.8 4.2L7 13l1.8-4.2z");
 export const GroupsIcon = icon("M13 9.5a3 3 0 1 0-6 0 3 3 0 0 0 6 0z M4.5 17c.7-2.6 2.9-4 5.5-4s4.8 1.4 5.5 4 M5 8.5a2 2 0 1 1 0-4 M15 8.5a2 2 0 1 0 0-4 M1.5 13.5c.4-1.3 1.4-2.1 2.6-2.4 M18.5 13.5c-.4-1.3-1.4-2.1-2.6-2.4");
 export const QueueIcon = icon("M3 5h.1 M6.5 5H17 M3 10h.1 M6.5 10H17 M3 15h.1 M6.5 15H17");
+export const JobsIcon = icon("M2.5 4h15v4h-15z M9 4v4 M2.5 12h15v4h-15z M13 12v4");
 export const BellIcon = icon("M5 14V9a5 5 0 0 1 10 0v5l1.5 1.5h-13z M8 17.5a2 2 0 0 0 4 0");
 export const UserIcon = icon("M13.5 6.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0z M3.5 18c.8-3.3 3.4-5 6.5-5s5.7 1.7 6.5 5");
 export const ChevronDownIcon = icon("m5 7.5 5 5 5-5");

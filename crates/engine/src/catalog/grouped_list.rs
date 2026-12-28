@@ -12,6 +12,7 @@ use super::{
     browse::{AggregateWait, FileBrowseRequest, Look, PopulationSpec, SMALL, file_rows},
     grouped::{BucketOrder, Grouping, NamedNewsgroups, Population},
     interface::CatalogFileRow,
+    list_jobs,
     posted_size::{SizeProgress, Sizer},
     repository::{persistence, publication},
     threaded::{ThreadGroupKey, ThreadLevelSpec, ThreadPathSegment, ThreadSortBy},
@@ -404,7 +405,7 @@ fn build(
         ),
     };
     let sql = format!(
-        "{} SELECT f.file_id,f.known_bytes,f.post_date_utc,{order_column}{keys} FROM {source} f {order_by}",
+        "{} SELECT counted_as_read(f.file_id),f.known_bytes,f.post_date_utc,{order_column}{keys} FROM {source} f {order_by}",
         pop.sql
     );
     let newsgroups = (levels.iter().any(|l| l.key == ThreadGroupKey::GroupName))
@@ -479,6 +480,7 @@ fn build(
         });
     }
     drop(rows);
+    list_jobs::arrange();
     arrange(files, found, levels, sizer.progress)
 }
 

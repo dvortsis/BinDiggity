@@ -4,7 +4,7 @@ import { resolvePaletteTokens, SKINS, type AppearancePreferences, type SkinId } 
 import { ThemeOptions } from "./ThemesSettings";
 import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, RulesIcon, SettingsIcon, SearchIcon,
   PanelLeftIcon, PaletteIcon, LogOutIcon, HomeIcon, ImageIcon, VideoIcon, ArchiveIcon, BellIcon, UserIcon,
-  ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon, NzbIcon } from "./Icons";
+  ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon, NzbIcon, JobsIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { shellEntries } from "./placeMenus";
@@ -34,7 +34,7 @@ const LOGOS = {
 } as const;
 
 export type WorkspaceSection = "home" | "discover" | "groups" | "photos" | "videos" | "archives" | "nzb" | "saved" |
-  "queue" | "downloads" | "rules" | "settings" | "about";
+  "queue" | "downloads" | "jobs" | "rules" | "settings" | "about";
 type Icon = typeof HomeIcon;
 export interface SectionDefinition {
   id: WorkspaceSection; label: string; title: string; subtitle: string; icon: Icon; group: 0 | 1 | 2; shortcut?: string;
@@ -51,6 +51,7 @@ export const WORKSPACE_SECTIONS: readonly SectionDefinition[] = [
   { id: "saved", label: "Saved views", title: "Saved views", subtitle: "Saved searches, bookmarks and watches.", icon: SavedViewsIcon, group: 0, shortcut: "Alt+4" },
   { id: "queue", label: "Queue", title: "Queue", subtitle: "What is downloading, what comes next, and what has finished.", icon: QueueIcon, group: 1, shortcut: "Alt+5" },
   { id: "downloads", label: "Downloads", title: "Downloads", subtitle: "Downloaded files, NZB import and export, and presets.", icon: DownloadIcon, group: 1, shortcut: "Alt+6" },
+  { id: "jobs", label: "Jobs", title: "Jobs", subtitle: "Long lists that are being sorted, grouped or counted, and other long work.", icon: JobsIcon, group: 1 },
   { id: "rules", label: "Rules", title: "Rules & review", subtitle: "Files you hid, blocked or protected, and the rules that do it.", icon: RulesIcon, group: 2, shortcut: "Alt+7" },
   { id: "settings", label: "Settings", title: "Settings", subtitle: "Appearance, providers, automation, storage and shortcuts.", icon: SettingsIcon, group: 2, shortcut: "Alt+8" },
   { id: "about", label: "About", title: "About", subtitle: "The version you run, and where to find the project.", icon: InfoIcon, group: 2 },
@@ -89,6 +90,8 @@ export interface AppShellProps {
   downloadPace?: string;
   /** How long one write to the catalog has kept all others waiting. */
   writingSecs?: number;
+  /** Long lists that are being made or wait for their turn. */
+  listJobs?: number;
   hiddenCount: number | null;
   /** Unreviewed files found by watches. */
   reviewCount?: number | null;
@@ -414,10 +417,10 @@ export function AppShell(props: AppShellProps) {
   function railButton(s: SectionDefinition) {
     const library = LIBRARY_SECTIONS[s.id];
     const count = library ? props.contentTypeCounts?.[library] :
-      s.id === "queue" ? activeJobs : s.id === "rules" ? props.hiddenCount : s.id === "saved" ? props.reviewCount ?? null : null;
+      s.id === "queue" ? activeJobs : s.id === "jobs" ? props.listJobs ?? 0 : s.id === "rules" ? props.hiddenCount : s.id === "saved" ? props.reviewCount ?? null : null;
     const shown = library ? typeCount(props.contentTypeCounts?.[library], props.countsState) : count ? shortCount(count) : null;
     const exact = library ? typeCountTip(props.contentTypeCounts?.[library], props.countsState)
-      : !!count && (s.id === "rules" ? plural(count, "hidden file") : s.id === "saved" ? `${plural(count, "new file")} from your watches` : `${plural(count, "download")} running or waiting`);
+      : !!count && (s.id === "rules" ? plural(count, "hidden file") : s.id === "saved" ? `${plural(count, "new file")} from your watches` : s.id === "jobs" ? `${plural(count, "list")} running or waiting` : `${plural(count, "download")} running or waiting`);
     const showCount = appearance.showItemCounts && shown !== null;
     return <button key={s.id} type="button" aria-label={s.label} aria-description={showCount
         ? shown === "…" ? "Counting files" : shown + (library ? " matching files" : s.id === "rules" ? " hidden files" : " active or queued jobs") : undefined}

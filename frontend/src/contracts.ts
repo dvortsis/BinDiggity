@@ -210,6 +210,8 @@ export interface CountState {
   pending?: boolean;
   /** Sizes of some files are still being added up. Asking again gets them. */
   sizes_pending?: boolean;
+  /** The job that makes the list, while it is `pending`. */
+  job_id?: DecimalId;
 }
 
 export interface QuerySummary extends CountState {
@@ -385,6 +387,8 @@ export interface FacetQueryResponse {
   pending?: boolean;
   /** Sizes of some files are still being added up. Asking again gets them. */
   sizes_pending?: boolean;
+  /** The job that makes the counts, while they are `pending`. */
+  job_id?: DecimalId;
 }
 
 export type WorkKind = "count_delete" | "count_block" | "count_prune" | "count_group" | "delete_files" | "delete_copies" |
@@ -407,6 +411,38 @@ export interface WorkDto {
 }
 /** The answer to a request that takes long. The row above the footer shows how it goes on. */
 export interface HandedOver { work: WorkDto }
+
+export type ListView = "sets" | "sorted" | "grouped" | "threaded" | "counts";
+export type ListJobState = "waiting" | "running" | "paused" | "done" | "cancelled" | "failed";
+/** A long list that the server makes, also while another page is open. */
+export interface ListJobDto {
+  id: DecimalId;
+  about: {
+    view: ListView; scope: QueryScope; content_type: ContentType | null; phrase: string | null;
+    /** Whether filters apply. */
+    filtered: boolean;
+    within: ThreadPathSegment[]; levels?: ThreadLevelSpec[]; sort?: SortKey[]; dimensions?: FacetDimension[];
+  };
+  state: ListJobState;
+  /** Every file is read, and they are being put in order. */
+  arranging: boolean;
+  /** Files read so far. */
+  done: number;
+  /** Null when only reading them tells how many there are. Hide and block rules can leave some of them out. */
+  total: number | null;
+  /** By the speed so far. */
+  secs_left: number | null;
+  worked_secs: number;
+  created_at_utc: number;
+  ended_at_utc: number | null;
+  error: string | null;
+}
+/** What happens to the job that runs when the user opens another long list. */
+export type WhenAnotherStarts = "finish" | "queue" | "cancel";
+/** The jobs in the order in which they run, followed by those that have ended, the latest first. */
+export interface ListJobsDto { jobs: ListJobDto[]; when_another_starts: WhenAnotherStarts }
+/** What opens the list of a job again. */
+export type ListRequest = { ast: QueryAst; search_phrase: string | null; branch: MemberExpr | null; levels?: ThreadLevelSpec[]; within?: ThreadPathSegment[] };
 
 export interface CategoryPolicyResponse {
   rule_ids: DecimalId[];

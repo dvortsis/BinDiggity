@@ -110,7 +110,7 @@ function ProfileForm({ confirmed, save }: {
 /** What each switch does. */
 const SWITCH_EFFECTS: Record<string, string> = {
   offline_mode: "Stops all contact with providers.",
-  pause_all: "Pauses all jobs and watch checks.",
+  pause_all: "Pauses crawls, downloads and watch checks.",
   optional_automation: "The main switch for everything below, automatic refresh and backups.",
   auto_crawl: "Looks for new posts in the newsgroups you follow.",
   auto_prefetch: "Only when nothing you asked for is waiting.",

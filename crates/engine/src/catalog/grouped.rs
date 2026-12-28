@@ -1,4 +1,4 @@
-use super::{aggregate::Held, posted_size::Sizer, repository::persistence};
+use super::{aggregate::Held, list_jobs, posted_size::Sizer, repository::persistence};
 use crate::query::{self, QueryInputs};
 use bindiggity_contracts::*;
 use rusqlite::{Connection, params_from_iter, types::Value};
@@ -364,6 +364,17 @@ fn month_bounds(timestamp: i64, offset: i32) -> (i64, i64) {
 pub(super) fn register_functions(db: &Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
     super::threaded::register_name_patterns(db)?;
+    // Gives a file's number back. The database calls it as it reads the file, which is long
+    // before the first row arrives when it has to sort them.
+    db.create_scalar_function(
+        "counted_as_read",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
+        |ctx| {
+            list_jobs::read(1);
+            ctx.get::<i64>(0)
+        },
+    )?;
     db.create_scalar_function(
         "local_calendar_key",
         3,
@@ -523,7 +534,7 @@ impl Population {
         let mut rows = stmt
             .query(params_from_iter(&self.args))
             .map_err(persistence)?;
-        let mut total = 0;
+        let mut total: u64 = 0;
         let group_name = Grouping::Attribute(AttributeKey::GroupName);
         let newsgroups = (keys.contains(&group_name))
             .then(|| self.newsgroups.read(db))
@@ -534,6 +545,9 @@ impl Population {
             keys.iter().map(|_| HashMap::new()).collect();
         while let Some(row) = rows.next().map_err(persistence)? {
             total += 1;
+            if total.is_multiple_of(list_jobs::STEP) {
+                list_jobs::read(list_jobs::STEP);
+            }
             let bytes: Option<i64> = row.get(0).map_err(persistence)?;
             let date: Option<i64> = row.get(1).map_err(persistence)?;
             let posted = match (&mut sizer, bytes) {
@@ -585,6 +599,8 @@ impl Population {
                 }
             }
         }
+        list_jobs::read(total % list_jobs::STEP);
+        list_jobs::arrange();
         let buckets = keys
             .iter()
             .zip(tallies)

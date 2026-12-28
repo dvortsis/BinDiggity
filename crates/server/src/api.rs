@@ -2,6 +2,7 @@
 //! query execution, selection manifest snapshots, personal blocking, SSE, and Range streaming.
 
 use crate::auth::{AuthError, AuthManager};
+use crate::list_jobs_api::{self, Opens};
 use crate::range::{MediaRegistry, serve_media, serve_reader_with_range};
 use crate::sse::{EventBus, stream_events, unauthorized_sse_response};
 use crate::work::{self, Kind, Work};
@@ -304,6 +305,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .merge(crate::library_api::routes())
                 .merge(crate::download_queue::routes())
                 .merge(crate::work::routes())
+                .merge(list_jobs_api::routes())
                 .route_layer(axum::middleware::from_fn_with_state(
                     state.clone(),
                     authenticate_request,
@@ -862,6 +864,8 @@ enum QueryPayload {
         search_phrase: Option<String>,
         branch: Option<MemberExpr>,
         cursor: Option<String>,
+        #[serde(default)]
+        opens: Option<bool>,
     },
     Plain(QueryAst),
 }
@@ -874,8 +878,17 @@ impl QueryPayload {
                 search_phrase,
                 branch,
                 cursor,
+                ..
             } => (ast, search_phrase, branch, cursor),
             Self::Plain(ast) => (ast, None, None, None),
+        }
+    }
+
+    /// See [`list_jobs_api::Opens`].
+    fn opens(&self) -> Option<bool> {
+        match self {
+            Self::WithInputs { opens, .. } => *opens,
+            Self::Plain(_) => None,
         }
     }
 }
@@ -920,6 +933,7 @@ async fn query_summary(
     Json(payload): Json<QueryPayload>,
 ) -> ApiResult {
     off_the_runtime(move || {
+        let opens = payload.opens();
         let (ast, search_phrase, branch, _) = payload.into_parts();
         let request = FileBrowseRequest {
             ast: &ast,
@@ -932,7 +946,15 @@ async fn query_summary(
             large: SUMMARY_WAIT,
         };
         let (meta, summary) = if SqliteCatalog::browses_sets_by_position(&ast) {
-            s.catalog.browse_sets_summary(request, wait)?
+            // These are the counts of the list that `query_handler` gives.
+            let listing = opens.map(|opens| list_jobs_api::sets(&request, opens));
+            let body = list_jobs_api::with_job(listing, || {
+                let (meta, summary) = s.catalog.browse_sets_summary(request, wait)?;
+                let mut body = summary_fields(summary);
+                body["meta"] = json!(meta);
+                Ok(body)
+            });
+            return Ok(json_ok(body?));
         } else if SqliteCatalog::browses_by_position(&ast) {
             s.catalog.browse_summary(request, wait)?
         } else {
@@ -1005,6 +1027,7 @@ async fn query_handler(
     if let Err(err) = state.auth.authenticate(&Method::POST, &headers) {
         return auth_error_response(err);
     }
+    let opens = payload.opens();
     let (ast, search_phrase, branch, cursor) = payload.into_parts();
     if SqliteCatalog::browses_by_position(&ast) {
         return browse_page(
@@ -1024,16 +1047,18 @@ async fn query_handler(
             branch: branch.as_ref(),
             cursor: cursor.as_deref(),
         };
-        return match state.catalog.browse_sets(request, AggregateWait::default()) {
-            Ok(page) => {
-                let mut body = summary_fields(page.summary);
-                body["meta"] = json!(page.meta);
-                body["next_cursor"] = json!(page.next_cursor);
-                body["items"] = page.items.iter().map(serialize_set_item).collect();
-                json_ok(body)
-            }
-            Err(err) => contract_err_response(err),
-        };
+        let listing = opens.map(|opens| list_jobs_api::sets(&request, opens));
+        let body = list_jobs_api::with_job(listing, || {
+            let page = state
+                .catalog
+                .browse_sets(request, AggregateWait::default())?;
+            let mut body = summary_fields(page.summary);
+            body["meta"] = json!(page.meta);
+            body["next_cursor"] = json!(page.next_cursor);
+            body["items"] = page.items.iter().map(serialize_set_item).collect();
+            Ok(body)
+        });
+        return body.map_or_else(contract_err_response, json_ok);
     }
     let (offset, expected_snapshot) = match parse_cursor(cursor.as_deref()) {
         Ok(parsed) => parsed,
@@ -2901,9 +2926,18 @@ pub(crate) fn remove_stored_thumbnails(state: &AppState) {
 
 async fn query_facets(
     State(s): State<Arc<AppState>>,
-    Json(req): Json<FacetQueryRequest>,
+    Json(Opens {
+        opens,
+        request: req,
+    }): Json<Opens<FacetQueryRequest>>,
 ) -> ApiResult {
-    off_the_runtime(move || Ok(json_ok(json!(s.catalog.browse_facets(&req, FACETS_WAIT)?)))).await
+    off_the_runtime(move || {
+        let listing = opens.map(|opens| list_jobs_api::counts(&req, opens));
+        Ok(json_ok(list_jobs_api::with_job(listing, || {
+            Ok(json!(s.catalog.browse_facets(&req, FACETS_WAIT)?))
+        })?))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2938,6 +2972,7 @@ async fn query_grouped(
     State(s): State<Arc<AppState>>,
     Json(req): Json<GroupedRequest>,
 ) -> ApiResult {
+    let opens = req.query.opens();
     let (ast, search_phrase, branch, cursor) = req.query.into_parts();
     let request = FileBrowseRequest {
         ast: &ast,
@@ -2945,20 +2980,23 @@ async fn query_grouped(
         branch: branch.as_ref(),
         cursor: cursor.as_deref(),
     };
-    let page = s.catalog.browse_grouped(request, &req.options)?;
-    let items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
-    Ok(json_ok(json!({
-        "meta": page.meta,
-        "items": items,
-        "headings": page.headings,
-        "next_cursor": page.next_cursor,
-        "total_distinct": page.total,
-        "total_is_exact": page.total_is_exact,
-        "total_groups": page.groups,
-        "pending": page.pending,
-        "sizes_pending": page.sizes_pending,
-        "hierarchy": [],
-    })))
+    let listing = opens.map(|opens| list_jobs_api::grouped(&request, &req.options, opens));
+    Ok(json_ok(list_jobs_api::with_job(listing, || {
+        let page = s.catalog.browse_grouped(request, &req.options)?;
+        let items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
+        Ok(json!({
+            "meta": page.meta,
+            "items": items,
+            "headings": page.headings,
+            "next_cursor": page.next_cursor,
+            "total_distinct": page.total,
+            "total_is_exact": page.total_is_exact,
+            "total_groups": page.groups,
+            "pending": page.pending,
+            "sizes_pending": page.sizes_pending,
+            "hierarchy": [],
+        }))
+    })?))
 }
 
 /// The files of one group, for actions on all of them.
@@ -2982,12 +3020,20 @@ async fn query_grouped_files(
 
 async fn thread_nodes(
     State(s): State<Arc<AppState>>,
-    Json(req): Json<ThreadNodesRequest>,
+    Json(Opens {
+        opens,
+        request: req,
+    }): Json<Opens<ThreadNodesRequest>>,
 ) -> ApiResult {
-    Ok(json_ok(json!(
-        s.catalog
-            .browse_thread_nodes(&req, AggregateWait::default())?
-    )))
+    // What is inside a branch belongs to the page that shows the tree, and goes with it.
+    let listing =
+        (opens.filter(|_| req.path.is_empty())).map(|opens| list_jobs_api::threaded(&req, opens));
+    Ok(json_ok(list_jobs_api::with_job(listing, || {
+        Ok(json!(
+            s.catalog
+                .browse_thread_nodes(&req, AggregateWait::default())?
+        ))
+    })?))
 }
 
 async fn ui_preferences(State(s): State<Arc<AppState>>) -> ApiResult {

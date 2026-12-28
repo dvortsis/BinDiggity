@@ -277,11 +277,8 @@ impl Held for Filled {
 }
 
 /// Finds the sizes that a list was made without. What is found is kept, also when this stops.
-fn fill(
-    db: &Connection,
-    mut files: Vec<i64>,
-    shared: &PostedSizes,
-) -> Result<Filled, ContractError> {
+fn fill(db: &Connection, files: &[i64], shared: &PostedSizes) -> Result<Filled, ContractError> {
+    let mut files = files.to_vec();
     // Parts are stored about in the order of their files.
     files.sort_unstable();
     for step in files.chunks(FILL_STEP) {
@@ -321,7 +318,7 @@ impl SqliteCatalog {
         let filled =
             self.aggregates
                 .get(key, Rank::Extra, meta.clone(), Duration::ZERO, move |db| {
-                    fill(db, files, &shared)
+                    fill(db, &files, &shared)
                 })?;
         let Some(filled) = filled else {
             return Ok(true);

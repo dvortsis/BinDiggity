@@ -860,7 +860,8 @@ impl SqliteCatalog {
         super::compact::finish_interrupted(catalog_dir)?;
         let checkpoints = Checkpoints::new(catalog_dir.to_owned(), config.clone());
         let (handle, thread_revisions) = Self::open_writer(catalog_dir, &config, &checkpoints)?;
-        Ok(Self {
+        let switch = super::list_jobs::read_switch(&handle.conn)?;
+        let catalog = Self {
             checkpoints,
             runtime: handle.runtime.clone(),
             handle: Mutex::new(handle),
@@ -888,7 +889,9 @@ impl SqliteCatalog {
             posted_sizes: Default::default(),
             directory: Default::default(),
             config,
-        })
+        };
+        catalog.aggregates.set_switch(switch);
+        Ok(catalog)
     }
 
     fn open_writer(

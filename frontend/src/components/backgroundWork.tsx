@@ -24,7 +24,7 @@ export function TrayRow({ label, phase, title, children, done, total, note, acti
   </section>;
 }
 
-const LABELS: Record<WorkKind, string> = {
+export const WORK_LABELS: Record<WorkKind, string> = {
   count_delete: "Counting files", count_block: "Counting files", count_prune: "Counting old posts", count_group: "Counting files",
   delete_files: "Deleting files", delete_copies: "Deleting downloaded copies", delete_downloads: "Deleting downloads", delete_blocked_copies: "Deleting downloads of blocked files",
   remove_group: "Removing",
@@ -33,7 +33,7 @@ const LABELS: Record<WorkKind, string> = {
 };
 
 /** What some work does, and to what. A newsgroup is the thing itself, and anything else a place to take files from. */
-const named = (kind: WorkKind, label: string) => LABELS[kind] + (!label ? "" : kind === "remove_group" ? ` ${label}` : ` from “${label}”`);
+export const workName = (kind: WorkKind, label: string) => WORK_LABELS[kind] + (!label ? "" : kind === "remove_group" ? ` ${label}` : ` from “${label}”`);
 
 /** The server gives a long list by its length. */
 const size = (value: unknown) => Array.isArray(value) ? value.length : typeof value === "number" ? value : 0;
@@ -41,7 +41,7 @@ const size = (value: unknown) => Array.isArray(value) ? value.length : typeof va
 /** What the end of some work says, and whether something went wrong. */
 export function workResult({ kind, label, state, result, error }: Pick<WorkDto, "kind" | "label" | "state" | "result" | "error">): string {
   const of = label && ` from “${label}”`;
-  if (state === "failed") return `${named(kind, label)} did not work. ${error ?? "Try again."}`;
+  if (state === "failed") return `${workName(kind, label)} did not work. ${error ?? "Try again."}`;
   const stopped = state === "stopped" ? "Stopped. " : "";
   const r = result ?? {}, n = (key: string) => size(r[key]);
   const outOf = (done: number, total: number, one: string, many = one + "s") => stopped && total > done
@@ -80,9 +80,9 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
   return (stopped + parts.filter(Boolean).join("")).trim();
 }
 
-const isBackup = (kind: WorkKind) => kind === "back_up_settings" || kind === "back_up_catalog";
+export const isBackup = (kind: WorkKind) => kind === "back_up_settings" || kind === "back_up_catalog";
 
-function progress({ kind, done, total }: WorkDto) {
+export function workProgress({ kind, done, total }: WorkDto) {
   if (kind === "back_up_settings") return "";
   if (kind === "back_up_catalog") return total !== null ? `${formatBytes(done)} of ${formatBytes(total)} copied. You can keep working.` : done ? "Everything is copied. Checking the copy…" : "Starting…";
   if (total !== null) return `${done.toLocaleString()} of ${plural(total, kind === "delete_copies" || kind === "delete_blocked_copies" ? "copy" : "file", kind === "delete_copies" || kind === "delete_blocked_copies" ? "copies" : "files")}`;
@@ -182,11 +182,11 @@ export function WorkRows({ works, stop, dismiss, onStatus }: Pick<ReturnType<typ
   const ended = works.filter(work => work.state !== "running");
   return <>{works.map(work => {
     const { id, kind, label, state, stopping } = work;
-    if (state !== "running") return <TrayRow key={id} label={LABELS[kind]} phase={state === "failed" ? "failed" : "done"} title={workResult(work)} actions={<>
+    if (state !== "running") return <TrayRow key={id} label={WORK_LABELS[kind]} phase={state === "failed" ? "failed" : "done"} title={workResult(work)} actions={<>
       {ended.length > 1 && work === ended[ended.length - 1] && <button type="button" onClick={() => ended.forEach(one => void dismiss(one.id))}>Dismiss all</button>}
       <button type="button" onClick={() => void dismiss(id)}>Dismiss</button></>} />;
-    return <TrayRow key={id} label={LABELS[kind]} phase="running" done={work.done} total={work.total} note={progress(work)}
-      title={stopping ? "Stopping…" : named(kind, label) + "…"}
+    return <TrayRow key={id} label={WORK_LABELS[kind]} phase="running" done={work.done} total={work.total} note={workProgress(work)}
+      title={stopping ? "Stopping…" : workName(kind, label) + "…"}
       actions={<button type="button" disabled={stopping} {...off(stopping && "It is being stopped")} title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is deleted" : "What is done until then stays done"}
         onClick={() => void stop(id).catch(err => onStatus(errorText(err, "Could not stop it.")))}>Stop</button>} />;
   })}</>;
