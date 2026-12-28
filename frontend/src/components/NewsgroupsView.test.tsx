@@ -750,7 +750,9 @@ it("shows more or less of each group, and remembers how much", async () => {
   const row = () => host.querySelector(".group-main")!;
   const view = labelled("How much each group shows") as HTMLSelectElement;
   const choose = (value: string) => act(() => { view.value = value; view.dispatchEvent(new Event("change", { bubbles: true })); });
-  expect(row().querySelector(".group-origin")!.textContent).toBe("Primary");
+  // On the line of the name. Below it come the files, then the progress, then the buttons.
+  expect(row().querySelector(".group-name > .group-origin")!.textContent).toBe("Primary");
+  expect([...row().children].map(part => part.className.split(" ").at(-1))).toEqual(["group-identity", "group-files-none", "group-status", "row-actions"]);
   expect(row().querySelector(".group-reads")).toBeNull();
   choose("compact");
   expect(row().querySelector(".group-origin, .group-reach")).toBeNull();

@@ -34,9 +34,9 @@
 }
 /* The sun, cut into stripes, half behind the horizon. */
 :root[data-skin="retro-90s"] .home-hero::before {
-  content: ""; position: absolute; z-index: -1; inset: auto clamp(4rem, 11vw, 13rem) 28% auto; width: 15rem; height: 10.5rem;
+  content: ""; position: absolute; z-index: -1; inset: auto clamp(4rem, 11vw, 13rem) 28% auto; width: 13.5rem; height: 9.45rem;
   background: linear-gradient(180deg, #FFE45C, #FF8A3D 45%, #FF2BD6 95%);
-  clip-path: circle(7.5rem at 50% 7.5rem);
+  clip-path: circle(6.75rem at 50% 6.75rem);
   mask: linear-gradient(180deg, #000 48%, transparent 48% 50%, #000 50% 60%, transparent 60% 63%, #000 63% 72%, transparent 72% 76%, #000 76% 84%, transparent 84% 89%, #000 89%);
 }
 :root[data-skin="retro-90s"] .home-hero::after {
@@ -64,7 +64,7 @@
 :root[data-skin="retro-futuristic"] .hero-art { filter: drop-shadow(5px 5px 0 color-mix(in srgb, var(--text) 22%, transparent)); }
 
 @container canvas (width < 48rem) {
-  :root[data-skin="retro-90s"] .home-hero::before { inset-inline-end: calc(50% - 7.5rem); transform: scale(.8); transform-origin: 50% 100%; }
+  :root[data-skin="retro-90s"] .home-hero::before { inset-inline-end: calc(50% - 6.75rem); transform: scale(.8); transform-origin: 50% 100%; }
   /* Below the words, never behind them. */
   :root[data-skin="retro-futuristic"] .home-hero::before { inset: auto auto 0 50%; width: 22rem; max-width: 100%; height: 9.5rem; translate: -50% 0; }
 }

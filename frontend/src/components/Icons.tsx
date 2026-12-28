@@ -47,6 +47,7 @@ export const CloseIcon = icon("M4 4l12 12 M16 4 4 16");
 export const ChevronLeftIcon = icon("m12.5 4-6 6 6 6");
 export const ChevronRightIcon = icon("m7.5 4 6 6-6 6");
 export const PlayIcon = icon("m5.5 3 11 7-11 7z");
+export const StopIcon = icon("M4.5 4.5h11v11h-11z");
 export const PauseIcon = icon("M5 3.5h3v13H5z M12 3.5h3v13h-3z");
 export const SubtitlesIcon = icon("M2 4h16v12H2z M5 12.5h5 M12.5 12.5H15 M5 9.5h2 M9.5 9.5H15");
 export const QualityIcon = icon("M3 6h7 M14 6h3 M3 14h3 M10 14h7 M14 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0z M10 14a2 2 0 1 1-4 0 2 2 0 0 1 4 0z");

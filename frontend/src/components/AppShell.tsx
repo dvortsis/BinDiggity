@@ -14,6 +14,7 @@ import { JumpButtons } from "./JumpButtons";
 import { isDownloadJob } from "./JobList";
 import { runningByGroup, summarizeCrawls } from "./crawlProgress";
 import { CrawlSpeedContext, speedText, useCrawlSpeed } from "./crawlSpeed";
+import { CrawlPaceContext, useCrawlPace } from "./crawlLeft";
 import { CrawlFinds, SpeedLine } from "./CrawlStatus";
 import { lostProviders, outageText } from "./connection";
 import { clearRecentSearches, recentSearches, rememberSearch } from "./recentSearches";
@@ -270,6 +271,7 @@ export function AppShell(props: AppShellProps) {
   }), [props.jobs]);
   const writingMinutes = Math.floor((props.writingSecs ?? 0) / 60);
   const speed = useCrawlSpeed(props.jobs);
+  const pace = useCrawlPace(props.jobs);
   const enabledProviders = props.providers?.filter(p => p.role !== "disabled").length ?? 0;
   // Nothing is tried in offline mode or while all work is paused.
   const lost = props.offlineMode || props.pauseAll ? [] : lostProviders(props.providers);
@@ -525,7 +527,7 @@ export function AppShell(props: AppShellProps) {
           ? `The catalog is busy with one long write, for ${writingMinutes} ${writingMinutes === 1 ? "minute" : "minutes"} so far. The crawl goes on after that.`
           : `${crawl.quietMinutes < RESTART_MINUTES ? `It is started again by itself after ${RESTART_MINUTES} minutes without news.` : "It is started again by itself soon."} What it read is kept.`}</p>
         {props.onRefreshProviders && !writingMinutes && <button type="button" onClick={props.onRefreshProviders}>Refresh providers</button>}</div>}
-      <CrawlSpeedContext.Provider value={speed}>{props.children}</CrawlSpeedContext.Provider>
+      <CrawlSpeedContext.Provider value={speed}><CrawlPaceContext.Provider value={pace}>{props.children}</CrawlPaceContext.Provider></CrawlSpeedContext.Provider>
     </main>
     <KeepPlace scroller={main} open={inspector} />
     {!covered && <JumpButtons scroller={main} watch={section} />}
