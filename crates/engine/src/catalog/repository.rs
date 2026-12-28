@@ -88,6 +88,7 @@ pub struct SqliteCatalog {
     pub(super) aggregates: super::aggregate::Aggregates,
     pub(super) posted_sizes: Arc<super::posted_size::PostedSizes>,
     pub(super) file_index: Arc<super::file_index::FileIndex>,
+    pub(super) post_counts_asked: super::post_counts::Asked,
     pub(super) directory: super::directory_list::DirectoryCache,
     /// Held while something writes a second copy of the whole catalog.
     copying: Mutex<()>,
@@ -892,6 +893,7 @@ impl SqliteCatalog {
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
             posted_sizes: Default::default(),
             file_index: Default::default(),
+            post_counts_asked: Default::default(),
             directory: Default::default(),
             config,
         };

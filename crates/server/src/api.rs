@@ -3456,9 +3456,7 @@ async fn scopes(State(s): State<Arc<AppState>>) -> ApiResult {
 }
 
 async fn provider_stats(State(s): State<Arc<AppState>>) -> ApiResult {
-    Ok(json_ok(
-        json!({"providers":s.catalog.provider_contribution_stats()?}),
-    ))
+    Ok(json_ok(json!(s.catalog.provider_contribution_stats()?)))
 }
 
 async fn delete_search(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {

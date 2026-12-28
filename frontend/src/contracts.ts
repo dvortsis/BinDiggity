@@ -1112,10 +1112,17 @@ export interface ProviderStatsDto {
   role: string;
   max_connections: number;
   epoch_count: number;
-  location_count: number;
+  /** Absent while the posts are counted for the first time. */
+  location_count: number | null;
   unscanned_or_partial_ranges: number;
   unresolved_ranges: number;
   pruned_ranges: number;
+}
+
+export interface ProviderStatsResponse {
+  providers: ProviderStatsDto[];
+  /** How far the first count of the posts is. */
+  counting?: { done: number; total: number } | null;
 }
 
 // ---- Accounts: allowances, bandwidth and provider tests ----
