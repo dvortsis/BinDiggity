@@ -113,6 +113,13 @@ pub fn is_scrambled(name: &str) -> bool {
     letters_in_words(stem) * 5 < stem.len() * 2
 }
 
+/// The random name that the files of one post share. `None` for a name that says something, and
+/// for one that is nothing but an ending, such as `.part01.rar`: any post can have that.
+pub(crate) fn random_stem(name: &str) -> Option<&str> {
+    let stem = stem(name);
+    (is_scrambled(name) && stem.contains(char::is_alphanumeric)).then_some(stem)
+}
+
 /// Whether the name of an NZB leaves open what it is for: a random one, or only numbers and
 /// letters without a word, such as `104.nzb`. Its title is better than that.
 pub(crate) fn is_empty_nzb_name(name: &str) -> bool {
@@ -283,6 +290,17 @@ mod tests {
         ] {
             assert!(!is_scrambled(chosen), "{chosen}");
         }
+    }
+
+    #[test]
+    fn an_ending_alone_is_no_name_that_files_share() {
+        for name in [".part01.rar", ".rar", ".vol00+01.par2", "--.part01.rar"] {
+            assert!(is_scrambled(name), "{name}");
+            assert_eq!(random_stem(name), None, "{name}");
+        }
+        assert_eq!(random_stem("Harbour Walk.part01.rar"), None);
+        let random = "3f2a9c0b7de14f6a8b1c2d3e4f5a6b7c";
+        assert_eq!(random_stem(&format!("{random}.part01.rar")), Some(random));
     }
 
     #[test]

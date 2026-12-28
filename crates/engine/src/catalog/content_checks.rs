@@ -11,7 +11,7 @@ use super::read::content_type;
 use super::repository::persistence;
 use crate::jobs::crawl::classify_subject;
 use crate::unscramble::contents::Format;
-use crate::unscramble::names::{is_empty_nzb_name, is_scrambled, stem};
+use crate::unscramble::names::{is_empty_nzb_name, is_scrambled, random_stem, stem};
 use bindiggity_contracts::{ContentType, ContractError, FileId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -214,11 +214,13 @@ fn look_through(db: &Connection, after: i64, until: i64) -> rusqlite::Result<Win
             }
             let name: Option<String> = row.get(2)?;
             let stage = stage_of_name(kind, name.as_deref());
-            if let Some(name) =
-                name.filter(|name| kind == ContentType::Archives && is_scrambled(name))
-                && titles.exists([stem(&name)])?
+            let posted = (name.as_deref())
+                .filter(|_| kind == ContentType::Archives)
+                .and_then(random_stem);
+            if let Some(posted) = posted
+                && titles.exists([posted])?
             {
-                window.titles.push(stem(&name).to_owned());
+                window.titles.push(posted.to_owned());
             } else if let Some(stage) = stage {
                 let bytes = bytes.unwrap_or(PART_BYTES);
                 window.entries.push(Entry { file, stage, bytes });

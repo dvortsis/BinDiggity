@@ -10,7 +10,9 @@ use super::read::content_type;
 use super::repository::{persistence, publication};
 use super::{SqliteCatalog, content_type_name};
 use crate::unscramble::contents::{Contents, Format};
-use crate::unscramble::names::{Clues, NameSource, better_name, clean_name, is_scrambled, stem};
+use crate::unscramble::names::{
+    Clues, NameSource, better_name, clean_name, is_scrambled, random_stem, stem,
+};
 use bindiggity_contracts::{ContentType, ContractError, FileId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
@@ -301,9 +303,7 @@ impl<'a> Changes<'a> {
             Some(kind) if [ContentType::Unidentified, kind].contains(&before.kind) => Some(kind),
             _ => None,
         };
-        let posted_stem = (before.name.as_deref())
-            .filter(|name| is_scrambled(name))
-            .map(stem);
+        let posted_stem = before.name.as_deref().and_then(random_stem);
         let mut new_name = None;
         if let Some(kind) = kind {
             let proven = self.proven_name(contents).map_err(persistence)?;

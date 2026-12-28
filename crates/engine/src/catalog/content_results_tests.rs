@@ -313,6 +313,40 @@ fn one_volume_names_the_whole_archive() {
 }
 
 #[test]
+fn volumes_with_nothing_but_an_ending_do_not_share_a_title() {
+    let (db, dir) = open("content_endings");
+    store(
+        &db,
+        &[
+            header(1, "\".part01.rar\" yEnc (1/1)", 740_000),
+            header(2, "other post \".part02.rar\" yEnc (1/1)", 740_000),
+        ],
+    );
+    let titled = |file, title| {
+        let found = contents(Format::Rar, Some(title), Volume::Number(file as u64));
+        read(file, found)
+    };
+    db.record_content_checks(&[titled(1, "Trip to Oslo")], DAY, 0)
+        .unwrap();
+    // Neither at once nor when the catalog is gone through again.
+    search_all(&db);
+    while db.content_titles_step(DAY).unwrap().is_some() {}
+    assert_eq!(count(&db, "SELECT count(*) FROM content_titles"), 0);
+    let first = "archives Trip to Oslo.part01.rar rar 1";
+    assert_eq!(files(&db), [first, "archives .part02.rar rar 1"]);
+    // Its own contents still name it.
+    db.record_content_checks(&[titled(2, "Harbour walk")], DAY, 0)
+        .unwrap();
+    assert_eq!(
+        files(&db),
+        [first, "archives Harbour walk.part02.rar rar 1"]
+    );
+    assert_sound(&db);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_repair_file_names_files_that_were_all_posted_under_names_of_their_own() {
     let (db, dir) = open("content_repair");
     let rows: Vec<_> = (1..=3)
