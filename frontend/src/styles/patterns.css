@@ -716,3 +716,13 @@ button.rule-joint:not(:disabled):hover { border-color: var(--accent); color: var
 /* Offered when a search for whole words finds nothing. */
 .search-instead { display: grid; justify-items: center; gap: var(--space-2); }
 .search-instead > p { margin: 0; overflow-wrap: anywhere; }
+
+/* Checks of scrambled files. */
+.content-checks > .job-progress { max-width: 46rem; margin-block: var(--space-2) var(--space-3); }
+.content-state { display: flex; align-items: center; gap: var(--space-2); margin: 0; font-weight: 600; }
+.content-state > svg { flex: none; }
+.content-state[data-state="stalled"] > svg { color: var(--danger); }
+.content-finds > li { display: flex; align-items: flex-start; gap: var(--space-2); padding-block: var(--space-2); }
+.content-finds > li > svg { flex: none; margin-block-start: 3px; color: var(--muted); }
+.content-finds > li > div { min-width: 0; display: grid; justify-items: start; }
+.content-finds > li > div > * { max-width: 100%; overflow-wrap: anywhere; text-align: start; }

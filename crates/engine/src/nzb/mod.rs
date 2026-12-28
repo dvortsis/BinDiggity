@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+pub(crate) mod summary;
+
 /// A 1 TiB post is about 1.4 million articles and a little over 100 MB of NZB.
 pub const MAX_NZB_BYTES: usize = 192 * 1024 * 1024;
 pub const MAX_NZB_FILES: usize = 100_000;

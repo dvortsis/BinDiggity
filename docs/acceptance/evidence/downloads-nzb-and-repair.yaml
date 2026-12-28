@@ -8,6 +8,18 @@ entries:
   - frontend/src/components/Transfers.test.tsx::asks before a match by name only and passes the answer on
   - crates/server/tests/phase5_complete_product_gate.rs::nzb_reconciliation_and_archive_headers
   gap: The proposal does not show how many bytes of the file are already verified on disk.
+- id: CFW-005
+  status: partial
+  tests:
+  - crates/engine/src/unscramble/contents_tests.rs::rar_volumes_say_their_place_and_what_they_hold
+  - crates/engine/src/unscramble/contents_tests.rs::repair_files_list_what_they_protect
+  - crates/engine/src/catalog/content_results_tests.rs::one_volume_names_the_whole_archive
+  - crates/engine/src/catalog/content_results_tests.rs::a_repair_file_names_files_that_were_all_posted_under_names_of_their_own
+  - crates/engine/src/catalog/content_results_tests.rs::files_in_a_set_that_the_user_made_keep_their_type
+  - crates/engine/src/unscramble/checker_tests.rs::saved_files_are_read_from_the_disk_and_a_dead_provider_is_left_alone
+  - crates/server/tests/content_checks_gate.rs::a_file_that_was_saved_under_a_random_name_is_identified_without_a_provider
+  - frontend/src/components/ContentChecks.test.tsx::says in words what a check has brought
+  gap: Names change in the catalog without a preview first, and copies on the disk keep their name.
 - id: CFW-006
   status: met
   tests:

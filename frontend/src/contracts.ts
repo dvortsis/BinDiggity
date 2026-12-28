@@ -391,8 +391,49 @@ export interface FacetQueryResponse {
   job_id?: DecimalId;
 }
 
+/** The order in which files are looked into. */
+export type ContentStage = "saved" | "nzb" | "small" | "repair" | "volume" | "large";
+export type CheckHold = "switched_off" | "paused" | "quiet_hours" | "offline" | "no_provider" | "provider_errors" | "downloads" | "crawl" |
+  "requested_work" | "daily_limit" | "low_disk";
+export interface ContentCheckSettingsDto {
+  /** What the background may download in a day, or `null` for no limit. */
+  daily_bytes: number | null;
+  /** Also the many larger files that nothing is known about. */
+  thorough: boolean;
+}
+export interface ContentCountsDto { checked: number; nzb: number; archives: number; named: number; bytes: number }
+/** A file that was recognised by its contents. */
+export interface ContentFindDto { file_id: DecimalId; found: string; content_type: ContentType; name: string | null; posted_name: string | null }
+/** The search for NZB files and archives among files with random names. */
+export interface ContentChecksDto {
+  enabled: boolean;
+  settings: ContentCheckSettingsDto;
+  /** Why nothing is downloaded at the moment. */
+  hold: CheckHold | null;
+  working: boolean;
+  /** The search for files that are worth a look. `done` goes from 0 to 1. */
+  search: { finished: boolean; done: number };
+  /** `left_out` are in newsgroups where checks have found nothing. */
+  stages: Record<ContentStage, { waiting: number; waiting_bytes: number; checked: number; found: number; left_out: number; left_out_groups: number }>;
+  waiting: number;
+  waiting_bytes: number;
+  today: ContentCountsDto;
+  total: ContentCountsDto;
+  recent: ContentFindDto[];
+}
+export interface ContentFactsDto {
+  /** `null` when the name came to light through another file of the post. */
+  found: string | null;
+  renamed: boolean;
+  posted_name: string | null;
+  source: string | null;
+  details: { title: string | null; category: string | null; has_password: boolean; files: number | null; bytes: number | null } | null;
+  checked_at_utc: number;
+}
+export type CheckResultDto = Record<"checked" | "nzb" | "archives" | "named" | "photos" | "videos" | "pieces" | "unknown" | "missing" | "unreadable" | "blocked" | "kept" | "failed", number>;
+
 export type WorkKind = "count_delete" | "count_block" | "count_prune" | "count_group" | "delete_files" | "delete_copies" |
-  "delete_downloads" | "delete_blocked_copies" | "remove_group" | "queue_downloads" | "prune" | "check_catalog" | "back_up_settings" | "back_up_catalog";
+  "delete_downloads" | "delete_blocked_copies" | "remove_group" | "queue_downloads" | "identify_files" | "prune" | "check_catalog" | "back_up_settings" | "back_up_catalog";
 /** Something long that the server does by itself, while the page goes on. */
 export interface WorkDto {
   id: DecimalId;

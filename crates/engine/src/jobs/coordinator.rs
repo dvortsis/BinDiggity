@@ -13,7 +13,7 @@ pub(crate) const PROFILE_KEY: &str = "resource_profile";
 const MAX_EVIDENCE_ROWS: usize = 200;
 
 /// Switch keys seeded by the migrations; anything else is rejected.
-pub const KNOWN_SWITCHES: [&str; 11] = [
+pub const KNOWN_SWITCHES: [&str; 12] = [
     "offline_mode",
     "pause_all",
     "optional_automation",
@@ -25,6 +25,7 @@ pub const KNOWN_SWITCHES: [&str; 11] = [
     "auto_backup_cleanup",
     "auto_delete_on_block",
     "auto_extract",
+    "auto_identify",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

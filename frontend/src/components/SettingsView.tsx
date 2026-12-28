@@ -6,6 +6,7 @@ import { AccountsPanel } from "./AccountsPanel";
 import { BrowsingSettings } from "./BrowsingSettings";
 import type { ClickActions } from "./clickActions";
 import type { DefaultViews } from "./views";
+import { ContentChecksSettings, IDENTIFY_SWITCH } from "./ContentChecks";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { RefreshIcon } from "./Icons";
 import { PlaybackPanel } from "./PlaybackPanel";
@@ -133,11 +134,11 @@ function SwitchRow({ item, disabled, onSwitch }: { item: AutomationSwitchDto; di
 }
 
 type Switches = ReturnType<typeof useResource<{switches: AutomationSwitchDto[]}>>;
-/** These have their own controls: backups under Storage, Pause all beside the other pauses, and automatic refresh with its settings. */
-const SHOWN_ELSEWHERE = ["auto_crawl", "pause_all", "auto_backup", "auto_backup_full", "auto_backup_cleanup"];
-function Automation({ client, providers, switches, pendingSwitch, onSwitch, setTab, onGroups }: {
+/** These have their own controls: backups under Storage, Pause all beside the other pauses, and automatic refresh and the checks of scrambled files with their settings. */
+const SHOWN_ELSEWHERE = ["auto_crawl", IDENTIFY_SWITCH, "pause_all", "auto_backup", "auto_backup_full", "auto_backup_cleanup"];
+function Automation({ client, providers, switches, pendingSwitch, onSwitch, setTab, onGroups, onJobs }: {
   client: ApiClient; providers: Providers; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
-  setTab: (tab: SettingsTab) => void; onGroups: () => void;
+  setTab: (tab: SettingsTab) => void; onGroups: () => void; onJobs?: () => void;
 }) {
   const profile = useResource(async () => {
     const result = await client.getProfileSettings();
@@ -159,6 +160,7 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch, setT
       {master && row(master)}{dependents.length > 0 && <li className="switch-dependents" data-off={master && !master.enabled || undefined}>
         <ul className="member-list" aria-label="Automatic work">{dependents.map(row)}</ul></li>}</ul>}
     <p className="panel-footer muted">Automatic backups are set up under <button type="button" className="link-button" onClick={() => setTab("Storage")}>Storage</button>.</p></section>
+    {typeof client.getContentChecks === "function" && <ContentChecksSettings client={client} item={rows.get(IDENTIFY_SWITCH)} off={pendingSwitch !== null} onSwitch={onSwitch} onJobs={onJobs} />}
     <PlaybackPanel client={client}/>
     <section className="panel"><h2>Resource profile</h2>
     <ReadStatus {...profile} loading={!profile.data && !profile.error} retry={profile.refresh} />
@@ -221,6 +223,8 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
 interface SettingsProps extends AppearanceProps {
   /** Opens the newsgroups, where each has its own settings. */
   onGroups: () => void;
+  /** Opens the page with the progress of the checks of scrambled files. */
+  onJobs?: () => void;
   clicks: ClickActions;
   onClicksChange: (clicks: ClickActions) => void;
   views: DefaultViews;

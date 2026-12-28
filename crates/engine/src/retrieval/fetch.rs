@@ -143,6 +143,73 @@ pub(super) async fn fetch_segment(
     pools: &[Pool],
     message_id: &str,
 ) -> Result<Decoded, SegmentError> {
+    fetch_as(pools, message_id, decode_body).await
+}
+
+/// The start of a file, from the article that has its first part.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FileStart {
+    /// The name that the article gives the file.
+    pub name: Option<String>,
+    /// Where in the file `data` begins. An article from the middle of a file has another place.
+    pub offset: u64,
+    pub file_bytes: u64,
+    pub data: Vec<u8>,
+    /// What was fetched for it.
+    pub wire_bytes: u64,
+}
+
+fn decode_file_start(body: &[u8]) -> Result<FileStart, SegmentError> {
+    let wire_bytes = body.len() as u64;
+    // Some post the text of an NZB as the message itself.
+    if !is_yenc(body) && crate::nzb::summary::is_nzb(body) {
+        return Ok(FileStart {
+            name: None,
+            offset: 0,
+            file_bytes: wire_bytes,
+            data: body.to_vec(),
+            wire_bytes,
+        });
+    }
+    let text = |name: Vec<u8>| String::from_utf8_lossy(&name).into_owned();
+    Ok(match decode_body(body)? {
+        Decoded::Yenc(part, data) => FileStart {
+            name: Some(text(part.name)),
+            offset: part.range.start,
+            file_bytes: part.file_size,
+            data,
+            wire_bytes,
+        },
+        Decoded::Uu(part) => FileStart {
+            // Only the first part of an encoded file names it.
+            offset: u64::from(part.name.is_none()),
+            name: part.name.map(text),
+            file_bytes: if part.ended {
+                part.data.len() as u64
+            } else {
+                u64::MAX
+            },
+            data: part.data,
+            wire_bytes,
+        },
+    })
+}
+
+/// Fetches the start of a file, whatever the file is.
+pub(crate) async fn fetch_file_start(
+    pools: &[Pool],
+    message_id: &str,
+) -> Result<FileStart, FailureClass> {
+    fetch_as(pools, message_id, decode_file_start)
+        .await
+        .map_err(|err| err.class)
+}
+
+async fn fetch_as<T: Send + 'static>(
+    pools: &[Pool],
+    message_id: &str,
+    decode: fn(&[u8]) -> Result<T, SegmentError>,
+) -> Result<T, SegmentError> {
     let mut last = None;
     for pool in &reachable_first(pools) {
         for _ in 0..ATTEMPTS_PER_POOL {
@@ -172,7 +239,7 @@ pub(super) async fn fetch_segment(
                 (Ok(()), None) => Err(NntpError::Protocol),
             };
             let err = match outcome {
-                Ok(body) => match blocking(move || decode_body(&body)).await? {
+                Ok(body) => match blocking(move || decode(&body)).await? {
                     Ok(decoded) => return Ok(decoded),
                     Err(err) => err,
                 },

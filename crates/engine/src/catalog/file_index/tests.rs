@@ -563,7 +563,7 @@ fn a_catalog_of_the_version_before_keeps_its_lists() {
     let cat = SqliteCatalog::open(&dir).unwrap();
     assert_eq!(
         count(&cat, "SELECT max(version) FROM schema_migrations"),
-        24
+        25
     );
     let files = count(&fx.catalog, "SELECT count(*) FROM files");
     assert_eq!(count(&cat, "SELECT count(*) FROM files"), files);

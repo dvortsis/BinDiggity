@@ -74,6 +74,8 @@ pub struct AppState {
     pub(crate) compact: crate::compact_api::CompactState,
     /// What goes on in the background because it can take long.
     pub works: crate::work::Works,
+    /// Looks into scrambled files to find out what they are.
+    pub content: Arc<bindiggity_engine::unscramble::ContentChecker>,
     pub(crate) storage_sizes: crate::storage_sizes::StorageSizes,
     /// Present where the browser runs on the computer that has the files.
     pub(crate) file_opener: std::sync::OnceLock<Arc<dyn crate::saved_files_api::FileOpener>>,
@@ -119,6 +121,10 @@ impl AppState {
                 media_coordinator.clone(),
                 state.clone(),
             ),
+            content: Arc::new(bindiggity_engine::unscramble::ContentChecker::new(
+                catalog.clone(),
+                media_coordinator.clone(),
+            )),
             catalog,
             auth,
             events,
@@ -553,6 +559,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(crate::passwords_api::router())
         .merge(crate::saved_files_api::router())
         .merge(crate::about_api::router())
+        .merge(crate::content_api::routes())
         .merge(crate::thumbnail_api::router())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
@@ -3719,6 +3726,7 @@ async fn update_switch(
     if previous != switch.enabled {
         s.events.publish("automation_updated", json!(switch));
         s.jobs_runner.notify();
+        s.content.wake();
     }
     Ok(json_ok(json!({"switch":switch})))
 }

@@ -1,7 +1,8 @@
 import { useEffect, type ReactNode } from "react";
-import { errorText } from "../api";
+import { errorText, type ApiClient } from "../api";
 import type { DecimalId, ListJobDto, WorkDto } from "../contracts";
 import { WORK_LABELS, isBackup, workName, workProgress, workResult, type useBackgroundWork } from "./backgroundWork";
+import { ContentChecksPanel } from "./ContentChecks";
 import { relativeAge, useOperation } from "./FileDetails";
 import { formatUtc, plural } from "./format";
 import { AlertIcon, ArchiveIcon, CheckIcon, CloseIcon, FileIcon, ImageIcon, LayersIcon, ListIcon, NzbIcon, PreviewIcon, RefreshIcon, SettingsIcon, VideoIcon, ZapIcon } from "./Icons";
@@ -59,8 +60,12 @@ const Head = ({ title, count, children }: { title: string; count: number; childr
   <li className="download-section"><h2>{title} <span className="tab-count">{count.toLocaleString()}</span></h2>{children && <div className="row-inline">{children}</div>}</li>;
 
 /** The long lists that are being made, wait or have ended, and the other long work of the app. */
-export function JobsView({ work, onOpen, onStatus }: {
+export function JobsView({ work, client, onOpen, onOpenFile, onSettings, onStatus }: {
   work: Pick<ReturnType<typeof useBackgroundWork>, "works" | "stop" | "dismiss">;
+  client?: ApiClient;
+  /** Shows a file that a check has recognised. */
+  onOpenFile?: (id: DecimalId) => void;
+  onSettings?: () => void;
   /** Shows the list of a job on its page. */
   onOpen: (job: ListJobDto) => Promise<void>; onStatus: (text: string) => void;
 }) {
@@ -83,6 +88,7 @@ export function JobsView({ work, onOpen, onStatus }: {
         {ended.map(job => <JobRow key={job.id} job={job} first={false} onOpen={onOpen} />)}</ul>}
       {now && !now.jobs.length && <p className="empty-note">No list is being made. Sorting, grouping or counting a large newsgroup shows up here while it runs, and you can go on with something else.</p>}
     </section>
+    {client && typeof client.getContentChecks === "function" && <ContentChecksPanel client={client} onSettings={onSettings} onOpenFile={onOpenFile} />}
     {works.length > 0 && <section className="panel" aria-label="Other work"><ul className="job-list download-list work-list"><Head title="Other work" count={works.length} />
       {works.map(one => <WorkRow key={one.id} work={one} dismiss={dismiss} stop={id => stop(id).catch(err => { throw new Error(errorText(err, "Could not stop it.")); })} />)}</ul></section>}
   </div>;
