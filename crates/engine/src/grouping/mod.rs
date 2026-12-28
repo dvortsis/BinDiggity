@@ -1,8 +1,8 @@
 //! Deterministic grouping from direct, shared evidence. Each accepted set
 //! comes from one bounded block. Members never bridge two evidence keys.
 
-mod subject;
 mod set_number;
+mod subject;
 pub use set_number::set_number;
 
 pub use subject::{file_pattern, shared_names, subject_pattern, subject_start, subject_title};

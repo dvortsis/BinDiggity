@@ -592,8 +592,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     setListStart(start => start && { ...start, path: undefined });
   }
   function navigate(next: WorkspaceSection) {
-    if (next === "queue") next = "downloads";
-    if (next === "downloads") setTransferTab("Downloads");
+    if (next === "queue") {
+      next = "downloads";
+      setTransferTab("Downloads");
+    }
     leave(next);
     const library = LIBRARY_SECTIONS[next];
     if (library && library !== query.ast.content_type) changeQuery({ ...query, branch: null, ast: { ...query.ast, content_type: library } });
@@ -607,7 +609,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   }
   useEffect(() => {
     function followHash() {
-      if (/^#(queue|downloads)$/.test(window.location.hash)) navigate("downloads");
+      if (window.location.hash === "#queue") navigate("queue");
+      else if (window.location.hash === "#downloads") navigate("downloads");
     }
     window.addEventListener("hashchange", followHash);
     return () => window.removeEventListener("hashchange", followHash);
