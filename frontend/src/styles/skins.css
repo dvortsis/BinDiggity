@@ -206,26 +206,29 @@
   --rail-active-bg: #F5BE5A; --rail-active-text: #211B0E; --rail-active-shadow: inset 4px 0 0 #E8572A;
   --canvas-radius: 0px;
   --heading-weight: 800;
-  --cassette: linear-gradient(115deg, transparent 0 22%, #E8572A 22% 36%, #F5A623 36% 50%, #F5D547 50% 64%, #2EC4B6 64% 78%, transparent 78%);
+  /* One band of stripes across the whole window. The top bar, the banner on Home and the bottom bar are openings to it: `fixed` ties the
+     picture to the window, so that the lines run on from one to the next at any size, also while the page scrolls. It is as wide as the
+     window is high times the tangent of its slope, plus the band itself. */
+  --band: 184px; --band-end: 292px;
+  --stripe: calc(var(--band) * .2415);
+  --cassette: linear-gradient(105deg, transparent calc(50% - 2 * var(--stripe)), #E8572A 0 calc(50% - var(--stripe)), #F5A623 0 50%, #F5D547 0 calc(50% + var(--stripe)), #2EC4B6 0 calc(50% + 2 * var(--stripe)), transparent 0)
+    right var(--band-end) top 0 / calc(100vh * .26795 + var(--band)) 100vh no-repeat fixed;
 }
 :root[data-skin="retro-futuristic"] .top-bar {
   position: relative; isolation: isolate; border-block-end: 4px solid transparent;
   border-image: repeating-linear-gradient(90deg, #F5BE5A 0 18px, #14181A 18px 22px) 4;
 }
 :root[data-skin="retro-futuristic"] .top-bar > :not([popover]) { position: relative; z-index: 1; }
-:root[data-skin="retro-futuristic"] .top-bar::before {
-  content: ""; position: absolute; inset: 0 0 0 auto; width: 150px; z-index: 0; pointer-events: none; background: var(--cassette); opacity: .9;
+/* Each covers the band where it stands, so that nothing has stripes behind its words. */
+:root[data-skin="retro-futuristic"] .top-bar::before, :root[data-skin="retro-futuristic"] .status-footer::after {
+  content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none; background: var(--cassette);
 }
-/* With room for the widgets they stand in the gap beside them, or behind the search field where there is no gap. */
-@media (width >= 1100px) {
-  :root[data-skin="retro-futuristic"] .top-bar::before { content: none; }
-  :root[data-skin="retro-futuristic"] .top-bar > .status-widgets { z-index: auto; }
-  :root[data-skin="retro-futuristic"] .status-widgets::before {
-    content: ""; position: absolute; z-index: -1; inset-inline-end: calc(100% + 24px); inset-block-start: 50%; width: 220px; height: var(--header-height);
-    translate: 0 -50%; pointer-events: none; background: var(--cassette); opacity: .9;
-  }
+:root[data-skin="retro-futuristic"] :is(.status-widget, .session-button, .top-bar > .icon-button):not(:hover) { background: var(--chrome-bg); }
+/* In a wide window the widgets stand beside the search field, and leave the band its place before the session. */
+@media (width >= 1800px) {
+  :root[data-skin="retro-futuristic"] .status-widgets { margin-inline: 0 auto; }
+  :root[data-skin="retro-futuristic"] .top-bar > .session-button { margin-inline-start: 216px; }
 }
-:root[data-skin="retro-futuristic"] .top-bar > .icon-button, :root[data-skin="retro-futuristic"] .session-button { background: rgb(20 24 26 / 70%); }
 :root[data-skin="retro-futuristic"] .brand-logo-default { display: none; }
 :root[data-skin="retro-futuristic"] .brand-logo-retro { display: block; }
 :root[data-skin="retro-futuristic"] .status-widget { font-family: var(--font-mono); }
@@ -270,10 +273,21 @@
 :root[data-skin="retro-futuristic"] .progress:is([data-state="active"], [data-state="waiting"], [data-state="stopped"], [data-state="done"]) > .progress-fill { mask: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 8px); }
 :root[data-skin="retro-futuristic"] .status-footer { position: relative; border-block-start: 2px solid #3A4440; }
 :root[data-skin="retro-futuristic"] .footer-item { font-size: .8rem; }
-/* Narrower footers need the whole width for their text. */
-@media (min-width: 1600px) {
-  :root[data-skin="retro-futuristic"] .status-footer { padding-inline-end: 150px; }
-  :root[data-skin="retro-futuristic"] .status-footer::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 130px; background: var(--cassette); pointer-events: none; }
+:root[data-skin="retro-futuristic"] .status-footer { isolation: isolate; }
+:root[data-skin="retro-futuristic"] .status-footer > * { position: relative; z-index: 1; background: var(--footer-bg); }
+/* The words stand on the left and the switches at the end, so that the band has the room between them. */
+@media (width >= 1200px) {
+  :root[data-skin="retro-futuristic"] .status-footer { padding-block: 0; }
+  :root[data-skin="retro-futuristic"] .status-footer > * { display: flex; align-items: center; align-self: stretch; padding-block: 2px; }
+  :root[data-skin="retro-futuristic"] .status-footer > .footer-switches { order: 1; margin-inline-start: auto; }
+  :root[data-skin="retro-futuristic"] .status-footer > .footer-status { flex: 0 1 auto; }
+  /* Its end is as slanted as the band. */
+  :root[data-skin="retro-futuristic"] .footer-summary { padding-inline-end: 18px; clip-path: polygon(0 0, 100% 0, calc(100% - 10px) 100%, 0 100%); }
+}
+/* Two lines of words leave no room. */
+@media (width < 1200px) {
+  :root[data-skin="retro-futuristic"] { --band-end: 212px; }
+  :root[data-skin="retro-futuristic"] .status-footer::after { content: none; }
 }
 
 /* ============ Futuristic: glass over deep space ============ */
@@ -460,9 +474,6 @@
 :root[data-skin="retro-90s"][data-scheme="light"] .status-widget[data-state="ok"] .status-icon { background: #1f9d55; box-shadow: none; }
 
 :root[data-skin="retro-futuristic"][data-scheme="light"] .top-bar { border-image: repeating-linear-gradient(90deg, #E8A02A 0 18px, var(--border) 18px 22px) 4; }
-:root[data-skin="retro-futuristic"][data-scheme="light"] .top-bar > .icon-button, :root[data-skin="retro-futuristic"][data-scheme="light"] .session-button {
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-}
 :root[data-skin="retro-futuristic"][data-scheme="light"] .status-widget strong { color: var(--accent); }
 
 :root[data-skin="futuristic"][data-scheme="light"] .top-bar {

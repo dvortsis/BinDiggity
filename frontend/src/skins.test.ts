@@ -198,6 +198,14 @@ it("fills the whole top bar of '90s Retro", () => {
   expect(css).not.toMatch(/data-skin="retro-90s"\][^{]*\.top-bar::before \{[^}]*\bwidth:/);
 });
 
+it("draws the stripes of Retro-Futuristic as one band through the top bar, the banner and the bottom bar", () => {
+  const css = (name: string) => readFileSync(resolve(__dirname, "styles", name), "utf8");
+  // Tied to the window, so that each of them shows its part of the same picture.
+  expect(css("skins.css")).toMatch(/--cassette: linear-gradient\([^;]* fixed;/);
+  expect(css("skins.css")).toMatch(/\.top-bar::before, [^{]*\.status-footer::after \{[^}]*inset: 0;[^}]*background: var\(--cassette\);/);
+  expect(css("home.css")).toMatch(/retro-futuristic"\] \.home-hero::before \{[^}]*inset: 0; background: var\(--cassette\);/);
+});
+
 it("shows the version that the server has", () => {
   const root = resolve(__dirname, "../..");
   const server = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version = "(.+)"$/m)![1];

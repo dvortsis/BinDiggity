@@ -54,19 +54,21 @@
   background: repeating-linear-gradient(0deg, transparent 0 3px, color-mix(in srgb, var(--text) 4%, transparent) 3px 4px), var(--surface);
 }
 :root[data-skin="retro-futuristic"] .home-hero::before {
-  content: ""; position: absolute; z-index: -1; inset: 0 clamp(2rem, 6vw, 8rem) 0 auto; width: 26rem; max-width: 60%;
-  background: linear-gradient(115deg, transparent 0 26%, #E8572A 26% 38%, #F5A623 38% 50%, #F5D547 50% 62%, #2EC4B6 62% 74%, transparent 74%);
+  content: ""; position: absolute; z-index: -1; inset: 0; background: var(--cassette);
 }
 :root[data-skin="retro-futuristic"] .home-hero::after {
   content: ""; position: absolute; inset: 0 0 auto auto; width: 16px; height: 16px; background: var(--border); clip-path: polygon(0 0, 100% 0, 100% 100%);
 }
 :root[data-skin="retro-futuristic"] .home-hero h2 { font-size: clamp(1.25rem, 2.2vw, 1.75rem); text-transform: uppercase; letter-spacing: .05em; }
-:root[data-skin="retro-futuristic"] .hero-art { filter: drop-shadow(5px 5px 0 color-mix(in srgb, var(--text) 22%, transparent)); }
+:root[data-skin="retro-futuristic"] .home-hero { column-gap: 6.75rem; }
+:root[data-skin="retro-futuristic"] .hero-art { margin-inline-end: 2rem; filter: drop-shadow(5px 5px 0 color-mix(in srgb, var(--text) 22%, transparent)); }
+@media (width >= 1200px) { :root[data-skin="retro-futuristic"] .hero-art { margin-inline-end: 7rem; } }
 
 @container canvas (width < 48rem) {
   :root[data-skin="retro-90s"] .home-hero::before { inset-inline-end: calc(50% - 6.75rem); transform: scale(.8); transform-origin: 50% 100%; }
   /* Below the words, never behind them. */
-  :root[data-skin="retro-futuristic"] .home-hero::before { inset: auto auto 0 50%; width: 22rem; max-width: 100%; height: 9.5rem; translate: -50% 0; }
+  :root[data-skin="retro-futuristic"] .home-hero::before { inset: auto auto 0 50%; width: 22rem; max-width: 100%; height: 9.5rem; translate: -50% 0; background-attachment: scroll; background-position: 50% 0; background-size: 100% 100%; }
+  :root[data-skin="retro-futuristic"] .hero-art { margin-inline-end: 0; }
 }
 
 /* Futuristic: tinted glass with a rim of light. */
