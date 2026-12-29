@@ -1993,7 +1993,23 @@ async fn delete_provider(State(state): State<Arc<AppState>>, Path(id): Path<Stri
     let outcome = state.catalog.delete_provider_endpoint(id);
     state.reload_provider_pools_locked(&mut runtime)?;
     let status = match outcome? {
-        ProviderDeleteOutcome::Deleted => "deleted",
+        ProviderDeleteOutcome::Deleted => {
+            if state
+                .qol
+                .read()
+                .unwrap()
+                .provider_routing
+                .overrides
+                .contains_key(&id.get())
+            {
+                let mut next = state.qol.read().unwrap().clone();
+                next.provider_routing.overrides.remove(&id.get());
+                if let Ok(saved) = bindiggity_engine::qol::save(&state.catalog, next) {
+                    crate::qol_api::install(&state, saved);
+                }
+            }
+            "deleted"
+        }
         ProviderDeleteOutcome::DisabledInUse => "disabled_in_use",
         ProviderDeleteOutcome::NotFound => {
             return Err(ApiError::Missing("provider endpoint not found"));
@@ -2557,15 +2573,26 @@ async fn set_members_handler(
         });
     match page {
         Ok((rows, posted)) => {
-            let volume_gaps = if state.qol.read().unwrap().volume_gap_detection.enabled {
-                let names: Vec<_> = rows
-                    .iter()
-                    .filter_map(|(_, f)| f.display_filename.as_deref())
-                    .collect();
-                grouping::detect_volume_gaps(&names)
-            } else {
-                None
-            };
+            let volume_gaps =
+                if query.offset == 0 && state.qol.read().unwrap().volume_gap_detection.enabled {
+                    let full_rows;
+                    let source = if query.limit.is_some_and(|lim| rows.len() >= lim) {
+                        full_rows = state
+                            .catalog
+                            .eligible_members(set_id, ct, 0, Some(2001))
+                            .unwrap_or_default();
+                        &full_rows
+                    } else {
+                        &rows
+                    };
+                    let refs: Vec<&str> = source
+                        .iter()
+                        .filter_map(|(_, f)| f.display_filename.as_deref())
+                        .collect();
+                    grouping::detect_volume_gaps(&refs)
+                } else {
+                    None
+                };
             let members: Vec<Value> = rows
                 .into_iter()
                 .map(|(m, f)| {

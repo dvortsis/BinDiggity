@@ -432,15 +432,20 @@ fn par2_names_scrambled_media_in_both_orders_only_when_enabled() {
             if enabled { 2 } else { 0 }
         );
         let mut list = contents(Format::Par2, Some("Oslo"), Volume::Whole);
-        list.protects = ["Harbour.jpg", "Harbour.MKV", "Map.png", "Different.png"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| Protected {
-                head_md5: [i as u8 + 1; 16],
-                bytes: 80_000,
-                name: name.into(),
-            })
-            .collect();
+        list.protects = [
+            ("Harbour.jpg", 80_000),
+            ("Harbour.MKV", 80_000),
+            ("Map.png", 70_000),
+            ("Different.png", 50_000),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, bytes))| Protected {
+            head_md5: [i as u8 + 1; 16],
+            bytes,
+            name: name.into(),
+        })
+        .collect();
         record(&[read(5, list)]);
         let changes = record(&[media(2, Format::Video), media(4, Format::Photo)]);
         assert_eq!(changes.archives, 0);

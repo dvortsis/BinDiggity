@@ -121,6 +121,7 @@ pub struct Candidate {
     pub message_id: Option<String>,
     /// About how much has to be fetched.
     pub bytes: u64,
+    pub post_date_utc: Option<i64>,
 }
 
 fn progress(db: &Connection) -> Result<Option<Progress>, ContractError> {
@@ -400,6 +401,7 @@ fn candidate(row: &Row<'_>) -> rusqlite::Result<Candidate> {
         stage: row.get::<_, Option<i64>>(1)?.and_then(Stage::of),
         message_id: row.get(2)?,
         bytes: row.get::<_, Option<i64>>(3)?.unwrap_or(0).unsigned_abs(),
+        post_date_utc: row.get(4)?,
     })
 }
 
@@ -498,7 +500,8 @@ impl SqliteCatalog {
                 let groups = groups_of(db, stage).map_err(persistence)?;
                 let mut next = db
                     .prepare(
-                        "SELECT q.file_id,q.stage,a.message_id,q.bytes FROM content_queue q
+                        "SELECT q.file_id,q.stage,a.message_id,q.bytes,f.post_date_utc FROM content_queue q
+                         JOIN files f ON f.file_id=q.file_id
                          LEFT JOIN file_segments s ON s.file_id=q.file_id AND s.variant_id=1 AND s.part_number=1
                          LEFT JOIN articles a ON a.article_id=s.article_id
                          WHERE q.stage=?1 AND q.group_id=?2 ORDER BY q.file_id DESC LIMIT ?3",
@@ -559,7 +562,7 @@ impl SqliteCatalog {
         self.with_reader(|db| {
             let mut find = db
                 .prepare(
-                    "SELECT f.file_id,q.stage,a.message_id,coalesce(a.declared_bytes,f.known_bytes,?2)
+                    "SELECT f.file_id,q.stage,a.message_id,coalesce(a.declared_bytes,f.known_bytes,?2),f.post_date_utc
                      FROM files f LEFT JOIN content_queue q ON q.file_id=f.file_id
                      LEFT JOIN file_segments s ON s.file_id=f.file_id AND s.variant_id=1 AND s.part_number=1
                      LEFT JOIN articles a ON a.article_id=s.article_id WHERE f.file_id=?1",

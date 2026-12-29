@@ -13,7 +13,7 @@ import { AboutView, readAbout } from "./components/AboutView";
 import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
 import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery, type ListStart } from "./components/BrowseView";
-import { catalogQuery, clutterFilter } from "./components/clutter";
+import { catalogQuery, clutterFilter, stripClutter } from "./components/clutter";
 import { useUsenetSettings } from "./components/UsenetSettings";
 import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
@@ -707,10 +707,14 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (version !== jumpRequest.current || !mounted.current) return;
     const { view, content_type } = job.about, type = content_type ?? query.ast.content_type;
     const within = (request.within ?? []).map(part => ({ ...part, label: groupValueLabel(part.key, part.value, part.value ?? "Unknown") }));
-    const next: BrowseQuery = "ast" in request ? { ast: { ...request.ast, page_size: pageSize }, phrase: request.search_phrase ?? "", branch: request.branch, levels: request.levels, within }
-      : { ast: { ...buildDefaultQueryAst(type), scope: request.scope, member_selector: request.member_selector ?? null, hide_known_incomplete: !!request.hide_known_incomplete, evaluated_at_utc_secs: request.evaluated_at_utc_secs,
+    const rawMax = "max_crosspost_groups" in request && typeof request.max_crosspost_groups === "number" ? request.max_crosspost_groups : undefined;
+    const rawSelector = "ast" in request ? request.ast.member_selector : request.member_selector ?? null;
+    const stripped = stripClutter(rawSelector, rawMax);
+    const next: BrowseQuery = "ast" in request ? { ast: { ...request.ast, member_selector: stripped.selector, page_size: pageSize }, phrase: request.search_phrase ?? "", branch: request.branch, levels: request.levels, within, clutter: stripped.clutter }
+      : { ast: { ...buildDefaultQueryAst(type), scope: request.scope, member_selector: stripped.selector, hide_known_incomplete: !!request.hide_known_incomplete, evaluated_at_utc_secs: request.evaluated_at_utc_secs,
         timezone_offset_secs: request.timezone_offset_secs, page_size: pageSize, ...("leaf_sort_keys" in request && { sort_keys: request.leaf_sort_keys }) },
-        phrase: request.search_phrase ?? "", branch: null, levels: query.levels, within };
+        phrase: request.search_phrase ?? "", branch: null, levels: query.levels, within, clutter: stripped.clutter };
+    if (hygiene?.enabled) setSkipClutter(!stripped.clutter);
     if (view === "threaded" && "levels" in request) threadPreferences.onThreadLevelsChange(request.levels!);
     changeQuery(next);
     borrowPresentation(type, view === "threaded" ? "threaded" : view !== "counts" && views[type] === "threaded" ? "details" : undefined);

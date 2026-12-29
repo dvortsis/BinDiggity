@@ -201,7 +201,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
       for (let limit = FIRST_MEMBERS; current; limit = MORE_MEMBERS) {
         const { members, volume_gaps } = await client.listSetMembers(id, set.content_type, { offset: all.length, limit });
         if (!current) return;
-        if (volume_gaps?.has_gaps) setGaps(previous => [...previous, ...volume_gaps.gaps]);
+        if (all.length === 0) setGaps(volume_gaps?.has_gaps ? volume_gaps.gaps : []);
         const known = new Set(all.map(m => m.membership_id));
         all = [...all, ...members.filter(m => !known.has(m.membership_id))];
         setMembers(all);

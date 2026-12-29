@@ -437,6 +437,7 @@ impl<'a> JobStore<'a> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
+        let busy_set: std::collections::HashSet<JobId> = busy.iter().copied().collect();
         let mut names: Vec<_> = kinds
             .unwrap_or_default()
             .iter()
@@ -451,10 +452,6 @@ impl<'a> JobStore<'a> {
                 vec!["?"; names.len()].join(",")
             ));
         }
-        if !busy.is_empty() {
-            let ids: Vec<_> = busy.iter().map(|id| id.get().to_string()).collect();
-            sql.push_str(&format!(" AND job_id NOT IN ({})", ids.join(",")));
-        }
         // Only the first eligible crawl competes against other kinds on its own priority.
         if kinds.is_none_or(|k| k.contains(&JobKind::HeaderCrawl)) {
             let (first, _) = group_crawl::first_in_order(&tx, busy, places)?;
@@ -464,11 +461,31 @@ impl<'a> JobStore<'a> {
             }
             sql.push(')');
         }
-        sql.push_str(&format!(" ORDER BY {} LIMIT 1", queue::QUEUE_ORDER));
-        let next: Option<i64> = tx
-            .query_row(&sql, rusqlite::params_from_iter(names), |row| row.get(0))
-            .optional()
-            .map_err(persistence)?;
+        sql.push_str(&format!(
+            " ORDER BY {} LIMIT 64 OFFSET ?",
+            queue::QUEUE_ORDER
+        ));
+        let mut stmt = tx.prepare(&sql).map_err(persistence)?;
+        let mut offset: i64 = 0;
+        let next: Option<i64> = loop {
+            let mut params: Vec<rusqlite::types::Value> = names
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).to_owned()))
+                .collect();
+            params.push(rusqlite::types::Value::Integer(offset));
+            let batch: Vec<i64> = stmt
+                .query_map(rusqlite::params_from_iter(params), |row| row.get(0))
+                .and_then(Iterator::collect)
+                .map_err(persistence)?;
+            if let Some(&id) = batch.iter().find(|&&id| !busy_set.contains(&JobId(id))) {
+                break Some(id);
+            }
+            if batch.len() < 64 {
+                break None;
+            }
+            offset = offset.saturating_add(64);
+        };
+        drop(stmt);
         let Some(job_id) = next else {
             return Ok(None);
         };

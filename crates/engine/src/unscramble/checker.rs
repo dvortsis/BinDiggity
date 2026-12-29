@@ -417,7 +417,20 @@ impl ContentChecker {
             return Ok((candidate, outcome, 0));
         }
         let _active = Active::new(&self.active);
-        let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_file_start(pools, &id)).await;
+        let mut routed;
+        let fetch_pools =
+            if pools.len() > 1 && pools.iter().any(|p| p.max_retention_days().is_some()) {
+                routed = pools.to_vec();
+                crate::nntp::filter_post_age(
+                    &mut routed,
+                    candidate.post_date_utc,
+                    jiff::Timestamp::now().as_second(),
+                );
+                &routed[..]
+            } else {
+                pools
+            };
+        let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_file_start(fetch_pools, &id)).await;
         let (outcome, bytes) = outcome_of(fetched.unwrap_or(Err(FailureClass::TransientRemote)));
         Ok((candidate, outcome, bytes))
     }

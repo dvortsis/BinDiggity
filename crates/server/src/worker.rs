@@ -681,6 +681,11 @@ impl JobRunner {
     }
 
     fn signal_committed_cancellations(&self, jobs: &[JobId]) {
+        let mut waits = self.waits();
+        for &id in jobs {
+            waits.forget(id);
+        }
+        drop(waits);
         for &id in jobs {
             self.signal_cancel(id);
             self.events
@@ -986,6 +991,9 @@ impl JobRunner {
             pause = (pause * 2).min(Duration::from_secs(30));
         };
         if let Some(state) = state {
+            if state != JobState::Running {
+                self.waits().forget(id);
+            }
             self.events
                 .publish("job_updated", json!({"job_id":id, "state":state}));
         }
@@ -1492,7 +1500,10 @@ impl JobRunner {
                     return Ok(());
                 }
                 tracing::warn!(job_id = %id, kind = ?job.kind, class = ?class, error = %failure_text::for_log(&err), "job failed");
-                transient = class == FailureClass::TransientRemote;
+                transient = class == FailureClass::TransientRemote
+                    || (job.kind == JobKind::FileDownload
+                        && class == FailureClass::ResourcePressure
+                        && bindiggity_engine::qol::custom_free_space_enabled());
                 if transient {
                     // Not the job's fault, and it passes. During an outage the job waits for
                     // the provider. Otherwise only this job may be affected.

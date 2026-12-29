@@ -205,7 +205,19 @@ pub(crate) const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Whether automatic work should stop writing to the volume holding `path`.
 pub fn disk_is_low(path: &Path) -> bool {
-    volume_space(path).is_ok_and(|(_, free)| free < LOW_DISK_BYTES)
+    let floor = if crate::qol::custom_free_space_enabled() {
+        crate::qol::crawl_free_reserve_bytes()
+    } else {
+        LOW_DISK_BYTES
+    };
+    volume_space(path).is_ok_and(|(_, free)| free < floor)
+}
+
+/// Whether downloads should wait because the downloads volume is below a custom free-space floor.
+pub fn downloads_disk_is_low(path: &Path) -> bool {
+    crate::qol::custom_free_space_enabled()
+        && volume_space(path)
+            .is_ok_and(|(_, free)| free < crate::qol::download_free_reserve_bytes())
 }
 
 /// Whether the volume holding the catalog has room for more older posts.
@@ -1539,9 +1551,6 @@ pub fn restore_tier_a_bundle(
     )
     .map_err(persist)?;
     tx.commit().map_err(persist)?;
-    if let Some(settings) = &qol {
-        crate::qol::apply_runtime(settings);
-    }
     drop(handle);
 
     // Both are replaced by name. A restored watch stays off until the user
@@ -1562,6 +1571,9 @@ pub fn restore_tier_a_bundle(
             .find(|p| p.preset.name == preset.name.trim());
         presets.save(current.map(|p| p.preset_id), preset)?;
         result.restored_presets += 1;
+    }
+    if let Some(settings) = &qol {
+        crate::qol::apply_runtime(settings);
     }
     Ok(result)
 }

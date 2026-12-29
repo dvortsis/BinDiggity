@@ -91,11 +91,19 @@ pub struct DayCounts {
 struct Stored {
     kind: ContentType,
     name: Option<String>,
+    bytes: Option<i64>,
 }
 
 impl Stored {
     fn needs_name(&self) -> bool {
         self.name.as_deref().is_none_or(is_scrambled)
+    }
+
+    fn size_matches(&self, desc_bytes: Option<i64>) -> bool {
+        match (self.bytes, desc_bytes) {
+            (Some(known), Some(desc)) if desc > 0 => known == desc,
+            _ => true,
+        }
     }
 
     fn repaired_kind(&self, name: &str) -> ContentType {
@@ -107,23 +115,42 @@ impl Stored {
     }
 }
 
+fn format_agrees(format: Format, name: &str) -> bool {
+    let Some(expected) = format.content_type().or(match format {
+        Format::Photo => Some(ContentType::Photos),
+        Format::Video => Some(ContentType::Videos),
+        _ => None,
+    }) else {
+        return true;
+    };
+    crate::jobs::crawl::classify_extension(Some(name)) == expected
+}
+
+type Proven = (String, i64);
+
 // Look up any matching FileDesc in the same read as the current file.
 fn stored(
     tx: &Connection,
     file: i64,
     head: Option<&[u8]>,
-) -> rusqlite::Result<Option<(Stored, Option<String>)>> {
+) -> rusqlite::Result<Option<(Stored, Option<Proven>)>> {
     tx.prepare_cached(
-        "SELECT content_type,display_filename,
-        (SELECT name FROM content_names WHERE head_md5=?2) FROM files WHERE file_id=?1",
+        "SELECT f.content_type,f.display_filename,f.known_bytes,n.name,n.bytes
+         FROM files f LEFT JOIN content_names n ON n.head_md5=?2
+         WHERE f.file_id=?1",
     )?
     .query_row(params![file, head], |r| {
+        let proven = match (r.get::<_, Option<String>>(3)?, r.get::<_, Option<i64>>(4)?) {
+            (Some(name), Some(bytes)) => Some((name, bytes)),
+            _ => None,
+        };
         Ok((
             Stored {
                 kind: content_type(r)?,
                 name: r.get(1)?,
+                bytes: r.get(2)?,
             },
-            r.get(2)?,
+            proven,
         ))
     })
     .optional()
@@ -303,8 +330,9 @@ impl<'a> Changes<'a> {
             // current names and types together before modifying the matching files.
             let heads = vec!["?"; files.len()].join(",");
             let sql = format!(
-                "SELECT f.file_id,f.content_type,f.display_filename,n.name
+                "SELECT f.file_id,f.content_type,f.display_filename,f.known_bytes,n.name,n.bytes,c.found
                  FROM content_names n CROSS JOIN files f
+                 JOIN content_checks c ON c.file_id=f.file_id
                  WHERE n.head_md5 IN ({heads}) AND f.file_id IN (
                     SELECT file_id FROM content_checks WHERE head_md5=n.head_md5 LIMIT 100)"
             );
@@ -320,16 +348,27 @@ impl<'a> Changes<'a> {
                                 Stored {
                                     kind: content_type(r)?,
                                     name: r.get(2)?,
+                                    bytes: r.get(3)?,
                                 },
-                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, Option<i64>>(5)?,
+                                r.get::<_, Option<String>>(6)?,
                             ))
                         },
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .map_err(persistence)?;
-            for (id, before, name) in waiting {
+            for (id, before, name, desc_bytes, found) in waiting {
                 if (!par2_enabled && before.kind != ContentType::Archives) || !before.needs_name() {
+                    continue;
+                }
+                if !before.size_matches(desc_bytes) {
+                    continue;
+                }
+                if let Some(format) = found.as_deref().and_then(Format::parse)
+                    && !format_agrees(format, &name)
+                {
                     continue;
                 }
                 if self.change(id, &before, before.repaired_kind(&name), Some(&name), None)? {
@@ -359,7 +398,10 @@ impl<'a> Changes<'a> {
         else {
             return Ok(());
         };
-        let proven = proven.filter(|_| before.needs_name());
+        let proven = proven
+            .filter(|(_, desc_bytes)| before.needs_name() && before.size_matches(Some(*desc_bytes)))
+            .map(|(name, _)| name)
+            .filter(|name| format_agrees(format, name));
         // A name that says something about its type is believed, whatever the start looks like.
         let mut kind = match format.content_type() {
             Some(kind) if [ContentType::Unidentified, kind].contains(&before.kind) => Some(kind),
@@ -619,6 +661,7 @@ impl SqliteCatalog {
             let before = Stored {
                 kind: ContentType::Archives,
                 name: Some(name.clone()),
+                bytes: None,
             };
             let Some(new) = clean_name(&format!("{title}{}", &name[posted.len()..])) else {
                 continue;

@@ -246,13 +246,18 @@ pub(crate) fn filter_post_age<T: std::borrow::Borrow<Pool>>(
     let Some(ts) = post.filter(|&ts| ts > 0 && ts <= now) else {
         return;
     };
-    let keep = |pool: &T| {
-        pool.borrow()
-            .max_retention_days()
-            .is_none_or(|days| now - ts <= i64::from(days) * 86_400)
-    };
-    if pools.iter().any(keep) {
-        pools.retain(keep);
+    let age = now - ts;
+    let eligible: Vec<bool> = pools
+        .iter()
+        .map(|pool| {
+            pool.borrow()
+                .max_retention_days()
+                .is_none_or(|days| age <= i64::from(days) * 86_400)
+        })
+        .collect();
+    if eligible.iter().any(|&keep| keep) {
+        let mut iter = eligible.into_iter();
+        pools.retain(|_| iter.next().unwrap_or(false));
     }
 }
 

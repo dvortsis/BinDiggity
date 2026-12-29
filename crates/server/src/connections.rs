@@ -109,14 +109,9 @@ impl NetworkWaits {
         }
         let retries = self.propagation_waits.get(&job).map_or(0, |v| v.1);
         if absent {
-            return (retries < 3
-                && now.saturating_sub(post) <= i64::from(p.retry_window_minutes) * 60)
-                .then(|| {
-                    (
-                        now.saturating_add(i64::from(p.retry_delay_minutes) * 60),
-                        retries + 1,
-                    )
-                });
+            let retry_at = now.saturating_add(i64::from(p.retry_delay_minutes) * 60);
+            let window_end = post.saturating_add(i64::from(p.retry_window_minutes) * 60);
+            return (retries < 3 && retry_at <= window_end).then_some((retry_at, retries + 1));
         }
         let ready = post.saturating_add(i64::from(p.min_post_age_minutes) * 60);
         (p.min_post_age_minutes > 0 && ready > now).then_some((ready, retries))
@@ -229,8 +224,11 @@ impl JobRunner {
             .retain(|_, (_, until)| *until + LONGEST_JOB_PAUSE > now);
         let put_off = waits.put_off.iter().filter(|(_, p)| p.1 > now);
         let paused = pools.iter().map(|pool| pool.endpoint_id());
+        let low_download_disk = self.media_coordinator.storage_root().is_some_and(|root| {
+            bindiggity_engine::storage::lifecycle::downloads_disk_is_low(root.downloads_path())
+        });
         HeldNow {
-            downloads: waits.is_paused(None),
+            downloads: waits.is_paused(None) || low_download_disk,
             providers: paused
                 .filter(|&id| lost.contains(&id) || waits.is_paused(Some(id)))
                 .collect(),

@@ -343,6 +343,11 @@ async fn restore_receipt(State(s): State<Arc<AppState>>, Path(id): Path<String>)
 
 fn restore(s: &AppState, bundle_json: &str) -> ApiResult {
     let _claims = s.jobs_runner.lock_claims();
+    let restored = lifecycle::restore_tier_a_bundle(&s.catalog, bundle_json);
+    if let Ok(settings) = s.catalog.with_reader(bindiggity_engine::qol::load) {
+        bindiggity_engine::qol::apply_runtime(&settings);
+        crate::qol_api::install(s, settings);
+    }
     let TierARestoreResult {
         restored_searches,
         restored_bookmarks,
@@ -352,8 +357,7 @@ fn restore(s: &AppState, bundle_json: &str) -> ApiResult {
         restored_switches,
         restored_watches,
         restored_presets,
-    } = lifecycle::restore_tier_a_bundle(&s.catalog, bundle_json)?;
-    crate::qol_api::install(s, s.catalog.with_reader(bindiggity_engine::qol::load)?);
+    } = restored?;
     if Coordinator(&s.catalog).is_offline()? {
         s.jobs_runner.requeue_network_jobs()?;
     }

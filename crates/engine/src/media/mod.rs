@@ -412,6 +412,7 @@ impl MediaCoordinator {
     }
 
     pub fn refresh_routing(&self, settings: &crate::qol::ProviderRoutingSettings) {
+        self.failed_thumbnails.purge(|_| true);
         let mut sources = self.sources.lock().unwrap();
         sources.routing = settings.clone();
         sources.route();

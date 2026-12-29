@@ -11,9 +11,21 @@ pub(crate) async fn get(State(s): State<Arc<AppState>>) -> ApiResult {
 
 pub(crate) async fn put(
     State(s): State<Arc<AppState>>,
-    Json(settings): Json<UsenetQolSettings>,
+    Json(mut settings): Json<UsenetQolSettings>,
 ) -> ApiResult {
     let _claims = s.jobs_runner.lock_claims();
+    if !settings.provider_routing.overrides.is_empty() {
+        let valid: std::collections::HashSet<i64> = s
+            .catalog
+            .list_provider_endpoints()?
+            .into_iter()
+            .map(|p| p.endpoint_id.get())
+            .collect();
+        settings
+            .provider_routing
+            .overrides
+            .retain(|id, _| valid.contains(id));
+    }
     let saved = qol::save(&s.catalog, settings)?;
     let response = json_ok(json!(saved));
     install(&s, saved);

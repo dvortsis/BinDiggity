@@ -1460,7 +1460,11 @@ async fn set_members_report_gaps_only_for_visible_volumes_when_enabled() {
     let all = c.api("GET", path, None, 200).await;
     assert_eq!(all["volume_gaps"]["gaps"][0]["missing_parts"], json!([2]));
     let one = c.api("GET", &format!("{path}&limit=1"), None, 200).await;
-    assert_eq!(one.get("volume_gaps"), Some(&Value::Null));
+    assert_eq!(one["volume_gaps"]["gaps"][0]["missing_parts"], json!([2]));
+    let page2 = c
+        .api("GET", &format!("{path}&offset=1&limit=1"), None, 200)
+        .await;
+    assert_eq!(page2.get("volume_gaps"), Some(&Value::Null));
     c.api(
         "PUT",
         "settings/usenet-qol",

@@ -12,6 +12,7 @@ const MIB: u64 = 1024 * 1024;
 const DEFAULT_CRAWL: u64 = 5120 * MIB;
 static DOWNLOAD: AtomicU64 = AtomicU64::new(crate::retrieval::FREE_RESERVE);
 static CRAWL: AtomicU64 = AtomicU64::new(DEFAULT_CRAWL);
+static CUSTOM_DISK: AtomicBool = AtomicBool::new(false);
 static PAR2_DEOBFUSCATION: AtomicBool = AtomicBool::new(true);
 static BACKGROUND: AtomicBool = AtomicBool::new(true);
 
@@ -285,8 +286,12 @@ pub fn apply_runtime(s: &UsenetQolSettings) {
     };
     DOWNLOAD.store(download, Ordering::Relaxed);
     CRAWL.store(crawl, Ordering::Relaxed);
+    CUSTOM_DISK.store(d.custom_free_space_enabled, Ordering::Relaxed);
     PAR2_DEOBFUSCATION.store(s.par2_deobfuscation.enabled, Ordering::Relaxed);
     BACKGROUND.store(d.background_io_priority_enabled, Ordering::Relaxed);
+}
+pub fn custom_free_space_enabled() -> bool {
+    CUSTOM_DISK.load(Ordering::Relaxed)
 }
 pub fn download_free_reserve_bytes() -> u64 {
     DOWNLOAD.load(Ordering::Relaxed)
