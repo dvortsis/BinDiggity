@@ -150,7 +150,7 @@ async fn file_statuses(State(s): State<Arc<AppState>>, Json(req): Json<FileList>
     let root = s.media_coordinator.storage_root();
     let statuses = Duplicates {
         catalog: &s.catalog,
-        root: root.as_deref().map(|r| r.path()),
+        root: root.as_deref(),
     }
     .statuses(&req.file_ids)?;
     Ok(json_ok(json!({"files":statuses})))
@@ -160,7 +160,7 @@ async fn duplicates(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> A
     let root = s.media_coordinator.storage_root();
     let report = Duplicates {
         catalog: &s.catalog,
-        root: root.as_deref().map(|r| r.path()),
+        root: root.as_deref(),
     }
     .report(file_id(&id)?)?;
     Ok(json_ok(json!(report)))
@@ -243,7 +243,7 @@ fn plan(
     for &id in file_ids {
         require_retrieval(s, id)?;
     }
-    Ok(Presets(&s.catalog).plan(Some(root(s)?.path()), preset, file_ids)?)
+    Ok(Presets(&s.catalog).plan(Some(root(s)?.downloads_path()), preset, file_ids)?)
 }
 
 fn preset(s: &AppState, id: i64) -> Result<PresetInput, ApiError> {

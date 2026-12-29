@@ -30,7 +30,7 @@ pub async fn fixture() -> Fixture {
 /// With what `before` did to the catalog and the data folder before the server started.
 pub async fn fixture_after(before: impl FnOnce(&SqliteCatalog, &PrivateRootManager)) -> Fixture {
     let tmp = TempDir::new("transport");
-    let root = Arc::new(PrivateRootManager::open(&tmp.0.join("root")).unwrap());
+    let mut root = Arc::new(PrivateRootManager::open(&tmp.0.join("root")).unwrap());
     let catalog = Arc::new(SqliteCatalog::open(&root.path().join("catalog")).unwrap());
     catalog
         .ensure_provider_group_epoch("sim", "localhost", 563, "alt.test")
@@ -39,6 +39,7 @@ pub async fn fixture_after(before: impl FnOnce(&SqliteCatalog, &PrivateRootManag
         .ingest_batch(&generate_synthetic_corpus(6, 3))
         .unwrap();
     before(&catalog, &root);
+    root.apply_locations(&catalog).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let host = addr.to_string();

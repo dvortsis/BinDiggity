@@ -62,7 +62,7 @@ mod windows {
         pub file_system: String,
         /// Chosen when the drive was formatted.
         pub serial: u32,
-        network: bool,
+        pub(crate) network: bool,
         pub(crate) features: Features,
     }
 

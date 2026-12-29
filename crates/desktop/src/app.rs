@@ -277,6 +277,13 @@ pub fn ffmpeg() -> AppResult<Option<PathBuf>> {
 
 /// Opens the catalog and everything that serves it. Upgrading a large catalog takes minutes.
 pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<Arc<AppState>> {
+    initialize_host(root, mode, false)
+}
+pub(crate) fn initialize_host(
+    root: PrivateRootManager,
+    mode: DeploymentMode,
+    _desktop: bool,
+) -> AppResult<Arc<AppState>> {
     let started = Instant::now();
     let scratch = root.path().join("scratch");
     let worker = media_worker()?;
@@ -286,7 +293,7 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
     let video_tools = worker.clone().zip(ffmpeg).map(|(worker, ffmpeg)| {
         thread::spawn(move || crate::video_tools::VideoTools::new(&worker, &ffmpeg, &scratch))
     });
-    let root = Arc::new(root);
+    let mut root = Arc::new(root);
     #[cfg(not(windows))]
     if let Some(path) = env::var_os("BINDIGGITY_VAULT_KEY_FILE").filter(|p| !p.is_empty()) {
         bindiggity_engine::storage::use_vault_key_file(&root, Path::new(&path))?;
@@ -298,6 +305,11 @@ pub fn initialize(root: PrivateRootManager, mode: DeploymentMode) -> AppResult<A
     #[cfg(target_os = "linux")]
     let _verified = crate::container_fs::verify_catalog_directory(&catalog_dir)?;
     let catalog = Arc::new(SqliteCatalog::open(&catalog_dir)?);
+    #[cfg(windows)]
+    if _desktop {
+        crate::bootstrap::consume_storage(&root, &catalog)?;
+    }
+    root.apply_locations(&catalog)?;
     let catalog_ms = started.elapsed().as_millis();
     // In this mode only this computer can reach the application, so it is also the one to open
     // files on.

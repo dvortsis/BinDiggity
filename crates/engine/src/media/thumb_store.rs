@@ -121,7 +121,7 @@ impl Index {
     }
 }
 
-pub(super) struct ThumbStore {
+pub(crate) struct ThumbStore {
     root: Arc<PrivateRootManager>,
     budget: u64,
     /// `None` until first use. Held during every change of a published file.
@@ -184,7 +184,7 @@ impl ThumbStore {
         let Some(kind) = thumbnail_type(bytes) else {
             return;
         };
-        if size > MAX_BYTES.min(self.budget) || disk_is_low(self.root.path()) {
+        if size > MAX_BYTES.min(self.budget) || disk_is_low(self.root.cache_path()) {
             return;
         }
         let entry = Entry {
@@ -218,6 +218,44 @@ impl ThumbStore {
                 .map(|key| FileId(key.file_id))
                 .collect()
         })
+    }
+
+    /// Called with exclusive startup ownership, before any publishers start.
+    pub fn clear_checked(&self) -> Result<(), ContractError> {
+        let mut index = self.index.lock().map_err(persist)?;
+        *index = None;
+        let Some(folder) = self.root.cache_dir(FOLDER, false)? else {
+            return Ok(());
+        };
+        let base = self.root.cache_path().join(FOLDER);
+        for item in std::fs::read_dir(&base).map_err(persist)? {
+            let item = item.map_err(persist)?;
+            let name = item
+                .file_name()
+                .into_string()
+                .map_err(|_| persist("invalid thumbnail shard"))?;
+            if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let shard = folder.child(&name, false)?;
+            for verify in [false, true] {
+                for file in std::fs::read_dir(item.path()).map_err(persist)? {
+                    let file = file.map_err(persist)?;
+                    let leaf = file
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| persist("invalid thumbnail name"))?;
+                    if leaf.ends_with(".tmp") || leaf.ends_with(".jpg") || leaf.ends_with(".png") {
+                        if verify || !file.file_type().map_err(persist)?.is_file() {
+                            return Err(persist("thumbnail remains in old cache"));
+                        }
+                        shard.remove(&leaf)?;
+                    }
+                }
+                shard.sync()?;
+            }
+        }
+        folder.sync()
     }
 
     pub fn clear(&self) {
@@ -388,7 +426,7 @@ impl ThumbStore {
         name: &str,
         found: &mut Vec<(Key, Entry)>,
     ) -> Result<(), ContractError> {
-        let path = self.root.path().join("cache").join(FOLDER).join(name);
+        let path = self.root.cache_path().join(FOLDER).join(name);
         if !path.is_dir() {
             return Ok(());
         }

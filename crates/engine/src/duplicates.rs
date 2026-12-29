@@ -8,10 +8,10 @@ use crate::catalog::SqliteCatalog;
 use crate::jobs::coordinator::record_evidence;
 use crate::policies::evaluate_permissions;
 use crate::settings;
+use crate::storage::{PrivateRootManager, open_managed_file};
 use bindiggity_contracts::{ContractError, FileId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 pub const MAX_STATUS_FILES: usize = 500;
 /// Finished downloads remembered while the history is on. The oldest are forgotten first.
@@ -145,7 +145,7 @@ fn source_digest(message_id: &str) -> String {
 
 fn local_copy(
     db: &Connection,
-    root: Option<&Path>,
+    root: Option<&PrivateRootManager>,
     file_id: FileId,
 ) -> Result<(Option<LocalCopyFact>, Option<SavedCopy>), ContractError> {
     let copies: Vec<(String, i64, String, i64)> = db
@@ -157,11 +157,16 @@ fn local_copy(
         .map_err(persistence)?;
     let facts = copies.into_iter().map(|(path, size, state, id)| {
         // The recorded state can be older than the disk, so look at the file itself too.
-        let on_disk = root.map(|root| std::fs::symlink_metadata(root.join(&path)));
+        let on_disk = root.map(|root| {
+            open_managed_file(root, &path)
+                .ok()
+                .flatten()
+                .and_then(|file| file.metadata().ok())
+        });
         let fact = match (state.as_str(), on_disk) {
-            (_, Some(Err(_))) | ("missing", None) => LocalCopyFact::Missing,
+            (_, Some(None)) | ("missing", None) => LocalCopyFact::Missing,
             ("modified", _) => LocalCopyFact::Modified,
-            (_, Some(Ok(meta))) if !meta.is_file() || meta.len() != size as u64 => {
+            (_, Some(Some(meta))) if !meta.is_file() || meta.len() != size as u64 => {
                 LocalCopyFact::Modified
             }
             _ => LocalCopyFact::Present,
@@ -192,7 +197,7 @@ fn local_copy(
 
 fn status(
     db: &Connection,
-    root: Option<&Path>,
+    root: Option<&PrivateRootManager>,
     history: HistorySettings,
     file_id: FileId,
 ) -> Result<FileStatus, ContractError> {
@@ -252,7 +257,7 @@ fn distinctive_name(name: &str) -> Option<&str> {
 pub struct Duplicates<'a> {
     pub catalog: &'a SqliteCatalog,
     /// The private root that recorded download paths start from.
-    pub root: Option<&'a Path>,
+    pub root: Option<&'a PrivateRootManager>,
 }
 
 impl Duplicates<'_> {
@@ -595,8 +600,8 @@ mod tests {
     #[test]
     fn local_copy_state_follows_the_file_on_disk() {
         let c = catalog("dup_local");
-        let root = unique_temp_dir("dup_local_root");
-        std::fs::create_dir(root.join("downloads")).unwrap();
+        let base = unique_temp_dir("dup_local_root");
+        let root = PrivateRootManager::open(&base.join("data")).unwrap();
         for (id, name) in [(1, "one"), (2, "two"), (3, "three")] {
             add_file(&c, id, "photos", name);
             sql(
@@ -607,8 +612,8 @@ mod tests {
                 ),
             );
         }
-        std::fs::write(root.join("downloads/one"), b"same").unwrap();
-        std::fs::write(root.join("downloads/two"), b"longer").unwrap();
+        std::fs::write(root.downloads_path().join("one"), b"same").unwrap();
+        std::fs::write(root.downloads_path().join("two"), b"longer").unwrap();
         let duplicates = Duplicates {
             catalog: &c,
             root: Some(&root),

@@ -991,7 +991,37 @@ export interface VirtualScopeDto {
 }
 export const MAX_NEW_COUNT = 10_000;
 
+export type StorageRole = "downloads" | "cache";
+export interface StorageLocation {
+  path: string;
+  custom: boolean;
+  file_system: string;
+  has_permissions: boolean;
+  free_bytes: number | null;
+  used_bytes: number | null;
+  available: boolean;
+  different_volume: boolean;
+  pending: string | null;
+  pending_error: string | null;
+}
+export interface StorageLocations {
+  data: StorageLocation;
+  downloads: StorageLocation;
+  cache: StorageLocation;
+  downloads_blocking: {
+    local_copies: number; local_bytes: number; partials: number; partial_bytes: number;
+    deletions: number; deletion_bytes: number;
+  };
+  restart_required: boolean;
+  can_edit: boolean;
+}
+export interface StoragePick {
+  token: string;
+  preview: Pick<StorageLocation, "path" | "different_volume" | "has_permissions" | "file_system" | "free_bytes"> & { role: StorageRole };
+}
 export interface StorageDiagnosticsDto {
+  downloads_free_bytes?: number | null;
+  cache_free_bytes?: number | null;
   root_path: string;
   root_uuid: string;
   volume_total_bytes: number;

@@ -360,7 +360,7 @@ impl FilesystemIntentManager<'_> {
     }
 
     pub fn create_scratch(&self) -> Result<Scratch, ContractError> {
-        let root = self.root.directory.child("downloads", false)?;
+        let root = self.root.downloads_dir()?;
         verify_private(&root)?;
         let staging = root.child(".inflight", true)?;
         verify_private(&staging)?;
@@ -727,12 +727,12 @@ impl FilesystemIntentManager<'_> {
     }
 
     pub(super) fn sweep_orphans(&self) -> Result<usize, ContractError> {
-        let root = self.root.directory.child("downloads", false)?;
+        let root = self.root.downloads_dir()?;
         let staging = root.child(".inflight", true)?;
         verify_private(&staging)?;
         let mut removed = 0;
         for entry in
-            std::fs::read_dir(self.root.path().join("downloads/.inflight")).map_err(persist)?
+            std::fs::read_dir(self.root.downloads_path().join(".inflight")).map_err(persist)?
         {
             let Ok(name) = entry.map_err(persist)?.file_name().into_string() else {
                 continue;

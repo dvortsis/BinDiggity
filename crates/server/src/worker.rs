@@ -89,7 +89,7 @@ pub(crate) fn automatic_destinations(
     root: Option<&PrivateRootManager>,
     files: &[FileId],
 ) -> Result<Vec<String>, ContractError> {
-    let downloads = root.map(|root| root.path().join("downloads"));
+    let downloads = root.map(|root| root.downloads_path().to_owned());
     let folders = subject_folders(catalog, downloads.as_deref(), files)?;
     files
         .iter()
@@ -207,52 +207,7 @@ pub(crate) fn ensure_parents(root: &PrivateRootManager, path: &str) -> Result<()
     let Some((parents, _)) = path.rsplit_once('/') else {
         return Ok(());
     };
-    let persist = |e: std::io::Error| ContractError::Persistence(e.to_string());
-    #[cfg(windows)]
-    let mut pinned = Vec::new();
-    let mut relative = std::path::PathBuf::from("downloads");
-    for name in parents.split('/') {
-        #[cfg(unix)]
-        let created = {
-            use std::os::{fd::AsRawFd, unix::fs::DirBuilderExt};
-            let parent =
-                bindiggity_engine::storage::validate_dir_no_reparse(root.path(), &relative)?;
-            std::fs::DirBuilder::new().mode(0o700).create(
-                std::path::PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
-                    .join(name),
-            )
-        };
-        #[cfg(windows)]
-        let created = {
-            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-            // Pin the root and successive directories against rename and reparse changes.
-            let root_to_pin = pinned.is_empty().then(|| root.path().to_owned());
-            for dir in root_to_pin.into_iter().chain([root.path().join(&relative)]) {
-                let handle = std::fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(1)
-                    .custom_flags(0x02000000 | 0x00200000)
-                    .open(&dir)
-                    .map_err(persist)?;
-                let meta = handle.metadata().map_err(persist)?;
-                if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
-                    return Err(ContractError::UnsafePathRedirection(
-                        "unsafe downloads directory".into(),
-                    ));
-                }
-                pinned.push(handle);
-            }
-            std::fs::create_dir(root.path().join(&relative).join(name))
-        };
-        if let Err(e) = created
-            && e.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(persist(e));
-        }
-        relative.push(name);
-    }
-    bindiggity_engine::storage::validate_dir_no_reparse(root.path(), &relative)?;
-    Ok(())
+    root.ensure_download_parents(parents)
 }
 
 #[derive(Deserialize)]

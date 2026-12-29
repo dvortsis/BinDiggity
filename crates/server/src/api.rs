@@ -80,6 +80,7 @@ pub struct AppState {
     pub content: Arc<bindiggity_engine::unscramble::ContentChecker>,
     pub(crate) storage_sizes: crate::storage_sizes::StorageSizes,
     /// Present where the browser runs on the computer that has the files.
+    pub(crate) locations: crate::storage_locations::Locations,
     pub(crate) file_opener: std::sync::OnceLock<Arc<dyn crate::saved_files_api::FileOpener>>,
     /// Unknown for a program built without its Git history.
     pub(crate) build: std::sync::OnceLock<crate::about_api::Build>,
@@ -144,6 +145,7 @@ impl AppState {
             compact: Default::default(),
             works: Default::default(),
             storage_sizes: Default::default(),
+            locations: Default::default(),
             file_opener: Default::default(),
             build: Default::default(),
         }))
@@ -154,6 +156,7 @@ impl AppState {
         root: Arc<PrivateRootManager>,
         pools: Vec<Arc<Pool>>,
     ) -> Result<(), ContractError> {
+        root.check_downloads_identity(&self.catalog)?;
         let _claims = self.jobs_runner.lock_claims();
         self.media_coordinator
             .attach_storage_and_pools(root.clone(), pools);
@@ -563,6 +566,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(crate::playback_api::router())
         .merge(crate::passwords_api::router())
         .merge(crate::saved_files_api::router())
+        .merge(crate::storage_locations::router())
         .merge(crate::about_api::router())
         .merge(crate::content_api::routes())
         .merge(crate::thumbnail_api::router())

@@ -257,7 +257,7 @@ impl<'a> FilesystemIntentManager<'a> {
 
     fn root_dirs(&self, op: &Intent) -> Result<(Arc<Directory>, Arc<Directory>), ContractError> {
         op.check()?;
-        let root = self.root.directory.child(&op.kind, false)?;
+        let root = self.root.destination_dir(&op.kind)?;
         verify_private(&root)?;
         let staging = root.child(".inflight", true)?;
         verify_private(&staging)?;
@@ -389,7 +389,9 @@ impl<'a> FilesystemIntentManager<'a> {
     pub(super) fn unsettled(&self) -> Result<Vec<String>, ContractError> {
         let mut found = BTreeSet::new();
         for kind in ["downloads", "cache", "backups"] {
-            let folder = self.root.path().join(kind).join(".inflight");
+            let folder = self
+                .root
+                .resolve_managed_path(&format!("{kind}/.inflight"))?;
             match std::fs::read_dir(folder) {
                 Ok(entries) => {
                     for entry in entries {
@@ -415,6 +417,7 @@ impl<'a> FilesystemIntentManager<'a> {
     }
 
     pub fn reconcile_intents(&self) -> Result<ReconcileCounts, ContractError> {
+        self.root.check_downloads_identity(self.catalog)?;
         let _serial = self
             .root
             .intents

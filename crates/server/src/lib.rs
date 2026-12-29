@@ -28,6 +28,7 @@ pub mod scheduler;
 pub mod sse;
 mod startup;
 pub mod static_ui;
+pub mod storage_locations;
 mod storage_sizes;
 mod stuck_jobs;
 mod thumbnail_api;

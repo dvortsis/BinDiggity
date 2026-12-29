@@ -697,7 +697,7 @@ impl Assembly<'_> {
 
     /// What downloads may still take from the drive.
     fn free_space(&self) -> Result<u64, ContractError> {
-        let (_, free) = crate::storage::lifecycle::volume_space(self.root.path())?;
+        let (_, free) = crate::storage::lifecycle::volume_space(self.root.downloads_path())?;
         Ok(free.saturating_sub(FREE_RESERVE))
     }
 

@@ -319,7 +319,7 @@ fn numbered(name: &str, n: usize) -> String {
 /// Paths are compared without case, because Windows and macOS disks ignore it.
 fn taken_by(
     db: &Connection,
-    root: Option<&Path>,
+    downloads: Option<&Path>,
     path: &str,
     batch: &HashSet<String>,
     queued: &HashSet<String>,
@@ -335,8 +335,7 @@ fn taken_by(
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM local_copies WHERE managed_rel_path=?)")
         .and_then(|mut q| q.query_row([format!("downloads/{path}")], |r| r.get(0)))
         .map_err(persistence)?;
-    let on_disk = root
-        .is_some_and(|root| std::fs::symlink_metadata(root.join("downloads").join(path)).is_ok());
+    let on_disk = downloads.is_some_and(|dir| std::fs::symlink_metadata(dir.join(path)).is_ok());
     Ok((managed || on_disk).then_some("A file already has this path."))
 }
 
@@ -432,7 +431,7 @@ impl Presets<'_> {
     /// when the user confirms and the result must still be the same.
     pub fn plan(
         &self,
-        root: Option<&Path>,
+        downloads: Option<&Path>,
         preset: &PresetInput,
         file_ids: &[FileId],
     ) -> Result<Vec<PlannedDownload>, ContractError> {
@@ -478,11 +477,11 @@ impl Presets<'_> {
                     continue;
                 }
                 let mut state = PlanState::Ready;
-                let mut reason = taken_by(db, root, &path, &batch, &queued)?;
+                let mut reason = taken_by(db, downloads, &path, &batch, &queued)?;
                 if reason.is_some() && preset.collision == Collision::Rename {
                     for n in 2..=MAX_RENAMES {
                         path = format!("{folder}{}", numbered(&file.name, n));
-                        reason = taken_by(db, root, &path, &batch, &queued)?;
+                        reason = taken_by(db, downloads, &path, &batch, &queued)?;
                         if reason.is_none() {
                             state = PlanState::Renamed;
                             break;
@@ -584,7 +583,11 @@ mod tests {
         let template = "{group}/{date}";
         let plan = |collision| {
             Presets(&c)
-                .plan(Some(&root), &preset(template, collision), &ids)
+                .plan(
+                    Some(&root.join("downloads")),
+                    &preset(template, collision),
+                    &ids,
+                )
                 .unwrap()
         };
         let strict = plan(Collision::Reject);

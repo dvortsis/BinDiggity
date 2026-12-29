@@ -28,6 +28,8 @@ pub struct PrivateRootManager {
     /// Staged downloads a running job is writing to; reconciliation skips them.
     pub(super) live_stages: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub(super) directory: Arc<Directory>,
+    pub(super) layout: super::locations::StorageLayout,
+    pub(super) changes: std::sync::Mutex<()>,
     _lock: File,
     pub(super) runtime: Arc<Directory>,
     pub(super) credentials: std::sync::Mutex<()>,
@@ -156,7 +158,10 @@ impl PrivateRootManager {
                 id
             }
         };
+        let layout = super::locations::StorageLayout::open(&path, &uuid, &directory)?;
         Ok(Self {
+            layout,
+            changes: Default::default(),
             path,
             uuid,
             directory,
@@ -171,7 +176,7 @@ impl PrivateRootManager {
     }
 
     pub(crate) fn downloads_dir(&self) -> Result<Arc<Directory>, ContractError> {
-        self.directory.child("downloads", false)
+        Ok(self.layout.downloads.directory.clone())
     }
 
     /// `cache/<name>`, or `None` when it does not exist and `create` is off.
@@ -180,10 +185,12 @@ impl PrivateRootManager {
         name: &str,
         create: bool,
     ) -> Result<Option<Arc<Directory>>, ContractError> {
-        if !create && !self.path.join("cache").join(name).is_dir() {
+        if !create
+            && matches!(std::fs::symlink_metadata(self.cache_path().join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
             return Ok(None);
         }
-        let cache = self.directory.child("cache", false)?;
+        let cache = &self.layout.cache.directory;
         cache.child(name, create).map(Some)
     }
 
@@ -330,7 +337,7 @@ fn unsafe_cold(err: impl std::fmt::Display) -> ContractError {
     ContractError::UnsafePathRedirection(err.to_string())
 }
 
-fn contained(path: &Path) -> Result<PathBuf, ContractError> {
+pub(super) fn contained(path: &Path) -> Result<PathBuf, ContractError> {
     bindiggity_cold_store::ColdStore::checked_path(path).map_err(unsafe_cold)
 }
 
@@ -345,7 +352,7 @@ fn checked_cold_dir(path: &Path) -> Result<PathBuf, ContractError> {
 }
 
 // Canonicalize the nearest existing ancestor so aliases of fresh roots compare equal.
-fn normalized(path: &Path) -> Result<PathBuf, ContractError> {
+pub(super) fn normalized(path: &Path) -> Result<PathBuf, ContractError> {
     let mut missing = Vec::new();
     let mut existing = path;
     let base = loop {
@@ -375,7 +382,10 @@ fn invalid_marker() -> ContractError {
 }
 
 #[cfg(windows)]
-fn features(path: &Path, accept_no_permissions: bool) -> Result<Features, ContractError> {
+pub(super) fn features(
+    path: &Path,
+    accept_no_permissions: bool,
+) -> Result<Features, ContractError> {
     let invalid = |text| Err(ContractError::PrivateRootInvalid(text));
     let volume = match super::Volume::of(path) {
         Ok(volume) => volume,
@@ -399,7 +409,7 @@ fn features(path: &Path, accept_no_permissions: bool) -> Result<Features, Contra
 }
 
 #[cfg(unix)]
-fn features(_: &Path, _: bool) -> Result<Features, ContractError> {
+pub(super) fn features(_: &Path, _: bool) -> Result<Features, ContractError> {
     Ok(Features::ALL)
 }
 

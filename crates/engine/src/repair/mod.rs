@@ -571,7 +571,7 @@ async fn rebuild_missing(
             set.files[o.index].info.size.saturating_sub(have)
         })
         .sum();
-    let (_, free) = crate::storage::lifecycle::volume_space(root.path())?;
+    let (_, free) = crate::storage::lifecycle::volume_space(root.downloads_path())?;
     let need_space = recovery_bytes.saturating_add(copied);
     if need_space > free.saturating_sub(FREE_RESERVE) {
         return Err(resource_pressure(format_args!(

@@ -411,42 +411,171 @@ unsafe extern "system" {
 }
 impl RootFolderPicker for Win32RootFolderPicker {
     fn pick_root(&self) -> io::Result<Option<PathBuf>> {
-        let title = wide(OsStr::new(
-            "Choose where BinDiggity keeps its catalog and downloads. It creates the folder UsenetData there, or opens a data folder that you have.",
-        ));
-        let mut display = [0u16; 260];
-        let mut path = vec![0u16; 32768];
-        let info = BrowseInfo {
-            owner: null_mut(),
-            root: null(),
-            display: display.as_mut_ptr(),
-            title: title.as_ptr(),
-            flags: 0x41,
-            callback: None,
-            param: 0,
-            image: 0,
-        };
-        unsafe {
-            let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-            if hr < 0 {
-                return Err(io::Error::from_raw_os_error(hr));
-            }
-            let id = SHBrowseForFolderW(&info);
-            let result = if id.is_null() {
-                Ok(None)
+        browse(
+            "Choose where BinDiggity keeps its catalog. It creates UsenetData there or opens an existing data folder.",
+        )
+    }
+}
+impl bindiggity_server::storage_locations::StorageLocationService for Win32RootFolderPicker {
+    fn pick(&self, role: Role) -> io::Result<Option<PathBuf>> {
+        browse(match role {
+            Role::Downloads => "Choose a parent for BinDiggity Downloads",
+            Role::Cache => "Choose a parent for BinDiggity Cache and thumbnails",
+        })
+    }
+}
+fn browse(title: &str) -> io::Result<Option<PathBuf>> {
+    let title = wide(OsStr::new(title));
+    let mut display = [0u16; 260];
+    let mut path = vec![0u16; 32768];
+    let info = BrowseInfo {
+        owner: null_mut(),
+        root: null(),
+        display: display.as_mut_ptr(),
+        title: title.as_ptr(),
+        flags: 0x41,
+        callback: None,
+        param: 0,
+        image: 0,
+    };
+    unsafe {
+        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        if hr < 0 {
+            return Err(io::Error::from_raw_os_error(hr));
+        }
+        let id = SHBrowseForFolderW(&info);
+        let result = if id.is_null() {
+            Ok(None)
+        } else {
+            let ok = SHGetPathFromIDListEx(id, path.as_mut_ptr(), path.len() as u32, 0);
+            CoTaskMemFree(id);
+            if ok != 0 {
+                Ok(Some(PathBuf::from(OsString::from_wide(terminated(&path)))))
             } else {
-                let ok = SHGetPathFromIDListEx(id, path.as_mut_ptr(), path.len() as u32, 0);
-                CoTaskMemFree(id);
-                if ok != 0 {
-                    Ok(Some(PathBuf::from(OsString::from_wide(terminated(&path)))))
-                } else {
-                    Err(io::Error::other("selection has no filesystem path"))
+                Err(io::Error::other("selection has no filesystem path"))
+            }
+        };
+        CoUninitialize();
+        result
+    }
+}
+
+use bindiggity_engine::{catalog::SqliteCatalog, storage::locations::Role};
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+struct InstallerStorage {
+    version: u8,
+    downloads: Option<PathBuf>,
+    cache: Option<PathBuf>,
+}
+fn installer_dir() -> AppResult<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?)
+            .join("BinDiggity"),
+    )
+}
+pub fn save_storage(args: Vec<OsString>) -> AppResult<()> {
+    let [downloads, cache] = args.as_slice() else {
+        return Err("Expected two storage parents".into());
+    };
+    let dir = installer_dir()?;
+    if dir.join("root.json").try_exists()?
+        || dir
+            .with_file_name("schmoozeNET")
+            .join("root.json")
+            .try_exists()?
+    {
+        return Ok(());
+    }
+    let parse = |s: &OsString| -> AppResult<Option<PathBuf>> {
+        if s.is_empty() {
+            return Ok(None);
+        }
+        let p = PathBuf::from(s);
+        if !p.is_absolute() || !p.is_dir() || p.to_str().is_none() {
+            return Err("Choose an existing local folder".into());
+        }
+        let v = Volume::of(&p)?;
+        if !v.has_permissions() && !v.is_usable_without_permissions() {
+            return Err("Unsupported drive".into());
+        }
+        Ok(Some(p))
+    };
+    let request = InstallerStorage {
+        version: 1,
+        downloads: parse(downloads)?,
+        cache: parse(cache)?,
+    };
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!("storage-{}.tmp", Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    file.write_all(&serde_json::to_vec(&request)?)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, dir.join("pending-storage.json"))?;
+    Ok(())
+}
+pub(crate) fn consume_storage(root: &PrivateRootManager, cat: &SqliteCatalog) -> AppResult<()> {
+    consume_file(root, cat, &installer_dir()?.join("pending-storage.json"))
+}
+fn consume_file(root: &PrivateRootManager, cat: &SqliteCatalog, path: &Path) -> AppResult<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    if !root
+        .path()
+        .join("config/storage-locations.json")
+        .try_exists()?
+    {
+        let request: InstallerStorage = serde_json::from_slice(&fs::read(path)?)?;
+        if request.version != 1 {
+            return Err("Unsupported pending-storage.json".into());
+        }
+        let mut choices = Vec::new();
+        for (role, parent) in [
+            (Role::Downloads, request.downloads),
+            (Role::Cache, request.cache),
+        ] {
+            let Some(parent) = parent else { continue };
+            let p = match root.preview_location(role, &parent) {
+                Ok(p) => p,
+                Err(e) => {
+                    message(
+                        &format!("Cannot use {role:?} folder. {e} Choose another in Settings."),
+                        MB_ICONWARNING,
+                    );
+                    continue;
                 }
             };
-            CoUninitialize();
-            result
+            let ask = |warning: &str| {
+                message(
+                    &format!("Use {} for {role:?}?\n\n{warning}", p.path.display()),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) == IDYES
+            };
+            if p.different_volume
+                && !ask(
+                    "A different drive may expose private downloads and viewable thumbnail images outside VeraCrypt. BinDiggity cannot verify drive encryption.",
+                )
+            {
+                continue;
+            }
+            if !p.has_permissions
+                && !ask(
+                    "exFAT has no file permissions. Other users and programs can read or change these files.",
+                )
+            {
+                continue;
+            }
+            choices.push(p);
         }
+        root.install_locations(cat, &choices)?;
     }
+    fs::remove_file(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -476,6 +605,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installer_choices_round_trip_and_are_consumed_once() {
+        let base = temporary(&std::env::temp_dir());
+        let file = base.join("pending-storage.json");
+        let mut choice = InstallerStorage {
+            version: 1,
+            downloads: Some(PathBuf::from(r#"C:\Données privées\"quoted""#)),
+            cache: None,
+        };
+        assert_eq!(
+            serde_json::from_slice::<InstallerStorage>(&serde_json::to_vec(&choice).unwrap())
+                .unwrap(),
+            choice
+        );
+        let parent = base.join("Données privées");
+        fs::create_dir(&parent).unwrap();
+        choice.downloads = Some(parent.clone());
+        choice.cache = Some(parent);
+        let bytes = serde_json::to_vec(&choice).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let mut root = std::sync::Arc::new(PrivateRootManager::open(&base.join("data")).unwrap());
+        let cat = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        consume_file(&root, &cat, &file).unwrap();
+        assert!(!file.exists());
+        root.apply_locations(&cat).unwrap();
+        assert!(root.downloads_is_separate() && root.cache_is_separate());
+        fs::write(&file, &bytes).unwrap();
+        consume_file(&root, &cat, &file).unwrap();
+        assert_eq!(
+            root.location_status(&cat, true).unwrap()["restart_required"],
+            false
+        );
+        drop((cat, root));
+        let _ = fs::remove_dir_all(base);
+    }
     fn temporary(base: &Path) -> PathBuf {
         let folder = base.join(format!("bindiggity-bootstrap-{}", Uuid::new_v4()));
         fs::create_dir(&folder).unwrap();

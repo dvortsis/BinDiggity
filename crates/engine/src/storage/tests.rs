@@ -652,3 +652,251 @@ fn a_finished_download_keeps_its_parts_when_its_folder_cannot_be_used() {
     drop(mgr);
     let _ = fs::remove_dir_all(&parent);
 }
+
+mod locations_tests {
+    use super::super::locations::{Role, blocking};
+    use super::*;
+    use std::sync::Arc;
+    fn setup() -> (PathBuf, Arc<PrivateRootManager>, SqliteCatalog) {
+        let base = unique_temp_dir("locations");
+        let root = Arc::new(PrivateRootManager::open(&base.join("data")).unwrap());
+        let cat = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        seed_file_row(&cat, 1);
+        (base, root, cat)
+    }
+    fn request(
+        root: &PrivateRootManager,
+        cat: &SqliteCatalog,
+        role: Role,
+        parent: &std::path::Path,
+    ) {
+        let pick = root.preview_location(role, parent).unwrap();
+        root.request_location(cat, role, Some(&pick), false, false)
+            .unwrap();
+    }
+    #[test]
+    fn restore_refuses_a_snapshot_from_before_a_switch() {
+        let (base, mut root, cat) = setup();
+        let (_, name) = lifecycle::create_tier_b_backup(&root, &cat).unwrap();
+        let snapshot = root.path().join("backups").join(name);
+        request(&root, &cat, Role::Downloads, &base);
+        root.apply_locations(&cat).unwrap();
+        drop(cat);
+        let error = lifecycle::restore_tier_b_backup(&root, &snapshot, None).unwrap_err();
+        assert!(
+            error.to_string().contains("different Downloads folder"),
+            "{error}"
+        );
+        let live = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        root.check_downloads_identity(&live).unwrap();
+        drop((root, live));
+        let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn pending_deletion_blocks_switch_and_reset_clears_identity() {
+        let (base, mut root, cat) = setup();
+        request(&root, &cat, Role::Downloads, &base);
+        root.apply_locations(&cat).unwrap();
+        cat.lock().unwrap().conn.execute(
+            "INSERT INTO pending_local_deletions(managed_rel_path,expected_blake3_hex,expected_size,created_at_utc)
+             VALUES('downloads/file.jpg','abc',47,0)",[]).unwrap();
+        assert_eq!(blocking(&cat).unwrap().deletion_bytes, 47);
+        assert!(
+            root.request_location(&cat, Role::Downloads, None, false, false)
+                .is_err()
+        );
+        cat.lock()
+            .unwrap()
+            .conn
+            .execute("DELETE FROM pending_local_deletions", [])
+            .unwrap();
+        root.request_location(&cat, Role::Downloads, None, false, false)
+            .unwrap();
+        root.apply_locations(&cat).unwrap();
+        assert!(!root.downloads_is_separate());
+        root.check_downloads_identity(&cat).unwrap();
+        drop((cat, root));
+        let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn custom_locations_probe_their_own_features_and_reject_wrong_volume() {
+        let base = unique_temp_dir("location_features");
+        let mut root = Arc::new(
+            PrivateRootManager::open_on(
+                &base.join("data"),
+                volume::Features {
+                    hard_links: false,
+                    permissions: true,
+                },
+            )
+            .unwrap(),
+        );
+        let cat = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        request(&root, &cat, Role::Cache, &base);
+        root.apply_locations(&cat).unwrap();
+        assert!(!root.downloads_features().hard_links);
+        assert!(root.cache_features().hard_links);
+        let path = root.path().join("config/storage-locations.json");
+        drop((cat, root));
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(config["cache"].get("features").is_none());
+        config["cache"]["volume_guid"] = "wrong".into();
+        config["cache"]["volume_serial"] = u64::MAX.into();
+        fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(PrivateRootManager::open(&base.join("data")).is_err());
+        let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn separate_roots_resume_publish_and_restore_guard() {
+        use std::io::Write;
+        let (base, mut root, cat) = setup();
+        for role in [Role::Downloads, Role::Cache] {
+            request(&root, &cat, role, &base);
+        }
+        assert_eq!(root.downloads_path(), root.path().join("downloads"));
+        root.apply_locations(&cat).unwrap();
+        assert!(root.downloads_is_separate() && root.cache_is_separate());
+        assert!(root.same_volume_as_data(Role::Cache));
+        assert!(root.downloads_features().permissions);
+        assert!(
+            root.preview_location(Role::Cache, root.downloads_path())
+                .is_err()
+        );
+        assert!(root.resolve_managed_path("downloads/../escape").is_err());
+        let intents = FilesystemIntentManager::new(&root, &cat);
+        let mut stage = intents
+            .open_stage(FileId(1), DestinationRoot::Downloads, "file.jpg")
+            .unwrap();
+        stage.file().as_ref().write_all(b"abc").unwrap();
+        stage.declare(3, None);
+        stage
+            .record(
+                0,
+                StagedExtent {
+                    end: 3,
+                    crc32: crc32fast::hash(b"abc"),
+                    message_id: "a@example.invalid".into(),
+                },
+            )
+            .unwrap();
+        intents.checkpoint_stage(&mut stage).unwrap();
+        drop(stage);
+        assert_eq!(blocking(&cat).unwrap().partial_bytes, 3);
+        assert!(
+            root.request_location(&cat, Role::Downloads, None, false, false)
+                .is_err()
+        );
+        assert!(!root.path().join("downloads/.inflight").exists());
+        let size = lifecycle::collect_storage_contents(&root, &cat).unwrap();
+        assert_eq!(size.staging_bytes, 0);
+        assert_eq!(
+            size.downloads_bytes,
+            fs::metadata(root.downloads_path().join(".bindiggity-storage.json"))
+                .unwrap()
+                .len()
+                + 3
+        );
+        let stage = intents.resume_stage(FileId(1)).unwrap().unwrap();
+        let digest = digest_stage(&stage.file(), 3, stage.extents(), &false.into()).unwrap();
+        intents.publish_stage(stage, &digest).unwrap();
+        assert_eq!(
+            read_managed_file_prefix(&root, "downloads/file.jpg", 8).unwrap(),
+            b"abc"
+        );
+        assert_eq!(
+            fs::read(root.resolve_managed_path("downloads/file.jpg").unwrap()).unwrap(),
+            b"abc"
+        );
+        assert_eq!(blocking(&cat).unwrap().local_bytes, 3);
+        assert!(
+            root.request_location(&cat, Role::Downloads, None, false, false)
+                .is_err()
+        );
+        drop(root);
+        let root = PrivateRootManager::open(&base.join("data")).unwrap();
+        root.check_downloads_identity(&cat).unwrap();
+        cat.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "DELETE FROM settings WHERE key='storage_downloads_identity'",
+                [],
+            )
+            .unwrap();
+        assert!(root.check_downloads_identity(&cat).is_err());
+        drop((root, cat));
+        let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn startup_rechecks_downloads_and_holds_failed_purge() {
+        let (base, mut root, cat) = setup();
+        for role in [Role::Downloads, Role::Cache] {
+            request(&root, &cat, role, &base);
+        }
+        FilesystemIntentManager::new(&root, &cat)
+            .publish(
+                FileId(1),
+                DestinationRoot::Downloads,
+                "late.jpg",
+                Cursor::new(b"late"),
+            )
+            .unwrap();
+        let shard = root.cache_path().join("thumbs/01");
+        fs::create_dir_all(shard.join("blocked.jpg")).unwrap();
+        fs::write(shard.join("old.jpg.1.tmp"), b"private").unwrap();
+        root.apply_locations(&cat).unwrap();
+        let status = root.location_status(&cat, true).unwrap();
+        assert!(
+            status["downloads"]["pending_error"]
+                .as_str()
+                .unwrap()
+                .contains("4 bytes")
+        );
+        assert!(status["cache"]["pending_error"].is_string());
+        assert!(!root.downloads_is_separate() && !root.cache_is_separate());
+        fs::remove_dir(shard.join("blocked.jpg")).unwrap();
+        fs::write(shard.join("old.jpg"), b"private").unwrap();
+        root.cancel_location(Role::Downloads).unwrap();
+        root.apply_locations(&cat).unwrap();
+        assert!(root.cache_is_separate());
+        assert_eq!(fs::read_dir(shard).unwrap().count(), 0);
+        drop((root, cat));
+        let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn rejects_overlaps_other_catalog_and_missing_or_changed_marker() {
+        let (base, mut root, cat) = setup();
+        assert!(root.preview_location(Role::Downloads, root.path()).is_err());
+        request(&root, &cat, Role::Downloads, &base);
+        root.apply_locations(&cat).unwrap();
+        let path = root.downloads_path().to_owned();
+        let other = PrivateRootManager::open(&base.join("other")).unwrap();
+        assert!(other.preview_location(Role::Downloads, &base).is_err());
+        drop((root, cat, other));
+        let moved = base.join("moved");
+        fs::rename(&path, &moved).unwrap();
+        assert!(PrivateRootManager::open(&base.join("data")).is_err());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&path)
+                .arg(&moved)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(PrivateRootManager::open(&base.join("data")).is_err());
+        #[cfg(windows)]
+        fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&path).unwrap();
+        fs::rename(&moved, &path).unwrap();
+        fs::write(path.join(".bindiggity-storage.json"), b"{}").unwrap();
+        assert!(PrivateRootManager::open(&base.join("data")).is_err());
+        let _ = fs::remove_dir_all(base);
+    }
+}

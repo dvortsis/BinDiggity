@@ -41,6 +41,8 @@ pub struct StorageDiagnostics {
     pub root_uuid: String,
     pub volume_total_bytes: u64,
     pub volume_free_bytes: u64,
+    pub downloads_free_bytes: Option<u64>,
+    pub cache_free_bytes: Option<u64>,
     pub catalog_db_bytes: u64,
     pub catalog_wal_bytes: u64,
     pub catalog_shm_bytes: u64,
@@ -294,6 +296,8 @@ pub fn collect_storage_diagnostics(
         root_uuid: root.root_uuid().to_owned(),
         volume_total_bytes,
         volume_free_bytes,
+        downloads_free_bytes: volume_space(root.downloads_path()).ok().map(|v| v.1),
+        cache_free_bytes: volume_space(root.cache_path()).ok().map(|v| v.1),
         catalog_db_bytes,
         catalog_wal_bytes,
         catalog_shm_bytes,
@@ -321,8 +325,8 @@ pub fn collect_storage_contents(
     };
     let folder = |name: &str| tree_bytes(&root.path().join(name));
     Ok(StorageContents {
-        downloads_bytes: folder("downloads"),
-        cache_dir_bytes: folder("cache"),
+        downloads_bytes: tree_bytes(root.downloads_path()),
+        cache_dir_bytes: tree_bytes(root.cache_path()),
         staging_bytes: folder("staging"),
         backups_bytes: folder(BACKUPS_DIR),
         scratch_bytes: folder("scratch"),
@@ -664,6 +668,7 @@ pub fn restore_tier_b_backup(
     drop(catalog_handle.child(&stage_leaf, true)?);
     let stage = catalog_dir.join(&stage_leaf);
     let result = stage_snapshot(
+        root,
         &catalog_handle,
         &stage_leaf,
         &stage,
@@ -685,6 +690,7 @@ pub fn restore_tier_b_backup(
 }
 
 fn stage_snapshot(
+    root: &PrivateRootManager,
     catalog_handle: &Arc<Directory>,
     stage_leaf: &str,
     stage: &Path,
@@ -735,6 +741,7 @@ fn stage_snapshot(
     }
     // Refuses a newer schema, applies missing migrations, and proves the runtime can open it.
     let catalog = SqliteCatalog::open(stage)?;
+    root.check_downloads_identity(&catalog)?;
     let revision = catalog.current_publication_meta()?.catalog_revision;
     // Closing every catalog connection folds the WAL back in. Leaving WAL mode then gives a
     // single self-contained file, so the swap is one rename.
@@ -1041,7 +1048,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
     let mut settings: Vec<SettingEntry> = select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','crawl_read_back','crawl_numbering_checked','crawl_group_bounds','catalog_rejoin_early_parts','catalog_nzb_names','catalog_content_search','catalog_grouping_rules','catalog_compact_speed','catalog_post_counts') ORDER BY key",
+             FROM settings WHERE key NOT IN ('storage_downloads_identity','monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','crawl_read_back','crawl_numbering_checked','crawl_group_bounds','catalog_rejoin_early_parts','catalog_nzb_names','catalog_content_search','catalog_grouping_rules','catalog_compact_speed','catalog_post_counts') ORDER BY key",
             &[],
         )?;
     settings.extend(unchanged_settings(&settings));
@@ -1278,6 +1285,9 @@ fn validate_bundle(bundle: &TierABundle) -> Result<(), ContractError> {
         }
     }
     for s in &bundle.settings {
+        if s.key == "storage_downloads_identity" {
+            continue;
+        }
         require_text("setting key", &s.key)?;
         require_json("effective_value_json", &s.effective_value_json)?;
         if let Some(user) = &s.user_value_json {
@@ -1445,6 +1455,9 @@ pub fn restore_tier_a_bundle(
         }
     }
     for s in &bundle.settings {
+        if s.key == "storage_downloads_identity" {
+            continue;
+        }
         if matches!(
             s.key.as_str(),
             "monotonic_file_id_floor"

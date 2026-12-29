@@ -21,6 +21,7 @@ pub(crate) struct Directory {
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
     Read,
+    Media,
     Remove,
     New,
     /// Read and write an existing file.
@@ -119,6 +120,9 @@ impl Directory {
                 .custom_flags(0x00200000 | 0x02000000);
             match mode {
                 OpenMode::Read => {}
+                OpenMode::Media => {
+                    opts.share_mode(1);
+                }
                 OpenMode::Remove => {
                     // Hold the name against replacement until disposition on this handle.
                     use windows_sys::Win32::Storage::FileSystem::{
@@ -144,7 +148,7 @@ impl Directory {
             use std::os::fd::{AsRawFd, FromRawFd};
             let name = std::ffi::CString::new(name).map_err(unsafe_path)?;
             let flags = match mode {
-                OpenMode::Read | OpenMode::Remove => libc::O_RDONLY,
+                OpenMode::Read | OpenMode::Media | OpenMode::Remove => libc::O_RDONLY,
                 OpenMode::New => libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
                 OpenMode::Update => libc::O_RDWR,
                 OpenMode::Lock => libc::O_RDWR | libc::O_CREAT,
@@ -169,8 +173,10 @@ impl Directory {
                 Ok(Some(file))
             }
             Err(err)
-                if matches!(mode, OpenMode::Read | OpenMode::Remove | OpenMode::Update)
-                    && err.kind() == io::ErrorKind::NotFound =>
+                if matches!(
+                    mode,
+                    OpenMode::Read | OpenMode::Media | OpenMode::Remove | OpenMode::Update
+                ) && err.kind() == io::ErrorKind::NotFound =>
             {
                 Ok(None)
             }

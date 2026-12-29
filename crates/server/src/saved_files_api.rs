@@ -52,7 +52,7 @@ fn readable(path: PathBuf) -> PathBuf {
 }
 
 fn downloads_folder(s: &AppState) -> Result<PathBuf, ApiError> {
-    Ok(readable(root(s)?.path().join("downloads")))
+    Ok(readable(root(s)?.downloads_path().to_owned()))
 }
 
 fn opener(s: &AppState) -> Result<&dyn FileOpener, ApiError> {
@@ -122,7 +122,7 @@ async fn open(
     let opener = opener(&s)?;
     // Closed again before Windows gets the path, so that the other program can have the file.
     let (copy, ..) = saved(&s, &id)?;
-    let path = readable(root(&s)?.path().join(&copy.managed_rel_path));
+    let path = readable(root(&s)?.resolve_managed_path(&copy.managed_rel_path)?);
     if req.in_folder {
         return opened(opener.show(&path));
     }

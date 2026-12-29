@@ -1417,6 +1417,7 @@ impl PolicyEngine<'_> {
         &self,
         root: &PrivateRootManager,
     ) -> Result<SelectionCopyDeletion, ContractError> {
+        root.check_downloads_identity(self.0)?;
         let mut handle = self.0.lock()?;
         let tx = handle
             .conn
@@ -1652,6 +1653,7 @@ impl PolicyEngine<'_> {
         expected: &[LocalCopyRow],
         done: &mut SelectionCopyDeletion,
     ) -> Result<(), ContractError> {
+        root.check_downloads_identity(self.0)?;
         let mut h = self.0.lock_after_others()?;
         let tx = h
             .conn

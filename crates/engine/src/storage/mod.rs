@@ -4,6 +4,7 @@ mod directory;
 pub mod hybrid_backup;
 mod intents;
 pub mod lifecycle;
+pub mod locations;
 pub mod pio;
 pub use intents::{
     DestinationRoot, FilesystemIntentManager, PARTIAL_RETENTION_SECS, ReconcileCounts, StageDigest,
@@ -114,6 +115,14 @@ pub fn open_managed_file(
     root: &PrivateRootManager,
     rel_path: &str,
 ) -> Result<Option<std::fs::File>, ContractError> {
+    open_managed_with_mode(root, rel_path, OpenMode::Read)
+}
+
+pub(crate) fn open_managed_with_mode(
+    root: &PrivateRootManager,
+    rel_path: &str,
+    mode: OpenMode,
+) -> Result<Option<std::fs::File>, ContractError> {
     let (parent, leaf) = rel_path
         .rsplit_once('/')
         .ok_or_else(|| ContractError::UnsafePathRedirection("missing managed directory".into()))?;
@@ -125,11 +134,12 @@ pub fn open_managed_file(
             "unknown managed directory".into(),
         ));
     }
-    let mut dir = std::sync::Arc::new(Directory::open(root.path())?);
-    for component in parent.split('/') {
+    let mut parts = parent.split('/');
+    let mut dir = root.destination_dir(parts.next().unwrap_or_default())?;
+    for component in parts {
         dir = dir.child(component, false)?;
     }
-    dir.leaf(leaf, OpenMode::Read)
+    dir.leaf(leaf, mode)
 }
 
 fn link(

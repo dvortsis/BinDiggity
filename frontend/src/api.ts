@@ -95,7 +95,7 @@ import type {
   SavedSearchDto,
   SelectionResponse,
   SetMemberDto,
-  StorageDiagnosticsDto,
+  StorageDiagnosticsDto, StorageRole, StorageLocations, StoragePick,
   ThreadNodesRequest,
   ThreadDownload,
   ThreadNodesResponse,
@@ -1028,6 +1028,22 @@ export class ApiClient {
   /** Files that arrived after the count on the page stay new. */
   markVirtualScopeReviewed(scopeId: number, upToRevision: number): Promise<{ scope: VirtualScopeDto }> {
     return this.request("POST", `/api/v1/virtual-scopes/${encodeURIComponent(scopeId)}/mark-reviewed`, { up_to_revision: upToRevision });
+  }
+
+  getStorageLocations(): Promise<StorageLocations> {
+    return this.request("GET", "/api/v1/storage/locations");
+  }
+
+  pickStorageLocation(role: StorageRole): Promise<StoragePick | null> {
+    return this.request("POST", "/api/v1/storage/locations/pick", { role });
+  }
+
+  setStorageLocation(role: StorageRole, choice?: { token: string; accept_different_volume: boolean; accept_no_permissions: boolean }): Promise<StorageLocations> {
+    return this.request("POST", "/api/v1/storage/locations/pending", choice ? { role, ...choice } : { role, action: "reset_default" });
+  }
+
+  cancelStorageLocation(role: StorageRole): Promise<StorageLocations> {
+    return this.request("DELETE", "/api/v1/storage/locations/pending/" + role);
   }
 
   // ---- Phase 5: storage & backups ----

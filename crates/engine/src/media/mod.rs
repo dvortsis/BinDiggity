@@ -26,7 +26,7 @@ mod thumbnail_metrics;
 use thumbnail_metrics::Metrics;
 pub use thumbnail_metrics::{Microseconds, ThumbnailMetrics};
 mod thumb_store;
-use thumb_store::ThumbStore;
+pub(crate) use thumb_store::ThumbStore;
 pub use thumb_store::thumbnail_type;
 
 mod still;
@@ -1155,67 +1155,17 @@ fn safe_component(name: &str) -> bool {
             })
 }
 
-#[cfg(unix)]
 fn open_managed(
     root: &PrivateRootManager,
     parent: &str,
     leaf: &str,
 ) -> Result<std::fs::File, ContractError> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let parent =
-        crate::storage::validate_dir_no_reparse(root.path(), std::path::Path::new(parent))?;
-    let leaf = std::ffi::CString::new(leaf)
-        .map_err(|e| ContractError::UnsafePathRedirection(e.to_string()))?;
-    // SAFETY: leaf is NUL-terminated; parent lives through openat. On success we own fd.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(ContractError::Persistence(
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-}
-
-#[cfg(windows)]
-fn open_managed(
-    root: &PrivateRootManager,
-    parent: &str,
-    leaf: &str,
-) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ,
-    };
-    // Pin every ancestor against writes and renames until the leaf handle is open.
-    let mut pinned = Vec::new();
-    let mut path = root.path().to_owned();
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-    for name in parent.split('/') {
-        path.push(name);
-        let directory = options.open(&path)?;
-        let meta = directory.metadata()?;
-        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(std::io::Error::other("unsafe managed directory"));
-        }
-        pinned.push(directory);
-    }
-    let file = options.open(path.join(leaf))?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(std::io::Error::other("unsafe managed file"));
-    }
-    Ok(file)
+    crate::storage::open_managed_with_mode(
+        root,
+        &format!("{parent}/{leaf}"),
+        crate::storage::OpenMode::Media,
+    )?
+    .ok_or_else(|| ContractError::Persistence("missing managed file".into()))
 }
 
 #[cfg(test)]

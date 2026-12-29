@@ -41,6 +41,10 @@ Var StartAtSignIn
 Var DesktopShortcutBox
 Var StartAtSignInBox
 Var DataFolder
+Var DownloadsParent
+Var CacheParent
+Var DownloadsBox
+Var CacheBox
 
 !define MUI_ICON "BinDiggity.ico"
 !define MUI_UNICON "BinDiggity.ico"
@@ -51,9 +55,10 @@ Var DataFolder
 !define MUI_ABORTWARNING
 
 !define MUI_WELCOMEPAGE_TITLE "Install BinDiggity ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "BinDiggity browses, previews and downloads files from Usenet newsgroups.$\r$\n$\r$\nIt is installed for you only and needs no administrator rights. At the first start it asks where to keep its catalog and downloads.$\r$\n$\r$\nBinDiggity is free software under the GNU General Public License, version 3 or later."
+!define MUI_WELCOMEPAGE_TEXT "BinDiggity browses, previews and downloads files from Usenet newsgroups.$\r$\n$\r$\nIt is installed for you only and needs no administrator rights. At the first start it asks where to keep its catalog.$\r$\n$\r$\nBinDiggity is free software under the GNU General Public License, version 3 or later."
 !insertmacro MUI_PAGE_WELCOME
 Page custom OptionsPage OptionsPageLeave
+Page custom StoragePage StorageLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "BinDiggity is installed"
 !define MUI_FINISHPAGE_TEXT "You can also open it from the Start menu."
@@ -162,14 +167,85 @@ Function OptionsPage
   ${NSD_SetState} $StartAtSignInBox $StartAtSignIn
   ${NSD_CreateLabel} 12u 34u -12u 24u "It starts without a window, as an icon next to the clock, and continues crawls and downloads."
   Pop $0
-  GetDlgItem $0 $HWNDPARENT 1
-  SendMessage $0 ${WM_SETTEXT} 0 "STR:&Install"
   nsDialogs::Show
 FunctionEnd
 
 Function OptionsPageLeave
   ${NSD_GetState} $DesktopShortcutBox $DesktopShortcut
   ${NSD_GetState} $StartAtSignInBox $StartAtSignIn
+FunctionEnd
+
+Function BrowseDownloads
+  Pop $0
+  nsDialogs::SelectFolderDialog "Choose a parent for BinDiggity Downloads" "$DownloadsParent"
+  Pop $0
+  ${If} $0 != error
+    ${NSD_SetText} $DownloadsBox $0
+  ${EndIf}
+FunctionEnd
+
+Function BrowseCache
+  Pop $0
+  nsDialogs::SelectFolderDialog "Choose a parent for BinDiggity Cache" "$CacheParent"
+  Pop $0
+  ${If} $0 != error
+    ${NSD_SetText} $CacheBox $0
+  ${EndIf}
+FunctionEnd
+
+Function ClearDownloads
+  Pop $0
+  ${NSD_SetText} $DownloadsBox ""
+FunctionEnd
+
+Function ClearCache
+  Pop $0
+  ${NSD_SetText} $CacheBox ""
+FunctionEnd
+
+Function StoragePage
+  IfSilent skip
+  IfFileExists "$LOCALAPPDATA\BinDiggity\root.json" skip
+  IfFileExists "$LOCALAPPDATA\schmoozeNET\root.json" skip
+  !insertmacro MUI_HEADER_TEXT "Storage locations" "Leave blank to keep files inside the data folder."
+  nsDialogs::Create 1018
+  Pop $0
+  ${NSD_CreateLabel} 0 0 100% 12u "Downloads folder"
+  Pop $0
+  ${NSD_CreateText} 0 13u -96u 13u "$DownloadsParent"
+  Pop $DownloadsBox
+  ; EM_SETREADONLY keeps both arguments limited to folder picker output.
+  SendMessage $DownloadsBox 0x00CF 1 0
+  ${NSD_CreateButton} -92u 12u 54u 15u "Browse..."
+  Pop $0
+  ${NSD_OnClick} $0 BrowseDownloads
+  ${NSD_CreateButton} -35u 12u 35u 15u "Clear"
+  Pop $0
+  ${NSD_OnClick} $0 ClearDownloads
+  ${NSD_CreateLabel} 0 32u 100% 12u "Cache and thumbnails folder"
+  Pop $0
+  ${NSD_CreateText} 0 45u -96u 13u "$CacheParent"
+  Pop $CacheBox
+  SendMessage $CacheBox 0x00CF 1 0
+  ${NSD_CreateButton} -92u 44u 54u 15u "Browse..."
+  Pop $0
+  ${NSD_OnClick} $0 BrowseCache
+  ${NSD_CreateButton} -35u 44u 35u 15u "Clear"
+  Pop $0
+  ${NSD_OnClick} $0 ClearCache
+  ${NSD_CreateLabel} 0 66u 100% 24u "BinDiggity creates a dedicated subfolder in each selected folder. Confirm your choices at first start."
+  Pop $0
+  ${NSD_CreateLabel} 0 94u 100% 46u "Downloads and thumbnails may contain private or sensitive material. Files saved outside your data folder may be readable unless that drive is encrypted too. BinDiggity cannot verify drive encryption."
+  Pop $0
+  nsDialogs::Show
+  Return
+  skip:
+  Abort
+FunctionEnd
+
+Function StorageLeave
+  ${NSD_GetText} $DownloadsBox $DownloadsParent
+  ${NSD_GetText} $CacheBox $CacheParent
 FunctionEnd
 
 Section "BinDiggity" Main
@@ -187,6 +263,28 @@ Section "BinDiggity" Main
     Abort
   ${EndIf}
 
+  IfSilent storageDone
+  IfFileExists "$LOCALAPPDATA\BinDiggity\root.json" storageDone
+  IfFileExists "$LOCALAPPDATA\schmoozeNET\root.json" storageDone
+  ${If} $DownloadsParent != ""
+  ${OrIf} $CacheParent != ""
+    ; Only picker output. Double a trailing backslash before a closing quote.
+    StrCpy $0 $DownloadsParent 1 -1
+    ${If} $0 == "\"
+      StrCpy $DownloadsParent "$DownloadsParent\"
+    ${EndIf}
+    StrCpy $0 $CacheParent 1 -1
+    ${If} $0 == "\"
+      StrCpy $CacheParent "$CacheParent\"
+    ${EndIf}
+    ClearErrors
+    ExecWait '"$INSTDIR\BinDiggity.exe" --save-pending-storage "$DownloadsParent" "$CacheParent"' $0
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Could not save storage locations. Choose them in Settings after setup." /SD IDOK
+    ${EndIf}
+  ${EndIf}
+  storageDone:
   CreateShortcut "$SMPROGRAMS\BinDiggity.lnk" "$INSTDIR\BinDiggity.exe"
   ${If} $DesktopShortcut == 1
     CreateShortcut "$DESKTOP\BinDiggity.lnk" "$INSTDIR\BinDiggity.exe"
@@ -250,7 +348,7 @@ Function un.FindDataFolder
   ${If} $3 == "\\?\"
     StrCpy $4 $4 "" 4
   ${EndIf}
-  StrCpy $DataFolder "Your catalog, downloads and settings are kept in this folder:$\r$\n$\r$\n$4$\r$\n$\r$\nA new installation finds them again. If you don't need them any more, delete the folder yourself."
+  StrCpy $DataFolder "Custom downloads and cache folders stay where you placed them. Your catalog and settings are kept in this folder:$\r$\n$\r$\n$4$\r$\n$\r$\nA new installation finds them again. If you don't need them any more, delete the folder yourself."
 FunctionEnd
 
 Section "Uninstall"

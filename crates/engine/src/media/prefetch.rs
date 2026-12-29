@@ -254,7 +254,7 @@ impl MediaCoordinator {
         }
         if self
             .storage_root()
-            .is_some_and(|root| disk_is_low(root.path()))
+            .is_some_and(|root| disk_is_low(root.path()) || disk_is_low(root.cache_path()))
         {
             return Ok(Some(PrefetchHold::LowDisk));
         }

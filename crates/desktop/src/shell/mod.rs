@@ -248,7 +248,10 @@ fn start(name: &str, instance: Instance) -> AppResult<()> {
                     listener,
                     Some(ui),
                     move |_| {
-                        let state = app::initialize(root, mode)?;
+                        let state = app::initialize_host(root, mode, true)?;
+                        state.attach_storage_locations(std::sync::Arc::new(
+                            bootstrap::Win32RootFolderPicker,
+                        ));
                         let _ = ready.send_event(UserEvent::Ready(state.auth.clone()));
                         Ok(state)
                     },
